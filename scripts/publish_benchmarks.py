@@ -266,6 +266,10 @@ def collect(data: Path) -> dict:
         suite, (benchmark, machine, condition, _) = loaded["suite"], loaded["table"].split("/")
         if machine not in (m.name for m in machines):
             raise ValueError(f"{name} is from {machine}, which machines in published.toml does not name")
+        # Such a result would have a column of its own, which nothing else in the set can fill.
+        counts = next(m.threads for m in machines if m.name == machine)
+        if other := [f"{run['engine']} at {run['threads']} threads" for run in suite["runs"] if run["threads"] not in counts]:
+            raise ValueError(f"{name} has {', '.join(other)}. A set has {', '.join(map(str, counts))} threads on {machine}, so leave these results out")
         # Older suites do not name the exact files.
         table = tables.setdefault(loaded["table"], {"dataset_sha256": suite["dataset_sha256"], "timed_runs": suite["timed_runs"], "manifest": None,
                                                     "source_manifest": None, "engines": {}})

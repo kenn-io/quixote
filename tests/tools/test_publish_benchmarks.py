@@ -274,6 +274,13 @@ def test_a_machine_that_is_not_ready_can_lend_its_comparisons_with_the_clients(d
             publish.collect(data)
 
 
+def test_a_result_at_a_thread_count_that_the_set_no_longer_has_is_refused(data: Path):
+    write_suite(data / "old", {("polars", 64): 120.0, ("polars", 16): 400.0, ("duckdb", 16): 500.0})
+    describe(data, "old")
+    with pytest.raises(ValueError, match="old has polars at 16 threads, duckdb at 16 threads. A set has 64, 8 threads on epyc-7763, so leave these results out"):
+        publish.collect(data)
+
+
 @pytest.mark.parametrize("machines, message", [
     ('["ryzen-ai-9-hx-370"]', "set/first-run/clickbench-v1/main-round-1 is from epyc-7763, which machines in published.toml does not name"),
     ('["epyc"]', "has to name some of epyc-7763, ryzen-ai-9-hx-370: ..epyc.."),
