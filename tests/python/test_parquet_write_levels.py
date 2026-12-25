@@ -2,6 +2,7 @@
 import datetime
 import os
 import random
+import sys
 
 import duckdb
 import pyarrow as pa
@@ -150,6 +151,34 @@ def test_the_codec_decides_between_deltas_and_plain(tmp_path, kind):
         chunk = write(tmp_path / f"{codec}.parquet", table, compression=codec).metadata.row_group(0).column(0)
         assert ("DELTA_BINARY_PACKED" in chunk.encodings) == (codec == "uncompressed")
         assert pq.read_table(tmp_path / f"{codec}.parquet").equals(table)
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd"])
+def test_no_write_fails_because_there_is_no_memory_to_compare(tmp_path, codec):
+    generator, rows, path = random.Random(7), 50_000, tmp_path / "t.parquet"
+    # The page of nulls comes first, so that the writer does not try a dictionary, which needs more memory than deltas.
+    table = pa.table({"t": pa.array([None] * rows + [generator.randrange(2**50) for _ in range(2 * rows)], pa.uint64())})
+
+    def size(limit):
+        """The size of the file, or None if the limit is too small."""
+        with qe.Runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+            try:
+                session.from_arrow(table).write_parquet(path, compression=codec, page_rows=rows, row_group_rows=3 * rows,
+                                                        memory_limit=limit, overwrite=True)
+            except qe.ResourceLimitError:
+                return None
+        assert pq.read_table(path).equals(table)
+        return path.stat().st_size
+
+    too_small, enough = 1 << 20, 64 << 20
+    best = size(enough)
+    while enough - too_small > 1 << 14:
+        middle = (too_small + enough) // 2
+        too_small, enough = (too_small, middle) if size(middle) else (middle, enough)
+    sizes = [size(enough + (step << 15)) for step in range(16)]
+    assert min(sizes) == best
+    if sys.platform == "linux":  # How much memory a growing buffer takes depends on the standard library.
+        assert sizes[0] > 1.05 * best  # The pages stayed plain.
 
 
 def test_each_row_group_chooses_with_its_first_page(tmp_path):
