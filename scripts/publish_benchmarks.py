@@ -11,7 +11,10 @@ that a reader could not trust. It then writes them between markers in the pages:
 `published.toml` on that branch names the directories of one set of measurements, and the
 release and the commit of Quixote that they compare. Every suite in these directories
 counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
-says what a set needs, and here an incomplete one is an error.
+says what a set needs, and here an incomplete one is an error. A set has all machines, unless
+`machines` in that file names those whose results are ready. An engine's own client runs only on
+our Linux machines, so `comparisons` can name suites of a machine that is not ready yet. Only
+their comparisons with the clients count, and not their times.
 
 A marker in a page names one of the functions of `Pages` below and its arguments:
 
@@ -42,7 +45,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, describe, ran_as_configured  # noqa: E402
 from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
-from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
+from benchmarks.whole_set import MACHINES, Machine, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
 import render_benchmark_charts as charts  # noqa: E402
 
@@ -171,10 +174,41 @@ def _pool(rounds: list[dict], disk: list[int | None]) -> dict:
             **({"peak_bytes": max(peaks)} if peaks else {})}
 
 
-def _missing(tables: dict, clients: dict, release: str) -> list[str]:
-    """What the set lacks to be complete, on any of the machines."""
+def _machines(spec: dict) -> list[Machine]:
+    """The machines of this set. Each of them has to be complete, and no result of another one may be there."""
+    known = {machine.name: machine for machine in MACHINES.values()}
+    named = spec.get("machines", list(known))
+    if not named or not set(named) <= set(known):
+        raise ValueError(f"machines in published.toml has to name some of {', '.join(known)}: {named}")
+    return [machine for name, machine in known.items() if name in named]
+
+
+def _recorded(field: str, loaded: dict) -> list[tuple[str, dict]]:
+    """What a suite recorded beside a result counts only if the result does."""
+    return [(engine, entry) for engine, entry in loaded["suite"].get(field, {}).items() if entry["threads"] in loaded["reports"].get(engine, {})]
+
+
+def _refuse_a_trial(name: str, suite: dict) -> None:
+    if suite["timed_runs"] < TIMED_RUNS:
+        raise ValueError(f"{name} timed each query {suite['timed_runs']} times and not {TIMED_RUNS}")
+
+
+def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
+    """How long our script and the engine's own client took in this suite."""
+    benchmark, machine, *_ = loaded["table"].split("/")
+    for engine, check in _recorded("client_checks", loaded):
+        if not check["ok"]:
+            raise ValueError(f"{name}: our script made {engine} slower than its own client did")
+        if "question" in check:
+            raise ValueError(f"{name}: our script is much faster than {engine}'s own client, and nobody has explained it: {check['question']}")
+        clients.setdefault(benchmark, {}).setdefault(engine, {}).setdefault(check["version"], []).append(
+            {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
+
+
+def _missing(tables: dict, clients: dict, release: str, machines: list[Machine]) -> list[str]:
+    """What the set lacks to be complete, on any of these machines."""
     found = []
-    for machine in MACHINES.values():
+    for machine in machines:
         for cell in cells(machine):
             engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
             name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
@@ -202,6 +236,7 @@ def collect(data: Path) -> dict:
     if same_engine(spec["main"], f"v{spec['release']}"):
         raise ValueError(f"main at {spec['main']} is the same engine as the release {spec['release']}, so there is nothing to compare")
     older = older_results(data / spec["older"]) if "older" in spec else {}
+    machines = _machines(spec)
     directories: list[Path] = []
     for name in spec["rounds"]:
         below = sorted(path.parent for path in (data / name).rglob("suite.json"))
@@ -216,18 +251,31 @@ def collect(data: Path) -> dict:
     cores: dict[tuple[str, int], list[int]] = {}
     versions: dict[str, str] = {}
     copies: dict[str, str] = {}
+    for name in spec.get("comparisons", []):
+        loaded = _load(data / name, older)
+        if loaded["table"].split("/")[1] in (m.name for m in machines):
+            raise ValueError(f"{name} is from a machine whose times are on the page, so it belongs to the rounds")
+        if not _recorded("client_checks", loaded):
+            raise ValueError(f"{name} compares no engine with its own client")
+        _refuse_a_trial(name, loaded["suite"])
+        _add_comparisons(clients, name, loaded)
     failures = spec.get("failure", [])
     failed: dict[tuple[str, str, int], list[dict]] = {}
     for directory in directories:
         name, loaded = directory.relative_to(data).as_posix(), _load(directory, older)
         suite, (benchmark, machine, condition, _) = loaded["suite"], loaded["table"].split("/")
+        if machine not in (m.name for m in machines):
+            raise ValueError(f"{name} is from {machine}, which machines in published.toml does not name")
+        # Such a result would have a column of its own, which nothing else in the set can fill.
+        counts = next(m.threads for m in machines if m.name == machine)
+        if other := [f"{run['engine']} at {run['threads']} threads" for run in suite["runs"] if run["threads"] not in counts]:
+            raise ValueError(f"{name} has {', '.join(other)}. A set has {', '.join(map(str, counts))} threads on {machine}, so leave these results out")
         # Older suites do not name the exact files.
         table = tables.setdefault(loaded["table"], {"dataset_sha256": suite["dataset_sha256"], "timed_runs": suite["timed_runs"], "manifest": None,
                                                     "source_manifest": None, "engines": {}})
         if (suite["dataset_sha256"], suite["timed_runs"]) != (table["dataset_sha256"], table["timed_runs"]):
             raise ValueError(f"{name} did not read the same files as often as the other rounds of {loaded['table']}")
-        if suite["timed_runs"] < TIMED_RUNS:
-            raise ValueError(f"{name} timed each query {suite['timed_runs']} times and not {TIMED_RUNS}")
+        _refuse_a_trial(name, suite)
         for record in loaded["records"]:
             # Two runs never take the same time for every query.
             if (first := copies.setdefault(record["sha256"], name)) != name:
@@ -237,18 +285,8 @@ def collect(data: Path) -> dict:
         for threads, cpus in loaded["placements"].items():
             if cores.setdefault((f"{benchmark}/{machine}", threads), cpus) != cpus:
                 raise ValueError(f"{name} used other cores at {threads} threads than the rounds before it")
-        # What a suite recorded beside a result counts only if the result does.
-        def recorded(field: str) -> list[tuple[str, dict]]:
-            return [(engine, entry) for engine, entry in suite.get(field, {}).items() if entry["threads"] in loaded["reports"].get(engine, {})]
-
-        for engine, check in recorded("client_checks"):
-            if not check["ok"]:
-                raise ValueError(f"{name}: our script made {engine} slower than its own client did")
-            if "question" in check:
-                raise ValueError(f"{name}: our script is much faster than {engine}'s own client, and nobody has explained it: {check['question']}")
-            clients.setdefault(benchmark, {}).setdefault(engine, {}).setdefault(check["version"], []).append(
-                {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
-        for engine, count in recorded("file_reads"):
+        _add_comparisons(clients, name, loaded)
+        for engine, count in _recorded("file_reads", loaded):
             reads.setdefault(f"{benchmark}/{condition}", {}).setdefault(_name(engine, loaded["commits"][engine], spec), count["most_footers"])
         for run in loaded["failed"]:
             # It has no result to compare. But no machine starts the same run twice at one time.
@@ -296,10 +334,10 @@ def collect(data: Path) -> dict:
             if not any(defaults in t["engines"] for n, t in tables.items()
                        if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
-    if lacking := _missing(tables, clients, spec["release"]):
+    if lacking := _missing(tables, clients, spec["release"], machines):
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
     return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec["release"],
-            "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
+            "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
 
 
 def _seconds(value: float) -> str:
@@ -425,6 +463,11 @@ class Pages:
             part = "" if "fails" in cell else _seconds(cell["register_s"])
             lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {files} | {_total(cell)} | {part} |")
         return "\n".join([*lines, *self._failures(place, self._rows(place), [threads])])
+
+    def not_ready(self) -> str:
+        """The machines of a set that this page does not have yet."""
+        labels = [machine.label for machine in MACHINES.values() if machine.name not in self.summary["machines"]]
+        return f"Not here yet, because their results are not complete: {' and '.join(labels)}." if labels else ""
 
     def disk(self, place: str, threads: str) -> str:
         """What each engine read from the disk, where the files and an engine's own memory do not fit side by side."""
@@ -606,6 +649,9 @@ def local_chart(directory: Path, mode: str, engines: list[str] | None = None) ->
 def update(pages: list[Path], summary: dict | None, *, write: bool) -> list[Path]:
     """The pages whose numbers differ from the summary. With `write`, correct them."""
     changed = {}
+    if summary and (missing := Pages(summary).not_ready()) and \
+            not any(match["call"].split()[0] == "not_ready" for page in pages for match in MARKER.finditer(page.read_text())):
+        raise ValueError(f"no page has the marker not_ready, so no reader would learn this: {missing}")
 
     def replace(match: re.Match) -> str:
         if summary is None:
