@@ -2694,6 +2694,7 @@ size_t PrivateColumn(BoundPlan& projected, const Binding& value, const std::stri
   projected.schema.fields.push_back(std::move(hidden));
   return column;
 }
+size_t WindowValueColumn(BoundPlan& projected, const Binding& value) { return PrivateColumn(projected, value, "_window_"); }
 }  // namespace
 
 namespace {
@@ -2764,7 +2765,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         from_keys.emplace_back(result.schema.fields.size(), value.field.type);
         value = {EncodedKey(value.expr), {{}, Type::LargeBinary(), value.field.nullable, {}}};
       }
-      fn.column = PrivateColumn(projected, value, "_window_");
+      fn.column = WindowValueColumn(projected, value);
       if (navigation) {
         if (node.value < 0) throw EngineError(ErrorCode::Invalid, "negative window offset");
         fn.offset = static_cast<uint64_t>(node.value);
