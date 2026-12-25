@@ -246,6 +246,143 @@ void MapsHaveIdsForKeysAndValues() {
       CHECK(Has(FailsWith(f, files, {{.name = "m", .type = type}}), "sorted"));
 }
 
+std::shared_ptr<const ParquetFieldIds> ByName(std::map<std::vector<std::string>, int32_t> names, bool always = false) {
+  return std::make_shared<const ParquetFieldIds>(ParquetFieldIds{std::move(names), always});
+}
+
+// Files that came into the table from somewhere else have no IDs, and the catalog knows what their names mean.
+void ANameCanStandForAnId() {
+  Fixture f;
+  using Lines = std::vector<std::string>;
+  const ParquetColumn price{.name = "price", .type = Type::Int64, .field_ids = {1}, .missing = Value::Int64(-1)},
+      cost{.name = "cost", .type = Type::Int64, .field_ids = {2}};
+  const std::string sql = "SELECT CAST(11 AS BIGINT) AS price, CAST(99 AS BIGINT) AS cost FROM range(0, 2)";
+  const auto none = InMemory(f.File(sql, {}), "no IDs");
+  const auto with = [](ParquetFile file, std::shared_ptr<const ParquetFieldIds> ids, std::map<std::string, Value> values = {}) {
+    file.field_ids = std::move(ids);
+    file.values = std::move(values);
+    return file;
+  };
+  const auto rows = [&](std::vector<ParquetFile> files, const std::string& query) {
+    f.session.RegisterQuery("t", ScanParquet(f.session, std::move(files), {.columns = {price, cost}}));
+    return f.Ask(query);
+  };
+  // The same bytes, whose names mean other columns. The files lie side by side, and so do their footers.
+  const auto a = ByName({{{"price"}, 1}, {{"cost"}, 2}}), b = ByName({{{"price"}, 2}, {{"cost"}, 1}});
+  CHECK(rows({with(none, a), with(none, a), with(none, b), with(none, a)}, "SELECT price, cost FROM t") ==
+        (Lines{"11|99", "11|99", "11|99", "11|99", "99|11", "99|11", "11|99", "11|99"}));
+  CHECK(f.Ask("SELECT count(*), sum(cost) FROM t WHERE price = 99") == Lines{"2|22"});
+  // A name that means nothing here is no column. An ID without a field, and a second name that the file does not use, are fine.
+  CHECK(rows({with(none, ByName({{{"cost"}, 2}, {{"kosten"}, 2}, {{"other"}, 7}}))}, "SELECT * FROM t") == (Lines{"-1|99", "-1|99"}));
+  CHECK(Has(FailsWith(f, {with(none, ByName({{{"price"}, 1}}))}, {price, cost}), "'cost'"));
+  CHECK(Has(FailsWith(f, {with(none, ByName({{{"price"}, 2}, {{"cost"}, 2}}))}, {price, cost}), "field ID 2"));
+  // The value of a partition comes before the name, also a NULL. The other file has none.
+  CHECK(rows({with(none, a, {{"price", Value::Int64(5)}}), with(none, a), with(none, a, {{"price", Value::Null(Type::Int64)}})}, "SELECT price, cost FROM t") ==
+        (Lines{"5|99", "5|99", "11|99", "11|99", "null|99", "null|99"}));
+  CHECK(f.Ask("SELECT count(*), count(price), min(price), max(price) FROM t") == Lines{"6|4|5|11"});
+  // The IDs of a file come before the names, unless the catalog says that they are not those of the table.
+  const auto swapped = InMemory(f.File(sql, {{"price", 2}, {"cost", 1}}));
+  CHECK(rows({with(swapped, a)}, "SELECT * FROM t") == (Lines{"99|11", "99|11"}));
+  CHECK(rows({with(swapped, ByName(a->by_name, true)), with(none, ByName(a->by_name, true))}, "SELECT * FROM t") == Lines(4, "11|99"));
+  CHECK(rows({with(swapped, ByName(a->by_name, true), {{"price", Value::Int64(5)}})}, "SELECT * FROM t") == Lines(2, "5|99"));
+  CHECK(Has(FailsWith(f, {with(InMemory(f.File(sql, {{"price", 1}})), a)}, {price, cost}), "some have none"));
+  // For a file with IDs, the field comes before the value.
+  CHECK(rows({with(swapped, a, {{"price", Value::Int64(5)}})}, "SELECT * FROM t") == (Lines{"99|11", "99|11"}));
+  // Without IDs in the table, nobody needs them for a file.
+  CHECK(Has(FailsWith(f, {with(none, a)}, {{.name = "price", .type = Type::Int64}}), "ParquetColumn::field_ids"));
+}
+
+void NamesReachInsideAColumn() {
+  Fixture f;
+  f.session.RegisterQuery("maps", WithMap(f.session, "SELECT id, list(struct_pack(key := k, value := k * 3) ORDER BY k) AS m FROM"
+      " (SELECT range AS id, range AS k FROM range(0, 1500)) GROUP BY id ORDER BY id"));
+  // One name with a dot, and a struct with a field called `key`.
+  const std::string sql = "SELECT id AS \"st.key\", struct_pack(key := id * 2, l := l) AS st, m FROM maps JOIN"
+      " (SELECT range AS i, list(range * 5) AS l FROM range(0, 1500) GROUP BY range) ON id = i ORDER BY id";
+  const auto types = ScanParquet(f.session, f.Write(sql)).schema();
+  const std::map<std::vector<std::string>, int32_t> names{{{"st.key"}, 1}, {{"st"}, 2}, {{"st", "key"}, 3}, {{"st", "l"}, 4},
+      {{"st", "l", "element"}, 5}, {{"m"}, 6}, {{"m", "key"}, 7}, {{"m", "value"}, 8}};
+  const auto scan = [&](std::map<std::vector<std::string>, int32_t> by_name) {
+    auto file = InMemory(f.File(sql, {}));
+    file.field_ids = ByName(std::move(by_name));
+    return std::pair(std::vector<ParquetFile>{file}, std::vector<ParquetColumn>{{.name = "id", .type = Type::Int64, .field_ids = {1}},
+        {.name = "both", .type = types.fields[1].type, .field_ids = {2, 3, 4, 5}}, {.name = "pairs", .type = types.fields[2].type, .field_ids = {6, 7, 8}}});
+  };
+  const auto [files, columns] = scan(names);
+  f.session.RegisterQuery("t", ScanParquet(f.session, files, {.columns = columns}));
+  CHECK(f.Ask("SELECT sum(id), sum(both.key), sum(both.l[1]), sum(map_keys(pairs)[1]), sum(map_values(pairs)[1]) FROM t") ==
+        std::vector<std::string>{"1124250|2248500|5621250|1124250|3372750"});
+  // The file can have IDs of its own everywhere, which mean other columns.
+  auto [other, wanted] = scan(names);
+  other[0] = InMemory(f.File(sql, {{"st.l", 8}, {"st", 7}, {"m", 1}, {"m.key_value", 2}, {"m.key_value.key", 3}}));
+  other[0].field_ids = ByName(names, true);
+  f.session.RegisterQuery("t", ScanParquet(f.session, other, {.columns = wanted}));
+  CHECK(f.Ask("SELECT sum(id), sum(both.l[1]), sum(map_values(pairs)[1]) FROM t") == std::vector<std::string>{"1124250|5621250|3372750"});
+  // Those of the groups inside a list and a map mean nothing, also beside a column that has nothing to do with them.
+  for (const std::string group : {"st.l.list", "m.key_value"}) {
+    other[0] = InMemory(f.File(sql, {{group, 1}}));
+    other[0].field_ids = ByName(names, true);
+    CHECK(ScanParquet(f.session, other, {.columns = {wanted[0]}}).Collect().num_rows() == 1500);
+  }
+  for (const auto& [path, shown] : std::vector<std::pair<std::vector<std::string>, std::string>>{
+           {{"st", "key"}, "'both.key'"}, {{"st", "l", "element"}, "'both.l."}, {{"m", "value"}, "'pairs.value'"}}) {
+    auto fewer = names;
+    fewer.erase(path);
+    auto [incomplete, same] = scan(std::move(fewer));
+    const auto message = FailsWith(f, incomplete, same);
+    CHECK(Has(message, shown) && Has(message, "has none"));
+  }
+}
+
+// Old writers have lists without a group around them: one repeated field, which is the list and its item in one.
+void ARepeatedFieldHasTwoNames() {
+  Fixture f;
+  // Neither a list nor an item can be missing here, as in such a file.
+  Schema schema;
+  std::vector<Batch> batches;
+  const auto table = f.session.Sql("SELECT list(v ORDER BY v) AS l FROM (SELECT range AS id, range AS v FROM range(0, 1000) UNION ALL"
+                                   " SELECT range, range * 2 FROM range(0, 1000)) GROUP BY id ORDER BY id").Collect();
+  for (const auto& batch : table.batches()) {
+    ArrowSchema types{};
+    ArrowArray rows{};
+    ExportArray(batch, &types, &rows);
+    types.children[0]->flags &= ~ARROW_FLAG_NULLABLE;
+    types.children[0]->children[0]->flags &= ~ARROW_FLAG_NULLABLE;
+    batches.push_back(ImportArray(&types, &rows));
+    schema = batches.back().schema();
+  }
+  f.session.RegisterQuery("lists", f.session.FromTable(Table::FromBatches(schema, std::move(batches))));
+  auto file = InMemory(WithFooter(*Load(f.Write("SELECT l FROM lists")), [](auto& footer) {
+    // `required group l (LIST) { repeated group list { required int64 element } }` has the levels of `repeated int64 l`.
+    CHECK(footer.schema.size() == 4 && footer.schema[1].name == "l" && footer.schema[3].name == "element");
+    CHECK(footer.schema[1].repetition_type == 0 && footer.schema[3].repetition_type == 0);
+    auto field = footer.schema[3];
+    field.name = "l";
+    field.__set_repetition_type(footer.schema[2].repetition_type);
+    footer.schema.resize(1);
+    footer.schema.push_back(field);
+    for (auto& group : footer.row_groups) group.columns[0].meta_data.path_in_schema = {"l"};
+  }));
+  const auto type = ScanParquet(f.session, {file}).schema().fields[0].type;
+  CHECK(type == Type::List(Field{"l", Type::Int64, false}));
+  std::vector<ParquetColumn> columns{{.name = "tags", .field_ids = {5, 6}}};
+  file.field_ids = ByName({{{"l"}, 5}, {{"l", "element"}, 6}});
+  for (const auto& wanted : {Type::LargeList(Field{"item", Type::Int64, false}), Type::List(Field{"item", Type::Int64, false})}) {
+    columns[0].type = wanted;
+    const auto scan = ScanParquet(f.session, {file}, {.columns = columns});
+    CHECK(scan.schema().fields[0].type == wanted);
+    f.session.RegisterQuery("t", scan);
+    CHECK(f.Ask("SELECT sum(tags[1]), sum(tags[2]), count(*) FROM t") == std::vector<std::string>{"499500|999000|1000"});
+  }
+  // The item has an ID like any field inside another one, also if the table does not ask for the list.
+  const ParquetColumn price{.name = "price", .type = Type::Int64, .field_ids = {6}, .missing = Value::Int64(-1)};
+  CHECK(Has(FailsWith(f, {file}, {price}), "inside another one"));
+  file.field_ids = ByName({{{"l"}, 5}, {{"l", "element"}, 5}});
+  CHECK(Has(FailsWith(f, {file}, {price}), "two fields have the field ID 5"));
+  file.field_ids = ByName({{{"l"}, 5}});
+  CHECK(Has(FailsWith(f, {file}, columns), "'tags.item' of the table has the field ID 6, and the field 'l.l' has none"));
+}
+
 void ColumnsCanBeFoundByName() {
   Fixture f;
   const auto one = f.Write("SELECT range AS id, 'a' || CAST(range AS VARCHAR) AS s, 1 AS more FROM range(0, 10)");
@@ -310,6 +447,9 @@ int main() {
       {"doubts", ADoubtIsAnError},
       {"nested", FieldsInsideAColumnHaveIdsToo},
       {"maps", MapsHaveIdsForKeysAndValues},
+      {"names for IDs", ANameCanStandForAnId},
+      {"names inside", NamesReachInsideAColumn},
+      {"repeated field", ARepeatedFieldHasTwoNames},
       {"by name", ColumnsCanBeFoundByName},
       {"nullable", ANullMakesAColumnNullable},
       {"no files", ATableCanHaveNoFiles},
