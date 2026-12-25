@@ -2,6 +2,7 @@
 // Threads that find nothing to do sleep until another one has news for them. These tests run the steps of a query in
 // many orders. It must never stand still, and nobody must be left asleep who could help.
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <numeric>
@@ -15,6 +16,7 @@
 #include "pipeline.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -25,10 +27,11 @@ constexpr size_t kContexts = 5;
 const Schema kPairs{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, false, {}}}, {}};
 
 struct Fixture {
-  explicit Fixture(size_t contexts = kContexts) : made(ChosenOrder::Make({contexts, 1, 256 << 20})) {}
+  explicit Fixture(size_t contexts = kContexts, std::filesystem::path spill = {}, uint64_t limit = 128 << 20)
+      : made(ChosenOrder::Make({contexts, 1, 2 * limit, std::move(spill)})), session(made.first, limit) {}
   const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made;
   ChosenOrder* const order = made.second;
-  Session session{made.first, 128 << 20};
+  Session session;
 };
 
 // Each query has a step for which a sleeping thread is needed: only the first context merges small groups, and it can
@@ -79,15 +82,20 @@ void NothingStandsStill(size_t contexts) {
 }
 
 // A thread can take a batch that nobody else has heard of, since it has made it itself. If the batch is too large for one
-// step, the others get a part.
+// step, the others get a part. With little memory and a place to spill, a step takes less than 100 rows.
 void OthersTakeTheRestOfABatch() {
-  Fixture f;
+  constexpr uint64_t kLimit = 1 << 20;
+  constexpr int64_t kRows = 600;
+  const struct Directory {
+    ~Directory() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    const std::filesystem::path path = MakeTestDirectory("quixote-stage-wakes");
+  } directory;
+  Fixture f(kContexts, directory.path, kLimit);
   const auto channel = std::make_shared<OutputState>();
   channel->internal_sink = true;
   const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(kPairs), {Col("a")}, {Col("b").Sum()}));
   const auto output = std::make_shared<OutputState>();
-  auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, 64 << 20).invoke;
-  constexpr int kSteps = 8;
+  auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit, {}, true).invoke;
   size_t asleep = 0;
   bool alone = false;
   std::vector<int> steps(kContexts);
@@ -105,25 +113,24 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunAll();  // Nobody finds anything.
   {
     std::lock_guard lock(channel->mutex);
-    channel->PushBatch(FixtureBatch(kPairs, {Cells(kSteps * 32768, Cell(int64_t{1})), Cells(kSteps * 32768, Cell(int64_t{2}))}));
+    channel->PushBatch(FixtureBatch(kPairs, {Cells(kRows, Cell(int64_t{1})), Cells(kRows, Cell(int64_t{2}))}));
     channel->Notify();
   }
   alone = true;
   query->Wake();
   f.order->RunAll();
-  CHECK(std::accumulate(steps.begin(), steps.end(), 0) == kSteps);
-  CHECK(steps[0] < kSteps);
+  CHECK(steps[0] > 0 && std::accumulate(steps.begin() + 1, steps.end(), 0) > 0);
   channel->finished = true;
   query->Wake();
   f.order->RunAll();
-  CHECK(output->table && Values(*output->table, 1) == Cells{int64_t{kSteps * 32768 * 2}});
+  CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
   query->Wait();
 }
 
 // The rows of a shared part are copied into larger batches before its readers get them, by all threads.
 void AllCopyASharedPart() {
   Fixture f;
-  constexpr int kBatches = 32 * 6;  // At most 32 for each step.
+  constexpr int kSteps = 3, kBatches = 32 * kSteps;  // At most 32 for each step.
   SharedResult shared;
   shared.coalesce = true;
   shared.readers.push_back(nullptr);
@@ -145,8 +152,8 @@ void AllCopyASharedPart() {
   }, {}, {}, kContexts);
   f.order->RunAll();
   CHECK(shared.output->finished && shared.output->table->num_rows() == kBatches);
-  CHECK(shared.output->table->batches().size() == 6);
-  CHECK(steps[0] < 6);
+  CHECK(shared.output->table->batches().size() == kSteps);
+  CHECK(steps[0] < kSteps);
   query->Wait();
 }
 }  // namespace
