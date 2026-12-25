@@ -752,7 +752,9 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  void RunCleanup(std::shared_ptr<QueryState> cleanup, bool call_hook) noexcept {
+  // Takes `pump_lock` at the end, and after a hook not later than others can see that the hook is over. So this thread
+  // can go on with the cleanup of that query. A CPU worker could have to wait there. See RunHostCall.
+  void RunCleanup(std::shared_ptr<QueryState> cleanup, bool call_hook, std::unique_lock<std::mutex>& pump_lock) noexcept {
     const Frame frame(*this);
     if (call_hook) {
       try { if (cleanup->cancel_hook_) cleanup->cancel_hook_(); }
@@ -760,8 +762,9 @@ struct RuntimeState : MemoryObserver {
         std::lock_guard lock(mutex);
         FailLocked(*cleanup, std::current_exception());
       }
-      std::lock_guard lock(mutex);
+      pump_lock.lock();
       cleanup->hook_running_ = false;
+      // `queries` still holds the query, so nothing is destroyed under the lock.
     } else {
       // Captures may release foreign arrays or call host code; keep locks free.
       cleanup->contexts_.reset();
@@ -795,9 +798,10 @@ struct RuntimeState : MemoryObserver {
         changed.notify_all();
         QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_done, cleanup.get());)
       }
+      // Its error can be an exception of the host that owns a stream.
+      cleanup.reset();
+      pump_lock.lock();
     }
-    // Its error can be an exception of the host that owns a stream.
-    cleanup.reset();
   }
 
   // For a thread of the host that stops a query. No lock of the engine is held there.
@@ -822,8 +826,7 @@ struct RuntimeState : MemoryObserver {
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
       if (!cleanup) return;
-      RunCleanup(std::move(cleanup), call_hook);
-      lock.lock();
+      RunCleanup(std::move(cleanup), call_hook, lock);
       if (slots) --*slots;
     }
   }

@@ -725,7 +725,10 @@ void AStepWakesOthersWithoutItsLocks() {
     Session session(runtime, 8 << 20);
     // A step whose input has a batch and a producer that waits for room, or has come to its end.
     std::latch cancelled{1};
-    LoneStep lone([&](const Batch& arguments) { cancelled.wait(); return arguments; });
+    LoneStep lone([&](const Batch&) -> Batch {
+      cancelled.wait();
+      throw EngineError(ErrorCode::Cancelled, "the call was cancelled");
+    });
     if (ended) lone.channel->finished = true;
     else lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
     lone.channel->producer_blocked = !ended;
