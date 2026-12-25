@@ -559,6 +559,64 @@ void TasksMoveBetweenThreads() {
   CHECK(quick == kRounds * kTogether * kQuick);
 }
 
+// If the system gives no more threads, tasks stand in line for those that are there.
+void TasksStandInLineWithoutMoreThreads() {
+  auto threads = MakeWaitingThreads(std::chrono::hours(1), 2);
+  for (int round = 0; round < 2; ++round) {
+    ControlledCall first, second;
+    CHECK(threads->Submit([&] { first(); }) && threads->Submit([&] { second(); }));
+    first.entered.wait();
+    second.entered.wait();
+    std::latch ran{10};
+    for (int i = 0; i < 10; ++i) CHECK(threads->Submit([&] { ran.count_down(); }));
+    CHECK(!ran.try_wait());
+    first.release.count_down();
+    ran.wait();
+    second.release.count_down();
+    threads->Drain();
+  }
+  // Many tasks at once meet the limit while the first threads are being made.
+  for (int round = 0; round < 50; ++round) {
+    auto few = MakeWaitingThreads(std::chrono::nanoseconds(round % 2 ? 0 : 1'000'000'000), 3);
+    std::atomic<int> count{0};
+    {
+      std::vector<std::jthread> callers;
+      for (int c = 0; c < 8; ++c)
+        callers.emplace_back([&] { for (int i = 0; i < 20; ++i) CHECK(few->Submit([&] { ++count; })); });
+    }
+    few->Drain();
+    CHECK(count == 160);
+  }
+  // Only without any thread does a task fail.
+  auto none = MakeWaitingThreads(std::chrono::hours(1), 0);
+  bool failed = false;
+  try { (void)none->Submit([] {}); }
+  catch (const std::system_error&) { failed = true; }
+  CHECK(failed);
+  none->Drain();
+}
+
+// The same for queries. Each source and function waits for its turn.
+void QueriesShareTheThreadsThatThereAre() {
+  auto runtime = detail::RuntimeAccess::Make({4, 1, 64 * MiB}, MakeTestExecutor,
+                                             [] { return MakeWaitingThreads(std::chrono::hours(1), 2); });
+  {
+    std::vector<std::jthread> users;
+    std::atomic<int> right{0};
+    for (int u = 0; u < 12; ++u) {
+      users.emplace_back([&] {
+        Session session(runtime, 4 * MiB);
+        Register(session, "acme_same");
+        session.RegisterQuery("s", session.FromSource(kX, [](const ScanRequest&) { return std::make_shared<Source>(Cells{1, 2, 3}, [] {}); }));
+        right += Values(session.Sql("SELECT sum(acme_same(x)) FROM s").Collect()) == Cells{6};
+      });
+    }
+    users.clear();
+    CHECK(right == 12);
+  }
+  CheckIdle(*runtime);
+}
+
 void OneThreadTakesWhatOneCanDo() {
   // After a burst, single tasks go to one thread. The others get none, so they would end after their idle time.
   auto threads = MakeWaitingThreads(std::chrono::hours(1));
@@ -655,6 +713,8 @@ int main(int count, char** names) {
 #endif
       {"tasks", NoTaskWaitsForAnother},
       {"moving", TasksMoveBetweenThreads},
+      {"in line", TasksStandInLineWithoutMoreThreads},
+      {"queries in line", QueriesShareTheThreadsThatThereAre},
       {"one", OneThreadTakesWhatOneCanDo},
       {"idle", IdleThreadsEnd},
 #ifndef _WIN32

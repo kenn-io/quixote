@@ -127,8 +127,11 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
 `src/waiting_threads.cc`:
 
 - **No call waits behind another.** It goes to a thread that has none, or to a new one.
-  If the system gives none, the query fails with `ResourceLimit`. A limit on the number
-  would let one call wait behind another that may never end.
+  The engine sets no limit on the number, because a call could then wait behind another
+  that may never end.
+- **If the system gives no more threads,** for example in a container with a limit, calls
+  do stand in line for the threads that are there. A cancelled query then also waits until
+  its call has had its turn. Only without any thread does a query fail, with `ResourceLimit`.
 - **Which thread.** One that has finished its last call less than 20 µs ago need not go
   to sleep in between, so it comes first. Then comes the one that went to sleep last. If
   all took turns, a burst of 100 calls and then one now and then would keep 100 threads.
@@ -144,8 +147,11 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
 - **Cleanup.** If a cancelled query waited only for its call, that thread destroys the
   sources and functions of the query. Their destructors can wait as well.
 
-A source or a call step makes one call at a time. It has one thread, and for moments
-two, because the next call can begin before the thread of the last one is idle.
+A source or a call step makes one call at a time. It mostly needs one thread, and for
+moments two, because the next call can begin before the thread of the last one sleeps. On
+a busy machine it can be more, up to about 15 in a test. So a `UNION ALL` of 300 sources,
+which are read one after the other, takes two threads, a scan of 1,000 files 16, and 32
+queries with a source each about 35.
 
 ## Optional TBB backend
 

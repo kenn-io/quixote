@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -22,46 +23,52 @@ using Task = std::function<void()>;
 // The best one is a thread that has only just finished, since it need not go to sleep. But on a busy machine it can stand in
 // line for a core for long, so soon after that a sleeping one is better. Of these, the one that went to sleep last comes
 // first. If they took turns, a burst of 100 tasks and then one now and then would keep all 100 awake.
+// Only if the system gives no more threads, a task stands in line until one of those that are there has finished its own.
 class WaitingThreads final : public Executor {
  public:
-  explicit WaitingThreads(std::chrono::nanoseconds idle_time) : idle_time_(idle_time) {}
+  WaitingThreads(std::chrono::nanoseconds idle_time, std::size_t most) : idle_time_(idle_time), most_(most) {}
   ~WaitingThreads() override { Close(); }
 
-  // Throws if the system gives no thread. Not during Close().
+  // Throws if there is no thread and the system gives none. Not during Close().
   bool Submit(Task task) override {
     if (!task) return false;
     {
       std::lock_guard lock(mutex_);
       if (closed_) return false;
       const auto* const last = looking_.first;
-      auto& free = last && std::chrono::steady_clock::now() - last->finished < kJustFinished ? looking_ : idle_;
-      if (auto* const thread = free.first) {
-        free.Remove(*thread);
-        working_.Add(*thread);
-        thread->task.swap(task);
-        given_.Add(*thread);
-        thread->called = true;
-        thread->ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
+      const bool just_finished = last && std::chrono::steady_clock::now() - last->finished < kJustFinished;
+      if (auto* const thread = just_finished ? looking_.first : idle_.first) {
+        Give(*thread, just_finished ? looking_ : idle_, task);
         return true;
       }
     }
     auto thread = std::make_unique<Thread>();
     thread->task.swap(task);
+    bool allowed;
     {
       std::lock_guard lock(mutex_);
       working_.Add(*thread);
+      ++making_;
+      allowed = ++count_ <= most_;
     }
     // Without the lock, because this can take long on a busy machine.
     try {
+      if (!allowed) throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
       thread->worker.emplace([this, &thread = *thread] { Run(thread); });
+    } catch (const std::system_error&) {
+      std::unique_lock lock(mutex_);
+      Forget(*thread);
+      if (!StandInLine(thread, lock)) throw;
+      return true;
     } catch (...) {
       std::lock_guard lock(mutex_);
-      working_.Remove(*thread);
-      if (Settled()) settled_.notify_all();
+      Forget(*thread);
       throw;
     }
     std::lock_guard lock(mutex_);
     thread.release()->has_worker = true;
+    --making_;
+    changed_.notify_all();
     return true;
   }
   std::size_t capacity() const noexcept override { return std::numeric_limits<std::size_t>::max(); }
@@ -71,7 +78,7 @@ class WaitingThreads final : public Executor {
   void Drain() override {
     if (IsWorker()) throw std::logic_error("a waiting thread cannot drain itself");
     std::unique_lock lock(mutex_);
-    settled_.wait(lock, [&] { return Settled(); });
+    changed_.wait(lock, [&] { return Settled(); });
   }
   void Close() override {
     if (IsWorker()) throw std::logic_error("a waiting thread cannot close itself");
@@ -121,19 +128,20 @@ class WaitingThreads final : public Executor {
       }
     }
   };
-  // Threads that hold a task which nobody has taken yet, the oldest first. There are never more of them than threads
-  // that were called and have not looked yet.
-  struct Given {
+  // Threads that hold a task which nobody has taken yet, the oldest first.
+  struct Tasks {
     Thread *first = nullptr, *last = nullptr;
     void Add(Thread& thread) noexcept {
       thread.given_after = nullptr;
       (last ? last->given_after : first) = &thread;
       last = &thread;
     }
-    void TakeFirst(Task& task) noexcept {
-      task.swap(first->task);
+    Thread& TakeFirst(Task& task) noexcept {
+      auto& thread = *first;
+      task.swap(thread.task);
       if (first == last) last = nullptr;
-      first = first->given_after;
+      first = thread.given_after;
+      return thread;
     }
   };
   // The thread-local objects of a thread are destroyed in reverse order. This is the first one, so those of the host are
@@ -144,6 +152,42 @@ class WaitingThreads final : public Executor {
   };
 
   bool Settled() const noexcept { return !working_.first && !looking_.first; }
+
+  // Calls a thread of `free`, which is `looking_` or `idle_`.
+  void Give(Thread& thread, List& free, Task& task) noexcept {
+    free.Remove(thread);
+    working_.Add(thread);
+    thread.task.swap(task);
+    given_.Add(thread);
+    thread.called = true;
+    thread.ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
+  }
+  // One that the system has not given.
+  void Forget(Thread& thread) noexcept {
+    working_.Remove(thread);
+    --count_;
+    --making_;
+    changed_.notify_all();
+  }
+  // Leaves the task of a thread that the system has not given to one that is there. False if there is none.
+  bool StandInLine(std::unique_ptr<Thread>& missing, std::unique_lock<std::mutex>& lock) noexcept {
+    // Each of these looks for tasks when it has finished its own.
+    const auto at_work = [&] {
+      auto* thread = working_.first;
+      while (thread && !thread->has_worker) thread = thread->after;
+      return thread;
+    };
+    // Others can be about to get the first thread. They fail or not in a moment.
+    changed_.wait(lock, [&] { return looking_.first || idle_.first || at_work() || !making_; });
+    if (closed_) return false;
+    if (auto* const thread = looking_.first ? looking_.first : idle_.first) {
+      Give(*thread, looking_.first ? looking_ : idle_, missing->task);
+      return true;
+    }
+    if (!at_work()) return false;
+    line_.Add(*missing.release());
+    return true;
+  }
 
   void Run(Thread& self) noexcept {
     static thread_local const Mark mark{&self};
@@ -163,7 +207,11 @@ class WaitingThreads final : public Executor {
     std::unique_lock lock(mutex_);
     for (bool looked = false;;) {
       if (given_.first) {
-        given_.TakeFirst(task);
+        (void)given_.TakeFirst(task);
+        return true;
+      }
+      if (line_.first) {
+        const std::unique_ptr<Thread> missing(&line_.TakeFirst(task));
         return true;
       }
       if (closed_) return false;
@@ -182,7 +230,7 @@ class WaitingThreads final : public Executor {
       }
       if (!self.called) {
         idle_.Add(self);
-        if (Settled()) settled_.notify_all();
+        if (Settled()) changed_.notify_all();
         if (!self.ready.wait_for(lock, idle_time_, [&] { return self.called || closed_; })) {
           End(self, lock);
           return false;
@@ -197,6 +245,7 @@ class WaitingThreads final : public Executor {
   // thread that ends, or to Close(). If it were joined here, all later threads would pile up behind it.
   void End(Thread& self, std::unique_lock<std::mutex>& lock) noexcept {
     idle_.Remove(self);
+    --count_;
     List gone;
     for (auto* thread = ended_.first; thread;) {
       auto* const next = thread->after;
@@ -213,20 +262,24 @@ class WaitingThreads final : public Executor {
 
   static thread_local const WaitingThreads* current_;
   const std::chrono::nanoseconds idle_time_;
+  const std::size_t most_;
   std::mutex mutex_;
   // Those with a task or called for one, those that have just finished one, those asleep, and those that have ended. The
   // first one is the last that came.
   List working_, looking_, idle_, ended_;
-  Given given_;
+  std::size_t count_ = 0;   // Of all but the last of these.
+  std::size_t making_ = 0;  // Those of `working_` that the system has not given yet.
+  Tasks given_;  // Never more than there are threads that were called and have not looked yet.
+  Tasks line_;   // While there is any, no thread looks or sleeps. These have no worker, and whoever takes the task frees them.
   bool closed_ = false;
-  std::condition_variable settled_;
+  std::condition_variable changed_;
   std::once_flag close_;
 };
 thread_local const WaitingThreads* WaitingThreads::current_ = nullptr;
 }  // namespace
 
-std::unique_ptr<Executor> MakeWaitingThreads(std::chrono::nanoseconds idle_time) {
-  return std::make_unique<WaitingThreads>(idle_time);
+std::unique_ptr<Executor> MakeWaitingThreads(std::chrono::nanoseconds idle_time, std::size_t most) {
+  return std::make_unique<WaitingThreads>(idle_time, most);
 }
 std::unique_ptr<Executor> MakeWaitingThreads() { return MakeWaitingThreads(std::chrono::seconds(2)); }
 }  // namespace quixote::detail
