@@ -76,8 +76,8 @@ struct TableChanges {
 };
 // The table with its changes. Rows that stay keep their order, and new ones come behind them. Batches in which
 // nothing changes are shared, and so are columns that do not change, unless rows of the batch go away. Neighbors that
-// lose rows or have only a few are joined, because each batch costs all later queries. Fails if two changes have the
-// same place.
+// lose rows are joined, and small ones as well, but no more of those than the statement changes. What would keep an
+// allocation alive of which little is in use is copied. Fails if two changes have the same place.
 Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRunner& run);
 
 // --- UPDATE, DELETE and MERGE --------------------------------------------------

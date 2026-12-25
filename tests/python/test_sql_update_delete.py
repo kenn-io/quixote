@@ -181,6 +181,8 @@ def store(session, rows, rows_in_a_batch):
         ({"k": range(400), "v": ["a" * 400] * 400}, 2, "UPDATE t SET v = 'b' WHERE k % 2 = 0", 180_000),
         # Both the values that it has computed and the batches that it makes.
         ({"k": range(512), "v": ["a" * 256] * 512}, 64, "UPDATE t SET v = v || 'b'", 230_000),
+        # The places again: without a condition the changes share them, so they stay while small batches are joined.
+        ({"k": range(2048)}, 32, "UPDATE t SET k = k + 1", 125_000),
     ],
 )
 def test_the_memory_limit_holds_for_all_steps_together(session, rows, rows_in_a_batch, statement, too_little):
@@ -191,17 +193,6 @@ def test_the_memory_limit_holds_for_all_steps_together(session, rows, rows_in_a_
     assert rows_of(session) == before
     session.execute(statement, memory_limit=1 << 20)
     assert rows_of(session) != before
-
-
-# Without a condition, the changes share the places of the rows, which so stay to the end. An import has one large
-# batch, whose new values are in two batches and have to be gathered.
-@pytest.mark.parametrize("threads", ["1", "4"])
-def test_shared_places_count_to_the_end(threads):
-    with adbc.connect(db_kwargs={"quixote.cpu_threads": threads, "quixote.query_memory_limit": "1450000"}) as conn, conn.cursor() as cursor:
-        cursor.adbc_ingest("t", pa.table({"k": pa.array(range(40_000), pa.int64())}), mode="create")
-        with pytest.raises(dbapi.Error, match="memory limit"):
-            cursor.execute("UPDATE t SET k = k + 1")
-        assert table(cursor, "SELECT sum(k) FROM t") == [(40_000 * 39_999 // 2,)]
 
 
 # Texts of 128 KiB that a statement does not change, or that the table already has, take none of it.
@@ -215,12 +206,12 @@ def test_values_that_the_table_has_take_no_memory(session, change):
     assert found == [(511 * 256 + (512 * 512 if change.startswith("k") else 0), 256 if change == "w = v" else 1, 256, 256, 256)]
 
 
-# A table that was filled row by row does not stay that way. Each batch would cost every later query.
+# A table that was filled row by row does not stay that way if a statement changes much of it. Each batch would cost
+# every later query.
 def test_tiny_batches_are_joined(session):
     store(session, {"k": range(6), "v": range(6)}, 1)
-    session.execute("DELETE FROM t WHERE k = 4")
-    session.execute("UPDATE t SET v = -1 WHERE k = 3")
-    assert rows_of(session) == [(0, 0), (1, 1), (2, 2), (3, -1), (5, 5)]
+    session.execute("DELETE FROM t WHERE k % 3 = 1 OR k = 2")
+    assert rows_of(session) == [(0, 0), (3, 3), (5, 5)]
     assert pa.table(session.sql("SELECT * FROM t").collect()).column("k").num_chunks == 1
 
 

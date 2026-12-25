@@ -218,6 +218,8 @@ class Buffer {
   std::size_t size() const noexcept { return length_; }
   // The size of the whole allocation this view keeps alive.
   std::size_t capacity() const noexcept;
+  // The same for all views that share an allocation, null without one.
+  const void* allocation() const noexcept { return owner_.get(); }
   bool ChargedTo(const QueryBudget& budget) const noexcept;
   Buffer Slice(std::size_t offset, std::size_t length) const;
   // Detach a view from a larger allocation before retaining it by visible size.
