@@ -65,6 +65,8 @@ DEFAULT_COOLDOWN_SECONDS = 1800
 # After a noisy run a PR waits this long at most before its next one.
 MAX_COOLDOWN_SECONDS = 7200
 DEFAULT_PRUNE_CLOSED_SECONDS = 7 * 86400
+# Longer than one run with its wait for the machine. Each tick asks again, so this only ends the request of a dead bot.
+GO_FIRST_SECONDS = 5400
 DEFAULT_MAX_INFRA_FAILURES = 3
 
 DEFAULT_TOTAL_REGRESSION_PCT = 3.0
@@ -2881,6 +2883,12 @@ def _mark_comment_outdated(client: GitHubAPI, repo: str, rec: PRRecord) -> None:
     rec.outdated_comment_id = rec.comment_id
 
 
+def _ask_to_go_first(path: Path | None, until: float) -> None:
+    """Tell other benchmarks on the machine to leave it to the waiting PRs until the Unix time `until`."""
+    if path is not None:
+        path.write_text(f"{int(until)}\n", encoding="ascii")
+
+
 def poll_once(
     client: GitHubAPI,
     *,
@@ -2920,6 +2928,7 @@ def poll_once(
     clickbench_memory_limit: str = DEFAULT_CLICKBENCH_MEMORY_LIMIT,
     clickbench_query_memory_limit: str = DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT,
     clickbench_max_spill_bytes: str = DEFAULT_CLICKBENCH_MAX_SPILL_BYTES,
+    go_first_file: Path | None = None,
     now_fn: Any = time.time,
     compare_fn: Any = run_paired_comparison,
     fetch_fn: Any = fetch_pr_commits,
@@ -3063,10 +3072,13 @@ def poll_once(
         )
 
     eligible.sort(key=_eligible_sort_key)
+    if not dry_run:
+        _ask_to_go_first(go_first_file, now + GO_FIRST_SECONDS if eligible else 0)
 
     outcomes: list[dict[str, Any]] = []
     repo_dir = work_dir / "repo"
     runs_completed = 0
+    taken = 0
     redact_paths = [work_dir, data_dir, repo_dir, REPO_ROOT]
     if clickbench_data_dir is not None:
         redact_paths.append(clickbench_data_dir)
@@ -3074,6 +3086,7 @@ def poll_once(
     for pr, rec in eligible:
         if runs_completed >= max_runs:
             break
+        taken += 1
         key = str(pr.number)
         prev_last_attempt_at = rec.last_attempt_at
         try:
@@ -3332,6 +3345,8 @@ def poll_once(
             print(f"PR #{pr.number}: error ({exc}); continuing", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "error", "error": str(exc)})
 
+    if not dry_run:
+        _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS if taken < len(eligible) else 0)
     return outcomes
 
 
@@ -3457,6 +3472,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_poll.add_argument("--max-runs", type=int, default=1, help="Max PRs benchmarked per tick")
     p_poll.add_argument("--dry-run", action="store_true", help="Evaluate PRs without building or commenting")
+    p_poll.add_argument(
+        "--go-first-file",
+        type=Path,
+        default=None,
+        help="While PRs wait, write the Unix time into this file until which other benchmarks on the machine should let them go first",
+    )
     p_poll.add_argument("--github-api-base", default="https://api.github.com")
     p_poll.add_argument("--github-app-id", default=None)
     p_poll.add_argument("--github-app-key", default=None)
@@ -3571,6 +3592,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_runs=args.max_runs,
                 max_other_cpus=None if args.no_noise_limit else args.max_other_cpus,
                 dry_run=args.dry_run,
+                go_first_file=args.go_first_file,
                 build_jobs=args.build_jobs,
                 host_label=args.host_label,
                 total_regression_pct=args.total_regression_pct,
