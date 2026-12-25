@@ -18,7 +18,7 @@ def sales():
         "day": pa.array([None if i % 25 == 24 else i % 25 for i in range(ROWS)], pa.int64()),
         "shop": pa.array([i % 4 for i in range(ROWS)], pa.int64()),
         "price": pa.array(range(ROWS), pa.int64()),
-        "zero": pa.array([0.0 if i % 2 else -0.0 for i in range(ROWS)]),
+        "zero": pa.array([-0.0 if i % 3 else 0.0 for i in range(ROWS)]),
         "text": pa.array(["x" if i % 25 == 7 else "5" for i in range(ROWS)]),
         "tenant": pa.array(["only one"] * ROWS),
     })
@@ -100,7 +100,8 @@ def test_the_scan_leaves_out_row_groups(session, sales, tmp_path):
 def test_a_condition_that_keeps_most_rows_is_not_tested_for_each_of_them(session):
     assert run(session.sql("SELECT * FROM (SELECT tenant, count(*) AS n FROM sales GROUP BY tenant) WHERE tenant = 'only one'"))[1] == [ROWS]
     assert run(session.sql(f"SELECT n FROM ({DAILY}) WHERE day >= 1"))[1] == [ROWS]
-    # A search in a text takes longer than to group it.
+    # A search in a text can take longer than to group it, however few rows it finds.
+    assert run(session.sql("SELECT * FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text LIKE '%x%'")) == ([("x", 8)], [ROWS])
     texts = "SELECT * FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text"
     assert run(session.sql(f"{texts} <> 'none'")) == ([("5", 192), ("x", 8)], [ROWS])
     assert run(session.sql(f"{texts} LIKE '%5%'")) == ([("5", 192)], [ROWS])
@@ -109,7 +110,7 @@ def test_a_condition_that_keeps_most_rows_is_not_tested_for_each_of_them(session
 
 ABOVE = {
     # Without the other groups, these would give other rows.
-    "a_limit_between": (f"SELECT day FROM (SELECT * FROM ({DAILY}) ORDER BY day LIMIT 3) WHERE day >= 2", [(2,)]),
+    "a_limit_between": (f"SELECT day FROM (SELECT * FROM ({DAILY}) ORDER BY day LIMIT 3) WHERE day = 5", []),
     "a_window_between": (f"SELECT place FROM (SELECT day, row_number() OVER (ORDER BY day) AS place FROM ({DAILY})) WHERE day = 5", [(6,)]),
     # A row without a partner is one because of rows that the condition drops.
     "a_full_join": (
@@ -144,7 +145,8 @@ def test_one_group_of_both_zeros_stays_one(session):
 
 def test_a_sum_that_is_too_large_still_fails(session):
     most = decimal.Decimal(10**38 - 1)
-    amounts = pa.table({"day": [1, 1, 2], "price": pa.array([most, most, decimal.Decimal(1)], pa.decimal128(38, 0))})
+    amounts = pa.table({"day": [i % 50 for i in range(ROWS)],
+                        "price": pa.array([most if i % 50 == 1 else decimal.Decimal(1) for i in range(ROWS)], pa.decimal128(38, 0))})
     query = session.from_arrow(amounts).group_by("day").agg(qe.col("price").sum().alias("s"))
     with pytest.raises((ValueError, ArithmeticError), match="overflow"):
         query.filter(qe.col("day") == 2).collect()
