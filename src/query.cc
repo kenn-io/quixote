@@ -108,6 +108,7 @@ class RowLimits {
     uint64_t all_rows, all_texts;
     uint64_t work;     // rows that all tables have, and their texts as so many rows
     uint64_t changes;  // from one arm to the next
+    bool slow_rows;    // a step above a union evaluates a regular expression
   };
   // Nothing where it is not certain. How many rows files, streams, tables of the host and recursions have is
   // not known here, and a function of the host may wait, so that other threads have to go on.
@@ -140,7 +141,7 @@ class RowLimits {
       if (!right) return {};
       out = {Plus(left->rows, right->rows), std::max(left->most, right->most), std::max(left->pieces, right->pieces),
              std::max(left->texts, right->texts), Plus(left->all_rows, right->all_rows), Plus(left->all_texts, right->all_texts),
-             Plus(left->work, right->work), Plus(Plus(left->changes, right->changes), 1)};
+             Plus(left->work, right->work), Plus(Plus(left->changes, right->changes), 1), left->slow_rows || right->slow_rows};
     } else {
       return {};
     }
@@ -151,6 +152,8 @@ class RowLimits {
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->call) return {};
+      const auto any = [](const auto& exprs) { return std::ranges::any_of(exprs, [](const auto& e) { return UsesRegex(*e); }); };
+      if (out.changes) out.slow_rows = out.slow_rows || any(stage->values) || any(stage->predicates) || any(stage->keys);
       sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
@@ -165,6 +168,11 @@ class RowLimits {
   }
 
  private:
+  static bool UsesRegex(const BoundExpr& e) {
+    CheckStack();
+    const auto part = [](const auto& operand) { return operand && UsesRegex(*operand); };
+    return e.regex || part(e.left) || part(e.right) || part(e.otherwise) || std::ranges::any_of(e.fields, part);
+  }
   static void WorkOnAllArms(Limits& in) {
     in.pieces = std::max(in.pieces, Pieces(in.all_rows, kRowsPerContext));
     in.texts = std::max(in.texts, in.all_texts);
@@ -192,7 +200,7 @@ class RowLimits {
     const auto pairs = Times(left.rows, right.rows);
     Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts),
                Plus(left.all_rows, right.all_rows), Plus(left.all_texts, right.all_texts), Plus(left.work, right.work),
-               Plus(left.changes, right.changes)};
+               Plus(left.changes, right.changes), left.slow_rows || right.slow_rows};
     switch (join.type) {
       case JoinType::Inner: case JoinType::Cross: break;
       case JoinType::Left: out.rows = join.asof ? left.rows : std::max(pairs, left.rows); break;
@@ -226,7 +234,8 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
     const bool in_tests = rows_per_context != kRowsPerContext;
     if (!in_tests) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
     const auto busy = std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
-    if (in_tests || !limits->changes) return busy;
+    // A row with a regular expression takes many times as long as others, so there all threads pay.
+    if (in_tests || !limits->changes || limits->slow_rows) return busy;
     // Each change to the next arm wakes all threads. So c threads take work / c + changes * c * kRowsPerWake, in
     // the time for one row. That is least where both parts are equal. With 1,000 arms of 1,000 rows, 32 threads
     // made a sort five times slower than 4.

@@ -1334,6 +1334,10 @@ void QueriesOverFewRowsTakeFewThreads() {
            [](const Query& rows) { return rows.Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}); },
            [&](const Query& rows) { return rows.Except(few); }, [&](const Query& rows) { return join(few, rows); }})
     CHECK(contexts(step(small_arms), up_to_30) == 3 && contexts(step(large_arms), up_to_30) == 14);
+  // A regular expression takes long for each row. In the arms it does not matter, because they are small.
+  const auto matches = [](const Query& rows) { return rows.Select({Col("x").Cast(Type::Utf8).RegexpLike("1+").Alias("m")}); };
+  CHECK(contexts(matches(small_arms), up_to_30) == 30 && contexts(arms(matches(some), 10), up_to_30) == 1);
+  CHECK(contexts(arms(matches(some), 10).Distinct(), up_to_30) == 3);
   // A large table beside them is worth more threads.
   CHECK(contexts(join(small_arms, table(20'000'000)), up_to_30) == 14 && contexts(table(20'000'000).UnionAll(few), up_to_30) == 30);
 

@@ -60,7 +60,10 @@ struct QueryData {
 inline constexpr uint64_t kRowsPerContext = 32768;
 // So many bytes of text are, also in few rows.
 inline constexpr uint64_t kTextPerContext = 64 << 10;
-// Working on so many rows, or on 100 bytes of text for each, takes as long as waking a thread: about 10 microseconds.
+// The change from one arm of a UNION ALL to the next wakes all threads. So many rows take as long as waking one of them,
+// and 100 bytes of text count as a row. Measured on a machine with 64 cores: 1,000 arms took 340 ms with 32 threads, so
+// 10 microseconds for each thread and arm, and a sort or a grouping took about 0.1 microseconds a row. Where waking
+// takes less time this should be smaller, and unions of small tables then get more threads.
 inline constexpr uint64_t kRowsPerWake = 100;
 // How many contexts run a query, unless `options` allow fewer: one for each `kRowsPerContext` rows that a step of it can
 // have at most, but no more than there are pieces of work. Batches with long texts count as well, in joins and unions.
