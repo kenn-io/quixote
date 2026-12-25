@@ -87,6 +87,8 @@ class FooterColumns {
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
   size_t footer_bytes() const { return footer_bytes_; }
+  // Whether the file ends with this footer, byte for byte.
+  bool IsFooterOf(const File&) const;
   const ConstantColumn* Constant(size_t column) const { return constants_.empty() ? nullptr : constants_[column].get(); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
