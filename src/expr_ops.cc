@@ -489,7 +489,9 @@ void NullIfByRow(const BoundExpr& expr, const Vector& left, const Vector& right,
                                                : !SameValue(ReadLane(left, row), a, ReadLane(right, row), b);
     }
     if (valid && !failed) {
-      if (decimal) failed = !ConvertNumeric(ReadLane(left, row), a, expr.type, out.decimals[row]);
+      // A decimal that is larger than its type stays as it is.
+      if (decimal && a == expr.type) out.decimals[row] = ReadLane(left, row);
+      else if (decimal) failed = !ConvertNumeric(ReadLane(left, row), a, expr.type, out.decimals[row]);
       else out.values[row] = static_cast<int64_t>(ReadLane(left, row));
     }
     if (failed) {

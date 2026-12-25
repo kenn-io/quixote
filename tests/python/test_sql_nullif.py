@@ -87,6 +87,9 @@ def test_nullif_with_a_decimal_that_is_larger_than_its_type(session):
     table = pa.table({"a": decimals([100, 7], pa.decimal128(2, 0)), "b": decimals([10**12, 150], pa.decimal128(12, 2))})
     rows = session.sql("SELECT nullif(a, 100) IS NULL AS a, nullif(a, 100.0) IS NULL AS b, nullif(b, 10000000000) IS NULL AS c, nullif(b, 1.5) IS NULL AS d, nullif(a, 7.5) IS NULL AS e FROM u", tables={"u": table})
     assert pa.table(rows.collect()).to_pydict() == {"a": [True, False], "b": [True, False], "c": [True, False], "d": [False, True], "e": [False, False]}
+    # One that is not equal comes back as it was.
+    rows = session.sql("SELECT nullif(a, 1000)::VARCHAR AS a, nullif(a, 7)::VARCHAR AS b, nullif(a, 7.5)::VARCHAR AS c, nullif(b, 20000000000)::VARCHAR AS d FROM u", tables={"u": table})
+    assert pa.table(rows.collect()).to_pydict() == {"a": ["100", "7"], "b": ["100", None], "c": ["100", "7"], "d": ["10000000000.00", "1.50"]}
 
 
 @pytest.mark.parametrize("narrow,wide", [(pa.string(), pa.large_string()), (pa.binary(), pa.large_binary())], ids=["text", "bytes"])
