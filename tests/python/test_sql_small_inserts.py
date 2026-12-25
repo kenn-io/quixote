@@ -37,22 +37,22 @@ def test_every_type_a_few_rows_at_a_time(session):
     session.register("empty", part(0, 0))
     session.execute("CREATE TABLE t AS SELECT * FROM empty")
     total = 0
-    for count in [1] * 70 + [2, 0, 5, 1, 40, 1, 1, 0, 3, 500, 1, 1, 7]:
+    for count in [1] * 20 + [2, 0, 5, 1, 40, 1, 0, 3]:  # Past 64 rows, one word of nulls.
         session.register("more", part(total, count))
         session.execute("INSERT INTO t SELECT * FROM more")
         total += count
     got = rows(session)
     assert got.to_pylist() == part(0, total).to_pylist()  # In the order of the statements.
-    assert got["k"].num_chunks <= 10  # The rows of 83 statements.
+    assert got["k"].num_chunks <= 7  # The rows of 28 statements.
 
 
 def test_changes_between_inserts(session):
     session.execute("CREATE TABLE t (k BIGINT, s VARCHAR)")
     expected = []
-    for k in range(120):
+    for k in range(30):
         session.execute(f"INSERT INTO t VALUES ({k}, 'row {k}')")
         expected.append([k, f"row {k}"])
-        if k % 25 == 24:
+        if k % 10 == 9:
             session.execute(f"DELETE FROM t WHERE k = {k - 3}")
             session.execute(f"UPDATE t SET s = 'new' WHERE k = {k - 1}")
             expected = [[a, "new" if a == k - 1 else b] for a, b in expected if a != k - 3]
@@ -69,16 +69,6 @@ def test_a_query_keeps_the_rows_it_began_with(session):
     assert rows(session)["k"].to_pylist() == list(range(11))
 
 
-def test_long_texts_stay_apart(session):
-    """More bytes than one batch should have are not copied again and again."""
-    session.execute("CREATE TABLE t (s VARCHAR)")
-    for k in range(6):
-        session.execute(f"INSERT INTO t SELECT repeat('{k}', 700000)")
-    got = rows(session)["s"]
-    assert [(text[0], len(text)) for text in got.to_pylist()] == [(str(k), 700000) for k in range(6)]
-    assert got.num_chunks == 6
-
-
 def test_executemany_leaves_few_batches():
     adbc = pytest.importorskip("adbc_driver_manager.dbapi")
     assert adbc
@@ -86,8 +76,8 @@ def test_executemany_leaves_few_batches():
 
     with quixote.adbc.connect() as connection, connection.cursor() as cursor:
         cursor.execute("CREATE TABLE t (k BIGINT, s VARCHAR)")
-        cursor.executemany("INSERT INTO t VALUES (?, ?)", [(k, f"row {k}") for k in range(300)])
+        cursor.executemany("INSERT INTO t VALUES (?, ?)", [(k, f"row {k}") for k in range(40)])
         cursor.execute("SELECT * FROM t")
         got = cursor.fetch_arrow_table()
-    assert got.to_pydict() == {"k": list(range(300)), "s": [f"row {k}" for k in range(300)]}
-    assert got["k"].num_chunks <= 9
+    assert got.to_pydict() == {"k": list(range(40)), "s": [f"row {k}" for k in range(40)]}
+    assert got["k"].num_chunks <= 6

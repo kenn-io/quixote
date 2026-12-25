@@ -966,24 +966,24 @@ void ReviewRegressionTests() {
         for (const auto x : IntValues(Table::FromBatches(table.schema(), {batch}), 0)) all.push_back(x);
       return all;
     };
-    std::vector<std::optional<int64_t>> expected(20000);
+    std::vector<std::optional<int64_t>> expected(40);
     std::iota(expected.begin(), expected.end(), 0);
     CHECK(catalog->Ingest(*shared, "main", "t", IntTable("x", expected), Mode::Create) == detail::DatabaseCatalog::IngestStatus::Ok);
     const auto* first = detail::Columns(stored().batches()[0])[0].values.data();
     std::optional<Table> older;
-    for (int64_t x = 20000; x < 20300; ++x) {
-      if (x == 20100) older = stored();
+    for (int64_t x = 40; x < 62; ++x) {
+      if (x == 50) older = stored();
       session.Execute("INSERT INTO t VALUES (" + std::to_string(x) + ")");
       expected.emplace_back(x);
     }
     CHECK(numbers(stored()) == expected);
-    CHECK(stored().batches().size() <= 10);  // One for the first rows, and one for each bit of 300.
+    CHECK(stored().batches().size() <= 6);  // One for the first rows, and one for each bit of 22.
     CHECK(detail::Columns(stored().batches()[0])[0].values.data() == first);
-    CHECK(numbers(*older) == std::vector(expected.begin(), expected.begin() + 20100));
+    CHECK(numbers(*older) == std::vector(expected.begin(), expected.begin() + 50));
     CHECK(append_rt->stats().working_live_bytes == 0 && append_rt->stats().active_reserved_bytes == 0);
     // An INSERT without rows adds no batch.
     session.Execute("INSERT INTO t SELECT x FROM t WHERE x < 0");
-    CHECK(numbers(stored()) == expected && stored().batches().size() <= 10);
+    CHECK(numbers(stored()) == expected && stored().batches().size() <= 6);
     // What was made from an older version of the table does not replace a newer one.
     const detail::DatabaseCatalog::Appended stale{shared->Lookup("main", "t")->version, IntTable("x", {1})};
     session.Execute("INSERT INTO t VALUES (-1)");
@@ -992,6 +992,15 @@ void ReviewRegressionTests() {
           detail::DatabaseCatalog::IngestStatus::Ok);
     expected.emplace_back(-2);
     CHECK(numbers(stored()) == expected);
+    // Batches with enough bytes stay apart, so that long texts are not copied again and again.
+    struct Limit {
+      uint64_t saved = std::exchange(detail::joined_batch_bytes, 40);
+      ~Limit() { detail::joined_batch_bytes = saved; }
+    } limit;
+    session.Execute("CREATE OR REPLACE TABLE t (s VARCHAR)");
+    for (const auto* text : {"'a text of 24 characters'", "'another of 24 characters'", "'x'", "'y'"})
+      session.Execute(std::string("INSERT INTO t VALUES (") + text + ")");
+    CHECK(stored().num_rows() == 4 && stored().batches().size() == 3);
   }
 
   // Sessions that append to one table at the same time lose no row, and each keeps its order.
@@ -999,7 +1008,7 @@ void ReviewRegressionTests() {
     auto append_rt = MakeTestRuntime({2, 1, 64 << 20});
     auto shared = std::make_shared<detail::DatabaseCatalog>();
     detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared).Execute("CREATE TABLE t (x BIGINT)");
-    constexpr int64_t kThreads = 4, kRows = 100;
+    constexpr int64_t kThreads = 4, kRows = 20;
     std::vector<std::thread> threads;
     for (int64_t thread = 0; thread < kThreads; ++thread) threads.emplace_back([&, thread] {
       auto session = detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared);

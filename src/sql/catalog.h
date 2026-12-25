@@ -44,6 +44,9 @@ struct FileFormatSqlHooks {
       write;
 };
 
+// The most bytes of a batch that joins small ones when rows are appended to a table. Tests lower it on their thread.
+inline thread_local uint64_t joined_batch_bytes = 1 << 20;
+
 struct TableCatalogEntry {
   Table table;
 };

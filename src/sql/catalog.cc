@@ -212,15 +212,16 @@ bool CanAppend(const Schema& table, const Schema& rows) {
 // each doubling, and the table has few batches, which queries read faster. A batch that has enough rows or bytes for
 // one step of a query stays as it is. Nothing if there is nothing to join.
 std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, const Table& table, const Table& added) {
-  constexpr uint64_t kMostRows = 32768, kMostBytes = 1 << 20;
+  constexpr uint64_t kMostRows = 32768;
+  const auto most_bytes = joined_batch_bytes;
   const auto& schema = table.schema();
   uint64_t rows = 0, bytes = 0;
   const auto fits = [&](const Batch& batch) {
     if (batch.num_rows() > kMostRows - rows) return false;
     auto size = bytes;
-    for (size_t c = 0; c < schema.fields.size() && size <= kMostBytes; ++c)
+    for (size_t c = 0; c < schema.fields.size() && size <= most_bytes; ++c)
       size += ColumnRangeBytes(schema.fields[c].type, Columns(batch)[c], 0, batch.num_rows());
-    if (size > kMostBytes) return false;
+    if (size > most_bytes) return false;
     rows += batch.num_rows();
     bytes = size;
     return true;
