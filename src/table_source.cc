@@ -60,7 +60,7 @@ class OpenedSource final : public BatchSource {
       batch = source_->Next();
       if (batch) CheckSchema(schema_, batch->schema());
     } catch (...) {
-      Drop(query);
+      Drop(query, true);
       throw;
     }
     if (!batch) Drop(query);
@@ -135,7 +135,8 @@ class OpenedSource final : public BatchSource {
 
   // Ends the read. The host's destructors run without the lock, the source's
   // before those of the captures of `open`, which it may refer to.
-  void Drop(const QueryState* query) noexcept {
+  // `failed` says that this ends the query too.
+  void Drop(const QueryState* query, bool failed = false) noexcept {
     CancelledTokens to_tell;
     std::shared_ptr<const OpenSource> open;
     std::shared_ptr<BatchSource> source;
@@ -144,7 +145,7 @@ class OpenedSource final : public BatchSource {
       open.swap(open_);
       source.swap(source_);
       // RequestCancel() can still be on its way here, and finds nobody then.
-      if (query && query->IsTerminal()) cancel_.Cancel(to_tell);
+      if (failed || (query && query->IsTerminal())) cancel_.Cancel(to_tell);
       else cancel_.End();
     }
     to_tell.Tell();

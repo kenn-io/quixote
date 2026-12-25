@@ -144,6 +144,34 @@ void AnOpenThatCancelsItselfIsTold() {
   }
 }
 
+// What the host has given the token to goes on otherwise, although the query is over.
+void AFailureOfTheHostIsACancelToo() {
+  for (const std::string sql : kBoth) {
+    for (const bool opening : {true, false}) {
+      Fixture f;
+      std::atomic<int> told{0};
+      CancelCallback callback;
+      const auto open = [&](const CancelToken& token) {
+        callback = token.OnCancel([&] { ++told; });
+        if (opening) throw std::runtime_error("worker went away");
+      };
+      f.source = [&](const CancelToken& token) {
+        open(token);
+        return std::make_shared<Source>([](int) -> std::optional<Batch> { throw std::runtime_error("worker went away"); });
+      };
+      f.function = [&](const CancelToken& token) {
+        open(token);
+        return std::make_shared<Evaluator>([](const Batch&) -> Batch { throw std::runtime_error("worker went away"); });
+      };
+      std::string message;
+      try { f.session.Sql(sql).Collect(); }
+      catch (const std::runtime_error& error) { message = error.what(); }
+      CHECK(message == "worker went away" && told == 1);
+      f.Idle();
+    }
+  }
+}
+
 // Nobody cancels here. The first row is enough for the LIMIT, and by then the host works on the next ones.
 void ALimitIsACancelToo() {
   for (const std::string from : {"host_t", "(SELECT host_f(n) AS n FROM endless)"}) {
@@ -332,6 +360,7 @@ int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"open", ACancelReachesARunningOpen},
       {"itself", AnOpenThatCancelsItselfIsTold},
+      {"own failure", AFailureOfTheHostIsACancelToo},
       {"limit", ALimitIsACancelToo},
       {"failure", AFailureElsewhereReachesARunningOpen},
       {"order", TheTokenComesBeforeRequestCancel},
