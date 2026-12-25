@@ -862,26 +862,29 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
-      FreeSpent();
+      FreeSpent(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
   }
 
   // Dropping the last reference to a batch can call a release function of the application, which can wait for what other
   // contexts do or cancel the query. So a context that is done with one puts it here while it holds mutex_, and lets
-  // go of it later, without the lock and after its wakes.
+  // go of it later without the lock. Before that it wakes the others, which may not know yet that they can go on.
   void Spend(std::optional<Batch>& batch) {
     if (!batch) return;
     spent_.push_back(std::move(*batch));
     batch.reset();
     has_spent_.store(true, std::memory_order_relaxed);
   }
-  void FreeSpent() {
+  void FreeSpent(QueryState& query) {
     if (!has_spent_.load(std::memory_order_relaxed)) return;
     std::vector<Batch> spent;
-    std::lock_guard lock(mutex_);
-    spent.swap(spent_);
-    has_spent_.store(false, std::memory_order_relaxed);
+    {
+      std::lock_guard lock(mutex_);
+      spent.swap(spent_);
+      has_spent_.store(false, std::memory_order_relaxed);
+    }
+    if (std::ranges::any_of(spent, [&](const Batch& batch) { return IsForeign(batch, *budget_); })) query.Wake();
   }
 
   // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
@@ -1097,7 +1100,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       ++active_;
     }
-    FreeSpent();
+    FreeSpent(query);
 
     std::optional<ProfileScope> work_phase;
     if (output_->op && (!scan_ || (spillable && spill_->tails[index].rows)))

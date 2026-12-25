@@ -3457,8 +3457,9 @@ class JoinState {
               else sequence_->matches = false;
             }
             // Rows of the application go after the lock, because their release function can do anything.
-            const bool foreign = std::ranges::any_of(Columns(*batch), [&](const auto& c) { return !c.ChargedTo(*budget_); });
+            const bool foreign = IsForeign(*batch, *budget_);
             store_->Append(foreign ? *batch : std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
+            wake |= foreign;
             if (defer_keys && rows) deferred_keys_ = true;
             appended_rows += rows;
             if (foreign || appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
@@ -3619,6 +3620,7 @@ class JoinState {
             for (auto col : plan_.output_columns) projected.push_back(probe[col]);
             forwarded = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
             taken[forwarded_count] = left.TakeBatch(&wake_producer);
+            wake_producer |= IsForeign(*taken[forwarded_count], *budget_);
           }
           const auto rows = forwarded->num_rows();
           output.PushBatch(std::move(*forwarded));
@@ -3674,6 +3676,7 @@ class JoinState {
         }
         if (local.lane == local.count) {
           probed.swap(local.left);
+          wake |= probed && IsForeign(*probed, *budget_);
           local.tail = false;
           publisher_.Finish(local.ordinal, ordered);
           if (ordered) wake |= publisher_.Publish(output);

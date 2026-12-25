@@ -64,11 +64,9 @@ const std::vector<std::string> kStatements{
     "SELECT i FROM t WHERE k > 30",
     "SELECT count(*) AS n, sum(k) AS s FROM t",
     "SELECT k, sum(i) AS s FROM t GROUP BY k",
-    "SELECT k FROM t GROUP BY k LIMIT 3",
     "SELECT DISTINCT k FROM t",
-    "SELECT i FROM t LIMIT 5",
-    "SELECT i + 1 AS x FROM t LIMIT 750",
-    "SELECT i + 1 AS x FROM t LIMIT 10 OFFSET 700",
+    "SELECT i + 1 AS x FROM t LIMIT 1550",
+    "SELECT i + 1 AS x FROM t LIMIT 10 OFFSET 1500",
     "SELECT i, k FROM t ORDER BY k, i",
     "SELECT i, k FROM t ORDER BY i DESC LIMIT 3",
     "SELECT i, sum(k) OVER (ORDER BY i ROWS 2 PRECEDING) AS s FROM t",
@@ -77,7 +75,6 @@ const std::vector<std::string> kStatements{
     "SELECT t.i, u.i AS j FROM u JOIN t USING (k) WHERE u.i < 10",
     "SELECT t.i, u.i AS j FROM t LEFT JOIN (SELECT i, k FROM u WHERE i < 5) AS u USING (k)",
     "SELECT t.i, u.i AS j FROM t FULL JOIN (SELECT i, k + 5 AS k FROM u WHERE i < 10) AS u USING (k)",
-    "SELECT t.i, u.i AS j FROM t JOIN (SELECT * FROM u LIMIT 3) AS u ON t.i < u.i",
     "SELECT i FROM t WHERE k IN (SELECT k FROM u)",
     "SELECT count(*) AS n FROM t WHERE k IN (SELECT k FROM u)",
     "SELECT i FROM t WHERE k NOT IN (SELECT k FROM u WHERE k > 5)",
@@ -90,7 +87,15 @@ const std::vector<std::string> kStatements{
     "SELECT i FROM t EXCEPT ALL SELECT i FROM u",
     "WITH c AS (SELECT i, k FROM t) SELECT count(*) AS n FROM c AS a JOIN c AS b USING (i)",
     "WITH c AS (SELECT i, k FROM t) SELECT i FROM c UNION ALL SELECT k FROM c",
-    "WITH c AS (SELECT i, k FROM t) (SELECT i FROM c LIMIT 5) UNION ALL (SELECT k FROM c LIMIT 1200)",
+    "WITH c AS (SELECT i, k FROM t) (SELECT i FROM c LIMIT 5) UNION ALL (SELECT k FROM c LIMIT 1550)",
+};
+
+// The first batches are enough for a limit in these. Nobody asks for a later one.
+const std::vector<std::string> kShortStatements{
+    "SELECT i FROM t LIMIT 5",
+    "SELECT k FROM t GROUP BY k LIMIT 3",
+    "SELECT t.i, u.i AS j FROM t JOIN (SELECT * FROM u LIMIT 3) AS u ON t.i < u.i",
+    "WITH c AS (SELECT i, k FROM t) SELECT i FROM c LIMIT 5",
 };
 
 uint64_t Rows(Session& session, const std::string& statement) {
@@ -100,15 +105,17 @@ uint64_t Rows(Session& session, const std::string& statement) {
   return rows;
 }
 
-// The release function of the first batch waits until the source has been asked for a later one, or for none any more.
-// Not on the thread that takes the results: the query cannot go on without it.
+// The release function of a batch waits until the source has been asked for a later one, or for none any more. This is
+// so much later that all steps have to go on for it. The batch is not one of the first: only one context can start the
+// build of a join, and it could be the one that waits. It does not wait on the thread that takes the results either,
+// because the query cannot go on without it.
 void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement, const std::string& waiting) {
   Session session(runtime, 32 << 20);
   std::latch asked(1);
   std::atomic<bool> done = false;
   const auto source = std::make_shared<ForeignRows>(
-      [&, caller = std::this_thread::get_id()](int batch) { if (!batch && std::this_thread::get_id() != caller) asked.wait(); },
-      [&](int batch) { if (batch >= 7 && !done.exchange(true)) asked.count_down(); });
+      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) asked.wait(); },
+      [&](int batch) { if (batch >= 12 && !done.exchange(true)) asked.count_down(); });
   for (const std::string name : {"t", "u"}) session.RegisterQuery(name, session.FromSource(name == waiting ? source : std::make_shared<ForeignRows>()));
   Rows(session, statement);
 }
@@ -131,8 +138,11 @@ int main(int argc, char** argv) {
     if (argc > 2) std::cerr << statement << "\n";
     Waits(runtime, statement, "t");
     if (statement.find(" u") != std::string::npos) Waits(runtime, statement, "u");
-    for (const int at : {0, 3, kBatches - 1}) Cancels(runtime, statement, at);
   }
+  for (const auto* statements : {&kStatements, &kShortStatements})
+    for (const auto& statement : *statements)
+      if (only.empty() || only == statement)
+        for (const int at : {0, 3, kBatches - 1}) Cancels(runtime, statement, at);
   const auto stats = runtime->stats();
   CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
 }
