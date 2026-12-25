@@ -230,6 +230,20 @@ def test_a_program_that_starts_late_in_a_run_is_noticed():
     assert cpus.busiest_stretch({"turns": [{"wall_s": 20.0, "other_cpu_s": 30.0}], "queries": []}) == 1.5
 
 
+def test_the_load_of_others_on_macos_comes_from_their_processes(tmp_path: Path, monkeypatch):
+    me = os.getpid()
+    listed = iter([
+        f"1 0 10:00.00\n{me} 1 1:00.00\n70 {me} 0:05.00\n71 70 0:01.00\n80 1 1:02:03.50\n81 1 0:09.00\n",
+        # Ours worked on, 80 used 2.5 s, 81 ended, and 82 is new.
+        f"1 0 10:00.00\n{me} 1 1:30.00\n70 {me} 0:25.00\n71 70 0:11.00\n80 1 1:02:06.00\n82 1 0:00.40\n"])
+    monkeypatch.setattr(cpus.sys, "platform", "darwin")
+    monkeypatch.setattr(cpus.subprocess, "run", lambda *args, **kwargs: argparse.Namespace(stdout=next(listed)))
+    monkeypatch.setattr(cpus, "socket_cpus", lambda pinned: [])
+    with (tmp_path / "lock").open("a") as file, cpus.Turns(file).query(last=True) as usage:
+        pass
+    assert usage["other_cpu_s"] == 2.9
+
+
 def test_a_burst_beside_a_single_query_is_noticed():
     from benchmarks.tpch import suite
 
