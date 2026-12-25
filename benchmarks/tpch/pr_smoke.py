@@ -2938,6 +2938,8 @@ def poll_once(
     state = PollerState.load(state_path)
     now = float(now_fn())
     if state.rate_limit_until is not None and now < state.rate_limit_until:
+        if not dry_run:
+            _ask_to_go_first(go_first_file, 0)
         print(f"rate limited until {int(state.rate_limit_until)}; skipping tick", flush=True)
         return []
 
@@ -3072,8 +3074,6 @@ def poll_once(
         )
 
     eligible.sort(key=_eligible_sort_key)
-    if not dry_run:
-        _ask_to_go_first(go_first_file, now + GO_FIRST_SECONDS if eligible else 0)
 
     outcomes: list[dict[str, Any]] = []
     repo_dir = work_dir / "repo"
@@ -3086,6 +3086,8 @@ def poll_once(
     for pr, rec in eligible:
         if runs_completed >= max_runs:
             break
+        if not dry_run:
+            _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS)
         taken += 1
         key = str(pr.number)
         prev_last_attempt_at = rec.last_attempt_at
@@ -3227,6 +3229,7 @@ def poll_once(
                 state.save(state_path)
                 print(f"PR #{pr.number} ({pr.head_sha[:8]}): deferred (host busy)", flush=True)
                 outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_busy"})
+                taken -= 1  # It can run in the next tick.
                 break
 
             # Count every completed comparison toward max_runs before publication so
@@ -3346,7 +3349,9 @@ def poll_once(
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "error", "error": str(exc)})
 
     if not dry_run:
-        _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS if taken < len(eligible) else 0)
+        # While GitHub does not answer, no PR can run.
+        still_waits = taken < len(eligible) and state.rate_limit_until is None
+        _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS if still_waits else 0)
     return outcomes
 
 
