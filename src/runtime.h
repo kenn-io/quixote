@@ -62,6 +62,8 @@ class QueryState {
   // context on this thread is over.
   bool ShouldYield() const;
   void RestrictWorkingMemory(uint64_t additional_bytes);
+  // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
+  // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
   // Runs code of the host, which can wait forever: the next read of a source, a call of a function. Only for a
