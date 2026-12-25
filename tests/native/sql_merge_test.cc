@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MIT
+// How MERGE makes the new version of a table: which storage it shares, and what is left of one that ends early.
+#include <algorithm>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <random>
+
+#include "array_fixture.h"
+#include "quixote/error.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+#include "sql/rewrite.h"
+
+using namespace quixote;
+using sql::ApplyChanges;
+
+namespace {
+using Row = std::vector<Cell>;
+
+const Schema kSchema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}, {"w", Type::Int64, true, {}}}, {}};
+
+Batch BatchOf(const Schema& schema, const std::vector<Row>& rows, size_t offset = 0) {
+  std::vector<std::vector<Cell>> columns(schema.fields.size());
+  for (const auto& row : rows)
+    for (size_t c = 0; c < columns.size(); ++c) columns[c].push_back(row[c]);
+  return FixtureBatch(schema, columns, offset);
+}
+
+std::vector<Row> RowsOf(const Table& table) {
+  std::vector<Row> rows(table.num_rows());
+  for (size_t c = 0; c < table.schema().fields.size(); ++c) {
+    const auto values = Values(table, c);
+    for (size_t r = 0; r < rows.size(); ++r) rows[r].push_back(values[r]);
+  }
+  return rows;
+}
+
+const std::byte* Storage(const Batch& batch, size_t column) {
+  const auto& c = detail::Columns(batch)[column];
+  return c.values.data() + c.offset * 8;
+}
+
+sql::StatementRunner OnThisThread() {
+  return {{}, [](size_t count, const sql::StatementRunner::MakeBatch& make) {
+    const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+    std::vector<Batch> out;
+    for (size_t i = 0; i < count; ++i) {
+      out.push_back(make(budget, i));
+      detail::ExportBatch(out.back());
+    }
+    return out;
+  }};
+}
+
+// Random tables of several batches, in pieces of four rows, against what the changes mean row by row.
+void RandomChanges() {
+  sql::rewrite_piece_rows = 4;
+  std::mt19937 random(625);
+  const auto below = [&](size_t n) { return static_cast<size_t>(random() % n); };
+  const auto cell = [&] { return below(4) ? Cell(static_cast<int64_t>(below(100))) : Cell(); };
+  size_t whole = 0, columns_shared = 0, gone = 0;
+  for (int round = 0; round < 2000; ++round) {
+    std::vector<Batch> batches;
+    std::vector<Row> old;
+    for (size_t b = below(5); b-- > 0;) {
+      std::vector<Row> rows(below(12));
+      for (auto& row : rows) row = {static_cast<int64_t>(below(100)), cell(), cell()};
+      batches.push_back(BatchOf(kSchema, rows, below(9)));
+      old.insert(old.end(), rows.begin(), rows.end());
+    }
+    const auto table = Table::FromBatches(kSchema, batches);
+
+    const bool adds = below(2);
+    sql::TableChanges changes{table, {}, {below(2) == 1, below(2) == 1, below(2) == 1}};
+    Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+    for (size_t c = 0; c < 3; ++c) {
+      if (!adds && !changes.updated[c]) continue;
+      changes.columns.push_back(c);
+      schema.fields.push_back({"c" + std::to_string(c), Type::Int64, true, {}});
+    }
+    const auto often = 1 + below(12);
+    std::vector<Row> rows, kept, added;
+    std::vector<bool> touched(old.size());
+    for (size_t place = 0; place < old.size(); ++place) {
+      auto now = old[place];
+      if (below(often) == 0) {
+        touched[place] = true;
+        const bool removed = below(3) == 0;
+        Row change{static_cast<int64_t>(place), removed};
+        for (const auto c : changes.columns) {
+          change.push_back(removed ? Cell() : c == 0 ? Cell(static_cast<int64_t>(below(100))) : cell());
+          if (!removed && changes.updated[c]) now[c] = change.back();
+        }
+        rows.push_back(change);
+        if (removed) continue;
+      }
+      kept.push_back(now);
+    }
+    for (size_t n = adds ? below(6) : 0; n-- > 0;) {
+      Row row{static_cast<int64_t>(below(100)), cell(), cell()}, change{Cell(), 0};
+      change.insert(change.end(), row.begin(), row.end());
+      rows.push_back(change);
+      added.push_back(row);
+    }
+    std::vector<Batch> parts;
+    for (size_t at = 0; at < rows.size();) {
+      const auto end = std::min(rows.size(), at + below(7));
+      parts.push_back(BatchOf(schema, {rows.begin() + static_cast<std::ptrdiff_t>(at), rows.begin() + static_cast<std::ptrdiff_t>(end)}, below(9)));
+      at = end;
+    }
+    changes.rows = Table::FromBatches(schema, parts);
+
+    const auto next = ApplyChanges(table, changes, OnThisThread());
+    kept.insert(kept.end(), added.begin(), added.end());
+    CHECK(next.schema() == kSchema);
+    CHECK(RowsOf(next) == kept);
+
+    // Where a batch has no change, the new version has the same one.
+    std::map<const std::byte*, const Batch*> now;
+    for (const auto& batch : next.batches()) now.emplace(Storage(batch, 0), &batch);
+    size_t place = 0;
+    for (const auto& batch : batches) {
+      const auto begin = touched.begin() + static_cast<std::ptrdiff_t>(place), end = begin + static_cast<std::ptrdiff_t>(batch.num_rows());
+      place += batch.num_rows();
+      if (!batch.num_rows()) continue;
+      if (std::find(begin, end, true) == end) {
+        const auto same = now.find(Storage(batch, 0));
+        CHECK(same != now.end() && same->second->num_rows() == batch.num_rows());
+        for (size_t c = 0; c < 3; ++c) CHECK(Storage(*same->second, c) == Storage(batch, c));
+        ++whole;
+      }
+    }
+    const bool removes = std::ranges::any_of(rows, [](const Row& row) { return row[1] == 1; });
+    if (!removes && !old.empty() && !changes.updated[0]) {
+      CHECK(!batches.front().num_rows() || now.contains(Storage(batches.front(), 0)));
+      ++columns_shared;
+    }
+    gone += removes;
+  }
+  CHECK(whole > 100 && columns_shared > 100 && gone > 100);  // each of these cases came up
+  sql::rewrite_piece_rows = 65536;
+}
+
+void ChangesThatDoNotFit() {
+  sql::TableChanges changes{Table::FromBatches(kSchema, {BatchOf(kSchema, {{1, 1, 1}, {2, 2, 2}})}), {0, 1, 2}, {true, true, true}};
+  const auto table = changes.rows;
+  const Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}, {"a", Type::Int64, true, {}},
+                       {"b", Type::Int64, true, {}}, {"c", Type::Int64, true, {}}}, {}};
+  const auto fails = [&](std::vector<Row> rows, ErrorCode code) {
+    changes.rows = Table::FromBatches(schema, {BatchOf(schema, rows)});
+    try {
+      (void)ApplyChanges(table, changes, OnThisThread());
+    } catch (const EngineError& error) {
+      return error.code() == code;
+    }
+    return false;
+  };
+  CHECK(fails({{0, 0, 1, 1, 1}, {0, 1, {}, {}, {}}}, ErrorCode::Invalid));  // twice the same row
+  CHECK(fails({{1, 0, {}, 1, 1}}, ErrorCode::Invalid));                     // `k` cannot be null
+  CHECK(fails({{{}, 0, {}, 1, 1}}, ErrorCode::Invalid));
+  CHECK(fails({{2, 0, 1, 1, 1}}, ErrorCode::Internal));                     // no such row
+}
+
+// --- Whole statements ------------------------------------------------------------
+
+Table Stored(const Session& session) {
+  const auto entry = detail::CatalogAccess::Get(session)->database->Lookup("main", "t");
+  return std::get<detail::TableCatalogEntry>(entry->payload).table;
+}
+
+void Store(Session& session, const Table& table) {
+  const auto cat = detail::CatalogAccess::Get(session);
+  using Mode = detail::DatabaseCatalog::IngestMode;
+  CHECK(cat->Ingest(*cat->database, "main", "t", table, Mode::Replace) == detail::DatabaseCatalog::IngestStatus::Ok);
+}
+
+Table Numbers(int64_t rows, int64_t in_a_batch) {
+  std::vector<Batch> batches;
+  for (int64_t at = 0; at < rows; at += in_a_batch) {
+    std::vector<Row> some;
+    for (int64_t k = at; k < std::min(rows, at + in_a_batch); ++k) some.push_back({k, 10 * k, k % 7});
+    batches.push_back(BatchOf(kSchema, some));
+  }
+  return Table::FromBatches(kSchema, batches);
+}
+
+void StatementsShareStorage() {
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1});
+  Session session(runtime);
+  Store(session, Numbers(12, 4));
+  const auto before = Stored(session);
+  const auto affected = [&](const std::string& text) { return session.Execute(text).rows_affected; };
+  CHECK(affected("MERGE INTO t USING (VALUES (2), (20)) s(k) ON t.k = s.k WHEN NOT MATCHED THEN INSERT VALUES (s.k, 0, 0)") == 1);
+  const auto longer = Stored(session);
+  CHECK(longer.num_rows() == 13);
+  for (size_t b = 0; b < 3; ++b)
+    for (size_t c = 0; c < 3; ++c) CHECK(Storage(longer.batches()[b], c) == Storage(before.batches()[b], c));
+
+  CHECK(affected("MERGE INTO t USING (VALUES (5)) s(k) ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = -1") == 1);
+  const auto changed = Stored(session);
+  CHECK(RowsOf(changed)[5] == (Row{5, -1, 5}));
+  for (size_t b = 0; b < 3; ++b)
+    for (size_t c = 0; c < 3; ++c)
+      CHECK((Storage(changed.batches()[b], c) == Storage(before.batches()[b], c)) == (b != 1 || c != 1));
+  // Readers of the old version still have it.
+  CHECK(RowsOf(before)[5] == (Row{5, 50, 5}));
+}
+
+// Gives nothing until it is cancelled.
+struct Blocked final : BatchSource {
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    std::unique_lock lock(mutex);
+    entered = true;
+    changed.notify_all();
+    changed.wait(lock, [&] { return cancelled; });
+    return std::nullopt;
+  }
+  void RequestCancel() noexcept override {
+    std::lock_guard lock(mutex);
+    cancelled = true;
+    changed.notify_all();
+  }
+  const Schema schema_{{{"k", Type::Int64, false, {}}}, {}};
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool entered = false, cancelled = false;
+};
+
+void AnEarlyEndChangesNothing() {
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1});
+  Session session(runtime);
+  Store(session, Numbers(4000, 1000));
+  const auto version = [&] { return detail::CatalogAccess::Get(session)->database->Lookup("main", "t")->version; };
+  const auto before = version();
+  const auto code = [&](const auto& run) {
+    try {
+      run();
+    } catch (const EngineError& error) {
+      return error.code();
+    }
+    return ErrorCode::Internal;
+  };
+
+  const auto source = std::make_shared<Blocked>();
+  session.RegisterQuery("blocked", session.FromSource(source));
+  const auto merge = sql::ParseStatement("MERGE INTO t USING blocked s ON t.k = s.k WHEN MATCHED THEN DELETE");
+  CHECK(code([&] {
+    // The statement asks again and again whether it is cancelled. It is, once it reads its source.
+    std::thread cancel([&] {
+      std::unique_lock lock(source->mutex);
+      source->changed.wait(lock, [&] { return source->entered; });
+      lock.unlock();
+      session.Cancel();
+    });
+    struct Join {
+      std::thread& thread;
+      ~Join() { thread.join(); }
+    } const join{cancel};
+    (void)sql::ExecuteStatement(session, merge, {}, {}, {}, [] { return false; });
+  }) == ErrorCode::Cancelled);
+  CHECK(version() == before);
+
+  // Each step of the statement fails for want of memory at some limit, and with enough of it none does.
+  const std::string statement = "MERGE INTO t USING (SELECT k + 2000 AS k FROM t) s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = 0, w = NULL "
+                                "WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 1)";
+  size_t failures = 0;
+  for (uint64_t limit = 4096; version() == before; limit += limit / 4) {
+    CHECK(limit < uint64_t{1} << 30);
+    ExecutionOptions options;
+    options.memory_limit = limit;
+    const auto result = code([&] {
+      CHECK(session.Execute(statement, {}, options).rows_affected == 4000);
+    });
+    if (version() != before) break;
+    CHECK(result == ErrorCode::ResourceLimit);
+    ++failures;
+  }
+  CHECK(failures > 3);
+  CHECK(Stored(session).num_rows() == 6000);
+}
+}  // namespace
+
+int main() {
+  RandomChanges();
+  ChangesThatDoNotFit();
+  StatementsShareStorage();
+  AnEarlyEndChangesNothing();
+}

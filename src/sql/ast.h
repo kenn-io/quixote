@@ -320,6 +320,31 @@ struct InsertAst {
   std::shared_ptr<QueryAst> query;
 };
 
+// One WHEN clause of MERGE.
+struct MergeClauseAst {
+  // The rows of the source that match one of the target, those that match none, and the rows of the target
+  // that no row of the source matches.
+  enum class Rows : uint8_t { Matched, NotMatched, NotMatchedBySource };
+  enum class Action : uint8_t { Nothing, Update, Delete, Insert };
+  Position pos{};
+  Rows rows = Rows::Matched;
+  std::optional<ExprAst> condition;
+  Action action = Action::Nothing;
+  std::vector<std::pair<std::string, ExprAst>> assignments;  // of UPDATE
+  std::vector<std::string> columns;                          // of INSERT; empty: every column, in order
+  std::vector<ExprAst> values;
+};
+
+// MERGE INTO name [[AS] alias] USING source ON condition WHEN ... THEN ...
+struct MergeAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::string alias;  // the name, if the statement gives no other
+  detail::TreePtr<TableRefAst> source;
+  ExprAst on;
+  std::vector<MergeClauseAst> clauses;
+};
+
 struct DropTableAst {
   Position pos{};
   bool if_exists = false;
@@ -365,7 +390,8 @@ using StatementBody = std::variant<
     DescribeAst,
     InsertAst,
     DeleteAst,
-    UpdateAst>;
+    UpdateAst,
+    MergeAst>;
 
 struct StatementAst {
   StatementBody body;
