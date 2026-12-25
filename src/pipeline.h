@@ -170,9 +170,10 @@ ReadAheadLimits& ReadAheadSettings();
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 
-// Per execution. The output mutex guards publication and the readers.
 // For tests. If set, this counts how often a thread that searches for work comes to a closed arm of a union.
 inline std::atomic<std::atomic<uint64_t>*> count_closed_arms{nullptr};
+
+// Per execution. The output mutex guards publication and the readers.
 struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
