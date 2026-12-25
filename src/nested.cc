@@ -497,6 +497,141 @@ Vector ListLengths(const Vector& lists, uint64_t count, Selection selection, Ker
   result.validity = out.validity.data();
   return result;
 }
+
+// Calls `fn` for each row, or each selected one.
+template <class Fn>
+void ForRows(uint64_t count, const Selection& selection, const Fn& fn) {
+  if (selection) for (const uint64_t row : *selection) fn(row);
+  else for (uint64_t row = 0; row < count; ++row) fn(row);
+}
+
+// Stores in `out` which rows hold `valid`, and returns the bitmap, or null if all do.
+template <class Fn>
+const uint8_t* StoreValid(uint64_t count, const Selection& selection, std::pmr::vector<uint8_t>& out, const Fn& valid) {
+  bool all = true;
+  if (selection) {
+    out.assign((count + 7) / 8, 0);
+    for (const uint64_t row : *selection) {
+      const bool is = valid(row);
+      all &= is;
+      out[row / 8] |= static_cast<uint8_t>(is << row % 8);
+    }
+  } else {
+    out.resize((count + 7) / 8);
+    for (uint64_t row = 0; row < count; row += 8) {
+      const auto rows = std::min<uint64_t>(8, count - row);
+      unsigned byte = 0;
+      for (unsigned bit = 0; bit < rows; ++bit) byte |= unsigned{valid(row + bit)} << bit;
+      out[row / 8] = static_cast<uint8_t>(byte);
+      all &= byte == (1u << rows) - 1;
+    }
+  }
+  return all ? nullptr : out.data();
+}
+
+// Other nested vectors are rows of a column, encoded, or parts of other vectors.
+bool IsNestedColumn(const Vector& v) { return v.nested_column && !v.nested_rows && !v.packed_fields && !v.errors; }
+
+// The value at(row) of `column` for each row.
+template <class At>
+Vector TakeValues(const Type& type, const Column& column, uint64_t count, const Selection& selection,
+                  KernelScratch::Slot& out, NestedScratch& nested, const At& at) {
+  const auto values = ColumnVector(type, column);
+  Vector result{.kind = type == Type::UInt64 ? Vector::UInt64 : Vector::Integers};
+  if (type.is_nested()) {
+    nested.rows.resize(count);
+    ForRows(count, selection, [&](uint64_t row) { nested.rows[row] = {&column, at(row)}; });
+    result = {.nested_rows = nested.rows.data()};
+  } else if (type.has_byte_offsets()) {
+    out.strings.resize(count);
+    const auto* bytes = reinterpret_cast<const char*>(column.values.data());
+    ForRows(count, selection, [&](uint64_t row) {
+      const auto i = column.offset + at(row);
+      const auto first = StringOffset(column, i);
+      out.strings[row] = {bytes + first, static_cast<size_t>(StringOffset(column, i + 1) - first)};
+    });
+    result = {.strings = out.strings.data()};
+  } else if (type.id() == TypeId::Decimal128) {
+    out.decimals.resize(count);
+    ForRows(count, selection, [&](uint64_t row) { out.decimals[row] = ReadLane(values, at(row)); });
+    result.kind = Vector::Decimal128;
+    result.values = reinterpret_cast<const std::byte*>(out.decimals.data());
+  } else {
+    out.values.resize(count);
+    VisitTypedValues(type, values, [&](const auto& value) {
+      ForRows(count, selection, [&](uint64_t row) { out.values[row] = static_cast<int64_t>(value(at(row))); });
+    });
+    result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  }
+  return result;
+}
+
+// A field of a column of structs. Its values lie in a column already. Only nulls of the struct can need a new bitmap.
+Vector FieldOfColumn(const BoundExpr& expr, const Vector& structs, uint64_t count, const Selection& selection,
+                     KernelScratch::Slot& out, NestedScratch& nested) {
+  const auto& column = structs.nested_column->children->columns[expr.column];
+  // A row of the struct has the same number in each field.
+  auto field = ColumnVector(expr.type, column, structs.offset);
+  if (!structs.validity) return field;
+  // A reader of texts looks at the nulls of the column itself.
+  if (!field.validity && field.offset == structs.offset && !expr.type.has_byte_offsets()) {
+    field.validity = structs.validity;
+    return field;
+  }
+  const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, row); });
+  auto result = TakeValues(expr.type, column, count, selection, out, nested, [first = structs.offset](uint64_t row) { return first + row; });
+  result.validity = validity;
+  return result;
+}
+
+// The same for structs that are rows of one column, as the elements of lists are. Nothing if they are not.
+std::optional<Vector> FieldOfRows(const BoundExpr& expr, const Vector& structs, uint64_t count, const Selection& selection,
+                                  KernelScratch::Slot& out, NestedScratch& nested) {
+  const Column* source = nullptr;
+  bool one = true;
+  ForRows(count, selection, [&](uint64_t row) {
+    if (!IsValid(structs, row)) return;
+    const auto* column = structs.nested_rows[row].column;
+    if (!source) source = column;
+    one &= column && column == source;
+  });
+  if (!source || !one) return {};
+  const auto& column = source->children->columns[expr.column];
+  const auto field = ColumnVector(expr.type, column);
+  const auto at = [&](uint64_t row) { return IsValid(structs, row) ? source->offset + structs.nested_rows[row].row : 0; };
+  const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, at(row)); });
+  auto result = TakeValues(expr.type, column, count, selection, out, nested, at);
+  result.validity = validity;
+  return result;
+}
+
+// An element of each list in a column. A negative index counts from the end.
+Vector ElementOfColumn(const BoundExpr& expr, const Vector& lists, uint64_t count, const Selection& selection,
+                       KernelScratch::Slot& out, NestedScratch& nested) {
+  const auto& column = lists.nested_column->children->columns.front();
+  // First the place of each element, or -1 for none. The values can then take its room.
+  out.values.resize(count);
+  auto* const places = out.values.data();
+  const auto place = [&]<class Offset>() {
+    const auto* ends = lists.nested_column->offsets.data();
+    ForRows(count, selection, [&, wanted = static_cast<uint64_t>(expr.value)](uint64_t row) {
+      const auto first = LoadOffset<Offset>(ends, lists.offset + row), last = LoadOffset<Offset>(ends, lists.offset + row + 1);
+      const auto size = static_cast<uint64_t>(last - first), i = expr.value < 0 ? size + wanted : wanted;
+      places[row] = i < size ? static_cast<int64_t>(first + i) : -1;
+    });
+  };
+  if (lists.nested_column->offset_width == 8) place.template operator()<int64_t>();
+  else place.template operator()<int32_t>();
+  const auto items = ColumnVector(expr.type, column);
+  const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) {
+    return places[row] >= 0 && IsValid(lists, row) && IsValid(items, static_cast<uint64_t>(places[row]));
+  });
+  // A row without an element reads the first one of all lists, which is not looked at.
+  auto result = TakeValues(expr.type, column, count, selection, out, nested,
+                           [&](uint64_t row) { return static_cast<uint64_t>(std::max<int64_t>(places[row], 0)); });
+  result.validity = validity;
+  return result;
+}
 }  // namespace
 
 Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
@@ -588,9 +723,14 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   const auto b = expr.right ? operand(*expr.right) : Vector{};
   const auto c = expr.otherwise ? operand(*expr.otherwise) : Vector{};
   auto& out = scratch.slots[slot];
-  // Other lists are rows of another vector, encoded, or a view of a map.
-  if (expr.op == Op::ListLength && a.nested_column && !a.nested_rows && !a.packed_fields && !a.errors)
+  if (expr.op == Op::ListLength && IsNestedColumn(a))
     return ListLengths(a, count, selection, out);
+  if (expr.op == Op::StructField && IsNestedColumn(a)) return FieldOfColumn(expr, a, count, selection, out, nested);
+  if (expr.op == Op::StructField && a.nested_rows && !a.errors) {
+    if (auto field = FieldOfRows(expr, a, count, selection, out, nested)) return *field;
+  }
+  if (expr.op == Op::ListElement && IsNestedColumn(a) && a.nested_column->children->length)
+    return ElementOfColumn(expr, a, count, selection, out, nested);
   out.validity.assign((count + 7) / 8, 0);
   out.errors.assign((count + 7) / 8, 0);
   result.validity = out.validity.data();
