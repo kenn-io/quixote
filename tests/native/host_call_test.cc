@@ -248,6 +248,36 @@ void AQueryEndsWhileTheThreadStarts() {
   }
 }
 
+// A query publishes its result, such as a file, after all of its other work. A call counts from the moment that somebody
+// asks for its thread. Nothing else runs when it ends, so its thread has to see that the last step is due.
+void AResultWaitsForTheCall() {
+  auto runtime = Observed::Make({1, 1, MiB});
+  Session session(runtime, 4096), other(runtime, 256 << 10);
+  ControlledCall start;
+  Observed::hold = &start;
+  std::atomic<bool> called{false}, published{false}, early{false};
+  auto query = detail::RuntimeAccess::Start(session, [&, asked = false](detail::QueryState& state, std::size_t index) mutable {
+    if (published) return detail::InvokeResult::Finished;
+    if (!std::exchange(asked, true)) {
+      state.StartHostCall([&] { called = true; });
+      state.StartPublish(index, [&] { early = !called; published = true; });
+    }
+    return detail::InvokeResult::Waiting;
+  });
+  start.entered.wait();
+  // The only I/O worker and the only CPU worker have time for this, so they had time to publish.
+  auto reads = detail::RuntimeAccess::Start(other, [asked = false](detail::QueryState& state, std::size_t index) mutable {
+    if (std::exchange(asked, true)) return detail::InvokeResult::Finished;
+    state.StartIO(index, [] {});
+    return detail::InvokeResult::Waiting;
+  });
+  reads->Wait();
+  CHECK(!published);
+  start.release.count_down();
+  query->Wait();
+  CHECK(called && published && !early);
+}
+
 void WithoutAThreadTheQueryFails() {
   auto runtime = Observed::Make({4, 1, 64 * MiB});
   Session session(runtime, 32 * MiB);
@@ -592,6 +622,7 @@ int main(int count, char** names) {
       {"ordinary", OrdinaryQueriesNeedNoSuchThread},
       {"cancel", ACancelWhileTheThreadStarts},
       {"starting", AQueryEndsWhileTheThreadStarts},
+      {"publish", AResultWaitsForTheCall},
       {"refused", WithoutAThreadTheQueryFails},
       {"union", ALongUnionOfSources},
       {"cleanup", ACleanupThatWaitsKeepsOnlyItsThread},
