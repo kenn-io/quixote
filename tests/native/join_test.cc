@@ -810,6 +810,28 @@ void LeavesRoomForBatchesOfTheNextStep() {
     }
 }
 
+// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight.
+void LeavesRoomBehindAJoinOnDisk() {
+  Schema schema;
+  for (auto name : {"k", "a", "b", "c", "d", "e", "f", "g"}) schema.fields.push_back({name, Type::Int64, true, {}});
+  const auto rows_of = [&](int64_t step, int64_t count) {
+    std::vector<Cell> keys(count), values(count);
+    std::iota(values.begin(), values.end(), 0);
+    for (int64_t i = 0; i < count; ++i) keys[i] = i * step % 2500;
+    return Table::FromBatches(schema, {FixtureBatch(schema, {keys, values, values, values, values, values, values, values})});
+  };
+  const auto directory = MakeTestDirectory("quixote-join-room");
+  {
+    auto runtime = MakeTestRuntime({128, 1, 64 << 20, directory});
+    Session session(runtime, 3 << 20);
+    uint64_t rows = 0;
+    QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
+        [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(127, rows); }, 1).Finish();
+    CHECK(rows == 80000 && runtime->stats().total_spilled_bytes > 0);
+  }
+  std::filesystem::remove(directory);
+}
+
 void DuplicateChainAcrossBatches() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({4, 1, 32 << 20});
@@ -1283,6 +1305,7 @@ int main() {
   for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
     for (bool filtered : {false, true}) LimitedJoinTakesFewerContexts(type, filtered);
   LeavesRoomForBatchesOfTheNextStep();
+  LeavesRoomBehindAJoinOnDisk();
   RightSemiAndRightAntiTests();
   ColumnPruningTests();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};

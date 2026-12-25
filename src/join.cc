@@ -2456,7 +2456,7 @@ class GraceJoin {
       : plan_(plan), budget_(budget), r_(r),
         probe_bytes_(std::min<uint64_t>(contexts, 8) << 17),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
-        holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))),
+        holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), matches_(r), others_(r), emitted_(plan, r), parts_(r),
         left_hits_(r), read_hits_(r), right_hits_(r) {
@@ -3070,8 +3070,13 @@ class GraceJoin {
     }
   }
 
-  // Every context can hold a batch, so bound them together by the limit.
-  uint64_t PairShare() const { return budget_->state()->limit / 16 / holders_; }
+  // Every context can hold a batch, so bound them together by the limit. More of them than holders_ can wait in the
+  // next steps if there are few cores. So the last eighth of the memory has room for one in each context.
+  uint64_t PairShare() const {
+    const auto limit = budget_->state()->limit, free = budget_->state()->Available();
+    const auto large = free > limit / 8 ? (free - limit / 8) / 4 : 0;
+    return std::min(limit / 16 / holders_, std::max(large, free / 4 / all_contexts_));
+  }
 
   void SizePairs(Copied& batch) {
     const auto rows = probe_frame_->num_rows();
@@ -3248,14 +3253,15 @@ class GraceJoin {
     // ranges of all the others.
     const auto limit = budget_->state()->limit / 16;
     uint64_t bytes;
-    const auto end = chunk_->FitRows(tail_, kEmitRows, PairShare(), emitted_.columns,
+    const auto share = PairShare();
+    const auto end = chunk_->FitRows(tail_, kEmitRows, share, emitted_.columns,
                                      emitted_.nulls + Emitted::kScratch, bytes);
     // A single row can exceed the share of a context. Copies of such rows would
     // add up in the operators that take the batches, where nothing here can
     // wait for them. The chunk holds the row anyway, so its batch refers to it.
     // But that keeps the whole build batch alive. If the row is a small part of
     // it, contexts take turns with copies.
-    const bool borrow = bytes > PairShare() && chunk_->FillsBatch(tail_, emitted_.columns);
+    const bool borrow = bytes > share && chunk_->FillsBatch(tail_, emitted_.columns);
     if (borrow) bytes = emitted_.nulls;
     if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
     tail_bytes_ += p.tail_bytes = bytes;
@@ -3278,7 +3284,7 @@ class GraceJoin {
   const size_t contexts_;
   // How many batches of the output can be there at once. With little memory one context makes them, but the next
   // stage runs on all. While one of them waits for a core, the others can each hold a batch until it is its turn.
-  const size_t holders_;
+  const size_t holders_, all_contexts_;
   const bool roomy_;
   size_t building_ = 0, next_build_ = 0, built_ = 0;
   bool probing_ = false;
