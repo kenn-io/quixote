@@ -66,6 +66,8 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
       return format::Encoding::BYTE_STREAM_SPLIT;
     case DeltaBytes:
       return format::Encoding::DELTA_BYTE_ARRAY;
+    case RunLength:
+      return format::Encoding::RLE;
     default:
       return format::Encoding::PLAIN;
   }

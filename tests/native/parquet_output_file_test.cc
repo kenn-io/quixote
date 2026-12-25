@@ -12,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <latch>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -357,6 +358,14 @@ void PartsOfColumns(Session& session) {
   CHECK((names == std::vector<std::pair<std::string, std::optional<int32_t>>>{
       {"schema", {}}, {"id", 0}, {"tags", 10}, {"list", {}}, {"element", 11}, {"point", 20}, {"x", 21}, {"inner", 22}, {"y", 23},
       {"m", 30}, {"key_value", {}}, {"key", 31}, {"value", 32}}));
+
+  // A scan by ID finds each column under another name and at another place, and writes the same file again.
+  const auto bytes = std::make_shared<const std::string>(written.bytes);
+  session.RegisterQuery("renamed", ScanParquet(session, {{.file = MemoryFile(std::as_bytes(std::span(*bytes)), bytes)}}, {.columns = {
+      {.name = "a", .type = map, .field_ids = {30, 31, 32}}, {.name = "b", .type = point, .field_ids = {20, 21, 22, 23}},
+      {.name = "tags", .type = Type::Int64, .nullable = false, .field_ids = {0}}, {.name = "id", .type = list, .field_ids = {10, 11}}}}));
+  const auto again = session.Sql("SELECT tags AS id, id AS tags, b AS point, a AS m FROM renamed");
+  CHECK(Write(again, {.row_group_rows = 2, .page_rows = 1, .field_ids = {{0}, {10, 11}, {20, 21, 22, 23}, {30, 31, 32}}}).bytes == written.bytes);
 }
 
 // The error is the one of the first thing that failed, and the file hears of it once.

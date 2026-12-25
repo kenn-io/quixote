@@ -17,7 +17,31 @@ result = query.filter(qe.col("x") < 512).select(
 
 C++ uses `quixote::ScanParquet(session, path)` from `<quixote/parquet.h>` and
 links `Quixote::parquet`. File planning, storage reads and column cursors are
-private, with no compatibility promise to Arrow's Parquet reader API.
+private, with no compatibility promise to Arrow's Parquet reader API. A list of
+`ParquetFile` can mix paths with files in memory. The CPU workers read the pages of
+such a file themselves. Its page index is read on an I/O thread, as for other
+files. Because the file never changes, the scan does not compare versions of it.
+
+`ParquetFile::hidden` names rows that no query may see. A slice that has such rows
+starts its filter from a mask without them, and does not expand their text from a
+dictionary. A test of a whole dictionary can include values that only they use. It
+leaves a value that fails to the rows, as it does without hidden rows.
+A row group or a long run of hidden rows is skipped without decoding. In a profile,
+`rows_in`, `rows_out`, the rows of join filters and the rows of a span leave
+hidden rows out. The number of row groups and pages describes the file as it is.
+
+`ParquetScanOptions::columns` gives a scan the columns of a table. `TableColumns` finds
+them in each footer by field ID or by name (`FindColumns`). Everything that a file has
+stays with its partition: its names, encodings and whether a column can hold nulls. Only
+the schema of the scan is that of the table. A column that a file does not have is a
+`ConstantColumn`: a small chunk in memory with one dictionary entry and one run for each
+page, and with the statistics of its value. The rest of the scan does not know the
+difference, except that a profile does not count these pages. If a file has narrower
+numbers than the table, `ValueEncoding::stored` is their width. The reader then widens
+each page or dictionary after it is decoded, and `FooterColumns` and the page index
+widen the bounds. What comes after them only sees numbers of the table's type. Such a
+scan does not use the Arrow schema in a footer, because the table says how wide the
+offsets of a text are.
 
 Select a subset at scan construction when the file has other flat types:
 
@@ -104,6 +128,7 @@ Parquet also allows bounds outside the data:
 - Signed integers, dates, timestamps and decimals stored as integers also count without the
   marks if the old fields `min` and `max` name the same values, or are the only ones. Those
   are the extremes by definition. Older writers fill in both.
+- A row group with hidden rows never counts, because its statistics include these rows.
 - `FLOAT` and `DOUBLE` never count: statistics leave out NaN, which is the greatest value in
   Quixote, and may name either zero. `BOOLEAN` is read, too.
 
