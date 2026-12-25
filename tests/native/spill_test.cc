@@ -329,7 +329,7 @@ void CheckBoundWithoutOtherColumns() {
     std::vector<Cell> keys;
     for (int64_t i = first; i < first + 8; ++i) keys.push_back(i);
     const std::array columns{Columns(FixtureBatch(Schema{{schema.fields[0]}}, {keys}))[0],
-        MakeStrings(storage, 8, 4, [&](size_t i) { return StringValue(first + i == 13 ? large : "s"); })};
+        MakeStrings(storage, 8, 4, [&](size_t i) { return StringValue(first + i == 13 ? std::string_view(large) : "s"); })};
     batches.push_back(MakeBatch(storage, schema, 8, columns));
   }
   const auto text = Col("k").Cast(Type::Utf8).LPad(Lit(int64_t{2048}), LitUtf8("x"));

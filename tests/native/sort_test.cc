@@ -1769,9 +1769,8 @@ struct LimitedSort {
 };
 
 // Counts `cuts` with one context only.
-quixote::Table SortWithLimit(const LimitedSort& sort, size_t contexts, size_t* cuts = nullptr) {
+quixote::Table SortWithLimit(const std::shared_ptr<quixote::Runtime>& runtime, const LimitedSort& sort, size_t contexts, size_t* cuts = nullptr) {
   using namespace quixote::detail;
-  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
   Session session(runtime, 192 << 20);
   auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
   channel->ordered_output = false;
@@ -1845,6 +1844,7 @@ void LimitsAreStableSorts() {
   using namespace quixote::detail;
   const Schema id_schema{{{"id", Type::Int64, false, {}}}, {}};
   auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  auto runtime = MakeTestRuntime({3, 1, 256 << 20});
   for (unsigned seed = 0; seed < 600; ++seed) {
     std::mt19937 random(seed);
     const auto pick = [&](auto... options) {
@@ -1886,7 +1886,7 @@ void LimitsAreStableSorts() {
       expected = StableOrder({values.rbegin(), values.rend()}, descending, nulls_first, limit);
       for (auto& row : expected) row = rows - 1 - *row;
     }
-    CHECK(Values(SortWithLimit(sort, pick(1, 1, 3)), 1) == expected);
+    CHECK(Values(SortWithLimit(runtime, sort, pick(1, 1, 3)), 1) == expected);
   }
 }
 
@@ -1915,7 +1915,7 @@ void MisleadingSampleGivesNoBound(bool decimals) {
                                       Columns(FixtureBatch(id_schema, {ids}))[0]};
     batches.emplace_back(first, MakeSinkBatch(storage, schema, kBatch, columns));
   }
-  CHECK(Values(SortWithLimit({schema, batches, {{"k"}}, 9}, 1), 1) == StableOrder(values, false, false, 9));
+  CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k"}}, 9}, 1), 1) == StableOrder(values, false, false, 9));
 }
 
 // The search for a bound works on a few batches at a time.
@@ -1939,7 +1939,7 @@ void LargeLimitWorksInSteps() {
     batches.emplace_back(row, FixtureBatch(schema, {k, id}));
   }
   size_t cuts = 0;
-  CHECK(Values(SortWithLimit({schema, batches, {{"k"}}, 9}, 1, &cuts), 1) == StableOrder(values, false, false, 9));
+  CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k"}}, 9}, 1, &cuts), 1) == StableOrder(values, false, false, 9));
   // A step looks at three batches at most, and the first search alone has eight.
   CHECK(cuts >= 12);
 }
