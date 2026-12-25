@@ -538,6 +538,16 @@ void LargePagesAreAskedForOnce() {
   CHECK(account.GiveBack(&blocks[1]) == 1000 * MiB && account.GiveBack(&blocks[3]) == 1000 * MiB);
   // Nothing is left behind.
   CHECK(account.Take(&blocks[3], 3000 * MiB, 6000 * MiB) == 3000 * MiB && account.GiveBack(&blocks[3]) == 3000 * MiB);
+  // While somebody looks at a block, it is freed and an equal one takes its place. That one still counts.
+  const auto whole = [](const void*, uint64_t bytes) { return bytes; };
+  CHECK(shared.Take(&blocks[0], 2000 * MiB, 6000 * MiB, whole) == 2000 * MiB);
+  const auto replaced = [&](const void*, uint64_t) -> uint64_t {
+    CHECK(shared.GiveBack(&blocks[0]) == 2000 * MiB);
+    CHECK(shared.Take(&blocks[1], 2000 * MiB, UINT64_MAX, whole) == 2000 * MiB);
+    return 0;
+  };
+  CHECK(shared.Take(&blocks[2], 2000 * MiB, 6000 * MiB, replaced) == 1000 * MiB);
+  CHECK(shared.GiveBack(&blocks[1]) == 2000 * MiB && shared.GiveBack(&blocks[2]) == 1000 * MiB);
   // Whole large pages only, and no small part of a block.
   CHECK(account.Take(&blocks[0], 100 * MiB, 83 * MiB) == 40 * MiB && account.GiveBack(&blocks[0]) == 40 * MiB);
   CHECK(account.Take(&blocks[0], 100 * MiB, 40 * MiB) == 0);

@@ -87,7 +87,8 @@ class LargePageAccount {
       if (block.data.load(std::memory_order_relaxed) ||
           !block.data.compare_exchange_strong(none, data, std::memory_order_acquire, std::memory_order_relaxed)) continue;
       block.bytes.store(taken, std::memory_order_relaxed);
-      block.untouched.store(taken, std::memory_order_release);
+      const auto turn = (block.untouched.load(std::memory_order_relaxed) + 1) & kTurns;
+      block.untouched.store(taken | turn, std::memory_order_release);
       return taken;
     }
     asked_.fetch_sub(taken, std::memory_order_relaxed);
@@ -98,7 +99,7 @@ class LargePageAccount {
     for (auto& block : blocks_) {
       if (block.data.load(std::memory_order_relaxed) != data) continue;
       const auto taken = block.bytes.load(std::memory_order_relaxed);
-      asked_.fetch_sub(block.untouched.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+      asked_.fetch_sub(block.untouched.fetch_and(kTurns, std::memory_order_relaxed) & ~kTurns, std::memory_order_relaxed);
       block.data.store(nullptr, std::memory_order_release);
       return taken;
     }
@@ -106,19 +107,22 @@ class LargePageAccount {
   }
 
  private:
+  static constexpr uint64_t kTurns = 4095;
   struct Block {
     std::atomic<const void*> data{nullptr};
-    std::atomic<uint64_t> bytes{0}, untouched{0};
+    std::atomic<uint64_t> bytes{0};
+    // A multiple of 4 KiB. The bits below it are a number that changes with each block that comes here. So a
+    // thread that has looked at the last one does not take its result for this one.
+    std::atomic<uint64_t> untouched{0};
   };
-  // Another thread can free a block meanwhile, and its place can go to the next one. That one then counts for
-  // too little until it is freed, but `asked_` stays the sum of what the blocks count for.
   template <class Untouched>
   void Recount(Untouched untouched) noexcept {
     for (auto& block : blocks_) {
       auto before = block.untouched.load(std::memory_order_acquire);
       const auto* const data = block.data.load(std::memory_order_relaxed);
-      if (!before || !data) continue;
-      const uint64_t now = untouched(data, block.bytes.load(std::memory_order_relaxed));
+      if (before <= kTurns || !data) continue;
+      const uint64_t bytes = untouched(data, block.bytes.load(std::memory_order_relaxed));
+      const uint64_t now = (bytes & ~kTurns) | (before & kTurns);
       if (now < before && block.untouched.compare_exchange_strong(before, now, std::memory_order_relaxed))
         asked_.fetch_sub(before - now, std::memory_order_relaxed);
     }
