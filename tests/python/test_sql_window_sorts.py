@@ -62,6 +62,12 @@ def test_window_functions_share_a_sort(columns, sorts, threads):
     # A sum whose last digits depend on the order stays by itself.
     ("sum(v) OVER (ORDER BY id) AS a, sum(d) OVER () AS b", 2),
     ("sum(v) OVER () AS a, count(*) OVER () AS b", 1),
+    # The sum needs one thread. The count does not, but a window of its own would cost a second sort. It only gets one
+    # together with a function that has its own window in any case.
+    ("count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, "
+     "sum(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS b", 1),
+    ("count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, "
+     "sum(d) OVER (ORDER BY id) AS b, row_number() OVER (ORDER BY id) AS c", 2),
 ])
 @pytest.mark.parametrize("threads", [1, 4])
 def test_totals_of_all_rows_need_no_window_of_their_own(columns, windows, threads):

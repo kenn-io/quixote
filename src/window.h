@@ -54,8 +54,8 @@ class WindowTotals {
 inline thread_local unsigned window_frame_block_bits = 12;
 // Whether contexts can evaluate ranges of such a window without partitions at the same time, if none
 // of the columns that pass through it is nested.
-// It takes for granted that the window has the totals of all rows if there are keys to sort by.
-bool RunsOnRanges(const Schema& input, const WindowPlan& window);
+// With `totals` it takes for granted that a sort before the window adds up all rows, if there are keys to sort by.
+bool RunsOnRanges(const Schema& input, const WindowPlan& window, bool totals);
 // Whether a function gives the same results to the last bit for any order of the rows, if its frame
 // is the whole partition.
 bool IgnoresOrder(const Schema& input, const WindowFunction& function);

@@ -2031,20 +2031,27 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
 
     // Without partitions one function that needs a single thread would keep the others there too.
-    // Those of each kind get a window, which costs one more sort. A total of all rows goes with either.
-    std::array<Functions, 2> parts;
+    // Those of each kind get a window, which costs one more sort. A function that only runs on ranges
+    // because the sort knows the totals is not worth that sort, so it goes where there is a window
+    // anyway. So does a total of all rows.
+    enum Kind { Ranges, Totals, Serial };
+    std::vector<Kind> kinds;
     for (const auto& function : stage) {
-      bool ranges = false;
-      if (function.whole) {
-        ranges = !parts[0].empty();
-      } else if (part_names.empty() && stage.size() > 1) {
-        const auto& binding = *function.binding;
-        const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
-                                             {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
-        ranges = detail::RunsOnRanges(plan->upstream->schema, *plan->window);
+      if (function.whole || !part_names.empty() || stage.size() == 1) {
+        kinds.push_back(function.whole ? Totals : Serial);
+        continue;
       }
-      parts[ranges ? 0 : 1].push_back(function);
+      const auto& binding = *function.binding;
+      const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
+                                           {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
+      const auto runs = [&](bool totals) { return detail::RunsOnRanges(plan->upstream->schema, *plan->window, totals); };
+      kinds.push_back(runs(false) ? Ranges : runs(true) ? Totals : Serial);
     }
+    const auto has = [&](Kind kind) { return std::ranges::find(kinds, kind) != kinds.end(); };
+    const bool with_ranges = has(Ranges) || !has(Serial);
+    std::array<Functions, 2> parts;
+    for (size_t i = 0; i < stage.size(); ++i)
+      parts[kinds[i] == Ranges || (kinds[i] == Totals && with_ranges) ? 0 : 1].push_back(stage[i]);
     for (const auto& part : parts) {
       if (part.empty()) continue;
       std::vector<Functions> frames;

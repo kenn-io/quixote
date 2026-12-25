@@ -391,7 +391,7 @@ void TotalsOfAllRowsAcrossRowRanges() {
   // Every `group` rows share a key, and the first `present` rows have a value. So at the end, or
   // everywhere, no value is left to add up.
   for (const auto& [rows, group, present] : std::vector<std::array<int64_t, 3>>{
-           {41, 1, 41}, {41, 3, 30}, {40, 8, 1}, {41, 50, 41}, {41, 1, 0}, {3, 1, 2}, {0, 1, 0}}) {
+           {41, 1, 41}, {41, 2, 41}, {41, 3, 30}, {40, 8, 1}, {41, 50, 41}, {41, 1, 0}, {3, 1, 2}, {0, 1, 0}}) {
     std::vector<Cell> keys, values;
     for (int64_t row = 0; row < rows; ++row) {
       keys.push_back(row / group);
@@ -468,6 +468,20 @@ void TotalsOfAllRowsAcrossRowRanges() {
     CHECK(run({v.Cast(Type::Float64).Sum()}, {Unit::Rows, {}, {}}, false).size() == 1);
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// The sort adds up all rows only if the window reads that. With a list among its columns, one thread evaluates it.
+void TotalsOnlyForWindowsThatReadThem() {
+  using namespace quixote::detail;
+  const auto totals = [](Type passing, Expr function) {
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}, {"passing", std::move(passing), true, {}}}, {}};
+    return WindowTotals::For(schema, BindWindow(BindInput(schema), {}, {{"k"}}, {std::move(function)},
+                                                {WindowFrame::Unit::Rows, {}, {}}).upstream) != nullptr;
+  };
+  const auto sum = Col("v").Sum().Alias("s");
+  CHECK(totals(Type::Int64, sum));
+  CHECK(!totals(Type::List(Type::Int64), sum));
+  CHECK(!totals(Type::Int64, RowNumber().Alias("n")));
 }
 
 // The same behind a sort that writes several runs to disk. It takes in no more rows at once than fit
@@ -744,6 +758,7 @@ int main() {
   FirstAndLastValuesAcrossRowRanges();
   TotalsOfAllRowsAcrossRowRanges();
   TotalsOfAllRowsBehindASpillingSort();
+  TotalsOnlyForWindowsThatReadThem();
   TextAcrossRanges();
   RowRangesKeepFloatingPointBits();
   DistinctFrameExceedsBudget();
