@@ -18,6 +18,7 @@
 #include "sink.h"
 #include "quixote/query.h"
 #include "string_ops.h"
+#include "utf8.h"
 
 using namespace quixote;
 
@@ -753,26 +754,34 @@ void LimitedJoinTakesFewerContexts(JoinType type, bool filtered) {
 // it makes that a part at a time if some rows do not stay.
 void SemiJoinHandsOnABatchWhoseRowsAllStay() {
   constexpr int64_t kRows = 500;
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto keys_of = [&](int64_t rows, int64_t different) {
+    std::vector<std::string> keys;
+    for (int64_t i = 0; i < rows; ++i) keys.push_back(std::to_string(i % different));
+    return MakeStrings(budget, rows, 4, [&](size_t i) { return StringValue(keys[i]); });
+  };
   std::vector<Cell> ids(kRows);
   std::iota(ids.begin(), ids.end(), 0);
-  const Schema schema{{{"id", Type::Int64, false, {}}}, {}};
+  const Schema numbers{{{"id", Type::Int64, false, {}}}, {}}, key{{{"k", Type::Utf8, false, {}}}, {}},
+      schema{{{"id", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
+  const std::string text(1000, 'x');
+  const std::vector<Column> columns{Columns(FixtureBatch(numbers, {ids}))[0], keys_of(kRows, 50),
+                                    MakeStrings(budget, kRows, 4, [&](size_t) { return StringValue(text); })};
+  const auto held = MakeBatch(budget, schema, kRows, columns);
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
-  Session session(runtime, 16 << 20);
-  const auto numbers = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {ids})}));
-  const std::string texts = "SELECT id, CAST(id % 50 AS VARCHAR) AS k, lpad(CAST(id AS VARCHAR), 1000, 'x') AS t FROM n";
-  const auto held = session.Sql(texts, {{"n", numbers}}).Collect();
-  CHECK(held.batches().size() == 1);
-  const auto run = [&](uint64_t kib, int64_t keys, bool computed) {
-    const auto build = session.Sql("SELECT CAST(id AS VARCHAR) AS k FROM n WHERE id < " + std::to_string(keys), {{"n", numbers}}).Collect();
-    Session limited(runtime, kib << 10);
-    const auto probe = computed ? limited.Sql(texts, {{"n", limited.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {ids})}))}})
-                                : limited.FromTable(held);
-    auto stream = probe.Join(limited.FromTable(build), {"k"}, {"k"}, JoinType::LeftSemi).Stream();
+  // With `charged`, the rows are in memory of the query, since a sort has made them.
+  const auto run = [&](uint64_t kib, int64_t keys, bool charged) {
+    Session session(runtime, kib << 10);
+    const std::vector<Column> build{keys_of(keys, keys)};
+    const auto table = session.FromTable(Table::FromBatches(schema, {held}));
+    const auto probe = charged ? table.Sort({{"id"}}) : table;
+    auto stream = probe.Join(session.FromTable(Table::FromBatches(key, {MakeBatch(budget, key, keys, build)})), {"k"}, {"k"}, JoinType::LeftSemi).Stream();
     std::size_t parts = 0;
     std::vector<Cell> found;
     while (auto part = stream.Next()) {
       ++parts;
-      if (!computed && keys == 50) CHECK(Columns(*part)[2].values.data() == Columns(held.batches().front())[2].values.data());
+      if (!charged && keys == 50) CHECK(Columns(*part)[2].values.data() == columns[2].values.data());
       for (auto value : Values(Table::FromBatches(part->schema(), {*part}))) found.push_back(value);
     }
     auto expected = ids;
@@ -859,13 +868,13 @@ void LeavesRoomBehindAJoinOnDisk() {
     return Table::FromBatches(schema, {FixtureBatch(schema, {keys, values, values, values, values, values, values, values})});
   };
   const auto directory = MakeTestDirectory("quixote-join-room");
-  {
+  for (const uint64_t kib : {2400, 3072}) {  // with the second limit it just stays in memory
     auto runtime = MakeTestRuntime({128, 1, 64 << 20, directory});
-    Session session(runtime, 3 << 20);
+    Session session(runtime, kib << 10);
     uint64_t rows = 0;
     QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
         [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(127, rows); }, 1).Finish();
-    CHECK(rows == 80000 && runtime->stats().total_spilled_bytes > 0);
+    CHECK(rows == 80000 && (runtime->stats().total_spilled_bytes > 0) == (kib < 3072));
   }
   std::filesystem::remove(directory);
 }

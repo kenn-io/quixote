@@ -2472,8 +2472,7 @@ class GraceJoin {
   };
  public:
   GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts)
-      : plan_(plan), budget_(budget), r_(r),
-        probe_bytes_(std::min<uint64_t>(contexts, 8) << 17),
+      : plan_(plan), budget_(budget), r_(r), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
@@ -3299,7 +3298,9 @@ class GraceJoin {
   const JoinPlan& plan_;
   std::shared_ptr<QueryBudget> budget_;
   BudgetResource* r_;
-  const uint64_t probe_bytes_;  // for a few contexts to probe an index in memory
+  // For a few contexts to probe an index in memory. After a join on disk the rows have another order, so the choice
+  // should not depend on the number of threads.
+  const uint64_t probe_bytes_;
   const size_t contexts_;
   // How many batches of the output can be there at once. With little memory one context makes them, but the next
   // stage runs on all. While one of them waits for a core, the others can each hold a batch until it is its turn.
