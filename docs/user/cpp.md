@@ -328,6 +328,9 @@ The program prints `copied=2` and `refused, orders=4`.
   `Insert`. If you keep batches, their memory counts as held by you. This does not stop the
   statement, so limit it yourself. But another query, such as one that you run in `Commit`,
   fails at its start if the runtime has too little room beside them.
+- **Slow writers.** Until your last `Insert` returns, the query keeps the memory that it has
+  reserved, and other queries of the runtime may have to wait for it. In `Finish` and `Commit`
+  it has given it back. So a long upload is better placed there than in `Insert`.
 - **Small batches.** Batches come as the query makes them, and one can have a single row. If
   each of your calls to a server or each file has a cost, collect rows first.
 - **What `Insert` must not do.** The query is still running and keeps its memory. So

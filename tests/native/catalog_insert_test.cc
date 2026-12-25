@@ -678,15 +678,20 @@ void MoreRowsThanMemory() {
   int64_t rows = 0;
   class Sum : public TableWriter {
    public:
-    explicit Sum(int64_t& rows) : rows_(rows) {}
-    void Insert(const Batch& rows) override { rows_ += rows.num_rows(); }
-    void Finish() override {}
+    Sum(int64_t& rows, const Runtime& runtime) : rows_(rows), runtime_(runtime) {}
+    // The query keeps its memory while it gives rows, and no longer.
+    void Insert(const Batch& rows) override {
+      CHECK(runtime_.stats().active_reserved_bytes > 0);
+      rows_ += rows.num_rows();
+    }
+    void Finish() override { CHECK(runtime_.stats().active_reserved_bytes == 0); }
     void Abandon() noexcept override {}
 
    private:
     int64_t& rows_;
+    const Runtime& runtime_;
   };
-  f.store->instead = std::make_shared<Sum>(rows);
+  f.store->instead = std::make_shared<Sum>(rows, *f.runtime);
   CHECK(f.Run("INSERT INTO store.s.t SELECT i, i + 1 FROM generate_series(1, 1000000) AS g(i)") == 1000000);
   CHECK(rows == 1000000);
   CHECK(f.runtime->stats().held_bytes == 0);
