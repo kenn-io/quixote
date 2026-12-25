@@ -29,6 +29,9 @@ struct ScanWork {
   // Long texts make fewer rows a batch. A batch has `room` bytes, of which each row takes `row_bytes` and its texts.
   // The scan sets `text_bytes` to what the texts of a row took on average, or at most.
   double room = std::numeric_limits<double>::infinity(), row_bytes = 0, text_bytes = 0;
+  // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
+  // rows before them took does not count.
+  double entry_room = std::numeric_limits<double>::infinity();
   uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
   bool cut = false;          // Whether there were more rows than fit.
   // Whether so many rows fit, with more texts of `bytes` together.

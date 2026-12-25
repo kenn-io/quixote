@@ -1753,7 +1753,7 @@ uint32_t ColumnReader::EntryBytes(uint32_t entry) const {
 
 uint64_t ColumnReader::MostTextBytes(uint32_t rows) {
   // Without a needed row, a page is not loaded. What is here is then from the one before.
-  if (!type_.has_byte_offsets() || project_lengths_ || !page_left_ || skipped_page_) return 0;
+  if (!type_.has_byte_offsets() || !page_left_ || skipped_page_) return 0;
   if (dictionary_indices_) {
     if (!longest_entry_) {
       longest_entry_ = 0;

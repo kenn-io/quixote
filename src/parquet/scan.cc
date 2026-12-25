@@ -2005,16 +2005,19 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     return static_cast<uint32_t>(count);
   };
   // Fewer rows if their texts are long. The pages of the columns are loaded. A text that is only tested in its page or
-  // dictionary takes no room.
+  // dictionary takes no room, and neither does one of which only the length is read.
   auto rows_with_room = [&](auto columns, uint32_t count) {
     if (std::isinf(work.room)) return count;
+    const auto reads_text = [&](const ColumnCursor& c) {
+      const size_t slot = &c - context.columns.data();
+      if (deferred && slot < eager_columns_ && !c.reader.CanFilterStrings()) return true;
+      return !OutputsLength(slot) &&
+             (!deferred || slot >= eager_columns_ || std::ranges::find(output_columns_, slot) != output_columns_.end());
+    };
     const auto texts = [&](auto bytes_of) {
       uint64_t bytes = 0;
-      for (auto& c : columns) {
-        const size_t slot = &c - context.columns.data();
-        if (!deferred || !c.reader.CanFilterStrings() || std::ranges::find(output_columns_, slot) != output_columns_.end())
-          bytes += (c.reader.*bytes_of)(count);
-      }
+      for (auto& c : columns)
+        if (reads_text(c)) bytes += (c.reader.*bytes_of)(count);
       return static_cast<double>(bytes);
     };
     // Most batches fit even if all their texts are as long as they can be.
@@ -2506,7 +2509,7 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
     double bytes = 0;
     for (; end < fresh.size(); ++end) {
       const auto size = work.row_bytes + reader.EntryBytes(fresh[end]);
-      if (end > begin && bytes + size > work.room) break;
+      if (end > begin && bytes + size > work.entry_room) break;
       bytes += size;
     }
     const auto part = std::span(fresh).subspan(begin, end - begin);

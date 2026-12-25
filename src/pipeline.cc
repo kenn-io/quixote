@@ -888,6 +888,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       auto& taken = texts_->taken[index] = texts_->Next();
       const auto share = static_cast<double>(MakingShare());
       work.room = share / (taken.factor * texts_->times);
+      work.entry_room = share / (std::max(taken.factor, 1.0) * texts_->times);
       work.row_bytes = sizeof(int32_t) + texts_->row_bytes / texts_->times;
       work.text_bytes = 0;
       work.tested_rows = 0;

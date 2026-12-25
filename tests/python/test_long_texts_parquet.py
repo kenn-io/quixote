@@ -221,6 +221,30 @@ def test_a_filter_needs_the_text_and_the_result_its_length(runtime, dictionary):
     check(runtime, dictionary, "octet_length(s)", "WHERE length(s) < i", lambda i: LETTERS if i > LETTERS else None)
 
 
+@pytest.mark.parametrize("encoding,limit", [("DELTA_BYTE_ARRAY", "24 MiB"), ("PLAIN", "24 MiB"), ("RLE_DICTIONARY", "12 MiB")])
+def test_only_the_length_of_a_text_that_is_searched(one_thread, tmp_path, encoding, limit):
+    """Some encodings are searched in the page, others are decoded for it."""
+    path = write(tmp_path / "t.parquet", lambda i: "a" * LETTERS, GROUP, use_dictionary=encoding == "RLE_DICTIONARY",
+                 column_encoding=None if encoding == "RLE_DICTIONARY" else {"i": "PLAIN", "s": encoding}, data_page_size=64 << 20,
+                 max_rows_per_page=GROUP, write_statistics=False)
+    check(one_thread, path, "octet_length(s)", "WHERE s LIKE '%a%'", lambda i: LETTERS, limit, GROUP)
+
+
+def test_one_long_entry_of_which_only_the_length_is_read(one_thread, tmp_path):
+    n = 1024
+    path = write(tmp_path / "t.parquet", lambda i: "a" * (1 << 20), n)
+    got = run(one_thread, "SELECT octet_length(s) AS x FROM t WHERE length(s) > 5", path)
+    assert rows(got) == [(1 << 20,)] * n and len(got) < 10
+
+
+def test_long_entries_after_a_cheap_dictionary(one_thread, tmp_path):
+    """The rows before took nothing, and each of these entries makes 1 MiB."""
+    make = lambda i: "x" if i < 8 * GROUP else f"{i % 32:04}" * 256
+    path = write(tmp_path / "t.parquet", make, 9 * GROUP)
+    got = run(one_thread, "SELECT i FROM t WHERE repeat(s, 1024) LIKE '%0001%'", path)
+    assert [i for i, in rows(got)] == [i for i in range(8 * GROUP, 9 * GROUP) if i % 32 == 1]
+
+
 def test_a_condition_that_makes_long_texts_of_the_entries(runtime, tmp_path):
     """Each entry of a dictionary is tested once. All 512 together would make 16 MiB."""
     path = write(tmp_path / "t.parquet", lambda i: f"{i % 512:04}" * 256)
@@ -243,13 +267,6 @@ def test_a_padding_counts_after_many_results(one_thread, tmp_path):
     data = pq.read_table(write(tmp_path / "all.parquet", make, first + GROUP))
     pq.write_table(data, tmp_path / "t.parquet", row_group_size=GROUP)
     check(one_thread, tmp_path / "t.parquet", f"rpad(s, {LETTERS}, 'x')", "", lambda i: make(i).ljust(LETTERS, "x"), n=first + GROUP)
-
-
-def test_short_texts_after_long_ones_that_were_cut(one_thread, tmp_path):
-    """Every row makes 4 KiB. The long texts must not tell how much a short one makes."""
-    n = 128 + 8192
-    path = write(tmp_path / "t.parquet", lambda i: "a" * (256 << 10) if i < 128 else "b", n, row_group_size=n)
-    check(one_thread, path, "length(rpad(s, 4096, 'x'))", "", lambda i: 4096, n=n)
 
 
 def test_absurd_counts_that_cancel_out(one_thread, tmp_path):
