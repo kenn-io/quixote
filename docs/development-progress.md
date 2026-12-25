@@ -4320,8 +4320,9 @@ Silicon.
   The last partition in a sorted batch travels with the next range.
   Completed ranges wait their turn to publish, which costs some memory. The
   next note says how.
-  Short batches, a partition spanning an entire batch or insufficient
-  room for the pending results switch the remaining input to one reader.
+  Insufficient room for the pending results switches the remaining input to
+  one reader. A partition of several batches makes one large range, unless a
+  function can repeat a long string in every row: that switches to one reader too.
   Nested columns and budgets below 64 MiB per context keep the serial evaluator.
   Text columns did too, until the note on them below. With a spill directory the
   ranges may take an eighth of the budget, so that 256 MiB per context are needed.
