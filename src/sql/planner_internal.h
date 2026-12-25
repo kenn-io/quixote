@@ -79,6 +79,11 @@ struct SourceRead;
 struct GroupedKeys;
 struct GroupFilter;
 
+// A UNION, or a UNION ALL that reads one, and the same rows before any UNION removed duplicates.
+struct UnionRows {
+  Query result, repeated;
+};
+
 struct Relation {
   Query query;
   std::vector<ColumnRef> columns;
@@ -102,6 +107,8 @@ struct Relation {
   // over such a query. Keep the groups available for a later GROUP BY.
   std::shared_ptr<const GroupedKeys> grouped_keys;
   std::shared_ptr<const GroupFilter> group_filter;
+  // Whoever reads it must check that `query` is still its result.
+  std::shared_ptr<const UnionRows> union_rows;
   // What an outer join, or the inner joins on one side of it, were planned from. Conditions that
   // arrive later can still go below the join.
   detail::TreePtr<const JoinInputs> inputs;
