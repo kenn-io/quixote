@@ -67,6 +67,14 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
       return format::Encoding::PLAIN;
   }
 }
+// Parquet has no unit for seconds, so they are written as milliseconds.
+format::TimeUnit WireUnit(TimeUnit unit) {
+  format::TimeUnit out;
+  if (unit == TimeUnit::Micro) out.__set_MICROS(format::MicroSeconds{});
+  else if (unit == TimeUnit::Nano) out.__set_NANOS(format::NanoSeconds{});
+  else out.__set_MILLIS(format::MilliSeconds{});
+  return out;
+}
 format::Type::type PhysicalType(Type type) {
   if (type == Type::Boolean) return format::Type::BOOLEAN;
   if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
@@ -292,12 +300,12 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       logical.write(&p);
     }
     if (field.type.id() == TypeId::Timestamp) {
-      const bool utc = field.type == Type::TimestampUtc();
-      if (utc) I32(p, 6, format::ConvertedType::TIMESTAMP_MICROS);
-      format::TimeUnit unit;
-      unit.__set_MICROS(format::MicroSeconds{});
+      const auto unit = WireUnit(field.type.unit());
+      // The old annotation has no nanoseconds. The format demands it without UTC too, although old readers take it for UTC.
+      if (!unit.__isset.NANOS)
+        I32(p, 6, unit.__isset.MILLIS ? format::ConvertedType::TIMESTAMP_MILLIS : format::ConvertedType::TIMESTAMP_MICROS);
       format::TimestampType stamp;
-      stamp.__set_isAdjustedToUTC(utc);
+      stamp.__set_isAdjustedToUTC(!field.type.timezone().empty());
       stamp.__set_unit(unit);
       format::LogicalType logical;
       logical.__set_TIMESTAMP(stamp);
