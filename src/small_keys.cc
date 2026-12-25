@@ -73,6 +73,20 @@ Range RangeOf(const SmallKeys::Digit& digit) {
   });
 }
 
+// Whether at least one of 128 rows has the place of an earlier one. If 65,536 places are equally likely, eight of 1,024
+// rows do on average.
+[[gnu::noinline]] bool Repeat(std::span<const uint32_t> places) {
+  std::array<uint64_t, kMostPlaces / 64> seen{};
+  size_t repeats = 0;
+  for (const auto place : places) {
+    auto& word = seen[place / 64];
+    const auto bit = uint64_t{1} << (place % 64);
+    repeats += (word & bit) != 0;
+    word |= bit;
+  }
+  return repeats * 128 >= places.size();
+}
+
 // Whether something takes little of the memory that a query has left. Only then a table is made, or the lists for new
 // places. A query must not fail because of them, where the groups themselves would still fit.
 bool TakesLittle(const KernelScratch& scratch, uint64_t numbers) {
@@ -153,24 +167,33 @@ bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
                                 selection ? Selection(selection->first(sample.size())) : selection, {}, sample);
     if (!lay(ranges)) return give_up();
   }
-  // The range of the sample, or that of the batches before, can be too small. Then a second pass has the right one.
-  for (int pass = 0;; ++pass) {
-    std::ranges::fill(ids, 0);
+  // Computes the places of the first rows, as many as there is room for. False if one is outside of a range.
+  const auto place = [&](std::span<uint32_t> to) {
+    const auto rows = selection ? Selection(selection->first(to.size())) : selection;
+    std::ranges::fill(to, 0);
     bool fits = true;
     for (size_t c = 0; c < keys; ++c) {
       const auto& digit = known.digits[c];
       if (texts[c]) {
-        AddEntries(*texts[c], begin, selection, digit.size, ids);
+        AddEntries(*texts[c], begin, rows, digit.size, to);
         continue;
       }
       ranges[c] = RangeOf(digit);
-      const auto seen = AddIntegers(scratch, *plan.keys[c], input, begin, count, selection, digit, ids);
+      const auto seen = AddIntegers(scratch, *plan.keys[c], input, begin, selection ? count : to.size(), rows, digit, to);
       fits = fits && ranges[c].Has(seen);
       ranges[c].Add(seen);
     }
-    if (fits) break;
-    if (pass || !lay(ranges)) return give_up();
+    return fits;
+  };
+  // Where hardly any row repeats an earlier place, a table only costs time and memory. Its predecessor can have shown
+  // already that they do.
+  if (known.groups.empty() && !known.Paid()) {
+    place(sample);
+    if (!Repeat(sample)) return give_up();
   }
+  // The range of the sample, or that of the batches before, can be too small. Then a second pass has the right one.
+  for (int pass = 0; !place(ids); ++pass)
+    if (pass || !lay(ranges)) return give_up();
   if (known.groups.empty()) {
     known.groups.assign(places, 0);
     known.rows = known.first_rows = 0;

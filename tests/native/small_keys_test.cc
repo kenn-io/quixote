@@ -218,6 +218,29 @@ void FewCombinationsTakeLittleMemory() {
   CHECK(peak(1) <= peak(int64_t{1} << 40) + 4096);
 }
 
+// Where every combination comes once, a table would only be one more thing to fill. The first rows show it, before the
+// table takes memory. Where the same combinations come in any order, a table is made although most are still new.
+void CombinationsThatDoNotRepeat() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("i"), Col("v")}, {CountRows().Alias("c")});
+  const auto peak = [&](bool once, int64_t distance) {
+    std::mt19937 random(3);
+    std::vector<int64_t> pairs(16'384);
+    for (int64_t n = 0; auto& pair : pairs) pair = once ? n++ : random() % 16'384;
+    std::ranges::shuffle(pairs, random);
+    std::vector<std::vector<Cell>> cells(5);
+    for (const auto pair : pairs)
+      for (int64_t c = 0; c < 5; ++c) cells[c].push_back(c < 2 ? 0 : c == 2 ? pair / 128 : c == 4 ? pair % 128 * distance : 0);
+    Memory source, memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    AccumulateGroups(scratch, plan, Input(source, {Texts{"a"}, Texts{"a"}}, {}, cells), 0, 16'384, {}, groups);
+    CHECK(groups.scratch.small_keys.groups.empty() == (once || distance > 1) && (!once || groups.size() == 16'384));
+    return memory.resource.ledger()->stats().peak_working_bytes;
+  };
+  CHECK(peak(true, 1) == peak(true, int64_t{1} << 40));
+  peak(false, 1);
+}
+
 // Batches whose values go back and forth between two ranges soon share one table for both.
 void OneTableForTwoRanges() {
   const auto plan = BindGroupBy(BindInput(kSchema), {Col("i"), Col("j")}, {CountRows().Alias("c")});
@@ -342,6 +365,7 @@ int main() {
     EndsOfTheIntegers();
     TablesThatDoNotPay();
     FewCombinationsTakeLittleMemory();
+    CombinationsThatDoNotRepeat();
     OneTableForTwoRanges();
     ManyDictionaries();
     SortedKeysKeepTheirRanges();

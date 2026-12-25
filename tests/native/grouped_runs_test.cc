@@ -115,6 +115,42 @@ void ARunIsOneStagedRow() {
   CHECK(Partition(plan, kSchema, columns).staged == 4096);
 }
 
+// Runs do not stop rows with equal keys from joining each other in the partitions, whether NULLs in turn with values cut
+// every run into single rows, or a few keys come again and again in short runs.
+void RowsOfARunStillJoin() {
+  const auto counted = BindGroupBy(BindInput(kSchema), {Col("k")}, {Col("v").Count()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 4096; ++i) {
+    for (auto& column : columns) column.push_back(7);
+    if (i % 2) columns[2].back() = {};
+  }
+  const auto turns = Partition(counted, kSchema, columns);
+  CHECK(turns.groups == (std::map<std::vector<Cell>, std::vector<Cell>>{{{7}, {2048}}}));
+  CHECK(turns.staged == 16);  // 2,048 rows with a value and as many without, at most 256 in one.
+  const auto added = BindGroupBy(BindInput(kSchema), {Col("k")}, {CountRows(), Col("v").Sum()});
+  for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column[i] = i / 4 % 32;
+  const auto again = Partition(added, kSchema, columns);
+  CHECK(again.staged == 32 && again.groups.size() == 32 && again.groups.at({5}) == (std::vector<Cell>{128, 640}));
+}
+
+// A batch that starts with long runs and goes on without any is searched as rarely as one that has none.
+void LongRunsAtTheStartOfEachBatch() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m"), Col("v")}, {CountRows()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 2048; ++i) for (auto& column : columns) column.push_back(i < 1024 ? 0 : i % 2);
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  GroupState groups(&memory.resource, plan, &memory.resource);
+  const auto input = FixtureBatch(kSchema, columns);
+  size_t looks = 0;
+  for (size_t batch = 0; batch < 100; ++batch) {
+    auto gauge = groups.scratch.run_gauge;
+    looks += gauge.Look();
+    AccumulateGroups(scratch, plan, Columns(input), 0, 2048, {}, groups);
+  }
+  CHECK(looks == 7 && groups.size() == 2);  // At the first batch, and after 1, 2, 4, 8, 16 and 32 without a look.
+}
+
 // After a stretch without runs the search for them goes on, only less often.
 void RunsAreFoundAgain() {
   const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {Col("v").Max()});
@@ -336,6 +372,8 @@ int main() {
     RunsAndNulls();
     FloatSumsStaySingle();
     DecimalRunsBeyond64Bits();
+    RowsOfARunStillJoin();
+    LongRunsAtTheStartOfEachBatch();
     RunsAreFoundAgain();
     EqualRanksKeepTheFirstOfARun();
     RowsOfARunAreHandedBack();

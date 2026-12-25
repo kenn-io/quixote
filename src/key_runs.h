@@ -19,14 +19,9 @@ class RunGauge {
     --wait_;
     return false;
   }
-  bool Long(size_t rows, size_t runs) {
-    if (runs * kLeast > rows) {
-      Miss();
-      return false;
-    }
-    Hit();
-    return true;
-  }
+  // Whether so many rows have runs that are long enough on average. Of a batch that is searched step by step, only the
+  // last step can be a hit. Else a first step with long runs would end the wait that later ones without any call for.
+  static bool Long(size_t rows, size_t runs) { return runs * kLeast <= rows; }
   void Hit() { wait_ = backoff_ = 0; }
   void Miss() { wait_ = backoff_ = std::clamp<uint32_t>(2 * backoff_, 1, most_); }
 

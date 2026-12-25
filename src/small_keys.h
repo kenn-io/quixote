@@ -35,6 +35,7 @@ struct SmallKeys {
   bool Paid() const { return first_rows * 3 < rows; }
   void GiveUp() {
     for (auto* v : {&groups, &added, &first, &ids}) std::pmr::vector<uint32_t>(v->get_allocator()).swap(*v);
+    rows = first_rows = 0;
     gauge.Miss();
   }
 };

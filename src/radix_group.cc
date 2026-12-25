@@ -482,7 +482,9 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
   auto* row = chunk.rows.data() + place * layout_.row_stride;
   // The hash and the validity bits.
   if ((LoadWord(row) ^ LoadWord(src)) & ((uint64_t{1} << (8 * kRepeatOffset)) - 1)) return false;
-  if (static_cast<uint8_t>(row[kRepeatOffset]) == kMaxRepeats) return false;
+  // Either may stand for a run already.
+  const size_t repeats = size_t{static_cast<uint8_t>(row[kRepeatOffset])} + static_cast<uint8_t>(src[kRepeatOffset]) + 1;
+  if (repeats > kMaxRepeats) return false;
   if (layout_.text_offsets.empty()) {
     for (size_t word = 1; word <= layout_.key_words; ++word)
       if (LoadWord(row + 8 * word) != LoadWord(src + 8 * word)) return false;
@@ -498,7 +500,7 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
     if (extreme.largest ? staged < next : next < staged) return false;
   }
   if (layout_.has_sums && !AddStagedSums(row, src)) return false;
-  reinterpret_cast<uint8_t&>(row[kRepeatOffset]) += 1;
+  row[kRepeatOffset] = static_cast<std::byte>(repeats);
   return true;
 }
 
@@ -578,7 +580,12 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
   auto& changed = w.tile_changed;
   changed.resize(rows);
   MarkKeyChanges(scratch, plan_.keys, input, begin, count, selection, changed);
-  if (!w.run_gauge.Long(rows, std::ranges::count(changed, uint8_t{1}))) return 0;
+  const auto too_short = [&] {
+    if (RunGauge::Long(rows, std::ranges::count(changed, uint8_t{1}))) return false;
+    w.run_gauge.Miss();
+    return true;
+  };
+  if (too_short()) return 0;
 
   // A staged row says once for each aggregate whether it has a value, and has one count for all. So a run ends where
   // a value to count follows a NULL, or the other way round.
@@ -599,6 +606,8 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
     const auto v = evaluate(a);
     if (v.validity) for (size_t r = 1; r < rows; ++r) changed[r] |= IsValid(v, row_at(r)) != IsValid(v, row_at(r - 1));
   }
+  if (too_short()) return 0;
+  w.run_gauge.Hit();
   w.run_starts.clear();
   w.run_rows.clear();
   for (size_t r = 0; r < rows; ++r) {
@@ -1009,7 +1018,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     // looks for its key among the rows there. If it finds none, `entry` is
     // where to note its own place.
     auto tag = [&](size_t r) { return static_cast<uint32_t>(h64[r] >> 32) & 0xffff0000u; };
-    const bool look = layout_.mergeable && !runs && !w.tiles_without_look;
+    const bool look = layout_.mergeable && !w.tiles_without_look;
     size_t joined = 0;
     if (w.tiles_without_look) --w.tiles_without_look;
     auto merged = [&](size_t p, size_t r, uint32_t*& entry) {

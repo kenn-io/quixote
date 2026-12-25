@@ -398,8 +398,12 @@ size_t FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       starts[first / 64 + w] = bits;
       for (; bits; bits &= bits - 1) work.ids[runs++] = static_cast<uint32_t>(first + w * 64 + std::countr_zero(bits));
     }
-    if (!work.run_gauge.Long(first + n, runs)) return 0;
+    if (!RunGauge::Long(first + n, runs)) {
+      work.run_gauge.Miss();
+      return 0;
+    }
   }
+  work.run_gauge.Hit();
   if (selection) for (size_t i = 0; i < runs; ++i) work.ids[i] = (*selection)[work.ids[i]];
   std::copy_n(work.ids.begin(), runs, work.ids.begin() + (rows - runs));  // At most a third of the rows start a run.
   return runs;
