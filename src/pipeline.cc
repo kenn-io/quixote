@@ -3807,6 +3807,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (!ordered_.empty()) {
           std::lock_guard lock(output_->mutex);
           if (output_->Full()) return output_->BlockProducer();
+          // The consumer has made room since. The next rows are there, since no other context publishes in this phase. If
+          // one could, this context would have to wait here, or it would come back again and again until that one is done.
           return InvokeResult::Ready;
         }
         {
@@ -3921,7 +3923,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!ordered_.empty()) {
         std::lock_guard lock(output_->mutex);
         if (output_->Full()) return output_->BlockProducer();
-        return InvokeResult::Ready;
+        return InvokeResult::Ready;  // As at the end of all runs: only because no other context publishes now.
       }
       group.Reset();
       position = 0;
