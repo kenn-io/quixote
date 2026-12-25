@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Threads that find nothing to do sleep until another one has news for them. These tests run the steps of a query in
 // many orders. It must never stand still, and nobody must be left asleep who could help.
-#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
@@ -38,16 +37,21 @@ struct Fixture {
 // sleep while the others take the last input or end the stage before.
 void NothingStandsStill(size_t contexts) {
   Fixture f(contexts);
-  std::vector<Batch> batches;
-  for (int64_t batch = 0; batch < 7; ++batch) {
-    std::vector<Cell> a, b;
-    for (int64_t i = 0; i < 6; ++i) {
-      a.push_back((batch + i) % 4);
-      b.push_back(batch * 10 + i);
+  // Over a single table of this size, a query would have only one context.
+  std::vector<Query> halves;
+  for (int64_t half = 0; half < 2; ++half) {
+    std::vector<Batch> batches;
+    for (int64_t batch = 4 * half; batch < 4 + 3 * half; ++batch) {
+      std::vector<Cell> a, b;
+      for (int64_t i = 0; i < 6; ++i) {
+        a.push_back((batch + i) % 4);
+        b.push_back(batch * 10 + i);
+      }
+      batches.push_back(FixtureBatch(kPairs, {a, b}));
     }
-    batches.push_back(FixtureBatch(kPairs, {a, b}));
+    halves.push_back(f.session.FromTable(Table::FromBatches(kPairs, std::move(batches))));
   }
-  f.session.RegisterTable("t", Table::FromBatches(kPairs, std::move(batches)));
+  f.session.RegisterQuery("t", halves[0].UnionAll(halves[1]));
   const std::pair<const char*, uint64_t> queries[]{
       {"SELECT n, count(*) FROM (SELECT a, count(*) AS n FROM t GROUP BY a) GROUP BY n", 2},
       {"SELECT a, b, count(*) FROM t GROUP BY CUBE (a, b)", 4 + 42 + 42 + 1},
@@ -61,20 +65,13 @@ void NothingStandsStill(size_t contexts) {
       for (uint64_t seed = 0; seed < 25; ++seed) {
         f.order->Seed(seed);
         auto stream = f.session.Sql(sql).Stream();
+        CHECK(f.order->waiting() == contexts);
         uint64_t rows = 0;
-        for (;;) {
-          f.order->RunAll(threads);
-          if (!stream.WaitFor(std::chrono::milliseconds(0))) {
-            f.session.Cancel();
-            f.order->RunAll();
-            throw std::runtime_error(std::to_string(contexts) + " contexts on " + std::to_string(threads) +
-                                     " threads stand still with seed " + std::to_string(seed) + ": " + sql);
-          }
-          const auto batch = stream.Next();
-          if (!batch) break;
-          rows += batch->num_rows();
+        try { rows = f.order->TakeAll(stream, threads); }
+        catch (const std::exception& error) {
+          throw std::runtime_error(std::to_string(contexts) + " contexts on " + std::to_string(threads) + " threads, seed " +
+                                   std::to_string(seed) + ", " + sql + ": " + error.what());
         }
-        f.order->RunAll();
         CHECK(rows == expected);
       }
     }
@@ -122,9 +119,8 @@ void OthersTakeTheRestOfABatch() {
   CHECK(steps[0] > 0 && std::accumulate(steps.begin() + 1, steps.end(), 0) > 0);
   channel->finished = true;
   query->Wake();
-  f.order->RunAll();
+  f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
-  query->Wait();
 }
 
 // The rows of a shared part are copied into larger batches before its readers get them, by all threads.
@@ -150,11 +146,10 @@ void AllCopyASharedPart() {
     if (shared.output->finished) state.Wake();
     return result;
   }, {}, {}, kContexts);
-  f.order->RunAll();
+  f.order->RunToEnd(*query);
   CHECK(shared.output->finished && shared.output->table->num_rows() == kBatches);
   CHECK(shared.output->table->batches().size() == kSteps);
   CHECK(steps[0] < kSteps);
-  query->Wait();
 }
 }  // namespace
 

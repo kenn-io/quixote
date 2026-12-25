@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
 #include "executor.h"
 #include "join.h"
+#include "query.h"
 #include "runtime.h"
 #include "shared_subplan.h"
 
 // The CPU threads of a runtime, for tests of who wakes whom. Tasks wait here until the test runs them, each one step of
 // one context, in an order that a seed determines. If none is left and the query has not finished, a wake is missing.
-// So a test needs no clock to find that out, and can repeat it.
+// So a test needs no clock to find that out, and with one thread it can repeat it.
+//
+//   auto [runtime, order] = ChosenOrder::Make({5, 1, 256 << 20});
+//   Session session(runtime, 128 << 20);
+//   order->Seed(seed);
+//   auto stream = session.Sql(sql).Stream();
+//   CHECK(order->waiting() == 5);  // Over a single small table a query has only one context.
+//   order->TakeAll(stream);  // Throws if the query stands still.
+//
+// Reads of files and calls of the application run on the I/O threads. A query with such steps can still go on when no
+// task is left here, so its test has to know when they have ended.
 class ChosenOrder : public quixote::detail::Executor {
  public:
   explicit ChosenOrder(std::size_t contexts) : contexts_(contexts) {}
@@ -42,6 +55,41 @@ class ChosenOrder : public quixote::detail::Executor {
     for (std::size_t i = 1; i < threads; ++i) others.emplace_back([this] { Work(); });
     Work();
     for (auto& other : others) other.join();
+  }
+
+  // How many tasks wait. Before the first one has run, that is the number of contexts of the query that has begun.
+  std::size_t waiting() {
+    std::lock_guard lock(mutex_);
+    return tasks_.size();
+  }
+
+  // Runs a query to its end, for which it needs no more news from outside.
+  void RunToEnd(quixote::detail::QueryState& query, std::size_t threads = 1) {
+    RunAll(threads);
+    if (!query.WaitFor(std::chrono::milliseconds(0))) {
+      query.Cancel();
+      RunAll();
+      throw std::runtime_error("the query stands still");
+    }
+    query.Wait();
+  }
+
+  // Takes all batches of a result and returns how many rows they have.
+  uint64_t TakeAll(quixote::ResultStream& stream, std::size_t threads = 1) {
+    for (uint64_t rows = 0;;) {
+      RunAll(threads);
+      if (!stream.WaitFor(std::chrono::milliseconds(0))) {
+        quixote::detail::QueryAccess::CancelHandle(stream)();
+        RunAll();
+        throw std::runtime_error("the query stands still");
+      }
+      const auto batch = stream.Next();
+      if (!batch) {
+        RunAll();
+        return rows;
+      }
+      rows += batch->num_rows();
+    }
   }
 
   bool Submit(std::function<void()> task) override {
