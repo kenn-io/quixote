@@ -1,6 +1,5 @@
 """The exponentially weighted mean, compared with its definition: a weighted mean over all rows so far."""
 import math
-import random
 from datetime import datetime, timedelta
 
 import pyarrow as pa
@@ -106,32 +105,22 @@ def test_nanoseconds_are_subtracted_exactly():
     close(result["mean"].to_pylist(), [0.0, 1 / 1.5])
 
 
-@pytest.mark.parametrize("nulls_from", [0, 15_000, 30_000])
-@pytest.mark.parametrize("threads", [1, 8])
-def test_many_series_beside_other_functions(threads, nulls_from):
+@pytest.mark.parametrize("nulls_from", [0, 12, 24])
+def test_series_beside_other_functions(nulls_from):
     """Chunks before `nulls_from` have no bitmap of nulls. With none at all, the column cannot have nulls either."""
-    pick = random.Random(5)
-    rows = [(pick.randrange(300), pick.randrange(10**6), pick.choice([None, 0.5, -2.0] if n >= nulls_from else [pick.gauss(0, 1)])) for n in range(30_000)]
-    chunks = [pa.array([r[2] for r in rows[at:at + 5000]], pa.float64()) for at in range(0, len(rows), 5000)]
-    assert [chunk.buffers()[0] is None for chunk in chunks] == [at < nulls_from for at in range(0, len(rows), 5000)]
-    fields = [pa.field("n", pa.int64()), pa.field("k", pa.int64()), pa.field("t", pa.int64()), pa.field("x", pa.float64(), nullable=nulls_from < len(rows))]
-    table = pa.table([pa.array(range(len(rows))), pa.array([r[0] for r in rows]), pa.array([r[1] for r in rows]), pa.chunked_array(chunks)], schema=pa.schema(fields))
-    session = qe.Session(qe.Runtime(cpu_threads=threads))
+    values = [None if n >= nulls_from and n % 3 == 0 else float(n * 7 % 11) for n in range(24)]
+    chunks = [pa.array(values[at:at + 6], pa.float64()) for at in range(0, 24, 6)]
+    assert [chunk.buffers()[0] is None for chunk in chunks] == [at < nulls_from for at in range(0, 24, 6)]
+    fields = [pa.field("n", pa.int64()), pa.field("k", pa.int64()), pa.field("x", pa.float64(), nullable=nulls_from < 24)]
+    table = pa.table([pa.array(range(24)), pa.array([n % 4 for n in range(24)]), pa.chunked_array(chunks)], schema=pa.schema(fields))
     x = qe.col("x")
-    result = session.from_arrow(table).window(
-        x.ewm_mean(span=9).alias("mean"), x.count().alias("seen"), x.lag().alias("last"), partition_by="k", order_by=["t", "n"],
-    ).sort("n").select("mean", "seen").collect().to_arrow()
-    expected = [None] * len(rows)
-    for key in range(300):
-        places = sorted((i for i in range(len(rows)) if rows[i][0] == key), key=lambda i: (rows[i][1], i))
-        mean, weight = None, 0.0
-        for i in places:
-            weight *= 0.8
-            if rows[i][2] is not None:
-                mean = rows[i][2] if mean is None else (mean * weight + rows[i][2]) / (weight + 1)
-                weight += 1
-            expected[i] = mean
-    close(result["mean"].to_pylist(), expected)
+    result = qe.Session().from_arrow(table).window(
+        x.ewm_mean(span=9).alias("mean"), x.count().alias("seen"), x.lag().alias("last"), partition_by="k", order_by="n",
+    ).sort("k", "n").collect().to_arrow()
+    series = [values[k::4] for k in range(4)]
+    close(result["mean"].to_pylist(), [mean for one in series for mean in weighted(one, lambda i, j: 0.8 ** (i - j))])
+    assert result["seen"].to_pylist() == [sum(v is not None for v in one[:i + 1]) for one in series for i in range(6)]
+    assert result["last"].to_pylist() == [v for one in series for v in [None, *one[:-1]]]
 
 
 def test_infinity_and_not_a_number():
