@@ -3798,7 +3798,7 @@ class JoinState {
     };
     // What is not freed yet still counts against the query. So the next stage begins before that
     // only if hardly any of the limit is in use. Else it could spill, or fail, for memory that it
-    // gets a moment later.
+    // gets a moment later. Rows of the application do not count, so they can always go last.
     const auto& state = budget_->state();
     const bool early = state->Available() >= state->limit - state->limit / 16;
     if (early) {

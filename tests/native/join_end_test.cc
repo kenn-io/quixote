@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// After its last rows a join frees its build side, which can take long and can run host code. Other contexts
-// do not wait for it, and the next stage does so only if there may not be enough memory for both.
+// After its last rows a join frees its build side, which can take long. Other contexts do not wait for it, and the
+// next stage does so only if there may not be enough memory for both. Rows of the application take no memory of the
+// query, and their release function can wait for what the query does next. So these always go last.
 #include "array_fixture.h"
 #include "check.h"
 #include "join.h"
@@ -11,8 +12,10 @@
 #include "runtime_factory.h"
 #include "shared_subplan.h"
 #include <atomic>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
 #include <semaphore>
@@ -27,6 +30,8 @@ constexpr uint64_t kLimit = 64 << 20;
 const Schema kLeft{{{"k", Type::Int64, false, {}}}, {}};
 const Schema kRight{{{"id", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
 
+// Whose memory the rows of the build side are in.
+enum class Rows { Query, Application };
 // What the owner of the build side sees when the join gives it back.
 using Freed = std::function<void(QueryState&, const OutputState&)>;
 
@@ -38,19 +43,44 @@ std::shared_ptr<OutputState> Channel(std::optional<Batch> batch = {}) {
   return channel;
 }
 
-Batch BuildSide(std::function<void()> freed) {
+// Memory that says when the query gives it back.
+class WatchedMemory final : public std::pmr::memory_resource {
+ public:
+  explicit WatchedMemory(std::function<void()> freed) : freed_(std::move(freed)) {}
+
+ private:
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* data, size_t bytes, size_t alignment) override {
+    std::pmr::new_delete_resource()->deallocate(data, bytes, alignment);
+    freed_();
+  }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  const std::function<void()> freed_;
+};
+
+Batch BuildSide(Rows rows, const std::shared_ptr<QueryBudget>& budget, std::function<void()> freed) {
+  const std::vector<int64_t> values{1, 2, 3, 10, 20, 30};
+  const auto bytes = std::as_bytes(std::span(values));
+  if (rows == Rows::Query) {
+    auto copy = MutableBuffer::Allocate(budget, bytes.size(), 64, std::make_shared<WatchedMemory>(std::move(freed)));
+    std::memcpy(copy.data(), bytes.data(), bytes.size());
+    const Buffer data = std::move(copy).Freeze();
+    return MakeBatch(budget, kRight, 3, std::vector<Column>{{data.Slice(0, 24), {}, 0}, {data.Slice(24, 24), {}, 0}});
+  }
   const auto ledger = std::make_shared<MemoryLedger>();
-  const std::shared_ptr<std::vector<int64_t>> data(new std::vector<int64_t>{1, 2, 3, 10, 20, 30},
-      [freed = std::move(freed)](std::vector<int64_t>* values) { delete values; freed(); });
-  const auto bytes = std::as_bytes(std::span(*data));
-  const std::vector<Column> columns{{Buffer::Import(ledger, data, bytes.first(24)), {}, 0},
-                                    {Buffer::Import(ledger, data, bytes.last(24)), {}, 0}};
+  const std::shared_ptr<std::vector<int64_t>> data(new std::vector<int64_t>(values),
+      [freed = std::move(freed)](std::vector<int64_t>* owned) { delete owned; freed(); });
+  const auto view = std::as_bytes(std::span(*data));
+  const std::vector<Column> columns{{Buffer::Import(ledger, data, view.first(24)), {}, 0},
+                                    {Buffer::Import(ledger, data, view.last(24)), {}, 0}};
   return MakeBatch(std::make_shared<QueryBudget>(ledger, kLimit), kRight, 3, columns);
 }
 
 // Runs a join that finds two rows, while its query uses `used` other bytes of the limit. A context for which
 // the join has ended calls `ended`, and comes back until it has ended for all. Throws the error of the query.
-void Join(size_t contexts, uint64_t used, const Freed& freed, const std::function<void()>& ended = [] {}) {
+void Join(Rows rows, size_t contexts, uint64_t used, const Freed& freed, const std::function<void()>& ended = [] {}) {
   auto runtime = MakeTestRuntime({contexts, 1, 4 * kLimit});
   int calls = 0;
   std::vector<Cell> values;
@@ -61,12 +91,9 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
       return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, std::vector<std::vector<Cell>>(schema.fields.size()))}));
     };
     const auto plan = QueryAccess::Data(table(kLeft).Join(table(kRight), {"k"}, {"id"})).input->join;
-    const auto output = Channel();
-    std::atomic<QueryState*> running = nullptr;
-    auto join = MakeJoinPipeline(plan, Channel(FixtureBatch(kLeft, {{3, 1, 7}})), Channel(BuildSide([&] {
-      ++calls;
-      freed(*running, *output);
-    })), output, std::make_shared<std::atomic<bool>>(false), contexts, nullptr);
+    const auto right = Channel(), output = Channel();
+    auto join = MakeJoinPipeline(plan, Channel(FixtureBatch(kLeft, {{3, 1, 7}})), right, output,
+                                 std::make_shared<std::atomic<bool>>(false), contexts, nullptr);
     std::once_flag begun;
     std::vector<std::atomic<bool>> through(contexts);
     std::atomic<size_t> left = contexts;
@@ -74,9 +101,14 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
     std::shared_ptr<BudgetState> budget;
     const auto query = RuntimeAccess::Start(session, [&, join = std::move(join)](QueryState& state, size_t index) {
       std::call_once(begun, [&] {
-        running = &state;
         budget = state.budget()->state();
         budget->Reserve(used);
+        std::lock_guard lock(right->mutex);
+        right->batch = BuildSide(rows, state.budget(), [&] {
+          ++calls;
+          freed(state, *output);
+        });
+        right->finished = true;
       });
       const auto result = join(state, index);
       {
@@ -104,18 +136,20 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
 void TheNextStageBeginsIfThereIsMemoryForBoth() {
   struct Case { uint64_t used; bool early; };
   for (auto [used, early] : {Case{0, true}, Case{kLimit / 20, true}, Case{kLimit / 16, false}, Case{kLimit / 2, false}})
-    Join(1, used, [early](QueryState&, const OutputState& output) {
-      CHECK(output.finished == early);
-      CHECK(output.sink_wake == early);
-    });
+    for (const auto rows : {Rows::Query, Rows::Application})
+      Join(rows, 1, used, [ended = early || rows == Rows::Application](QueryState&, const OutputState& output) {
+        CHECK(output.finished == ended);
+        CHECK(output.sink_wake == ended);
+      });
 }
 
 // The join ends for the other context while this one still frees.
 void NobodyWaitsForTheLock() {
-  for (const auto used : {uint64_t{0}, kLimit / 2}) {
-    std::counting_semaphore<> others(0);
-    Join(2, used, [&](QueryState&, const OutputState&) { others.acquire(); }, [&] { others.release(); });
-  }
+  for (const auto rows : {Rows::Query, Rows::Application})
+    for (const auto used : {uint64_t{0}, kLimit / 2}) {
+      std::counting_semaphore<> others(0);
+      Join(rows, 2, used, [&](QueryState&, const OutputState&) { others.acquire(); }, [&] { others.release(); });
+    }
 }
 
 void AnErrorMeanwhileLeavesNothingBehind() {
@@ -123,13 +157,14 @@ void AnErrorMeanwhileLeavesNothingBehind() {
   const Freed fail = [](QueryState& query, const OutputState&) {
     query.Fail(std::make_exception_ptr(EngineError(ErrorCode::ResourceLimit, "another context failed")));
   };
-  for (const auto used : {uint64_t{0}, kLimit / 2})
-    for (const auto& [freed, expected] : {std::pair{&cancel, ErrorCode::Cancelled}, std::pair{&fail, ErrorCode::ResourceLimit}}) {
-      std::optional<ErrorCode> code;
-      try { Join(2, used, *freed); }
-      catch (const EngineError& error) { code = error.code(); }
-      CHECK(code == expected);
-    }
+  for (const auto rows : {Rows::Query, Rows::Application})
+    for (const auto used : {uint64_t{0}, kLimit / 2})
+      for (const auto& [freed, expected] : {std::pair{&cancel, ErrorCode::Cancelled}, std::pair{&fail, ErrorCode::ResourceLimit}}) {
+        std::optional<ErrorCode> code;
+        try { Join(rows, 2, used, *freed); }
+        catch (const EngineError& error) { code = error.code(); }
+        CHECK(code == expected);
+      }
 }
 }
 
