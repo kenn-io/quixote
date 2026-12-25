@@ -167,6 +167,8 @@ void AStatementReadsOneMoment() {
   // Some of these plan a part more than once.
   for (const std::string sql : {"INSERT INTO one SELECT a.v + b.v FROM lake.s.a, lake.s.b", "CREATE TABLE three AS SELECT a.v, b.v AS w FROM lake.s.a, lake.s.b",
                                 "UPDATE one SET v = (SELECT max(a.v + b.v) FROM lake.s.a, lake.s.b)",
+                                "MERGE INTO one USING (SELECT a.v, b.v AS w FROM lake.s.a, lake.s.b) AS both ON one.v = both.v"
+                                " WHEN MATCHED THEN UPDATE SET v = both.w WHEN NOT MATCHED THEN INSERT VALUES (both.w)",
                                 "DELETE FROM one WHERE v IN (SELECT a.v + b.v FROM lake.s.a, lake.s.b)",
                                 "EXPLAIN ANALYZE SELECT * FROM lake.s.a, lake.s.b", "DESCRIBE SELECT a.v, b.v AS w FROM lake.s.a, lake.s.b",
                                 "SELECT a.v FROM lake.s.a UNION ALL SELECT v FROM lake.s.b"}) {
