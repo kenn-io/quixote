@@ -24,6 +24,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -4854,6 +4855,34 @@ std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan
   return std::make_shared<TopKCutoff>(value.column, value.type, key, sort.order.size() == 1);
 }
 
+// Whether a top-K should first find its rows by the columns that it needs for that, and then fetch these rows.
+// The other way is one pass that reads the other columns too, for each row that is among the best so far. The first
+// `known` columns of `costs` are read in either way before that.
+bool FetchPays(const ScanCosts& costs, size_t known, uint64_t limit, size_t filters, const TopKCutoff* cutoff) {
+  if (!costs.rows) return false;
+  const auto wanted = static_cast<double>(limit);
+  // Nobody knows how many rows the filters keep. Only the logarithm of that counts.
+  const auto rows = std::max(wanted, costs.rows * std::pow(0.2, static_cast<double>(filters)));
+  // In random order, row number n is among the best `wanted` so far with a probability of wanted / n.
+  const auto candidates = cutoff ? wanted * (1 + std::log(rows / wanted)) : rows;
+  // How much of a column is read for some rows anywhere in it.
+  const auto part = [](double some, double pages) { return 1 - std::exp(-some / pages); };
+  // The scan compares numbers with the worst of the best rows, but texts only the bounds of a row group.
+  const bool by_part = cutoff && cutoff->is_text();
+  const auto passed = by_part ? part(candidates, costs.parts) * rows : candidates;
+  double fetch = 0, one_pass = 0;
+  for (size_t i = 0; i < costs.columns.size(); ++i) {
+    const auto& column = costs.columns[i];
+    // To hand a row on costs about half of decoding it.
+    const auto hand_on = column.plain / costs.rows / 2;
+    fetch += column.bytes * part(wanted, column.pages) + wanted * hand_on;
+    one_pass += passed * hand_on;
+    if (i >= known) one_pass += column.bytes * part(candidates, by_part ? costs.parts : column.pages);
+  }
+  // The fetch starts when the first pass has ended, and threads have less of it to share. Chosen by measurement.
+  return 1.2 * fetch < one_pass;
+}
+
 bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
     const std::shared_ptr<Input>& input, const std::shared_ptr<const BoundPlan>& scan_stage,
     const std::shared_ptr<const BoundPlan>& sort_stage,
@@ -4879,8 +4908,6 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (offset > UINT64_MAX - k) return false;
   const uint64_t total_k = k + offset;
   if (total_k > kLateTopKMaxRows) return false;
-  if (const auto est = input->scan->EstimatedRows(); est && total_k > *est / kLateTopKMaxRatio)
-    return false;
   // RankGather retains fetched rows in memory until emission. When streaming (or
   // feeding a downstream stage) with disk spilling enabled, keep the spill-capable
   // Sort/TopK plan unless the fetched fixed-width payload and gather state fit
@@ -4916,10 +4943,19 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
       if (needed_output[c]) phase1_physical[col] = true;
     });
   }
-  bool saves_column = false;
-  for (size_t p = 0; p < num_physical; ++p)
-    if (all_physical[p] && !phase1_physical[p]) { saves_column = true; break; }
-  if (!saves_column) return false;
+  // Those that both ways read first, then the others.
+  std::vector<size_t> columns;
+  for (const bool first : {true, false})
+    for (size_t p = 0; p < num_physical; ++p)
+      if (all_physical[p] && phase1_physical[p] == first) columns.push_back(p);
+  const auto known = static_cast<size_t>(std::ranges::count_if(columns, [&](size_t p) { return phase1_physical[p]; }));
+  if (known == columns.size()) return false;
+  auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
+  if (const auto costs = input->scan->CostsOf(columns)) {
+    if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
+  } else if (const auto rows = input->scan->EstimatedRows(); rows && total_k > *rows / kLateTopKMaxRatio) {
+    return false;
+  }
 
   // Build Phase 1 key scan plan (sort key expressions + trailing UInt64 source position).
   auto key_scan_plan = std::make_shared<BoundPlan>();
@@ -4964,7 +5000,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   auto fetch_input = std::make_shared<Input>(std::move(proxy_scan));
 
   auto key_scan_ch = Channel(destination->profiler);
-  key_scan_ch->cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
+  key_scan_ch->cutoff = std::move(cutoff);
   key_scan_ch->ordered_output = contexts == 1 && !key_scan_ch->cutoff;
   auto key_topk_ch = Channel(destination->profiler);
   key_topk_ch->ordered_output = true;

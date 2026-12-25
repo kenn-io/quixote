@@ -833,6 +833,37 @@ class Plan final : public ScanPlan {
     return total.bytes();
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
+  std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
+    // A few row groups stand for all. A wide table has too many chunks to look at each.
+    constexpr size_t kSample = 4;
+    ScanCosts costs;
+    costs.columns.resize(columns.size());
+    const auto& groups = metadata.groups;
+    const auto step = std::max<size_t>(1, groups.size() / kSample);
+    double sampled = 0;
+    for (size_t g = 0; g < groups.size(); ++g) {
+      costs.rows += static_cast<double>(groups[g].rows);
+      if (g % step || !groups[g].rows) continue;
+      sampled += static_cast<double>(groups[g].rows);
+      for (size_t i = 0; i < columns.size(); ++i) {
+        const auto add = [&](const ColumnRange& range) {
+          costs.columns[i].bytes += static_cast<double>(range.length) + static_cast<double>(range.uncompressed_bytes);
+          costs.columns[i].plain += static_cast<double>(range.uncompressed_bytes);
+        };
+        if (metadata.schema.fields[columns[i]].type.is_nested()) std::ranges::for_each(groups[g].Nested(columns[i]), add);
+        else add(groups[g].Column(columns[i]));
+        costs.columns[i].pages += groups[g].footer->Pages(columns[i], groups[g].index);
+      }
+    }
+    if (!sampled) return {};
+    costs.parts = static_cast<double>(groups.size());
+    for (auto& column : costs.columns) {
+      column.bytes *= costs.rows / sampled;
+      column.plain *= costs.rows / sampled;
+      column.pages = std::max(1.0, (column.pages - 1) * costs.rows / sampled);
+    }
+    return costs;
+  }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection);
   }

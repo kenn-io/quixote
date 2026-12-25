@@ -14,6 +14,10 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 
+# A second pass for the rows of a top-K only pays if it can leave out most pages.
+MANY_PAGES = {"data_page_size": 32, "write_batch_size": 4}
+
+
 def _op_names(profile):
     assert profile is not None
     return [op["name"] for op in profile.operators]
@@ -87,7 +91,7 @@ def test_differential_all_scalar_types_and_modes(tmp_path, with_page_index, work
             table,
             path,
             row_group_size=256,
-            data_page_size=2048,
+            **MANY_PAGES,
             write_page_index=False,
             compression="zstd",
         )
@@ -149,7 +153,7 @@ def test_differential_all_scalar_types_and_modes(tmp_path, with_page_index, work
 def test_nested_payload_columns_and_nulls(tmp_path, with_page_index):
     table = _make_nested_table(2048)
     path = tmp_path / f"nested_{with_page_index}.parquet"
-    pq.write_table(table, path, row_group_size=256, data_page_size=2048, write_page_index=with_page_index)
+    pq.write_table(table, path, row_group_size=256, write_page_index=with_page_index, **MANY_PAGES)
 
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as s:
         s.register("ref", table)
@@ -258,7 +262,7 @@ def test_multifile_parquet_ties_spanning_files(tmp_path):
     paths = []
     for idx in range(3):
         p = tmp_path / f"part_{idx}.parquet"
-        pq.write_table(table.slice(idx * 800, 800), p, row_group_size=200, data_page_size=2048, write_page_index=False)
+        pq.write_table(table.slice(idx * 800, 800), p, row_group_size=200, write_page_index=False, **MANY_PAGES)
         paths.append(str(p))
 
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as s:
@@ -301,7 +305,7 @@ def test_eligibility_decline_rules_and_error_preservation(tmp_path):
     })
     dim = pa.table({"k": pa.array(list(range(0, n, 10)), pa.int64()), "d": pa.array(list(range(n // 10)), pa.int64())})
     path = tmp_path / "elig.parquet"
-    pq.write_table(table, path, row_group_size=300, write_page_index=False)
+    pq.write_table(table, path, row_group_size=300, write_page_index=False, **MANY_PAGES)
 
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as s:
         s.register("ref", table)
@@ -323,10 +327,10 @@ def test_eligibility_decline_rules_and_error_preservation(tmp_path):
         # 4. K = 0.
         t0 = assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 0")
         assert t0.num_rows == 0 and t0.column_names == ["k", "p", "txt"]
-        # 5. K larger than input / above 1/64 threshold (3000 / 64 = 46).
+        # 5. K larger than input, or so large that a second pass could leave out hardly a page.
         t_big = assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 5000")
         assert t_big.num_rows == n
-        assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 100")
+        assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 1500")
         # 6. Positive OFFSET with K + OFFSET > 2048 (does not fuse to TopK).
         assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 10 OFFSET 2040")
         # 7. Join runtime filter on scan (not a direct scan->topK).
@@ -419,11 +423,13 @@ def test_parallel_multikey_large_k_late_topk(tmp_path):
     ) as s:
         s.register("ref", table)
         s.register("pq", str(path))
-        sql = "SELECT * FROM {t} ORDER BY k1 DESC NULLS LAST, k2 ASC NULLS FIRST LIMIT 1000"
-        expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
-        for workers in (1, 4, 8):
-            res = s.sql(sql.format(t="pq")).collect(max_contexts=workers, profile=True)
-            actual = pa.table(res)
-            ops = _op_names(res.profile)
-            assert actual.equals(expected)
-            assert "TopK" in ops and "Fetch" in ops and "RankGather" in ops
+        # The scan can use a column to leave out rows, but not a sum.
+        for key, late in (("k1", False), ("k1 + 1", True)):
+            sql = f"SELECT * FROM {{t}} ORDER BY {key} DESC NULLS LAST, k2 ASC NULLS FIRST LIMIT 1000"
+            expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
+            for workers in (1, 4, 8):
+                res = s.sql(sql.format(t="pq")).collect(max_contexts=workers, profile=True)
+                actual = pa.table(res)
+                ops = _op_names(res.profile)
+                assert actual.equals(expected)
+                assert "TopK" in ops and ("Fetch" in ops) == ("RankGather" in ops) == late
