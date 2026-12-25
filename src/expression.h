@@ -326,8 +326,8 @@ struct ExprAccess {
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
-  static Expr TimeBucket(Expr value, int64_t width);
   static Expr LastDay(Expr date);
+  static Expr TimeBucket(Expr value, int64_t width);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
