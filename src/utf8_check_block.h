@@ -110,9 +110,11 @@ bool ValidWithout(uint8_t excluded, const uint8_t* data, size_t begin, size_t si
   Checker<V> checker;
   auto found = V::Zero();
   typename V::Vec input[block / V::size];
-  const auto add = [&] {
+  // Looks at each block at once: a text can go on for long after the first byte that decides.
+  const auto fails = [&] {
     for (const auto& v : input) found = V::Or(found, V::Equal(v, excluded));
     checker.Add(input);
+    return V::Any(V::Or(found, checker.error));
   };
   if (const auto left = (size - begin) % block) {
     alignas(V::size) uint8_t copy[block] = {};
@@ -122,14 +124,14 @@ bool ValidWithout(uint8_t excluded, const uint8_t* data, size_t begin, size_t si
     const size_t before = block - left;
     for (size_t k = 0; k < block; k += V::size)
       input[k / V::size] = V::And(V::Load(from + k), V::Load(clear + 32 - (before > k ? std::min(before - k, V::size) : 0)));
-    add();
+    if (fails()) return false;
     begin += left;
   }
   for (; begin < size; begin += block) {
     for (size_t k = 0; k < block; k += V::size) input[k / V::size] = V::Load(data + begin + k);
-    add();
+    if (fails()) return false;
   }
-  return !V::Any(found) && checker.Valid();
+  return checker.Valid();
 }
 
 template <class V>

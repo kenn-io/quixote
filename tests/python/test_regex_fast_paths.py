@@ -118,6 +118,14 @@ def test_utf8_across_run_boundaries(anchor):
     _check_against_duckdb(values, anchor + r"id:([^;]+);.*$", r"\1")
 
 
+@pytest.mark.parametrize("rest", [r".*$", r"[^;]*$"])
+def test_rest_with_several_characters_that_are_not_ascii(rest):
+    # The first few are decoded one by one, and whole blocks are checked after them.
+    ends = ("", "z", "\n", ";", ";" + "z" * 200, "z" * 200 + ";", "z" * 200 + "\n", "z" * 70 + ";" + "é" * 70)
+    values = [f"id:a;{('é' + 'y' * gap) * n}{end}" for n in range(8) for gap in (0, 1, 20) for end in ends]
+    _check_against_duckdb(values, f"^id:([^;]+);{rest}", r"\1")
+
+
 def test_malformed_utf8_stops_greedy_runs():
     field = b"a" * 33
     invalid = (b"\x80", b"\xc0\x80", b"\xed\xa0\x80", b"\xc2a", b"\xf4\x90\x80\x80",
@@ -125,6 +133,7 @@ def test_malformed_utf8_stops_greedy_runs():
     raw = [b"id:" + field + bad + b";end" for bad in invalid]
     raw.append(b"id:ok;" + b"\xd0\xb0" * 8 + b"\xd0!" + field)
     raw.extend(b"id:ok;" + field + bad for bad in (b"\xc2", b"\xdf", b"\xc2\xff"))
+    raw.extend(b"id:ok;" + "é".encode() * n + bad + field for n in (3, 4, 5) for bad in (b"\x80", b"\xc2"))
     raw.extend([b"id:ok;" + field + b"\xf0\x9f", b"id:ok;" + field])
     values = pa.array(raw, pa.binary()).view(pa.string())
     pattern = r"^id:([^;]+);.*$"
