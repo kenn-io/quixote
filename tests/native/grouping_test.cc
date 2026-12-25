@@ -3166,7 +3166,9 @@ void PartitionLeftHalfGroupedIsNotUsedAgain() {
       CHECK(error.code() == ErrorCode::ResourceLimit);
       failed = true;
     }
-    if (!failed) break;
+    if (failing.allocations < fail_at) break;
+    // The search for neighbors with the same key goes without the memory that it does not get.
+    if (!failed) continue;
     failing.fail_at = SIZE_MAX;
     std::array<size_t, partitions> groups{};
     std::array<bool, partitions> half{};
