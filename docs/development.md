@@ -135,8 +135,9 @@ The `cancellation` and `cancellation_parallel` tests check queued admission,
 retained output and accepted source I/O with one and four CPU workers. TBB builds
 register the corresponding `cancellation_tbb` cases. They reject early drain,
 check exact retained values and verify that the session still accepts queries.
-These diagnostic targets omit linked debug sections, except in Debug builds, so
-each executable does not copy the dependencies' large debug data.
+These diagnostic targets omit linked debug sections in every build, except in
+Debug builds and with `QUIXOTE_LINK_DEBUG_INFO`, so each executable does not copy
+the dependencies' large debug data.
 
 For native cancellation diagnostics, `build/dev/cancellation_test 128 4 2`
 emits JSON samples. Arguments are repetitions, CPU workers and the source's

@@ -1009,7 +1009,7 @@ if(BUILD_TESTING)
     if(TARGET ${target})
       if(APPLE)
         target_link_options(${target} PRIVATE -Wl,-S)
-      elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT QUIXOTE_LINK_DEBUG_INFO)
         # The sanitizer preset is a Debug build and needs line numbers in its reports.
         target_link_options(${target} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>")
       endif()
