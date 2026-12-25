@@ -365,10 +365,15 @@ void ARepeatedFieldHasTwoNames() {
   }));
   const auto type = ScanParquet(f.session, {file}).schema().fields[0].type;
   CHECK(type == Type::List(Field{"l", Type::Int64, false}));
-  const std::vector<ParquetColumn> columns{{.name = "tags", .type = Type::List(Field{"item", Type::Int64, false}), .field_ids = {5, 6}}};
+  std::vector<ParquetColumn> columns{{.name = "tags", .field_ids = {5, 6}}};
   file.field_ids = ByName({{{"l"}, 5}, {{"l", "element"}, 6}});
-  f.session.RegisterQuery("t", ScanParquet(f.session, {file}, {.columns = columns}));
-  CHECK(f.Ask("SELECT sum(tags[1]), sum(tags[2]), count(*) FROM t") == std::vector<std::string>{"499500|999000|1000"});
+  for (const auto& wanted : {Type::LargeList(Field{"item", Type::Int64, false}), Type::List(Field{"item", Type::Int64, false})}) {
+    columns[0].type = wanted;
+    const auto scan = ScanParquet(f.session, {file}, {.columns = columns});
+    CHECK(scan.schema().fields[0].type == wanted);
+    f.session.RegisterQuery("t", scan);
+    CHECK(f.Ask("SELECT sum(tags[1]), sum(tags[2]), count(*) FROM t") == std::vector<std::string>{"499500|999000|1000"});
+  }
   // The item has an ID like any field inside another one, also if the table does not ask for the list.
   const ParquetColumn price{.name = "price", .type = Type::Int64, .field_ids = {6}, .missing = Value::Int64(-1)};
   CHECK(Has(FailsWith(f, {file}, {price}), "inside another one"));

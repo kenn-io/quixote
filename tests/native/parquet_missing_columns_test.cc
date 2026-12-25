@@ -248,13 +248,13 @@ void EveryTypeCanHaveAValue() {
   }
 }
 
-// 30 GB if each row had its own copy.
+// 3 GB if each row had its own copy.
 void ALongTextStaysOnce() {
   Folder folder;
   const auto runtime = MakeTestRuntime({4, 2, 64 << 20});
   Session session(runtime, 48 << 20);
-  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 300000)", {.row_group_rows = 150000, .page_rows = 20000});
-  const std::string text(100000, 'x');
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 3000)", {.row_group_rows = 1500, .page_rows = 200});
+  const std::string text(1 << 20, 'x');
   const std::vector<ParquetColumn> columns{{.name = "id", .type = Type::Int64}, {.name = "s", .type = Type::Utf8, .missing = Value::Utf8(text)}};
   const auto before = runtime->stats().metadata_logical_bytes;
   {
@@ -265,11 +265,11 @@ void ALongTextStaysOnce() {
   CHECK(runtime->stats().metadata_logical_bytes == before);
   session.RegisterQuery("t", ScanParquet(session, {{.path = path}}, {.columns = columns}));
   using Lines = std::vector<std::string>;
-  CHECK(Ask(session, "SELECT count(*), sum(strlen(s)) FROM t") == Lines{"300000|30000000000"});
-  CHECK(Ask(session, "SELECT count(*) FROM t WHERE s LIKE '%xy%' OR id % 3 = 0") == Lines{"100000"});
-  CHECK(Ask(session, "SELECT id, s FROM t WHERE id = 299999") == Lines{"299999|" + text});
-  CHECK(Ask(session, "SELECT id, strlen(s) FROM t ORDER BY id DESC LIMIT 2") == (Lines{"299999|100000", "299998|100000"}));
-  CHECK(Ask(session, "SELECT strlen(s), count(*) FROM t GROUP BY s") == Lines{"100000|300000"});
+  CHECK(Ask(session, "SELECT count(*), sum(strlen(s)) FROM t") == Lines{"3000|3145728000"});
+  CHECK(Ask(session, "SELECT count(*) FROM t WHERE s LIKE '%xy%' OR id % 3 = 0") == Lines{"1000"});
+  CHECK(Ask(session, "SELECT id, s FROM t WHERE id = 2999") == Lines{"2999|" + text});
+  CHECK(Ask(session, "SELECT id, strlen(s) FROM t ORDER BY id DESC LIMIT 2") == (Lines{"2999|1048576", "2998|1048576"}));
+  CHECK(Ask(session, "SELECT strlen(s), count(*) FROM t GROUP BY s") == Lines{"1048576|3000"});
 }
 
 void AFileCanLackEveryColumn() {
