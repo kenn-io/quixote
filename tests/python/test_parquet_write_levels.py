@@ -2,7 +2,6 @@
 import datetime
 import os
 import random
-import sys
 
 import duckdb
 import pyarrow as pa
@@ -216,10 +215,11 @@ def test_no_write_fails_because_there_is_no_memory_to_compare(tmp_path, codec):
     while enough - too_small > 1 << 14:
         middle = (too_small + enough) // 2
         too_small, enough = (too_small, middle) if size(middle) else (middle, enough)
-    sizes = [size(enough + (step << 15)) for step in range(16)]
-    assert min(sizes) == best
-    if sys.platform == "linux":  # How much memory a growing buffer takes depends on the standard library.
-        assert sizes[0] > 1.05 * best  # The pages stayed plain.
+    # Where the comparison only just fits, the page has to fit after it as well. That can be a few KiB of all limits, and
+    # where they are depends on how the standard library lets a buffer grow.
+    sizes = [size(enough + (step << 12)) for step in range(128)]
+    assert None not in sizes and min(sizes) == best
+    assert sizes[0] > 1.05 * best  # The pages stayed plain.
 
 
 @pytest.mark.parametrize("codec, value", [("gzip", lambda i: 2**40), ("snappy", lambda i: i)])
