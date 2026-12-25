@@ -55,8 +55,9 @@ struct ParquetColumn {
 struct ParquetScanOptions {
   // The columns of the table, in its order. Either all have field IDs or none. With IDs, the name of a column
   // in a file does not matter, and a file that has no IDs is an error: a name could belong to a column that
-  // was dropped. Each file must have each column with this type, and what is inside a struct, list or map must
-  // be the same. A column that is not nullable here is nullable in the query if a file could hold a null.
+  // was dropped. Without IDs, no name may have belonged to another column before. Each file must have each
+  // column with this type, and a struct, list or map must be the same inside. A column that is not nullable
+  // here is nullable in the query if a file could hold a null.
   // Empty: the columns of the first file, by name, as above.
   std::vector<ParquetColumn> columns = {};
 };

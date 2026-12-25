@@ -968,7 +968,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   const auto& f = node.field;
   const bool nullable = f.repetition_type == format::FieldRepetitionType::OPTIONAL;
   const auto repeated = format::FieldRepetitionType::REPEATED;
-  ids.push_back(f.__isset.field_id ? f.field_id : -1);
+  ids.push_back(f.__isset.field_id && f.field_id >= 0 ? f.field_id : -1);
   if (f.repetition_type == repeated && !repeated_element) {
     auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, true);
     return {f.name, Type::List(std::move(item)), false};
@@ -1048,7 +1048,7 @@ std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table)
   bool unnamed = false;
   const auto add = [&](auto&& self, const WireNode& node, std::optional<size_t> root) -> void {
     CheckStack();
-    if (!node.field.__isset.field_id) unnamed |= root.has_value();
+    if (!node.field.__isset.field_id || node.field.field_id < 0) unnamed |= root.has_value();
     else if (!ids.emplace(node.field.field_id, root).second)
       throw EngineError(ErrorCode::Invalid, "two fields have the field ID " + std::to_string(node.field.field_id));
     for (const auto& child : node.children) self(self, child, {});

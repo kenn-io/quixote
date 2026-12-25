@@ -160,6 +160,7 @@ void ADoubtIsAnError() {
   CHECK(Has(message, "'price'") && Has(message, "9") && Has(message, "old file"));
   // A file from outside. Its price could be either.
   CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {}))}, {id, price}), "no field IDs"));
+  CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {{"id", -1}, {"price", -1}}))}, {id, price}), "no field IDs"));
   CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {{"id", 1}}))}, {id, price}), "some have none"));
   // Another column without an ID does not matter if the one that is asked for is there.
   CHECK(ScanParquet(f.session, {InMemory(f.File(sql, {{"id", 1}}))}, {.columns = {id}}).Collect().num_rows() == 5);

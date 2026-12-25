@@ -30,6 +30,12 @@ A row group or a long run of hidden rows is skipped without decoding. In a profi
 `rows_in`, `rows_out`, the rows of join filters and the rows of a span leave
 hidden rows out. The number of row groups and pages describes the file as it is.
 
+`ParquetScanOptions::columns` gives a scan the columns of a table. `TableColumns` finds
+them in each footer by field ID or by name (`FindColumns`). Everything that a file has
+stays with its partition: its names, encodings and whether a column can hold nulls.
+Only the schema of the scan is that of the table. Such a scan does not use the Arrow
+schema in a footer, because the table says how wide the offsets of a text are.
+
 Select a subset at scan construction when the file has other flat types:
 
 ```python
