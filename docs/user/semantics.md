@@ -67,7 +67,7 @@ fit the query budget together with its result, or the query raises
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
-| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units at the finer one. Parquet output supports microseconds, naive or UTC. |
+| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output supports microseconds, naive or UTC. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
@@ -540,6 +540,10 @@ in input order. An offset at or beyond the end returns an empty result.
 `limit(0)` validates the plan/schema without pulling input. Other limits stop
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
+The expressions of the select list right before a limit are computed after it, so
+a row that the limit or its offset leaves out raises no error there either. DuckDB
+does the same. Filters, sort keys, window functions and the inputs of aggregates
+are computed for all rows that the limit needs to choose from.
 A limit on groups with no sort between them returns any groups, each with all of
 its rows. Quixote groups only the rows it needs for them, and stops reading early
 when there is nothing to aggregate. Foreign stream callbacks and blocking file

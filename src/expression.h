@@ -312,6 +312,7 @@ struct ExprAccess {
   // The column in this place of the input, also one that is hidden. A column by name has the value 0.
   static Expr ColumnAt(size_t place) { return Make({Op::Column, {}, static_cast<int64_t>(place) + 1}); }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
+  static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
@@ -458,6 +459,11 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
 class TopKCutoff;
+// What an aggregate without groups needs to know of a column.
+struct SummaryNeed {
+  bool extremes = false;  // The least and the greatest value.
+  bool count = false;     // How many values are not NULL.
+};
 struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
@@ -472,9 +478,16 @@ struct ScanProjection {
   // Physical columns whose output slots receive Int64 byte lengths. Filter
   // slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
+  // utf8.h. A scan decides that for each batch.
+  std::vector<size_t> coded_text;
+  // Not for a dictionary of single bytes: a grouping by two such texts looks up the pair of bytes.
+  bool single_bytes_as_text = false;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
+  // One for each output if nothing else is needed of any. The scan may then skip rows and say this about them instead.
+  std::vector<SummaryNeed> summaries;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
@@ -482,5 +495,7 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = 
 // Turn each ByteLength of a string column that nothing else reads into an Int64
 // column, and list the columns whose output slots must then receive lengths.
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
+// List the text columns that a grouping uses as keys and for nothing else in `coded_text`.
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail

@@ -377,6 +377,12 @@ struct StatementAst {
 StatementAst ParseStatement(std::string_view sql);
 std::vector<StatementAst> ParseScript(std::string_view script);
 
+// The most expression nodes a GROUP BY may expand to before ParseStatement
+// rejects it, well above any real query. The parser snapshots this on the
+// thread that parses; tests lower it there to reach the rejection with small
+// inputs instead of copying a million nodes.
+inline thread_local size_t sql_max_grouping_nodes = size_t{1} << 20;
+
 // Prepared parameter binding (used by ADBC prepared statements).
 struct BoundParam {
   Type type = Type::Int32;

@@ -76,9 +76,9 @@ struct ParquetSchema {
       if (!type.is_nested()) {
         // The writer encodes timestamps as microseconds (naive or UTC); refuse other
         // temporal layouts rather than write values with the wrong meaning.
-        if ((type.id() == TypeId::Timestamp &&
-             (type.unit() != TimeUnit::Micro || !(type.timezone().empty() || type.timezone() == "UTC"))) ||
-            type.is_time())
+        if (writes && ((type.id() == TypeId::Timestamp &&
+                        (type.unit() != TimeUnit::Micro || !(type.timezone().empty() || type.timezone() == "UTC"))) ||
+                       type.is_time()))
           throw EngineError(ErrorCode::NotImplemented, "Parquet output does not support " + type.ToString() +
                                                            " (column " + std::string(name) + ")");
         ParquetLeaf leaf{root, children, {}, type, definition, repetition};
