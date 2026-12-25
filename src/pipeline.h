@@ -124,6 +124,15 @@ struct OutputState {
   size_t extra_head = 0, extra_count = 0;
   std::atomic<bool> has_batch{false};
   size_t max_buffered = 1;
+  // Whether the stage makes rows, or hands on those of another one, and so holds some batches. All such stages of the
+  // query share `making`: how many there are, and what the contexts that make rows take together if there is little
+  // memory. Set before the query runs.
+  bool holds_rows = false;
+  struct Making {
+    size_t steps = 1;
+    std::atomic<uint64_t> bytes{0};
+  };
+  std::shared_ptr<Making> making = std::make_shared<Making>();
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
   // Set before the first batch if the rows are complete groups already, by the
