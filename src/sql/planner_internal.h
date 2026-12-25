@@ -296,8 +296,7 @@ struct PlannerState {
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
-  // The table an UPDATE or DELETE rewrites, at the version it read; a TableRefAst with
-  // rewrite_source set reads it.
+  // The table that an UPDATE, DELETE or MERGE changes, at the version it read (ReadTarget in rewrite.h).
   std::optional<Query> rewrite_source;
   // INSERT ... VALUES: this VALUES list binds each value with its column's type, as CAST
   // would, so an untyped NULL or a string converts directly.

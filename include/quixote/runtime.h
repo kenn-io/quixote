@@ -19,10 +19,10 @@ class Table;
 class Query;
 class BatchSource;
 class AggregateFunction;
-class FunctionEvaluator;
 class BindContext;
 class Catalog;
 class Type;
+struct ScalarFunction;
 struct ScanRequest;
 struct TableFunction;
 struct Schema;
@@ -37,6 +37,8 @@ struct CatalogAccess;
 }
 struct RuntimeOptions {
   std::size_t cpu_threads = 1;
+  // For local files and spilling. Sources, functions and files of the application can wait for as long as they like,
+  // so each of their calls has another thread, which starts when it is needed.
   std::size_t io_threads = 1;
   uint64_t memory_limit = 512 * 1024 * 1024;
   std::filesystem::path spill_directory{};
@@ -108,7 +110,7 @@ class QUIXOTE_EXPORT Session {
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
   // A table that can be read again and again. Each execution calls `open` at most
-  // once, on an I/O worker, and reads the new source it returns; planning never
+  // once, on a thread that may wait, and reads the new source it returns; planning never
   // calls it. Executions can call it at the same time. The query applies its own
   // filters to every row. `open` lives as long as the queries made from it.
   Query FromSource(Schema schema,
@@ -135,17 +137,16 @@ class QUIXOTE_EXPORT Session {
   // a statement that runs meanwhile can still call the function.
   bool UnregisterCatalog(std::string_view name);
   // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` in a SELECT list. Each
-  // execution calls `open` on an I/O thread before the first rows, at least once for each
-  // call that runs. A call does not run if there are no rows or nobody reads its result, and
-  // equal calls in one SELECT list are one call. `open` returns a new evaluator each time.
-  // Executions can call it at the same time. Planning never calls it.
+  // execution calls `function.open` before the first rows, at least once for each call that
+  // runs. A call does not run if there are no rows or nobody reads its result, and equal calls
+  // in one SELECT list are one call. Executions can call it at the same time. Planning never
+  // calls it.
   // The answer must depend on the arguments alone: a call can be repeated, left out, or made
   // for a row that the query drops later. Names that differ only in ASCII case are one name.
   // Registering a name again replaces the function. The name of a built-in function is an
   // error, so give yours a prefix: a later release can add a built-in with a plain name. The
-  // session keeps `open`, so it must not own the session.
-  void RegisterFunction(std::string name, std::vector<Type> arguments, Type result,
-                        std::function<std::shared_ptr<FunctionEvaluator>()> open);
+  // session keeps `function`, so it must not own the session.
+  void RegisterFunction(std::string name, ScalarFunction function);
   // Returns whether there was such a function. Queries already planned keep working.
   bool UnregisterFunction(std::string_view name);
   // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` as an aggregate, also beside built-in

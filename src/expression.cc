@@ -2002,16 +2002,22 @@ bool DecimalCanFail(const BoundExpr& e) {
     }
     case Op::Multiply: return digits < e.left->type.precision() + e.right->type.precision();
     case Op::Modulo: return !NeverZero(*e.right);
-    case Op::Cast: return !FitsType(e.left->type, e.type);
+    case Op::Cast: {
+      const auto from = e.left->type;
+      if (!from.integer_bits()) return !FitsType(from, e.type);
+      const int most = from.integer_bits() == 64 ? (from.is_unsigned_integer() ? 20 : 19)
+                     : from.integer_bits() == 32 ? 10 : from.integer_bits() == 16 ? 5 : 3;
+      return digits - e.type.scale() < most;
+    }
     case Op::IfElse: return !FitsType(e.right->type, e.type) || !FitsType(e.otherwise->type, e.type);
     case Op::Coalesce: return !FitsType(e.left->type, e.type) || !FitsType(e.right->type, e.type);
     case Op::NullIf: return !FitsType(e.left->type, e.type);
     default: return true;
   }
 }
-// Whether the operator can fail on a row although its operands did not, or could if its result
-// were stored: text can outgrow the offsets of a batch.
-bool CanFail(const BoundExpr& e) {
+}  // namespace
+
+bool OperatorCanFail(const BoundExpr& e) {
   if (!IsComputed(e)) return false;
   if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
@@ -2034,6 +2040,7 @@ bool CanFail(const BoundExpr& e) {
              !(e.type.integer_bits() && PossibleRange(*e.left).first > IntegerRange(e.type).first);
     case Op::Cast: {
       const auto from = e.left->type;
+      if (from.id() == TypeId::Decimal128) return !e.type.is_floating();
       if (!from.integer_bits()) return !(from == Type::Float32 && e.type == Type::Float64);
       if (e.type.is_floating()) return false;
       if (!e.type.integer_bits()) return true;
@@ -2045,12 +2052,10 @@ bool CanFail(const BoundExpr& e) {
   }
 }
 
-}  // namespace
-
 bool CanFailOnAnyRow(const BoundExpr& e) {
   CheckStack();
   // The operand of another operator, unlike a result, is not stored as text.
-  const bool fails = !e.type.has_byte_offsets() ? CanFail(e) : IsComputed(e) &&
+  const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
        e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
        (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
@@ -2069,7 +2074,7 @@ struct ExprWalk {
   Seen Of(const BoundExpr& e) {
     CheckStack();
     if (const auto known = seen.find(&e); known != seen.end()) return known->second;
-    Seen all{1, CanFail(e)};
+    Seen all{1, OperatorCanFail(e)};
     const auto add = [&](const auto& part) {
       if (!part) return;
       const auto one = Of(*part);
@@ -2646,7 +2651,16 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
     const bool reads_value = ReadsFrame(node.op) && !IsAggregate(node.op);
     if (ReadsFrame(node.op)) fn.frame = bound_frame;
-    if (navigation || reads_value || (IsAggregate(node.op) && node.op != Op::CountRows)) {
+    if (node.op == Op::EwmMean) {
+      const auto input = Bind(*node.left, source, false).field.type;
+      if (!input.integer_bits() && !input.is_floating() && input.id() != TypeId::Decimal128)
+        throw EngineError(ErrorCode::Type, "an exponentially weighted mean requires numbers, not " + input.ToString());
+      const auto real = ExprAccess::Make(*node.left).Cast(Type::Float64);
+      fn.column = WindowValueColumn(projected, Bind(ExprAccess::Get(real), source, false));
+      fn.decay = BindDecay(node, order_types);
+      field.type = Type::Float64;
+      field.nullable = true;
+    } else if (navigation || reads_value || (IsAggregate(node.op) && node.op != Op::CountRows)) {
       auto value = Bind(*node.left, source, false);
       fn.column = WindowValueColumn(projected, value);
       if (navigation) {
