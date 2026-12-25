@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/interval.h"
 
+#include <algorithm>
 #include <cctype>
 #include <span>
 #include <utility>
@@ -51,9 +52,15 @@ class Reader {
 
   std::vector<ExprAst> Read() {
     std::string_view rest = text_;
+    // Drop trailing spaces once. Scanning them from the end on every element
+    // (to recognise a trailing "ago") made a long literal take time quadratic
+    // in its length.
+    rest = rest.substr(0, rest.find_last_not_of(" \t\n\r\v\f") + 1);
     bool any = false, time_of_day = false;
     for (SkipSpace(rest); !rest.empty(); SkipSpace(rest)) {
-      if (const auto word = rest.substr(0, rest.find_last_not_of(" \t\n\r\v\f") + 1); any && detail::FoldAscii(word) == "ago") {
+      // A trailing "ago" negates the whole interval; it is the entire remainder.
+      if (any && rest.size() == 3 &&
+          std::ranges::equal(rest, std::string_view("ago"), [](char a, char b) { return (a | 0x20) == (b | 0x20); })) {
         for (auto& value : fields_) value = -value;
         break;
       }
