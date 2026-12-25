@@ -241,6 +241,11 @@ bool HasOverlapSet(const std::set<size_t>& a, const std::set<size_t>& b) {
   return false;
 }
 
+// Whether different values of a type stay different where a join compares them with those of the other type.
+bool StayDistinct(Type type, Type other) {
+  return type == other || (type.integer_bits() && other.integer_bits() && type.is_unsigned_integer() == other.is_unsigned_integer());
+}
+
 // Where the column of a leaf's ColumnRef is in the schema of its query, or SIZE_MAX.
 size_t LeafField(const Relation& leaf, size_t col_idx) {
   if (col_idx >= leaf.columns.size()) return SIZE_MAX;
@@ -612,15 +617,25 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   for (size_t leaf = 0; leaf < lookups.size(); ++leaf) {
     if (leaf_stats[leaf].unique.empty()) continue;
     std::vector<uint32_t> partners(detail::QueryAccess::OutputSchema(leaves[leaf].query).fields.size());
-    const auto compare = [&](size_t with_leaf, size_t col_idx, uint32_t others) {
-      const auto field = with_leaf == leaf ? LeafField(leaves[leaf], col_idx) : SIZE_MAX;
-      if (field < partners.size()) partners[field] |= others & ~(uint32_t{1} << leaf);
+    const auto compare = [&](size_t col_idx, size_t other, Type other_type) {
+      const auto field = LeafField(leaves[leaf], col_idx);
+      if (field < partners.size() && StayDistinct(leaves[leaf].columns[col_idx].type, other_type)) partners[field] |= uint32_t{1} << other;
     };
-    for (const auto& ec : equiv_classes)
-      for (const auto& m : ec.members) compare(m.leaf, m.col_idx, ec.leaf_mask);
+    for (const auto& ec : equiv_classes) {
+      const auto own = std::ranges::find(ec.members, leaf, &EquivMember::leaf);
+      if (own == ec.members.end()) continue;
+      for (const auto& m : ec.members)
+        if (m.leaf != leaf) compare(own->col_idx, m.leaf, leaves[m.leaf].columns[m.col_idx].type);
+    }
     for (const auto& de : direct_eqs) {
-      if (de.lhs && std::has_single_bit(de.rhs_mask)) compare(de.lhs->leaf, de.lhs->col_idx, de.rhs_mask);
-      if (de.rhs && std::has_single_bit(de.lhs_mask)) compare(de.rhs->leaf, de.rhs->col_idx, de.lhs_mask);
+      const auto& sides = multi[de.pred_idx].ast.args;
+      const auto compare_with = [&](const std::optional<ResolvedLeafCol>& own, uint32_t others, const ExprAst& value) {
+        if (!own || own->leaf != leaf || !std::has_single_bit(others)) return;
+        const size_t other = std::countr_zero(others);
+        compare(own->col_idx, other, BindExpr(st, value, leaves[other].columns).type);
+      };
+      compare_with(de.lhs, de.rhs_mask, sides[1]);
+      compare_with(de.rhs, de.lhs_mask, sides[0]);
     }
     for (const auto& columns : leaf_stats[leaf].unique) {
       auto& compared = lookups[leaf].emplace_back();

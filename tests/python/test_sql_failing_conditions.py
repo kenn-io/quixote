@@ -71,16 +71,33 @@ def test_a_free_join_order_starts_with_a_key_that_is_unique(session, name):
     assert pa.table(result)["n"].to_pylist() == [2 * 2 * 2]
 
 
-@pytest.mark.parametrize("also", ["", "AND g.m = w.place"], ids=["one_of_two_keys", "a_rank_with_ties"])
-def test_a_join_order_stays_if_no_key_is_known_to_be_unique(session, also):
-    # Only one x is in both g and h, and each of its rows meets all of w. A join of g and w first gives all pairs.
+# Nothing here says that a row of g meets at most one of w. It meets all of them.
+REPEATED = {
+    "one_of_two_keys": ("SELECT one FROM ones GROUP BY one, id", "g.n = w.one"),
+    "a_rank_with_ties": ("SELECT one, rank() OVER (PARTITION BY one ORDER BY count(*)) AS place FROM ones GROUP BY one, id",
+                         "g.n = w.one AND g.m = w.place"),
+    "integers_as_doubles": ("SELECT large FROM (SELECT 4611686018427387904 + id AS large FROM ones) GROUP BY large", "g.large = w.large"),
+    "integers_as_computed_doubles": ("SELECT large FROM (SELECT 4611686018427387904 + id AS large FROM ones) GROUP BY large",
+                                     "g.large + g.m - 1 = w.large"),
+    "decimals_as_doubles": ("SELECT large FROM (SELECT CAST('1' || repeat('0', 28) || ten_more AS DECIMAL(38, 0)) AS large FROM ones) GROUP BY large",
+                            "g.larger = w.large"),
+    "a_cast_that_gives_null": ("SELECT rank() OVER (ORDER BY digit) AS place FROM"
+                               " (SELECT TRY_CAST(ten_more AS DECIMAL(1, 0)) AS digit FROM ones GROUP BY ten_more)", "g.m = w.place"),
+}
+
+
+@pytest.mark.parametrize("name", REPEATED)
+def test_a_join_order_stays_if_no_key_is_known_to_be_unique(session, name):
+    # Only one x is in both g and h. A join of g and w first gives all pairs of their rows.
     n = 20
     session.register("some", session.from_arrow(pa.table({"x": range(n), "y": [i % 7 for i in range(n)]})).collect())
     session.register("others", session.from_arrow(pa.table({"x": range(n - 1, 2 * n - 1), "y": [i % 5 for i in range(n)]})).collect())
-    session.register("ones", session.from_arrow(pa.table({"one": [1] * n, "id": range(n)})).collect())
-    result = session.sql(f"""WITH g AS (SELECT x, y, count(*) AS n, min(1) AS m FROM some GROUP BY x, y), h AS (SELECT x, y FROM others GROUP BY x, y),
-            w AS (SELECT one, id, rank() OVER (PARTITION BY one ORDER BY count(*)) AS place FROM ones GROUP BY one, id)
-        SELECT count(*) AS n FROM g, h, w WHERE g.x = h.x AND g.n = w.one {also}""").collect(profile=True)
+    session.register("ones", session.from_arrow(pa.table({"one": [1] * n, "id": range(n), "ten_more": range(10, 10 + n)})).collect())
+    w, condition = REPEATED[name]
+    result = session.sql(f"""WITH g AS (SELECT x, y, count(*) AS n, min(1) AS m, min(4611686018427387904e0) AS large, min(1e30) AS larger
+                                        FROM some GROUP BY x, y),
+            h AS (SELECT x, y FROM others GROUP BY x, y), w AS ({w})
+        SELECT count(*) AS n FROM g, h, w WHERE g.x = h.x AND {condition}""").collect(profile=True)
     assert largest_join(result) <= n
     assert pa.table(result)["n"].to_pylist() == [n]
 

@@ -814,13 +814,12 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   return stats;
 }
 
-// What is known to be unique after a stage that only computes columns.
+// What is known to be unique after a stage that only computes columns. Most casts can make two values equal.
 void KeepUnique(const BoundPlan& stage, std::vector<std::vector<size_t>>& unique) {
   std::erase_if(unique, [&](auto& columns) {
     for (auto& c : columns) {
       const auto at = std::ranges::find_if(stage.values, [&](const auto& value) {
-        const auto* col = UnwrapLosslessCol(value.get());
-        return col && col->column == c;
+        return value->op == Op::Column && value->column == c;
       });
       if (at == stage.values.end()) return true;
       c = at - stage.values.begin();
