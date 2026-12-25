@@ -210,8 +210,8 @@ class Pusher {
     const bool left_free = type != JoinType::Right && type != JoinType::Full && !only_right;
     const bool right_free = type == JoinType::Inner || type == JoinType::Cross || type == JoinType::Right || only_right;
     Conditions left, right;
-    // The join tests fewer pairs then.
-    if (!join.filter || CanSkip(join.filter->predicates)) {
+    // The join tests fewer pairs then. One that aggregates over a range of time stays as it is, since a sum can fail.
+    if ((!join.filter || CanSkip(join.filter->predicates)) && !(join.asof && join.asof->aggregates)) {
       for (const auto& condition : conditions) {
         const auto in = [&](bool is_right) {
           return Over(condition.expr, [&](size_t c) -> std::optional<size_t> {

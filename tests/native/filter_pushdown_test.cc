@@ -26,7 +26,7 @@ constexpr uint64_t kRows = 200;
 const std::string kSales =
     "CREATE TABLE sales AS SELECT NULLIF(range % 25, 24) AS day, range % 4 AS shop, range AS price,"
     " CASE WHEN range % 3 = 0 THEN 0.0e0 ELSE -0.0e0 END AS zero, CASE WHEN range % 25 = 7 THEN 'x' ELSE '5' END AS text,"
-    " 'only one' AS tenant, CASE WHEN range % 50 = 1 THEN CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0))"
+    " 'only one' AS tenant, CASE WHEN range % 50 = 1 THEN CAST('50000000000000000000000000000000000000' AS DECIMAL(38, 0))"
     " ELSE CAST(1 AS DECIMAL(38, 0)) END AS amount FROM range(0, 200)";
 const std::string kDaily = "(SELECT day, sum(price) AS total, count(*) AS n FROM sales GROUP BY day)";
 constexpr int64_t kTotal5 = 740;  // Of day 5.
@@ -129,14 +129,19 @@ int main() {
     const auto zeros = Run(session, "SELECT n FROM (SELECT zero, count(*) AS n FROM sales GROUP BY zero)"
                                     " WHERE atan2(zero, -1.0e0) = atan2(0.0e0, -1.0e0)");
     CHECK(zeros.rows.empty() || zeros.rows == Rows{{kRows}});
-    for (const auto& [sql, message] : kFailures) {
+    const auto expect_failure = [&](const std::string& name, const Query& query, const std::string& message) {
       std::string got = "no error";
-      try { (void)session.Sql(sql).Collect(); }
+      try { (void)query.Collect(); }
       catch (const EngineError& error) { got = error.what(); }
-      if (got.find(message) != std::string::npos) continue;
-      std::cerr << sql << "\n  " << got << '\n';
+      if (got.find(message) != std::string::npos) return;
+      std::cerr << name << "\n  " << got << '\n';
       ++wrong;
-    }
+    };
+    for (const auto& [sql, message] : kFailures) expect_failure(sql, session.Sql(sql), message);
+    // Around a sale of day 1 there are two of the largest amounts, and around one of day 5 there is one.
+    const auto sales = session.Sql("SELECT day, tenant, price, amount FROM sales");
+    expect_failure("window join", sales.WindowJoin(sales, {"tenant"}, {"tenant"}, "price", "price", {Col("amount").Sum().Alias("around")}, {-50, 0})
+        .GroupBy({Col("day")}, {Col("around").Max().Alias("most")}).Filter(Col("day").Equal(Lit(int64_t{5}))), "overflow");
   }
   return wrong != 0;
 }
