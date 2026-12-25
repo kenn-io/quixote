@@ -1223,7 +1223,7 @@ class BuildStore {
         rows_(r), next_(r), chains_(r), index_(r), task_batches_(r), keyless_(plan.right_keys.empty()),
         parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r) {}
 
-  // Before the store goes: its rows of the application go at the end of the step.
+  // Before the store goes: rows of the application go at the end of the step.
   void KeepRows(const QueryBudget& budget) const {
     for (const auto& batch : batches_) SpentRows::Keep(batch, budget);
     for (const auto& column : key_columns_) SpentRows::Keep(column, budget);
@@ -2934,7 +2934,7 @@ class GraceJoin {
       flush_helpers_ = std::min<size_t>({contexts_ - 2, q.io_threads() - 2, 3});
     unwritten_ = kPartitions + 1;
     next_bucket_ = 0;
-    q.StartIO(index, [this, &q] { WriteBuckets(q); });
+    q.StartIO(index, [this, &q] { SpentRows::Run(q, [&] { WriteBuckets(q); }); });
     if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.Wake();
     return InvokeResult::Ready;
   }
@@ -2944,12 +2944,11 @@ class GraceJoin {
   bool JoinFlush(QueryState& q, size_t index) {
     if (!writing_ || !flush_helpers_ || next_bucket_ >= kPartitions + 1) return false;
     --flush_helpers_;
-    q.StartIO(index, [this, &q] { WriteBuckets(q); });
+    q.StartIO(index, [this, &q] { SpentRows::Run(q, [&] { WriteBuckets(q); }); });
     return true;
   }
 
   void WriteBuckets(QueryState& q) {
-    const SpentRows spent(q);
     std::pmr::vector<Column> gathered(r_);
     std::pmr::vector<SpillRow> rows(r_);
     // Claiming a bucket acquires the flush it belongs to. A task that starts
@@ -4145,9 +4144,10 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
           r, query.budget(), *plan, contexts);
       lazy->state->SetBounds(bounds);
     });
-    const SpentRows spent(query);
-    if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
-    return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
+    return SpentRows::Run(query, [&] {
+      if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
+      return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
+    });
   };
 }
 }  // namespace quixote::detail

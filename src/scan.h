@@ -54,6 +54,16 @@ struct ScanOutput {
   std::span<const Column> columns;
   bool compacted;
 };
+// The stage that reads a scan.
+class ScanOwner {
+ public:
+  // Keeps the stage in place, and with it the scan, its plan and its filters.
+  virtual std::shared_ptr<const void> Keep() const = 0;
+
+ protected:
+  ~ScanOwner() = default;
+};
+
 // Private execution seam. Next runs on CPU; storage requests use StartIO.
 // Contexts have exclusive state. Ready batches are nonempty; ordinals are source
 // row offsets, so a batch advances source order by its unfiltered row count.
@@ -68,6 +78,13 @@ struct ScanOutput {
 class ScanState {
  public:
   virtual ~ScanState() = default;
+  // For a scan with ScanPlan::ReadsHostFiles(). Comes before the first Next.
+  virtual void SetOwner(const ScanOwner&) {}
+  // Nobody needs more rows. Interrupts reads of the application and does not wait for them. On any thread.
+  virtual void RequestCancel() noexcept {}
+  // Whether the application reads for this context now. The runtime does not wait for that, so the stage is called
+  // meanwhile, and has to leave the context alone.
+  virtual bool IsReading(std::size_t /*context*/) const { return false; }
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
@@ -139,6 +156,8 @@ class ScanPlan {
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
   virtual const char* ProfileName() const { return "Scan"; }
+  // Whether the application reads any of the files. Then a stage tells its ScanState when to stop.
+  virtual bool ReadsHostFiles() const { return false; }
   // Two execution-local views may reuse pages when the first scan feeds the
   // build side of a join and the second scans the same open file afterwards.
   virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>

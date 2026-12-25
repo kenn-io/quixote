@@ -13,9 +13,9 @@ SeriesProbe::SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_p
 
 InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right,
                                  OutputState& output, std::atomic<bool>& built) {
-  const SpentRows spent(query);
-  if (!built.load(std::memory_order_acquire)) return Build(query, right, output, built);
-  return Probe(query, context, left, output);
+  return SpentRows::Run(query, [&] {
+    return built.load(std::memory_order_acquire) ? Probe(query, context, left, output) : Build(query, right, output, built);
+  });
 }
 
 // Runs a task of the phase at hand, or takes more rows if the index does not have all of them yet.

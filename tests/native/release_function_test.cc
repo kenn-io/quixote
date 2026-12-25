@@ -3,6 +3,7 @@
 // function is code of the application: it can wait for something that the query still has to do, or cancel it. So no
 // lock may be held around it that the rest of the query needs.
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -16,10 +17,12 @@
 
 #include "batch.h"
 #include "check.h"
+#include "executor.h"
 #include "memory.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 
@@ -88,6 +91,8 @@ const std::vector<std::string> kStatements{
     "SELECT count(*) AS n, sum(k) AS s FROM t",
     "SELECT k, sum(i) AS s FROM t GROUP BY k",
     "SELECT DISTINCT k FROM t",
+    "SELECT acme_same(k) AS x FROM t",
+    "SELECT i, acme_same(i + 1) AS x FROM t WHERE acme_same(k) > 3",
     "SELECT i + 1 AS x FROM t LIMIT 1550",
     "SELECT i + 1 AS x FROM t LIMIT 10 OFFSET 1500",
     "SELECT i, k FROM t LIMIT 10 OFFSET 1500",
@@ -114,6 +119,16 @@ const std::vector<std::string> kStatements{
     "WITH c AS (SELECT i, k FROM t) (SELECT i FROM c LIMIT 5) UNION ALL (SELECT k FROM c LIMIT 1550)",
 };
 
+// Calls a function of the application, which hands its rows back.
+class SameRows final : public FunctionEvaluator {
+ public:
+  Batch Evaluate(const Batch& arguments) override { return arguments; }
+  void RequestCancel() noexcept override {}
+};
+void RegisterSame(Session& session) {
+  session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<SameRows>(); }});
+}
+
 // The first batches are enough for a limit in these. Nobody asks for a later one.
 const std::vector<std::string> kShortStatements{
     "SELECT i FROM t LIMIT 5",
@@ -135,6 +150,7 @@ const std::vector<std::string> kJoins{
 };
 
 Query Statement(Session& session, const std::string& statement) {
+  if (statement.find("acme_same") != std::string::npos) RegisterSame(session);
   if (statement != "ASOF") return session.Sql(statement);
   return session.Sql("SELECT count(*) AS n FROM joined",
                      {{"joined", session.Sql("SELECT i, k FROM u").AsofJoin(session.Sql("SELECT i AS j, k AS key FROM t"), {"k"}, {"key"}, "i", "j")}});
@@ -179,6 +195,25 @@ void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::strin
   CHECK(!stream.Next());
 }
 
+// A step fails while it holds rows of the application, because there is not enough memory. The release functions wait
+// until the source has nothing more to do. The query has to know of the error by then, or nobody tells the source.
+// Returns whether it failed.
+bool Fails(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size) {
+  std::latch over(1);
+  std::atomic<bool> done = false;
+  Session session(runtime, limit);
+  session.RegisterQuery("t", session.FromSource(std::make_shared<ForeignRows>(size,
+      [&, caller = std::this_thread::get_id()](int batch) { if (batch > 5 && std::this_thread::get_id() != caller) over.wait(); },
+      [&](int batch) { if (batch >= size.batches && !done.exchange(true)) over.count_down(); })));
+  session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>(size)));
+  try { Rows(session, statement); }
+  catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::ResourceLimit);
+    return true;
+  }
+  return false;
+}
+
 // The release function of a batch cancels the query. The query ends, with the error or because it was done anyway.
 void Cancels(const std::shared_ptr<Runtime>& runtime, const std::string& statement, int at) {
   Session session(runtime, 32 << 20);
@@ -197,6 +232,16 @@ int main(int argc, char** argv) {
     if (argc > 2) std::cerr << statement << "\n";
     Waits(runtime, statement, "t");
     if (statement.find(" u") != std::string::npos) Waits(runtime, statement, "u");
+  }
+  // With one thread for all calls of the application. If a call held rows for longer than it has to, their release
+  // function would wait on that thread for the next call.
+  const auto narrow = detail::RuntimeAccess::Make({4, 1, 64 << 20}, MakeTestExecutor,
+                                                  [] { return detail::MakeWaitingThreads(std::chrono::hours(1), 1); });
+  for (const auto& statement : kStatements) {
+    if (!only.empty() && only != statement) continue;
+    if (argc > 2) std::cerr << "one thread: " << statement << "\n";
+    Waits(narrow, statement, "t");
+    if (statement.find(" u") != std::string::npos) Waits(narrow, statement, "u");
   }
   for (const auto* statements : {&kStatements, &kShortStatements})
     for (const auto& statement : *statements)
@@ -218,6 +263,15 @@ int main(int argc, char** argv) {
     }
   }
   CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);
+  for (const auto& statement : kJoins) {
+    if (!only.empty() && only != statement) continue;
+    int failed = 0;
+    for (const bool texts : {false, true}) for (uint64_t limit = 64 << 10; limit < (1 << 20); limit += 64 << 10) {
+      if (argc > 2) std::cerr << statement << (texts ? ", texts" : "") << ", with too little memory: " << (limit >> 10) << " KiB\n";
+      failed += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
+    }
+    CHECK(failed > 0);
+  }
   for (const auto& on : {runtime, spilling}) {
     const auto stats = on->stats();
     CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);

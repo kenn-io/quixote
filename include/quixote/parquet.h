@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "quixote/query.h"
+#include "quixote/file.h"
 #include "quixote/value.h"
 
 namespace quixote {
@@ -23,8 +24,6 @@ QUIXOTE_EXPORT Query ScanParquet(const Session& session, const std::vector<std::
     std::optional<std::vector<std::string>> columns = std::nullopt);
 
 // EXPERIMENTAL: from here to the next ScanParquet, everything can still change.
-// One version of a file, which never changes. For now, MemoryFile() is the only way to get one.
-class RandomAccessFile;
 // A file whose bytes are in memory. They must stay as they are while a query can read them, and each
 // query made from the file keeps `owner` alive for that. The last query can release it on any thread.
 // The bytes do not count toward a memory limit and appear in MemoryStats::imported_logical_bytes.
