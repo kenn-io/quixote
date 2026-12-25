@@ -59,6 +59,16 @@ def test_characters_and_bytes(session, name):
     check(session, name, f"length(substr({name}, 2))", lambda x: max(len(x) - 1, 0))
 
 
+def test_long_texts_between_the_rows_of_a_filter():
+    """Neither the length of the texts that a filter drops nor their characters matter to the others."""
+    texts = [["a" * (k % 5), "long " * 60, "ß" + "x" * (k % 9), "é" * 40][k % 4] for k in range(600)]
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"k": range(600), "s": texts}))
+        for rest in ("0", "1", "2", "0, 1", "0, 2", "1, 3"):
+            got = pa.table(session.sql(f"SELECT k, length(s) AS n FROM t WHERE k % 4 IN ({rest}) ORDER BY k").collect())["n"].to_pylist()
+            assert got == [len(text) for k, text in enumerate(texts) if str(k % 4) in rest.split(", ")]
+
+
 def test_lengths_in_other_places(session):
     def rows(sql):
         return [tuple(row.values()) for row in pa.table(session.sql(sql).collect()).to_pylist()]

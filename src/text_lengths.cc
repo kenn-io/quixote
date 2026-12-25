@@ -81,11 +81,13 @@ class Lengths {
     const auto start = [&](uint64_t row) { return static_cast<int64_t>(LoadOffset<Offset>(offsets, from_.offset + row)); };
     // The offsets of a null are in order, too.
     uint64_t first = rows.begin, last = rows.begin + rows.count - 1;
+    int64_t wanted = 0;
     if (rows.selected) {
       first = last = rows.selected[0];
       for (uint64_t i = 0; i < rows.count; ++i) {
         const uint64_t row = rows.selected[i];
         to[i] = start(row + 1) - start(row);
+        wanted += to[i];
         first = std::min(first, row);
         last = std::max(last, row);
       }
@@ -93,8 +95,9 @@ class Lengths {
       for (uint64_t i = 0; i < rows.count; ++i) to[i] = start(first + i + 1) - start(first + i);
     }
     if (bytes_only_) return;
-    // The rows between selected ones are worth a look only if they are few.
-    if (last - first < 2 * rows.count && IsAscii(bytes + start(first), static_cast<size_t>(start(last + 1) - start(first)))) return;
+    // The texts between selected ones are worth a look only if they do not have more bytes than those.
+    const auto span = start(last + 1) - start(first);
+    if ((!rows.selected || span <= 2 * wanted) && IsAscii(bytes + start(first), static_cast<size_t>(span))) return;
     for (uint64_t i = 0; i < rows.count; ++i) to[i] = Length({bytes + start(rows[i]), static_cast<size_t>(to[i])});
   }
 
