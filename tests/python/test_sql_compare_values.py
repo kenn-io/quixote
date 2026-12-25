@@ -55,7 +55,7 @@ def duck():
     "list_contains(ul, 256)", "list_contains(ul, -1)", "list_contains(ul, 2)", "list_contains(ul, 2.5)", "list_contains(ul, i)", "list_contains(ul, d)",
     "list_contains(fl, 10)", "list_contains(fl, 2.5)", "list_contains(fl, d)", "list_contains(gl, 0.1)", "list_contains(gl, 0.1::DOUBLE)", "list_contains(gl, 10)", "list_contains(gl, d)", "list_contains(gl, f)", "list_contains(dl, 1000)", "list_contains(dl, 10)", "list_contains(dl, 2.55)", "list_contains(dl, 2.50)", "list_contains(dl, b)", "list_contains(dl, f)",
     "list_contains(al, TIMESTAMP '2024-01-01 12:00:00')", "list_contains(al, TIMESTAMP '2024-01-01')", "list_contains(al, ts)", "list_contains(al, '2024-01-01')", "list_contains(al, TIMESTAMP_NS '1677-09-21 12:00:00')",
-    "m[2.5]", "m[3.0]", "m[3]", "m[99999999999]", "m[d]", "m[b]", "m['3']", "md[1.5]", "md[1.55]", "md[1000]", "md[i]", "md[b]",
+    "m[2.5]", "m[3.0]", "m[3]", "m[99999999999]", "m[d]", "m[b]", "m['3']", "md[1.5]", "md[1.55]", "md[1000]", "md[i]", "md[b]", "md[f]", "m[f]", "m[NULL::DOUBLE]",
 ])
 def test_a_compared_value_does_not_change(session, duck, value):
     sql = f"SELECT {value} AS v FROM t ORDER BY id"
@@ -82,3 +82,40 @@ def test_a_list_without_elements_does_not_need_the_value(session):
     for value in ("(1 // (id - id))::DOUBLE", "1 // (id - id)"):
         rows = session.sql(f"SELECT list_contains(il, {value}) AS v FROM t WHERE il IS NULL UNION ALL SELECT list_contains(ul, {value}) FROM t WHERE len(ul) = 0")
         assert pa.table(rows.collect())["v"].to_pylist() == [None, False]
+
+
+KINDS = {
+    "integers": (pa.int32(), [0, 1, -5, 2**31 - 1]), "unsigned": (pa.uint64(), [0, 1, 2**63, 2**64 - 1]), "doubles": (pa.float64(), [0.5, -1.0, float("inf"), float("nan")]),
+    "decimals": (pa.decimal128(5, 2), [D("0.50"), D("1.00"), D("-3.25"), D("999.99")]), "texts": (pa.string(), ["", "a", "ab", "a text of more than twelve"]), "bytes": (pa.binary(), [b"", b"a", b"\xff", b"\x00"]),
+    "dates": (pa.date32(), [dt.date(1969, 12, 31), dt.date(2024, 1, 1), dt.date(2024, 1, 2), dt.date(2025, 1, 1)]), "booleans": (pa.bool_(), [False, True]),
+}
+
+
+@pytest.mark.parametrize("where", ["", "WHERE id % 3 = 1"])
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+@pytest.mark.parametrize("kind", KINDS)
+def test_lookups_in_a_column(session, kind, list_type, where):
+    type_, pool = KINDS[kind]
+    rows, skipped = 90, 5  # So that nothing starts at a multiple of 8.
+    pick = lambda k: None if k % 7 == 3 else pool[k % len(pool)]
+    values = [pick(k) for k in range(rows)]
+    lists = [None if k % 11 == 4 else [pick(k * 5 + j) for j in range(k % 5)] for k in range(rows)]
+    maps = [None if k % 13 == 6 else [(key, pick(k + j)) for j, key in enumerate(pool[:k % 5])] for k in range(rows)]
+    column = lambda data, t: pa.array([None] * skipped + data, t).slice(skipped)
+    table = pa.table({"id": range(rows), "v": column(values, type_), "l": column(lists, list_type(type_)), "m": column(maps, pa.map_(type_, type_))})
+    same = lambda a, b: a == b or a != a and b != b
+    contains = lambda items, value: None if items is None or value is None and items else any(i is not None and same(i, value) for i in items)
+    get = lambda pairs, value: None if pairs is None or value is None else next((item for key, item in pairs if same(key, value)), None)
+    got = pa.table(session.sql(f"SELECT id, list_contains(l, v) AS a, m[v] AS b, m[m[v]] AS c FROM u {where} ORDER BY id", tables={"u": table}).collect()).to_pydict()
+    ids = [k for k in range(rows) if not where or k % 3 == 1]
+    found = [get(maps[k], values[k]) for k in ids]
+    assert got["id"] == ids and got["a"] == [contains(lists[k], values[k]) for k in ids]
+    assert list(map(repr, got["b"])) == list(map(repr, found)) and list(map(repr, got["c"])) == [repr(get(maps[k], f)) for k, f in zip(ids, found)]
+
+
+def test_lookups_inside_one_another(session):
+    # The value looked up must stand in the expression only once. Three times at each of 40 levels would never end.
+    table = pa.table({"m": pa.array([[(1, 2.0), (2, 1.0), (3, 2.5)]] * 3, pa.map_(pa.int32(), pa.float64())), "x": [1.0, 3.0, 0.5]})
+    levels = 40
+    got = pa.table(session.sql(f"SELECT {'m[' * levels}x{']' * levels} AS v, list_contains(map_keys(m), {'m[' * levels}x{']' * levels}) AS c FROM w", tables={"w": table}).collect())
+    assert got.to_pydict() == {"v": [1.0, None, None], "c": [True, None, None]}

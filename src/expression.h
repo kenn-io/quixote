@@ -319,6 +319,9 @@ struct ExprAccess {
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
+  // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
+  // One that has no equal of their type, such as 2.5 among integers, is not found.
+  static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);

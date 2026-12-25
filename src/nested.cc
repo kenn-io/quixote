@@ -170,6 +170,23 @@ bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
   return a.number == b.number;
 }
 
+// Makes a number, or a point in time, one of another type. False if none of that type is equal to it.
+static bool ConvertExactly(Int128& value, const Type& from, const Type& to) {
+  if (from.integer_bits() && to.integer_bits()) return FitsInteger(value, to);
+  if (from.is_floating() && to.integer_bits() && to != Type::UInt64) {
+    const auto number = FloatValue(value, from);
+    if (!(number >= -0x1p63 && number < 0x1p63)) return false;  // Nor a NaN.
+    const auto whole = static_cast<int64_t>(number);
+    value = whole;
+    return static_cast<double>(whole) == number && FitsInteger(whole, to);
+  }
+  Int128 converted = 0, back = 0;
+  if (!ConvertNumeric(value, from, to, converted, true) || !ConvertNumeric(converted, to, from, back, true)) return false;
+  const bool same = from.is_floating() ? !FloatCompare(FloatValue(back, from), FloatValue(value, from)) : back == value;
+  value = converted;
+  return same;
+}
+
 // Cells that are rows of columns, as after a filter, a join or a sort, can be copied together. Returns
 // nothing if any of them was computed.
 static std::optional<Column> CopyCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t count,
@@ -681,6 +698,87 @@ Vector ElementOfColumn(const BoundExpr& expr, const Vector& lists, uint64_t coun
   result.validity = validity;
   return result;
 }
+
+// For each row the place of the first of these values in its list that is equal to the wanted one, or -1. The lists begin
+// `start` values after the first one of the column.
+void FindPlaces(const Type& type, const Column& column, uint64_t start, const Vector& lists, const Type& wanted_type,
+                const Vector& wanted, uint64_t count, const Selection& selection, int64_t* places) {
+  const auto values = ColumnVector(type, column);
+  // `prepare` gives what a row looks for, or nothing if no value can be equal to it.
+  const auto find = [&](const auto& prepare, const auto& equal) {
+    const auto search = [&]<class Offset>() {
+      const auto* ends = lists.nested_column->offsets.data();
+      ForRows(count, selection, [&](uint64_t row) {
+        places[row] = -1;
+        const auto first = static_cast<uint64_t>(LoadOffset<Offset>(ends, lists.offset + row));
+        const auto last = static_cast<uint64_t>(LoadOffset<Offset>(ends, lists.offset + row + 1));
+        if (first == last || !IsValid(lists, row) || !IsValid(wanted, row)) return;
+        const auto value = prepare(row);
+        if (!value) return;
+        for (auto place = start + first; place < start + last; ++place) {
+          if (!equal(place, *value) || !IsValid(values, place)) continue;
+          places[row] = static_cast<int64_t>(place);
+          return;
+        }
+      });
+    };
+    if (lists.nested_column->offset_width == 8) search.template operator()<int64_t>();
+    else search.template operator()<int32_t>();
+  };
+  if (type.has_byte_offsets()) {
+    const auto* bytes = reinterpret_cast<const char*>(column.values.data());
+    return find([&](uint64_t row) { return ReadString(wanted, row); }, [&](uint64_t place, std::string_view text) {
+      const auto first = StringOffset(column, column.offset + place), last = StringOffset(column, column.offset + place + 1);
+      return static_cast<size_t>(last - first) == text.size() && (text.empty() || !std::memcmp(bytes + first, text.data(), text.size()));
+    });
+  }
+  VisitTypedValues(type, values, [&](const auto& read) {
+    using Value = decltype(read(0));
+    const auto lane = [&](uint64_t row) {
+      auto value = ReadLane(wanted, row);
+      return type == wanted_type || ConvertExactly(value, wanted_type, type) ? std::optional(value) : std::nullopt;
+    };
+    if (type.is_floating()) {
+      return find([&](uint64_t row) { const auto value = lane(row); return value ? std::optional(FloatValue(*value, type)) : std::nullopt; },
+                  [&](uint64_t place, double value) { return !FloatCompare(FloatValue(read(place), type), value); });
+    }
+    find([&](uint64_t row) { const auto value = lane(row); return value ? std::optional(static_cast<Value>(*value)) : std::nullopt; },
+         [&](uint64_t place, const Value& value) { return read(place) == value; });
+  });
+}
+
+// Whether each list of a column has a value.
+Vector ValueInLists(const BoundExpr& expr, const Vector& lists, const Vector& wanted, uint64_t count,
+                    const Selection& selection, KernelScratch::Slot& out) {
+  const auto& column = *lists.nested_column;
+  out.values.resize(count);
+  auto* const values = out.values.data();
+  FindPlaces(expr.left->type.value_field().type, column.children->columns.front(), 0, lists, expr.right->type, wanted, count, selection, values);
+  // An empty list has nothing, also if it is not known what was wanted.
+  const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) {
+    return IsValid(lists, row) && (IsValid(wanted, row) || !ListSize({&column, lists.offset - column.offset + row}));
+  });
+  ForRows(count, selection, [&](uint64_t row) { values[row] = values[row] >= 0; });
+  return {.kind = Vector::Integers, .values = reinterpret_cast<const std::byte*>(values), .validity = validity};
+}
+
+// What each map of a column has for a key.
+Vector ValueForKey(const BoundExpr& expr, const Vector& maps, const Vector& wanted, uint64_t count,
+                   const Selection& selection, KernelScratch::Slot& out, NestedScratch& nested) {
+  const auto& pairs = maps.nested_column->children->columns.front();
+  const auto& column = pairs.children->columns[1];
+  // The values can take the room of the places.
+  out.values.resize(count);
+  auto* const places = out.values.data();
+  FindPlaces(expr.left->type.key_field().type, pairs.children->columns[0], pairs.offset, maps, expr.right->type, wanted, count, selection, places);
+  const auto items = ColumnVector(expr.type, column);
+  const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) {
+    return places[row] >= 0 && IsValid(items, static_cast<uint64_t>(places[row]));
+  });
+  auto result = TakeValues(expr.type, column, count, selection, out, nested, [&](uint64_t row) { return places[row]; });
+  result.validity = validity;
+  return result;
+}
 }  // namespace
 
 Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
@@ -780,6 +878,12 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   }
   if (expr.op == Op::ListElement && IsNestedColumn(a) && a.nested_column->children->length)
     return ElementOfColumn(expr, a, count, selection, out, nested);
+  // What a list, or the keys of a map, are searched for.
+  const Type* const item = !expr.right ? nullptr : expr.op == Op::MapGet ? &expr.left->type.key_field().type :
+                           expr.op == Op::ListContains ? &expr.left->type.value_field().type : nullptr;
+  const bool converts = item && expr.value && *item != expr.right->type;
+  if (item && !item->is_nested() && IsNestedColumn(a) && !b.errors && a.nested_column->children->length)
+    return expr.op == Op::MapGet ? ValueForKey(expr, a, b, count, selection, out, nested) : ValueInLists(expr, a, b, count, selection, out);
   out.validity.assign((count + 7) / 8, 0);
   out.errors.assign((count + 7) / 8, 0);
   result.validity = out.validity.data();
@@ -827,11 +931,12 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       } else if (expr.op == Op::MapGet) {
         failed = expr.right && error(b);
         if (expr.right && !failed && IsValid(b, row)) {
-          const auto needle = CellAt(expr.right->type, b, row);
+          auto needle = CellAt(expr.right->type, b, row);
           const auto& pair = type.fields().front().type;
-          for (uint64_t i = 0, n = ListSize(v); i < n; ++i) {
+          const bool possible = !converts || ConvertExactly(needle.number, expr.right->type, *item);
+          for (uint64_t i = 0, n = possible ? ListSize(v) : 0; i < n; ++i) {
             auto entry = ChildAt(type, v, i);
-            if (CellsEqual(type.key_field().type, ChildAt(pair, entry.nested, 0), needle)) {
+            if (CellsEqual(*item, ChildAt(pair, entry.nested, 0), needle)) {
               value = ChildAt(pair, entry.nested, 1);
               break;
             }
@@ -848,9 +953,10 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         if (!n || (expr.right && IsValid(b,row) && !failed)) {
           value.valid = true;
           if (n) {
-            const auto needle = CellAt(expr.right->type,b,row);
-            for (uint64_t i = 0; i < n; ++i) {
-              if (CellsEqual(type.fields().front().type, ChildAt(type, v, i), needle)) { value.number = 1; break; }
+            auto needle = CellAt(expr.right->type,b,row);
+            const bool possible = !converts || ConvertExactly(needle.number, expr.right->type, *item);
+            for (uint64_t i = 0; possible && i < n; ++i) {
+              if (CellsEqual(*item, ChildAt(type, v, i), needle)) { value.number = 1; break; }
             }
           }
         }
