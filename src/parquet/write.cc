@@ -82,6 +82,12 @@ class Compressor {
     if (ZSTD_isError(size)) throw EngineError(ErrorCode::Internal, ZSTD_getErrorName(size));
     return {output.data(), size};
   }
+  // Gives back the memory that it keeps for the next page.
+  void Release() {
+    std::pmr::vector<uint32_t>(table_.get_allocator()).swap(table_);
+    ZSTD_freeCCtx(std::exchange(context_, nullptr));
+    error_ = nullptr;
+  }
  private:
   struct alignas(std::max_align_t) Header { std::size_t size; };
   static void* Allocate(void* opaque, std::size_t size) noexcept {
@@ -825,6 +831,9 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
+      // Buffers for a small sample are in the way of those for the whole page, which it needs now.
+      Bytes(encoded_.get_allocator()).swap(encoded_);
+      compressor_.Release();
     }
     if (!use_deltas_) use_deltas_ = use;
     return use;
