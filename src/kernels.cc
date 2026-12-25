@@ -536,6 +536,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
+  if (Vector chosen; EvaluateArms(scratch, slot, expr, batch, begin, count, selection, narrow_decimals, chosen)) return chosen;
   const bool connects = expr.op == Op::And || expr.op == Op::Or;
   const bool reversed = connects && SecondGoesFirst(scratch, expr, begin, count, selection, narrow_decimals);
   Vector left;

@@ -62,6 +62,8 @@ class QueryState {
   // context on this thread is over.
   bool ShouldYield() const;
   void RestrictWorkingMemory(uint64_t additional_bytes);
+  // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
+  // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
   // Reads the next batch of a stream or calls a host function, which can take forever. The read belongs to no
@@ -72,6 +74,9 @@ class QueryState {
   // query runs or is ready to. So nothing can fail after it, and an error or a cancel before it keeps it from
   // running. No thread waits for that. Call it when all input of the last step has arrived.
   void StartPublish(std::size_t context, std::function<void()> body);
+  // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
+  // itself, without StartPublish.
+  bool IsLastTask() const noexcept;
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
