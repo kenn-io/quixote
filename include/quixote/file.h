@@ -27,7 +27,7 @@ class QUIXOTE_EXPORT RandomAccessFile {
   // fails the query, and so does an exception, which reaches the caller as it is. The range is always inside of the
   // file and not empty. `to` is only valid during the call.
   // Can take as long as it needs. While a query runs, each call has a thread of its own. The end of a file is read when
-  // the query is planned, on the thread that plans it.
+  // the query is planned, on the thread that plans it or on another one.
   // `cancel` tells when nobody needs the bytes any more, also because a LIMIT has enough rows. Return or throw soon
   // after that. What you return or throw does not count then, but the query waits for it.
   virtual std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken& cancel) = 0;

@@ -309,7 +309,8 @@ void ReadTogether(size_t count, size_t at_once, const CancelToken& cancel,
                   const std::function<void(size_t, const std::function<void()>&)>& run_waiting,
                   const std::function<void(size_t, const CancelToken&)>& read) {
   if (count == 1) return read(0, cancel);
-  CancelSource stop(cancel);
+  // It only learns of a cancel from `tell`. So a token that the application keeps after its read agrees with its callback.
+  CancelSource stop;
   const auto tell = [&] {
     CancelledTokens to_tell;
     stop.Cancel(to_tell);
@@ -334,8 +335,6 @@ void ReadTogether(size_t count, size_t at_once, const CancelToken& cancel,
   };
   if (run_waiting) run_waiting(std::min(count, at_once) - 1, work);
   else work();
-  // From here on nobody passes a cancel on to the token. One that the application has kept must not say otherwise.
-  stop.End();
   if (error) std::rethrow_exception(error);
 }
 
@@ -413,13 +412,19 @@ void Windows::Add(int64_t begin, MutableBuffer bytes, uint64_t left) {
   std::lock_guard lock(mutex_);
   windows_.push_back({begin, std::move(bytes), left});
 }
-void Windows::GiveBack() noexcept {
+void Windows::Clear() noexcept {
   std::lock_guard lock(mutex_);
   windows_.clear();
 }
 bool Windows::empty() const {
   std::lock_guard lock(mutex_);
   return windows_.empty();
+}
+bool Windows::Has(const FileRange& range) const {
+  std::lock_guard lock(mutex_);
+  return std::ranges::any_of(windows_, [&](const Window& window) {
+    return window.begin <= range.begin && range.end <= window.begin + std::ssize(window.bytes);
+  });
 }
 size_t Windows::bytes() const {
   std::lock_guard lock(mutex_);
@@ -1696,8 +1701,8 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
   const auto decoded = rows * sizeof(Int128) + (rows + 7) / 8;
   per_context.Add(eager_columns, decoded);
   per_context.Add(output_columns, decoded);
-  // A context reads ahead with a quarter of what it has left. See WindowBytes().
-  if (plan.ReadsHostFiles()) per_context.Add(2, HostReadAhead().window);
+  // A context reads ahead with a quarter of what it has left, and no more than the group has. See WindowBytes().
+  if (plan.ReadsHostFiles()) per_context.Add(std::min<uint64_t>(2 * HostReadAhead().window, largest_group));
   WorkingBound total(cap);
   total.Add(contexts, per_context.bytes());
   return total.bytes();
@@ -2083,7 +2088,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
                      context.profile_start, op->owner.Now(), 0, rows, 0);
     }
     context.columns.clear();
-    if (context.windows) context.windows->GiveBack();
+    if (context.windows) context.windows->Clear();
     context.selection.reset();
     context.active = false;
   }
@@ -2160,7 +2165,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.range_read = false;
 #endif
     context.columns.clear();
-    if (context.windows) context.windows->GiveBack();
+    if (context.windows) context.windows->Clear();
     context.columns.reserve(selected_.size());
     context.chunks.clear();
     context.chunks.reserve(selected_.size());
@@ -2254,7 +2259,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
           FetchIndexes(query, context, group, selected_, use_bounds ? eager_columns_ : 0);
           if (use_bounds)
             SelectPages(*context.file, layout, group, selected_, eager_columns_, predicates_, keys, selection,
-                        context.begin, context.end, hidden_);
+                        context.begin, context.end, hidden_, !context.host ? std::function<void()>{} : [&] {
+                          FetchIndexes(query, context, group, std::span(selected_).subspan(eager_columns_), 0);
+                        });
           if (seek && selection.locations.empty()) {
             selection.ranges.emplace_back(context.begin, context.end);
             selection.locations.resize(selected_.size());
@@ -3065,14 +3072,22 @@ void State::RequestCancel() noexcept {
   to_tell.Tell();
 }
 
-// Whether all columns of the row group cost less than a look at its index, which would be a request of its own. A context
-// that has only a part of the group needs the index to find that.
+// Whether all columns of the row group cost less than a look at its index, which would be a request of its own. They must
+// also fit into a window once they are decoded, because the index can keep a large page away from a query with little
+// memory. A context that has only a part of the group needs the index to find that.
 bool State::SkipsIndex(const Context& context) const {
-  if (!context.host || context.split || !WindowBytes(context)) return false;
+  if (!context.host || context.split) return false;
   const auto& group = plan_.metadata.groups[context.group];
   int64_t bytes = 0;
-  for (size_t i = 0; i < selected_.size(); ++i) if (!group.Constant(selected_[i])) bytes += context.chunks[i].length;
-  return bytes <= HostReadAhead().cheap;
+  const auto most = std::min(HostReadAhead().cheap.load(), WindowBytes(context));
+  for (const auto c : selected_) {
+    if (group.Constant(c)) continue;
+    const auto& column = group.Column(c);
+    const auto size = std::max(column.length, column.uncompressed_bytes);
+    if (column.uncompressed_bytes < 0 || size > most - bytes) return false;
+    bytes += size;
+  }
+  return true;
 }
 
 // How much a context can read ahead now, or nothing if that is too little to be worth it. The windows that it has count.
@@ -3115,21 +3130,26 @@ void State::FetchRanges(QueryState& query, Context& context, std::vector<FileRan
   }
 }
 
-// The index blocks of `columns`, with bounds for the first ones of them.
+// The index blocks of `columns`. With `bounds`, they decide first which rows are left, and only for those does the scan
+// need the blocks of the other columns. These come along if they are near.
 void State::FetchIndexes(QueryState& query, Context& context, const RowGroup& group, std::span<const size_t> columns, size_t bounds) {
   if (!context.host) return;
   const auto room = WindowBytes(context);
   if (!room) return;
   std::vector<FileRange> blocks;
+  size_t urgent = 0;
   const auto add = [&](IndexBlock block) {
-    if (block.valid(context.layout->footer_start) && block.length <= kLargestIndex) blocks.push_back({block.offset, block.offset + block.length});
+    const FileRange range{block.offset, block.offset + block.length};
+    if (block.valid(context.layout->footer_start) && block.length <= kLargestIndex && !context.windows->Has(range)) blocks.push_back(range);
   };
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& indexes = group.Indexes(columns[i]);
-    add(indexes.offsets);
     if (i < bounds) add(indexes.bounds);
+    add(indexes.offsets);
+    if (i + 1 == bounds) urgent = blocks.size();
   }
-  FetchRanges(query, context, blocks, blocks, blocks, room);
+  if (!urgent) urgent = blocks.size();
+  FetchRanges(query, context, blocks, std::span(blocks).first(urgent), blocks, room);
 }
 
 // The pages that the waiting columns need now, and those that they need later in this row group, as far as there is
@@ -3142,7 +3162,7 @@ void State::ReadHostPages(Context& context) {
   std::vector<FileRange> wanted, urgent, needed;
   auto room = WindowBytes(context);
   if (!room && !context.windows->empty()) {
-    context.windows->GiveBack();
+    context.windows->Clear();
     room = WindowBytes(context);
   }
   const auto pending = std::ranges::count_if(context.columns, [](const auto& column) { return column.input.pending(); });
@@ -3152,8 +3172,12 @@ void State::ReadHostPages(Context& context) {
     const auto& input = context.columns[i].input;
     const auto& chunk = context.chunks[i];
     // A nested column is put together for the whole row group, one leaf after the other.
-    const auto leaves = plan_.schema().fields[selected_[i]].type.is_nested() ? group.Nested(selected_[i]) : std::vector<ColumnRange>{chunk};
+    auto leaves = plan_.schema().fields[selected_[i]].type.is_nested() ? group.Nested(selected_[i]) : std::vector<ColumnRange>{chunk};
     const auto begin = input.pending() ? input.read_offset() : 0;
+    // The reader looks at a leaf only when it gets there. So a later one can still be damaged.
+    std::erase_if(leaves, [&](const ColumnRange& leaf) {
+      return leaf.offset < 0 || leaf.length < 0 || leaf.offset > context.file->size() || leaf.length > context.file->size() - leaf.offset;
+    });
     for (const auto& leaf : leaves)
       if (leaf.offset + leaf.length > begin) needed.push_back({std::max(leaf.offset, begin), leaf.offset + leaf.length});
     if (!input.pending()) continue;
@@ -3164,7 +3188,9 @@ void State::ReadHostPages(Context& context) {
     auto left = most - wanted.back().size();
     const auto add = [&](int64_t offset, int64_t size) {
       left -= size;
-      if (left >= 0) wanted.push_back({offset, offset + size});
+      if (left < 0) return false;
+      if (wanted.back().end == offset) wanted.back().end += size;  // There can be very many pages.
+      else wanted.push_back({offset, offset + size});
       return left > 0;
     };
     if (leaves.size() > 1) {

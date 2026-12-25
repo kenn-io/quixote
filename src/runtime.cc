@@ -1332,19 +1332,18 @@ void RuntimeAccess::Share(const SessionBinding& binding, std::size_t helpers, co
 template <class Submitted>
 static void ShareOn(Executor* waiting, std::size_t helpers, const std::function<void()>& work,
                     const std::shared_ptr<QueryProfiler>& profiler, const Submitted& submitted) {
-  const auto gate = std::make_shared<HelperGate>(work);
+  const std::function<void()> timed = [&] {
+    const auto start = profiler ? QueryProfiler::ThreadCpu() : 0;
+    work();
+    if (profiler) profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - start, std::memory_order_relaxed);
+  };
+  const auto gate = std::make_shared<HelperGate>(timed);
   struct Leave {
     HelperGate& gate;
     ~Leave() { gate.Close(); }
   } leave{*gate};
   try {
-    for (; waiting && helpers; --helpers) {
-      if (!waiting->Submit([gate, profiler] {
-            const auto start = profiler ? QueryProfiler::ThreadCpu() : 0;
-            gate->Help();
-            if (profiler) profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - start, std::memory_order_relaxed);
-          })) break;
-    }
+    for (; waiting && helpers && waiting->Submit([gate] { gate->Help(); }); --helpers) {}
   } catch (...) {}  // The system has no more threads. Those that there are do the work.
   submitted();
   work();

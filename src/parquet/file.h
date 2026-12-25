@@ -75,16 +75,19 @@ struct ReadAhead {
 ReadAhead& HostReadAhead();
 
 // What a context has read ahead and not yet used.
-class Windows final : public SpareMemory {
+class Windows {
  public:
-  explicit Windows(std::shared_ptr<BudgetState> budget) : budget_(std::move(budget)) { budget_->AddSpare(*this); }
-  ~Windows() { budget_->RemoveSpare(*this); }
+  explicit Windows(std::shared_ptr<BudgetState> budget) : budget_(std::move(budget)) {
+    budget_->AddSpare(this, [](void* self) noexcept { static_cast<Windows*>(self)->Clear(); });
+  }
+  ~Windows() { budget_->RemoveSpare(this); }
   Windows(const Windows&) = delete;
   Windows& operator=(const Windows&) = delete;
   // `left` says how much of it somebody can still need. It goes when so much has been taken from it.
   void Add(int64_t begin, MutableBuffer bytes, uint64_t left);
-  void GiveBack() noexcept override;
+  void Clear() noexcept;
   bool empty() const;
+  bool Has(const FileRange& range) const;
   size_t bytes() const;
   // Copies what comes first of `to`, and returns how much.
   size_t Take(int64_t offset, std::span<std::byte> to);
@@ -96,7 +99,7 @@ class Windows final : public SpareMemory {
     uint64_t left;
   };
   const std::shared_ptr<BudgetState> budget_;
-  mutable std::mutex mutex_;  // Another thread can take the memory back.
+  mutable std::mutex mutex_;  // The query can take the memory back on another thread.
   std::vector<Window> windows_;
 };
 

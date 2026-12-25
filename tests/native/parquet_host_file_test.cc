@@ -647,12 +647,13 @@ void FootersComeTogether() {
   CHECK(Rows(scan.Select({Col("c0"), Col("c1499")}).Collect()) == (Strings{"0|1499", "1|1500"}));
 }
 
-// Writes one file of uncompressed pages.
-std::shared_ptr<const Bytes> Pages(const std::string& sql, uint32_t rows, uint32_t page_rows) {
+// Writes one file.
+std::shared_ptr<const Bytes> Pages(const std::string& sql, uint32_t rows, uint32_t page_rows,
+                                   ParquetCompression compression = ParquetCompression::Uncompressed) {
   const auto dir = MakeTestDirectory("quixote-parquet-host-ahead");
   Session session(MakeTestRuntime({2, 1, 512 * MiB}), 256 * MiB);
   const auto path = (dir / "pages.parquet").string();
-  WriteParquet(session.Sql(sql), path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = rows, .page_rows = page_rows});
+  WriteParquet(session.Sql(sql), path, {.compression = compression, .row_group_rows = rows, .page_rows = page_rows});
   auto bytes = Load(path);
   std::filesystem::remove_all(dir);
   return bytes;
@@ -665,6 +666,8 @@ void ReadingAheadNeedsNoMoreMemory() {
       {Pages("SELECT range * 7919 % 1000003 AS a, CAST(range AS DOUBLE) AS b, range * 533 % 1000003 AS c FROM range(100000)", 100'000, 4096),
        "SELECT a, c FROM t"},
       {Pages("SELECT struct_pack(x := range, y := CAST(range AS DOUBLE)) AS s, range AS n FROM range(60000)", 60'000, 4096), "SELECT n, s.y FROM t WHERE n % 3 = 0"},
+      // The index keeps the first page away, which is short in the file and long in memory.
+      {Pages("SELECT CAST(range AS DOUBLE) AS d FROM range(250001)", 250'001, 250'000, ParquetCompression::Zstd), "SELECT d FROM t WHERE d = 250000.0"},
   };
   for (const auto& [bytes, sql] : cases) {
     Session session(MakeTestRuntime({1, 1, 256 * MiB}), 64 * MiB);
@@ -703,6 +706,21 @@ void NestedColumnsAreReadOnce() {
     for (const auto& [begin, end] : file->Take()) bytes += end - begin;
     CHECK(bytes <= file->size() + file->size() / 50);
   }
+}
+
+// The index of the filter column leaves no row. So nobody needs to know where the pages of the other columns are.
+void NoRowsNeedNoOtherIndex() {
+  const auto file = std::make_shared<Recorded>(Pages("SELECT CAST(range AS DOUBLE) AS d, range AS y, range * 2 AS z FROM range(15000)", 15'000, 1));
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  const Reads reads_by(Way::Index);
+  file->Take();
+  CHECK(session.Sql("SELECT z FROM t WHERE d = 0.5").Collect().num_rows() == 0);
+  const auto none = file->Take();
+  CHECK(Rows(session.Sql("SELECT z FROM t WHERE d = 7.0").Collect()) == Strings{"14"});
+  const auto one = file->Take();
+  // The first two blocks are far apart. For one row, the scan also needs the offsets of `z` and two pages.
+  CHECK(none.size() <= 2 && one.size() > none.size() && one.size() <= 5);
 }
 
 // Nobody asks for more than the first rows need. A later request could fail, or never end.
@@ -868,6 +886,7 @@ int main(int count, char** names) {
       {"footers", FootersComeTogether},
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
+      {"no rows", NoRowsNeedNoOtherIndex},
       {"one row", OneRowNeedsNoLaterRequest},
       {"token", ATokenAgreesWithItsCallback},
       {"closing", ClosingWaitsForTheHelpers},

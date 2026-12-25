@@ -280,8 +280,9 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
       if (!last) {
         exact.reset();
         lock.unlock();
-        if (GiveBackSpare()) continue;
-        lock.lock();
+        std::lock_guard spare_lock(spare_mutex_);
+        for (const auto& spare : spare_) spare.give_back(spare.owner);
+        continue;
       }
       if (bytes - free > limit - reservation)
         throw EngineError(ErrorCode::ResourceLimit,
@@ -311,18 +312,13 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
   return working;
 }
 
-void BudgetState::AddSpare(SpareMemory& spare) {
+void BudgetState::AddSpare(void* owner, void (*give_back)(void* owner) noexcept) {
   std::lock_guard lock(spare_mutex_);
-  spare_.push_back(&spare);
+  spare_.push_back({owner, give_back});
 }
-void BudgetState::RemoveSpare(SpareMemory& spare) noexcept {
+void BudgetState::RemoveSpare(void* owner) noexcept {
   std::lock_guard lock(spare_mutex_);
-  std::erase(spare_, &spare);
-}
-bool BudgetState::GiveBackSpare() noexcept {
-  std::lock_guard lock(spare_mutex_);
-  for (auto* spare : spare_) spare->GiveBack();
-  return !spare_.empty();
+  std::erase_if(spare_, [&](const Spare& spare) { return spare.owner == owner; });
 }
 
 std::optional<uint64_t> BudgetState::Reserve(uint64_t bytes, bool optional) {

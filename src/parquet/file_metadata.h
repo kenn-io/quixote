@@ -187,10 +187,12 @@ struct PageSelection {
 };
 bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_t footer_start,
                    int64_t rows, std::pmr::vector<PageLocation>&);
+// `before_rest` runs if rows are left, before the pages of the columns behind the first `eager` ones are read.
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
                  size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
-                 const HiddenRows* hidden = nullptr);
+                 const HiddenRows* hidden = nullptr,
+                 const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.

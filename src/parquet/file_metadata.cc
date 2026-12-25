@@ -720,7 +720,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
                  std::span<const size_t> selected, size_t eager,
                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
-                 const HiddenRows* hidden) {
+                 const HiddenRows* hidden, const std::function<void()>& before_rest) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
   filters.reserve(eager);
@@ -793,6 +793,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
     out.locations.clear();
     return;
   }
+  if (before_rest && !out.ranges.empty()) before_rest();
   for (size_t i = 0; i < selected.size(); ++i)
     if (!out.ranges.empty() && out.locations[i].empty())
       ReadLocations(file, group.Column(selected[i]), group.Indexes(selected[i]), layout.footer_start, group.rows, out.locations[i]);
