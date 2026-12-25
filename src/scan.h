@@ -46,6 +46,9 @@ struct ScanResult {
   // The first can also be set while a context waits: it reads for its next row group then,
   // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
+  // How many of `rows` the scan hides from the query, so that a profile can leave them out. Only
+  // counted if there is a profile.
+  uint64_t hidden = 0;
 };
 struct ScanOutput {
   std::span<const Column> columns;

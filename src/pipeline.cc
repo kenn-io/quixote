@@ -1167,8 +1167,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         else work_phase.reset();
       }
       if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
-        scan->Input(next.rows);
-        if (output_->filter_op) scan->Output(next.rows);
+        scan->Input(next.rows - next.hidden);
+        if (output_->filter_op) scan->Output(next.rows - next.hidden);
       }
       if (next.summary) {
         AddSummary(local, *next.summary, next.rows);
@@ -1177,7 +1177,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (output_->op) output_->op->Input(next.rows);
       }
       if (next.status == ScanStatus::Skipped) {
-        if (output_->filter_op) output_->filter_op->Input(next.rows);
+        if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
         if (held) {
           remaining -= std::min(remaining, next.rows);
           HoldBack(query, slot, *held, {}, next.ordinal, next.rows, false);
@@ -1239,7 +1239,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (next.first_in_group) groups_[index].range_begin = groups_[index].state->size();
         end_of_range = next.last_in_group;
       }
-      count = filter_input = next.rows;
+      count = next.rows;
+      filter_input = next.rows - next.hidden;
       slice_ordinal = next.ordinal;
       slice_extent = count;
       end_of_group = next.last_in_group;
@@ -1647,11 +1648,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       else work_phase.reset();
     }
     if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
-      scan->Input(next.rows);
-      if (output_->filter_op) scan->Output(next.rows);
+      scan->Input(next.rows - next.hidden);
+      if (output_->filter_op) scan->Output(next.rows - next.hidden);
     }
     if (next.status == ScanStatus::Skipped) {
-      if (output_->filter_op) output_->filter_op->Input(next.rows);
+      if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
       remaining -= std::min(remaining, next.rows);
       return InvokeResult::Ready;
     }
@@ -1672,7 +1673,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!next.rows || next.rows > remaining)
       throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
     uint64_t count = next.rows;
-    const uint64_t filter_input = next.rows;
+    const uint64_t filter_input = next.rows - next.hidden;
     std::span<const Column> columns = next.columns;
     Selection selection;
     std::optional<std::span<const uint32_t>> source_rows;
