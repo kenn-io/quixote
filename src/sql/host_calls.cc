@@ -169,6 +169,11 @@ void HostCalls::Take(std::vector<SelectItemAst>& items) {
 void HostCalls::Replace(ExprAst& ast, bool needed) {
   detail::CheckStack(ast.nesting);
   if (const auto function = FindHostFunction(st_, ast)) {
+    if (!groups_ && std::ranges::any_of(ast.args, ContainsAggregate)) {
+      // The aggregates in its arguments can take calls that run for each row.
+      for (auto& arg : ast.args) Replace(arg, true);
+      return;
+    }
     ast = AddColumn(function, ast, needed);
     return;
   }

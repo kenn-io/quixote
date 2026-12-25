@@ -199,6 +199,21 @@ const std::vector<Accepted> kAccepted{
     {"SELECT @(@(x) - 4) FROM t", {{}, {}, -5, -4, -2, -2, -1, -1, 0, 1, 3, 3}},
     {"SELECT @(x) * @(x) - @(t.x) FROM t", kEveryX},
     {"SELECT @(x), @(-x) FROM t", {{}, {}, -5, -3, -3, -2, 0, 0, 2, 3, 3, 5}},
+    // A call of an aggregate runs after the grouping, once for each group that HAVING leaves.
+    {"SELECT g, @(sum(x)) FROM t GROUP BY g", {-2, 1}},
+    {"SELECT @(min(x)) FROM t", {-5}},
+    {"SELECT @(sum(x)) FROM t WHERE id > 9", {{}}},
+    {"SELECT @(sum(x) - g) + g FROM t GROUP BY g", {-3, -1}},
+    {"SELECT @(min(x)), @(min(x)) + 1 FROM t", {-5}},
+    {"SELECT g, @(min(x)) AS s FROM t GROUP BY g HAVING min(x) < -3 ORDER BY s", {-5}, true},
+    {"SELECT g, @(min(x)) FROM t GROUP BY g ORDER BY @(min(x))", {-5, -2}, true},
+    {"SELECT @(count(*)), rank() OVER (ORDER BY g) FROM t GROUP BY g", {3, 3}},
+    {"SELECT DISTINCT @(count(*)) FROM t GROUP BY g", {3, 3}},
+    {"SELECT g % 2, id % 2, @(sum(x)) FROM t GROUP BY ROLLUP (g % 2, id % 2)", {-5, -2, -2, -1, 1, 3, 3}},
+    {"SELECT @(@(min(x)) - 4) FROM t GROUP BY g", {-5, -2, -2, 1}},
+    {"SELECT @(max(x)), (SELECT max(id) FROM t) FROM t GROUP BY g", {3, 3}},
+    // The aggregate can take a call that runs for each row.
+    {"SELECT @(sum(@(x))) FROM t", {{}, -5, -2, 0, 3, 3, 13}},
     // Other clauses reach the call through its alias or position, and the item can use
     // an earlier alias.
     {"SELECT @(x) AS s, count(*) FROM t GROUP BY s", kEveryX},
@@ -260,6 +275,8 @@ void APlainLimitSendsOnlyItsRows() {
   CHECK(f.Run("SELECT id, acme_abs(x) + 1 FROM t WHERE id > 1 LIMIT 3").size() == 3);
   CHECK(f.host.TakeSeen().size() == 3);
   CHECK(f.Run("SELECT acme_abs(x) FROM t LIMIT 1").size() == 1);
+  CHECK(f.host.TakeSeen().size() == 1);
+  CHECK(f.Run("SELECT acme_abs(min(x)) FROM t GROUP BY g LIMIT 1").size() == 1);
   CHECK(f.host.TakeSeen().size() == 1);
   CHECK(f.Run("SELECT acme_abs(x) FROM t LIMIT 2 OFFSET 1") == f.Run("SELECT abs(x) FROM t LIMIT 2 OFFSET 1"));
   // DISTINCT needs more input than it returns, so the LIMIT must stay above it.
@@ -448,10 +465,10 @@ void ListsOfAGroupReachTheHost() {
               "string_agg(b, '' ORDER BY id) AS s FROM b GROUP BY g)") == (Rows{{1, 1}, {2, 1}, {3, 1}, {4, 1}}));
   detail::host_call_rows = 32768;
 
-  const auto error = Fails([&] { f.session.Sql("SELECT acme_sum(list(x)) FROM t"); });
-  CHECK(Has(error.what(), "compute it in a subquery in FROM"));
   const auto rows = Fails([&] { f.session.Sql("SELECT acme_sum([unnest([x])]) FROM t"); });
   CHECK(Has(rows.what(), "cannot contain unnest; compute it in a subquery in FROM"));
+  // In one SELECT too.
+  CHECK(f.Run("SELECT g, acme_sum(list(x)) FROM t GROUP BY g") == f.Run("SELECT g, sum(x) FROM t GROUP BY g"));
 }
 
 void BatchesStaySmall() {
@@ -1176,6 +1193,9 @@ const std::vector<Refused> kRefused{
     {"SELECT count(*) FROM t GROUP BY @(x)", "GROUP BY"},
     {"SELECT count(*), max(@(x)) FROM t GROUP BY @(x) + 1", "GROUP BY"},
     {"SELECT g FROM t GROUP BY g HAVING max(@(x)) > 3", "HAVING"},
+    {"SELECT g FROM t GROUP BY g HAVING @(max(x)) > 2", "HAVING"},
+    {"SELECT g FROM t GROUP BY g ORDER BY @(max(x))", "ORDER BY"},
+    {"SELECT rank() OVER (ORDER BY @(max(x))) FROM t GROUP BY g", "OVER"},
     {"SELECT id FROM t QUALIFY row_number() OVER (ORDER BY id) = @(x)", "QUALIFY"},
     {"SELECT id FROM t ORDER BY @(x)", "ORDER BY"},
     {"SELECT id, @(x) FROM t ORDER BY @(x) + id, id", "ORDER BY"},
@@ -1193,7 +1213,7 @@ const std::vector<Refused> kRefused{
     {"MERGE INTO m USING (t JOIN t b ON t.id = @(b.x)) ON m.id = t.id WHEN MATCHED THEN DO NOTHING", "ON"},
     {"MERGE INTO m USING t ON m.id = t.id WHEN MATCHED AND @(t.x) > 2 THEN DELETE", "WHEN"},
     // Arguments that do not exist yet right after FROM and WHERE.
-    {"SELECT @(max(x)) FROM t", "aggregate"},
+    {"SELECT @(max(x) + row_number() OVER (ORDER BY g)) FROM t GROUP BY g", "window"},
     {"SELECT @(row_number() OVER (ORDER BY id)) FROM t", "window"},
     {"SELECT @((SELECT max(x) FROM t))", "subquery"},
     {"SELECT id, @(x + (SELECT max(x) FROM t)) FROM t", "subquery"},
@@ -1216,6 +1236,7 @@ const std::vector<Refused> kRefused{
     {"SELECT ifnull(x, @(id)) FROM t", "every row"},
     {"SELECT nvl(x, @(id)) FROM t", "every row"},
     {"SELECT if(id > 3, @(x), g) FROM t", "every row"},
+    {"SELECT if(g > 1, @(max(x)), g) FROM t GROUP BY g", "every row"},
     {"SELECT iff(id > 3, g, @(x)) FROM t", "every row"},
     {"SELECT sum(@(x)) FILTER (WHERE id > 3) FROM t", "every row"},
     {"SELECT sum(@(x)) FILTER (WHERE id > 3) OVER (ORDER BY id) FROM t", "every row"},

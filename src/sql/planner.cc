@@ -3593,6 +3593,17 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       check_no_ungrouped(check_no_ungrouped, h_ast);
       ApplyConjuncts(st, rel, Conjuncts(h_ast));
     }
+    // Functions of the host that take an aggregate, once for each group that is left.
+    HostCalls group_calls(st, rel, true);
+    const bool calls_with_groups = group_calls.In(items);
+    if (calls_with_groups) {
+      if (limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && !qualify_ast &&
+          std::ranges::none_of(items, [](const auto& it) { return ContainsWindow(it.expr); })) {
+        rel.query = rel.query.Limit(*limit);
+        limit.reset();
+      }
+      group_calls.Take(items);
+    }
     if (source_key && items.front().expr.kind == ExprKind::Column &&
         items.front().expr.physical == genv.keys.front().physical) {
       GroupedKeys keys{rel.source->object, *source_key, genv.keys.front().physical, {}, rel.query};
@@ -3616,7 +3627,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) continue;
       const bool alias_ref = o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() &&
                              o.expr.physical.empty() && aliases.count(detail::FoldAscii(o.expr.text));
-      if (!alias_ref) o.expr = rewrite_post_agg(rewrite_post_agg, o.expr);
+      if (alias_ref) continue;
+      o.expr = rewrite_post_agg(rewrite_post_agg, o.expr);
+      if (calls_with_groups) o.expr = group_calls.OrderKey(std::move(o.expr), items);
     }
     for (auto& d : eff_distinct_on) {
       const bool alias_ref = d.kind == ExprKind::Column && d.qualifier.empty() &&
