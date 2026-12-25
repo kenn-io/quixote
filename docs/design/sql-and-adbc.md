@@ -172,8 +172,10 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
   can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
 - **Host table functions** (`Session::RegisterTableFunction`): kept in the same snapshot, in
-  a map of their own. `table_functions.cc` evaluates the arguments of a call in `FROM` to
-  literals of the declared types, and `CallTableFunction` asks the host for a `Query`. It
+  a map of their own. `table_functions.cc` puts the arguments of a call in `FROM`, by position
+  or by name, into the order of the declaration and evaluates them to literals of the declared
+  types. Nothing stands for an argument that the call leaves out, which is not the same as NULL.
+  `CallTableFunction` asks the host for a `Query`. It
   shares `StatementState::host_tables` with host catalogs, by the function's name and the
   exact values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
   when the planner plans a part of the statement twice, and a call that is already running
