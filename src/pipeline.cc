@@ -5141,6 +5141,82 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
   return GroupPage{rows + offset, static_cast<uint32_t>(keys), complete};
 }
 
+// Computes a select list after a limit right above it, and so for the rows that are left. An error in another
+// row is not reported, as with any limit that stops its input. `plans` go from the consumer to the source.
+void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Schema& source) {
+  const auto is_column = [](const auto& value) { return value->op == Op::Column; };
+  // A file can give the length of a text without the text.
+  const auto is_length = [&](const auto& value) { return value->op == Op::ByteLength && is_column(value->left); };
+  const auto computed = [&](const auto& value) {
+    return !is_column(value) && !is_length(value) && value->op != Op::Literal && value->op != Op::TypedNull;
+  };
+  const auto plain = [](const BoundPlan& plan) {
+    return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.order.empty() && !plan.emit_row_position &&
+           plan.distinct == BoundPlan::Distinct::None;
+  };
+  for (size_t i = 0; i + 1 < plans.size();) {
+    const auto limit = plans[i], select = plans[i + 1];
+    if (!limit->row_limit || !plain(*limit) || !limit->predicates.empty() || !std::ranges::all_of(limit->values, is_column) ||
+        !plain(*select) || select->row_limit || std::ranges::none_of(select->values, computed) ||
+        // A filter computes the rows that pass without a copy of their columns. That is worth a batch of rows
+        // too many, if none of them can fail.
+        (!select->predicates.empty() && !limit->row_offset && *limit->row_limit >= 32768 &&
+         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value); }))) {
+      ++i;
+      continue;
+    }
+    // What the limit takes is the output of the stage before, or with a filter or at the source, which reads no
+    // more than it must, the columns and lengths that the select list needs.
+    const bool first = i + 2 == plans.size();
+    const auto& input = first ? source : plans[i + 2]->schema;
+    const bool direct = !first && select->predicates.empty() && !input.fields.empty();
+    BoundPlan rows{{{}, input.metadata}, {}, select->predicates};
+    rows.upstream = select->upstream;
+    const auto add = [&](const Field& field, std::shared_ptr<const BoundExpr> value) {
+      rows.schema.fields.push_back(field);
+      rows.values.push_back(std::move(value));
+      return rows.values.size() - 1;
+    };
+    std::vector<size_t> slots(input.fields.size(), SIZE_MAX), lengths(select->values.size(), SIZE_MAX);
+    for (size_t v = 0; v < select->values.size(); ++v) {
+      const auto& value = select->values[v];
+      if (!direct && is_length(value)) lengths[v] = add(select->schema.fields[v], value);
+      else VisitColumnRefs(*value, [&](size_t c) { slots[c] = 0; });
+    }
+    for (size_t c = 0; c < slots.size(); ++c) {
+      if (!direct && slots[c] == SIZE_MAX) continue;
+      const auto& field = input.fields[c];
+      slots[c] = add(field, std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c}));
+    }
+    // Constants need no column, but the limit has to count rows.
+    if (rows.values.empty())
+      add({"", Type::Boolean, false, {}}, std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Boolean, false}));
+    auto page = rows;
+    page.predicates.clear();
+    if (!direct) {
+      page.upstream = std::make_shared<BoundPlan>(std::move(rows));
+      for (size_t c = 0; c < page.values.size(); ++c) {
+        const auto& field = page.schema.fields[c];
+        page.values[c] = std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c});
+      }
+    }
+    page.row_limit = limit->row_limit;
+    page.row_offset = limit->row_offset;
+    BoundPlan top{limit->schema};
+    for (const auto& value : limit->values) {
+      const auto v = value->column;
+      const auto& field = select->schema.fields[v];
+      top.values.push_back(lengths[v] == SIZE_MAX ? RemapColumns(select->values[v], [&](size_t c) { return slots[c]; }) :
+                           std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, lengths[v]}));
+    }
+    top.upstream = std::make_shared<BoundPlan>(std::move(page));
+    plans[i] = std::make_shared<BoundPlan>(std::move(top));
+    plans[i + 1] = plans[i]->upstream;
+    if (!direct) plans.insert(plans.begin() + i + 2, plans[i + 1]->upstream);
+    if (i) --i;  // Another limit can follow.
+  }
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
@@ -5148,6 +5224,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   CheckStack();
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
+  LimitBeforeSelect(plans, input->schema);
+  plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it.
   bool ordered = output->ordered_output;

@@ -147,8 +147,6 @@ def test_stages_that_need_every_group(session, sql, expected):
 
 @pytest.mark.parametrize(("expression", "message"), [
     ("SUM(100 % v)", "invalid modulo"), ("SUM(CAST(v AS TINYINT))", "cast overflow"), ("SUM(d)", "decimal sum overflow"),
-    # Over the finished groups.
-    ("100 % (COUNT(*) - 2)", "invalid modulo"), ("CAST(SUM(v) AS TINYINT)", "cast overflow"),
 ])
 def test_dropped_rows_do_not_hide_errors(session, expression, message):
     data = pa.table({
@@ -158,6 +156,16 @@ def test_dropped_rows_do_not_hide_errors(session, expression, message):
     session.register("t", pa.Table.from_batches(data.to_batches(max_chunksize=8)))
     with pytest.raises(ValueError, match=message):
         session.sql(f"SELECT k, {expression} AS x FROM t GROUP BY k LIMIT 1").collect()
+
+
+@pytest.mark.parametrize("expression", ["100 % (n - 2)", "CAST(s AS TINYINT)"])
+def test_groups_beyond_the_limit_are_not_computed(session, expression):
+    # Only group 29, the last one, fails.
+    session.register("t", pa.table({"k": [*range(30), 29], "v": [1] * 30 + [1000]}))
+    groups = f"SELECT k, {expression} AS x FROM (SELECT k, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY k ORDER BY k) g"
+    assert [row["k"] for row in pa.table(session.sql(groups + " LIMIT 5").collect()).to_pylist()] == [0, 1, 2, 3, 4]
+    with pytest.raises(ValueError, match="invalid modulo|cast overflow"):
+        session.sql(groups).collect()
 
 
 def test_distinct_counts_a_repeated_string_once():

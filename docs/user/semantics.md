@@ -534,6 +534,10 @@ in input order. An offset at or beyond the end returns an empty result.
 `limit(0)` validates the plan/schema without pulling input. Other limits stop
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
+The expressions of the select list right before a limit are computed after it, so
+a row that the limit or its offset leaves out raises no error there either. DuckDB
+does the same. Filters, sort keys, window functions and the inputs of aggregates
+are computed for all rows that the limit needs to choose from.
 A limit on groups with no sort between them returns any groups, each with all of
 its rows. Quixote groups only the rows it needs for them, and stops reading early
 when there is nothing to aggregate. Foreign stream callbacks and blocking file
