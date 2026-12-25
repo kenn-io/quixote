@@ -140,6 +140,11 @@ def test_the_column_is_a_bigint_without_nulls(engines):
     ("SELECT * FROM range(1, 5, 0)", ValueError, "a step other than zero"),
     ("SELECT * FROM range()", ValueError, "range requires a stop"),
     ("SELECT * FROM range(1, 2, 3, 4)", ValueError, "range requires a stop"),
+    # Read by position, the first one would count from 3 to 1.
+    ("SELECT * FROM range(stop => 3, start => 1)", NotImplementedError, "takes its arguments by position only"),
+    ("SELECT * FROM generate_series(1, stop := 3)", NotImplementedError, "takes its arguments by position only"),
+    ("SELECT * FROM range(stop => 3, 4)", ValueError, "an argument without a name cannot follow one with a name"),
+    ("SELECT abs(x => 3)", ValueError, "only a table function takes arguments by name"),
     ("SELECT * FROM range(2.6)", TypeError, "requires integers"),
     ("SELECT * FROM range(TRUE)", TypeError, "requires integers"),
     ("SELECT * FROM range('a')", ValueError, "line 1, column 21: 'a' cannot be converted to int64"),

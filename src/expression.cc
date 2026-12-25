@@ -1906,6 +1906,10 @@ BoundPlan StageInput(const BoundPlan& input) {
 }
 }  // namespace
 
+bool ReadsFrame(Op op) {
+  return IsAggregate(op) || op == Op::FirstValue || op == Op::LastValue || op == Op::NthValue;
+}
+
 BoundPlan BindInput(const Schema& schema) {
   CheckNames(schema);
   BoundPlan plan{schema};
@@ -2627,10 +2631,9 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     WindowFunction fn{node.op};
     Field field{alias.name, Type::Int64, false, {}};
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
-    const bool reads_frame = node.op == Op::FirstValue || node.op == Op::LastValue || node.op == Op::NthValue;
-    if (!navigation && node.op != Op::Rank && node.op != Op::DenseRank && node.op != Op::RowNumber)
-      fn.frame = bound_frame;
-    if (navigation || reads_frame || (IsAggregate(node.op) && node.op != Op::CountRows)) {
+    const bool reads_value = ReadsFrame(node.op) && !IsAggregate(node.op);
+    if (ReadsFrame(node.op)) fn.frame = bound_frame;
+    if (navigation || reads_value || (IsAggregate(node.op) && node.op != Op::CountRows)) {
       auto value = Bind(*node.left, source, false);
       fn.column = WindowValueColumn(projected, value);
       if (navigation) {
@@ -2640,7 +2643,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         field.nullable = value.field.nullable || (!node.right && fn.offset != 0);
         fn.fallback = NavigationDefault(node, source, field.type);
         fn.ignore_nulls = node.length != 0;
-      } else if (reads_frame || node.op == Op::AnyValue) {
+      } else if (reads_value || node.op == Op::AnyValue) {
         // Any value will do, so take the first one in the frame.
         if (node.op == Op::AnyValue) fn.op = Op::FirstValue;
         if (node.op == Op::NthValue && node.value < 1)
