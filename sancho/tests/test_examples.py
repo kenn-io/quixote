@@ -73,10 +73,21 @@ def ask_duckdb(sql: str, data: dict[str, pa.Table]):
         return [column[0] for column in result.description], [tuple(map(plain, row)) for row in result.fetchall()]
 
 
+# The interpreter looks at every pair of an order and a lineitem or a customer for these, so it gets a tenth of the rows.
+EVERY_PAIR = {"q04", "q13"}
+
+
 @functools.cache
-def tpch() -> tuple:
+def tpch(part: bool = False) -> tuple:
     connection = duckdb.connect(config={"threads": 1})
-    connection.execute("LOAD tpch; CALL dbgen(sf=0.01)")
+    try:
+        connection.load_extension("tpch")
+    except duckdb.Error:
+        connection.install_extension("tpch")
+        connection.load_extension("tpch")
+    connection.execute("CALL dbgen(sf=0.01)")
+    if part:
+        connection.execute("DELETE FROM lineitem WHERE l_orderkey > 6000; DELETE FROM orders WHERE o_orderkey > 6000; DELETE FROM customer WHERE c_custkey > 300")
     data = {}
     for name in ("customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"):
         table = connection.execute(f"SELECT * FROM {name}").to_arrow_table()
@@ -127,7 +138,7 @@ def test_select(path, run):
 
 @pytest.mark.parametrize("path", examples("tpch"))
 def test_tpch(path, run):
-    connection, data = tpch()
+    connection, data = tpch(run is run_reference and path.stem in EVERY_PAIR)
     program, sql = path.read_text(), path.with_suffix(".sql").read_text()
     if path.stem in MORE_COMMON:
         rare, common = MORE_COMMON[path.stem]
