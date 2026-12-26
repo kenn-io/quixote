@@ -359,28 +359,6 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  // Runs a step on a CPU worker, or a call of the application. Memory of the application that it lets go of is released
-  // right after it: without a lock, when the results are out and the others have been woken. After an error, the query
-  // knows of it first, and another thread cancels its sources, because a release function can wait for that.
-  template <class Step>
-  void RunStep(QueryState& query, const Step& step) {
-    std::vector<std::shared_ptr<void>> released;
-    try {
-      const ReleaseScope scope(released);
-      step();
-    } catch (...) {
-      if (!released.empty()) {
-        auto error = std::current_exception();  // Goes after the lock, see FailLocked.
-        std::lock_guard lock(mutex);
-        // As Complete() does it after this.
-        if (!(query.phase_ == QueryState::Phase::Stopping && IsCancellation(error))) FailLocked(query, std::move(error));
-        if (CleanupDueLocked()) HandOverLocked();
-      }
-      throw;
-    }
-    if (!released.empty()) query.Wake();
-  }
-
   struct NextCpuTask {
     std::shared_ptr<QueryState> query;
     std::size_t index = 0;
@@ -394,36 +372,47 @@ struct RuntimeState : MemoryObserver {
     uint64_t wake_generation;
     InvokeResult result = InvokeResult::Cancelled;
     std::exception_ptr error;
-    // Memory of the application that an I/O step has let go of. See RunIo().
-    const std::vector<std::shared_ptr<void>>* released = nullptr;
+    // Memory of the application that the step has let go of.
+    std::vector<std::shared_ptr<void>> released;
     uint64_t cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
-    bool active = true;
-    NextCpuTask FinishCpu(bool can_handoff) noexcept {
-      active = false;
+    NextCpuTask Finish(bool can_handoff) noexcept {
       if (query->profiler) {
         query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
       }
-      return query->runtime_->Complete(query, context, true, wake_generation, result, error, can_handoff, false);
-    }
-    ~Completion() {
-      if (!active) return;
-      if (query->profiler) {
-        query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
-      }
-      query->runtime_->Complete(query, context, cpu_task, wake_generation, result, error, false, released && !released->empty());
+      return query->runtime_->Complete(query, context, cpu_task, wake_generation, result, error, can_handoff, released);
     }
   };
+
+  // When the last reference to memory of the application goes, a release function runs. It can wait for whatever the
+  // query does next, or for its sources to be cancelled. So a step first completes: its context can run again, and the
+  // query knows of an error. Then the memory goes, without the lock. The step still counts, so the query cannot end before.
+  [[gnu::noinline]] void Release(std::unique_lock<std::mutex>& lock, std::vector<std::shared_ptr<void>>& released,
+                                 bool cpu_task) noexcept {
+    cpu_releasing += cpu_task;
+    // Nearly always this takes no time, and then this thread goes on with the context. If not, a worker that does
+    // something else takes it after that. Only if there is none, or if sources are to be cancelled, others start now.
+    if (cpu_inflight > cpu_releasing && !stopping_queries) lock.unlock();
+    else Pump(lock, nullptr);
+    {
+      const Frame frame(*this, cpu_task);
+      released.clear();
+    }
+    lock.lock();
+    cpu_releasing -= cpu_task;
+  }
 
   void RunCpuLoop(std::shared_ptr<QueryState> query, std::size_t index
                   QUIXOTE_TRACE(, uint64_t trace_task)) noexcept {
     auto& executor = *cpu;
     constexpr unsigned executor_check_interval = 8;
     constexpr unsigned max_handoffs = 8;
-    for (unsigned handoffs = 0;; ++handoffs) {
+    bool queued = true;
+    for (unsigned handoffs = 0;;) {
       NextCpuTask next;
+      bool releases;
       {
         QUIXOTE_TRACE(task_trace::RuntimeScope trace_scope(query.get(), trace_task, (index << 1) | 1);)
-        if (handoffs == 0) {
+        if (std::exchange(queued, false)) {
           query->cpu_queued_.fetch_sub(1, std::memory_order_release);
           cpu_queued_total.fetch_sub(1, std::memory_order_release);
         }
@@ -438,8 +427,11 @@ struct RuntimeState : MemoryObserver {
             for (unsigned turn = 0;; ++turn) {
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
               completion.wake_generation = gen;
-              RunStep(*query, [&] { completion.result = context.invoke(*query, index); });
-              if (query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed)) break;
+              {
+                const ReleaseScope scope(completion.released);
+                completion.result = context.invoke(*query, index);
+              }
+              if (!completion.released.empty() || query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed)) break;
               if (completion.result == InvokeResult::Waiting ||
                   completion.result == InvokeResult::OutputBlocked) {
                 if (!query->HasOutstandingIO(index) &&
@@ -467,10 +459,13 @@ struct RuntimeState : MemoryObserver {
         }
         const bool can_handoff = handoffs < max_handoffs &&
             executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire));
-        next = completion.FinishCpu(can_handoff);
+        releases = !completion.released.empty();
+        next = completion.Finish(can_handoff);
       }
       if (!next.query) return;
       QUIXOTE_TRACE(task_trace::FinishHandoff();)
+      // To go on with a context after its release is no handoff.
+      if (!releases || next.query != query || next.index != index) ++handoffs;
       query = std::move(next.query);
       index = next.index;
       QUIXOTE_TRACE(trace_task = next.trace_task;)
@@ -575,67 +570,56 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  // An I/O step of a context. It gives the context back before it releases memory of the application, because a release
-  // function can wait for something that only this context does next. The others can have parked for that reason: they
-  // were woken by the step while the context still held the lock of a stage.
+  // An I/O step of a context.
   void RunIo(const std::shared_ptr<QueryState>& query, std::size_t index) noexcept {
-    std::vector<std::shared_ptr<void>> released;
-    {
-      Completion completion{query, index, false, 0};
-      completion.released = &released;
-      try {
-        const Frame frame(*this);
-        std::function<void()> io_body;
-        {
-          std::lock_guard lock(mutex);
-          QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::entry_locked);)
-          if (query->phase_ != QueryState::Phase::Active) return;
-          io_body = std::move((*query->contexts_)[index].io);
-        }
+    Completion completion{query, index, false, 0};
+    try {
+      const Frame frame(*this);
+      std::function<void()> io_body;
+      {
+        std::lock_guard lock(mutex);
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::entry_locked);)
+        if (query->phase_ == QueryState::Phase::Active) io_body = std::move((*query->contexts_)[index].io);
+      }
+      if (io_body) {
         QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
         ProfileScope io((*query->contexts_)[index].io_profile);
-        const ReleaseScope scope(released);
+        const ReleaseScope scope(completion.released);
         std::function<void()> body;  // What it holds goes with the step.
         body.swap(io_body);
         body();
-      } catch (...) {
-        completion.error = std::current_exception();
       }
+    } catch (...) {
+      completion.error = std::current_exception();
     }
-    if (released.empty()) return;
-    // Complete() has left the query and this thread counted, so that the query cannot end before this is over.
-    const Frame frame(*this);
-    released.clear();
-    std::unique_lock lock(mutex);
-    --query->pending_;
-    --io_inflight;
-    QueuePublishLocked(*query);
-    Pump(lock, &io_inflight);
+    (void)completion.Finish(false);
   }
 
   // On a waiting thread. See StartHostCall.
   void RunHostCall(const std::shared_ptr<QueryState>& query, std::function<void()>& call, ProfileSlot* profile) noexcept {
     const auto cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
     std::exception_ptr error;
+    std::vector<std::shared_ptr<void>> released;
     try {
       const Frame frame(*this);
-      RunStep(*query, [&] {
-        // It ends before the query can: it holds rows, and what they belong to.
-        std::function<void()> body;
-        body.swap(call);
-        if (query->IsTerminal()) return;
+      const ReleaseScope scope(released);
+      // It ends before the query can: it holds rows, and what they belong to.
+      std::function<void()> body;
+      body.swap(call);
+      if (!query->IsTerminal()) {
         ProfileScope io(profile);
         body();
-      });
+      }
     } catch (...) {
       error = std::current_exception();
     }
     if (query->profiler)
       query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
     std::unique_lock lock(mutex);
-    --query->pending_;
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
       FailLocked(*query, std::move(error));
+    if (!released.empty()) Release(lock, released, false);
+    --query->pending_;
     QueuePublishLocked(*query);
     // If the query waited only for this call, the cleanup runs here. It destroys sources and functions of the host. That
     // can wait too, and only this kind of thread may. So it comes before the queries that others could clean up.
@@ -686,19 +670,16 @@ struct RuntimeState : MemoryObserver {
     return {*query.registry_position_, index QUIXOTE_TRACE(, trace_task)};
   }
 
-  // `releases`: an I/O step has memory of the application to release, which RunIo() does after this.
   NextCpuTask Complete(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
                        uint64_t wake_generation, InvokeResult result, std::exception_ptr error,
-                       bool can_handoff, bool releases) noexcept {
+                       bool can_handoff, std::vector<std::shared_ptr<void>>& released) noexcept {
     QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_begin);)
     NextCpuTask next;
     std::unique_lock lock(mutex);
     QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_locked);)
     auto& context = (*query->contexts_)[index];
     const bool before = CpuReady(context);
-    if (!releases) --query->pending_;
-    if (cpu_task) { --cpu_inflight; DropRunning(*query); }
-    else { io_inflight -= !releases; context.io_running = false; }
+    if (!cpu_task) context.io_running = false;
     // A worker can give up because the query is over. If the query was cancelled, its error is
     // already there, and if its output is complete, as after a limit, nothing has failed.
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
@@ -734,6 +715,14 @@ struct RuntimeState : MemoryObserver {
       query->IoWord(index).fetch_and(~(uint64_t{1} << (index % 64)), std::memory_order_release);
     }
     UpdateReadyCount(*query, before, CpuReady(context));
+    if (!released.empty()) {
+      RefreshCpu(*query);
+      RefreshIo(*query);
+      Release(lock, released, cpu_task);
+    }
+    --query->pending_;
+    if (cpu_task) { --cpu_inflight; DropRunning(*query); }
+    else --io_inflight;
     RefreshCpu(*query);
     RefreshIo(*query);
     QUIXOTE_TRACE(if (query->phase_ == QueryState::Phase::Active && context.phase == ExecutionContext::Phase::Ready &&
@@ -741,7 +730,7 @@ struct RuntimeState : MemoryObserver {
       task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (index << 1) | 1);)
     if (can_handoff) next = ClaimCpuDirectLocked();
     QueuePublishLocked(*query);
-    Pump(lock, cpu_task ? &cpu_inflight : releases ? nullptr : &io_inflight);  // It is still counted if it releases.
+    Pump(lock, cpu_task ? &cpu_inflight : &io_inflight);
     return next;
   }
 
@@ -1061,6 +1050,7 @@ struct RuntimeState : MemoryObserver {
   std::list<std::shared_ptr<QueryState>> queries;
   ReadyQueue cpu_unassigned, cpu_assigned, io_ready;
   std::size_t cpu_inflight = 0, io_inflight = 0;
+  std::size_t cpu_releasing = 0;  // How many of the CPU tasks only release memory. See Release().
   std::size_t stopping_queries = 0;
   std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;
