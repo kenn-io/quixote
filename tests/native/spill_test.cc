@@ -329,7 +329,8 @@ void CheckRowsThatWait(const std::filesystem::path& directory) {
     for (const uint32_t threads : {1, 8}) {
       for (const auto path : paths) {
         auto runtime = Runtime::Make({threads, 1, 128 << 20, directory, 64 << 20});
-        Session session(runtime, path == Path::MoreThanExpected ? 3 << 20 : 64 << 20);
+        // In 128 MiB there is room for a million rows, which is what the engine guesses if nobody knows.
+        Session session(runtime, path == Path::MoreThanExpected ? 3 << 20 : 128 << 20);
         const auto result = [&] {
           NumericPartitionTestGuard guard(150, 1, 64, path == Path::FlushInTheMiddle ? 256 << 10 : 0,
                                           path == Path::FlushAtTheEnd ? 1 : 0);
@@ -405,8 +406,8 @@ void CheckGroupsThatStay(const std::filesystem::path& directory) {
     return input.GroupBy({Col("k").Cast(wide).Alias("k"), v.Cast(wide).Alias("l")}, {v.Sum().Alias("s"), w.Sum().Alias("a")})
         .Sort({{"s", true}}).Limit(10).Select({Col("s")});
   });
-  // The moments of variances.
-  check(8, 10500 << 10, [&](const Query& input) {
+  // The moments of variances. At this limit they would just fit.
+  check(8, 12000 << 10, [&](const Query& input) {
     return input.GroupBy({Col("k")}, {v.Sum().Alias("s"), v.VarSamp().Alias("a"), v.VarPop().Alias("b"), v.StddevSamp().Alias("c"),
                                       v.StddevPop().Alias("d"), w.VarSamp().Alias("e"), w.VarPop().Alias("f"),
                                       w.StddevSamp().Alias("g"), w.StddevPop().Alias("h")})
