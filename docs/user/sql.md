@@ -436,6 +436,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `substr(s, start, length)` counts from the end when `start` is negative, as in
   DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
   character instead. A negative length returns the characters before `start`.
+- `string_split(s, ',')` is the list of the parts between the separators, and with
+  `''` of the characters. `str_split`, `split` and `string_to_array` do the same.
+  `split_part(s, ',', 2)` is faster if you need one part.
 - `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
   given characters.
 - `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return

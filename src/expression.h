@@ -184,6 +184,7 @@ enum class Op {
   Lead,
   StructPack,
   ListPack,
+  Split,
   StructField,
   ListLength,
   ListElement,
