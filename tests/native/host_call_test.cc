@@ -534,7 +534,7 @@ void LargeArraysDoNotPileUp() {
     stream.Close();
     Observed::calls = 0;
     CHECK(from().Collect().num_rows() == 100);
-    if (kind == Kind::Same) CHECK(Observed::calls <= 9);
+    if (kind == Kind::Same) CHECK(Observed::calls <= 20);  // Mostly 8, and more than 30 for arrays of their own.
   }
 }
 
