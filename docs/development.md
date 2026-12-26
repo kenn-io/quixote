@@ -567,7 +567,9 @@ For final candidate identity, qualification and eventual publication, follow
 The [CI workflow](../.github/workflows/ci.yml) runs on every pull request and
 every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
-the ADBC validation suite.
+the ADBC validation suite. The native tests also run on the optional TBB executor,
+with the oldest oneTBB that it accepts. The Python module of this job is built
+without TBB, like the wheels.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that
