@@ -395,16 +395,76 @@ ExprAst JoinSingleRow(PlannerState& st, Relation& outer, const Unnested& sub, Po
 
 namespace {
 
-// Calls `f` for the derived tables of a FROM until it returns true. One with LATERAL is planned with the tables to its left.
+std::shared_ptr<TableRefAst> CrossJoin(detail::TreePtr<TableRefAst> left, detail::TreePtr<TableRefAst> right) {
+  auto out = std::make_shared<TableRefAst>();
+  out->kind = TableRefKind::Join;
+  out->pos = right->pos;
+  out->join_type = JoinType::Cross;
+  out->left = std::move(left);
+  out->right = std::move(right);
+  SetNesting(*out);
+  return out;
+}
+
+// unnest(list) in FROM as a derived table, (SELECT names FROM (SELECT list AS l) s, unnest(s.l) AS u). As one, it can read
+// the outer query. The list cannot read the tables to its left there.
+std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
+  const std::string name = unnest.alias.empty() ? "unnest" : unnest.alias, list = "__list";
+  const auto column = [&](const std::string& qualifier, const std::string& text) {
+    ExprAst out;
+    out.kind = ExprKind::Column;
+    out.pos = unnest.pos;
+    out.qualifier = qualifier;
+    out.text = text;
+    return out;
+  };
+  const auto derived = [&](SelectAst sel, const std::string& alias) {
+    sel.pos = unnest.pos;
+    auto out = std::make_shared<TableRefAst>();
+    out->kind = TableRefKind::Subquery;
+    out->pos = unnest.pos;
+    out->alias = alias;
+    out->subquery = std::make_shared<QueryAst>(SelectQuery(std::move(sel)));
+    SetNesting(*out);
+    return out;
+  };
+  SelectAst one, all;
+  for (const auto& arg : unnest.func_args) one.items.push_back({arg, list, {}, {}});
+  auto taken = std::make_shared<TableRefAst>(unnest);
+  taken->func_args.assign(unnest.func_args.size(), column(list, list));
+  taken->lateral = true;
+  std::vector<std::string> names = unnest.column_aliases;
+  if (names.empty()) names.push_back(name);
+  if (unnest.with_ordinality && names.size() < 2) names.push_back("ordinality");
+  // The name of the function is a second name for the elements then, see PlanUnnest.
+  if (unnest.column_aliases.empty() && detail::FoldAscii(name) != "unnest") names.push_back("unnest");
+  for (const auto& n : names) all.items.push_back({column(name, n), n, {}, {}});
+  all.from = CrossJoin(derived(std::move(one), list), std::move(taken));
+  return derived(std::move(all), name);
+}
+
+// Calls `f` for the derived tables of a FROM, and for each unnest(), until it returns true. One with LATERAL is planned
+// with the tables to its left.
 template <class F>
 bool AnyDerivedTable(const TableRefAst& ref, const F& f) {
   detail::CheckStack(ref.nesting);
   if (ref.kind == TableRefKind::Join) return AnyDerivedTable(*ref.left, f) || AnyDerivedTable(*ref.right, f);
-  return ref.kind == TableRefKind::Subquery && !ref.lateral && !ref.planned && f(ref);
+  return (IsUnnest(ref) || (ref.kind == TableRefKind::Subquery && !ref.lateral && !ref.planned)) && f(ref);
 }
 
 size_t PlaceOf(const std::vector<ColumnRef>& columns, const std::string& physical) {
   return std::ranges::find(columns, physical, &ColumnRef::physical) - columns.begin();
+}
+
+bool HasColumn(const std::vector<ColumnRef>& columns, const ExprAst& c) {
+  return c.physical.empty() ? ScopeHas(columns, c) : PlaceOf(columns, c.physical) < columns.size();
+}
+
+// Whether the list of an unnest() names a column that `outer` has too.
+bool ListNames(const TableRefAst& unnest, const std::vector<ColumnRef>& outer) {
+  bool found = false;
+  for (const auto& arg : unnest.func_args) ForEachColumn(arg, [&](const ExprAst& c) { found = found || HasColumn(outer, c); });
+  return found;
 }
 
 // Whether a query names a column that `outer` has too. A quick look at the names, which can still mean something else.
@@ -416,9 +476,7 @@ bool NamesOuter(const QueryAst& query, const std::vector<ColumnRef>& outer) {
   bool found = false;
   const auto look = [&](const ExprAst& e) {
     if (found) return;
-    ForEachColumn(e, [&](const ExprAst& c) {
-      found = found || (c.physical.empty() ? ScopeHas(outer, c) : PlaceOf(outer, c.physical) < outer.size());
-    });
+    ForEachColumn(e, [&](const ExprAst& c) { found = found || HasColumn(outer, c); });
   };
   const auto look_all = [&](const std::vector<ExprAst>& list) { for (const auto& e : list) look(e); };
   for (const auto& it : sel->items) look(it.expr);
@@ -433,7 +491,9 @@ bool NamesOuter(const QueryAst& query, const std::vector<ColumnRef>& outer) {
     for (const auto& o : w.spec.order_by) look(o.expr);
   }
   for (const auto& o : query.order_by) look(o.expr);
-  return found || (sel->from && AnyDerivedTable(*sel->from, [&](const TableRefAst& t) { return NamesOuter(*t.subquery, outer); }));
+  return found || (sel->from && AnyDerivedTable(*sel->from, [&](const TableRefAst& t) {
+    return IsUnnest(t) ? ListNames(t, outer) : NamesOuter(*t.subquery, outer);
+  }));
 }
 
 // Whether a derived table or an arm of a set operation reads the outer query: planned on its own, it fails because of
@@ -618,26 +678,41 @@ struct KeyedTables {
   std::vector<std::pair<Domains::Shared, std::vector<std::string>>> keys;
 };
 
-std::shared_ptr<TableRefAst> CrossJoin(detail::TreePtr<TableRefAst> left, detail::TreePtr<TableRefAst> right) {
-  auto out = std::make_shared<TableRefAst>();
-  out->kind = TableRefKind::Join;
-  out->pos = right->pos;
-  out->join_type = JoinType::Cross;
-  out->left = std::move(left);
-  out->right = std::move(right);
-  SetNesting(*out);
-  return out;
+// Whether the list of an unnest() reads the outer query. The tables to its left have the columns `before`, which hide others.
+bool ListReadsOuter(const TableRefAst& unnest, const std::vector<ColumnRef>& before, const std::vector<ColumnRef>& outer) {
+  bool reads = false, beside = false;
+  for (const auto& arg : unnest.func_args)
+    ForEachColumn(arg, [&](const ExprAst& c) {
+      if (HasColumn(before, c)) beside = true;
+      else reads = reads || HasColumn(outer, c);
+    });
+  if (reads && beside) {
+    Fail(unnest.pos, "a list in FROM cannot read the outer query and a table to its left at once; put what it reads of the outer "
+                     "query into a table before it, as in FROM (SELECT t.a AS a) s, unnest(s.a || x)", ErrorCode::NotImplemented);
+  }
+  return reads;
 }
 
-// `ref` with each derived table that reads the outer rows planned for them.
-KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAst>& ref, Relation& outer, Domains& domains) {
-  const auto reads = [&](const TableRefAst& table) { return PartReadsOuter(st, table.subquery, outer.columns); };
+// `ref` with each derived table that reads the outer rows planned for them. `before` has the columns of the tables to its left.
+KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAst>& ref, Relation& outer, Domains& domains,
+                              const std::vector<ColumnRef>& before) {
+  const auto list_reads = [&](const TableRefAst& table) { return IsUnnest(table) && ListNames(table, outer.columns); };
+  const auto reads = [&](const TableRefAst& table) {
+    return IsUnnest(table) ? list_reads(table) : PartReadsOuter(st, table.subquery, outer.columns);
+  };
   if (!AnyDerivedTable(*ref, reads)) return {ref, {}};
   if (ref->kind != TableRefKind::Join) {
-    auto table = PlanKeyedTable(st, *ref, outer, domains, true);
+    if (IsUnnest(*ref) && !ListReadsOuter(*ref, before, outer.columns)) return {ref, {}};
+    auto table = PlanKeyedTable(st, IsUnnest(*ref) ? *UnnestAsTable(*ref) : *ref, outer, domains, true);
+    if (IsUnnest(*ref) && ref->column_aliases.empty() && detail::FoldAscii(ref->alias) != "unnest") {
+      for (auto& c : table.rel.columns) c.second_name = c.second_name || (!ref->alias.empty() && c.folded_name == "unnest");
+    }
     return {PlannedTable(std::move(table.rel), ref->pos), {{std::move(table.domain), std::move(table.keys)}}};
   }
-  auto left = PlanDerivedTables(st, ref->left, outer, domains), right = PlanDerivedTables(st, ref->right, outer, domains);
+  auto left = PlanDerivedTables(st, ref->left, outer, domains, before);
+  auto beside = before;
+  if (AnyDerivedTable(*ref->right, list_reads)) std::ranges::copy(PlanFromClause(st, left.ref.get()).columns, std::back_inserter(beside));
+  auto right = PlanDerivedTables(st, ref->right, outer, domains, beside);
   auto out = std::make_shared<TableRefAst>(*ref);
   const auto type = ref->join_type;
   if (type == JoinType::Inner || type == JoinType::Cross) {
@@ -692,7 +767,9 @@ bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, co
   const auto* sel = std::get_if<SelectAst>(&query->body);
   const auto any_part = [&](const auto& test) {
     if (op) return test(op->left) || test(op->right);
-    return sel && sel->from && AnyDerivedTable(*sel->from, [&](const TableRefAst& t) { return test(t.subquery); });
+    return sel && sel->from && AnyDerivedTable(*sel->from, [&](const TableRefAst& t) {
+      return IsUnnest(t) ? ListNames(t, outer) : test(t.subquery);
+    });
   };
   bool found = any_part([&](const auto& part) { return NamesOuter(*part, outer); });
   if (found) {
@@ -760,7 +837,7 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
     from->subquery = std::move(inner);
     sel.from = std::move(from);
   }
-  auto tables = PlanDerivedTables(st, sel.from, outer, domains);
+  auto tables = PlanDerivedTables(st, sel.from, outer, domains, {});
   sel.from = std::move(tables.ref);
   for (const auto& [domain, keys] : tables.keys) conditions.push_back(KeysEqual(keys, domains.OuterKeys(st, outer, domain), out.pos));
   sel.where = CombineTerms("and", std::move(conditions));
