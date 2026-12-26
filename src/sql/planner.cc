@@ -162,12 +162,6 @@ std::vector<std::string> NamesOfReference(std::vector<std::string> names, const 
 }  // namespace
 
 namespace {
-// The catalogs of the host are those that were registered when the statement around this one started, if any.
-detail::CatalogSnapshot SnapshotFor(const detail::ActiveStatement& active) {
-  auto snapshot = detail::CatalogAccess::Get(active.session())->Snapshot();
-  if (const auto* outer = active.Reads()) snapshot.hosts = outer->hosts;
-  return snapshot;
-}
 int64_t TimeFor(const detail::ActiveStatement& active) {
   if (const auto* outer = active.Reads()) return outer->time_us;
   return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -175,7 +169,7 @@ int64_t TimeFor(const detail::ActiveStatement& active) {
 }  // namespace
 
 StatementState::StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us)
-    : StatementState(active, SnapshotFor(active), time_us) {}
+    : StatementState(active, detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
 
 StatementState::StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
@@ -647,13 +641,13 @@ struct ActiveLookup {
   const Session* session;
   const detail::HostName* name;
   const detail::TableFunctionArguments* arguments;
-  const void* host;  // the function or the catalog
+  const void* host;  // The function, or the catalog if it has a transaction. Any other catalog goes by its name.
   const ActiveLookup* outer;
 };
 thread_local const ActiveLookup* active_lookup = nullptr;
 
 // Asks the host for a table by its case-folded name, once per statement and for each list of `arguments`. For a
-// table of a catalog, that is its version. `answers` are those of the function or the catalog, which is `host`.
+// table of a catalog, that is its version. `answers` are those of the function or the catalog. See ActiveLookup for `host`.
 // `shown` is the name for errors. An error of the host reaches the caller as it is, unless the statement was
 // cancelled. To answer, the host may register another `function` by the same name and call that: this is no
 // cycle.
@@ -687,7 +681,7 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, detail::HostTa
   return of_name.back().table;
 }
 
-// The catalog among those that the statement reads. Its Begin() is called when it comes there.
+// The catalog among those that the statement reads. Its BeginStatement() is called when it comes there.
 detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const std::string& shown, Position pos) {
   auto& catalogs = st.statement.reads->catalogs;
   if (const auto known = std::ranges::find(catalogs, catalog, &detail::CatalogRead::catalog); known != catalogs.end()) {
@@ -697,10 +691,21 @@ detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& ca
   }
   const auto read = catalogs.insert(catalogs.end(), {catalog});
   detail::WithCleanup([&] {
-    read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->Begin(context); });
+    read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->BeginStatement(context); });
   }, [&] { catalogs.erase(read); });
   read->beginning = false;
   return *read;
+}
+
+// The registered catalog of this name, or null. If the host plans this statement to find an answer for another one, it
+// can have registered catalogs meanwhile. One that gives transactions stays the same for the whole statement around this
+// one, because all tables are from one moment. For any other, the host's change counts at once.
+std::shared_ptr<Catalog> HostOf(PlannerState& st, const TableRefAst& ref) {
+  if (st.catalog.only_listed) return {};
+  auto now = st.catalog.FindHost(ref.catalog);
+  auto before = detail::FindHost(st.statement.reads->hosts, ref.catalog);
+  if (!before || before == now) return now;
+  return ReadOf(st, before, ref.catalog + "." + ref.schema + "." + ref.name, ref.pos).transaction ? before : now;
 }
 
 const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, const std::shared_ptr<Catalog>& catalog) {
@@ -712,18 +717,18 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
     Fail(ref.at.front().pos, "catalog '" + ref.catalog + "' has no versions of its tables", ErrorCode::NotImplemented);
   detail::TableFunctionArguments key;
   if (version) {
-    key = {version->value};  // Its type tells a number, a name and a time apart.
-    shown += " at " + version->value.ToString();
+    key = {version->value()};  // Its type tells a number, a name and a time apart.
+    shown += " at " + version->value().ToString();
   }
   // Without a transaction, a statement that the host plans to find an answer asks for its tables itself. It can run, and
   // a table that can be read only once would then be used up for the statement around it.
   auto& answers = transaction ? read.tables : st.statement.host_tables;
   const auto in = transaction ? std::string() : detail::FoldAscii(ref.catalog);
-  return AnswerOfHost(st, answers, {in, detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, catalog.get(), false,
+  return AnswerOfHost(st, answers, {in, detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, transaction ? catalog.get() : nullptr, false,
                       shown, ref.pos, [&](const BindContext& context) {
     const TableName name{ref.schema, ref.name};
     if (version) return transaction->ResolveTableAt(context, name, *version);
-    return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, ref.schema, ref.name);
+    return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, name);
   });
 }
 
@@ -831,7 +836,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     Fail(ref.pos, "unknown temporary table or view: " + ref.name);
   }
   if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
-    const auto host = st.catalog.FindHost(ref.catalog);
+    const auto host = HostOf(st, ref);
     if (!host) Fail(ref.pos, "unknown catalog: " + ref.catalog);
     if (!st.allow_temp_in_view)
       Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
@@ -5759,13 +5764,13 @@ static Schema SchemaOfObject(const Session& session, const detail::ActiveStateme
 
 Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& active, detail::CatalogSnapshot snapshot,
                                   const detail::StoredCatalogObject& obj, bool is_temp) {
-  if (const auto* outer = active.Reads()) snapshot.hosts = outer->hosts;  // As in SnapshotFor().
   return SchemaOfObject(session, active, snapshot, obj, is_temp);
 }
 
 Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
                            const detail::StoredCatalogObject& obj, bool is_temp) {
   snapshot.hosts = nullptr;
+  snapshot.only_listed = true;
   snapshot.table_functions = nullptr;
   return SchemaOfObject(session, detail::ActiveStatement(session), snapshot, obj, is_temp);
 }

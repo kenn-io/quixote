@@ -36,19 +36,25 @@ struct TableName {
 };
 
 // Which version of a table a statement asks for.
-struct TableVersion {
+class QUIXOTE_EXPORT TableVersion {
+ public:
   // Number: AT (VERSION => 3), a BIGINT. Name: AT (VERSION => 'monday'), a VARCHAR, such as a tag or a branch.
   // Time: AT (TIMESTAMP => TIMESTAMP '2026-01-01 12:00:00'), a TIMESTAMP, with a time zone if it was written with one.
   enum class Kind : uint8_t { Number, Name, Time };
-  Kind kind;
-  Value value;  // Two versions of a table are the same one if these have the same type and value.
+  // A BIGINT, a VARCHAR or a TIMESTAMP, and not NULL. Its type says the kind. Any other value throws.
+  explicit TableVersion(Value value);
+  Kind kind() const noexcept;
+  // Two versions of a table are the same one if these have the same type and value.
+  const Value& value() const noexcept { return value_; }
+
+ private:
+  Value value_;
 };
 
 // EXPERIMENTAL, like all that writes to a catalog: this can still change.
 enum class WriteKind : uint8_t { Insert };
 
 struct WriteRequest {
-  WriteKind kind;
   // The columns that the statement names, as numbers in WriteTarget::schema, in ascending order. The rows have
   // these and no others.
   std::vector<std::size_t> columns;
@@ -85,7 +91,7 @@ struct WriteTarget {
   // Columns that the host fills if a statement does not name them, as numbers in `schema`. To leave out one that is
   // not nullable is an error unless it is listed here.
   std::vector<std::size_t> columns_with_default = {};
-  // Called when the statement runs, once, before its query reads anything. Without it, the table is read-only.
+  // Called when the statement runs, once, before its query reads anything. Every target needs it.
   std::function<std::shared_ptr<TableWriter>(const WriteRequest& request)> open;
 };
 
@@ -97,8 +103,8 @@ struct WriteTarget {
 // Quixote releases the object when the statement is planned, or cannot be, and before the statement runs. So a query
 // must keep what it needs itself, such as a pin of the snapshot. It can be dropped without a run, or run several times.
 // Only if the statement writes to this catalog does the object live until Commit() or Rollback() has returned.
-// Rows are read earlier only if you run SQL to find an answer, and do not just plan it. The statement shares its tables
-// with that SQL. So give it tables that can be read again, such as those of Session::FromSource(schema, open).
+// Rows are read earlier only if you run SQL to find an answer, and do not just plan it. The statement can read the
+// same tables again. So give it some that can be opened several times, such as those of Session::FromSource(schema, open).
 class QUIXOTE_EXPORT CatalogTransaction {
  public:
   virtual ~CatalogTransaction() = default;
@@ -108,10 +114,11 @@ class QUIXOTE_EXPORT CatalogTransaction {
   // overridden, a statement that asks for a version fails.
   virtual std::optional<Query> ResolveTableAt(const BindContext& context, const TableName& name,
                                               const TableVersion& version);
-  // The table that the statement writes to, or nothing if there is no such table. If this returns a table, exactly
-  // one call of Commit() or Rollback() follows, also if the statement is only planned. If it throws or returns
-  // nothing, neither does. Unless this is overridden, the catalog is read-only.
-  virtual std::optional<WriteTarget> ResolveTarget(const BindContext& context, const TableName& name, WriteKind kind);
+  // The table that the statement writes to, or nothing if there is no such table. For one that takes no rows, throw an
+  // exception that says so. If this returns a table, exactly one call of Commit() or Rollback() follows, also if the
+  // statement is only planned. If it throws or returns nothing, neither does. Unless this is overridden, the statement
+  // fails.
+  virtual std::optional<WriteTarget> ResolveWriteTarget(const BindContext& context, const TableName& name, WriteKind kind);
   // Makes the staged rows visible, all or none. What this does is the outcome of the statement, even if somebody
   // cancels it meanwhile: it succeeds if this returns, and if this throws, its caller gets that exception. Nothing is
   // called after that, not even Rollback(). So an implementation that knows that it has not committed cleans up
@@ -127,18 +134,18 @@ class QUIXOTE_EXPORT Catalog {
   virtual ~Catalog() = default;
   // EXPERIMENTAL: this can still change. Comes before the first table of this catalog that a statement names. All
   // tables of the statement come from what it returns, also those of statements that the host plans or runs on the
-  // same thread and session to find a table, such as a view. Statements can overlap, so each has its own.
-  // Unless this is overridden, or if it returns nothing, Quixote asks ResolveTable() below.
-  virtual std::shared_ptr<CatalogTransaction> Begin(const BindContext& context);
+  // same thread and session to find a table, such as a view. A table that it has given is not asked for again. One
+  // that it did not have can be, if such a view goes on without it. Statements can overlap, so each has its own.
+  // Unless this is overridden, or if it returns nothing, Quixote asks ResolveTable() below for the whole statement. It
+  // never does so for a table that the object did not have.
+  virtual std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext& context);
   // Returns the table as a query of `context.session()`, or nothing if there is no such table. Quixote calls
   // this while it plans a statement, once for each table that the statement names, on the thread that plans
-  // it and without a lock. Several threads can call it at once. `schema` and `table` are spelled as in the
-  // statement. The call may wait, but should give up when `context.cancel()` says so, because Quixote does not
-  // interrupt it.
+  // it and without a lock. Several threads can call it at once. The call may wait, but should give up when
+  // `context.cancel()` says so, because Quixote does not interrupt it.
   // Do not keep a shared pointer to the session in the catalog: the session keeps the catalog, so neither
   // of them would end.
-  virtual std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema,
-                                            std::string_view table);
+  virtual std::optional<Query> ResolveTable(const BindContext& context, const TableName& name);
 };
 
 struct SqlExecutionResult {

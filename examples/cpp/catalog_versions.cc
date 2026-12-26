@@ -16,7 +16,7 @@ class Shop : public Catalog {
  public:
   std::atomic<int64_t> last = 1;
 
-  std::shared_ptr<CatalogTransaction> Begin(const BindContext&) override { return std::make_shared<Snapshot>(last); }
+  std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override { return std::make_shared<Snapshot>(last); }
 
  private:
   // What one statement reads.
@@ -27,9 +27,10 @@ class Shop : public Catalog {
       return Read(context, name, version_);
     }
     std::optional<Query> ResolveTableAt(const BindContext& context, const TableName& name, const TableVersion& at) override {
-      if (at.kind != TableVersion::Kind::Number || at.value.as_int64() < 1 || at.value.as_int64() > version_)
-        throw std::runtime_error("there is no version " + at.value.ToString());
-      return Read(context, name, at.value.as_int64());
+      const Value& version = at.value();
+      if (at.kind() != TableVersion::Kind::Number || version.as_int64() < 1 || version.as_int64() > version_)
+        throw std::runtime_error("there is no version " + version.ToString());
+      return Read(context, name, version.as_int64());
     }
 
    private:

@@ -45,7 +45,7 @@ class ShopSession : public Catalog {
   void RollbackWork() { work_.reset(); }
 
   // Each statement gets an object of its own.
-  std::shared_ptr<CatalogTransaction> Begin(const BindContext&) override {
+  std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override {
     return std::make_shared<Statement>(*this, work_ ? work_->tables : shop_->Read());
   }
 
@@ -74,7 +74,7 @@ class ShopSession : public Catalog {
       if (table == tables_.end()) return std::nullopt;
       return context.session().FromTable(Table::FromBatches(SchemaOf(name.table), table->second));
     }
-    std::optional<WriteTarget> ResolveTarget(const BindContext&, const TableName& name, WriteKind) override {
+    std::optional<WriteTarget> ResolveWriteTarget(const BindContext&, const TableName& name, WriteKind) override {
       if (!tables_.contains(std::string(name.table))) return std::nullopt;
       auto& rows = rows_[std::string(name.table)];
       return WriteTarget{.schema = SchemaOf(name.table),

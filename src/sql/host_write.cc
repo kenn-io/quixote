@@ -18,8 +18,15 @@ void TableWriter::Insert(const Batch&) {
   throw EngineError(ErrorCode::NotImplemented, "the writer of the table does not override TableWriter::Insert()");
 }
 
-std::optional<WriteTarget> CatalogTransaction::ResolveTarget(const BindContext&, const TableName&, WriteKind) {
-  return WriteTarget{};  // Nobody can open it.
+namespace {
+// Says that a catalog does not override a function. HostWrite knows the name of the table as it was written.
+struct NotOverridden : EngineError {
+  NotOverridden() : EngineError(ErrorCode::NotImplemented, "the catalog does not support this statement") {}
+};
+}  // namespace
+
+std::optional<WriteTarget> CatalogTransaction::ResolveWriteTarget(const BindContext&, const TableName&, WriteKind) {
+  throw NotOverridden();
 }
 
 void CatalogTransaction::Commit(const CancelToken&) {
@@ -36,15 +43,20 @@ std::unique_ptr<HostWrite> HostWrite::To(const detail::ActiveStatement& statemen
                                          std::shared_ptr<CatalogTransaction> transaction, const InsertAst& ins, std::string shown) {
   std::unique_ptr<HostWrite> write(new HostWrite(std::move(catalog), std::move(transaction), std::move(shown)));
   const auto& name = write->name_;
-  const auto read_only = [&] { Fail(ins.pos, "cannot INSERT into " + name + ": its catalog is read-only"); };
-  if (!write->transaction_) read_only();
-  (void)statement.AskHost([&](const BindContext& context) {
-    // Kept in here, because a cancel meanwhile throws when this has returned.
-    write->target_ = write->transaction_->ResolveTarget(context, {ins.schema, ins.name}, WriteKind::Insert);
-    return true;
-  });
+  if (!write->transaction_) Fail(ins.pos, "cannot INSERT into " + name + ": its catalog is read-only");
+  bool supported = true;
+  try {
+    (void)statement.AskHost([&](const BindContext& context) {
+      // Kept in here, because a cancel meanwhile throws when this has returned.
+      write->target_ = write->transaction_->ResolveWriteTarget(context, {ins.schema, ins.name}, WriteKind::Insert);
+      return true;
+    });
+  } catch (const NotOverridden&) {
+    supported = false;
+  }
+  if (!supported) Fail(ins.pos, "cannot INSERT into " + name + ": its catalog does not support this", ErrorCode::NotImplemented);
   if (!write->target_) Fail(ins.pos, "table does not exist: " + name);
-  if (!write->target_->open) read_only();
+  if (!write->target_->open) Fail(ins.pos, "the host has returned a target without a function to open it for " + name);
   const auto count = write->schema().fields.size();
   for (const auto column : write->target_->columns_with_default)
     if (column >= count)
@@ -80,7 +92,7 @@ int64_t HostWrite::Insert(const detail::ActiveStatement& statement, const Query&
   const auto with_statement = statement.token().OnCancel(tell);
   error_stands = true;  // From here on, each error says itself whether the statement was cancelled before.
   (void)statement.AskHost([&](const BindContext&) {
-    writer_ = target_->open({WriteKind::Insert, std::move(columns), stop.token()});
+    writer_ = target_->open({std::move(columns), stop.token()});
     return true;
   });
   if (!writer_) throw EngineError(ErrorCode::Invalid, "the host has returned no writer for " + name_);

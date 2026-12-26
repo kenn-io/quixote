@@ -79,7 +79,7 @@ class Store : public Catalog {
     }
     return calls;
   }
-  std::shared_ptr<CatalogTransaction> Begin(const BindContext& context) override {
+  std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext& context) override {
     Enter("begin", context.cancel());
     return std::make_shared<Transaction>(*this);
   }
@@ -129,7 +129,7 @@ class Store : public Catalog {
       const auto& [schema, with_default, columns] = found->second;
       return context.session().FromTable(Table::FromBatches(schema, {FixtureBatch(schema, columns)}));
     }
-    std::optional<WriteTarget> ResolveTarget(const BindContext& context, const TableName& name, WriteKind kind) override {
+    std::optional<WriteTarget> ResolveWriteTarget(const BindContext& context, const TableName& name, WriteKind kind) override {
       CHECK(kind == WriteKind::Insert);
       const std::string table(name.table);
       store.Enter("target " + std::string(name.schema) + "." + table, context.cancel());
@@ -298,21 +298,27 @@ void Names() {
   CHECK(f.store->TakeCalls() == (Calls{"begin", "target S.only_mine"}));
   CHECK(Has(Fails([&] { f.Run("INSERT INTO nowhere.s.t VALUES (1, 2)"); }), "unknown catalog: nowhere"));
   CHECK(Has(Fails([&] { f.Run("INSERT INTO store.t VALUES (1, 2)"); }), "unknown schema: store"));
-  // A function, a catalog without Begin(), one whose transactions only read, and a table that nobody can open.
+  // A function, a catalog without BeginStatement(), and one whose transactions only read. Those have nothing to roll back.
+  static int ends = 0;
   class ReadOnly : public Catalog {
     class Transaction : public CatalogTransaction {
       std::optional<Query> ResolveTable(const BindContext& context, const TableName&) override { return context.session().Sql("SELECT 1 AS id, 2 AS v"); }
+      void Commit(const CancelToken&) override { ++ends; }
+      void Rollback() noexcept override { ++ends; }
     };
-    std::shared_ptr<CatalogTransaction> Begin(const BindContext&) override { return std::make_shared<Transaction>(); }
+    std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override { return std::make_shared<Transaction>(); }
   };
-  f.session.RegisterCatalog("function", [](const BindContext& context, std::string_view, std::string_view) {
+  f.session.RegisterCatalog("function", [](const BindContext& context, const TableName&) {
     return std::optional(context.session().Sql("SELECT 1 AS id, 2 AS v"));
   });
   f.session.RegisterCatalog("plain", std::make_shared<Catalog>());
   f.session.RegisterCatalog("reader", std::make_shared<ReadOnly>());
-  for (const std::string catalog : {"function", "plain", "reader"})
+  for (const std::string catalog : {"function", "plain"})
     CHECK(Has(Fails([&] { f.Run("INSERT INTO " + catalog + ".s.t VALUES (1, 2)"); }, ErrorCode::Invalid),
               "cannot INSERT into " + catalog + ".s.t: its catalog is read-only"));
+  CHECK(Has(Fails([&] { f.Run("INSERT INTO reader.s.t VALUES (1, 2)"); }, ErrorCode::NotImplemented),
+            "cannot INSERT into reader.s.t: its catalog does not support this"));
+  CHECK(ends == 0);
   CHECK(f.session.Execute("SELECT * FROM t").table->num_rows() == 1 && f.Empty());
   // After a table or an expression, this could also be an alias.
   for (const std::string rows : {"VALUES (1, 2)", "SELECT id, v FROM t", "SELECT 1, 2", "SELECT id, v FROM t WHERE v > 1"})
@@ -378,6 +384,9 @@ void ATargetThatIsIncomplete() {
   f.store->change = [](WriteTarget& target) { target.open = [](const WriteRequest&) { return nullptr; }; };
   CHECK(Has(Fails([&] { f.Run(one); }, ErrorCode::Invalid), "store.s.t"));
   CHECK(f.store->TakeCalls() == (Calls{"begin", "target s.t", "rollback"}));
+  f.store->change = [](WriteTarget& target) { target.open = nullptr; };
+  CHECK(Has(Fails([&] { f.Run(one); }, ErrorCode::Invalid), "without a function to open it for store.s.t"));
+  CHECK(f.store->TakeCalls() == (Calls{"begin", "target s.t", "rollback"}));
   // One that cannot commit says so and does not lose the rows in silence.
   class Forgetful : public Catalog {
     class Writer : public TableWriter {
@@ -387,11 +396,11 @@ void ATargetThatIsIncomplete() {
     };
     class Transaction : public CatalogTransaction {
       std::optional<Query> ResolveTable(const BindContext&, const TableName&) override { return {}; }
-      std::optional<WriteTarget> ResolveTarget(const BindContext&, const TableName&, WriteKind) override {
+      std::optional<WriteTarget> ResolveWriteTarget(const BindContext&, const TableName&, WriteKind) override {
         return WriteTarget{.schema = {{{"a", Type::Int64, true, {}}}, {}}, .open = [](const WriteRequest&) { return std::make_shared<Writer>(); }};
       }
     };
-    std::shared_ptr<CatalogTransaction> Begin(const BindContext&) override { return std::make_shared<Transaction>(); }
+    std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override { return std::make_shared<Transaction>(); }
   };
   f.session.RegisterCatalog("forgetful", std::make_shared<Forgetful>());
   CHECK(Has(Fails([&] { f.Run("INSERT INTO forgetful.s.t VALUES (1)"); }, ErrorCode::NotImplemented), "Commit"));
@@ -540,12 +549,16 @@ void ItReadsWhatWasThere() {
   CHECK(f.Run("INSERT INTO store.s.t SELECT a.id + 10, b.v FROM store.s.t a JOIN store.s.t b ON a.id = b.id ORDER BY 1") == 2);
   CHECK(f.store->TakeCalls() == (Calls{"begin", "target s.t", "read t", "open 0 1", "insert 2", "finish", "commit"}));
   CHECK(f.Column(0) == (Cells{1, 3, 11, 13}));
+  // One catalog with two names is one, with one moment.
+  f.session.RegisterCatalog("again", f.store);
+  CHECK(f.Run("INSERT INTO again.s.t SELECT id + 100, v FROM store.s.t WHERE id < 3") == 1);
+  CHECK(f.store->TakeCalls() == (Calls{"begin", "target s.t", "read t", "open 0 1", "insert 1", "finish", "commit"}));
   // From one catalog into another one, and into a table of the session.
   auto other = std::make_shared<Store>();
   f.session.RegisterCatalog("other", other);
-  CHECK(f.Run("INSERT INTO other.s.t SELECT * FROM store.s.t") == 4);
+  CHECK(f.Run("INSERT INTO other.s.t SELECT * FROM store.s.t") == 5);
   CHECK(f.store->TakeCalls() == (Calls{"begin", "read t"}));
-  CHECK(other->tables.at("t").columns[0].size() == 4 && f.Column(0).size() == 4);
+  CHECK(other->tables.at("t").columns[0].size() == 5 && f.Column(0).size() == 5);
   f.session.Execute("CREATE TABLE mine (id BIGINT, v BIGINT); INSERT INTO mine SELECT * FROM store.s.t");
   CHECK(f.store->TakeCalls() == (Calls{"begin", "read t"}));
 }
@@ -582,7 +595,7 @@ class KeepsOpen : public Catalog {
   }
   void Publish() { all_->tables = std::exchange(open_, nullptr)->tables; }
   void Drop() { open_ = nullptr; }
-  std::shared_ptr<CatalogTransaction> Begin(const BindContext& context) override { return (open_ ? open_ : all_)->Begin(context); }
+  std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext& context) override { return (open_ ? open_ : all_)->BeginStatement(context); }
 
  private:
   const std::shared_ptr<Store> all_;

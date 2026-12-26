@@ -221,6 +221,14 @@ struct RuntimeState : MemoryObserver {
   bool WakeComes(const QueryState& query, uint64_t generation) const {
     const auto time = std::chrono::nanoseconds(LookTime().load(std::memory_order_relaxed));
     if (time <= time.zero()) return false;
+    // Whoever looks goes for the next batch at once. If many do, they are in each other's way.
+    struct Place {
+      explicit Place(std::atomic<int>* looking) : looking(looking), before(looking ? looking->fetch_add(1, std::memory_order_relaxed) : 0) {}
+      ~Place() { if (looking) looking->fetch_sub(1, std::memory_order_relaxed); }
+      std::atomic<int>* const looking;
+      const int before;
+    } const place(few_look ? &looking : nullptr);
+    if (place.before >= kMostLook) return false;
     const auto self = reinterpret_cast<uintptr_t>(&query);
     for (const auto end = std::chrono::steady_clock::now() + time;;) {
       const auto owner = runnable.load(std::memory_order_acquire);
@@ -1151,6 +1159,12 @@ struct RuntimeState : MemoryObserver {
   // Queries with a CPU task that is queued or runs. Changes under the mutex.
   std::atomic<std::size_t> cpu_queries{0};
   alignas(64) std::atomic<std::size_t> cpu_queued_total{0};
+  // How many threads may look for a wake at the same time, see WakeComes(). Chosen by measurement: for a source that
+  // answers at once, a limit of 4 cost part of the gain with 16 threads, but without one the query was slower than
+  // without any look with 32 and 64. Nothing between 16 and 32 was measured.
+  static constexpr int kMostLook = 4;
+  const bool few_look = cpu->capacity() > 16;
+  alignas(64) mutable std::atomic<int> looking{0};
   alignas(64) mutable std::mutex mutex;
   std::size_t runnable_count = 0;
   uintptr_t runnable_xor = 0;
@@ -1688,9 +1702,21 @@ void Session::RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog
   state_->catalog->RegisterHost(name, std::move(catalog));
 }
 
-std::optional<Query> Catalog::ResolveTable(const BindContext&, std::string_view, std::string_view) { return {}; }
+std::optional<Query> Catalog::ResolveTable(const BindContext&, const TableName&) { return {}; }
 
-std::shared_ptr<CatalogTransaction> Catalog::Begin(const BindContext&) { return {}; }
+std::shared_ptr<CatalogTransaction> Catalog::BeginStatement(const BindContext&) { return {}; }
+
+TableVersion::TableVersion(Value value) : value_(std::move(value)) {
+  const auto id = value_.type().id();
+  if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
+    throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
+                                           (value_.is_null() ? "NULL" : value_.type().ToString()));
+}
+
+TableVersion::Kind TableVersion::kind() const noexcept {
+  const auto id = value_.type().id();
+  return id == TypeId::Int64 ? Kind::Number : id == TypeId::Utf8 ? Kind::Name : Kind::Time;
+}
 
 std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, const TableName& name, const TableVersion&) {
   throw EngineError(ErrorCode::NotImplemented, "the catalog of table " + std::string(name.schema) + "." + std::string(name.table) +
@@ -1698,15 +1724,12 @@ std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, cons
 }
 
 void Session::RegisterCatalog(std::string name,
-                              std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
-                                                                 std::string_view table)> resolve) {
+                              std::function<std::optional<Query>(const BindContext& context, const TableName& name)> resolve) {
   using Resolve = decltype(resolve);
   class Function final : public Catalog {
    public:
     explicit Function(Resolve resolve) : resolve_(std::move(resolve)) {}
-    std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema, std::string_view table) override {
-      return resolve_(context, schema, table);
-    }
+    std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) override { return resolve_(context, name); }
 
    private:
     const Resolve resolve_;

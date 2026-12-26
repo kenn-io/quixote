@@ -65,7 +65,8 @@ the query uses them.
   remainders, and `Abs()`, `Floor()`, `Ceil()` and `Round(digits)` on numbers.
   In `Select` or `GroupBy`, use `StddevSamp()`, `StddevPop()`, `VarSamp()` and
   `VarPop()` to measure spread, and `AnyValue()` to keep one non-null value in
-  its original type.
+  its original type. `Col("price").First({{"time"}})` and `Col("price").Last({{"time"}})`
+  take the value in the first and in the last row by time.
 - **Set operations, joins and sorting.** Use `left.Intersect(right)` to keep
   common rows and `left.Except(right)` to keep rows found only on the left
   (pass `true` as the second argument to compare duplicate counts).
@@ -233,7 +234,8 @@ for it there.
 
 If your application has many tables, you do not have to register each of them.
 Register a catalog name and a function. When SQL reads `name.schema.table`,
-Quixote calls the function and reads the query that it returns.
+Quixote calls the function with a `TableName`, which is the schema and the table,
+and reads the query that it returns.
 
 ```cpp
 --8<-- "examples/cpp/catalog.cc"
@@ -279,9 +281,10 @@ derives from `Catalog` and overrides `ResolveTable`. It gets the same arguments.
 This feature is experimental and can still change.
 
 If somebody commits while a statement is planned, two of its tables could be from different
-moments. To prevent that, override `Begin` in your class. Quixote calls it before the first
-table of your catalog that a statement names. All tables of the statement then come from the
-object that it returns. The same object can give a table as it was before:
+moments. To prevent that, override `BeginStatement` in your class. Quixote calls it before the
+first table of your catalog that a statement names. All tables of the statement then come from
+the object that it returns, and none from `ResolveTable` of your class. The same object can give
+a table as it was before:
 
 ```cpp
 --8<-- "examples/cpp/catalog_versions.cc"
@@ -290,9 +293,11 @@ object that it returns. The same object can give a table as it was before:
 The program prints `now=140` and `change=20`.
 
 - **What shares the object.** All tables of one statement, also those in SQL that you run with
-  `context.session()` to answer a lookup, such as a view. That SQL also sees the same catalogs
-  and the same `now()` as the statement around it. A table that both name is looked up once.
-  Otherwise each statement has its own object, also in a script and on other threads.
+  `context.session()` on the thread of a lookup to answer it, such as a view. That SQL also has
+  the same `now()`, and it keeps your catalog even if you register another one by its name
+  meanwhile. A table that both name is looked up once if you return it. If a lookup fails and
+  such a view goes on without it, Quixote can ask again. Otherwise each statement has its own
+  object, also in a script and on other threads.
 - **Calls inside calls.** While you plan such a view, Quixote asks the same object for its
   tables. So do not hold a lock that your lookup takes.
 - **How long it lives.** Until the statement is planned, or fails, and before it runs.
@@ -300,8 +305,8 @@ The program prints `now=140` and `change=20`.
   A plan can run several times or never. Only an `INSERT` into the catalog keeps the object
   until its end.
 - **SQL that you run.** Return the query of a view without running it, if you can. If you call
-  `Collect()` in a lookup, rows are read while your object still lives, and the statement reads
-  the same tables again. So they need a source that can be opened several times, as in
+  `Collect()` in a lookup, rows are read while your object still lives, and the statement can
+  read the same tables again. So they need a source that can be opened several times, as in
   `FromSource(schema, open)`.
 - **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
   **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression,
@@ -314,9 +319,9 @@ The program prints `now=140` and `change=20`.
 
 This feature is experimental and can still change.
 
-Override `ResolveTarget` and `Commit` in the class that `Begin` returns. `ResolveTarget`
-gives the columns of the table and a function that opens a `TableWriter`. The writer takes
-the rows and keeps them where nobody sees them. `Commit` makes them visible.
+Override `ResolveWriteTarget` and `Commit` in the class that `BeginStatement` returns.
+`ResolveWriteTarget` gives the columns of the table and a function that opens a `TableWriter`.
+The writer takes the rows and keeps them where nobody sees them. `Commit` makes them visible.
 
 ```cpp
 --8<-- "examples/cpp/catalog_insert.cc"
@@ -324,9 +329,9 @@ the rows and keeps them where nobody sees them. `Commit` makes them visible.
 
 The program prints `copied=2` and `refused, orders=4`.
 
-- **The order of the calls.** `Begin`, `ResolveTarget`, `open`, one `Insert` for each batch,
-  `Finish`, `Commit`. They come one after another on the thread that called `Execute`, and
-  each may wait. Without rows, only `Insert` is left out. The number of rows that `Execute`
+- **The order of the calls.** `BeginStatement`, `ResolveWriteTarget`, `open`, one `Insert` for
+  each batch, `Finish`, `Commit`. They come one after another on the thread that called
+  `Execute`, and each may wait. Without rows, only `Insert` is left out. The number of rows that `Execute`
   returns is what `Insert` got.
 - **Failures.** If the query, a call or a cancel ends the statement before `Commit`, Quixote
   calls `Abandon`, unless there is no writer or it called `Finish` before, and then
@@ -336,8 +341,11 @@ The program prints `copied=2` and `refused, orders=4`.
   throws, Quixote calls nothing more, and the caller gets your exception. The rows may be there
   even so, for example if the answer of a server was lost. So say in your exception whether it
   is safe to run the statement again.
+- **Tables that take no rows.** Return nothing from `ResolveWriteTarget` if there is no such
+  table. If there is one that takes no rows, throw an exception that says so. In both cases
+  there is nothing to roll back, and Quixote calls neither `Rollback` nor `Commit`.
 - **Only planned.** Finding the types of parameters or a mistake in the query also calls
-  `ResolveTarget`. So open files in `open` or later. `Rollback` follows each target that is
+  `ResolveWriteTarget`. So open files in `open` or later. `Rollback` follows each target that is
   not committed.
 - **Columns.** The rows have the columns that the statement names, in the order of the table,
   whatever their order in the statement. `WriteRequest::columns` says which ones. Quixote
@@ -360,10 +368,10 @@ The program prints `copied=2` and `refused, orders=4`.
   `Execute`, `Collect()` and `ResultStream::Next()` on the same runtime fail with an error in
   there. Do not wait for another thread that calls them, or for something that a source of the
   query holds, such as the last connection of a pool. In `open`, `Finish` and `Commit` you can
-  run queries. A statement in there has a `Begin` of its own, so do not hold a lock that it
+  run queries. A statement in there has a `BeginStatement` of its own, so do not hold a lock that it
   needs.
 - **Reading the same table.** `INSERT INTO t SELECT * FROM t` reads while it writes. Answer
-  `ResolveTable` with the table as it was at `Begin`, without the new rows.
+  `ResolveTable` with the table as it was at `BeginStatement`, without the new rows.
 - **Cancelling.** `WriteRequest::cancel` also says that the query has failed. An `Insert` that
   waits should then return or throw.
 - **What is missing.** `RETURNING`, `UPDATE`, `DELETE`, `MERGE` and `CREATE TABLE` do not work with
@@ -373,7 +381,7 @@ The program prints `copied=2` and `refused, orders=4`.
 
 Quixote has no `BEGIN` and `COMMIT` in SQL. If several statements belong together, such as new
 orders and the number of the import that brought them, keep the transaction in your catalog.
-The object that `Begin` returns for each statement then works on top of it: its `Commit` only
+The object that `BeginStatement` returns for each statement then works on top of it: its `Commit` only
 stages the rows, and `ResolveTable` answers with what is staged.
 
 ```cpp

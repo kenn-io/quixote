@@ -22,7 +22,7 @@ struct Orders {
 
 class Shop : public Catalog {
  public:
-  std::shared_ptr<CatalogTransaction> Begin(const BindContext&) override { return std::make_shared<Transaction>(orders_); }
+  std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override { return std::make_shared<Transaction>(orders_); }
 
  private:
   // Collects the rows of one statement.
@@ -47,7 +47,7 @@ class Shop : public Catalog {
       if (name.table != "orders") return std::nullopt;
       return context.session().FromTable(Table::FromBatches(kOrders, before_));
     }
-    std::optional<WriteTarget> ResolveTarget(const BindContext&, const TableName& name, WriteKind) override {
+    std::optional<WriteTarget> ResolveWriteTarget(const BindContext&, const TableName& name, WriteKind) override {
       if (name.table != "orders") return std::nullopt;
       // Both columns are NOT NULL and have no default, so each statement has to name both.
       return WriteTarget{.schema = kOrders, .open = [this](const WriteRequest&) { return std::make_shared<Writer>(staged_); }};
