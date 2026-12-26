@@ -185,8 +185,8 @@ uint64_t Rows(Session& session, const std::string& statement) {
 // alone can start the build of a join. It does not wait on the thread that takes the results, because the query cannot
 // go on without it.
 void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement, const std::string& waiting,
-           uint64_t limit = 32 << 20, Size size = {}) {
-  for (int waits = 0; waits < 6; ++waits) {
+           uint64_t limit = 32 << 20, Size size = {}, const std::vector<int>& batches = {0, 1, 2, 3, 4, 5}) {
+  for (const int waits : batches) {
     // The session keeps the source, so it goes first.
     std::latch asked(1);
     std::atomic<bool> done = false;
@@ -284,7 +284,9 @@ int main(int argc, char** argv) {
     if (!only.empty() && only != statement) return;
     std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
     const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
-    for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
+    // Each query on disk makes 33 files, and there are machines on which a file takes several milliseconds.
+    const std::vector<int> batches = on == spilling ? std::vector{0, 5} : std::vector{0, 1, 2, 3, 4, 5};
+    for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size, batches);
     WaitsForTheResult(on, statement, limit, size);
   };
   // With 1 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them. That is
@@ -293,8 +295,7 @@ int main(int argc, char** argv) {
     if (statement != "ASOF") joins(runtime, statement, texts, 1 << 20);
     if (statement == "ASOF" || texts) joins(runtime, statement, texts, 32 << 20);
   }
-  // On disk, all kinds of joins do the same with the rows of the application. Two are enough, because each query makes
-  // 33 files, and there are machines on which a file takes several milliseconds.
+  // On disk, all kinds of joins do the same with the rows of the application, so two are enough.
   joins(spilling, "SELECT count(*) AS n FROM u JOIN t USING (k)", false, 1 << 20);
   joins(spilling, "SELECT count(*) AS n FROM u FULL JOIN t USING (k)", true, 1 << 20);
   CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);

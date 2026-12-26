@@ -6,6 +6,7 @@
 #include "quixote/query.h"
 #include "radix_group.h"
 #include "runtime.h"
+#include "sort.h"
 #include "utf8.h"
 #include "check.h"
 
@@ -268,6 +269,238 @@ void CheckPartitionTopK(const std::filesystem::path& directory) {
     CHECK((after.total_spilled_bytes > stats.total_spilled_bytes) == (path == Path::Disk));
     CHECK(after.working_live_bytes == 0 && after.active_reserved_bytes == 0);
     CHECK(std::filesystem::is_empty(directory));
+  }
+}
+
+// A limit that is too large for a heap. Here that is more than four rows, and the sort looks for a bound among all it has.
+struct SmallLimits {
+  SortStepRows saved = std::exchange(sort_step_rows, {.heap = 4, .heaps = 4, .sample = 1000, .cut = 4});
+  ~SmallLimits() { sort_step_rows = saved; }
+};
+
+// The rows `k(i)`, i.
+Query NumberedRows(Session& session, int64_t rows, int64_t batch, const std::function<int64_t(int64_t)>& k) {
+  std::vector<Batch> batches;
+  const Schema schema{{{"k", Type::Int64}, {"id", Type::Int64}}};
+  for (int64_t first = 0; first < rows; first += batch) {
+    std::vector<Cell> keys, ids;
+    for (int64_t i = first; i < std::min(rows, first + batch); ++i) {
+      keys.push_back(k(i));
+      ids.push_back(i);
+    }
+    batches.push_back(FixtureBatch(schema, {keys, ids}));
+  }
+  return session.FromTable(Table::FromBatches(schema, batches));
+}
+
+// The query makes texts of 1.6 MB and may take 512 KiB. So the memory has to depend on the limit, not on the input.
+void CheckMemoryOfLargeLimit(const std::filesystem::path& directory) {
+  SmallLimits limits;
+  constexpr int64_t kRows = 400;
+  const std::array<std::pair<std::function<int64_t(int64_t)>, std::vector<Cell>>, 4> shapes{{
+      {[](int64_t i) { return i * 7 % kRows; }, {0, 343, 286, 229, 172, 115}},
+      // Every row wins when it comes, so the bound has to move on.
+      {[](int64_t i) { return -i; }, {399, 398, 397, 396, 395, 394}},
+      // Only their place in the input tells these apart.
+      {[](int64_t i) { return i % 3; }, {0, 3, 6, 9, 12, 15}},
+      {[](int64_t) { return 1; }, {0, 1, 2, 3, 4, 5}},
+  }};
+  for (const bool spill : {false, true}) for (const auto& [k, expected] : shapes) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20, spill ? directory : std::filesystem::path(), 16 << 20});
+    Session session(runtime, 512 << 10);
+    const auto text = Col("id").Cast(Type::Utf8).LPad(Lit(int64_t{4096}), LitUtf8("x"));
+    const auto result = NumberedRows(session, kRows, 8, k).Select({Col("k"), Col("id"), text.Alias("s")})
+        .Sort({{"k"}}).Limit(6).Select({Col("id"), Col("s").Equal(text).Alias("same")}).Collect({.max_contexts = 1});
+    CHECK(Values(result, 0) == expected);
+    CHECK(Values(result, 1) == std::vector<Cell>(6, 1));
+  }
+}
+
+// The first search for a bound picks row 13 of the first 24, whose text is larger than the memory limit. The sort only
+// refers to the texts of a table, and that row is not in the result, so its text must not fail the query.
+void CheckBoundWithoutOtherColumns() {
+  SmallLimits limits;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 1 << 20);
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+  const Schema schema{{{"k", Type::Int64}, {"s", Type::Utf8}}};
+  const std::string large(2 << 20, 'x');
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < 400; first += 8) {
+    std::vector<Cell> keys;
+    for (int64_t i = first; i < first + 8; ++i) keys.push_back(i);
+    const std::array columns{Columns(FixtureBatch(Schema{{schema.fields[0]}}, {keys}))[0],
+        MakeStrings(storage, 8, 4, [&](size_t i) { return StringValue(first + i == 13 ? std::string_view(large) : "s"); })};
+    batches.push_back(MakeBatch(storage, schema, 8, columns));
+  }
+  const auto text = Col("k").Cast(Type::Utf8).LPad(Lit(int64_t{512}), LitUtf8("x"));
+  const auto result = session.FromTable(Table::FromBatches(schema, batches)).Select({Col("k"), Col("s"), text.Alias("t")})
+      .Sort({{"k"}}).Limit(6).Collect({.max_contexts = 1});
+  CHECK(Values(result) == (std::vector<Cell>{0, 1, 2, 3, 4, 5}));
+}
+
+// With this memory limit a run takes at most 1,024 rows. If the limit is small enough for that, the sort goes on with a heap
+// before it writes one, which needs no more than an index of 128 rows. Falling input is the worst for it, since every row
+// wins when it comes. A batch that is longer than a run comes in two parts, and the heap has to take the rest of it, too.
+// A sort that may not use a heap writes the run. It looks for a bound at 512 rows, and again at the moment the run is full.
+void CheckLargeLimitWithLittleMemory(const std::filesystem::path& directory) {
+  for (const bool heap : {true, false}) for (const int64_t batch : {64, 1600}) {
+    SmallLimits limits;
+    sort_step_rows.spill_heap = heap ? 128 : 127;
+    auto runtime = Runtime::Make({1, 1, 32 << 20, directory, 16 << 20});
+    Session session(runtime, 128 << 10);
+    const auto result = NumberedRows(session, 1600, batch, [](int64_t i) { return -i; })
+        .Sort({{"k"}}).Limit(128).Collect({.max_contexts = 1});
+    const auto ids = Values(result, 1);
+    CHECK(ids.size() == 128);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(1599 - i));
+    CHECK((runtime->stats().total_spilled_bytes == 0) == heap);
+  }
+}
+
+// Keys with few values get a code for each row and an index of the rows as they arrive. For one batch of 4,096 rows that is
+// more than the memory limit, while a heap of 100 rows is not. So the sort has to choose the heap before it makes them.
+void CheckLargeLimitChoosesHeapFirst() {
+  SmallLimits limits;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 64 << 10);
+  const auto result = NumberedRows(session, 4096, 4096, [](int64_t) { return 1; })
+      .Select({Col("k"), Col("k").Alias("k2"), Col("id")}).Sort({{"k"}, {"k2"}}).Limit(100).Collect({.max_contexts = 1});
+  const auto ids = Values(result, 2);
+  CHECK(ids.size() == 100);
+  for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(i));
+}
+
+// The index to sort 4,096 rows takes 128 KiB. In the first case that is too much, and the sort starts again with a heap of
+// 600 rows. In the second one it fits, but not beside the output of 120 KB, unless the sort only keeps 600 rows of it.
+void CheckLargeLimitWithoutDisk() {
+  SmallLimits limits;
+  for (const uint64_t memory : {96 << 10, 170 << 10}) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, memory);
+    const bool wide = memory == 170 << 10;
+    std::vector<Expr> columns{Col("k"), Col("id")};
+    if (wide) columns.push_back(Col("id").Cast(Type::Utf8).LPad(Lit(int64_t{200}), LitUtf8("x")).Alias("s"));
+    auto rows = NumberedRows(session, 4096, 4096, [](int64_t i) { return i * 5 % 4096; });
+    if (wide) rows = session.FromTable(rows.Select(columns).Collect({.memory_limit = 8 << 20}));  // The table is not part of the query.
+    const auto result = rows.Sort({{"k"}}).Limit(600).Collect({.max_contexts = 1});
+    const auto keys = Values(result, 0), ids = Values(result, 1);
+    CHECK(keys.size() == 600);
+    for (int64_t i = 0; i < 600; ++i) CHECK(keys[size_t(i)] == i && *ids[size_t(i)] * 5 % 4096 == i);
+  }
+}
+
+// Rows that are in order already need no second buffer, so their index of 64 KiB fits. The output of 600 rows takes 10 KB, and
+// so does an index of only these rows. Neither fits beside the index of all rows, so the sort starts again with a heap.
+void CheckLargeLimitOfRowsInOrder() {
+  SmallLimits limits;
+  for (const bool equal : {true, false}) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, 72 << 10);
+    const auto ids = Values(NumberedRows(session, 4096, 4096, [=](int64_t i) { return equal ? 1 : i; })
+        .Sort({{"k"}}).Limit(600).Collect({.max_contexts = 1}), 1);
+    CHECK(ids.size() == 600);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(i));
+  }
+}
+
+// The table holds 4 MiB of texts, which are not part of the query. The output of 50 rows takes 200 KiB of the memory, so
+// there is no room for a second copy of the rows that the sort keeps. A key that the query computes belongs to it, but to
+// free eight bytes for each row is no reason to copy the texts.
+void CheckLargeLimitLeavesRoomForOutput() {
+  for (const bool computed : {false, true}) {
+    SmallLimits limits;
+    sort_step_rows.cut = 16;
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, 240 << 10);
+    const auto text = Col("id").Cast(Type::Utf8).LPad(Lit(int64_t{4096}), LitUtf8("x"));
+    const auto table = NumberedRows(session, 1024, 16, [](int64_t i) { return i * 5 % 1024; })
+        .Select({Col("k"), text.Alias("s")}).Collect({.memory_limit = 8 << 20});
+    auto rows = session.FromTable(table);
+    if (computed) rows = rows.Select({Col("k").Add(Lit(int64_t{0})).Alias("k"), Col("s")});
+    const auto keys = Values(rows.Sort({{"k"}}).Limit(50).Collect({.max_contexts = 1}), 0);
+    CHECK(keys.size() == 50);
+    for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+  }
+}
+
+// Rows of a table with a key, a second key `t` and a payload of 4 KiB.
+Table RowsWithTexts(int64_t rows, const std::function<int64_t(int64_t)>& k, const std::function<std::string(int64_t)>& t) {
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  const Schema schema{{{"k", Type::Int64}, {"t", Type::Utf8}, {"s", Type::Utf8}}};
+  const std::string payload(4096, 'x');
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < rows; first += 16) {
+    std::vector<Cell> keys;
+    std::vector<std::string> texts;
+    for (int64_t i = first; i < first + 16; ++i) {
+      keys.push_back(k(i));
+      texts.push_back(t(k(i)));
+    }
+    const std::array columns{Columns(FixtureBatch(Schema{{schema.fields[0]}}, {keys}))[0],
+        MakeStrings(storage, 16, 4, [&](size_t i) { return StringValue(std::string_view(texts[i])); }),
+        MakeStrings(storage, 16, 4, [&](size_t) { return StringValue(std::string_view(payload)); })};
+    batches.push_back(MakeBatch(storage, schema, 16, columns));
+  }
+  return Table::FromBatches(schema, batches);
+}
+
+// The output of 50 rows takes 200 KiB of the memory. The bound is one of the rows with a second key of 32 KiB. The sort has
+// to let go of it when the input ends.
+void CheckLargeKeyOfTheBound() {
+  SmallLimits limits;
+  sort_step_rows.cut = 16;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 232 << 10);
+  const auto table = RowsWithTexts(1024, [](int64_t i) { return i * 5 % 1024; },
+                                   [](int64_t k) { return std::string(k >= 50 && k < 200 ? 32 << 10 : 1, 'x'); });
+  const auto keys = Values(session.FromTable(table).Sort({{"k"}, {"t"}}).Limit(50).Select({Col("k"), Col("s")})
+      .Collect({.max_contexts = 1}), 0);
+  CHECK(keys.size() == 50);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+}
+
+// The query computes a text, which is long for the rows that can win and empty for all others. So a copy of these rows frees
+// next to nothing, and needs room for their payload.
+void CheckLargeLimitWithUnevenTexts() {
+  SmallLimits limits;
+  sort_step_rows.cut = 16;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 400 << 10);
+  const auto table = RowsWithTexts(1024, [](int64_t i) { return i * 213 % 1024; },
+                                   [](int64_t k) { return std::string(k < 100 ? 1024 : 0, 'x'); });
+  const auto keys = Values(session.FromTable(table).Select({Col("k"), Col("t").Upper().Alias("t"), Col("s")})
+      .Sort({{"k"}}).Limit(50).Collect({.max_contexts = 1}), 0);
+  CHECK(keys.size() == 50);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+}
+
+// Each batch takes about 300 bytes besides its rows, so 1,000 batches of one row do not fit. The sort would look for a
+// bound at 4,000 rows. It has to go on with a heap long before.
+void CheckLargeLimitOfManyBatches() {
+  SmallLimits limits;
+  sort_step_rows.cut = 100;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 128 << 10);
+  const auto ids = Values(NumberedRows(session, 1000, 1, [](int64_t i) { return -i; })
+      .Sort({{"k"}}).Limit(40).Collect({.max_contexts = 1}), 1);
+  CHECK(ids.size() == 40);
+  for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(999 - i));
+}
+
+// The sort finds its bound here, but most of the small batches still have a row before it. So it cannot give up what it
+// notes about them, and 512 batches of 8 rows or 256 of 16 are too many for the memory. The heap needs 20 KiB.
+void CheckLargeLimitOfSmallBatches() {
+  SmallLimits limits;
+  sort_step_rows.cut = 16;
+  for (const auto [batch, memory] : {std::pair{8, 56 << 10}, {16, 36 << 10}}) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, memory);
+    const auto result = NumberedRows(session, 4096, batch, [](int64_t i) { return i * 1237 % 4096; })
+        .Sort({{"k"}}).Limit(40).Collect({.max_contexts = 1});
+    const auto keys = Values(result, 0), ids = Values(result, 1);
+    CHECK(keys.size() == 40);
+    for (int64_t i = 0; i < 40; ++i) CHECK(keys[size_t(i)] == i && *ids[size_t(i)] * 1237 % 4096 == i);
   }
 }
 
@@ -1057,6 +1290,17 @@ int main(int argc, char** argv) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     CheckBufferedReplay(name);
     CheckPartitionTopK(name);
+    CheckMemoryOfLargeLimit(name);
+    CheckBoundWithoutOtherColumns();
+    CheckLargeLimitWithLittleMemory(name);
+    CheckLargeLimitChoosesHeapFirst();
+    CheckLargeLimitWithoutDisk();
+    CheckLargeLimitOfRowsInOrder();
+    CheckLargeLimitLeavesRoomForOutput();
+    CheckLargeKeyOfTheBound();
+    CheckLargeLimitWithUnevenTexts();
+    CheckLargeLimitOfManyBatches();
+    CheckLargeLimitOfSmallBatches();
     CheckNumericPartitionDiskTransitions(name);
     CheckRowsThatWait(name);
     CheckGroupsThatStay(name);

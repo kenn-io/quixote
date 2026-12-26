@@ -77,15 +77,19 @@ struct OutputState {
   // The channel mutex protects batch and extra. Only consumers using TakeBatch
   // enable max_buffered > 1, and all buffered batches retain their working charge.
   size_t Count() const noexcept { return size_t(batch.has_value()) + extra_count; }
+  // The batches that the producer is ahead of the next stage. One that keeps all rows can leave them here.
+  size_t Unread() const noexcept { return keeps_rows ? 0 : Count(); }
   bool Full() const noexcept {
     if (!batch) return false;
-    return Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
+    return one_at_a_time || uncounted || Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
   }
   InvokeResult BlockProducer() noexcept {
     producer_blocked = true;
     return InvokeResult::OutputBlocked;
   }
   void PushBatch(Batch value, uint64_t ordinal = 0) {
+    if (const auto* budget = keeps_rows && !uncounted ? kept_for.load(std::memory_order_relaxed) : nullptr)
+      if (IsForeign(value, *budget)) uncounted = true;
     buffered_rows += value.num_rows();
     if (!batch) {
       batch.emplace(std::move(value));
@@ -167,6 +171,15 @@ struct OutputState {
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
+  // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch
+  // comes that does not count against its limit. Then the batches cannot wait here until memory is short, since nothing
+  // would show that. OwnIfRoom copies them where that is possible. It counts in `copying` the bytes that contexts copy now.
+  bool keeps_rows = false;
+  std::atomic<const QueryBudget*> kept_for{nullptr};
+  std::atomic<uint64_t> copying{0};
+  std::atomic<bool> uncounted{false};
+  // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
+  bool one_at_a_time = false;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
@@ -215,8 +228,11 @@ ReadAheadLimits& ReadAheadSettings();
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 
 // Per execution. The output mutex guards publication and the readers.
+struct StoredRows;
 struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
+  // The rows if they are on disk. Otherwise `output` has them as a table.
+  std::shared_ptr<const StoredRows> stored;
   std::atomic<bool> requested{false};
   // An entry for each reader that has yet to take the rows: the output of its stage, or null if a stage
   // around it has an entry for as long. When a limit has stopped all of these stages, this one stops too.
@@ -224,6 +240,8 @@ struct SharedResult {
   static constexpr uint32_t kReplayRows = 32768;
   // Set during planning, finalized before any reader acquires the table.
   bool coalesce = false;
+  // A recursion reads the rows in each round, and only knows tables.
+  bool in_memory = false;
   InvokeResult Publish(QueryState& query, InvokeResult result);
 
  private:

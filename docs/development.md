@@ -311,9 +311,9 @@ completed artifacts, a reused work directory may contain only `sdk-build` and
 `wheel-build` caches. `--native-only` reruns native packages and consumers without
 rebuilding wheels. It installs and relocates native
 packages by moving their generated prefixes, builds standalone consumers, and tests the
-adapter component plus a core-only consumer of the same installation. Native
-and wheel builds allow 1,200 seconds per command; `--build-timeout` changes that
-limit. Other commands retain their 300-second deadline. It builds
+adapter component plus a core-only consumer of the same installation. Each native
+or wheel build and each run of the whole Python suite may take 1,200 seconds;
+`--build-timeout` changes that limit. Other commands have 300 seconds. It builds
 an sdist, builds each wheel from that extracted source archive, and
 advances extracted input timestamps so a reused build recompiles changed sources.
 It installs into fresh uv environments. The bare environment exercises runtime and
