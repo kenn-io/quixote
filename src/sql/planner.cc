@@ -185,6 +185,7 @@ StatementState::~StatementState() {
 }
 
 void StatementState::ReadAlone() noexcept {
+  active.ReadAlone();
   if (reads == &own_reads_) return;
   own_reads_.hosts.splice(own_reads_.hosts.end(), reads->hosts, std::prev(reads->hosts.end()));
   active.SetReads(reads = &own_reads_);

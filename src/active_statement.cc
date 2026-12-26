@@ -80,8 +80,11 @@ void ActiveStatement::Finish() {
 }
 
 StatementReads* ActiveStatement::Reads() const noexcept {
-  for (const auto* statement = this; statement; statement = statement->asked_by_)
-    if (statement->session_ == session_ && statement->reads_) return statement->reads_;
+  for (const auto* statement = this; statement; statement = statement->asked_by_) {
+    if (statement->session_ != session_) continue;
+    if (statement->reads_) return statement->reads_;
+    if (statement->reads_alone_) return nullptr;
+  }
   return nullptr;
 }
 

@@ -670,6 +670,14 @@ void StatementsInsideOfCalls() {
     CHECK(f.store->TakeCalls() == expected);
   }
   CHECK(f.Column(0, "log") == (Cells{1, 1, 2, 3}) && f.Column(0).size() == 3);
+  // What such a call reads is not from the moment of the statement around all this, which is older than the first INSERT.
+  Cells seen;
+  f.store->on_call = [&](const std::string& call, const CancelToken&) {
+    if (call == "finish") seen.push_back(Values(*f.session.Execute("SELECT count(*) FROM store.s.log").table, 0).at(0));
+  };
+  f.store->on_read = [&](const BindContext&) { f.session.Execute("INSERT INTO store.s.log VALUES (4); INSERT INTO store.s.log VALUES (5)"); };
+  CHECK(Values(*f.session.Execute("SELECT v.one + count(l.n) FROM store.s.view AS v, store.s.log AS l GROUP BY v.one").table, 0) == Cells{5});
+  CHECK(seen == (Cells{4, 5}) && f.Column(0, "log").size() == 6);
 }
 
 // While the host takes rows, their query keeps its memory, so another one could wait for it for ever.
