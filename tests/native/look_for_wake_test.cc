@@ -3,11 +3,16 @@
 // these tests only if the look ends as soon as there is a wake or somebody else has work.
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <iostream>
 #include <latch>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 #include "check.h"
+#include "executor.h"
 #include "memory.h"
 #include "quixote/error.h"
 #include "runtime.h"
@@ -198,6 +203,61 @@ void MemoryOfTheApplicationGoesFirst() {
   query->Wait();
 }
 
+// Counts the tasks that run. A context that sleeps has ended its task, or its thread went on with another context.
+struct Running {
+  std::mutex mutex;
+  std::condition_variable changed;
+  int tasks = 0, turns = 0;
+} running;
+class CountsTasks final : public Executor {
+ public:
+  explicit CountsTasks(std::unique_ptr<Executor> inner) : inner_(std::move(inner)) {}
+  bool Submit(std::function<void()> task) override {
+    return inner_->Submit([task = std::move(task)] {
+      Add(1);
+      task();
+      Add(-1);
+    });
+  }
+  std::size_t capacity() const noexcept override { return inner_->capacity(); }
+  std::size_t metadata_bytes() const noexcept override { return inner_->metadata_bytes(); }
+  bool CanContinueInPlace(std::size_t queued) const noexcept override { return inner_->CanContinueInPlace(queued); }
+  bool IsWorker() const noexcept override { return inner_->IsWorker(); }
+  void Drain() override { inner_->Drain(); }
+  void Close() override { inner_->Close(); }
+
+ private:
+  static void Add(int count) {
+    std::lock_guard lock(running.mutex);
+    running.tasks += count;
+    running.changed.notify_all();
+  }
+  const std::unique_ptr<Executor> inner_;
+};
+
+// With many threads, only four look. All others sleep, although the look takes an hour.
+void FewOfManyLook() {
+  constexpr int kThreads = 20;
+  running.turns = 0;
+  auto runtime = RuntimeAccess::Make({kThreads, 1, 16 << 20},
+      [](std::size_t threads) -> std::unique_ptr<Executor> { return std::make_unique<CountsTasks>(MakeThreadPool(threads)); });
+  Session session(runtime, 1 << 20);
+  std::atomic<bool> news{false};
+  const auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (news) return InvokeResult::Finished;
+    std::lock_guard lock(running.mutex);
+    ++running.turns;
+    return InvokeResult::Waiting;
+  }, {}, {}, kThreads);
+  {
+    std::unique_lock lock(running.mutex);
+    running.changed.wait(lock, [] { return running.turns >= kThreads && running.tasks == 4; });
+  }
+  news = true;
+  query->Wake();
+  query->Wait();
+}
+
 void TheRuntimeCloses() {
   Fixture f(2);
   Looker looker;
@@ -212,7 +272,7 @@ int main() {
   const std::pair<const char*, void (*)()> tests[]{{"AWakeEndsIt", AWakeEndsIt}, {"AnotherContextGetsTheThread", AnotherContextGetsTheThread},
       {"AnotherQueryGetsTheThread", AnotherQueryGetsTheThread}, {"ACleanupGetsTheThread", ACleanupGetsTheThread},
       {"AHelperGetsTheThread", AHelperGetsTheThread}, {"ACancelEndsIt", ACancelEndsIt}, {"ACancelKeepsItsHook", ACancelKeepsItsHook}, {"AnErrorEndsIt", AnErrorEndsIt},
-      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"MemoryOfTheApplicationGoesFirst", MemoryOfTheApplicationGoesFirst}, {"TheRuntimeCloses", TheRuntimeCloses}};
+      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"MemoryOfTheApplicationGoesFirst", MemoryOfTheApplicationGoesFirst}, {"FewOfManyLook", FewOfManyLook}, {"TheRuntimeCloses", TheRuntimeCloses}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     std::cerr << name << std::endl;  // At once, so that the log of a run that hangs ends with it.
