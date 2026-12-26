@@ -69,19 +69,19 @@ void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
   for (; i < text.size(); ++i) dst[i] = static_cast<char>(change(text[i]));
 }
 
+// ReplaceText points here if the result would be longer than `max_bytes`. An optional would not fit into registers.
+constexpr char kTooLong = 0;
+
 std::string_view ReplaceText(std::string_view text, std::string_view needle, std::string_view replacement,
                              bool stable_input, size_t max_bytes, LiteralSearch search, KernelScratch::Slot& out) {
   auto find = [&](std::string_view input) {
     if (input.size() < needle.size()) return input.npos;
     return needle.size() == 1 ? input.find(needle.front()) : search(input, needle);
   };
-  auto check_size = [&](size_t size, size_t extra) {
-    if (size > max_bytes || extra > max_bytes - size)
-      throw EngineError(ErrorCode::ResourceLimit, "replacement text exceeds the output offset limit");
-  };
+  const auto fits = [&](size_t size, size_t extra) { return size <= max_bytes && extra <= max_bytes - size; };
   const auto pos = needle.empty() ? text.npos : find(text);
   if (pos == text.npos) {
-    check_size(text.size(), 0);
+    if (!fits(text.size(), 0)) return {&kTooLong, 0};
     // A sibling can reuse a computed child's scratch, but columns and literals stay live.
     return stable_input ? text : out.built.Copy(text);
   }
@@ -91,7 +91,7 @@ std::string_view ReplaceText(std::string_view text, std::string_view needle, std
   if (next == text.npos) {
     // One match gives the exact output size without a temporary string.
     const size_t kept = text.size() - needle.size();
-    check_size(kept, replacement.size());
+    if (!fits(kept, replacement.size())) return {&kTooLong, 0};
     const size_t size = kept + replacement.size();
     if (!size) return {};
     auto* dst = out.built.Allocate(size);
@@ -103,20 +103,21 @@ std::string_view ReplaceText(std::string_view text, std::string_view needle, std
 
   auto& value = out.building;
   value.clear();
-  auto append = [&](std::string_view bytes) {
-    check_size(value.size(), bytes.size());
+  const auto append = [&](std::string_view bytes) {
+    if (!fits(value.size(), bytes.size())) return false;
     value.append(bytes);
+    return true;
   };
-  append(text.substr(0, pos));
-  append(replacement);
-  do {
-    append(tail.substr(0, next));
-    append(replacement);
+  bool whole = append(text.substr(0, pos)) && append(replacement);
+  while (whole && next != tail.npos) {
+    whole = append(tail.substr(0, next)) && append(replacement);
     tail.remove_prefix(next + needle.size());
     next = find(tail);
-  } while (next != tail.npos);
-  append(tail);
-  return out.built.Copy(value);
+  }
+  if (whole && append(tail)) return out.built.Copy(value);
+  value.clear();
+  value.shrink_to_fit();  // It can have two gigabytes here.
+  return {&kTooLong, 0};
 }
 
 // For four to eight bytes two (possibly overlapping) loads cover the value.
@@ -498,8 +499,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     EvaluateCollected(expr, left, count, selection, out, query);
     return result;
   }
-  if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
-    out.errors.assign((count + 7) / 8, 0);
+  const bool can_fail = decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors;
+  if (can_fail) out.errors.assign((count + 7) / 8, 0);
   const bool has_nulls = expr.nullable && (left.validity || right.validity);
   if (bool failed = false; EvaluateNumbers(expr, left, right, count, selection, out.values.data(),
                                             has_nulls ? out.validity.data() : nullptr,
@@ -752,8 +753,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Concat: {
           const auto prefix = text_at(row);
           const auto suffix = *ReadString(right, row);
-          if (prefix.size() > max_bytes || suffix.size() > max_bytes - prefix.size())
-            throw EngineError(ErrorCode::ResourceLimit, "concatenated text exceeds the output offset limit");
+          failed = prefix.size() > max_bytes || suffix.size() > max_bytes - prefix.size();
+          if (failed) break;
           auto* value = out.built.Allocate(prefix.size() + suffix.size());
           if (!prefix.empty()) std::memcpy(value, prefix.data(), prefix.size());
           if (!suffix.empty()) std::memcpy(value + prefix.size(), suffix.data(), suffix.size());
@@ -813,6 +814,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Replace:
           out.strings[row] = ReplaceText(text_at(row), expr.text, *ReadString(right, row),
                                          !left.strings, max_bytes, literal_search, out);
+          failed = out.strings[row].data() == &kTooLong;
           break;
         case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;
         case Op::Substr:
@@ -1078,6 +1080,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       }
     }
     if (failed) {
+      // Too long a text is so rare that Concat and Replace do not prepare for it.
+      if (!can_fail && !result.errors) out.errors.assign((count + 7) / 8, 0);
       bits::SetBitTo(out.errors.data(), row, true);
       result.errors = out.errors.data();
     }
