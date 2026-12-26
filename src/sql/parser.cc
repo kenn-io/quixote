@@ -1399,10 +1399,17 @@ class Parser {
     return left;
   }
 
+  // Whether an expression names a column, or could in a subquery.
+  static bool CanReadColumns(const ExprAst& ast) {
+    detail::CheckStack(ast.nesting);
+    return ast.kind == ExprKind::Column || ast.subquery || std::ranges::any_of(ast.args, CanReadColumns);
+  }
+
   std::shared_ptr<TableRefAst> ParseTablePrimary() {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
-    const bool lateral = AtKw("lateral") && AtSym("(", 1);
+    // LATERAL makes no difference to unnest.
+    const bool lateral = AtKw("lateral") && (AtSym("(", 1) || (AtKw("unnest", 1) && AtSym("(", 2)));
     if (lateral) Advance();
     if (MatchSym("(")) {
       if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
@@ -1477,6 +1484,13 @@ class Parser {
         SetNesting(*ref);
       }
       ExpectSym(")");
+      ref->lateral = ref->name == "unnest" && std::ranges::any_of(ref->func_args, CanReadColumns);
+      if (AtKw("with") && AtKw("ordinality", 1)) {
+        if (ref->name != "unnest") Fail(Peek().pos, "WITH ORDINALITY is supported only after unnest(...)", ErrorCode::NotImplemented);
+        Advance();
+        Advance();
+        ref->with_ordinality = true;
+      }
       ref->alias = ParseOptionalTableAlias();
       if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
       return ref;
