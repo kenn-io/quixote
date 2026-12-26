@@ -793,7 +793,8 @@ class ColumnEncoder {
       column_rows_ += count;
       if (!AddValues(field.type, values, double(rows) / column_rows_, options.page_rows, options.compression)) dictionary_.reset();
       more = dictionary_ && column_rows_ < numbered;
-      if (!more && dictionary_ && !ChooseDictionary(slices, rows, field, options)) dictionary_.reset();
+      if (!more && dictionary_ && (TooLargeForItsPages(WordSize(field.type), options.page_rows) || !ChooseDictionary(slices, rows, field, options)))
+        dictionary_.reset();
     } catch (const EngineError& error) {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
@@ -814,7 +815,15 @@ class ColumnEncoder {
       compressor_.Release();
     }
     column_rows_ = slice_index_ = slice_offset_ = 0;
+    use_deltas_.reset();  // That was for the page that has been compared.
     return true;
+  }
+
+  // Of a page with NULLs, only the other rows take room. How many there are is known at the end.
+  bool TooLargeForItsPages(size_t lane, size_t page_rows) const {
+    const auto pages = double(column_rows_) / page_rows;
+    return dictionary_->size() * pages > double(kMostDictionaryPages) * numbers_.size() ||
+           dictionary_->bytes(lane) * pages > double(kMostDictionaryPages) * plain_bytes_;
   }
 
   void FreeNumbers() { std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_); }

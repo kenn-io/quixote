@@ -108,6 +108,35 @@ def test_numbers_that_are_equal_but_have_other_bits_stay_apart(tmp_path):
         assert column.view(pa.uint64()).to_pylist() == order
 
 
+@pytest.mark.parametrize("kind", [pa.string(), pa.timestamp("us")])
+def test_nulls_make_the_largest_dictionary_smaller(tmp_path, kind):
+    """A reader of one row needs the whole dictionary, so it may only be as large as two pages. Most rows of these are NULL."""
+    path = tmp_path / "t.parquet"
+    generator = random.Random(1)
+    for different, expected in ((150, True), (1000, False)):  # A page of 1000 rows has 100 values.
+        order = [generator.randrange(different) for _ in range(20_000)]
+        make = (lambda k: f"value {k * 7919:07}") if kind == pa.string() else (lambda k: k * 1_000_003_000_007 % 2**50)
+        values = [make(order[i // 10]) if i % 10 == 3 else None for i in range(200_000)]
+        write(path, pa.table({"x": pa.array(values, kind)}), page_rows=1000, compression="uncompressed", overwrite=True)
+        assert pq.read_metadata(path).row_group(0).column(0).has_dictionary_page == expected
+        # Without the NULLs, there is room for both.
+        write(path, pa.table({"x": pa.array([v for v in values if v is not None], kind)}), page_rows=1000, compression="uncompressed", overwrite=True)
+        assert pq.read_metadata(path).row_group(0).column(0).has_dictionary_page
+
+
+def test_a_dictionary_that_is_given_up_leaves_nothing_behind(tmp_path):
+    """The first pages are in order. On the fifth, which is not, the writer compares a dictionary with deltas. The rest has
+    only new values, so there is no dictionary, and the first pages have to look at deltas for themselves."""
+    path = tmp_path / "t.parquet"
+    generator = random.Random(2)
+    ordered = [i // 4 * 1_000_000 for i in range(4000)]
+    some = generator.choices([generator.randrange(2**60) for _ in range(200)], k=1000)
+    table = pa.table({"x": pa.array(ordered + some + [generator.randrange(2**60) for _ in range(9000)], pa.timestamp("us"))})
+    write(path, table, page_rows=1000, compression="uncompressed")
+    chunk = pq.read_metadata(path).row_group(0).column(0)
+    assert not chunk.has_dictionary_page and "DELTA_BINARY_PACKED" in chunk.encodings
+
+
 @pytest.mark.parametrize("name", KINDS)
 def test_a_new_value_on_a_later_page(tmp_path, name):
     """The dictionary has the values of the whole row group, and each row group has its own."""
