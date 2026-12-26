@@ -6,12 +6,15 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "check.h"
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <memory_resource>
+#include <string>
 #include "test_platform.h"
 
 using namespace quixote;
@@ -70,6 +73,50 @@ class LateFile final : public WriteFile {
   const int late_;
 };
 
+// Counts what is allocated, and has no more than `most`.
+struct Limited final : std::pmr::memory_resource {
+  explicit Limited(size_t most) : most(most) {}
+  const size_t most;
+  size_t live = 0, peak = 0;
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    if (live + bytes > most) throw EngineError(ErrorCode::ResourceLimit, "too much");
+    peak = std::max(peak, live += bytes);
+    return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* data, size_t bytes, size_t alignment) override {
+    live -= bytes;
+    std::pmr::new_delete_resource()->deallocate(data, bytes, alignment);
+  }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+};
+
+// The indexes come out as they went in, whether they stay in memory, move to a file on the way, or find no memory.
+void IndexesStayInMemoryUpToALimit() {
+  struct Collect final : WriteFile {
+    void Write(std::span<const std::byte> bytes) override { text.append(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }
+    void Finish() override {}
+    void RequestCancel() noexcept override {}
+    std::string text;
+  };
+  constexpr size_t limit = 1 << 20, most = IndexSpool::MostMemory(limit);
+  static_assert(most == 8192 && IndexSpool::MostMemory(size_t{1} << 40) == 65536);
+  for (const size_t part : {size_t{1}, size_t{100}, size_t{3000}, most, most + 1})
+    for (const size_t total : {size_t{0}, size_t{100}, most, most + 1, 10 * most}) for (const size_t memory : {size_t{1} << 20, size_t{3000}, size_t{0}}) {
+      Limited resource(memory);
+      std::string expected;
+      for (size_t i = 0; i < total; ++i) expected += static_cast<char>('a' + i * i % 23);
+      {
+        IndexSpool spool(&resource, limit);
+        for (size_t at = 0; at < total; at += part) spool.Append(std::as_bytes(std::span(expected).subspan(at, std::min(part, total - at))));
+        CHECK(total <= most || !resource.live);  // The file has it all.
+        Collect out;
+        spool.CopyTo(out);
+        CHECK(out.text == expected);
+      }
+      CHECK(!resource.live && resource.peak <= 2 * most);
+    }
+}
+
 // The release function of the first rows waits until the source is asked for more. The writer has to take the rows that
 // wait before that. So it must not hold its lock while it lets go of the first ones, and all that the others wait for
 // must be under way by then.
@@ -101,6 +148,7 @@ void ReleaseFunctionsHoldNothingUp(const std::string& path, uint64_t limit, size
 }  // namespace
 
 int main() {
+  IndexesStayInMemoryUpToALimit();
   char pattern[] = "quixote-write-XXXXXX";
   CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern), path = dir / "data.parquet";
