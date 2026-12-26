@@ -146,7 +146,12 @@ void LongTextsAfterAQuietStretch() {
   const std::pair<const char*, uint64_t> queries[]{{"SELECT repeat('x', c) AS x FROM t", 280},
                                                    {"SELECT repeat('x', c) AS x FROM t WHERE c > 1", 120},
                                                    // The limit ends a stage that still keeps rows.
-                                                   {"SELECT c FROM t WHERE length(repeat('x', c)) + length(repeat('y', c)) > 2 LIMIT 47", 47}};
+                                                   {"SELECT c FROM t WHERE length(repeat('x', c)) + length(repeat('y', c)) > 2 LIMIT 47", 47},
+                                                   // Aggregates hand on no texts. What they keep of them must be a copy.
+                                                   {"SELECT max(repeat('x', c)) FROM t", 1},
+                                                   {"SELECT count(*) FROM t WHERE length(repeat('x', c)) > 1", 1},
+                                                   {"SELECT repeat('x', c) AS x, count(*) FROM t GROUP BY x", 2},
+                                                   {"SELECT count(DISTINCT repeat('x', c)) FROM t", 1}};
   for (const auto& [sql, expected] : queries)
     for (const auto threads : {size_t{1}, size_t{3}})
       for (uint64_t seed = 0; seed < 25; ++seed) {
