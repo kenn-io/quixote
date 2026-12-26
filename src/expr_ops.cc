@@ -196,6 +196,7 @@ std::optional<FixedBuckets> BucketsOf(const BoundExpr& expr) {
   if (expr.op != Op::TimeBucket && expr.op != Op::DateTrunc) return {};
   const int64_t day = TicksPerDay(expr.type);
   int64_t width = expr.value;
+  if (width < 0) return {};
   if (expr.op == Op::DateTrunc) {
     switch (static_cast<DateUnit>(expr.value)) {
       case DateUnit::Week: width = 7 * day; break;
