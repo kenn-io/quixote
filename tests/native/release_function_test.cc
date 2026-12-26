@@ -295,9 +295,9 @@ int main(int argc, char** argv) {
       if (!only.empty() && only != statement) continue;
       if (argc > 2) std::cerr << "with too little memory: " << statement << "\n";
       const bool texts = statements == &kJoins;
-      // Filters, sorts, windows and calls fail with rows of the application at different limits up to 28 KiB. Joins,
-      // groups and set operations do so at nearly every limit up to 256 KiB.
-      for (const uint64_t limit : {12 << 10, 16 << 10, 20 << 10, 28 << 10, 128 << 10, 256 << 10})
+      // Joins, groups and set operations fail with rows of the application at nearly every limit up to 300 KB. Filters,
+      // sorts, windows and calls do so only at some up to 30 KB, and these were found by trying.
+      for (const uint64_t limit : {11'000, 13'500, 17'400, 24'600, 118'000, 230'000})
         waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
     }
   if (argc > 2) std::cerr << waited << " waited\n";
