@@ -221,7 +221,13 @@ def test_in_from(session, duck, query):
         "SELECT id, (SELECT sum(x) FROM s2 AS t, unnest(t.l) AS u(x)) FROM t",
         "SELECT id, (SELECT sum(x) FROM (SELECT t.n AS n) q, s2, unnest(l) AS u(x)) FROM t",
         "SELECT id, (SELECT sum(x) FROM (SELECT t.n AS n) q, s2, unnest(t.l) AS u(x)) FROM t",
-        # The names of its columns.
+        # Chains, where a list in between reads a table before it.
+        "SELECT (SELECT count(*) FROM s2 v, unnest(v.l) CROSS JOIN unnest(t.l)) FROM t",
+        "SELECT id, (SELECT sum(x * 100 + y) FROM s2 v, unnest(v.l) AS a(x) CROSS JOIN unnest(t.l) AS b(y)) FROM t",
+        "SELECT id, (SELECT count(y) FROM s2 v, unnest(v.l) AS a(x) LEFT JOIN unnest(t.l) AS b(y) ON y < x CROSS JOIN unnest(t.m) AS c(z)) FROM t",
+        "SELECT id, (SELECT count(y) FROM s2 v CROSS JOIN unnest(l) AS a(x) CROSS JOIN unnest(t.l) AS b(y) CROSS JOIN unnest([x, y]) AS c(z)) FROM t",
+        # The names of its columns, of which one is that of a column in the plan.
+        "SELECT id, (SELECT max(__list) FROM unnest(t.l) AS __list), (SELECT max(__LIST.x) FROM unnest(t.l) AS __LIST(x)) FROM t",
         "SELECT id, (SELECT max(u) FROM unnest(t.l) AS u), (SELECT max(u.unnest) FROM unnest(t.l) AS u) FROM t",
         "SELECT id, (SELECT max(unnest) FROM unnest(t.l)), (SELECT max(ordinality) FROM unnest(t.l) WITH ORDINALITY) FROM t",
         "SELECT id, (SELECT list(x) FROM unnest(t.l) AS u(x)), (SELECT first(x) FROM unnest(t.m) AS u(x)) FROM t",
@@ -461,6 +467,9 @@ def test_a_condition_on_the_table_alone_runs_before_it(session):
         ("SELECT (SELECT count(*) FROM unnest(n)) FROM t", "requires a list, got int32"),
         ("SELECT (SELECT (SELECT count(*) FROM unnest(l))) FROM t", "more than one query further out"),
         ("SELECT (SELECT sum(x) FROM s2, unnest(CASE WHEN s2.id > 1 THEN t.l END) AS u(x)) FROM t", "the outer query and a table to its left at once"),
+        # A list that names a column of both, but reads the inner one, beside another mistake.
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s, s2 LEFT JOIN unnest(l) AS a(x) ON x = s.k)", "'s.k' from a table before the comma"),
+        ("SELECT (SELECT max(v.id) FROM s2 v, s, unnest(v.l) AS a(x) CROSS JOIN unnest(l) AS b(y)) FROM t", "'l' from a table before the comma"),
         ("SELECT (SELECT count(x) FROM t v LEFT JOIN unnest(v.l) AS u(x) ON x > t.id) FROM t", "cannot read 't.id' in FROM"),
         ("SELECT (SELECT count(*) FROM s2 v, s JOIN unnest(v.l) ON true) FROM t", "from a table before the comma"),
         ("SELECT * FROM t, unnest(l) AS u(x) JOIN s ON t.id = k", "from a table before the comma; write CROSS JOIN"),

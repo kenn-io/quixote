@@ -409,7 +409,8 @@ std::shared_ptr<TableRefAst> CrossJoin(detail::TreePtr<TableRefAst> left, detail
 // unnest(list) in FROM as a derived table, (SELECT names FROM (SELECT list AS l) s, unnest(s.l) AS u). As one, it can read
 // the outer query. The list cannot read the tables to its left there.
 std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
-  const std::string name = unnest.alias.empty() ? "unnest" : unnest.alias, list = "__list";
+  const std::string name = unnest.alias.empty() ? "unnest" : unnest.alias;
+  const std::string list = detail::FoldAscii(name) == "__list" ? "__list_" : "__list";
   const auto column = [&](const std::string& qualifier, const std::string& text) {
     ExprAst out;
     out.kind = ExprKind::Column;
@@ -678,6 +679,12 @@ struct KeyedTables {
   std::vector<std::pair<Domains::Shared, std::vector<std::string>>> keys;
 };
 
+const TableRefAst& FirstTable(const TableRefAst& ref) {
+  const auto* first = &ref;
+  while (first->kind == TableRefKind::Join) first = first->left.get();
+  return *first;
+}
+
 // Whether the list of an unnest() reads the outer query. The tables to its left have the columns `before`, which hide others.
 bool ListReadsOuter(const TableRefAst& unnest, const std::vector<ColumnRef>& before, const std::vector<ColumnRef>& outer) {
   bool reads = false, beside = false;
@@ -693,25 +700,27 @@ bool ListReadsOuter(const TableRefAst& unnest, const std::vector<ColumnRef>& bef
   return reads;
 }
 
-// `ref` with each derived table that reads the outer rows planned for them. `before` has the columns of the tables to its left.
+// `ref` with each derived table that reads the outer rows planned for them. `before` has the tables to its left, if any.
 KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAst>& ref, Relation& outer, Domains& domains,
-                              const std::vector<ColumnRef>& before) {
-  const auto list_reads = [&](const TableRefAst& table) { return IsUnnest(table) && ListNames(table, outer.columns); };
+                              const detail::TreePtr<TableRefAst>& before = {}) {
   const auto reads = [&](const TableRefAst& table) {
-    return IsUnnest(table) ? list_reads(table) : PartReadsOuter(st, table.subquery, outer.columns);
+    return IsUnnest(table) ? ListNames(table, outer.columns) : PartReadsOuter(st, table.subquery, outer.columns);
   };
   if (!AnyDerivedTable(*ref, reads)) return {ref, {}};
+  if (IsUnnest(*ref)) {
+    const auto hidden = before ? PlanFromClause(st, before.get()).columns : std::vector<ColumnRef>();
+    if (!ListReadsOuter(*ref, hidden, outer.columns)) return {ref, {}};
+    auto table = PlanKeyedTable(st, *UnnestAsTable(*ref), outer, domains, true);
+    if (ref->column_aliases.empty() && !ref->alias.empty() && detail::FoldAscii(ref->alias) != "unnest")
+      for (auto& c : table.rel.columns) c.second_name = c.second_name || c.folded_name == "unnest";
+    return {PlannedTable(std::move(table.rel), ref->pos), {{std::move(table.domain), std::move(table.keys)}}};
+  }
   if (ref->kind != TableRefKind::Join) {
-    if (IsUnnest(*ref) && !ListReadsOuter(*ref, before, outer.columns)) return {ref, {}};
-    auto table = PlanKeyedTable(st, IsUnnest(*ref) ? *UnnestAsTable(*ref) : *ref, outer, domains, true);
-    if (IsUnnest(*ref) && ref->column_aliases.empty() && detail::FoldAscii(ref->alias) != "unnest") {
-      for (auto& c : table.rel.columns) c.second_name = c.second_name || (!ref->alias.empty() && c.folded_name == "unnest");
-    }
+    auto table = PlanKeyedTable(st, *ref, outer, domains, true);
     return {PlannedTable(std::move(table.rel), ref->pos), {{std::move(table.domain), std::move(table.keys)}}};
   }
   auto left = PlanDerivedTables(st, ref->left, outer, domains, before);
-  auto beside = before;
-  if (AnyDerivedTable(*ref->right, list_reads)) std::ranges::copy(PlanFromClause(st, left.ref.get()).columns, std::back_inserter(beside));
+  const detail::TreePtr<TableRefAst> beside = before ? detail::TreePtr<TableRefAst>(CrossJoin(before, left.ref)) : left.ref;
   auto right = PlanDerivedTables(st, ref->right, outer, domains, beside);
   auto out = std::make_shared<TableRefAst>(*ref);
   const auto type = ref->join_type;
@@ -743,7 +752,10 @@ KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAs
           proj.push_back(Col(name));
         }
         values.query = rows.Select(std::move(proj));
-        kept.ref = CrossJoin(PlannedTable(std::move(values), ref->pos), kept.ref);
+        auto table = PlannedTable(std::move(values), ref->pos);
+        // An unnest() that stands first can read the tables before a comma, and only there.
+        const bool behind = IsUnnest(FirstTable(*kept.ref));
+        kept.ref = behind ? CrossJoin(kept.ref, std::move(table)) : CrossJoin(std::move(table), kept.ref);
         kept.keys.emplace_back(domain, names);
         same = std::prev(kept.keys.end());
       }
@@ -837,7 +849,10 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
     from->subquery = std::move(inner);
     sel.from = std::move(from);
   }
-  auto tables = PlanDerivedTables(st, sel.from, outer, domains, {});
+  auto tables = PlanDerivedTables(st, sel.from, outer, domains);
+  // A list can name a column that is not the one of the outer query. If that was all, FROM has another mistake, and planning
+  // it for the outer rows would come back here again and again.
+  if (tables.keys.empty()) FailToRead(st, query);
   sel.from = std::move(tables.ref);
   for (const auto& [domain, keys] : tables.keys) conditions.push_back(KeysEqual(keys, domains.OuterKeys(st, outer, domain), out.pos));
   sel.where = CombineTerms("and", std::move(conditions));
@@ -850,12 +865,6 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
 // ============================================================================
 
 namespace {
-
-const TableRefAst& FirstTable(const TableRefAst& ref) {
-  const auto* first = &ref;
-  while (first->kind == TableRefKind::Join) first = first->left.get();
-  return *first;
-}
 
 // The column that `ast` names in `cols`, or the struct column it reads a field of. Null if there is
 // none or more than one.
