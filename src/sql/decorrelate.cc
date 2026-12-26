@@ -1215,6 +1215,7 @@ Expr InTicks(const Expr& value, Type type, std::vector<detail::Int128> ticks, bo
   list->integers = std::move(ticks);
   list->has_null = null;
   list->element_type = std::move(type);
+  list->SetBits();
   return detail::ExprAccess::In(value, std::move(list));
 }
 
