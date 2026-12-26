@@ -23,6 +23,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -3945,7 +3946,7 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
   std::filesystem::remove_all(spill_dir);
 }
 
-int main() {
+void SortsWithParallelOutput() {
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
   ParallelSortMaterializeCollectAndStream();
@@ -3955,6 +3956,9 @@ int main() {
   ParallelSortMaterializeSkewedTightBudgetFallback();
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
+}
+
+void Windows() {
   ShortQueryRunsDuringWindowReduction(false);
   ShortQueryRunsDuringWindowReduction(true);
   WindowPeersAcrossBatches();
@@ -3983,6 +3987,9 @@ int main() {
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
   WindowTypedNarrowDecimalsAndEdgeValues();
+}
+
+void Sorts() {
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   TopKSpansOutputBatches();
@@ -4015,4 +4022,16 @@ int main() {
   SlicesMeasureAcrossUnevenBatches();
   SortedRowsCopyWithoutRoomForTheBatchTable();
   MergeWorkspaceUsesQueryBudget();
+}
+
+// Two tests, because under sanitizers all of this takes longer than one test may: `windows` runs the windows, and without
+// an argument the program runs the rest.
+int main(int argc, char** argv) {
+  if (argc > 1) {
+    CHECK(argc == 2 && std::string_view(argv[1]) == "windows");
+    Windows();
+    return 0;
+  }
+  SortsWithParallelOutput();
+  Sorts();
 }
