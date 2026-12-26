@@ -375,6 +375,26 @@ void PlacesGoOnInTheNextBatch() {
   }
 }
 
+// Reads a result of the host with another function of the host, like the estimate of a sketch.
+struct Negate : FunctionEvaluator {
+  Batch Evaluate(const Batch& arguments) override {
+    auto values = Values(Table::FromBatches(arguments.schema(), {arguments}));
+    for (auto& value : values) if (value) value = -*value;
+    return FixtureBatch(kResult, {values});
+  }
+  void RequestCancel() noexcept override {}
+};
+void ScalarFunctionsReadResults() {
+  Fixture f;
+  f.session.RegisterFunction("acme_negate", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Negate>(); }});
+  for (const std::string rest : {" FROM t", " FROM t GROUP BY g", " FROM t GROUP BY g HAVING acme_sum(x) > 100",
+                                 " FROM t GROUP BY ROLLUP (g)", " FROM none"}) {
+    CHECK(Read(f.Run("SELECT acme_negate(acme_sum(x)) + count(*)" + rest), false) ==
+          Read(f.Run("SELECT -sum(x) + count(*)" + rest), false));
+  }
+  f.CheckEmpty();
+}
+
 struct HostError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
@@ -889,7 +909,8 @@ int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> tests[]{
       {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged},
       {"FewRowsKeepAllThreads", FewRowsKeepAllThreads},
-      {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
+      {"FilteredRowsStayAway", FilteredRowsStayAway},
+      {"ScalarFunctionsReadResults", ScalarFunctionsReadResults}, {"ErrorsOfTheHost", ErrorsOfTheHost},
       {"PlacesGoOnInTheNextBatch", PlacesGoOnInTheNextBatch},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
       {"CancelBeforeTheMerge", CancelBeforeTheMerge}, {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},

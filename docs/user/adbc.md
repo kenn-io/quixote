@@ -2,7 +2,7 @@
 type: Guide
 title: "ADBC"
 description: "Install and use the ADBC driver to run SQL and receive Arrow results."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T09:42:53Z" }
 ---
 
 # ADBC
@@ -29,6 +29,10 @@ not load Python, Arrow C++, or Parquet libraries.
     --8<-- "examples/adbc_query.py"
     ```
 
+    ```sh
+    uv run --no-project --python .venv/bin/python examples/adbc_query.py
+    ```
+
 === "Install with dbc"
 
     Install the standalone Quixote driver with [dbc](https://docs.columnar.tech/dbc/),
@@ -44,22 +48,35 @@ not load Python, Arrow C++, or Parquet libraries.
     --8<-- "examples/adbc_dbc.py"
     ```
 
+    ```sh
+    uv run --no-project --python .venv/bin/python examples/adbc_dbc.py
+    ```
+
+    Pass `autocommit=True`, because Quixote has no other mode. Without `dbc`, the
+    driver of the Python package can be [found by name](#other-adbc-tools) too.
+
 `quixote.adbc.connect()` opens a DB-API connection to a new in-memory database.
 `quixote.adbc.driver_path()` returns the driver library for other driver
 managers. Its entry point is `AdbcDriverInit`.
 
 By default, an ADBC database sizes its runtime to the host and Linux container
-cgroup limits. Pass overrides as strings with `connect(db_kwargs={...})`, and
-read resolved values with `AdbcDatabaseGetOption` or
-`AdbcDatabaseGetOptionInt`.
+cgroup limits. Pass overrides as strings with `connect(db_kwargs={...})`. A limit
+on memory is a number of bytes: `"64 MiB"`, as in Python, is an error here.
 
-| Option | Default |
-| --- | --- |
-| `quixote.cpu_threads` | Available CPU cores |
-| `quixote.io_threads` | `min(cpu_threads, 8)` |
-| `quixote.memory_limit` | 80% of available RAM |
-| `quixote.query_memory_limit` | A quarter of `quixote.memory_limit` |
-| `quixote.kept_memory_limit` | See [memory between queries](python.md#memory-between-queries). `0` keeps none |
+```python
+quixote.adbc.connect(db_kwargs={"quixote.memory_limit": str(64 * 1024 * 1024)})
+```
+
+This gives each query 16 MiB, a quarter. Read resolved values with
+`AdbcDatabaseGetOption` or `AdbcDatabaseGetOptionInt`.
+
+| Option | Unit | Default |
+| --- | --- | --- |
+| `quixote.cpu_threads` | threads | The CPU cores that the process may use |
+| `quixote.io_threads` | threads | `min(cpu_threads, 8)` |
+| `quixote.memory_limit` | bytes | 80% of the memory of the machine or the container, however much of it is free |
+| `quixote.query_memory_limit` | bytes | A quarter of `quixote.memory_limit` |
+| `quixote.kept_memory_limit` | bytes | See [memory between queries](python.md#memory-between-queries). `0` keeps none |
 
 ## Other languages
 
@@ -98,16 +115,19 @@ Pass `--dir` to pick another directory in `ADBC_DRIVER_PATH`. Re-run after
 moving or recreating that Python environment, because the manifest points to it.
 Run `python -m quixote.adbc path` to print the library path for direct loading.
 
-Each connection starts with an empty in-memory database. Query files,
-directories, or globs directly with `FROM 'data/*.parquet'` or
+Query files, directories, or globs directly with `FROM 'data/*.parquet'` or
 `read_parquet(...)`, including bound `read_parquet(?)` parameters, or create
-tables with `CREATE TABLE ... AS`. A statement with no result rows reports a
-`Count` column with its affected row count.
+tables with `CREATE TABLE ... AS`. A statement that is not a query, such as
+`INSERT` or `CREATE TABLE`, reports a `Count` column with its affected row count.
+A `SELECT` that finds nothing keeps its own columns and has no rows.
 
 ## Behavior
 
-- Connections to one database share tables and views. Temporary objects belong
-  to one connection.
+- Each new database starts empty and lives in memory. `quixote.adbc.connect()`
+  opens a new one every time.
+- Connections to one database share its tables and views. Temporary objects
+  belong to one connection. In Python, `connection.adbc_clone()` opens a second
+  connection to the same database.
 - Quixote runs in autocommit mode only. Each statement takes effect when it
   finishes.
 - Bulk ingest (`adbc_ingest`) supports `create`, `append`, `replace`, and
@@ -120,11 +140,12 @@ tables with `CREATE TABLE ... AS`. A statement with no result rows reports a
   `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` to
   [declare a table's primary key](sql.md#declare-a-primary-key). A later ingest
   or write removes the key.
-- Parameters are positional and use `?` or `$1`. Bind one value per placeholder.
-  `None` is a typed null. Binding multiple rows runs the statement once per row:
-  queries return results in row order, and other statements return the total
-  affected row count. Zero rows run nothing. Multi-statement scripts and view
-  definitions cannot use parameters.
+- Parameters are positional and use `?` or `$1`, not both in one statement. Each
+  `?` takes a value of its own, and every `$1` the same one: `SELECT $1 + $1`
+  needs one value, and `SELECT ? + ?` two. `None` is a typed null. Binding
+  multiple rows runs the statement once per row: queries return results in row
+  order, and other statements return the total affected row count. Zero rows run
+  nothing. Multi-statement scripts and view definitions cannot use parameters.
 - `executemany` with an `INSERT ... VALUES` of one row, such as
   `INSERT INTO t VALUES (?, ?)`, adds up to 128 rows at a time. Other
   connections see these rows together. If a row fails, the rows before it stay
@@ -135,11 +156,10 @@ tables with `CREATE TABLE ... AS`. A statement with no result rows reports a
   its previous run. Batches you already received stay valid. Cancelling stops
   only that statement's query, except during DDL such as `CREATE TABLE AS`,
   which cancels the connection's running queries.
-- When you ingest or bind top-level string views, binary views, fixed-size
-  binary, float16, or dictionary columns, Quixote stores them as strings,
-  binary, float32, or the dictionary's value type. Those layouts are not
-  supported inside a struct or list, and dictionaries of nested values are not
-  supported.
+- When you ingest or bind string views, binary views, fixed-size binary,
+  float16, or dictionaries, Quixote stores them as strings, binary, float32, or
+  the dictionary's value type, also inside lists, structs and maps. Dictionaries
+  of nested values, list views and lists of a fixed size are not supported.
 - Partitioned results, Substrait plans, and statistics are not supported.
 
 ## C and C++
@@ -148,7 +168,8 @@ C and C++ programs can load the driver three ways:
 
 - **By name with `dbc`.** Run `dbc install quixote` and load it by name, like
   [other languages](#other-languages).
-- **Statically linked.** Link the static `Quixote::adbc` target from the
+- **Statically linked.** Request the component with `find_package(Quixote CONFIG
+  REQUIRED COMPONENTS adbc)`, link the static `Quixote::adbc` target from the
   [C++ SDK](installation.md#c20-sdk) and include `<quixote/adbc.h>`, which
   includes `<arrow-adbc/adbc.h>`. Pass `QuixoteAdbcDriverInit` to the driver
   manager with `AdbcDriverManagerDatabaseSetInitFunc`.

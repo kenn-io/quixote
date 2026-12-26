@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "expression.h"
 #include "batch.h"
+#include <atomic>
 #include <optional>
 
 namespace quixote::detail {
@@ -101,9 +102,11 @@ class ScanState {
   // Whether the application reads for this context now. The runtime does not wait for that, so the stage is called
   // meanwhile, and has to leave the context alone.
   virtual bool IsReading(std::size_t /*context*/) const { return false; }
-  // Whether Next has nothing for this context until another one goes on. That one wakes the query then. A stage asks
-  // before it gives the context a place for its rows, which others may wait for.
+  // Whether Next has nothing for this context for now, until another one or the caller goes on. The query is woken then.
+  // A stage asks before it gives the context a place for its rows, which others may wait for.
   virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
+  // The caller takes the rows as they come, and may want only the first ones. Comes before the first pull.
+  virtual void CallerMayStop() {}
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
@@ -169,6 +172,9 @@ struct ScanCosts {
   double row_bytes = 0, most_row_bytes = 0;
   std::vector<Column> columns;
 };
+
+// Set as soon as a scan reads a file of the application. Before that, no query has to look for one in its plan.
+inline std::atomic<bool> host_files_seen{false};
 
 // A column of a file that Quixote cannot read. It is not in the schema of the scan.
 struct UnreadColumn {
@@ -238,6 +244,8 @@ class ScanPlan {
   virtual bool IsPositionFetch() const { return false; }
   // Whether Next leaves out rows of the source even if the query has no condition.
   virtual bool HidesRows() const { return false; }
+  // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.
+  virtual size_t HostGroups(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/, size_t /*most*/) const { return 0; }
   // Total row count from metadata when known without reading data.
   virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
   // The most that one context holds of its input while it reads these columns,

@@ -11,12 +11,19 @@ Install Quixote as a Python package, ADBC driver, or C++ SDK. Put
 `quixote-engine` in its own virtual environment and import it as `quixote`. An
 unrelated web framework uses the same import name.
 
+!!! note "This guide describes the `main` branch"
+
+    The latest release, 0.5.1, cannot do all of it: recursive queries, `MERGE`,
+    window frames and `asof_join`, for example, need a
+    [build from source](#python-from-source). See also the
+    [guide of 0.5.1](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
+
 ## Python wheel
 
-Prebuilt wheels cover CPython 3.11 through 3.15 on Linux x86-64
+Release 0.5.1 has wheels for CPython 3.11 through 3.14 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
-The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
-pass PyArrow batches and tables.
+The next release adds CPython 3.15. The wheel has no Python dependencies. Add
+`pyarrow` to run the examples, which pass PyArrow batches and tables.
 
 === "uv"
 
@@ -32,11 +39,24 @@ pass PyArrow batches and tables.
     pip install quixote-engine pyarrow
     ```
 
-## Python from source
-
-Requires `uv` and a C11/C++20 toolchain:
+To run a program with that environment, for example one that you copied from this
+guide into `query.py`:
 
 ```sh
+uv run --no-project --python .venv/bin/python query.py
+```
+
+On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python` in these
+commands.
+
+## Python from source
+
+Requires `uv` and a C11/C++20 toolchain. Run these commands in a checkout of the
+repository:
+
+```sh
+git clone https://github.com/kenn-io/quixote.git
+cd quixote
 uv venv .venv --python 3.14
 uv pip install --python .venv/bin/python . pyarrow
 uv run --no-project --python .venv/bin/python python -I examples/getting_started.py
@@ -59,9 +79,10 @@ Any ADBC driver manager can then load `quixote` without Python. See
 
 ## C++20 SDK
 
-Requires CMake 3.28 or later and a C++20 toolchain. Standalone SDKs are
+Requires CMake 3.28 or later, Ninja and a C++20 toolchain. Standalone SDKs are
 qualified for Linux and macOS. The Windows SDK is not yet qualified. The SDK
-installs static libraries, and its C++ ABI may change between revisions.
+installs static libraries, and its C++ ABI may change between revisions. Run
+these commands in a checkout of the repository:
 
 ```sh
 cmake -S . -B build/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -78,10 +99,15 @@ Parquet target bundles its codecs.
 
 | Build option | CMake component | Link target | Use |
 | --- | --- | --- | --- |
-| `QUIXOTE_BUILD_PARQUET=ON` | `parquet` | `Quixote::parquet` | Read and write local Parquet files |
-| `QUIXOTE_BUILD_VORTEX=ON` | `vortex` | `Quixote::vortex` | Read and write local [Vortex files](vortex.md) |
-| `QUIXOTE_BUILD_TBB=ON` | `tbb` | `Quixote::tbb` | Use shared oneTBB in place of the default thread pool |
-| `QUIXOTE_BUILD_ARROW_ADAPTER=ON` | `arrow_adapter` | `Quixote::arrow` | Use Apache Arrow C++ `RecordBatch` and reader objects |
+| `QUIXOTE_BUILD_PARQUET=ON` | `parquet` | `Quixote::parquet` | Read and write Parquet files: `<quixote/parquet.h>`, see [Parquet](parquet.md) |
+| `QUIXOTE_BUILD_ADBC`, on by default | `adbc` | `Quixote::adbc` | Link the ADBC driver into your program: `<quixote/adbc.h>`, see [ADBC](adbc.md#c-and-c) |
+| `QUIXOTE_BUILD_VORTEX=ON` | `vortex` | `Quixote::vortex` | Read and write local [Vortex files](vortex.md): `<quixote/vortex.h>` |
+| `QUIXOTE_BUILD_TBB=ON` | `tbb` | `Quixote::tbb` | Use shared oneTBB in place of the default thread pool: create the runtime with `MakeTbbRuntime(options)` from `<quixote/tbb.h>` |
+| `QUIXOTE_BUILD_ARROW_ADAPTER=ON` | `arrow_adapter` | `Quixote::arrow` | Convert Apache Arrow C++ `RecordBatch` and reader objects with `FromArrow` and `ToArrow` from `<quixote/arrow.h>` |
 
-Request components with `find_package(Quixote CONFIG REQUIRED COMPONENTS parquet)`.
+Request each component that you link, for example with
+`find_package(Quixote CONFIG REQUIRED COMPONENTS parquet adbc)`. Without the
+request, its target does not exist. The Arrow adapter is only for programs that
+use Arrow's own C++ classes. `Quixote::interchange` exchanges
+[Arrow data through the C interface](cpp.md#exchange-arrow-data) without `libarrow`.
 Python builds with TBB enabled accept `Runtime(cpu_executor="tbb")`.

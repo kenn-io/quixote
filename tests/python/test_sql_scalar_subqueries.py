@@ -120,6 +120,37 @@ def test_second_row_is_an_error_even_where_no_row_needs_the_value(session, db, s
         session.sql(sql).collect()
 
 
+def test_aggregates_over_an_alias_of_a_subquery_stay_apart(session):
+    # Both filters read the subquery of `n` and look alike, but the names of the fields differ. DuckDB has other names.
+    filters = [f"count(*) FILTER (WHERE typeof({{'a': n}}::STRUCT({name} INT)) = 'STRUCT(a INTEGER)')" for name in "aA"]
+    for order, expected in ((filters, [1, 0]), (filters[::-1], [0, 1])):
+        result = rows(session.execute(f"SELECT (SELECT 1) AS n, {order[0]} AS x, {order[1]} AS y"))
+        assert result == [{"n": 1, "x": expected[0], "y": expected[1]}]
+    result = rows(session.execute(f"SELECT {filters[0]} AS x, {filters[1]} AS y FROM (VALUES (1)) t(n)"))
+    assert result == [{"x": 1, "y": 0}]
+    # A quoted name is a column, and there is none.
+    with pytest.raises(ValueError, match="current_date"):
+        session.sql('SELECT (SELECT 1) AS n, max(n + year(current_date)), min(n + year("current_date"))')
+
+
+def test_a_window_reads_a_group_key_that_is_a_subquery(session, db):
+    t = "(VALUES (1, 10), (1, 20), (2, 30), (3, 5)) t(k, x)"
+    n = "(SELECT max(v) FROM (VALUES (1, 100), (2, 100), (3, 50)) u(j, v) WHERE u.j = t.k) AS n"
+    for sql in (
+        f"SELECT {n}, max(x) AS s, rank() OVER (ORDER BY n) AS r FROM {t} GROUP BY n",
+        f"SELECT {n}, max(n) AS s, sum(s) OVER (ORDER BY n + 1) AS r FROM {t} GROUP BY n",
+        f"SELECT {n}, max(x) AS s, rank() OVER (PARTITION BY n ORDER BY max(n)) AS r FROM {t} GROUP BY n",
+        f"SELECT {n}, sum(count(*)) OVER w AS r FROM {t} GROUP BY n WINDOW w AS (ORDER BY n)",
+    ):
+        expected = db.execute(sql + " ORDER BY 1").fetchall()
+        assert [tuple(row.values()) for row in rows(session.execute(sql + " ORDER BY 1"))] == expected, sql
+    # This one only looks like the key. The name of its field differs, so it is false for both rows.
+    is_a = "typeof({{'a': n}}::STRUCT({} INT)) = 'STRUCT(a INTEGER)'"
+    ranks = session.execute(f"SELECT (SELECT 1) AS n, {is_a.format('a')} AS k, i, rank() OVER (ORDER BY {is_a.format('A')} AND i = 2) AS r"
+                            " FROM (VALUES (1), (2)) t(i) GROUP BY k, i ORDER BY i")
+    assert [(row["k"], row["r"]) for row in rows(ranks)] == [(True, 1), (True, 1)]
+
+
 def test_deeply_nested_and_or_over_scalar_subqueries(session, db):
     condition = "id = 0"
     for level in range(40):

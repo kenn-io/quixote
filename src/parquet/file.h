@@ -71,8 +71,29 @@ struct ReadAhead {
   // A store takes about as long to begin with an answer as it then needs for several megabytes. So it costs less to read
   // this much for nothing than to ask once more.
   std::atomic<int64_t> cheap{1 << 20};
+  // From how many nanoseconds of waiting on, a request is long enough that others are worth sending meanwhile.
+  std::atomic<int64_t> long_wait{1'000'000};
 };
 ReadAhead& HostReadAhead();
+
+// How long the application lets a request wait lately, as the mean of about 16. All files of a table share it, and all
+// queries over them, so the footers already tell the first query. On a busy machine, a request that reads from memory can
+// stand in line for a core for many milliseconds. So a single one never counts for much. Many threads note their requests
+// here. If two do at once, one of the notes can get lost, which does not matter.
+class RequestTimes {
+ public:
+  void Note(int64_t waited) noexcept {
+    constexpr int64_t kNotes = 16, kMost = 8'000'000;
+    const auto notes = std::min(notes_.load(std::memory_order_relaxed) + 1, kNotes);
+    const auto before = average_.load(std::memory_order_relaxed);
+    average_.store(before + (std::min(waited, kMost) - before) / notes, std::memory_order_relaxed);
+    notes_.store(notes, std::memory_order_relaxed);
+  }
+  bool AreLong() const noexcept { return average_.load(std::memory_order_relaxed) >= HostReadAhead().long_wait.load(std::memory_order_relaxed); }
+
+ private:
+  std::atomic<int64_t> average_{0}, notes_{0};
+};
 
 // What a context has read ahead and not yet used.
 class Windows {
@@ -106,10 +127,13 @@ class Windows {
 // A file that the application reads. A read can take any time.
 class HostFile final : public File {
  public:
-  HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel);
+  HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel,
+           std::shared_ptr<RequestTimes> times = std::make_shared<RequestTimes>());
   // The same file for one context of an execution. Asks the application nothing.
   HostFile(const HostFile& planned, CancelToken cancel, Windows* windows = nullptr)
-      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)), windows_(windows) {}
+      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)), windows_(windows),
+        times_(planned.times_) {}
+  const RequestTimes& times() const { return *times_; }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return *name_; }
   bool IsSlow() const override { return true; }
@@ -130,6 +154,7 @@ class HostFile final : public File {
   int64_t size_;
   CancelToken cancel_;
   Windows* windows_ = nullptr;
+  std::shared_ptr<RequestTimes> times_;
   mutable bool failed_ = false;
 };
 std::shared_ptr<File> OpenFile(const std::string& path);

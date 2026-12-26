@@ -71,6 +71,7 @@ struct OutputState {
   void Fail() noexcept;
   void Notify() noexcept {
     if (internal_sink) has_batch.store(batch.has_value(), std::memory_order_release);
+    else if (batch) caller_waits.store(false, std::memory_order_seq_cst);
     sink_wake = true;
     if (!internal_sink) changed.notify_all();
   }
@@ -156,6 +157,7 @@ struct OutputState {
   std::vector<uint64_t> extra_ordinals;
   size_t extra_head = 0, extra_count = 0;
   std::atomic<bool> has_batch{false};
+  std::atomic<bool> caller_waits{false};  // The caller of a stream has asked for rows, and there are none yet.
   size_t max_buffered = 1;
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
@@ -190,8 +192,10 @@ struct OutputState {
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
   uint64_t ahead_bytes = UINT64_MAX;
-  // Set during planning. A limit further up can end the query before all of these rows are read.
-  bool may_stop = false;
+  // Set during planning. Who can end the query before all of these rows are read, if anybody: a limit further up, or a
+  // caller that takes the rows as they come.
+  enum Stops : uint8_t { kLimit = 1, kCaller = 2 };
+  uint8_t may_stop = 0;
   std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;

@@ -18,6 +18,7 @@
 #include "quixote/adbc.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "scan.h"
 #include "sql/ast.h"
 #include "stack_guard.h"
 
@@ -423,6 +424,17 @@ void NestedExpressionTest() {
   }
 }
 
+// Once a query has read a file of the application, each query looks through its plan for more of them. Steps that become
+// one, such as these, can be there in any number.
+void LongChainTest() {
+  detail::host_files_seen = true;
+  Session session(Runtime::Make({1, 1, 512 << 20}), 256 << 20);
+  auto query = session.Sql("SELECT 1 AS x");
+  for (int i = 0; i < 20'000; ++i) query = query.Select({Col("x")});
+  CHECK(query.Collect().num_rows() == 1);
+  detail::host_files_seen = false;
+}
+
 void AdbcTest() {
   AdbcDriver driver{};
   AdbcError error = ADBC_ERROR_INIT;
@@ -584,6 +596,7 @@ int main() {
   OnSmallStack(LateralChainTest, kSanitized ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
   OnSmallStack(NestedExpressionTest);
+  OnSmallStack(LongChainTest);
   OnSmallStack(AdbcTest);
   return 0;
 }
