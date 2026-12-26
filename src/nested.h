@@ -4,6 +4,7 @@
 #include <functional>
 
 namespace quixote::detail {
+class StopCheck;
 // Row ordinals here are logical, relative to the column's own offset.
 struct NestedRow {
   const Column* column = nullptr;
@@ -11,8 +12,12 @@ struct NestedRow {
   const Vector* packed_fields = nullptr;
   std::string_view encoded;
   const BoundExpr* map_projection = nullptr;
-  // Of a list whose elements are packed_fields[0], from `row` on.
-  uint64_t size = 0;
+  // Of a list whose elements are packed_fields[0], from `row` on, or if they are `across`,
+  // each packed_fields[i] at `row`.
+  uint64_t size : 62 = 0;
+  uint64_t across : 1 = 0;  // In one word with the size, as every element of a list of structs is one of these.
+  // Of a part of a list: `row` is the place of its first element in the values of the column, or in `encoded`.
+  uint64_t slice : 1 = 0;
 };
 struct NestedScratch {
   explicit NestedScratch(std::pmr::memory_resource* r) : rows(r), fields(r) {}
@@ -33,7 +38,12 @@ bool BoundEncodedWinner(WorkingBound&, const BoundExpr&, std::span<const Column>
                         uint64_t begin, uint64_t rows);
 void AppendCell(std::pmr::string&, const Type&, const CellValue&);
 CellValue DecodeCell(const Type&, std::string_view);
-bool CellsEqual(const Type&, const CellValue&, const CellValue&);
+inline bool ComparesNested(const BoundExpr& e) {
+  return (e.op == Op::Equal || e.op == Op::NotEqual || e.op == Op::Less || e.op == Op::LessEqual) && e.left->type.is_nested();
+}
+bool CellsEqual(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
+// Which one goes first, as a negative or positive number or zero, in the order of the keys in nested_key.h.
+int CompareCells(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
 // `query` as in CopyRuns.
 Column PackCells(const std::shared_ptr<QueryBudget>&, const Type&, size_t count,
                  const std::function<CellValue(size_t)>&, const QueryState* query = nullptr);

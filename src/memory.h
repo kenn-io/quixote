@@ -230,6 +230,25 @@ struct ResourceAllocator {
   std::shared_ptr<BudgetResource> resource;
 };
 
+// While a thread has one of these, memory of the application that it lets go of stays until the end of the scope. The
+// runtime has one around each step of a query. When the last reference to such memory goes, a release function runs,
+// which is code of the application: it can wait for what other steps do, or cancel the query. In the middle of a step
+// that could be under any lock, or with an error on its way that nobody knows of yet.
+class ReleaseScope {
+ public:
+  ReleaseScope() noexcept;
+  ~ReleaseScope();
+  ReleaseScope(const ReleaseScope&) = delete;
+  ReleaseScope& operator=(const ReleaseScope&) = delete;
+  bool empty() const noexcept { return owners_.empty(); }
+  // Hands `owner` to the scope of this thread, if there is one.
+  static void Keep(std::shared_ptr<void>& owner) noexcept;
+
+ private:
+  ReleaseScope* const outer_;
+  std::vector<std::shared_ptr<void>> owners_;
+};
+
 class Allocation;
 
 // Immutable views share one allocation owner, including its original full charge.

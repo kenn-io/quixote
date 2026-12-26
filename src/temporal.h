@@ -19,6 +19,11 @@ constexpr int64_t TicksPerSecond(TimeUnit unit) {
   }
   return 1000000;
 }
+// Ticks of a date, timestamp or time of day per day.
+inline int64_t TicksPerDay(const Type& type) {
+  if (type == Type::Date32) return 1;
+  return type == Type::Date64() ? 86400'000 : 86400 * TicksPerSecond(type.unit());
+}
 
 // Converts a tick count between units: exact when finer, floored when coarser.
 // Returns false if the result does not fit in int64.
@@ -60,7 +65,7 @@ constexpr int DaysInMonth(int64_t year, int month) {
   return month == 2 && IsLeapYear(year) ? 29 : kDays[month - 1];
 }
 
-inline int64_t DaysFromCivil(int64_t y, int m, int d) {
+constexpr int64_t DaysFromCivil(int64_t y, int m, int d) {
   y -= (m <= 2);
   const int64_t era = (y >= 0 ? y : y - 399) / 400;
   const uint64_t yoe = static_cast<uint64_t>(y - era * 400);

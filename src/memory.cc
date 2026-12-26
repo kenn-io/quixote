@@ -614,6 +614,19 @@ uint64_t BudgetResource::Export() {
   return bytes;
 }
 
+namespace {
+thread_local ReleaseScope* release_scope = nullptr;
+}
+
+ReleaseScope::ReleaseScope() noexcept : outer_(std::exchange(release_scope, this)) {}
+// The memory goes after this. So what a release function itself lets go of is not kept here any more.
+ReleaseScope::~ReleaseScope() { release_scope = outer_; }
+void ReleaseScope::Keep(std::shared_ptr<void>& owner) noexcept {
+  if (!release_scope) return;
+  try { release_scope->owners_.push_back(std::move(owner)); }
+  catch (const std::bad_alloc&) {}  // Then it goes at once.
+}
+
 class Allocation {
  public:
   Allocation(std::shared_ptr<BudgetState> state, std::size_t bytes,
@@ -655,6 +668,7 @@ class Allocation {
     }
     if (kept) ledger_->MakeRoom(working);
     if (exported_) ledger_->NotifyRelease();
+    if (external_owner_) ReleaseScope::Keep(external_owner_);
   }
   uint64_t Export() {
     std::lock_guard lock(ledger_->mutex);

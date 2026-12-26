@@ -182,7 +182,8 @@ class QUIXOTE_EXPORT Expr {
   // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;
-  // Characters `first` to `last`, both included. Negative positions count from the end.
+  // Characters `first` to `last` of a string, or these elements of a list, both included. Positions
+  // start at one, and negative ones count from the end.
   Expr Slice(Expr first, std::optional<Expr> last = {}) const;
   Expr Left(Expr count) const;
   Expr Right(Expr count) const;
@@ -232,6 +233,8 @@ class QUIXOTE_EXPORT Expr {
   std::shared_ptr<const detail::ExprNode> node_;
 };
 QUIXOTE_EXPORT Expr StructPack(std::vector<std::pair<std::string, Expr>> fields);
+// A list of these values in each row. No values give an empty list of Int32, which a cast makes any other.
+QUIXOTE_EXPORT Expr ListPack(std::vector<Expr> values);
 QUIXOTE_EXPORT Expr Col(std::string name);
 QUIXOTE_EXPORT Expr Lit(int64_t value);
 QUIXOTE_EXPORT Expr Lit(double value);
