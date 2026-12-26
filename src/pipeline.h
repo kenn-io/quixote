@@ -87,6 +87,8 @@ struct OutputState {
     return InvokeResult::OutputBlocked;
   }
   void PushBatch(Batch value, uint64_t ordinal = 0) {
+    if (const auto* budget = keeps_rows && !uncounted ? kept_for.load(std::memory_order_relaxed) : nullptr)
+      if (IsForeign(value, *budget)) uncounted = true;
     buffered_rows += value.num_rows();
     if (!batch) {
       batch.emplace(std::move(value));
@@ -143,9 +145,11 @@ struct OutputState {
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
-  // The next stage keeps all batches. See OwnIfRoom, which counts in `copying` the bytes that contexts copy now, and
-  // sets `uncounted` for good once it leaves a batch as it is.
+  // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch
+  // comes that does not count against its limit. Then the batches cannot wait here until memory is short, since nothing
+  // would show that. OwnIfRoom copies them where that is possible. It counts in `copying` the bytes that contexts copy now.
   bool keeps_rows = false;
+  std::atomic<const QueryBudget*> kept_for{nullptr};
   std::atomic<uint64_t> copying{0};
   std::atomic<bool> uncounted{false};
   // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.

@@ -298,6 +298,64 @@ void ALargeBatchDoesNotWait() {
   CHECK(waits && stops && taken && !runtime->stats().total_spilled_bytes);
 }
 
+// Gives batches of the application, 128 KiB of text each, and counts how many of them are alive at the same time.
+struct LargeTexts final : BatchSource {
+  static constexpr size_t kBatches = 40, kEach = 4, kLength = 32 << 10;
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    if (made_ == kBatches) return {};
+    const auto counted = [this](auto* value) {
+      ++alive_;
+      return std::shared_ptr<std::remove_pointer_t<decltype(value)>>(value, [this](auto* p) { --alive_; delete p; });
+    };
+    const auto texts = counted(new std::string(kEach * kLength, 'x'));
+    most = std::max<int>(most, alive_);
+    const auto places = std::make_shared<std::array<int32_t, kEach + 1>>();
+    const auto numbers = std::make_shared<std::array<int64_t, kEach>>();
+    for (size_t i = 0; i <= kEach; ++i) (*places)[i] = static_cast<int32_t>(i * kLength);
+    for (size_t i = 0; i < kEach; ++i) (*numbers)[i] = static_cast<int64_t>(made_ * kEach + i);
+    ++made_;
+    const auto& ledger = budget_->state()->ledger;
+    const std::array columns{Column(Buffer::Import(ledger, numbers, std::as_bytes(std::span(*numbers)))),
+                             Column(Buffer::Import(ledger, texts, std::as_bytes(std::span(*texts))), {}, 0, 0,
+                                    Buffer::Import(ledger, places, std::as_bytes(std::span(*places))))};
+    return MakeBatch(budget_, schema_, kEach, columns);
+  }
+  void RequestCancel() noexcept override {}
+  int most = 0;
+
+ private:
+  const Schema schema_{{{"x", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
+  const std::shared_ptr<QueryBudget> budget_ = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+  std::atomic<int> alive_{0};
+  size_t made_ = 0;
+};
+
+// Whatever step hands the rows of the application on, they do not count against the limit until the store has copied
+// them. So they must not pile up in front of it.
+void RowsOfTheApplicationDoNotPileUp() {
+  const Directory directory;
+  constexpr int64_t kTexts = LargeTexts::kBatches * LargeTexts::kEach;
+  const std::function<Query(const Session&, const Query&)> steps[]{
+      [](const Session&, const Query& q) { return q.Limit(kTexts - 1); },
+      [](const Session&, const Query& q) { return q.Select({Col("x"), Col("t"), Col("t").Substr(1, 2).Upper().Alias("u")}).Limit(kTexts - 1); },
+      [](const Session& s, const Query& q) {
+        return q.AsofJoin(Numbers(s, 100, 100).Select({Col("x").Alias("at"), Col("x").Alias("y")}), {}, {}, "x", "at");
+      },
+      [](const Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}); },
+      [](const Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); }};
+  for (const auto& step : steps)
+    for (const size_t workers : {1, 4}) {
+      auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});
+      Session session(runtime, 8 << 20);
+      const auto source = std::make_shared<LargeTexts>();
+      const auto part = QueryAccess::ReadWhole(step(session, session.FromSource(source)));  // evaluated once for both readers
+      const auto rows = part.Select({Col("x")}).UnionAll(part.Select({Col("t").Length().Alias("x")})).Collect();
+      // A step can hold some itself, as many as it has places for its threads. Without a bound it would be all of them.
+      CHECK(rows.num_rows() >= 2 * (kTexts - 1) && source->most <= 3 * static_cast<int>(workers) + 2);
+    }
+}
+
 // To copy 32,768 Booleans takes 128 KiB for the places of the rows, and much less for the values. If that is too much, the
 // batch stays as it is for now, and the store copies it in smaller parts.
 void ACopyThatDoesNotFitIsMadeInParts() {
@@ -549,6 +607,7 @@ int main() {
   RowsOfAHostFunctionCount();
   RowsThatFitStayInMemory();
   ALargeBatchDoesNotWait();
+  RowsOfTheApplicationDoNotPileUp();
   ACopyThatDoesNotFitIsMadeInParts();
   AMissedContextIsMadeUpFor();
   AReaderLetsGoOfItsLastRows();

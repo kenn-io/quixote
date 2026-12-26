@@ -2552,6 +2552,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         result = Project(budget_, resource_.get(), local.scratch, *plan_, columns, own.begin, own.now,
                          filters ? Selection(selected) : Selection(), output_->internal_sink);
         if (collect_ && output_->internal_sink) result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
+        else if (output_->keeps_rows) result = OwnIfRoom(budget_, resource_.get(), std::move(*result), *output_);
       }
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
@@ -6405,6 +6406,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         continue;
       }
       const auto& invoke = active.empty() ? stage.invoke : active.back()->invocations[stage.branch_offset];
+      if (stage.output->keeps_rows && !stage.output->kept_for.load(std::memory_order_relaxed))
+        stage.output->kept_for = query.budget().get();
       auto result = invoke(query, index);
       flush_deferred();
       if (stage.producer) result = stage.producer->Publish(query, result);
