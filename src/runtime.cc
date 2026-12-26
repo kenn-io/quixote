@@ -68,6 +68,10 @@ TimeSlices& TimeSliceSettings() {
   static TimeSlices settings;
   return settings;
 }
+std::atomic<int64_t>& LookTime() {
+  static std::atomic<int64_t> time{20'000};
+  return time;
+}
 namespace {
 // When the context that runs on this thread first found somebody waiting.
 thread_local std::optional<int64_t> slice_began;
@@ -202,6 +206,22 @@ struct RuntimeState : MemoryObserver {
     if (!slice_began) slice_began = now;
     const auto& length = without_thread.load(std::memory_order_relaxed) ? slices.length_for_new : slices.length;
     return now - *slice_began >= length.load(std::memory_order_relaxed);
+  }
+
+  // Whether the query gets a wake after `generation` within the time to look, while nobody else could use this thread.
+  bool WakeComes(const QueryState& query, uint64_t generation) const {
+    const auto time = std::chrono::nanoseconds(LookTime().load(std::memory_order_relaxed));
+    if (time <= time.zero()) return false;
+    const auto self = reinterpret_cast<uintptr_t>(&query);
+    for (const auto end = std::chrono::steady_clock::now() + time;;) {
+      const auto owner = runnable.load(std::memory_order_acquire);
+      if (query.IsTerminal() || cleanup_due.load(std::memory_order_relaxed) || (owner && owner != self) ||
+          query.has_cpu_ready_.load(std::memory_order_acquire) ||
+          !cpu->CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) return false;
+      if ((query.wake_state_.load(std::memory_order_acquire) >> 1) != generation) return true;
+      if (std::chrono::steady_clock::now() >= end) return false;
+      std::this_thread::yield();
+    }
   }
 
   void RemoveCpu(QueryState& query) noexcept {
@@ -483,6 +503,10 @@ struct RuntimeState : MemoryObserver {
                     turn < 4) {
                   continue;
                 }
+                // The end of its own read is no wake, but Complete() lets it go on at once. And Complete() releases memory of
+                // the application, which can be waited for.
+                if (completion.released.empty() && !query->HasOutstandingIO(index) &&
+                    !std::atomic_ref(context.io_wake).load(std::memory_order_acquire) && WakeComes(*query, gen)) continue;
                 break;
               }
               if (completion.result != InvokeResult::Ready ||
@@ -1003,6 +1027,11 @@ struct RuntimeState : MemoryObserver {
 
   // For calls that stop a query. Inside a task or a cancel hook, even these can come under a lock.
   void PumpAfterStop() noexcept { MayWait() ? Pump() : PumpTasks(); }
+  // In the same step as the stop. Otherwise a worker that sees the stop first can take the hook, and nothing else
+  // runs on it while the host's code does.
+  void PumpAfterStop(std::unique_lock<std::mutex>& lock) noexcept {
+    MayWait() ? Pump(lock, nullptr) : PumpTasksLocked(lock);
+  }
 
   void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
     CancelledTokens to_tell;
@@ -1273,11 +1302,9 @@ bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild
 
 void QueryState::Cancel() noexcept {
   if (IsForkedChild()) return;
-  {
-    std::lock_guard lock(runtime_->mutex);
-    runtime_->CancelLocked(*this);
-  }
-  runtime_->PumpAfterStop();
+  std::unique_lock lock(runtime_->mutex);
+  runtime_->CancelLocked(*this);
+  runtime_->PumpAfterStop(lock);
 }
 
 bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }
