@@ -846,8 +846,14 @@ class ColumnEncoder {
     const auto fresh = (entries - known) / tail;
     auto at_the_end = entries + now * (scale - 1) * fresh;
     if (entries > 1.3 * fresh * now) at_the_end = std::min(at_the_end, entries / (1 - fresh));
-    // This is an estimate, so it has to be clearly too much.
-    if (at_the_end * bytes / entries > 1.5 * most_bytes || loses(at_the_end, at_the_end * bytes / entries)) return false;
+    // If the values come at random, there are so many different ones, within 5%. And then this share of the last ones is
+    // new, give or take what a sample of them allows.
+    const auto random = entries + entries * entries * entries / (2 * now * std::max(now - entries, 1.0));
+    const auto share = 1 - entries / random;
+    const bool at_random = random < at_the_end && fresh <= share + 0.01 + 4 * std::sqrt(share * (1 - share) / tail);
+    if (at_random) at_the_end = random;
+    // These are estimates, so it has to be clearly too much.
+    if (at_the_end * bytes / entries > (at_random ? 1.1 : 1.5) * most_bytes || loses(at_the_end, at_the_end * bytes / entries)) return false;
     // Fixed-width values: no codec makes up for five times the size, because it finds the same repetition in the numbers.
     // Of texts nobody knows yet what their prefixes save.
     const auto numbers_size = now * scale * std::bit_width(static_cast<uint64_t>(at_the_end) - 1) / 8;

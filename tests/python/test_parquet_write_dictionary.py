@@ -149,6 +149,16 @@ def test_a_dictionary_is_as_large_as_two_pages_at_most(tmp_path):
     assert [footer.column(i).has_dictionary_page for i in range(3)] == [True, False, True]
 
 
+def test_a_dictionary_that_is_almost_too_large(tmp_path):
+    """The writer guesses from the first page how many different values will come. Here that is close to what two pages allow."""
+    generator, rows = random.Random(8), 3 * 131_072
+    table = pa.table({str(n): pa.array(generator.choices([generator.random() for _ in range(n)], k=rows)) for n in (14_000, 15_500, 30_000)})
+    path = tmp_path / "t.parquet"
+    write(path, table)
+    footer = pq.read_metadata(path)
+    assert [[footer.row_group(g).column(i).has_dictionary_page for g in range(3)] for i in range(3)] == [[True] * 3, [True] * 3, [False] * 3]
+
+
 @pytest.mark.parametrize("codec", ["uncompressed", "zstd"])
 def test_a_dictionary_saves_a_third_where_readers_only_copy(tmp_path, codec):
     """The codec does not make these numbers smaller. Dictionaries with 1000 and 1500 of them save 44 and 28 percent."""
