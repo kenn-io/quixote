@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vortex/file_sink.h"
 
+#include "file_error.h"
 #include "interchange/internal.h"
 
 namespace quixote::detail::vortex {
@@ -34,17 +35,17 @@ void RunVortexTasks(const vx_session* session) {
 }
 }  // namespace
 
-FileSink::FileSink(const SessionHandle& session, const std::string& path, const Schema& schema)
-    : session_(session.get()), path_(path) {
+FileSink::FileSink(const SessionHandle& session, const std::string& path, const Schema& schema, const std::string& target)
+    : session_(session.get()), target_(target.empty() ? path : target) {
   ArrowSchema arrow{};
   interop::WriteSchema(schema, &arrow);
   ErrorSlot error;
   // Consumes the Arrow schema.
   DtypeHandle dtype(vx_dtype_from_arrow_schema(session_, &arrow, error.out()));
-  error.Check("convert schema for Vortex file " + Quoted(path_), ErrorCode::Type);
-  sink_ = vx_array_sink_open_file(session_, View(path_), dtype.get(), error.out());
-  error.Check("create Vortex file " + Quoted(path_), ErrorCode::IO);
-  if (!sink_) throw EngineError(ErrorCode::IO, "create Vortex file " + Quoted(path_));
+  error.Check("convert schema for Vortex file " + Quoted(target_), ErrorCode::Type);
+  sink_ = vx_array_sink_open_file(session_, View(path), dtype.get(), error.out());
+  error.CheckFile("create Vortex file", target_);
+  if (!sink_) throw FileError(std::errc::io_error, "create Vortex file", target_);
 }
 
 FileSink::~FileSink() { Abort(); }
@@ -70,16 +71,16 @@ void FileSink::Push(const Batch& batch) {
   ErrorSlot error;
   // Consumes both Arrow structs. A record batch has no top-level validity.
   ArrayHandle converted(vx_array_from_arrow(session_, &array, &schema, false, error.out()));
-  error.Check("convert batch for Vortex file " + Quoted(path_), ErrorCode::Type);
+  error.Check("convert batch for Vortex file " + Quoted(target_), ErrorCode::Type);
   vx_array_sink_push(sink_, converted.get(), error.out());
-  error.Check("write Vortex file " + Quoted(path_), ErrorCode::IO);
+  error.CheckFile("write Vortex file", target_);
 }
 
 void FileSink::Close() {
   if (!sink_) throw EngineError(ErrorCode::Internal, "Vortex sink is closed");
   ErrorSlot error;
   vx_array_sink_close(std::exchange(sink_, nullptr), error.out());
-  error.Check("finish Vortex file " + Quoted(path_), ErrorCode::IO);
+  error.CheckFile("finish Vortex file", target_);
 }
 
 void FileSink::Abort() noexcept {

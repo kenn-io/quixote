@@ -1,4 +1,5 @@
 import datetime
+import errno
 import os
 from decimal import Decimal
 from pathlib import Path
@@ -289,6 +290,37 @@ def test_overwrite_rule(session, tmp_path):
     writer, = [op for op in profile.operators if op["name"] == "VortexWrite"]
     assert writer["rows_in"] == writer["rows_out"] == source.num_rows
     assert [field.name for field in session.scan_vortex(path).schema.fields] == ["id"]
+
+
+@requires_vortex
+def test_a_write_that_fails_halfway_names_the_file(session, tmp_path):
+    import resource
+
+    path = tmp_path / "large.vortex"
+    query = session.sql("SELECT range * 7919 % 100003 AS a FROM range(1000000)")
+    old = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10_000, old[1]))
+    try:
+        with pytest.raises(OSError, match="Vortex file") as error:
+            query.sink_vortex(path)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, old)
+    # Vortex does not say which number the system gave.
+    assert (error.value.errno, error.value.filename) == (errno.EIO, str(path)) and "/fd/" not in str(error.value)
+    assert os.listdir(tmp_path) == []
+
+
+@requires_vortex
+def test_reading_names_the_file(session, tmp_path):
+    (tmp_path / "forbidden.vortex").touch(mode=0)
+    for name in ["missing.vortex"] + ["forbidden.vortex"] * (os.geteuid() != 0):
+        path = str(tmp_path / name)
+        with pytest.raises(OSError) as expected:
+            open(path, "rb")
+        for read in (lambda: session.scan_vortex(path), lambda: session.sql(f"SELECT * FROM read_vortex('{path}')")):
+            with pytest.raises(type(expected.value)) as error:
+                read()
+            assert str(error.value) == str(expected.value) and error.value.filename == path
 
 
 @requires_vortex

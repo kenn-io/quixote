@@ -149,9 +149,9 @@ def test_a_folder_that_cannot_be_listed_is_named(session, folder):
         (folder / "folder").chmod(0o755)
 
 
-def writers(session, path, overwrite):
-    query = session.sql("SELECT 1 AS a")
-    copy = f"COPY (SELECT 1 AS a) TO '{path}' (FORMAT PARQUET, OVERWRITE {overwrite})"
+def writers(session, path, overwrite, rows="SELECT 1 AS a"):
+    query = session.sql(rows)
+    copy = f"COPY ({rows}) TO '{path}' (FORMAT PARQUET, OVERWRITE {overwrite})"
     return lambda: query.sink_parquet(path, overwrite=overwrite), lambda: session.execute(copy)
 
 
@@ -182,6 +182,22 @@ def test_writing_names_the_file_in_a_forbidden_folder(session, folder):
             assert_same_error(error_of(write), error_of(lambda: open(path, "wb")))
     finally:
         (folder / "folder").chmod(0o755)
+
+
+@pytest.mark.skipif(WINDOWS, reason="Windows has no limit for the size of a file")
+def test_a_write_that_fails_halfway_names_the_file(session, folder):
+    import resource
+
+    path = str(folder / "x.parquet")
+    old = resource.getrlimit(resource.RLIMIT_FSIZE)
+    for write in writers(session, path, True, "SELECT range * range * 7919 % 1000003 AS a FROM range(100000)"):
+        resource.setrlimit(resource.RLIMIT_FSIZE, (10_000, old[1]))
+        try:
+            error = error_of(write)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, old)
+        assert (error.errno, error.filename) == (errno.EFBIG, path)
+    assert sorted(os.listdir(folder)) == ["folder", "ok.parquet"]
 
 
 def test_a_statement_that_fills_a_table_names_the_file(session, folder):
