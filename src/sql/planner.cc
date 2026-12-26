@@ -1731,6 +1731,14 @@ void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
   Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes its arguments by position only", ErrorCode::NotImplemented);
 }
 
+// Filters `rel` by a condition without subqueries. A semi join can have settled all of the written one, and then TRUE is
+// left. A filter for that would copy each row.
+void KeepRowsWhere(PlannerState& st, Relation& rel, const ExprAst& condition) {
+  if (condition.kind == ExprKind::Boolean && condition.flag) return;
+  auto bound = CoerceTo(st, BindExpr(st, condition, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, condition.pos);
+  rel.query = rel.query.Filter(std::move(bound.expr));
+}
+
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
   detail::CheckStack(ref.nesting);
   switch (ref.kind) {
@@ -1785,8 +1793,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
         Relation rel = PlanInnerRegion(st, std::move(leaves), std::move(preds), leftover);
         for (const auto& p : leftover) {
           ExprAst rw = DecorrelatePredicate(st, rel, p, true);
-          auto pb = CoerceTo(st, BindExpr(st, rw, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
-          rel.query = rel.query.Filter(std::move(pb.expr));
+          KeepRowsWhere(st, rel, rw);
         }
         return rel;
       }
@@ -1815,8 +1822,7 @@ void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds)
   std::stable_partition(preds.begin(), preds.end(), [](const ExprAst& p) { return !ContainsSubquery(p); });
   for (const auto& p : preds) {
     ExprAst rw = DecorrelatePredicate(st, rel, p, true);
-    auto pb = CoerceTo(st, BindExpr(st, rw, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
-    rel.query = rel.query.Filter(std::move(pb.expr));
+    KeepRowsWhere(st, rel, rw);
   }
 }
 
