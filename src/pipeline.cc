@@ -5890,9 +5890,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     joined->may_stop = stops;
     // These need all probe rows before their first result.
     left->may_stop = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti ? 0 : stops;
-    // Among rows with the same time, the order decides which one an as-of join takes.
-    right->ordered_output = ordered || join->asof || KeepsBuildOrder(*join);
-    right->accepts_gathered = !right->ordered_output;
+    // Among rows with the same time, the order decides which one an as-of join takes. It keeps all of them until
+    // it has the last, so a scan can hand over its batches as they come: they carry their place in the source.
+    const auto& rows = *join->right.plan;
+    const bool placed = join->asof && join->right.input->scan && !rows.upstream && !rows.aggregate && !rows.ExtendsRows() &&
+                        !rows.single_row && !rows.row_limit && rows.order.empty() && rows.distinct == BoundPlan::Distinct::None;
+    right->ordered_output = !placed && (ordered || join->asof || KeepsBuildOrder(*join));
+    right->accepts_gathered = !right->ordered_output && !placed;
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
