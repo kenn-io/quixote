@@ -142,6 +142,13 @@ def test_short_texts_need_little_memory():
         assert session.sql("SELECT max(length(x::VARCHAR)) AS n FROM t").to_arrow(memory_limit="40 KiB")["n"].to_pylist() == [5]
 
 
+def test_nulls_need_no_storage_for_texts():
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"x": pa.array([None] * 300, pa.int64()), "d": pa.array([None] * 300, pa.date32())}))
+        for column in "xd":
+            assert session.sql(f"SELECT count({column}::VARCHAR) AS n FROM t").to_arrow(memory_limit="10 KiB")["n"].to_pylist() == [0]
+
+
 def test_a_long_time_format_fits_a_tight_limit():
     """The fields leave no text, so the room for them must not count for all rows at once."""
     table = pa.table({"d": pa.array(range(1000), pa.int32()).cast(pa.date32())})
