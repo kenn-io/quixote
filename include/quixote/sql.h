@@ -95,6 +95,13 @@ struct WriteTarget {
   std::function<std::shared_ptr<TableWriter>(const WriteRequest& request)> open;
 };
 
+// What CREATE TABLE asks for.
+struct CreateTableRequest {
+  // A column is not nullable if the statement says NOT NULL. Those of CREATE TABLE AS can always hold nulls.
+  Schema schema;
+  bool or_replace = false;
+};
+
 // EXPERIMENTAL: this can still change. What a catalog gives to one statement, so that all tables of the statement
 // are from one moment. All calls come on the thread that plans or runs the statement, without a lock of Quixote. One
 // can come inside another: if an answer needs SQL, such as that of a view, the tables in it are looked up here before
@@ -105,26 +112,38 @@ struct WriteTarget {
 // Only if the statement writes to this catalog does the object live until Commit() or Rollback() has returned.
 // Rows are read earlier only if you run SQL to find an answer, and do not just plan it. The statement can read the
 // same tables again. So give it some that can be opened several times, such as those of Session::FromSource(schema, open).
+//
+// Reading sees the catalog as it was at BeginStatement(): ResolveTable() and ResolveTableAt() leave out what the statement
+// writes. Writing sees what this object has staged: for CREATE TABLE AS, ResolveWriteTarget() gets the name for which
+// CreateTable() has just staged a table.
+// As soon as ResolveWriteTarget() has returned a table, or CreateTable() or DropTable() true, exactly one call of Commit()
+// or Rollback() follows. A function that throws or has another answer has staged nothing.
 class QUIXOTE_EXPORT CatalogTransaction {
  public:
   virtual ~CatalogTransaction() = default;
-  // As Catalog::ResolveTable. If the statement also writes to the table, it reads it as it was before.
+  // As Catalog::ResolveTable.
   virtual std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) = 0;
   // The table as it was at `version`. If it is gone or never was, say so with an exception. Unless this is
   // overridden, a statement that asks for a version fails.
   virtual std::optional<Query> ResolveTableAt(const BindContext& context, const TableName& name,
                                               const TableVersion& version);
   // The table that the statement writes to, or nothing if there is no such table. For one that takes no rows, throw an
-  // exception that says so. If this returns a table, exactly one call of Commit() or Rollback() follows, also if the
-  // statement is only planned. If it throws or returns nothing, neither does. Unless this is overridden, the statement
-  // fails.
+  // exception that says so. Also called if the statement is only planned. Unless this is overridden, the statement fails.
   virtual std::optional<WriteTarget> ResolveWriteTarget(const BindContext& context, const TableName& name, WriteKind kind);
-  // Makes the staged rows visible, all or none. What this does is the outcome of the statement, even if somebody
+  // Stages a new table without rows. Returns false if there is one by this name and `request` does not replace it.
+  // Quixote then says so, or does nothing for IF NOT EXISTS. If something else has the name, such as a view, throw.
+  // Only called if the statement runs, as DropTable(). Unless this is overridden, CREATE TABLE is an error.
+  virtual bool CreateTable(const BindContext& context, const TableName& name, const CreateTableRequest& request);
+  // Stages that the table goes away. Returns false if there is none, which is no error for IF EXISTS.
+  virtual bool DropTable(const BindContext& context, const TableName& name);
+  // Makes all that is staged visible, or nothing. What this does is the outcome of the statement, even if somebody
   // cancels it meanwhile: it succeeds if this returns, and if this throws, its caller gets that exception. Nothing is
   // called after that, not even Rollback(). So an implementation that knows that it has not committed cleans up
-  // itself. `cancel` is for one that waits and can still give up. Unless this is overridden, it throws.
+  // itself. If somebody else has created the table since CreateTable(), or dropped it since DropTable(), this is the
+  // place to throw, also if the statement says IF NOT EXISTS or IF EXISTS. `cancel` is for one that waits and can still
+  // give up. Unless this is overridden, it throws.
   virtual void Commit(const CancelToken& cancel);
-  // Drops the staged rows, after TableWriter::Abandon() if there is a writer whose Finish() was not called.
+  // Drops all that is staged, after TableWriter::Abandon() if there is a writer whose Finish() was not called.
   virtual void Rollback() noexcept;
 };
 

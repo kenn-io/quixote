@@ -270,8 +270,9 @@ The program prints `lookup: eu.orders` and `total=55`.
 - **Views.** A temporary view looks its tables up again each time it is read. A
   persistent view cannot use the catalog.
 - **Writes.** Such a catalog is read-only, but a class of your own can
-  [let `INSERT` write to it](#let-insert-write-to-your-catalog). `CREATE TABLE ... AS SELECT`
-  and `INSERT` can copy from a catalog into tables of the session.
+  [let `INSERT` write to it](#let-insert-write-to-your-catalog) and
+  [create and drop tables](#let-create-table-and-drop-table-change-your-catalog).
+  `CREATE TABLE ... AS SELECT` and `INSERT` can copy from a catalog into tables of the session.
 - **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
   session drop the function. Queries that are already planned keep working.
   `Session::Close()` drops it too. It also cancels the statements and queries of the
@@ -383,8 +384,39 @@ The program prints `copied=2` and `refused, orders=4`.
   `ResolveTable` with the table as it was at `BeginStatement`, without the new rows.
 - **Cancelling.** `WriteRequest::cancel` also says that the query has failed. An `Insert` that
   waits should then return or throw.
-- **What is missing.** `RETURNING`, `UPDATE`, `DELETE`, `MERGE` and `CREATE TABLE` do not work with
-  your tables yet.
+- **What is missing.** `RETURNING`, `UPDATE`, `DELETE` and `MERGE` do not work with your tables yet.
+
+### Let `CREATE TABLE` and `DROP TABLE` change your catalog
+
+This feature is experimental and can still change.
+
+Override `CreateTable` and `DropTable` in the same class. Like the writer, they only stage, and
+`Commit` makes the change visible.
+
+```cpp
+--8<-- "examples/cpp/catalog_create.cc"
+```
+
+The program prints `large=2` and `orders are gone`.
+
+- **There already, or not there.** Return false, and stage nothing. Quixote then reports the
+  error, or does nothing if the statement says `IF NOT EXISTS` or `IF EXISTS`. If something
+  else has the name, such as a view, throw an exception.
+- **`CREATE TABLE AS`** creates and fills the table in one transaction, so a failure leaves
+  nothing. Quixote calls `CreateTable` with the columns of the query, which can all hold
+  nulls, and then `ResolveWriteTarget` for the new table, which has to find what is staged. Its
+  `schema` may differ: the rows are cast to your types, and the columns go by name.
+- **Reading and writing in one statement.** `ResolveTable` answers with the tables as they were
+  at `BeginStatement`, and `ResolveWriteTarget` with what is staged. So `CREATE OR REPLACE TABLE
+  t AS SELECT ... FROM t` reads the old table.
+- **If somebody else is faster.** Another program can create or drop the table between your
+  answer and `Commit`. Then throw in `Commit`. The caller gets this error also with `IF NOT
+  EXISTS` or `IF EXISTS`, and can run the statement again.
+- **When they are called.** Only when the statement runs. `CREATE TABLE IF NOT EXISTS ... AS`
+  plans its query before it asks you, so a mistake in the query is an error even if the table
+  exists.
+- **Names.** A name with three parts never means a table of the session. `CREATE TEMP TABLE`
+  cannot use your catalog, and views, schemas and `ALTER TABLE` cannot either.
 
 ### Keep a transaction open over several statements
 
