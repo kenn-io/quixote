@@ -767,23 +767,27 @@ bool ReadsInput(const QueryData& query, const Input& input) { return Readers(inp
 
 size_t HostReads(const QueryData& query, size_t most) {
   size_t reads = 0;
-  bool stops = false;
   std::unordered_set<const QueryData*> seen, counted;
-  const auto visit = [&](auto& self, const QueryData& node, const Input* above) -> void {
-    CheckStack();
+  // Each with the input of the node above it. Not a recursion: this also runs for plans of any depth without such files.
+  std::vector<std::pair<const QueryData*, const Input*>> left{{&query, nullptr}};
+  while (!left.empty()) {
+    const auto [node, above] = left.back();
+    left.pop_back();
     // Several nodes can stand for the steps of one scan. The last of them has all conditions on it.
-    if (node.input->scan && node.input.get() != above && reads < most && counted.insert(&node).second) {
-      const auto* bottom = node.plan.get();
+    if (node->input->scan && node->input.get() != above && reads < most && counted.insert(node).second) {
+      const auto* bottom = node->plan.get();
       while (bottom->upstream) bottom = bottom->upstream.get();
-      reads += node.input->scan->HostGroups(bottom->predicates, most - reads);
+      reads += node->input->scan->HostGroups(bottom->predicates, most - reads);
     }
-    if (stops || !seen.insert(&node).second) return;
-    if ((stops = StopsItsInput(node))) return;
-    ForEachInput(node, [&](const QueryData& input) { self(self, input, node.input.get()); });
-    if (node.IsRecursion()) self(self, *node.input->iterate->step, nullptr);
-  };
-  visit(visit, query, nullptr);
-  return stops ? 0 : reads;
+    if (!seen.insert(node).second) continue;
+    if (StopsItsInput(*node)) return 0;
+    // LIMIT 0 can also be on a step below the last one, and then nothing below it runs.
+    for (const auto* step = node->plan.get(); step; step = step->upstream.get())
+      if (step->row_limit && !*step->row_limit) return 0;
+    ForEachInput(*node, [&](const QueryData& input) { left.emplace_back(&input, node->input.get()); });
+    if (node->IsRecursion()) left.emplace_back(node->input->iterate->step.get(), nullptr);
+  }
+  return reads;
 }
 
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,

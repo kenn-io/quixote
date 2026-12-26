@@ -5,19 +5,23 @@
 #include "parquet/file.h"
 #include "query.h"
 #include "quixote/parquet.h"
+#include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,16 +35,17 @@ constexpr uint64_t kLimit = 4 << 20;
 // Four contexts of one query that take their turns on one thread. `step` says what the context does now.
 struct Reader {
   Reader(std::shared_ptr<parquet_scan::File> file, uint64_t end_row,
-         const std::function<InvokeResult(Reader&, QueryState&, size_t)>& step, size_t usual = 4)
-      : runtime(MakeTestRuntime({1, 1, 2 * kLimit})), session(runtime, kLimit),
-        plan(parquet_scan::MakeScan(std::move(file), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kGroupRows)) {
+         const std::function<InvokeResult(Reader&, QueryState&, size_t)>& step, size_t usual = 4, uint64_t limit = kLimit,
+         uint32_t range_rows = kGroupRows)
+      : runtime(MakeTestRuntime({1, 1, 2 * limit})), session(runtime, limit),
+        plan(parquet_scan::MakeScan(std::move(file), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, range_rows)) {
     RuntimeAccess::Start(RuntimeAccess::Bind(session), [&](QueryState& query, size_t index) {
       if (!scan) {
         scan = plan->Open(query.budget(), {.outputs = {0}, .end_row = end_row}, 4, {});
         scan->SetOwner(owner);
       }
       return step(*this, query, index);
-    }, kLimit, {}, 4, {}, false, {}, usual)->Wait();
+    }, limit, {}, 4, {}, false, {}, usual)->Wait();
   }
   ScanResult Next(QueryState& query, size_t index) {
     ScanWork work;
@@ -122,28 +127,31 @@ void RoomCountsAtTheNextBatch(const std::string& path) {
   CHECK(reader.rows == kGroups * kGroupRows && went_on);
 }
 
+// A file of the application.
+struct InMemory : RandomAccessFile {
+  explicit InMemory(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(file), {});
+  }
+  uint64_t size() const override { return bytes.size(); }
+  size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken&) override {
+    std::memcpy(to.data(), bytes.data() + offset, to.size());
+    return to.size();
+  }
+  std::string bytes;
+};
+// Every request counts as a long one, or none does, whatever the clock says.
+struct LongWait {
+  std::atomic<int64_t>& limit = parquet_scan::HostReadAhead().long_wait;
+  const int64_t before = limit.exchange(0);
+  ~LongWait() { limit = before; }
+};
+
 // The application reads this file. The query has one thread, so the contexts behind the first are only worth it while
 // requests take long. Here one of these reads, and the others wait for room. Then requests get fast. It ends its part and
 // has to let another one go on, although there is no more room than before.
 void OneThatIsTooManyGivesWay(const std::string& path) {
-  struct InMemory final : RandomAccessFile {
-    explicit InMemory(const std::string& path) {
-      std::ifstream file(path, std::ios::binary);
-      bytes.assign(std::istreambuf_iterator<char>(file), {});
-    }
-    uint64_t size() const override { return bytes.size(); }
-    size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken&) override {
-      std::memcpy(to.data(), bytes.data() + offset, to.size());
-      return to.size();
-    }
-    std::string bytes;
-  };
-  // Every request counts as a long one, or none does, whatever the clock says.
-  struct LongWait {
-    std::atomic<int64_t>& limit = parquet_scan::HostReadAhead().long_wait;
-    const int64_t before = limit.exchange(0);
-    ~LongWait() { limit = before; }
-  } wait;
+  LongWait wait;
   constexpr size_t kExtra = 2;
   bool gave_way = false;
   Reader reader(std::make_shared<parquet_scan::HostFile>(std::make_shared<InMemory>(path), CancelToken{}), UINT64_MAX,
@@ -166,6 +174,60 @@ void OneThatIsTooManyGivesWay(const std::string& path) {
     return InvokeResult::Waiting;
   }, 1);
   CHECK(gave_way && reader.rows == kGroups * kGroupRows);
+}
+
+// What all contexts read ahead takes at most a quarter of the memory. Here three of them ask while requests take long.
+// Then requests get fast, and one more asks when only one may read from then on. The first three still count.
+void WindowsShareAQuarter(const std::string& path, uint64_t rows) {
+  constexpr uint64_t kMemory = 32 << 20;
+  struct Held final : InMemory {
+    using InMemory::InMemory;
+    size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken& cancel) override {
+      if (planned) {
+        asked += to.size();
+        ++calls;
+        go.wait();
+      }
+      return InMemory::ReadAt(offset, to, cancel);
+    }
+    std::atomic<bool> planned{false};
+    std::atomic<int> calls{0};
+    std::atomic<uint64_t> asked{0};
+    std::latch go{1};
+  };
+  LongWait wait;
+  const auto file = std::make_shared<Held>(path);
+  std::array<bool, 4> begun{};
+  uint64_t at_once = 0;
+  Reader reader(std::make_shared<parquet_scan::HostFile>(file, CancelToken{}), UINT64_MAX,
+                [&](Reader& self, QueryState& query, size_t index) {
+    if (self.scan->IsReading(index) || self.scan->HasToRest(query, index)) return InvokeResult::Waiting;
+    const auto others = std::count(begun.begin() + 1, begun.end(), true);
+    if (!index && others < 3) return InvokeResult::Waiting;
+    file->planned = true;
+    const bool first = !std::exchange(begun[index], true);
+    ScanWork work;
+    const auto result = self.scan->Next(query, index, 8'000, work);
+    if (result.status == ScanStatus::Ready) self.rows += result.rows;
+    if (first) {
+      // A query ends only after its reads. So a failure must not leave them waiting.
+      if (result.status != ScanStatus::Waiting || !self.scan->IsReading(index)) file->go.count_down();
+      CHECK(result.status == ScanStatus::Waiting && self.scan->IsReading(index));
+      if (index && others == 2) {
+        wait.limit = INT64_MAX;
+        query.Wake();
+      }
+      if (!index) {
+        while (file->calls < 4) std::this_thread::yield();
+        at_once = file->asked;
+        file->go.count_down();
+      }
+    }
+    if (result.status == ScanStatus::Finished) return Finish(self);
+    return result.status == ScanStatus::Waiting ? InvokeResult::Waiting : InvokeResult::Ready;
+  }, 1, kMemory, UINT32_MAX);  // Each row group is one part.
+  CHECK(at_once > kMemory / 8 && at_once <= kMemory / 4);
+  CHECK(reader.rows == rows);
 }
 
 // A context without a part to read has no state of a reader either.
@@ -206,5 +268,11 @@ int main() {
   OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows);
   RoomCountsAtTheNextBatch(path);
   OneThatIsTooManyGivesWay(path);
+  // Numbers that need all of their 64 bits. So each row group has about an eighth of the memory in that test.
+  constexpr uint64_t kLargeRows = 4 * 500'000;
+  const auto large = (dir / "large.parquet").string();
+  WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT CAST(sin(i) * 9e18 AS BIGINT) AS x FROM range(" + std::to_string(kLargeRows) + ") t(i)"),
+               large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
+  WindowsShareAQuarter(large, kLargeRows);
   NoReadersWithoutAPart(path);
 }

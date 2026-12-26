@@ -1056,7 +1056,7 @@ class Plan final : public ScanPlan {
     size_t found = 0;
     for (size_t g = 0; g < metadata.groups.size() && found < most; ++g) {
       const auto& group = metadata.groups[g];
-      found += group.rows && IsHostFile(file ? file.get() : bound->parts[group.file_index]->file.get()) &&
+      found += VisibleRows(group) && IsHostFile(file ? file.get() : bound->parts[group.file_index]->file.get()) &&
                (predicates.empty() || MayMatch(Layout(group), group, columns, predicates));
     }
     return found;
@@ -3713,7 +3713,9 @@ int64_t State::WindowBytes(const Context& context) const {
   constexpr int64_t kLeast = 256 << 10;
   const auto& state = *budget_->state();
   std::lock_guard lock(state.ledger->mutex);
-  const int64_t share = (state.reservation - state.used) / allowed_.load(std::memory_order_relaxed) / 4;
+  // Fewer can be allowed now than still read what they have begun.
+  const auto readers = std::max<size_t>(allowed_.load(std::memory_order_relaxed), readers_.load(std::memory_order_relaxed));
+  const int64_t share = (state.reservation - state.used) / readers / 4;
   const auto bytes = std::min(share, HostReadAhead().window.load()) - static_cast<int64_t>(context.windows->bytes());
   return bytes < kLeast ? 0 : bytes;
 }

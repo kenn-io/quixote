@@ -1211,7 +1211,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         slot = ordered_.FreeSlot(index, filtered_ ? locals_.size() * RowsHeldBack() : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
         bool full = !ahead_ && ordered_.full(output_->Unread() + in_flight);
+        // A caller may want only the first rows. While contexts still rest for it, there are no more batches than others.
+        // But the rows whose turn comes next always go on, because all others wait for them.
+        if (!ahead_ && scan_ && (output_->may_stop & OutputState::kCaller) && query.WantedContexts() < locals_.size()) {
+          const auto next = scan_->NextOrdinal(index);
+          full = full || (next && *next != ordered_.next() && *next != ScanState::no_more_rows &&
+                          ordered_.count() + output_->Unread() + in_flight >= query.WantedContexts());
+        }
         if (ahead_ && scan_) {
+          if (!std::exchange(ahead_->begun, true) && (output_->may_stop & OutputState::kCaller) && query.UsualContexts() == 1 &&
+              locals_.size() > 1) {
+            // Without files that the application reads, this scan would have one context, which reads nothing ahead.
+            ahead_->rows = 1;
+            output_->max_buffered = 1;
+          }
           const auto next = scan_->NextOrdinal(index);
           // This context has read its last rows, or the consumer stops before it gets to the next ones.
           const bool rests = locals_[index].finished ||
@@ -2811,6 +2824,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t wanted = UINT64_MAX;
     // The rows and the size of the batches so far.
     uint64_t seen_rows = 0, seen_bytes = 0;
+    bool begun = false;
   };
 
   // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
@@ -2874,7 +2888,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     const auto fits = std::min(static_cast<double>(ahead.max_bytes) / std::max<uint64_t>(1, ahead.seen_bytes) *
                                ahead.seen_rows, static_cast<double>(ahead.max_rows));
-    ahead.rows = std::max(ahead.rows, std::min(2 * ahead.rows, static_cast<uint64_t>(fits)));
+    const auto more = std::max(2 * ahead.rows, ReadAheadSettings().first_rows.load(std::memory_order_relaxed));
+    ahead.rows = std::max(ahead.rows, std::min(more, static_cast<uint64_t>(fits)));
     return bytes;
   }
 

@@ -1037,11 +1037,12 @@ void MoreReadsThanThreads() {
   // Only row groups of such files count, and only those that the statistics leave.
   const auto reads = [&](const Query& query) { return detail::HostReads(detail::QueryAccess::Data(query), 32); };
   session.RegisterQuery("two", ScanParquet(session, {{.file = files[0].file}, {.file = files[1].file}, InMemory(FilesOfOneGroup()[0])}));
+  session.RegisterQuery("hidden", ScanParquet(session, std::vector<ParquetFile>{{.file = files[0].file, .hidden = {{0, 3000}}}}));
   session.RegisterQuery("memory", ScanParquet(session, std::vector<ParquetFile>(50, InMemory(FilesOfOneGroup()[0]))));
   for (const auto& [sql, count] : std::initializer_list<std::pair<const char*, size_t>>{
            {"SELECT id FROM t", 32}, {"SELECT id FROM t ORDER BY k LIMIT 3", 32}, {"SELECT id FROM t WHERE id < 0", 0},
            {"SELECT id FROM two", 2}, {"SELECT id FROM two WHERE id < 3000", 1}, {"SELECT sum(id) FROM two WHERE id >= 3000 AND k > 5", 1},
-           {"SELECT id FROM memory", 0}, {"SELECT count(*) FROM memory JOIN two ON memory.id = two.id", 2},
+           {"SELECT id FROM memory", 0}, {"SELECT id FROM hidden", 0}, {"SELECT id FROM two ORDER BY [id], id LIMIT 0", 0}, {"SELECT count(*) FROM memory JOIN two ON memory.id = two.id", 2},
            {"SELECT id FROM two UNION ALL SELECT id FROM t WHERE id < 3000", 22},
            {"SELECT id FROM two WHERE id < 3000 UNION ALL SELECT id FROM two", 3}, {"SELECT id FROM two UNION ALL SELECT id FROM two WHERE id < 0", 2},
            {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT id FROM two JOIN r ON id = n + 1500) SELECT n FROM r", 2},
@@ -1182,6 +1183,65 @@ void AStreamBeginsWithFewRequests() {
 
 // A filter leaves so few rows of each page that a context holds them back, to combine them with the next ones. When it
 // rests, no next ones come. The caller has to get all rows of the files that are read, although two requests still wait.
+// Without files of the application, a query of one thread or over a small table has one context. Such a stream reads
+// nothing that its caller may not want, however small the files are and however many contexts could wait for them.
+void AStreamOfOneContextReadsNothingAhead() {
+  const Long all(true);
+  // With less memory for each context, a scan has no window to read ahead in.
+  for (const auto limit : {2048 * MiB, 512 * MiB}) {
+    Stops stops;
+    const auto runtime = Watched::Make({1, 1, 2 * limit});
+    Session session(runtime, limit);
+    const auto scan = stops.Scan(session, 40).Select({Col("id")});
+    const auto asked = [&](const ExecutionOptions& options) {
+      stops.asked = 0;
+      auto stream = scan.Stream(options);
+      CHECK(stops.AtRest() == 0);
+      return std::exchange(stops.asked, 0);
+    };
+    const auto one = asked({.max_contexts = 1});
+    CHECK(one <= 2 && asked({}) == one);
+    // More of them read as soon as the caller has taken some batches and waits for the next.
+    stops.passes = 8;
+    auto stream = scan.Stream();
+    const LetsGo at_the_end{stops};
+    uint64_t rows = 0;
+    for (int i = 0; i < 8; ++i) rows += stream.Next()->num_rows();
+    CHECK(stops.AtRest() > 4);
+    stops.LetPass(INT_MAX);
+    while (const auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == 40 * 3000);
+  }
+}
+
+// The first file answers last. Until then, those behind it get as far as they may. Its rows go on all the same, because
+// the others wait for them.
+void TheFirstRowsComeLast() {
+  const Long all(true);
+  const auto runtime = Watched::Make({2, 1, 1024 * MiB});
+  Session session(runtime, 512 * MiB);
+  std::latch go(1);
+  std::atomic<bool> planned{false};
+  std::atomic<int> waiting{0};
+  std::vector<ParquetFile> files;
+  for (int i = 0; i < 20; ++i)
+    files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[i % 2], [&, i](const CancelToken&) {
+      if (i || !planned) return;
+      ++waiting;
+      go.wait();
+      --waiting;
+    })});
+  session.RegisterQuery("t", ScanParquet(session, files));
+  planned = true;
+  auto stream = session.Sql("SELECT id FROM t WHERE k < 5").Stream();
+  Watched::Rest([&] { return waiting.load(); });
+  CHECK(waiting == 1);
+  go.count_down();
+  uint64_t rows = 0;
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == 20 * 15);
+}
+
 void RowsOfAContextThatRestsGoOn() {
   Long are(true);
   Stops stops;
@@ -1308,6 +1368,8 @@ int main(int count, char** names) {
       {"one long request", OneLongRequestDoesNotCount},
       {"requests decide", RequestsDecideHowManyWait},
       {"few requests for a stream", AStreamBeginsWithFewRequests},
+      {"a stream of one context", AStreamOfOneContextReadsNothingAhead},
+      {"the first rows come last", TheFirstRowsComeLast},
       {"rows of a context that rests", RowsOfAContextThatRestsGoOn},
       {"many requests for a stream", AStreamThatNeedsAllRowsBeginsWithMany},
       {"rest and finish", ThoseThatRestFinishWithoutARequest},
