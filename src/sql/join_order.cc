@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -150,7 +151,7 @@ std::optional<ResolvedLeafCol> ResolveUniqueLeafColumn(const ExprAst& ast,
 struct EquivMember {
   size_t leaf = 0;
   size_t col_idx = 0;
-  std::optional<double> ndv;
+  ColumnDomain domain;
 };
 
 struct LookupFilter {
@@ -165,15 +166,72 @@ struct EquivClass {
   uint32_t leaf_mask = 0;            // valid when leaves.size() <= 32
   Position pos{};
   std::optional<LookupFilter> lookup;
+  size_t group = 0;  // Of KeyGroups.
+
+  template <typename InSide>
+  bool HasMember(const InSide& in_side) const {
+    return std::ranges::any_of(members, in_side, &EquivMember::leaf);
+  }
+};
+
+// Which columns all joins together set equal, also if their types differ. A join leaves only the values that all of
+// its columns in a group share.
+struct KeyGroups {
+  std::vector<std::vector<EquivMember>> groups;
+  std::map<std::pair<size_t, size_t>, size_t> of;  // The group of a column of a leaf.
+  size_t Add(const EquivMember& column) {
+    const auto [at, added] = of.try_emplace({column.leaf, column.col_idx}, groups.size());
+    if (added) groups.push_back({column});
+    return at->second;
+  }
+  void Equal(const EquivMember& a, const EquivMember& b) {
+    const size_t to = Add(a), from = Add(b);
+    if (to == from) return;
+    for (const auto& column : groups[from]) {
+      of[{column.leaf, column.col_idx}] = to;
+      groups[to].push_back(column);
+    }
+    groups[from].clear();
+  }
+  // The domain of the key in a join of the leaves on one side, if it has one there.
+  template <typename InSide>
+  std::optional<ColumnDomain> DomainIn(size_t group, const InSide& in_side) const {
+    std::optional<ColumnDomain> found;
+    for (const auto& column : groups[group])
+      if (in_side(column.leaf)) found = found ? SharedDomain(*found, column.domain) : column.domain;
+    return found;
+  }
+};
+
+// The domains of a group in the joins of all sets of the leaves that have it.
+struct KeyDomains {
+  std::vector<uint32_t> leaves;  // Their bits in a mask.
+  std::vector<ColumnDomain> sets{{}};  // Bit i stands for leaves[i]. The empty set has none.
+  void Add(uint32_t leaf, const ColumnDomain& domain) {
+    leaves.push_back(leaf);
+    const size_t before = sets.size();
+    sets.push_back(domain);
+    for (size_t set = 1; set < before; ++set) sets.push_back(SharedDomain(sets[set], domain));
+  }
+  const ColumnDomain& In(uint32_t mask) const {
+    size_t set = mask >> leaves.front() & (sets.size() - 1);
+    if (leaves.back() - leaves.front() >= leaves.size()) {  // There are others between them.
+      set = 0;
+      for (size_t i = 0; i < leaves.size(); ++i) set |= size_t{mask >> leaves[i] & 1} << i;
+    }
+    return sets[set];
+  }
 };
 
 struct DirectEq {
   size_t pred_idx = 0;
   uint32_t lhs_mask = 0;
   uint32_t rhs_mask = 0;
-  std::optional<ResolvedLeafCol> lhs, rhs;  // Where a side is a plain column.
-  std::optional<double> lhs_ndv;
-  std::optional<double> rhs_ndv;
+  std::optional<ResolvedLeafCol> lhs_column, rhs_column;  // Where a side is a plain column.
+  ColumnDomain lhs;
+  ColumnDomain rhs;
+  std::optional<size_t> group;  // Of KeyGroups, if both sides are columns.
+  bool repeated = false;  // The query compares the same columns twice. The second time says nothing about the rows.
 };
 
 struct ResidualInfo {
@@ -181,13 +239,11 @@ struct ResidualInfo {
   uint32_t deps_mask = 0;
 };
 
-struct JoinTreeNode {
+struct JoinTreeNode : RowEstimate {
   bool is_leaf = true;
   size_t leaf_idx = 0;
   int left = -1;   // probe side
   int right = -1;  // build side
-  double rows = 0.0;
-  double base_rows = 0.0;
   double cost = 0.0;
   bool has_parquet_probe = false;
   bool repeatable = false;
@@ -212,6 +268,10 @@ double SafeAdd(double a, double b) {
   if (!std::isfinite(a) || !std::isfinite(b)) return kMaxPlanMetric;
   const double sum = a + b;
   return std::isfinite(sum) ? std::min(kMaxPlanMetric, sum) : kMaxPlanMetric;
+}
+
+RowEstimate CrossJoin(const RowEstimate& a, const RowEstimate& b) {
+  return {SafeMul(a.rows, b.rows), SafeMul(a.base_rows, b.base_rows), a.filtered * b.filtered};
 }
 
 double ComputeJoinStepCost(double probe_rows, bool probe_is_parquet,
@@ -254,9 +314,9 @@ size_t LeafField(const Relation& leaf, size_t col_idx) {
   return field == fields.end() ? SIZE_MAX : field - fields.begin();
 }
 
-std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+ColumnDomain LeafDomain(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
   const auto field = LeafField(leaf, col_idx);
-  return field < stats.col_ndv.size() ? stats.col_ndv[field] : std::nullopt;
+  return field < stats.domains.size() ? stats.domains[field] : ColumnDomain{};
 }
 
 // Preserves original FROM-clause connected left-deep join order when a multi-leaf
@@ -530,7 +590,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         const std::string& other_phys = leaves[leaf_idx].columns[other_col].physical;
         leaves[leaf_idx].query = leaves[leaf_idx].query.Filter(Col(rep_phys).Equal(Col(other_phys)));
       }
-      ec.members.push_back({leaf_idx, rep_col, std::nullopt});
+      ec.members.push_back({leaf_idx, rep_col, {}});
       if (n <= 32) ec.leaf_mask |= (uint32_t{1} << leaf_idx);
     }
     std::sort(ec.members.begin(), ec.members.end(),
@@ -552,8 +612,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();
     for (auto& m : ec.members) {
-      m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
-      const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
+      m.domain = LeafDomain(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
+      const double dom = m.domain.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
       ec_min_domain = std::min(ec_min_domain, dom);
     }
     // For columns without metadata bounds (e.g. in-memory tables), the smallest
@@ -561,7 +621,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     // many-to-many joins like customer.nk = supplier.nk via nation.nk).
     if (std::isfinite(ec_min_domain)) {
       for (auto& m : ec.members) {
-        if (!m.ndv) m.ndv = std::max(1.0, ec_min_domain);
+        if (!m.domain.ndv) m.domain.ndv = std::max(1.0, ec_min_domain);
       }
     }
   }
@@ -597,10 +657,16 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         for (size_t d : pi.lhs_deps) de.lhs_mask |= (uint32_t{1} << d);
         for (size_t d : pi.rhs_deps) de.rhs_mask |= (uint32_t{1} << d);
       }
-      de.lhs = c0;
-      de.rhs = c1;
-      if (c0) de.lhs_ndv = LookupLeafColNdv(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
-      if (c1) de.rhs_ndv = LookupLeafColNdv(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
+      de.lhs_column = c0;
+      de.rhs_column = c1;
+      const auto same = [](const std::optional<ResolvedLeafCol>& a, const std::optional<ResolvedLeafCol>& b) {
+        return a && b && a->leaf == b->leaf && a->col_idx == b->col_idx;
+      };
+      de.repeated = std::ranges::any_of(direct_eqs, [&](const DirectEq& other) {
+        return (same(other.lhs_column, c0) && same(other.rhs_column, c1)) || (same(other.lhs_column, c1) && same(other.rhs_column, c0));
+      });
+      if (c0) de.lhs = LeafDomain(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
+      if (c1) de.rhs = LeafDomain(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
       direct_eqs.push_back(de);
     } else if (!pi.synthetic_key_only) {
       ResidualInfo ri;
@@ -611,6 +677,21 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       residuals.push_back(ri);
     }
   }
+
+  KeyGroups key_groups;
+  for (const auto& ec : equiv_classes)
+    for (const auto& m : ec.members) key_groups.Equal(ec.members.front(), m);
+  for (const auto& de : direct_eqs)
+    if (de.lhs_column && de.rhs_column)
+      key_groups.Equal({de.lhs_column->leaf, de.lhs_column->col_idx, de.lhs}, {de.rhs_column->leaf, de.rhs_column->col_idx, de.rhs});
+  for (auto& group : key_groups.groups) std::ranges::stable_sort(group, {}, &EquivMember::leaf);
+  for (auto& ec : equiv_classes) ec.group = key_groups.of.at({ec.members.front().leaf, ec.members.front().col_idx});
+  for (auto& de : direct_eqs)
+    if (de.lhs_column && de.rhs_column) de.group = key_groups.of.at({de.lhs_column->leaf, de.lhs_column->col_idx});
+  // The domains of an equality between two sets of leaves.
+  const auto domains_of = [&](const DirectEq& de, const auto& in_left, const auto& in_right) {
+    return de.group ? std::pair{*key_groups.DomainIn(*de.group, in_left), *key_groups.DomainIn(*de.group, in_right)} : std::pair{de.lhs, de.rhs};
+  };
 
   // For each set of columns that is unique in a leaf: the leaves that each of its columns is compared with.
   std::vector<std::vector<std::vector<uint32_t>>> lookups(n <= 32 ? n : 0);
@@ -634,8 +715,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         const size_t other = std::countr_zero(others);
         compare(own->col_idx, other, BindExpr(st, value, leaves[other].columns).type);
       };
-      compare_with(de.lhs, de.rhs_mask, sides[1]);
-      compare_with(de.rhs, de.lhs_mask, sides[0]);
+      compare_with(de.lhs_column, de.rhs_mask, sides[1]);
+      compare_with(de.rhs_column, de.lhs_mask, sides[0]);
     }
     for (const auto& columns : leaf_stats[leaf].unique) {
       auto& compared = lookups[leaf].emplace_back();
@@ -658,8 +739,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     JoinTreeNode node;
     node.is_leaf = true;
     node.leaf_idx = leaf_idx;
-    node.rows = leaf_stats[leaf_idx].rows;
-    node.base_rows = leaf_stats[leaf_idx].base_rows;
+    static_cast<RowEstimate&>(node) = leaf_stats[leaf_idx];
     node.cost = 0.0;
     node.has_parquet_probe = leaf_stats[leaf_idx].has_parquet_probe;
     // A streaming limit can disable shared materialization. Only reuse
@@ -746,12 +826,10 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         local_to_global[m] = local_to_global[m ^ lsb] | (uint32_t{1} << comp[bit]);
       }
 
-      struct DpEntry {
+      struct DpEntry : RowEstimate {
         bool valid = false;
         uint32_t left_local = 0;
         uint32_t right_local = 0;
-        double rows = 0.0;
-        double base_rows = 0.0;
         double cost = std::numeric_limits<double>::infinity();
         // Whether each row of a join is known to meet at most one on the other side: in all joins of these leaves,
         // and in all but the last one of the chosen order.
@@ -762,56 +840,28 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       for (size_t li = 0; li < k; ++li) {
         auto& e = dp[uint32_t{1} << li];
         e.valid = true;
-        e.rows = leaf_stats[comp[li]].rows;
-        e.base_rows = leaf_stats[comp[li]].base_rows;
+        static_cast<RowEstimate&>(e) = leaf_stats[comp[li]];
         e.cost = 0.0;
         e.bounded = true;
         e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
       }
 
-      // Nine tables with one common key have 18,000 pairs to look at, so they share this list.
-      std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
-      auto eval_directed = [&](uint32_t probe_l, uint32_t build_l) {
+      // The domain of each shared key in a join of any of these leaves. Nine tables with one common key have 18,000
+      // pairs of such joins to look at, so nothing of this is worked out again for each.
+      std::vector<KeyDomains> domains(key_groups.groups.size());
+      for (size_t g = 0; g < domains.size(); ++g)
+        for (uint32_t l = 0; l < k; ++l)
+          if (const auto domain = key_groups.DomainIn(g, [&](size_t leaf) { return leaf == comp[l]; })) domains[g].Add(l, *domain);
+      std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
+
+      auto consider = [&](uint32_t probe_l, uint32_t build_l, const RowEstimate& out, bool bounded) {
         const auto& P = dp[probe_l];
         const auto& B = dp[build_l];
-        if (!P.valid || !B.valid) return;
-        const uint32_t g1 = local_to_global[probe_l];
-        const uint32_t g2 = local_to_global[build_l];
-        const uint32_t gunion = g1 | g2;
-
-        key_ndvs.clear();
-        for (const auto& ec : equiv_classes) {
-          if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
-            std::optional<double> nl, nr;
-            for (const auto& m : ec.members) {
-              if (!nl && (g1 & (uint32_t{1} << m.leaf))) nl = m.ndv;
-              if (!nr && (g2 & (uint32_t{1} << m.leaf))) nr = m.ndv;
-            }
-            key_ndvs.emplace_back(nl, nr);
-          }
-        }
-        for (const auto& de : direct_eqs) {
-          if ((de.lhs_mask & g1) == de.lhs_mask && (de.rhs_mask & g2) == de.rhs_mask) {
-            key_ndvs.emplace_back(de.lhs_ndv, de.rhs_ndv);
-          } else if ((de.rhs_mask & g1) == de.rhs_mask && (de.lhs_mask & g2) == de.lhs_mask) {
-            key_ndvs.emplace_back(de.rhs_ndv, de.lhs_ndv);
-          }
-        }
-        if (key_ndvs.empty()) return;
-
-        JoinCardEstimate est = EstimateEquiJoinCardinality(P.rows, P.base_rows, B.rows, B.base_rows, key_ndvs);
-        double out_rows = est.rows;
-        for (const auto& ri : residuals) {
-          if ((ri.deps_mask & gunion) == ri.deps_mask &&
-              (ri.deps_mask & g1) != 0 && (ri.deps_mask & g2) != 0) {
-            if (out_rows > 0.0) out_rows = std::max(1.0, out_rows * kResidualSel);
-          }
-        }
-        const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
+        const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out.rows);
         const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
         const bool inputs_bounded = P.bounded && B.bounded;
         auto& dst = dp[probe_l | build_l];
-        dst.bounded = dst.bounded || (inputs_bounded && (meets_one(g1, g2) || meets_one(g2, g1)));
+        dst.bounded = dst.bounded || bounded;
         // The estimate takes each key for unique if nothing is known about it. So orders with equal costs can give
         // any number of rows on the way, unless each step is known to give no more than it reads.
         const bool tie = std::abs(total_cost - dst.cost) <= 1e-9 * total_cost;
@@ -819,12 +869,44 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           dst.valid = true;
           dst.left_local = probe_l;
           dst.right_local = build_l;
-          dst.rows = out_rows;
-          dst.base_rows = est.base_rows;
+          static_cast<RowEstimate&>(dst) = out;
           dst.cost = total_cost;
           dst.inputs_bounded = inputs_bounded;
           dst.has_parquet_probe = P.has_parquet_probe;
         }
+      };
+
+      // Both sides can be the one that the join keeps in memory. The rows are the same.
+      auto emit_pair = [&](uint32_t s1, uint32_t s2) {
+        const auto& P = dp[s1];
+        const auto& B = dp[s2];
+        if (!P.valid || !B.valid) return;
+        const uint32_t g1 = local_to_global[s1];
+        const uint32_t g2 = local_to_global[s2];
+        const uint32_t gunion = g1 | g2;
+
+        keys.clear();
+        for (const auto& ec : equiv_classes)
+          if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) keys.emplace_back(domains[ec.group].In(s1), domains[ec.group].In(s2));
+        for (const auto& de : direct_eqs) {
+          if (de.repeated) continue;
+          const bool forward = (de.lhs_mask & g1) == de.lhs_mask && (de.rhs_mask & g2) == de.rhs_mask;
+          if (!forward && ((de.rhs_mask & g1) != de.rhs_mask || (de.lhs_mask & g2) != de.lhs_mask)) continue;
+          if (de.group) keys.emplace_back(domains[*de.group].In(s1), domains[*de.group].In(s2));
+          else keys.emplace_back(forward ? de.lhs : de.rhs, forward ? de.rhs : de.lhs);
+        }
+        if (keys.empty()) return;
+
+        RowEstimate est = EstimateEquiJoinCardinality(P, B, keys);
+        for (const auto& ri : residuals) {
+          if ((ri.deps_mask & gunion) == ri.deps_mask &&
+              (ri.deps_mask & g1) != 0 && (ri.deps_mask & g2) != 0) {
+            if (est.rows > 0.0) est.Filter(std::max(1.0, est.rows * kResidualSel));
+          }
+        }
+        const bool bounded = P.bounded && B.bounded && (meets_one(g1, g2) || meets_one(g2, g1));
+        consider(s1, s2, est, bounded);
+        consider(s2, s1, est, bounded);
       };
 
       auto neighborhood = [&](uint32_t S, uint32_t X) -> uint32_t {
@@ -836,11 +918,6 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           nb |= local_adj[u];
         }
         return nb & ~(S | X);
-      };
-
-      auto emit_pair = [&](uint32_t s1, uint32_t s2) {
-        eval_directed(s1, s2);
-        eval_directed(s2, s1);
       };
 
       // DPccp EnumerateCmpRec (Moerkotte & Neumann 2006) with Carry-Ripple ascending subset order.
@@ -901,8 +978,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         node.is_leaf = false;
         node.left = lid;
         node.right = rid;
-        node.rows = e.rows;
-        node.base_rows = e.base_rows;
+        static_cast<RowEstimate&>(node) = e;
         node.cost = e.cost;
         node.has_parquet_probe = e.has_parquet_probe;
         node.leaf_set = tree_nodes[lid].leaf_set;
@@ -925,25 +1001,28 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       bool found_equi = false;
       double best_cost = std::numeric_limits<double>::infinity();
       bool swap_ij = false;
-      JoinCardEstimate best_est{};
+      RowEstimate best_est;
 
       for (size_t i = 0; i < comp_roots.size(); ++i) {
         for (size_t j = i + 1; j < comp_roots.size(); ++j) {
           const uint32_t gi = comp_roots[i].global_mask;
           const uint32_t gj = comp_roots[j].global_mask;
-          std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
+          std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
           for (const auto& de : direct_eqs) {
+            if (de.repeated) continue;
+            const auto in_i = [&](size_t leaf) { return gi >> leaf & 1; };
+            const auto in_j = [&](size_t leaf) { return gj >> leaf & 1; };
             if ((de.lhs_mask & gi) == de.lhs_mask && (de.rhs_mask & gj) == de.rhs_mask) {
-              key_ndvs.emplace_back(de.lhs_ndv, de.rhs_ndv);
+              keys.push_back(domains_of(de, in_i, in_j));
             } else if ((de.rhs_mask & gi) == de.rhs_mask && (de.lhs_mask & gj) == de.lhs_mask) {
-              key_ndvs.emplace_back(de.rhs_ndv, de.lhs_ndv);
+              const auto [lhs, rhs] = domains_of(de, in_j, in_i);
+              keys.emplace_back(rhs, lhs);
             }
           }
-          if (key_ndvs.empty()) continue;
+          if (keys.empty()) continue;
           const auto& ni = tree_nodes[comp_roots[i].node_id];
           const auto& nj = tree_nodes[comp_roots[j].node_id];
-          JoinCardEstimate est =
-              EstimateEquiJoinCardinality(ni.rows, ni.base_rows, nj.rows, nj.base_rows, key_ndvs);
+          const RowEstimate est = EstimateEquiJoinCardinality(ni, nj, keys);
           const double c_ij = ComputeJoinStepCost(ni.rows, ni.has_parquet_probe, nj.rows, est.rows);
           const double c_ji = ComputeJoinStepCost(nj.rows, nj.has_parquet_probe, ni.rows, est.rows);
           const bool pick_ji = c_ji < c_ij;
@@ -990,7 +1069,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
                 const size_t cj = side_comps[b];
                 const auto& ni = tree_nodes[comp_roots[ci].node_id];
                 const auto& nj = tree_nodes[comp_roots[cj].node_id];
-                JoinCardEstimate est{SafeMul(ni.rows, nj.rows), SafeMul(ni.base_rows, nj.base_rows)};
+                const RowEstimate est = CrossJoin(ni, nj);
                 const double c_ij = ComputeJoinStepCost(ni.rows, ni.has_parquet_probe, nj.rows, est.rows);
                 const double c_ji = ComputeJoinStepCost(nj.rows, nj.has_parquet_probe, ni.rows, est.rows);
                 const bool pick_ji = c_ji < c_ij;
@@ -1020,8 +1099,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       node.is_leaf = false;
       node.left = lid;
       node.right = rid;
-      node.rows = best_est.rows;
-      node.base_rows = best_est.base_rows;
+      static_cast<RowEstimate&>(node) = best_est;
       node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), best_cost);
       node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
       node.leaf_set = tree_nodes[lid].leaf_set;
@@ -1054,17 +1132,15 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       for (const auto& build : comp_roots) {
         const int lid = probe.node_id;
         const int rid = build.node_id;
-        const double out_rows = SafeMul(tree_nodes[lid].rows, tree_nodes[rid].rows);
-        const double out_base = SafeMul(tree_nodes[lid].base_rows, tree_nodes[rid].base_rows);
+        const RowEstimate out = CrossJoin(tree_nodes[lid], tree_nodes[rid]);
         const double step_cost = ComputeJoinStepCost(
-            tree_nodes[lid].rows, tree_nodes[lid].has_parquet_probe, tree_nodes[rid].rows, out_rows);
+            tree_nodes[lid].rows, tree_nodes[lid].has_parquet_probe, tree_nodes[rid].rows, out.rows);
         int nid = static_cast<int>(tree_nodes.size());
         JoinTreeNode node;
         node.is_leaf = false;
         node.left = lid;
         node.right = rid;
-        node.rows = out_rows;
-        node.base_rows = out_base;
+        static_cast<RowEstimate&>(node) = out;
         node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), step_cost);
         node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
         node.leaf_set = tree_nodes[lid].leaf_set;
@@ -1095,37 +1171,32 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       bool best_connected = false;
       bool best_swap = false;
       double best_cost = std::numeric_limits<double>::infinity();
-      JoinCardEstimate best_est{};
+      RowEstimate best_est;
 
       const auto& cur_node = tree_nodes[cur];
       for (size_t cand = 0; cand < n; ++cand) {
         if (used[cand]) continue;
         const std::set<size_t> cand_set{cand};
-        std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
-        for (const auto& ec : equiv_classes) {
-          std::optional<double> nl, nr;
-          bool in_cur = false, in_cand = false;
-          for (const auto& m : ec.members) {
-            if (cur_node.leaf_set.count(m.leaf)) { in_cur = true; if (!nl) nl = m.ndv; }
-            if (m.leaf == cand) { in_cand = true; nr = m.ndv; }
-          }
-          if (in_cur && in_cand) key_ndvs.emplace_back(nl, nr);
-        }
+        std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
+        const auto in_cur = [&](size_t leaf) { return cur_node.leaf_set.contains(leaf); };
+        const auto is_cand = [&](size_t leaf) { return leaf == cand; };
+        for (const auto& ec : equiv_classes)
+          if (ec.HasMember(in_cur) && ec.HasMember(is_cand))
+            keys.emplace_back(*key_groups.DomainIn(ec.group, in_cur), *key_groups.DomainIn(ec.group, is_cand));
         for (const auto& de : direct_eqs) {
+          if (de.repeated) continue;
           const auto& pi = multi[de.pred_idx];
           if (IsSubsetSet(pi.lhs_deps, cur_node.leaf_set) && IsSubsetSet(pi.rhs_deps, cand_set)) {
-            key_ndvs.emplace_back(de.lhs_ndv, de.rhs_ndv);
+            keys.push_back(domains_of(de, in_cur, is_cand));
           } else if (IsSubsetSet(pi.rhs_deps, cur_node.leaf_set) && IsSubsetSet(pi.lhs_deps, cand_set)) {
-            key_ndvs.emplace_back(de.rhs_ndv, de.lhs_ndv);
+            const auto [lhs, rhs] = domains_of(de, is_cand, in_cur);
+            keys.emplace_back(rhs, lhs);
           }
         }
-        const bool connected = !key_ndvs.empty();
+        const bool connected = !keys.empty();
         if (best_leaf != n && best_connected && !connected) continue;
-        JoinCardEstimate est = connected
-            ? EstimateEquiJoinCardinality(cur_node.rows, cur_node.base_rows,
-                                          leaf_stats[cand].rows, leaf_stats[cand].base_rows, key_ndvs)
-            : JoinCardEstimate{SafeMul(cur_node.rows, leaf_stats[cand].rows),
-                               SafeMul(cur_node.base_rows, leaf_stats[cand].base_rows)};
+        const RowEstimate est = connected ? EstimateEquiJoinCardinality(cur_node, leaf_stats[cand], keys)
+                                          : CrossJoin(cur_node, leaf_stats[cand]);
         const double c_cb = ComputeJoinStepCost(cur_node.rows, cur_node.has_parquet_probe,
                                                 leaf_stats[cand].rows, est.rows);
         const double c_bc = ComputeJoinStepCost(leaf_stats[cand].rows, leaf_stats[cand].has_parquet_probe,
@@ -1148,8 +1219,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       node.is_leaf = false;
       node.left = lid;
       node.right = rid;
-      node.rows = best_est.rows;
-      node.base_rows = best_est.base_rows;
+      static_cast<RowEstimate&>(node) = best_est;
       node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), best_cost);
       node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
       node.leaf_set = tree_nodes[lid].leaf_set;
