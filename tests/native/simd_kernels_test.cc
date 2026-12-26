@@ -415,7 +415,7 @@ void CheckGroupHashSpread() {
     CHECK(*std::ranges::max_element(first) <= 24 && *std::ranges::max_element(last) <= 24);
   };
   keys.resize(kKeys);
-  for (int64_t step = 1; step <= 4096; ++step) {
+  for (int64_t step = 1; step <= 5000; ++step) {
     for (size_t i = 0; i < kKeys; ++i) keys[i] = static_cast<int64_t>(i) * step;
     check();
   }
