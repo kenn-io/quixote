@@ -134,6 +134,9 @@ struct OutputState {
   // may combine batches. Off unless the consumer says so: a sort places batches
   // by their ordinals and would return combined ones in the wrong order.
   bool accepts_gathered = false;
+  // The ordinal of a batch is the place of its first row among all rows that the stage reads, and the consumer
+  // reads it. Only behind a scan or a table.
+  bool has_places = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
