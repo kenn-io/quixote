@@ -153,7 +153,13 @@ Table WithBatches(const Table& table, size_t kept, std::span<const Batch> others
   batches.reserve(kept + others.size());
   batches.insert(batches.end(), table.batches().begin(), table.batches().begin() + static_cast<std::ptrdiff_t>(kept));
   batches.insert(batches.end(), others.begin(), others.end());
-  return MakeTable(table.schema(), {}, std::move(batches), kept);
+  auto longer = MakeTable(table.schema(), {}, std::move(batches), kept);
+  // What the new batches keep is not known, so it has to be added up again some time. The values that were made anew
+  // count for that, now also those of the batches that `others` replaces.
+  auto made_anew = -std::min<int64_t>(SpareBytes(table), 0);
+  for (const auto& batch : table.batches().subspan(kept)) made_anew += static_cast<int64_t>(batch.num_rows() * table.schema().fields.size());
+  SetSpareBytes(longer, -made_anew);
+  return longer;
 }
 }  // namespace
 

@@ -409,6 +409,7 @@ void RowsDoNotWaitForTheNextRead(Way way) {
 void NobodyWorksWhileAReadWaits() {
   // The threads of the runtime, to see when they rest.
   static detail::Executor* cpu;
+  // Calls so far, and those that run now. Never reset, because a thread can count down after its query is over.
   static std::atomic<int> begun, active;
   struct Calls final : detail::Executor {
     bool Submit(std::function<void()> task) override {
@@ -447,7 +448,6 @@ void NobodyWorksWhileAReadWaits() {
     session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
     session.RegisterQuery("u", session.Sql("SELECT range AS n, range * 2 AS z FROM range(1000)"));
     const auto rows = session.Sql(sql).Collect({.max_contexts = 8}).num_rows();
-    begun = active = 0;
     file->hold = true;
     auto stream = session.Sql(sql).Stream({.max_contexts = 8});
     file->call.entered.wait();

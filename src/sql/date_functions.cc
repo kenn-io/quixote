@@ -21,10 +21,7 @@ class DateFunctionBinder {
     }
     if (fn_ == "last_day") {
       Arguments(1, "a date");
-      // Through the first days of the next month, because the first of this one can be out of range.
-      const auto date = AsDate(Temporal(0, Type::Date32));
-      const auto next = date.DateAddDays(Lit(int64_t{32}).Subtract(date.Day().Cast(Type::Int64)));
-      return Value(next.DateAddDays(next.Day().Cast(Type::Int64).Negate()), Type::Date32);
+      return Value(detail::ExprAccess::LastDay(AsDate(Temporal(0, Type::Date32))), Type::Date32);
     }
     if (fn_ == "strftime") return Strftime();
     if (fn_ == "strptime" || fn_ == "try_strptime") return Strptime();
