@@ -1715,6 +1715,7 @@ void LateKeysShareTheMemory() {
         std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{})), output, true, contexts, mib << 20).invoke;
     auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
       const auto result = invoke(state, index);
+      std::lock_guard lock(output->mutex);
       return output->table ? InvokeResult::Finished : result;
     }, {}, [output] { output->Fail(); }, contexts);
     query->Wait();
