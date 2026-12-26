@@ -2,6 +2,7 @@
 #include "nested.h"
 #include "collected.h"
 #include "kernels_visit.h"
+#include "string_ops.h"
 #include "nested_copy.h"
 #include "kernels_ext.h"
 #include "nested_key.h"
@@ -881,6 +882,39 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       result.packed_fields = nullptr;
       result.nested_rows = nested.rows.data();
     }
+    return result;
+  }
+  if (expr.op == Op::Split) {
+    const auto text = operand(*expr.left), separator = operand(*expr.right);
+    StopCheck stop(scratch.query, "split of a string cancelled");
+    // The parts of all rows, one after the other. They point into the text.
+    nested.fields.assign(1, {});
+    auto& out = scratch.slots[slot];
+    out.strings.clear();
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    nested.rows.resize(count);
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const auto failed = [&](const Vector& value) { return value.errors && bits::GetBit(value.errors, row); };
+      // A text that is NULL hides an error in the separator, as in split_part().
+      if (failed(text) || (IsValid(text, row) && failed(separator))) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        bits::SetBitTo(out.validity.data(), row, true);
+        result.errors = out.errors.data();
+        continue;
+      }
+      if (!IsValid(text, row)) continue;
+      const auto whole = *ReadString(text, row);
+      const auto first = out.strings.size();
+      if (IsValid(separator, row)) SplitText(whole, *ReadString(separator, row), out.strings, stop);
+      else out.strings.push_back(whole);
+      bits::SetBitTo(out.validity.data(), row, true);
+      nested.rows[row] = {.row = first, .packed_fields = nested.fields.data(), .size = out.strings.size() - first};
+    }
+    nested.fields.front().strings = out.strings.data();
+    result.validity = out.validity.data();
+    result.nested_rows = nested.rows.data();
     return result;
   }
   if (expr.op == Op::SimpleCase) {
