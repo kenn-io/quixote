@@ -3248,9 +3248,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     if (has_grouping_sets) {
       auto collect_grouping = [&](auto& self, const ExprAst& ast) -> void {
         detail::CheckStack(ast.nesting);
-        if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
-          return;
-        }
+        if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
         if (ast.kind == ExprKind::Call && !ast.window) {
           const auto fn = detail::FoldAscii(ast.text);
           if (IsAggregateCall(ast)) {
@@ -3276,7 +3274,10 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
               for (const auto& arg : ast.args) {
                 ExprAst resolved = resolve_select_alias(arg).value_or(arg);
                 auto idx = find_key_index(resolved_group_by, rel.columns, resolved);
-                if (!idx) Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
+                if (!idx) {
+                  if (!st.outer_scopes.empty()) RefuseOuterAggregate(st, ast, rel.columns);
+                  Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
+                }
                 key_indices.push_back(*idx);
               }
             }
@@ -3304,6 +3305,13 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (qualify_ast) collect_grouping(collect_grouping, *qualify_ast);
       for (const auto& o : eff_order_by) collect_grouping(collect_grouping, o.expr);
       for (const auto& d : eff_distinct_on) collect_grouping(collect_grouping, d);
+      if (into_subqueries)
+        each_subquery([&](const ExprAst& ast) {
+          (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+            if (IsGroupingCall(part)) collect_grouping(collect_grouping, part);
+            return std::nullopt;
+          });
+        });
     }
 
     std::optional<size_t> source_key;
@@ -3443,14 +3451,53 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       col.physical = physical;
       return col;
     };
+    // GROUPING(...) is a column with grouping sets, and otherwise zero.
+    const auto grouping_value = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> ExprAst {
+      for (const auto& gc : grouping_calls)
+        for (const auto& call : gc.asts)
+          if (AstStructurallyEqual(call, ast)) return column_of_group(gc.physical, ast);
+      if (has_grouping_sets) return ast;  // It has not been collected, and fails when it is bound.
+      if (sel.group_by.empty() && !sel.group_by_all) Fail(ast.pos, "GROUPING() requires a GROUP BY clause");
+      if (ast.flag) Fail(ast.pos, "GROUPING() does not support DISTINCT");
+      if (ast.filter) Fail(ast.pos, "GROUPING() does not support FILTER");
+      if (ast.args.size() > 63) Fail(ast.pos, "GROUPING() supports at most 63 arguments");
+      for (const auto& arg : ast.args) {
+        auto same = [&](const ExprAst& g) { return AstStructurallyEqual(g, arg); };
+        if (!find_key_index(resolved_group_by, pre_cols, arg) && std::ranges::none_of(sel.group_by, same)) {
+          if (!st.outer_scopes.empty()) RefuseOuterAggregate(st, ast, pre_cols);
+          Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
+        }
+      }
+      ExprAst zero;
+      zero.kind = ExprKind::Number;
+      zero.pos = ast.pos;
+      zero.text = "0";
+      // Wrap in a resolved Int64 cast so ORDER BY grouping(...) does not treat 0 as a column position.
+      ExprAst typed_zero;
+      typed_zero.kind = ExprKind::Cast;
+      typed_zero.pos = ast.pos;
+      typed_zero.text = "bigint";
+      typed_zero.resolved_type = std::make_shared<const Type>(Type::Int64);
+      typed_zero.args.push_back(std::move(zero));
+      return typed_zero;
+    };
     // The same for what a subquery reads of the groups.
     const auto rewrite_subquery = [&](const std::shared_ptr<QueryAst>& sub) {
+      std::optional<Position> unclear;
       auto out = !into_subqueries ? nullptr : ReplaceOuterParts(st, sub, pre_cols, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
         for (const auto& gk : genv.keys)
           if (gk.ast && AstStructurallyEqual(part, *gk.ast, &pre_cols)) return column_of_group(gk.physical, part);
+        if (IsGroupingCall(part)) return grouping_value(part);
         if (!IsAggregateCall(part)) return std::nullopt;
         return column_of_group(detail::ExprAccess::Get(BindExpr(st, part, pre_cols, &genv).expr).name, part);
+      }, [&](const ExprAst& part) {
+        for (const auto& gk : genv.keys)
+          if (gk.ast && gk.ast->kind != ExprKind::Column && AstStructurallyEqual(part, *gk.ast, &pre_cols)) unclear = part.pos;
       });
+      // Computed from its columns, the key would have a value where the grouping set leaves it out.
+      if (unclear && has_grouping_sets)
+        Fail(*unclear, "it is not clear whether this is the group key of the query around the subquery or reads columns in its FROM; "
+                       "compute the key in a subquery in FROM and group by its column", ErrorCode::NotImplemented);
       return out ? out : sub;
     };
     auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
@@ -3472,46 +3519,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         }
       }
       if (ast.kind == ExprKind::Call && !ast.window) {
-        const auto fn = detail::FoldAscii(ast.text);
-        if (fn == "grouping") {
-          if (has_grouping_sets) {
-            for (const auto& gc : grouping_calls) {
-              for (const auto& gc_ast : gc.asts) {
-                if (AstStructurallyEqual(gc_ast, ast)) {
-                  ExprAst col;
-                  col.kind = ExprKind::Column;
-                  col.pos = ast.pos;
-                  col.text = gc.physical;
-                  col.physical = gc.physical;
-                  return col;
-                }
-              }
-            }
-          } else {
-            if (sel.group_by.empty() && !sel.group_by_all) Fail(ast.pos, "GROUPING() requires a GROUP BY clause");
-            if (ast.flag) Fail(ast.pos, "GROUPING() does not support DISTINCT");
-            if (ast.filter) Fail(ast.pos, "GROUPING() does not support FILTER");
-            if (ast.args.size() > 63) Fail(ast.pos, "GROUPING() supports at most 63 arguments");
-            for (const auto& arg : ast.args) {
-              auto same = [&](const ExprAst& g) { return AstStructurallyEqual(g, arg); };
-              if (!find_key_index(resolved_group_by, pre_cols, arg) && std::ranges::none_of(sel.group_by, same)) {
-                Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
-              }
-            }
-            ExprAst zero;
-            zero.kind = ExprKind::Number;
-            zero.pos = ast.pos;
-            zero.text = "0";
-            // Wrap in a resolved Int64 cast so ORDER BY grouping(...) does not treat 0 as a column position.
-            ExprAst typed_zero;
-            typed_zero.kind = ExprKind::Cast;
-            typed_zero.pos = ast.pos;
-            typed_zero.text = "bigint";
-            typed_zero.resolved_type = std::make_shared<const Type>(Type::Int64);
-            typed_zero.args.push_back(std::move(zero));
-            return typed_zero;
-          }
-        }
+        if (IsGroupingCall(ast)) return grouping_value(ast);
         if (IsAggregateCall(ast)) {
           auto bv = BindExpr(st, ast, pre_cols, &genv);
           const std::string phys = detail::ExprAccess::Get(bv.expr).name;
@@ -3967,6 +3975,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel, const std::vect
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows = nullptr) {
   // Few subqueries read an aggregate or a computed key of the SELECT around them, or a query further out, and looking for
   // that takes time. So a SELECT is planned again if one of its subqueries has failed because of that.
+  // With grouping sets, a computed key is null where it is left out, although its columns can be there. A subquery that
+  // computes it from them would not fail. So its value is always handed in.
+  const bool sets = !sel.grouping_sets.empty();
   const auto keys = rows ? rows->keys : std::vector<std::string>();
   const bool single = rows && rows->single;
   struct Innermost {
@@ -3978,7 +3989,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel, const std::vect
   for (;;) {
     std::exception_ptr error;
     try {
-      return PlanSelectOnce(st, sel, order_by, limit, offset, aggregate_parent, rows, st.reads.aggregates.contains({sel.pos.line, sel.pos.column}));
+      return PlanSelectOnce(st, sel, order_by, limit, offset, aggregate_parent, rows,
+                            sets || st.reads.aggregates.contains({sel.pos.line, sel.pos.column}));
     } catch (const EngineError&) {
       error = std::current_exception();
     }
