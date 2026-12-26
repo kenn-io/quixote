@@ -489,7 +489,7 @@ Batch MakeBatchImpl(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
   if (columns.size() != schema.fields.size()) {
     throw EngineError(ErrorCode::Invalid, "column count differs from schema");
   }
-  for (std::size_t i = 0; i < columns.size(); ++i) 
+  for (std::size_t i = 0; i < columns.size(); ++i)
     ValidateColumn(schema.fields[i], rows, columns[i], sink, true, checked.empty() || !checked[i]);
   return BatchAccess::Make(std::make_shared<BatchData>(budget, schema, rows, columns));
 }
