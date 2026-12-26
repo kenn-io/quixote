@@ -644,6 +644,40 @@ void ListsOfValues() {
   CHECK(none.Collect().num_rows() == 3);
 }
 
+// Lists that a query makes, as columns of its result, which another query reads.
+void ComputedListsAreColumns() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  std::vector<Cell> xs, ys;
+  for (int64_t x = 0; x < 100; ++x) xs.push_back(x), ys.push_back(x % 7 ? Cell{x + 1} : Cell{});
+  const auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {xs, ys}, 3)}));
+  const auto pair = ListPack({Col("x"), Col("y")});
+  const auto text = detail::ExprAccess::Split(Col("x").Cast(Type::Utf8).Concat(LitUtf8(",,")).Concat(Col("y").Cast(Type::Utf8)), LitUtf8(","));
+  for (const bool filtered : {false, true}) {
+    const auto rows = filtered ? query.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : query;
+    const auto lists = rows.Select({pair.Alias("pair"), pair.Cast(Type::LargeList(Type::Int8)).Alias("narrow"), text.Alias("text"),
+                                    pair.Cast(Type::List(Type::Utf8)).Slice(Lit(int64_t{2})).Alias("tail"),
+                                    ListPack({Col("y").IsNull(), Lit(true)}).Alias("flags")}).Collect();
+    const auto number = [](const Expr& value) { return value.Cast(Type::Int64); };
+    std::vector<Expr> reads{
+        Col("pair").ListElement(0), Col("pair").ListElement(1), number(Col("narrow").ListElement(0)), number(Col("narrow").ListElement(1)),
+        Col("text").ListLength(), number(Col("text").ListElement(0)), number(Col("text").ListElement(2)), number(Col("tail").ListElement(0)),
+        number(Col("flags").ListElement(0)), Col("tail").ListLength()};
+    for (size_t i = 0; i < reads.size(); ++i) reads[i] = reads[i].Alias("c" + std::to_string(i));
+    const auto back = session.FromTable(lists).Select(reads).Collect();
+    std::vector<Cell> x, y, none, one, three;
+    for (int64_t i = 0; i < 100; ++i) {
+      if (filtered && i % 3 != 1) continue;
+      x.push_back(i), y.push_back(ys[i]), none.push_back(!ys[i]), one.push_back(1);
+      three.push_back(ys[i] ? Cell{3} : Cell{});  // A text with a NULL is NULL.
+    }
+    CHECK(Values(back, 0) == x && Values(back, 1) == y && Values(back, 2) == x && Values(back, 3) == y && Values(back, 4) == three);
+    for (size_t i = 0; i < x.size(); ++i) CHECK(Values(back, 5)[i] == (y[i] ? x[i] : Cell{}));
+    CHECK(Values(back, 6) == y && Values(back, 7) == y && Values(back, 8) == none && Values(back, 9) == one);
+  }
+}
+
 // The lengths of a foreign list column whose first row is not at the start of a
 // byte of the bitmap. No buffer has a byte more than its rows need, so a memory
 // checker sees a read behind it, and the offsets are not aligned.
@@ -3882,6 +3916,7 @@ int main() {
     CastsBetweenTextAndBytes();
     CastsOfNestedValues();
     ListsOfValues();
+  ComputedListsAreColumns();
     LengthsOfAForeignListColumn();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
