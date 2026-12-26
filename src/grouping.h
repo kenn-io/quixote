@@ -314,13 +314,6 @@ class GroupState {
                        size_t contexts, uint64_t input_rows = 0);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
-  // The most memory that MaterializeDistinct and a few new groups take at once. The arrays for the rows double then, one
-  // after the other, and the lookup has at least two places for each.
-  uint64_t MaterializePeak() const {
-    const uint64_t rows = distinct_count_ + 1;
-    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator)) +
-        std::bit_ceil(2 * rows) * sizeof(uint32_t);
-  }
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
   // A merge claim covers one block of 16-bit key offsets.
@@ -334,6 +327,13 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
+  // The most memory that MaterializeDistinct and a few new groups take at once. The arrays for the rows double then, one
+  // after the other, and the lookup has at least two places for each.
+  uint64_t MaterializePeak() const {
+    const uint64_t rows = distinct_count_ + 1;
+    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator)) +
+        std::bit_ceil(2 * rows) * sizeof(uint32_t);
+  }
   // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
   bool FitsDense(const GroupState& hashed) const;
   void AddToDense(const GroupState& hashed);
