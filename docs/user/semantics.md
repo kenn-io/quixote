@@ -441,8 +441,9 @@ the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
-Partitions run on several threads. Without partitions these do as well:
-`row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
+Partitions run on several threads. Several threads also share one large
+partition, or a window without partitions, if all of its functions are among
+these: `row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,
