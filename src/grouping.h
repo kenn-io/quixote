@@ -310,7 +310,7 @@ class GroupState {
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts, uint64_t input_rows = 0);
+                       size_t contexts, uint64_t input_rows = 0, bool known = false);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
@@ -504,7 +504,8 @@ class GroupState {
   size_t refused_rows_ = 0, refused_groups_ = 0;
   int64_t refused_low_ = 0, refused_high_ = 0;
   template <class Read>
-  bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit, size_t contexts, Read);
+  bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, bool known, uint64_t byte_limit,
+                   size_t contexts, Read);
   // The arrays start with the groups that the hash table has.
   void StartDense(size_t words, bool blocks);
   bool FitsCounters() const;

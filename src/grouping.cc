@@ -429,11 +429,11 @@ void GroupState::AddToDense(const GroupState& hashed) {
 }
 
 // Starts the arrays for a batch whose keys lie between `low` and `high`, if they are worth their memory. `read` gives its
-// first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows changes how that
-// is compiled.
+// first keys. About `all_rows` will come, in whole batches, and that is a guess if they are not `known`. Not inlined,
+// because so much code beside the loop over all rows changes how that is compiled.
 template <class Read>
-[[gnu::noinline]] bool GroupState::ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit,
-                                               size_t contexts, Read read) {
+[[gnu::noinline]] bool GroupState::ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, bool known,
+                                               uint64_t byte_limit, size_t contexts, Read read) {
   uint64_t groups = size(), needed = 0;
   const auto extend = [&](int64_t key) {
     low = std::min(low, key);
@@ -453,8 +453,14 @@ template <class Read>
   const auto enough = [&] {
     constexpr uint64_t kSmallRange = uint64_t{1} << 18;
     const uint64_t range = uint64_t(high) - uint64_t(low);
+    if (range < kSmallRange) return true;
+    // A context clears its arrays and looks through them in the end, and the rows that it gets have to pay for that. From
+    // about eight contexts on a hash table gains less by a further one, so fewer rows are enough. A guess refuses
+    // nothing here: if many rows came after all, the move from the hash table to the arrays would cost more than it saves.
+    needed = range / ((aggregate_count_ ? 64 : 128) * std::max<size_t>(1, contexts / 8));
+    if (known && needed > std::max<uint64_t>(all_rows + rows, size())) return false;
     needed = range / (!aggregate_count_ ? 4096 : blocks ? 1024 : 512);
-    if (range < kSmallRange || needed < groups) return true;
+    if (needed < groups) return true;
     std::array<int64_t, kKeySample> sample;
     const auto first = std::span(sample).first(std::min(rows, kKeySample));
     read(first);
@@ -486,7 +492,8 @@ template <class Read>
 // Budget for a membership bit and, for COUNT, a full counter per key even
 // when the context can start with just the membership bitmap.
 bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, uint64_t count,
-                                 Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows) {
+                                 Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows,
+                                 bool known) {
   if (key_count_ != 1 || aggregate_count_ > 1) return false;
   const auto rows = selection ? selection->size() : count;
   // The arrays were refused, for the few groups in the range of their keys or for want of memory. So the first batches
@@ -516,7 +523,8 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       high = std::max(high, value);
     }
     // If as many of the later rows are selected as here.
-    if (distinct_bits_.empty() && !ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
+    if (distinct_bits_.empty() && !ChooseDense(low, high, rows, input_rows / count * rows, known, byte_limit, contexts,
+                                                [&](std::span<int64_t> to) {
           for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
         })) return false;
     if (low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size())
