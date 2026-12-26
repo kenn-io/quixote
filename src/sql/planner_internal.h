@@ -23,6 +23,7 @@
 
 namespace quixote::detail {
 class ScanPlan;
+struct UnreadColumn;
 }
 
 namespace quixote::sql {
@@ -51,6 +52,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
+  // For a column of a file whose type Quixote does not have: the error for a query that needs it. A name stands for it
+  // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
+  std::shared_ptr<const std::string> unreadable;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
@@ -435,9 +439,14 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
 Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
                       size_t batch_rows = 32768, size_t batch_text = size_t{64} << 20);
 // `override_names` can be shorter than the columns, which then keep their other names.
+// `unread` are columns that the files behind `q` have besides. They get their places among the others.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names = nullptr);
+                    const std::vector<std::string>* override_names = nullptr,
+                    const std::vector<detail::UnreadColumn>* unread = nullptr);
+// Whoever computes a column without BindExpr has to ask this first. Otherwise the query fails only when it runs.
+void RequireReadable(const ColumnRef& column, Position pos);
+
 // The error for a list of names after an alias, a WITH query or a view.
 std::string TooManyNames(size_t names, size_t columns);
 

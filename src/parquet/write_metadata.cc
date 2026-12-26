@@ -85,7 +85,8 @@ format::Type::type PhysicalType(Type type) {
   if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
   if (type == Type::Float32) return format::Type::FLOAT;
   if (type == Type::Float64) return format::Type::DOUBLE;
-  if ((type.integer_bits() && type.integer_bits() <= 32) || type.is_date()) return format::Type::INT32;
+  if ((type.integer_bits() && type.integer_bits() <= 32) || type.is_date() || type.id() == TypeId::kTime32)
+    return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
     if (type.precision() <= 9) return format::Type::INT32;
     if (type.precision() > 18) return format::Type::FIXED_LEN_BYTE_ARRAY;
@@ -436,6 +437,18 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       format::LogicalType logical;
       logical.__set_TIMESTAMP(stamp);
       begin_logical_type();
+      logical.write(&p);
+    }
+    if (field.type.is_time()) {
+      const auto unit = WireUnit(field.type.unit());
+      if (!unit.__isset.NANOS)
+        I32(p, 6, unit.__isset.MILLIS ? format::ConvertedType::TIME_MILLIS : format::ConvertedType::TIME_MICROS);
+      format::TimeType time;
+      time.__set_isAdjustedToUTC(false);
+      time.__set_unit(unit);
+      format::LogicalType logical;
+      logical.__set_TIME(time);
+      p.writeFieldBegin("logicalType", T_STRUCT, 10);
       logical.write(&p);
     }
     if (field.type.is_date() || field.type.id() == TypeId::Decimal128) {

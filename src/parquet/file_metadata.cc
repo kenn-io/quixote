@@ -34,7 +34,7 @@ namespace {
 namespace format = parquet_format;
 namespace thrift = quixote_thrift::thrift;
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
-[[noreturn]] void Unsupported(const char* message) { throw EngineError(ErrorCode::NotImplemented, message); }
+[[noreturn]] void Unsupported(const std::string& message) { throw EngineError(ErrorCode::NotImplemented, message); }
 
 Codec ReadCodec(format::CompressionCodec::type codec) {
   switch (codec) {
@@ -46,6 +46,29 @@ Codec ReadCodec(format::CompressionCodec::type codec) {
     case format::CompressionCodec::LZ4_RAW: return Codec::Lz4Raw;
     default: return Codec::Unsupported;
   }
+}
+
+// What a file says about a type that Quixote does not have, for an error.
+std::string TypeInFile(const format::SchemaElement& field) {
+  constexpr const char* physical[] = {"BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY"};
+  const auto type = static_cast<size_t>(field.type);
+  std::string text = "the type " + (type < std::size(physical) ? std::string(physical[type]) : std::to_string(type));
+  if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY) text += "(" + std::to_string(field.type_length) + ")";
+  std::string annotation;
+  if (field.__isset.logicalType) {
+    const auto& set = field.logicalType.__isset;
+    const std::pair<bool, const char*> names[] = {{set.STRING, "STRING"}, {set.ENUM, "ENUM"}, {set.DECIMAL, "DECIMAL"},
+        {set.DATE, "DATE"}, {set.TIME, "TIME"}, {set.TIMESTAMP, "TIMESTAMP"}, {set.INTEGER, "INTEGER"}, {set.UNKNOWN, "UNKNOWN"},
+        {set.JSON, "JSON"}, {set.BSON, "BSON"}, {set.UUID, "UUID"}, {set.FLOAT16, "FLOAT16"}, {set.VARIANT, "VARIANT"},
+        {set.GEOMETRY, "GEOMETRY"}, {set.GEOGRAPHY, "GEOGRAPHY"}};
+    const auto found = std::ranges::find_if(names, [](const auto& name) { return name.first; });
+    annotation = found == std::end(names) ? "a newer one" : found->second;
+  } else if (field.__isset.converted_type) {
+    const auto name = format::_ConvertedType_VALUES_TO_NAMES.find(field.converted_type);
+    annotation = name == format::_ConvertedType_VALUES_TO_NAMES.end() ? std::to_string(field.converted_type) : name->second;
+  }
+  if (!annotation.empty()) text += " with the annotation " + annotation;
+  return text + " is not supported";
 }
 
 // The unit of a TIME, or nothing for another type. Whether a time is in UTC has no place in an Arrow type, as in PyArrow.
@@ -61,7 +84,7 @@ std::optional<TimeUnit> TimeOfDay(const format::SchemaElement& field) {
   if (millis + micros + nanos != 1 || (field.__isset.logicalType && !logical) ||
       (field.__isset.converted_type && !(legacy_millis && millis) && !(legacy_micros && micros)) ||
       field.type != (millis ? format::Type::INT32 : format::Type::INT64))
-    Unsupported("unsupported Parquet TIME annotation");
+    Unsupported("its annotations of a TIME do not agree");
   return millis ? TimeUnit::Milli : micros ? TimeUnit::Micro : TimeUnit::Nano;
 }
 
@@ -126,7 +149,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     return Type::Utf8;
   }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
-    Unsupported("unsupported Parquet scalar type");
+    Unsupported(TypeInFile(field));
   if (!field.__isset.logicalType && !field.__isset.converted_type) {
     const bool wide = field.type == format::Type::INT64;
     encoding = {uint8_t(wide ? 8 : 4), false};
@@ -152,7 +175,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
                       (field.__isset.logicalType && set.DATE);
     if (!date || (field.__isset.converted_type && field.converted_type != format::ConvertedType::DATE) ||
         (field.__isset.logicalType && !set.DATE))
-      Unsupported("unsupported Parquet INT32 annotation");
+      Unsupported(TypeInFile(field));
     encoding = {4, false};
     return Type::Date32;
   }
@@ -166,12 +189,12 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
                nanos = set.TIMESTAMP && unit.NANOS;
     if (millis + micros + nanos != 1 || (field.__isset.logicalType && !set.TIMESTAMP) ||
         (field.__isset.converted_type && !(legacy_millis && millis) && !(legacy_micros && micros)))
-      Unsupported("unsupported Parquet TIMESTAMP annotation");
+      Unsupported("its annotations of a TIMESTAMP do not agree");
     encoding = {8, false};
     const bool utc = !set.TIMESTAMP || stamp.isAdjustedToUTC;
     return Type::Timestamp(nanos ? TimeUnit::Nano : micros ? TimeUnit::Micro : TimeUnit::Milli, utc ? "UTC" : "");
   }
-  Unsupported("unsupported Parquet INT64 annotation");
+  Unsupported(TypeInFile(field));
 }
 }
 
@@ -1209,7 +1232,7 @@ std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table)
 
 std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema,
     const std::optional<std::vector<std::string>>& columns, bool require_all, const TableColumns* table,
-    const ParquetFieldIds* field_ids) {
+    const ParquetFieldIds* field_ids, const UnreadColumns* unread) {
   auto plan = std::make_unique<LeafPlan>();
   plan->schema = std::move(schema);
   if (plan->schema.empty()) Invalid("missing Parquet schema");
@@ -1251,7 +1274,14 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
     plan->selected.reserve(plan->positions.size());
     for (std::size_t i = 0; i < plan->positions.size(); ++i) plan->selected.push_back(i);
   }
-  if (require_all && plan->selected.size() != plan->positions.size()) {
+  if (require_all && unread) {
+    for (const auto& column : *unread) {
+      const auto found = plan->positions.find(column.name);
+      if (found == plan->positions.end()) throw EngineError(ErrorCode::Invalid, "unknown Parquet column: " + column.name);
+      included[found->second] = true;
+    }
+  }
+  if (require_all && plan->selected.size() + (unread ? unread->size() : 0) != plan->positions.size()) {
     for (const auto& [name, index] : plan->positions)
       if (!included[index])
         throw EngineError(ErrorCode::Invalid, "unexpected Parquet column: " + std::string(name));
@@ -1793,7 +1823,7 @@ class ColumnCheck {
 
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
-    const Share& share, const TableColumns* table, const ParquetFieldIds* field_ids) {
+    const Share& share, const TableColumns* table, const ParquetFieldIds* field_ids, const UnreadColumns* unread) {
   // Row groups are field 4 of FileMetaData and nearly all of a large footer.
   // The generated reader parses the footer with an empty row group list in
   // their place, and the row groups are decoded in place against the schema
@@ -1831,7 +1861,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           head.push_back(CompactReader::Stop);
           auto parsed = ParseFileMetaData(head.data(), head.size());
           CheckVersion(parsed);
-          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids);
+          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread);
           groups = ReadList(in, begin, *plan, share);
           groups_end = in.position();
           continue;
@@ -1877,7 +1907,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   if (parsed.__isset.encryption_algorithm) Unsupported("encrypted Parquet is unsupported");
   const bool ascending = plan != nullptr;
   if (!plan) {
-    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids);
+    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread);
     CompactReader in(groups_begin, groups_end);
     groups = ReadList(in, begin, *plan, share);
     if (in.remaining()) Invalid("invalid Parquet row group metadata");
@@ -1891,6 +1921,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     if (kv.key == "ARROW:schema" && kv.__isset.value) hints = ReadArrowHints(kv.value);
   std::unordered_map<std::string_view, const ArrowFieldHint*> hints_by_name;
   for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
+  UnreadColumns left_out;
   auto sources = std::make_shared<FooterColumns::Sources>();
   sources->reserve(selected.size());
   const auto add_missing = [&] {
@@ -1918,7 +1949,15 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
         ColumnCheck(wanted, ids.found, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
         field.type = wanted.type;
       }
-    } catch (const EngineError&) {
+    } catch (const EngineError& error) {
+      if (!table && error.code() == ErrorCode::NotImplemented) {
+        const auto& name = roots[index].field.name;
+        auto why = "cannot read the Parquet column '" + name + "': " + error.what();
+        if (columns) throw EngineError(error.code(), why);
+        left_out.push_back({index, name, std::move(why), !roots[index].children.empty() && !IsList(roots[index].field) &&
+            !IsMap(roots[index].field) && roots[index].field.repetition_type != format::FieldRepetitionType::REPEATED});
+        continue;
+      }
       if (!plan->ids_by_name) throw;
       schema.refused.resize(selected.size());
       schema.refused[column] = std::current_exception();
@@ -1945,6 +1984,10 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;
       source.leaves.push_back({plan->slots[leaf], type_order});
     }
+  }
+  if (!left_out.empty()) {
+    if (result.schema.fields.empty()) throw EngineError(ErrorCode::NotImplemented, left_out.front().why);
+    result.unread = std::make_shared<const UnreadColumns>(std::move(left_out));
   }
   if (ascending) {
     schema.prefix = rows_begin - begin;
@@ -2134,7 +2177,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     FooterSchema schema;
     files.push_back(named(files.size(), [&] {
       auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share, table,
-                                  ids_of(files.size()));
+                                  ids_of(files.size()), files.empty() ? nullptr : files.front().unread.get());
       return Assemble(std::move(footer), std::move(decoded), schema, schema.rows, ledger, table, file_of(files.size()));
     }));
     GroupList groups;
