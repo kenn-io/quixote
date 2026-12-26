@@ -187,6 +187,9 @@ operation that would appear more than eight times gets a number, as in
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
+An option of `COPY` that is unknown, repeated or has a wrong value counts as a syntax
+error: nothing in the script runs, and a file that is there already stays as it is.
+
 `UPDATE` expressions cannot use aggregate or window functions or `unnest`
 directly; use a scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new
 version of the table, which shares what does not change with the old one. They

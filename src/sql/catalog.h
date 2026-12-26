@@ -24,6 +24,8 @@ struct HostFunction;
 struct HostTableFunction;
 
 std::string FoldAscii(std::string_view text);
+// Whether an optional component reads and writes files of this format, by its lower-case name.
+bool KnownFileFormat(std::string_view format);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
 std::string FileFormatLabel(std::string_view format);
 

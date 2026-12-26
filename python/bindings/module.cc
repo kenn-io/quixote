@@ -791,7 +791,7 @@ void Bind(nb::module_& module) {
       NoVortex();
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
-       "Scan a local Vortex file or an iterable of files in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
+       "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
     .def("register", [](PySession& self, std::string name, nb::handle source, nb::handle primary_key) {
       const auto key = ColumnNames(primary_key);
       if (!primary_key.is_none() && key.empty()) throw nb::value_error("a primary key needs at least one column");

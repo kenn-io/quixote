@@ -7,7 +7,8 @@
 #include "quixote/query.h"
 
 namespace quixote {
-// Reads local Vortex file metadata now; data reads run when the query executes.
+// Reads local Vortex file metadata now; data reads run when the query executes. As in ScanParquet, a path can also be a
+// folder, which stands for its .vortex files, or a glob pattern. Both give their files in sorted order.
 // Files must remain unchanged for the lifetime of queries derived from them.
 // Column names define output order. Omit columns to select all fields; an empty
 // vector preserves rows without reading values. Large string, binary and list

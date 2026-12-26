@@ -97,6 +97,7 @@ VORTEX_SKIPS = {
         "test_join_with_only_key_bounds_leaves_filtering_to_join",
         "test_overwrite_rule",
         "test_pathlike_and_list",
+        "test_folder_and_pattern",
         "test_sql_tables_accept_vortex_directories",
         "test_late_topk_vortex",
     )

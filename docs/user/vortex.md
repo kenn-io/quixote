@@ -35,8 +35,8 @@ with SQL, returning two rows: west with 200 and east with 120.
 ```
 
 - **Python.** Call `qe.scan_vortex(path, columns=["region", "amount"])` or
-  `session.scan_vortex(...)` with a file or nonempty list of files as strings or
-  `pathlib.Path` objects. Include columns used by filters as well as outputs.
+  `session.scan_vortex(...)` with a file, folder, glob pattern or nonempty list
+  of them as strings or `pathlib.Path` objects. Include columns used by filters as well as outputs.
   Omit `columns` to read every field, or pass `columns=[]` to count rows from
   metadata without reading column data.
 - **[SQL](sql.md#query-vortex-files).** Use `read_vortex('sales.vortex')`,
@@ -53,9 +53,10 @@ with SQL, returning two rows: west with 200 and east with 120.
 
 ## File and type limits
 
-- **Paths and order.** File lists keep their order, and SQL expands directories
-  in sorted path order. Use literal paths. Quixote rejects `*?[]{}` anywhere in
-  the resolved path. Keep files unchanged while any query refers to them.
+- **Paths and order.** Lists keep their order. A folder stands for its `.vortex`
+  files and a pattern such as `sales/*.vortex` for the files that match, both in
+  sorted path order. Quixote rejects a file whose resolved path has one of
+  `*?[]{}` in it. Keep files unchanged while any query refers to them.
 - **Schemas.** Each selected column must have the same name and type in every
   file, and selecting all columns requires the same column set. If a file has an
   unsupported column such as a fixed-size list, select the other columns

@@ -297,8 +297,7 @@ std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& 
 
 namespace {
 
-// File formats with SQL support in an optional component.
-bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
+using detail::KnownFileFormat;
 
 detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format, Position pos) {
   auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
@@ -5306,13 +5305,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   }
 
   if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
-    const auto format = detail::FoldAscii(cp->format);
-    if (!KnownFileFormat(format)) {
-      Fail(cp->pos, "COPY only supports FORMAT PARQUET or FORMAT VORTEX", ErrorCode::NotImplemented);
-    }
-    auto hooks = cat->GetFormatHooks(format);
+    auto hooks = cat->GetFormatHooks(cp->format);
     if (!hooks.write) {
-      const auto label = detail::FileFormatLabel(format);
+      const auto label = detail::FileFormatLabel(cp->format);
       Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });

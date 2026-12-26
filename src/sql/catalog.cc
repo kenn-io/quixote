@@ -594,6 +594,8 @@ std::unique_ptr<OpenedFilesMap> SessionCatalog::TakeOpened() noexcept {
   return std::move(opened_);
 }
 
+bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
+
 std::string FileFormatLabel(std::string_view format) {
   std::string label(format);
   if (!label.empty() && label[0] >= 'a' && label[0] <= 'z') label[0] = static_cast<char>(label[0] - 'a' + 'A');

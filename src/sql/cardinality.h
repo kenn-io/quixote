@@ -16,6 +16,9 @@ struct QueryStats {
   bool has_parquet_probe = false;
   // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
+  // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
+  // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
+  std::vector<std::optional<std::pair<double, double>>> col_range;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;
 };
