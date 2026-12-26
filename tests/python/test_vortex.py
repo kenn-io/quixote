@@ -349,7 +349,7 @@ def test_folder_and_pattern(session, tmp_path):
     assert ids([folder / "c.vortex", folder / "[ab]*"]) == [5, 1, 2, 3, 4]
     with pytest.raises(OSError, match="no files matched Vortex pattern"):
         session.scan_vortex(folder / "x*.vortex")
-    with pytest.raises(ValueError, match="contains no .vortex files"):
+    with pytest.raises(FileNotFoundError, match="contains no .vortex files"):
         session.scan_vortex(tmp_path)
 
 
