@@ -4022,18 +4022,21 @@ class JoinState {
   void ProbeMembership(ProbeContext& p) {
     if (p.lane < p.count) {
       p.selection.resize(p.count);
-      p.staying = p.taken = 0;
+      // Count in a local: a member would go through memory for each row, because the selection could overlap it.
+      size_t staying = 0;
       const bool semi = plan_.type == JoinType::LeftSemi;
       while (p.lane < p.count) {
         const auto n = std::min(kLookup, p.count - p.lane);
         const auto begin = p.begin + p.lane;
         store_->Probe(*p.left, begin, n, p.lookup);
         for (uint32_t i = 0; i < n; ++i) {
-          p.selection[p.staying] = begin + i;
-          p.staying += (p.lookup.groups[i] != missing) == semi;
+          p.selection[staying] = begin + i;
+          staying += (p.lookup.groups[i] != missing) == semi;
         }
         p.lane += n;
       }
+      p.staying = static_cast<uint32_t>(staying);
+      p.taken = 0;
     }
     auto selected = std::span<const uint32_t>(p.selection).subspan(p.taken, p.staying - p.taken);
     if (selected.empty()) return;
@@ -4141,22 +4144,27 @@ class JoinState {
     candidates.clear();
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     const bool right_only = RightOnly(plan_.type);
+    const bool left_only = LeftOnly(plan_.type);
     const bool skip_matched = right_only && filter_non_throwing_;
-    const auto first = p.lane;
+    const auto first = p.lane, begin = p.begin, count = p.count;
     // The cursor advances over at most one minibatch of left rows and one batch
     // of matching build rows. Resume a long duplicate chain at its saved link.
-    size_t visited = 0;
-    while (p.lane < p.count && candidates.size() < p.most && visited < kPairs * 4) {
-      if (p.next != missing) {
-        ++visited;
-        if (!skip_matched || !matched_build_.Test(p.next, std::memory_order_relaxed))
-          candidates.push_back({p.begin + p.lane, p.next});
-        p.next = store_->Next(p.next);
+    // It is local, so that a row does not read and write the members of `p`.
+    {
+      const size_t most = p.most;
+      auto lane = p.lane, next = p.next;
+      size_t visited = 0;
+      while (lane < count && candidates.size() < most && visited < kPairs * 4) {
+        if (next != missing) {
+          ++visited;
+          if (!skip_matched || !matched_build_.Test(next, std::memory_order_relaxed))
+            candidates.push_back({begin + lane, next});
+          next = store_->Next(next);
+        }
+        if (next == missing && ++lane < count) next = p.lookup.groups[lane];
       }
-      if (p.next == missing) {
-        ++p.lane;
-        if (p.lane < p.count) p.next = p.lookup.groups[p.lane];
-      }
+      p.lane = lane;
+      p.next = next;
     }
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
@@ -4174,28 +4182,28 @@ class JoinState {
       for (auto idx : selected) matched_build_.Set(candidates[idx].right, std::memory_order_relaxed);
       return;
     }
+    const std::span<const Pair> pairs = candidates;
+    const bool semi = plan_.type == JoinType::LeftSemi, keep_unmatched = keep_left || plan_.type == JoinType::LeftAnti;
     std::size_t i = 0, selected_at = 0;
-    for (auto lane = first; lane < p.count && lane <= p.lane; ++lane) {
-      const auto row = p.begin + lane;
-      while (i < candidates.size() && candidates[i].left == row) {
-        if (selected_at < selected.size() && selected[selected_at] == i) {
-          ++selected_at;
-          p.matched = true;
-          if (!LeftOnly(plan_.type)) p.result.push_back(candidates[i]);
-        }
-        ++i;
+    bool matched = p.matched;
+    for (auto lane = first; lane < count && lane <= p.lane; ++lane) {
+      const auto row = begin + lane;
+      for (; i < pairs.size() && pairs[i].left == row; ++i) {
+        if (selected_at == selected.size() || selected[selected_at] != i) continue;
+        ++selected_at;
+        matched = true;
+        if (!left_only) p.result.push_back(pairs[i]);
       }
       if (lane == p.lane) {
-        if (!p.matched || !LeftOnly(plan_.type)) break;
+        if (!matched || !left_only) break;
         // A match settles a semi/anti row even if its chain continues.
         ++p.lane;
-        if (p.lane < p.count) p.next = p.lookup.groups[p.lane];
+        if (p.lane < count) p.next = p.lookup.groups[p.lane];
       }
-      if ((p.matched && plan_.type == JoinType::LeftSemi) ||
-          (!p.matched && (keep_left || plan_.type == JoinType::LeftAnti)))
-        p.result.push_back({row, missing});
-      p.matched = false;
+      if (matched ? semi : keep_unmatched) p.result.push_back({row, missing});
+      matched = false;
     }
+    p.matched = matched;
     Emit(p, query);
   }
 
