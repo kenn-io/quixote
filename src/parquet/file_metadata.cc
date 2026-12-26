@@ -137,6 +137,16 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {8, false};
     return Type::Float64;
   }
+  if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY && field.type_length == 2 && field.__isset.logicalType && set.FLOAT16 &&
+      !field.__isset.converted_type) {
+    encoding = {4, false, 2};
+    return Type::Float32;
+  }
+  // A column of a program that has a type for NULL alone. An untyped NULL is an INTEGER in SQL too.
+  if (field.type == format::Type::INT32 && field.__isset.logicalType && set.UNKNOWN && !field.__isset.converted_type) {
+    encoding = {4, false};
+    return Type::Int32;
+  }
   if (field.type == format::Type::BYTE_ARRAY && !field.__isset.logicalType && !field.__isset.converted_type) {
     encoding = {0, false};
     return Type::Binary();
@@ -522,18 +532,33 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
 }
 }
 
-void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to) {
+namespace {
+struct Half { uint16_t bits; };
+float FromHalf(Half half) {
+  const uint32_t sign = (half.bits & 0x8000U) << 16, bits = half.bits & 0x7FFFU;
+  // Below the normal numbers, it counts steps of one size.
+  if (bits < 0x0400) return std::bit_cast<float>(std::bit_cast<uint32_t>(static_cast<float>(bits) * 0x1p-24F) | sign);
+  // Infinity and NaN have the largest exponent in both types.
+  const uint32_t exponent = bits < 0x7C00 ? 127 - 15 : 255 - 31;
+  return std::bit_cast<float>(sign | ((bits << 13) + (exponent << 23)));
+}
+}  // namespace
+
+void WidenNumbers(Type wide, uint8_t stored, std::span<const std::byte> from, std::byte* to) {
   const auto widen = [&]<class Narrow, class Wide>(Narrow, Wide) {
     const auto* in = from.data();
     const auto count = from.size() / sizeof(Narrow);
     for (size_t i = 0; i < count; ++i) {
       Narrow value;
       std::memcpy(&value, in + i * sizeof(Narrow), sizeof(Narrow));
-      const Wide number = value;
+      Wide number;
+      if constexpr (std::is_same_v<Narrow, Half>) number = FromHalf(value);
+      else number = value;
       std::memcpy(to + i * sizeof(Wide), &number, sizeof(Wide));
     }
   };
-  if (wide.is_floating()) widen(float{}, double{});
+  if (wide == Type::Float32) widen(Half{}, float{});
+  else if (wide.is_floating()) stored == sizeof(Half) ? widen(Half{}, double{}) : widen(float{}, double{});
   else if (wide.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
   else widen(int32_t{}, int64_t{});
 }
@@ -688,9 +713,14 @@ struct FilterIndex {
   PageStats segment; // Bounds and null counts for the current row interval.
 };
 
+// The bytes of a number of a wide type, which stands at the beginning of `number`.
+std::string_view WideBytes(Type type, const int64_t& number) {
+  return {reinterpret_cast<const char*>(&number), type == Type::Float32 ? sizeof(float) : sizeof(number)};
+}
+
 std::string_view WideBound(Type type, std::string_view bound, int64_t& to) {
-  WidenNumbers(type, std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
-  return {reinterpret_cast<const char*>(&to), sizeof(to)};
+  WidenNumbers(type, static_cast<uint8_t>(bound.size()), std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
+  return WideBytes(type, to);
 }
 
 bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
@@ -1769,14 +1799,14 @@ struct FooterSchema {
 };
 
 // Whether each value of a file is one of the wider type of the table, without a decision about it. A date has no time
-// of day, and an integer has no scale, so these are no timestamps and decimals. For numbers that take four bytes in
-// the file and eight in the table, `encoding` says so then.
+// of day, and an integer has no scale, so these are no timestamps and decimals. For numbers that take fewer bytes in
+// the file than the eight in the table, `encoding` says so then.
 bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
   if (type.id() == TypeId::Decimal128) return want.id() == type.id() && want.scale() == type.scale() && want.precision() > type.precision();
   const bool integers = type.integer_bits() && want.integer_bits() > type.integer_bits() &&
                         type.is_unsigned_integer() == want.is_unsigned_integer();
   if (!integers && !(type == Type::Float32 && want == Type::Float64)) return false;
-  if (!integers || want.integer_bits() == 64) encoding = {8, false, 4};
+  if (!integers || want.integer_bits() == 64) encoding = {8, false, encoding.stored ? encoding.stored : uint8_t{4}};
   return true;
 }
 
@@ -2278,7 +2308,7 @@ ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
     const auto& wide = wide_bounds_[c][group];
     // A bound of another size says nothing. It must not pass for one that was widened.
     const auto bound = [&](auto& stored, const int64_t& number) {
-      if (stored && stored->size() == source.stored) stored = {reinterpret_cast<const char*>(&number), sizeof(number)};
+      if (stored && stored->size() == source.stored) stored = WideBytes(source.type, number);
       else stored.reset(), range.exact_bounds = range.extremes = false;
     };
     bound(range.lower, wide[0]);
