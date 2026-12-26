@@ -159,6 +159,13 @@ struct TimeRange {
   // Whether rows exactly at the end points count.
   bool include_start = true, include_end = true;
 };
+// What Query::FillGaps puts into the columns of the rows that it adds. All others are null.
+struct GapOptions {
+  std::vector<std::string> carry;  // the last value of the series that is not null
+  std::vector<std::string> zero;
+  // The longest time to carry a value, as in AsofOptions.
+  FrameBound within;
+};
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
 class QUIXOTE_EXPORT ResultStream {
@@ -203,6 +210,10 @@ class QUIXOTE_EXPORT Query {
   // time. `right` has to fit in memory, but needs no order.
   Query WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                    std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const;
+  // Adds the rows that are missing in time series: between two times of a series, one for each step of `every`.
+  // Keeps all rows as they are. A time that is not whole steps after the one before it is an error. The columns
+  // `series` tell the series apart, and null is a series too. Rows without a time stay and count for nothing.
+  Query FillGaps(std::string time, std::vector<std::string> series, FrameBound every, GapOptions options = {}) const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;

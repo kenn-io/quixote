@@ -74,9 +74,6 @@ struct QueryAccess {
   // lists are all empty or null gives no rows, or with `keep_empty` one with nulls. The order of rows and elements
   // stays. `position` names an Int64 column to add, if it is not empty: the place of each element in its list, from 1.
   static Query Unnest(const Query& query, std::vector<std::string> columns, bool keep_empty = false, std::string position = {});
-  // Each row as often as the Int64 column `times` says, in a plan step like that of Unnest. Null, zero and less than zero
-  // give no rows, or with `keep_empty` one. `position` counts the rows that came of one, from 1.
-  static Query Repeat(const Query& query, std::string times, bool keep_empty = false, std::string position = {});
   // The same rows, with a schema that lets every column hold nulls.
   static Query Nullable(const Query& query);
   // The same rows with these names, metadata and nullability. The types have to be the same.

@@ -16,17 +16,6 @@ namespace quixote::detail {
 namespace {
 constexpr uint32_t kMissing = UINT32_MAX;
 
-uint64_t Plus(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
-
-// How often a row goes out if a number says so.
-uint64_t TimesAt(const Column& times, uint64_t row) {
-  const auto at = times.offset + row;
-  if (times.validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(times.validity.data()), at)) return 0;
-  int64_t value;
-  std::memcpy(&value, times.values.data() + at * sizeof(value), sizeof(value));
-  return value < 0 ? 0 : static_cast<uint64_t>(value);
-}
-
 // The elements of the list in `row`, as positions in the child column.
 struct Elements { uint64_t begin = 0, count = 0; };
 Elements ElementsAt(const Column& list, uint64_t row) {
@@ -130,6 +119,7 @@ class UnnestStep {
       local.rows = shared_;
       local.row = shared_row_;
       local.element = 0;
+      local.counts.reset();
       local.end = shared_row_ = EndOfPart(*shared_, shared_row_);
       local.wide = ListedBytes(*local.rows, local.row, local.end) > bytes_;
       if (shared_row_ == shared_->num_rows()) shared_.reset();
@@ -150,6 +140,9 @@ class UnnestStep {
     // Where the next batch of output starts: an input row, and a place in its lists. The part ends before row `end`.
     uint64_t row = 0, element = 0, end = 0;
     uint64_t bytes = 0;  // of `pending`, if it has wide rows
+    // The number of output rows for each row of the part from `first` on, once they are counted, if the plan has a gap.
+    std::optional<std::pmr::vector<uint64_t>> counts;
+    uint64_t first = 0;
     // Whether the elements of `rows` have more bytes than a batch of output. If not, nobody has to count them.
     bool wide = false;
   };
@@ -169,14 +162,12 @@ class UnnestStep {
   uint64_t EndOfPart(const Batch& batch, uint64_t begin) const {
     const auto most = uint64_t{rows_} * 4;
     const auto columns = Columns(batch);
-    if (const auto times = plan_->unnest->times) {
-      // Without offsets nothing tells the sum of the rest. So this reads no more rows than the part has, and one.
-      auto end = begin;
-      for (uint64_t rows = 0; end < batch.num_rows(); ++end) {
-        rows = Plus(rows, TimesAt(columns[*times], end));
-        if (rows > most && end > begin) break;
-      }
-      return end;
+    if (plan_->unnest->gap) {
+      // To count all of them is work for the part, without the lock. A few rows tell about how many rows this batch gives.
+      const auto rest = batch.num_rows() - begin, samples = std::min<uint64_t>(rest, 16);
+      uint64_t seen = 0;
+      for (uint64_t i = 0, count; i < samples; ++i, seen += count) CountGaps(columns, begin + i * rest / samples, {&count, 1});
+      return begin + std::min(rest, std::max<uint64_t>(most * samples / std::max<uint64_t>(seen, 1), 1));
     }
     if (begin == batch.num_rows() || Elements(columns, begin, batch.num_rows()) <= most) return batch.num_rows();
     auto end = begin + 1;
@@ -185,6 +176,10 @@ class UnnestStep {
       (Elements(columns, begin, middle) <= most ? end : beyond) = middle;
     }
     return end;
+  }
+
+  void CountGaps(std::span<const Column> columns, uint64_t begin, std::span<uint64_t> counts) const {
+    CountGapRows(*plan_->unnest->gap, input_->schema, columns, begin, counts, budget_, resource_.get());
   }
 
   // The number of elements in the longest list of an input row.
@@ -248,8 +243,14 @@ class UnnestStep {
   // The next batch of output, or nothing if the rows that are left have no elements.
   std::optional<Batch> Expand(Local& local) const {
     const auto columns = Columns(*local.rows);
-    if (const auto times = plan_->unnest->times)
-      return Expand(local, columns, [&](uint64_t row) { return TimesAt(columns[*times], row); });
+    if (plan_->unnest->gap) {
+      if (!local.counts) {
+        local.counts.emplace(local.end - local.row, resource_.get());
+        local.first = local.row;
+        CountGaps(columns, local.row, *local.counts);
+      }
+      return Expand(local, columns, [&counts = *local.counts, first = local.first](uint64_t row) { return counts[row - first]; });
+    }
     return Expand(local, columns, [&](uint64_t row) { return Longest(columns, row); });
   }
 
@@ -312,7 +313,8 @@ class UnnestStep {
         continue;
       }
       const auto values = Slice(columns[unnest.outputs[i].column], begin);
-      out.push_back(once ? values : GatherColumn(budget_, fields[i], values, index, true));
+      if (!once && unnest.gap && unnest.outputs[i].column == unnest.gap->time) out.push_back(Times(fields[i], values, count, runs));
+      else out.push_back(once ? values : GatherColumn(budget_, fields[i], values, index, true));
     }
     for (size_t i = 0; i < unnest.outputs.size(); ++i)
       if (unnest.outputs[i].elements)
@@ -345,6 +347,34 @@ class UnnestStep {
     if (missing) return GatherOrNull(budget_, field, values, index);
     // One piece of the child column needs no copy.
     return together ? values : GatherColumn(budget_, field, values, index, true);
+  }
+
+  // The time of each input row, and for the rows after the first one that of so many steps later.
+  template <class Runs>
+  Column Times(const Field& field, const Column& from, uint64_t count, const Runs& runs) const {
+    OutputColumn out(budget_, field, count);
+    const auto every = plan_->unnest->gap->every;
+    const auto* valid = from.validity.size() ? reinterpret_cast<const uint8_t*>(from.validity.data()) : nullptr;
+    const auto write = [&]<class T>() {
+      const auto* times = from.values.data() + from.offset * sizeof(T);
+      runs([&](uint64_t row, uint64_t place, uint64_t n, uint64_t to) {
+        T time;
+        std::memcpy(&time, times + row * sizeof(T), sizeof(T));
+        time = static_cast<T>(time + place * every);
+        const bool is_valid = !valid || bits::GetBit(valid, from.offset + row);
+        for (uint64_t i = 0; i < n; ++i, time = static_cast<T>(time + every)) {
+          std::memcpy(out.data + (to + i) * sizeof(T), &time, sizeof(T));
+          if (out.valid && is_valid) bits::SetBitTo(out.valid, to + i, true);
+        }
+      });
+    };
+    switch (ValueBitWidth(field.type)) {
+      case 8: write.template operator()<uint8_t>(); break;
+      case 16: write.template operator()<uint16_t>(); break;
+      case 32: write.template operator()<uint32_t>(); break;
+      default: write.template operator()<uint64_t>();
+    }
+    return out.Finish();
   }
 
   template <class IsEmpty, class Runs>
@@ -414,21 +444,18 @@ BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& col
   return FinishUnnest(input, std::move(plan), std::move(unnest), keep_empty, position);
 }
 
-BoundPlan BindRepeat(const BoundPlan& input, const std::string& times, bool keep_empty, const std::string& position) {
-  const auto& fields = input.schema.fields;
-  const auto found = std::ranges::find(fields, times, &Field::name);
-  if (found == fields.end()) throw EngineError(ErrorCode::Invalid, "unknown column: " + times);
-  if (found->type != Type::Int64)
-    throw EngineError(ErrorCode::Type, "rows are repeated by an Int64, but column '" + times + "' is " + found->type.ToString());
+BoundPlan BindGap(const BoundPlan& input, Gap gap, const std::string& position) {
   BoundPlan plan;
   plan.schema = input.schema;
   auto unnest = std::make_shared<UnnestPlan>();
-  for (size_t i = 0; i < fields.size(); ++i) unnest->outputs.push_back({i, false});
-  unnest->times = static_cast<size_t>(found - fields.begin());
-  return FinishUnnest(input, std::move(plan), std::move(unnest), keep_empty, position);
+  for (size_t i = 0; i < input.schema.fields.size(); ++i) unnest->outputs.push_back({i, false});
+  unnest->gap = std::move(gap);
+  return FinishUnnest(input, std::move(plan), std::move(unnest), false, position);
 }
 
 namespace {
+uint64_t Plus(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
 // The number of elements in column `column` of the output of `plan`, at most. `rows` is that of its steps so far.
 std::optional<uint64_t> MostElements(const BoundPlan* plan, size_t column, uint64_t rows, const Table& table) {
   for (; plan; plan = plan->upstream.get()) {
@@ -460,7 +487,7 @@ std::optional<uint64_t> MostRows(const BoundPlan& plan, const Table& table) {
   uint64_t rows = table.num_rows(), most = rows;
   for (const auto* step : std::views::reverse(steps)) {
     if (!step->unnest) continue;
-    if (step->unnest->times) return {};
+    if (step->unnest->gap) return {};
     uint64_t made = step->unnest->keep_empty ? rows : 0;
     for (const auto list : step->unnest->lists) {
       const auto elements = MostElements(step->upstream.get(), list, most, table);

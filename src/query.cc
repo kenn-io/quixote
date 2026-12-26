@@ -576,6 +576,12 @@ Query Query::Limit(uint64_t rows, uint64_t offset) const {
     return detail::BindLimit(plan, rows, offset);
   }));
 }
+Query Query::FillGaps(std::string time, std::vector<std::string> series, FrameBound every, GapOptions options) const {
+  return Query(detail::QueryData::Derive(data_, [time = std::move(time), series = std::move(series), every = std::move(every),
+                                                 options = std::move(options)](const auto& plan) {
+    return detail::BindFillGaps(plan, time, series, every, options);
+  }));
+}
 Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                     std::vector<Expr> expressions, WindowFrame frame) const {
   return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
@@ -600,11 +606,6 @@ Query detail::QueryAccess::Call(const Query& query, std::shared_ptr<const HostFu
 Query detail::QueryAccess::Unnest(const Query& query, std::vector<std::string> columns, bool keep_empty, std::string position) {
   return Query(QueryData::Derive(query.data_, [columns = std::move(columns), keep_empty, position = std::move(position)](const auto& plan) {
     return BindUnnest(plan, columns, keep_empty, position);
-  }));
-}
-Query detail::QueryAccess::Repeat(const Query& query, std::string times, bool keep_empty, std::string position) {
-  return Query(QueryData::Derive(query.data_, [times = std::move(times), keep_empty, position = std::move(position)](const auto& plan) {
-    return BindRepeat(plan, times, keep_empty, position);
   }));
 }
 Query Query::Sort(std::vector<SortKey> keys) const {
@@ -711,7 +712,7 @@ void PlanText::Write(const Part& part) {
     if (stage.unnest) {
       std::string names;
       for (const auto list : stage.unnest->lists) names += (names.empty() ? "" : ", ") + stage.upstream->schema.fields[list].name;
-      if (stage.unnest->times) text_ += " -> repeat by " + stage.upstream->schema.fields[*stage.unnest->times].name;
+      if (stage.unnest->gap) text_ += " -> fill gaps of " + stage.upstream->schema.fields[stage.unnest->gap->time].name;
       else text_ += " -> unnest " + names;
       continue;
     }
