@@ -29,10 +29,10 @@ struct Directory {
   const std::filesystem::path path;
 };
 
-Query Numbers(const Session& session) {
+Query Numbers(const Session& session, int64_t rows = kRows, int64_t batch_rows = 1000) {
   std::vector<Batch> batches;
-  for (int64_t first = 0; first < kRows; first += 1000) {
-    std::vector<Cell> values(1000);
+  for (int64_t first = 0; first < rows; first += batch_rows) {
+    std::vector<Cell> values(batch_rows);
     std::iota(values.begin(), values.end(), first);
     batches.push_back(FixtureBatch(schema, {values}));
   }
@@ -260,14 +260,16 @@ void RowsThatFitStayInMemory() {
 // There is no room to copy this batch of the host as a whole, so it does not count yet. If it stayed in the channel until
 // memory is short, any number of them could pile up. So there is one at most, and the store copies it at once, by parts.
 void ALargeBatchDoesNotWait() {
-  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
   Session host(runtime, 48 << 20);
   const auto texts = [&](const char* length) {
     return host.Sql(std::string("SELECT lpad('', ") + length + ", 'x') AS t FROM n LIMIT 5", {{"n", Numbers(host)}}).Collect();
   };
   const Table small = texts("1000"), large = texts("1000000");
   const auto bytes = large.batches().front().num_rows() * 1'000'000;
-  Session session(runtime, bytes / 4 * 7);
+  // Less than twice the batch, and enough beside it that the rows stay in memory.
+  Session session(runtime, bytes + 2'900'000);
   const auto rows = std::make_shared<OutputState>();
   const auto part = std::make_shared<SharedResult>();
   rows->keeps_rows = true;
@@ -293,7 +295,7 @@ void ALargeBatchDoesNotWait() {
     return InvokeResult::Finished;
   }, {}, {}, 1);
   query->Wait();
-  CHECK(waits && stops && taken);
+  CHECK(waits && stops && taken && !runtime->stats().total_spilled_bytes);
 }
 
 // A thread adds rows and then asks the store to take them. If another one is in there, which may have looked before, the
@@ -320,18 +322,35 @@ void AMissedContextIsMadeUpFor() {
 }
 
 // Four threads of two readers have each read frames of 128 KiB. They must not keep the last one for the rest of the query.
+// A function of the host sees their sums, so they are done by then. A thread lets go of its rows when it comes back to
+// the reader, which can be a little later. So take the least memory over all of the many calls. The two joins around that
+// have up to 640 KiB of scratch space, and the last rows of the readers would come on top.
 void AReaderLetsGoOfItsLastRows() {
+  struct Observer final : FunctionEvaluator {
+    Observer(const Runtime& r, std::atomic<uint64_t>& bytes) : runtime(r), live(bytes) {}
+    Batch Evaluate(const Batch& arguments) override {
+      const auto now = runtime.stats().working_live_bytes;
+      for (auto least = live.load(); now < least && !live.compare_exchange_weak(least, now);) {}
+      return arguments;
+    }
+    void RequestCancel() noexcept override {}
+    const Runtime& runtime;
+    std::atomic<uint64_t>& live;
+  };
   const Directory directory;
   auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
   Session unlimited(runtime, 48 << 20);
   const auto texts = unlimited.Sql("SELECT x, lpad(CAST(x AS VARCHAR), 100, '-') AS t FROM n", {{"n", Numbers(unlimited)}}).Collect();
   Session session(runtime, 4 << 20);
-  auto stream = session.Sql("WITH p AS (SELECT t FROM texts LIMIT 40000) "
-                            "SELECT n.x, a.m, b.m FROM n, (SELECT count(t) AS m FROM p) AS a, (SELECT max(length(t)) AS m FROM p) AS b",
-                            {{"n", Numbers(session)}, {"texts", session.FromTable(texts)}}).Stream();
-  CHECK(stream.Next());
-  const auto stats = runtime->stats();
-  CHECK(stats.total_spilled_bytes > 0 && stats.working_live_bytes < 1200 << 10);
+  std::atomic<uint64_t> live{UINT64_MAX};
+  session.RegisterFunction("acme_look", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
+    return std::make_shared<Observer>(*runtime, live);
+  }});
+  const auto rows = session.Sql("WITH p AS (SELECT t FROM texts LIMIT 40000) "
+                                "SELECT max(acme_look(n.x + a.m + b.m)) AS y FROM n, (SELECT count(t) AS m FROM p) AS a, (SELECT max(length(t)) AS m FROM p) AS b",
+                                {{"n", Numbers(session, 4000, 5)}, {"texts", session.FromTable(texts)}}).Collect();
+  CHECK(Values(rows) == std::vector<Cell>{3999 + kRows + 100});
+  CHECK(runtime->stats().total_spilled_bytes > 0 && live < 700 << 10);
 }
 
 // The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.
