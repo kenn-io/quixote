@@ -148,7 +148,9 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
   `?` takes a value of its own, and every `$1` the same one: `SELECT $1 + $1`
   needs one value, and `SELECT ? + ?` two. `None` is a typed null. Binding
   multiple rows runs the statement once per row: queries return results in row
-  order, and other statements return the total affected row count. Zero rows run
+  order, and other statements return the total affected row count. If a query gives
+  its columns in another order for another row, as `SELECT * FROM read_parquet(?)`
+  can, their names tell where they belong. Other columns are an error. Zero rows run
   nothing. Multi-statement scripts and view definitions cannot use parameters.
 - `executemany` with an `INSERT ... VALUES` of one row, such as
   `INSERT INTO t VALUES (?, ?)`, adds up to 128 rows at a time. Other

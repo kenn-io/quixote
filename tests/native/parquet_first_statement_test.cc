@@ -279,7 +279,7 @@ void LongStatementsDropTheRest() {
   }
 }
 
-// INSERT plans a SELECT * once to count its columns, and then again.
+// INSERT plans a SELECT * once to count its columns, and then again. Both plans use the files that the first one opened.
 void PlansTwiceReadsOnce() {
   Fixture f;
   f.Write(f.Path("t"), 1000, 30, 2);
@@ -294,7 +294,8 @@ void PlansTwiceReadsOnce() {
     return start && end ? std::optional(*end - *start) : std::nullopt;
   };
   const auto first = run(), second = run();
-  if (first && second) CHECK(*second - *first >= 2 * footer && *second - *first < 3 * footer);  // The second one reads it twice.
+  // Registering the file has read the footer for the first INSERT.
+  if (first && second) CHECK(*second - *first >= footer && *second - *first < 2 * footer);
 }
 
 void CountsItsFooters() {

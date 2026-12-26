@@ -367,6 +367,30 @@ void SessionTest() {
   RunMixed("session", run);
 }
 
+// What the parser counts as depth does not depend on the stack, so this has a large one.
+void CountedDepthTest() {
+  Session session(Runtime::Make({.cpu_threads = 1}));
+  const auto run = [&](const std::string& sql) -> std::string {
+    try { (void)session.Sql(sql).Collect(); } catch (const EngineError& e) { return e.what(); }
+    return {};
+  };
+  // Parentheses do not hide a chain, and a long OR is no depth at all.
+  CHECK(IsDepthError(run("SELECT " + Repeat("NOT ", 129) + "TRUE")) && IsDepthError(run("SELECT 1" + Repeat(" + 1", 1001))));
+  std::string sums = "1", ors = "FALSE", distinct = "TRUE", cases = "1";
+  for (int i = 0; i < 5; ++i) {
+    sums = "(" + sums + Repeat(" + 1", 300) + ")";
+    ors = "(" + ors + Repeat(" OR FALSE", 300) + ")";
+  }
+  CHECK(IsDepthError(run("SELECT " + sums)));
+  // Forms that are written twice when they are planned. Planning them again at each level would never end here.
+  for (int i = 0; i < 24; ++i) {
+    distinct = "(" + distinct + " IS DISTINCT FROM FALSE)";
+    cases = "CASE " + cases + " WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 3 END";
+  }
+  CHECK(run("SELECT CAST(CASE WHEN NOT " + ors + " AND (" + ors + " OR TRUE) AND " + distinct + " AND " + cases +
+            " = 1 THEN '1' ELSE 'wrong' END AS INTEGER)").empty());
+}
+
 // The conditions of WHERE go down through a chain of LATERAL by a second recursion, on top of the first. A small stack
 // ends the first one before the second can overflow, so this takes a larger one. The second one comes closest to its
 // end in the longest chain that the first one gets through, which is found by halving.
@@ -597,6 +621,7 @@ int main() {
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
   OnSmallStack(SessionTest);
+  OnSmallStack(CountedDepthTest, 16 * kSmallStack);
   OnSmallStack(LateralChainTest, kSanitized ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
   OnSmallStack(NestedExpressionTest);

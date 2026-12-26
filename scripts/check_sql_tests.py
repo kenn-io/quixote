@@ -3,6 +3,7 @@
 
     uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
+    uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
 
 The second argument is the test program, which reads the files. The names, types and values of a result have to be the same,
 and a statement that fails in the file has to fail. Where DuckDB has another answer, a comment above `skipif duckdb` says why.
@@ -11,14 +12,17 @@ INTEGER in DuckDB.
 """
 import argparse
 from decimal import Decimal
+import functools
 import json
 import math
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 UNITS = {"s": 0, "ms": 3, "us": 6, "ns": 9}
 
@@ -150,10 +154,14 @@ class Quixote:
         self.errors, self.fault = Exception, ()
         self.kinds = {"Invalid": ValueError, "Type": TypeError, "NotImplemented": NotImplementedError,
                       "ResourceLimit": quixote.ResourceLimitError, "IO": OSError}
-        self.session = quixote.Session(quixote.Runtime(cpu_threads=4))
+        self.make_session = lambda: quixote.Session(quixote.Runtime(cpu_threads=4))
+        self.session = self.make_session()
 
     def query(self, sql):
-        table = pa.table(self.session.sql(sql).collect())
+        return self.collect(self.session, sql)
+
+    def collect(self, session, sql):
+        table = pa.table(session.sql(sql).collect())
         table.validate(full=True)  # The offsets, the counts of NULLs and the texts, which no row shows.
         return table
 
@@ -168,6 +176,48 @@ class Quixote:
 
     def same_names(self, ours, theirs):
         return ours == theirs
+
+
+class QuixoteFiles(Quixote):
+    """The package again, but each query reads copies of the tables from Parquet files that PyArrow wrote. A row group has one
+    row or a few, so the rows come in many batches, and in forms that Quixote reads but does not write."""
+    FORMS = {
+        "one row in a group": {"row_group_size": 1},
+        "decimals as integers": {"row_group_size": 1, "store_decimal_as_integer": True, "data_page_version": "2.0"},
+        "dictionaries that end early": {"row_group_size": 5, "store_decimal_as_integer": True, "dictionary_pagesize_limit": 8, "write_batch_size": 1},
+    }
+
+    def __init__(self, form):
+        super().__init__()
+        self.name, self.form = f"The package with Parquet files, {form},", self.FORMS[form]
+        self.folder, self.files, self.copies = tempfile.TemporaryDirectory(), 0, None
+
+    def copy(self):
+        """A session that has a view of a file in the place of each table and view."""
+        if self.copies is None:
+            self.copies = self.make_session()
+            for name in sorted(set(self.session.tables())):
+                for schema in ("main", "temp"):
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    try:
+                        table = super().query(f"SELECT * FROM {schema}.{quoted}")
+                    except ValueError:
+                        continue  # Only the other schema has it.
+                    self.files += 1
+                    path = f"{self.folder.name}/{self.files}.parquet"
+                    pq.write_table(table, path, **self.form)
+                    self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {quoted} AS SELECT * FROM read_parquet('{path}')")
+        return self.copies
+
+    def query(self, sql):
+        return self.collect(self.copy(), sql)
+
+    def execute(self, sql):
+        if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.
+            self.query(sql)
+            return
+        self.copies = None
+        super().execute(sql)
 
 
 def difference(engine, test):
@@ -197,18 +247,12 @@ def difference(engine, test):
     return f"{len(rows)} rows, and {len(expected)} in the file. Row {at + 1} is the first other one\n    file:   {show[0]}\n    engine: {show[1]}"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("engine", choices=["duckdb", "quixote"])
-    parser.add_argument("sqltest", help="the test program")
-    parser.add_argument("paths", nargs="+", help="files or folders")
-    arguments = parser.parse_args()
-    listed = subprocess.run([arguments.sqltest, "--list", *arguments.paths], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
-    files = {}
-    for line in listed.stdout.splitlines():
-        test = json.loads(line)
-        files.setdefault(test["file"], []).append(test)
-    make = DuckDB if arguments.engine == "duckdb" else Quixote
+# What makes a new engine for each file. All files run with one after the other.
+ENGINES = {"duckdb": [DuckDB], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS]}
+
+
+def compare(make, files):
+    """Runs all files and says what differs. Returns in how many tests."""
     same = explained = wrong = 0
     for path, tests in files.items():
         engine = make()
@@ -220,9 +264,24 @@ def main():
             wrong += 1
             where = f" with {test['loop']}" if test["loop"] else ""
             print(f"{path}:{test['line']}{where}: {found or 'DuckDB agrees, so leave out `skipif duckdb`'}\n    {test['sql'][:500]}\n")
-    print(f"{make.name} agrees with {same} tests in {len(files)} files" + (f", differs in {explained} that say why" if explained else "") +
-          (f", and differs in {wrong}" if wrong else ""))
-    return 1 if wrong or not files else 0
+    if files:
+        print(f"{engine.name} agrees with {same} tests in {len(files)} files" + (f", differs in {explained} that say why" if explained else "") +
+              (f", and differs in {wrong}" if wrong else ""))
+    return wrong
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("engine", choices=ENGINES)
+    parser.add_argument("sqltest", help="the test program")
+    parser.add_argument("paths", nargs="+", help="files or folders")
+    arguments = parser.parse_args()
+    listed = subprocess.run([arguments.sqltest, "--list", *arguments.paths], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    files = {}
+    for line in listed.stdout.splitlines():
+        test = json.loads(line)
+        files.setdefault(test["file"], []).append(test)
+    return 1 if sum([compare(make, files) for make in ENGINES[arguments.engine]]) or not files else 0
 
 
 if __name__ == "__main__":

@@ -11,8 +11,12 @@
 namespace sqltest {
 struct Settings {
   std::size_t threads = 4;
-  // Even a few rows are divided among all threads and joins, as if there were millions of them.
+  // Even a few rows are divided among all threads and joins, as if there were millions of them, and there is a directory for
+  // what does not fit into memory.
   bool stress = false;
+  // For each query, in KiB, or 0 for no small limit. It gives the right answer or says that it needs more memory. Statements
+  // that change tables have no limit.
+  std::size_t memory = 0;
 };
 
 struct Failure {
@@ -24,6 +28,7 @@ struct Failure {
 
 struct Result {
   std::size_t queries = 0, statements = 0;  // Those that ran.
+  std::size_t spilled = 0, limited = 0;     // Queries that wrote to disk, and those that needed more memory.
   std::vector<Failure> failures{};
   std::vector<Record> unanswered{};  // Queries without an answer, now with the one of the engine. Each is a failure, too.
 };

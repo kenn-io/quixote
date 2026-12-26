@@ -1,0 +1,87 @@
+# Expressions without a column are computed when the query is planned. Nobody can see that.
+
+statement ok
+CREATE TABLE empty (x BIGINT)
+
+statement ok
+CREATE TABLE neg AS SELECT * FROM (VALUES (-3), (0)) AS v(x)
+
+# A condition without a table.
+query
+SELECT 1 AS a WHERE FALSE
+----
+a int64
+
+query
+SELECT (SELECT 1 WHERE FALSE) AS a
+----
+a int64
+NULL
+
+# A text with 64-bit offsets is compared with a computed one.
+# DuckDB has no such type.
+skipif duckdb
+statement ok
+CREATE TABLE large AS SELECT * FROM (VALUES ('x'::LARGE_VARCHAR), ('y'::LARGE_VARCHAR)) AS v(s)
+
+# DuckDB has no such type.
+skipif duckdb
+query
+SELECT s FROM large WHERE s = LOWER('X')
+----
+s large_utf8
+x
+
+# One that fails is an error only if a row needs it.
+query
+SELECT 1 % 0 AS r FROM empty
+----
+r int64
+
+query
+SELECT CAST(1000 AS DECIMAL(2,0)) AS r FROM empty
+----
+r decimal128(2, 0)
+
+query
+SELECT CAST('abc' AS INTEGER) AS r FROM empty
+----
+r int32
+
+statement error Invalid
+SELECT 1 % 0 AS r FROM neg
+----
+division by zero
+
+statement error Invalid
+SELECT CAST(1000 AS DECIMAL(2,0)) AS r FROM neg
+----
+does not fit decimal128(2, 0)
+
+statement error Invalid
+SELECT CAST('abc' AS INTEGER) AS r FROM neg
+----
+cannot be converted to int32
+
+query
+SELECT CASE WHEN x > 0 THEN 1 % 0 ELSE x END AS r FROM neg ORDER BY x
+----
+r int64
+-3
+0
+
+query
+SELECT CASE WHEN FALSE THEN 1 % 0 ELSE 42 END AS r
+----
+r int64
+42
+
+# In DuckDB the literals are INTEGER, and the difference of two decimals has one more digit.
+skipif duckdb
+query
+SELECT 1 + CAST(NULL AS INTEGER) AS a, NULLIF(5, 5) AS b, NULLIF(5, 6) AS c, 0.06 - 0.01 AS d, LOWER('Quixote') || '!' AS e,
+       CAST(1.5 AS REAL) + CAST(2.25 AS REAL) AS f, CAST('18446744073709551615' AS UBIGINT) + CAST(0 AS UBIGINT) AS g,
+       -0.0::DOUBLE AS h, 0.0::DOUBLE / 0.0::DOUBLE AS i
+----
+a int64  b int64  c int64  d decimal128(3, 2)  e utf8    f float32  g uint64              h float64  i float64
+NULL     NULL     5        0.05                quixote!  3.75       18446744073709551615  -0.0       nan

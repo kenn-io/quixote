@@ -278,6 +278,11 @@ struct StatementState {
   void ReadAlone() noexcept;
   // What registering files has left for the first statement that reads any.
   std::unique_ptr<detail::OpenedFilesMap> left_open;
+  // The files that each path or pattern of the statement stands for, and the scans it has opened, by format. A statement
+  // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
+  // also parses its footer, so all references share the immutable scan.
+  std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
+  std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
@@ -293,10 +298,6 @@ struct PlannerState {
   const std::vector<BoundParam>& params;
   detail::CatalogSnapshot catalog = statement.catalog;
   const TableResolver* table_resolver = nullptr;
-  // The scans this statement has opened, by format and paths. Opening a file parses its
-  // footer, so later references reuse the immutable scan and its version of the file.
-  // Only the queries own a scan, so a file that the plan does not read is closed at once.
-  std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   // The common table expressions being planned, the innermost last. None of them can be read yet.

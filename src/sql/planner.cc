@@ -338,8 +338,8 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
 // look like one repeated subplan.
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
                 const std::vector<std::string>& paths) {
-  auto& opened = st.file_scans[{format, paths}];
-  if (auto scan = opened.lock()) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
+  auto& opened = st.statement.file_scans[{format, paths}];
+  if (opened) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened));
   auto& left_open = st.statement.left_open;
   if (!left_open) left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
   std::shared_ptr<const detail::OpenedFiles> left;
@@ -410,8 +410,9 @@ std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& r
   if (unbound) throw UnboundTableParam{};
   std::vector<std::string> expanded;
   for (const auto& p : raw) {
-    auto ex = detail::CatalogAccess::ExpandFilePath(p, format);
-    expanded.insert(expanded.end(), ex.begin(), ex.end());
+    auto& files = st.statement.file_lists[{std::string(format), p}];
+    if (files.empty()) files = detail::CatalogAccess::ExpandFilePath(p, format);
+    expanded.insert(expanded.end(), files.begin(), files.end());
   }
   if (expanded.empty()) Fail(ref.pos, fn + " matched no files");
   return expanded;
@@ -563,18 +564,22 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   return {detail::UnionAllInOrder(parts), std::move(out_cols)};
 }
 
-// The declared primary key of a table, as a dependency over this reference's columns.
-// `cols` are the table's columns in schema order.
-std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const std::vector<ColumnRef>& cols) {
+// The declared primary key of a table, as a dependency over this reference's columns. `cols` are those of `table`
+// in its order. A file can have others than when it was registered, or the same ones in another order. So the key goes
+// by name, and as when it was declared, each of its columns has to be there.
+std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const Schema& table, const std::vector<ColumnRef>& cols) {
   if (obj.primary_key.empty()) return {};
-  const auto& fields = obj.table_schema().fields;
-  if (fields.size() != cols.size()) return {};
-  KeyDependency dependency;
-  for (const auto& name : obj.primary_key) {
-    const auto field = std::ranges::find(fields, name, &Field::name);
-    if (field == fields.end()) return {};
-    dependency.key.push_back(cols[static_cast<size_t>(field - fields.begin())].physical);
+  std::vector<std::string> key;
+  try {
+    key = detail::ResolvePrimaryKey(obj.name, table, obj.primary_key);
+  } catch (const EngineError& error) {
+    throw EngineError(error.code(), std::string(error.what()) + ". The file has changed since it was registered with this key; register it again");
   }
+  const auto& fields = table.fields;
+  if (fields.size() != cols.size()) return {};  // Some cannot be read.
+  KeyDependency dependency;
+  for (const auto& name : key)
+    dependency.key.push_back(cols[static_cast<size_t>(std::ranges::find(fields, name, &Field::name) - fields.begin())].physical);
   for (const auto& c : cols) dependency.determined.push_back(c.physical);
   return {std::move(dependency)};
 }
@@ -584,8 +589,9 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   // A table, a registered query or a file: every read of it gives the same rows.
   auto read = [&](Query q, const detail::UnreadColumns* unread = nullptr) {
     std::vector<ColumnRef> cols;
-    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases, unread);
-    auto keys = DeclaredKeys(obj, cols);
+    const Query table = q;
+    q = RenameToFresh(st, table, std::move(qualifier), cols, col_aliases, unread);
+    auto keys = DeclaredKeys(obj, table.schema(), cols);
     Relation rel{q, std::move(cols), std::move(keys)};
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
     return rel;

@@ -1,6 +1,7 @@
 """The comparison of the tests in tests/sql with another engine finds what differs. The test program is a stand-in here, which
 writes down the tests as `sqltest --list` does."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -64,6 +65,25 @@ def test_values_at_the_limits_and_odd_names(tmp_path, engine):
               ("a float32", "b float32", "c float32", "d float32", "e float64"), ("100000010.0", "100000000000.0", "3.4028235e+38", "-3.4028235e+38", "1e+16")),
         query("SELECT {'a  b': 1, 'c\"d': 2} AS s", ('s "struct<a  b: int64, c\\"d: int64>"',), ('{"a  b": 1, "c\\"d": 2}',)), engine=engine)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_tables_can_come_from_parquet_files(tmp_path):
+    pytest.importorskip("quixote")
+    if not os.getenv("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    tests = [
+        {"sql": "CREATE TABLE t AS SELECT * FROM (VALUES (1, 12.50::DECIMAL(12, 2)), (2, NULL)) AS v(i, d)", "count": 2},
+        {"sql": "CREATE VIEW w AS SELECT d FROM t"}, {"sql": "CREATE TEMP TABLE w AS SELECT 5 AS x"},
+        # The second session reads files, and the first one still changes its tables.
+        query("SELECT i, d FROM t ORDER BY i", ("i int64", "d decimal128(12, 2)"), ("1", "12.50"), ("2", "NULL")),
+        query("SELECT (SELECT max(d) FROM main.w) AS a, (SELECT x FROM w) AS b", ("a decimal128(12, 2)", "b int64"), ("12.50", "5")),
+        {"sql": "INSERT INTO t VALUES (3, 7)", "count": 1},
+        query("SELECT count(*) AS n, sum(i) AS s FROM t", ("n int64", "s int64"), ("3", "6")),
+        {"sql": "SELECT ('x' || i)::INTEGER FROM t", "kind": "Invalid", "error": "cannot be converted to int32"}]
+    right = compare(tmp_path, *tests, engine="quixote-parquet")
+    assert right.returncode == 0 and right.stdout.count("agrees with 8 tests") == 3, right.stdout + right.stderr
+    wrong = compare(tmp_path, *tests[:-1], tests[-1] | {"kind": "Type"}, query("SELECT max(i) AS m FROM t", ("m int64",), ("2",)), engine="quixote-parquet")
+    assert wrong.returncode == 1 and "another error" in wrong.stdout and wrong.stdout.count("and differs in 2") == 3, wrong.stdout + wrong.stderr
 
 
 def test_the_package_has_types_that_duckdb_does_not_have(tmp_path):

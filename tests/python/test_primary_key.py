@@ -355,6 +355,31 @@ def test_declared_key_lasts_until_the_table_changes(runtime, tmp_path):
             assert group_keys(session.sql(sql.format(name))) == [1]
 
 
+def test_a_key_of_a_file_that_is_written_again(runtime, tmp_path):
+    import pyarrow.parquet as pq
+    path = tmp_path / "customer.parquet"
+    rows = {"id": [1, 2, 3], "city": [10, 10, 20], "since": [5, 5, 6]}
+    with qe.Session(runtime) as session:
+        session.register("orders", pa.table({"customer": [1, 1, 2, 2, 3]}))
+        pq.write_table(pa.table(rows), path)
+        session.register("customer", str(path), primary_key=["id"])
+        sql = "SELECT c.city, c.id, count(*) AS n FROM orders JOIN customer AS c ON orders.customer = c.id GROUP BY c.city, c.id ORDER BY 1, 2"
+        expected = {"city": [10, 10, 20], "id": [1, 2, 3], "n": [2, 2, 1]}
+        # The key goes with the name of its column, wherever the file has it now.
+        for names in (["id", "city", "since"], ["city", "id", "since"], ["since", "city", "id"], ["city", "id"]):
+            pq.write_table(pa.table({name: rows[name] for name in names}), path)
+            assert pa.table(session.sql(sql).collect()).to_pydict() == expected
+        # Its type does not matter, nor the case of its name.
+        pq.write_table(pa.table({"city": rows["city"], "ID": pa.array(rows["id"], pa.float64())}), path)
+        assert pa.table(session.sql(sql).collect()).to_pydict() == {"city": [10, 10, 20], "ID": [1, 2, 3], "n": [2, 2, 1]}
+        # Without the column, the key means nothing. That is an error, as when it is declared.
+        pq.write_table(pa.table({"city": rows["city"], "item": rows["id"], "since": rows["since"]}), path)
+        with pytest.raises(ValueError, match="primary key column not found in customer: id. The file has changed .* register it again"):
+            session.sql("SELECT count(*) FROM customer")
+        session.register("customer", str(path), primary_key=["item"])
+        assert pa.table(session.sql(sql.replace("c.id", "c.item")).collect()).to_pydict() == {"city": [10, 10, 20], "item": [1, 2, 3], "n": [2, 2, 1]}
+
+
 @pytest.mark.parametrize("key,message", [
     (["missing"], "primary key column not found"), (["id", "ID"], "listed twice"), ([], "at least one column"),
     # Two columns differ only by case, and SQL could not tell which one a query means either.

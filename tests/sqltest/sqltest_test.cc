@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -26,7 +27,8 @@ namespace {
 namespace fs = std::filesystem;
 using Words = std::vector<std::string>;
 
-const fs::path kFolder = fs::temp_directory_path() / "quixote sqltest";  // With a space.
+// With a space. Another run on the same machine has another one.
+const fs::path kFolder = fs::temp_directory_path() / ("quixote sqltest " + std::to_string(std::random_device{}()));
 
 struct Outcome {
   int code;
@@ -276,7 +278,7 @@ i int64  name utf8
 6        six
 )");
   const auto outcome = Call({"--threads", "2", path});
-  const std::string expected = path + ": 1 5\n\n" + path + R"(:5  the rows differ
+  const std::string expected = path + ": 1 5\n\n" + path + R"(:5  the rows differ (with --threads 2)
     SELECT i, name
     FROM t
     ORDER BY i
@@ -296,7 +298,7 @@ i int64  name utf8
 )";
   Expect(outcome.code == 1 && outcome.out == expected, "this picture:\n" + expected, outcome);
   const auto stress = Call({"--stress", path});
-  Expect(Contains(stress.out, path + ":5  the rows differ (with --stress)\n") && Contains(stress.out, "    again: sqltest --stress " + path + ":5\n"), "a failure that says how it ran", stress);
+  Expect(Contains(stress.out, path + ":5  the rows differ (with --stress --threads 2)\n") && Contains(stress.out, "    again: sqltest --stress --threads 2 " + path + ":5\n"), "a failure that says how it ran", stress);
   const auto terminal = Call({path}, true);
   Expect(Contains(terminal.out, "\x1b[31m- 4        for   <- expected\x1b[0m"), "colors at a terminal", terminal);
 
@@ -435,6 +437,9 @@ void TestArguments() {
   refuses({"-j", "0", good}, "-j needs a number");
   refuses({"-j", "many", good}, "-j needs a number");
   refuses({"--threads"}, "--threads needs a number");
+  refuses({"--memory", "0", good}, "--memory needs a number");
+  refuses({"--little-memory", "--memory", "8", good}, "--little-memory has its own limits");
+  refuses({"--complete", "--stress", good}, "--complete takes the answers of an ordinary run");
   refuses({good + "x"}, "no such file");
   refuses({good, (kFolder / "nothing.test").generic_string()}, "no such file");
   refuses({(kFolder / "empty").generic_string()}, "no tests in ");
@@ -489,6 +494,8 @@ std::string InProcess(const Body& body, const End& end, int signal) {
   if (!child) {
     dup2(pipes[1], STDOUT_FILENO), dup2(pipes[1], STDERR_FILENO);
     close(pipes[0]), close(pipes[1]);
+    // Whoever runs the tests in the background ignores the interrupt.
+    std::signal(SIGINT, SIG_DFL);
     alarm(40);  // Ends the process if `end` never does. Then this test fails, and nothing is left behind.
     sqltest::NameRunningAtTheEnd();
     body();
@@ -542,14 +549,36 @@ void TestStress() {
   Expect(outcome.code == 0 && rows == 1 && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
   rows = usual;
 }
+
+// A query with little memory is right, or says that it needs more. Everything else is a failure.
+void TestLittleMemory() {
+  // The sort has to write to disk with 256 KiB, and it cannot run with 1 KiB.
+  const std::string sorts = "query\nSELECT max(i) AS m, count(*) AS n FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n2999     3000\n";
+  const auto sort = Write("sort.test", sorts);
+  for (const std::string stress : {"", "--stress"}) {
+    Words arguments{"--memory", "256", sort};
+    if (!stress.empty()) arguments.insert(arguments.begin(), stress);
+    const auto written = Call(arguments);
+    Expect(written.code == 0 && Contains(written.out, stress.empty() ? "1 query wrote to disk and 0 needed more memory" : "2 queries wrote to disk and 0 needed more memory"), "a sort that writes to disk", written);
+  }
+  const auto none = Call({"--memory", "1", sort});
+  Expect(none.code == 0 && Contains(none.out, "0 queries wrote to disk and 1 needed more memory"), "a sort without memory", none);
+
+  const auto wrong = Call({"--little-memory", Write("wrong.test", "statement ok\nCREATE TABLE t AS SELECT i FROM range(20000) AS r(i)\n\nquery\nSELECT 1 AS x\n----\nx int64\n2\n")});
+  Expect(wrong.code == 1 && Contains(wrong.out, "the rows differ (with --memory 256)") && Contains(wrong.out, "again: sqltest --memory 256 "), "a wrong answer with little memory", wrong);
+  // The table is made without a limit. The query that has to fail does so, or needs more memory.
+  const auto errors = Call({"--little-memory", Write("errors.test", "statement ok\nCREATE TABLE t AS SELECT i, i::VARCHAR || 'x' AS s FROM range(20000) AS r(i)\n\nstatement error Invalid\nSELECT s::INTEGER FROM t\n----\n"
+                                                                    "cannot be converted to int32\n\nstatement error Type\nSELECT 1 + nothing\n----\nx\n")});
+  Expect(errors.code == 1 && Contains(errors.out, "1 failed") && Contains(errors.out, "expected an error of the kind Type, got Invalid"), "another error is one", errors);
+}
 }  // namespace
 
 int main() {
-  fs::remove_all(kFolder);
 #ifndef _WIN32
   TestLastWords();  // Before there are other threads, which a new process would not have.
 #endif
   TestStress();
+  TestLittleMemory();
   TestAnswers();
   TestOrder();
   TestStatements();

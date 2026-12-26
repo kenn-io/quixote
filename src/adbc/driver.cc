@@ -1134,6 +1134,30 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   return rows;
 }
 
+// The rows of a query for each row of bound parameters, one after the other. UNION ALL goes by the place of a column. But
+// a statement such as SELECT * FROM read_parquet(?) can have its columns in another order for another row.
+Query OneAfterTheOther(std::vector<Query> parts) {
+  const auto& first = parts.front().schema();
+  for (size_t part = 1; part < parts.size(); ++part) {
+    const auto& schema = parts[part].schema();
+    if (std::ranges::equal(first.fields, schema.fields, {}, &Field::name, &Field::name)) continue;
+    std::vector<Expr> columns;
+    for (const auto& wanted : first.fields) {
+      const auto& name = wanted.name;
+      auto field = std::ranges::find(schema.fields, name, &Field::name);
+      if (field == schema.fields.end())
+        field = std::ranges::find(schema.fields, detail::FoldAscii(name), [](const Field& f) { return detail::FoldAscii(f.name); });
+      if (field == schema.fields.end() || schema.fields.size() != first.fields.size())
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "row " + std::to_string(part + 1) + " of the bound parameters gives other columns than the first row: " +
+                                               (field == schema.fields.end() ? "there is no '" + name + "'" : std::to_string(schema.fields.size()) +
+                                                " and not " + std::to_string(first.fields.size())));
+      columns.push_back(Col(field->name).Alias(name));
+    }
+    parts[part] = parts[part].Select(std::move(columns));
+  }
+  return detail::UnionAllInOrder(parts);
+}
+
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
   st.InvalidateActive();
   if (rows_affected) *rows_affected = -1;
@@ -1184,7 +1208,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         parts.push_back(sql::PlanStatement(session, statements.front(), {}, params, {}, exec_time_us));
       }
       if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      auto execution = StartStream(detail::UnionAllInOrder(parts), *st.connection);
+      auto execution = StartStream(OneAfterTheOther(std::move(parts)), *st.connection);
       st.SetActive(execution);
       if (cancelled()) {
         st.InvalidateActive();
@@ -1337,7 +1361,7 @@ Schema ExecuteSchema(StatementState& st) {
       std::vector<Query> parts;
       parts.reserve(rows.size());
       for (const auto& params : rows) parts.push_back(sql::PlanStatement(*st.connection->session, stmt, {}, params));
-      return detail::UnionAllInOrder(parts).schema();
+      return OneAfterTheOther(std::move(parts)).schema();
     }
     if (!rows.empty()) row = std::move(rows.front());
   }

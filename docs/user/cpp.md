@@ -318,8 +318,9 @@ The program prints `now=140` and `change=20`.
   read the same tables again. So they need a source that can be opened several times, as in
   `FromSource(schema, open)`.
 - **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
-  **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression.
-  They can stand before the alias or, as in DuckDB, after it.
+  **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. You always get microseconds, and a
+  time with finer digits is an error. Both can be any constant expression. They can stand
+  before the alias or, as in DuckDB, after it.
 - **No such version.** Throw an exception that says why. Quixote never reads the current table
   instead. If your class does not override `ResolveTableAt`, `AT` is an error, and so it is
   for a table that is not in your catalog.

@@ -149,6 +149,78 @@ void SharedRowsAreTaken(size_t contexts) {
   }
 }
 
+// Nobody is woken for the last batches of a shared part, so the context that finds them unread has to ask for them itself.
+// Here it comes from three readers of another part whose rows nobody takes yet, and has asked for those before. Both
+// contexts have to be in the stage at the same time for that, so this takes several threads and many rounds.
+void ReadersInFrontDoNotHideAPart() {
+  const SpillDirectory directory;
+  Fixture f(2, directory.path, uint64_t{1} << 30);
+  std::vector<Batch> batches;
+  for (int64_t batch = 0; batch < 4; ++batch) batches.push_back(FixtureBatch(kPairs, {Cells{1, 1}, Cells{2 * batch, 2 * batch + 1}}));
+  const auto numbered = [&](std::vector<Batch> rows, const std::string& name) {
+    return f.session.FromTable(Table::FromBatches(kPairs, std::move(rows))).Window({}, {}, {RowNumber().Alias(name)}).Select({Col(name)});
+  };
+  const auto few = numbered({FixtureBatch(kPairs, {Cells{1, 1, 1}, Cells{1, 2, 3}})}, "few");
+  const auto part = numbered(std::move(batches), "x0");
+  auto query = part.Join(part.Select({Col("x0").Alias("y")}), {"x0"}, {"y"}).Select({Col("x0")});
+  for (int reader = 1; reader <= 3; ++reader) {
+    const auto last = "x" + std::to_string(reader - 1), next = "x" + std::to_string(reader);
+    query = few.Join(query, {}, {}, JoinType::Inner, Col("few").Less(Lit(int64_t{2})).And(Col(last).Greater(Lit(int64_t{0}))))
+                .Select({Col(last).Alias(next)});
+  }
+  for (uint64_t seed = 0; seed < 400; ++seed) {
+    f.order->Seed(seed);
+    auto stream = query.Stream();
+    CHECK(f.order->TakeAll(stream, 3) == 8);
+  }
+}
+
+// Once the rows of a shared part go to disk, the step that keeps them takes one batch at a time, and all others wait in the
+// stage before it. Whoever hands on one of these and has nothing else to do must not go to sleep without asking that step.
+// Each kind of stage has its own reasons to wait.
+void NoRowsAreLeftBeforeTheDisk() {
+  const SpillDirectory directory;
+  // The filter leaves batches that are smaller than what one write takes. After a write, all contexts look again. The scan
+  // stood still in nearly every order, so it gets some more of them.
+  const std::string rows = "(SELECT range AS k, range + 1 AS u, range + 2 AS v FROM range(1500000) WHERE range % 30 = 0)";
+  const std::string parts[]{
+      "SELECT k, u, v FROM " + rows,
+      "SELECT k, u, v FROM " + rows + " LIMIT 1000000",
+      "SELECT x.k, x.u, y.v FROM " + rows + " x JOIN " + rows + " y ON x.k = y.k",
+      "SELECT k, max(u) AS u, max(v) AS v FROM " + rows + " GROUP BY k",
+      "SELECT k, u, v FROM " + rows + " ORDER BY k % 1000",
+      "SELECT k, u, r AS v FROM (SELECT k, u, row_number() OVER (ORDER BY k DESC) AS r FROM " + rows + ")",
+      "SELECT k, u, v FROM " + rows + " WHERE k < 750000 UNION ALL SELECT k, u, v FROM " + rows + " WHERE k >= 750000"};
+  bool spilled = false;
+  for (const size_t contexts : {2, 3}) {
+    Fixture f(contexts, directory.path, (contexts + 2) << 20);
+    std::vector<Batch> batches;
+    for (int64_t batch = 0; batch < 6; ++batch) {
+      Cells keys;
+      for (int64_t i = 0; i < 6; ++i) keys.push_back(batch * 240000 + i * 30);
+      batches.push_back(FixtureBatch(kPairs, {keys, keys}));
+    }
+    const auto few = f.session.FromTable(Table::FromBatches(kPairs, std::move(batches)));
+    for (const auto& sql : parts) {
+      const auto part = f.session.Sql(sql);
+      const auto query = few.Join(part, {"a"}, {"k"})
+                             .Join(part.Select({Col("k").Alias("again"), Col("u").Alias("u2"), Col("v").Alias("v2")}), {"a"}, {"again"})
+                             .Select({Col("u"), Col("v"), Col("u2"), Col("v2")});
+      for (uint64_t seed = 0; seed < (sql == parts[0] ? 4 : 1); ++seed) {
+        f.order->Seed(seed);
+        try {
+          auto stream = query.Stream();
+          CHECK(f.order->TakeAll(stream) == 36);
+          spilled |= f.made.first->stats().peak_spilled_bytes > 0;
+        } catch (const std::exception& error) {
+          throw std::runtime_error(std::to_string(contexts) + " contexts, seed " + std::to_string(seed) + ", " + sql + ": " + error.what());
+        }
+      }
+    }
+  }
+  CHECK(spilled);
+}
+
 Table Counts(const std::vector<Cells>& counts) {
   const Schema schema{{{"c", Type::Int64, false, {}}}, {}};
   std::vector<Batch> batches;
@@ -366,6 +438,7 @@ int main() {
       {"SharedRowsAreTaken", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) SharedRowsAreTaken(contexts);
       }},
+      {"ReadersInFrontDoNotHideAPart", ReadersInFrontDoNotHideAPart}, {"NoRowsAreLeftBeforeTheDisk", NoRowsAreLeftBeforeTheDisk},
       {"ALongTextWaitsForMemory", ALongTextWaitsForMemory}, {"LongTextsAfterAQuietStretch", LongTextsAfterAQuietStretch},
       {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);

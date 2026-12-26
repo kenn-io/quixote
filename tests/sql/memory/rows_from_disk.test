@@ -1,0 +1,29 @@
+# Sorts, groupings and joins of 4,000 rows. With little memory they write to disk. Each text, truth value and list can be computed
+# from its number again, so that a wrong one shows after it was read back.
+
+statement ok
+CREATE TABLE t AS SELECT i, CASE WHEN i % 7 > 0 THEN 'text ' || i END AS s, i % 3 = 0 AS b, CASE WHEN i % 5 > 0 THEN [i, i + 1] END AS l FROM range(4000) AS r(i)
+
+# A sort in another order than that of the table.
+query
+SELECT count(*) AS n, count(*) FILTER (WHERE s IS DISTINCT FROM CASE WHEN i % 7 > 0 THEN 'text ' || i END) AS texts,
+       count(*) FILTER (WHERE b IS DISTINCT FROM (i % 3 = 0)) AS truths, count(*) FILTER (WHERE l IS DISTINCT FROM CASE WHEN i % 5 > 0 THEN [i, i + 1] END) AS lists,
+       max(r) AS most
+FROM (SELECT *, row_number() OVER (ORDER BY i * 7919 % 4001) AS r FROM t) AS sorted
+----
+n int64  texts int64  truths int64  lists int64  most int64
+4000     0            0             0            4000
+
+query
+SELECT count(*) AS n, count(*) FILTER (WHERE s IS DISTINCT FROM CASE WHEN i % 7 > 0 THEN 'text ' || i END) AS texts, max(c) AS most
+FROM (SELECT i, s, count(*) AS c FROM t GROUP BY i, s) AS groups
+----
+n int64  texts int64  most int64
+4000     0            1
+
+query
+SELECT count(*) AS n, count(*) FILTER (WHERE x.s IS DISTINCT FROM y.s) AS texts, count(*) FILTER (WHERE x.b <> y.b) AS truths
+FROM t AS x JOIN t AS y ON x.i = y.i
+----
+n int64  texts int64  truths int64
+4000     0            0
