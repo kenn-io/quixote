@@ -16,7 +16,7 @@
 #include "runtime.h"
 #include "shared_subplan.h"
 
-// The CPU threads of a runtime, for tests of who wakes whom. Tasks wait here until the test runs them, each one step of
+// The CPU and I/O threads of a runtime, for tests of who wakes whom. Tasks wait here until the test runs them, each one step of
 // one context, in an order that a seed determines. If none is left and the query has not finished, a wake is missing.
 // So a test needs no clock to find that out, and with one thread it can repeat it.
 //
@@ -27,8 +27,8 @@
 //   CHECK(order->waiting() == 5);  // Over a single small table a query has only one context.
 //   order->TakeAll(stream);  // Throws if the query stands still.
 //
-// Reads of files run on the I/O threads, and calls of the application on threads of their own. A query with such steps can
-// still go on when no task is left here, so its test has to know when they have ended.
+// Reads and writes of files are steps like all others. Calls of the application run on threads of their own. A query with
+// such calls can still go on when no task is left here, so its test has to know when they have ended.
 class ChosenOrder : public quixote::detail::Executor {
  public:
   explicit ChosenOrder(std::size_t contexts) : contexts_(contexts) {}
@@ -43,6 +43,8 @@ class ChosenOrder : public quixote::detail::Executor {
       auto executor = std::make_unique<ChosenOrder>(contexts);
       made = executor.get();
       return executor;
+    }, quixote::detail::MakeWaitingThreads, [](std::size_t threads) -> std::unique_ptr<Executor> {
+      return std::make_unique<Io>(*made, threads);
     });
     return {std::move(runtime), made};
   }
@@ -92,16 +94,10 @@ class ChosenOrder : public quixote::detail::Executor {
     }
   }
 
-  bool Submit(std::function<void()> task) override {
-    std::lock_guard lock(mutex_);
-    if (closed_) return false;
-    tasks_.push_back(std::move(task));
-    changed_.notify_one();
-    return true;
-  }
+  bool Submit(std::function<void()> task) override { return Add(std::move(task), Kind::Cpu); }
   std::size_t capacity() const noexcept override { return contexts_; }
   std::size_t metadata_bytes() const noexcept override { return sizeof(*this); }
-  bool IsWorker() const noexcept override { return works_; }
+  bool IsWorker() const noexcept override { return works_ == Kind::Cpu; }
   void Drain() override { RunAll(); }
   void Close() override {
     RunAll();
@@ -110,6 +106,36 @@ class ChosenOrder : public quixote::detail::Executor {
   }
 
  private:
+  enum class Kind { None, Cpu, Io };
+  // The runtime destroys it before the ChosenOrder.
+  class Io : public quixote::detail::Executor {
+   public:
+    Io(ChosenOrder& order, std::size_t threads) : order_(order), threads_(threads) {}
+    bool Submit(std::function<void()> task) override { return order_.Add(std::move(task), Kind::Io); }
+    std::size_t capacity() const noexcept override { return threads_; }
+    std::size_t metadata_bytes() const noexcept override { return sizeof(*this); }
+    bool IsWorker() const noexcept override { return works_ == Kind::Io; }
+    void Drain() override { order_.RunAll(); }
+    void Close() override { order_.RunAll(); }
+
+   private:
+    ChosenOrder& order_;
+    const std::size_t threads_;
+  };
+
+  bool Add(std::function<void()> task, Kind kind) {
+    std::lock_guard lock(mutex_);
+    if (closed_) return false;
+    tasks_.push_back([task = std::move(task), kind]() mutable {
+      const auto worked = std::exchange(works_, kind);
+      task();
+      task = {};
+      works_ = worked;
+    });
+    changed_.notify_one();
+    return true;
+  }
+
   void Work() {
     std::unique_lock lock(mutex_);
     for (;;) {
@@ -124,16 +150,14 @@ class ChosenOrder : public quixote::detail::Executor {
       tasks_.pop_back();
       ++running_;
       lock.unlock();
-      const bool worked = std::exchange(works_, true);
       task();
       task = {};
-      works_ = worked;
       lock.lock();
       --running_;
     }
   }
 
-  static inline thread_local bool works_ = false;
+  static inline thread_local Kind works_ = Kind::None;
   const std::size_t contexts_;
   std::mutex mutex_;
   std::condition_variable changed_;

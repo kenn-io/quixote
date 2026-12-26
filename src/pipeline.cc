@@ -741,11 +741,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_plan_->input = std::move(plan);
     }
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)  // That grouping makes no partitions.
+    if (!groups_.empty()) partition_limit_ = PartitionLimit(groups_.size());
     // With little memory the limit is low already. Tests that set it want no other reason for partitions.
     if (contexts > 1 && groups_.size() == contexts && input_rows_known_ && input_rows_ / contexts >= GroupCensus::kFewestContextRows &&
-        !has_distinct_ && PartitionLimit() > RadixGroupState::kTightActivateGroups &&
+        !has_distinct_ && partition_limit_ > RadixGroupState::kTightActivateGroups &&
         !PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
-      census_.emplace(resource_.get());
+      census_.emplace(resource_.get(), RadixGroupState::UsualLimit(contexts), partition_limit_);
 #endif
     repeated_ = RepeatedParts::Find(InputPlan());
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
@@ -1011,12 +1012,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (census_) groups_[index].read_rows += rows;
   }
 
-  // From so many groups in a context on, the grouping makes partitions. The more contexts, the more often each group
-  // would be in a table.
-  size_t PartitionLimit() const {
-    if (budget_->state()->limit / groups_.size() < (64ULL << 20)) return RadixGroupState::kTightActivateGroups;
-    return std::clamp<size_t>(RadixGroupState::kActivateGroups * 8 / groups_.size(),
-                              RadixGroupState::kTightActivateGroups, RadixGroupState::kActivateGroups);
+  // From so many groups in a context on, the grouping makes partitions.
+  size_t PartitionLimit(size_t contexts) const {
+    const auto memory = budget_->state()->limit;
+    if (memory / contexts < (64ULL << 20)) return RadixGroupState::kTightActivateGroups;
+    const auto usual = RadixGroupState::UsualLimit(contexts);
+    if (!input_rows_known_) return usual;
+    // More only if groups can repeat often enough.
+    return std::clamp<uint64_t>(input_rows_ / contexts / GroupCensus::kFewestMeets, usual,
+                                RadixGroupState::TableLimit(*plan_, contexts, LastCacheBytes(contexts), memory));
   }
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -1024,13 +1028,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // wait for a context to reach its limit. Call it without the lock: it hashes the groups.
   bool CountGroups(std::size_t index, uint64_t rows) {
     auto& context = groups_[index];
-    const auto limit = PartitionLimit();
-    if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done(limit)) return false;
+    context.kept_rows += rows;
+    if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done()) return false;
     const auto& state = *context.state;
     if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords() || !state.KeyRanges().empty() ||
         !state.OrderedKeys().empty()) return false;
-    census_->Add(context, rows);
-    return census_->ManyGroups(limit, input_rows_, groups_.size());
+    census_->Add(context);
+    return census_->ManyGroups(input_rows_, groups_.size());
   }
 #endif
 
@@ -1707,7 +1711,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         groups_[index].input_rows += selection ? selection->size() : count;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
-        size_t threshold = PartitionLimit();
+        size_t threshold = partition_limit_;
         if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
           threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
@@ -4911,6 +4915,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   bool input_rows_known_ = false;
+  size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
   bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
@@ -6733,8 +6738,9 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         StopUnreadParts(*stages);
         query.Wake();
       }
-      // A stage that keeps all rows can take them later. Contexts ask it whenever they look for work.
-      const bool published = !last && stage.output->sink_wake.exchange(false) && !stage.output->keeps_rows;
+      // Nobody is woken for the batches of a stage that keeps all rows. It can take them later, see below.
+      const bool added = !last && stage.output->sink_wake.exchange(false);
+      const bool published = added && !stage.output->keeps_rows;
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
@@ -6754,18 +6760,27 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;
-      // A context waiting to publish must remain available when the output
-      // slot opens or the preceding range finishes. Skip its input stages,
-      // unless its downstream consumer can immediately drain the full channel.
-      if (result == InvokeResult::OutputBlocked) {
-        if (stage.output->consumer != SIZE_MAX && stage.output->consumer != blocked_hop_consumer &&
-            hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
-            !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index)) {
+      const bool blocked = result == InvokeResult::OutputBlocked;
+      if (stage.output->consumer != SIZE_MAX && stage.output->has_batch.load(std::memory_order_acquire) &&
+          !query.HasOutstandingIO(index)) {
+        const bool asked = stage.output->consumer == blocked_hop_consumer;
+        // The rule for a stage that keeps all rows: a context that leaves batches in front of it and does not come back by
+        // itself has to ask it. That is so for every result but Ready, whatever the reason to wait, because all others can
+        // have passed that stage before, and nobody tells them. One with a read under way comes back. If another context is
+        // in that stage, it looks again, and after a write to disk all do. The stage can also leave the batches there on
+        // purpose, so it is asked again only if there are new ones.
+        const bool must_ask = stage.output->keeps_rows && (added || !asked);
+        // Any other consumer has been woken. This context is only faster, if it can drain the full channel at once.
+        if (must_ask || (blocked && !stage.output->keeps_rows && !asked && hops < 3 && !query.ShouldYield())) {
           ++hops;
           blocked_hop_consumer = stage.output->consumer;
           i = stage.output->consumer + 1;
           continue;
         }
+      }
+      // A context waiting to publish must remain available when the output
+      // slot opens or the preceding range finishes. Skip its input stages.
+      if (blocked) {
         i = stage.begin;
         continue;
       }

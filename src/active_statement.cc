@@ -80,8 +80,10 @@ void ActiveStatement::Finish() {
 }
 
 StatementReads* ActiveStatement::Reads() const noexcept {
-  for (const auto* statement = this; statement; statement = statement->asked_by_)
+  for (const auto* statement = this; statement; statement = statement->asked_by_) {
     if (statement->session_ == session_ && statement->reads_) return statement->reads_;
+    if (statement->reads_alone_) return nullptr;  // also one of another session
+  }
   return nullptr;
 }
 
@@ -89,8 +91,8 @@ void ActiveStatement::Check() const {
   if (cancelled()) ThrowCancelled();
 }
 
-ActiveStatement::Asking::Asking(const ActiveStatement& statement) noexcept : previous_(asking_host) {
-  asking_host = &statement;
+ActiveStatement::Asking::Asking(const ActiveStatement* statement) noexcept : previous_(asking_host) {
+  asking_host = statement;
 }
 ActiveStatement::Asking::~Asking() { asking_host = previous_; }
 }  // namespace quixote::detail

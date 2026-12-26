@@ -50,6 +50,8 @@ class ActiveStatement {
   // What this statement reads while it is planned, or the statement around it: one that the host plans to find an
   // answer, on the same thread and session, shares that. Null if neither is being planned.
   StatementReads* Reads() const noexcept;
+  // From now on, this statement and those inside of it share nothing with a statement around it, also when it runs.
+  void ReadAlone() const noexcept { reads_alone_ = true; }
   // Sets the first of these, and returns what it was.
   StatementReads* SetReads(StatementReads* reads) const noexcept { return std::exchange(reads_, reads); }
 
@@ -58,7 +60,7 @@ class ActiveStatement {
   template <class F>
   auto AskHost(F ask) const {
     Check();
-    const Asking asking(*this);
+    const Asking asking(this);
     return WithCleanup([&] {
       auto answer = [&] {
         try { return ask(context_); }
@@ -70,6 +72,13 @@ class ActiveStatement {
       Check();
       return answer;
     }, [&] { Check(); });
+  }
+  // Runs a call to the host that is no part of any statement on this thread, such as a commit. What the host plans inside
+  // of it reads a moment of its own, and is not cancelled together with the statement that ends here.
+  template <class F>
+  static void OnItsOwn(F call) {
+    const Asking asking(nullptr);
+    call();
   }
   // Throws what the host has thrown when it was asked, if it did. The planner can try something else after an error,
   // such as another type. It must not do that after an error of the host, which would be asked again.
@@ -89,10 +98,10 @@ class ActiveStatement {
 
  private:
   friend class ActiveStatements;
-  // While the host is asked on this thread. A statement that it plans to find its answer belongs to this one.
+  // While the host is asked on this thread. A statement that it plans to find its answer belongs to this one, if any.
   class Asking {
    public:
-    explicit Asking(const ActiveStatement& statement) noexcept;
+    explicit Asking(const ActiveStatement* statement) noexcept;
     ~Asking();
     Asking(const Asking&) = delete;
     Asking& operator=(const Asking&) = delete;
@@ -111,6 +120,7 @@ class ActiveStatement {
   CancelCallback with_outer_;
   const ActiveStatement* const asked_by_;  // The statement whose question to the host this one helps to answer.
   mutable StatementReads* reads_ = nullptr;
+  mutable bool reads_alone_ = false;
   mutable std::exception_ptr host_error_;
 };
 }  // namespace quixote::detail

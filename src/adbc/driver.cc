@@ -1214,7 +1214,9 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       };
       // Many rows for one INSERT go in together, some at a time, because most of what an INSERT costs does not depend on
       // its rows. If one of them fails, none of these is in the table yet. Then they go in one by one, so that the rows
-      // before it are there, and the error is its own. Long texts, which would be copied, go in with few rows or alone.
+      // before it are there, and the error is its own. That holds for tables of the session, and a session of the driver
+      // has no others. A catalog of an application can fail in its commit after it has kept the rows.
+      // Long texts, which would be copied, go in with few rows or alone.
       constexpr size_t kMostRows = 128, kMostText = 64 << 10;
       bool together = statements.size() == 1 && param_rows.size() > 1 && InsertsPlainRow(statements.front());
       size_t constant_text = 0;

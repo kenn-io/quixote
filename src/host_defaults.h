@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,5 +50,13 @@ std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t 
 // What a thread has of the fastest cache that is large enough for data: the L2 cache of its core, or its part of one that
 // several cores share. 1 MiB if the system does not say.
 std::size_t ThreadCacheBytes();
+
+// What each of `threads` threads has of the last caches before memory, if the system spreads the threads evenly over the
+// cores that this process may use: their part of all such caches, but no more than one whole cache. 4 MiB if the system
+// does not say.
+std::size_t LastCacheBytes(std::size_t threads);
+std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> caches);
+// The CPUs of a list as Linux writes it, such as "0-3,8". Empty if it is not one.
+std::vector<std::size_t> ParseCpuList(std::string_view text);
 
 }  // namespace quixote::detail

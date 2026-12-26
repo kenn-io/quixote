@@ -24,6 +24,7 @@
 #include "quixote/sql.h"
 #include "quixote/table_function.h"
 #include "runtime_factory.h"
+#include "sql/ast.h"
 
 using namespace quixote;
 
@@ -399,12 +400,18 @@ void TablesAtAVersion() {
            {"VERSION => -7", "number int64 -7"}, {"VERSION => 2.0", "number int64 2"},
            {"TIMESTAMP => TIMESTAMP '2026-01-02 03:04:05.123456'", "time timestamp(us) 2026-01-02 03:04:05.123456"},
            {"TIMESTAMP => '2026-01-02 03:04:05'", "time timestamp(us) 2026-01-02 03:04:05"},
+           {"TIMESTAMP => TIMESTAMP_S '2026-01-02 03:04:05'", "time timestamp(us) 2026-01-02 03:04:05"},
+           {"TIMESTAMP => TIMESTAMP_MS '2026-01-02 03:04:05.678'", "time timestamp(us) 2026-01-02 03:04:05.678"},
+           {"TIMESTAMP => TIMESTAMP_NS '2026-01-02 03:04:05.123456'", "time timestamp(us) 2026-01-02 03:04:05.123456"},
            {"TIMESTAMP => DATE '2026-01-02'", "time timestamp(us) 2026-01-02 00:00:00"},
            {"TIMESTAMP => TIMESTAMP '2026-01-02 03:04:05' - INTERVAL '1 day'", "time timestamp(us) 2026-01-01 03:04:05"}}) {
     f.Ask("SELECT * FROM lake.s.a AT (" + at + ")");
     const auto calls = f.lake->TakeCalls();
     if (calls != Calls{"begin", "a " + call}) throw std::runtime_error(at + ": " + calls.back());
   }
+  // One moment is one version, in whatever unit.
+  f.Ask("SELECT x.v FROM lake.s.a AT (TIMESTAMP => TIMESTAMP_NS '2026-01-02 03:04:05') x, lake.s.a AT (TIMESTAMP => TIMESTAMP_S '2026-01-02 03:04:05') y");
+  CHECK(f.lake->TakeCalls().size() == 2);
   // A time zone stays.
   f.Ask("SELECT * FROM lake.s.a AT (TIMESTAMP => TIMESTAMPTZ '2026-01-02 03:04:05+01')");
   CHECK(Has(f.lake->TakeCalls().back(), "a time timestamp(us, UTC) 2026-01-02 02:04:05"));
@@ -432,6 +439,12 @@ void AVersionSaysItsKind() {
   const auto time = Value::Temporal(Type::Timestamp(TimeUnit::Milli), 5);
   CHECK(TableVersion(Value::Int64(3)).kind() == Kind::Number && TableVersion(Value::Utf8("3")).kind() == Kind::Name && TableVersion(time).kind() == Kind::Time);
   CHECK(TableVersion(Value::Int64(3)).value() == Value::Int64(3) && !(TableVersion(Value::Utf8("3")).value() == Value::Int64(3)));
+  // A time is in microseconds, whatever its unit was, and keeps its time zone.
+  for (const auto& [unit, ticks] : {std::pair{TimeUnit::Second, int64_t{-7}}, {TimeUnit::Milli, -7'000}, {TimeUnit::Micro, -7'000'000}, {TimeUnit::Nano, -7'000'000'000}})
+    for (const std::string zone : {"", "UTC"})
+      CHECK(TableVersion(Value::Temporal(Type::Timestamp(unit, zone), ticks)).value() == Value::Temporal(Type::Timestamp(TimeUnit::Micro, zone), -7'000'000));
+  for (const auto& [unit, ticks] : {std::pair{TimeUnit::Nano, int64_t{1'001}}, {TimeUnit::Nano, -1}, {TimeUnit::Second, INT64_MAX / 1'000}, {TimeUnit::Milli, INT64_MIN / 10}})
+    CHECK(Has(Fails([&] { (void)TableVersion(Value::Temporal(Type::Timestamp(unit), ticks)); }, ErrorCode::Type), "the time of a version has microseconds"));
   for (const auto& wrong : {Value::Null(Type::Int64), Value::Integer(Type::Int32, 3), Value::Float64(3.0), Value::Boolean(true)})
     CHECK(Has(Fails([&] { (void)TableVersion(wrong); }, ErrorCode::Type), "the version of a table is"));
 }
@@ -469,9 +482,28 @@ void NoVersionIsAnError() {
            {"VERSION => NULL", "not NULL"}, {"VERSION => CAST(NULL AS BIGINT)", "not NULL"}, {"VERSION => 1.5", "1.5"}, {"VERSION => 1e0", "not float64"},
            {"VERSION => DATE '2026-01-01'", "not date32"}, {"VERSION => TRUE", "not boolean"}, {"VERSION => (SELECT 1)", "requires a constant"},
            {"VERSION => v", "requires a constant"}, {"VERSION => max(1)", "requires a constant"}, {"TIMESTAMP => 3", "takes a timestamp or a date"},
+           {"TIMESTAMP => TIMESTAMP '2026-01-02 03:04:05.123456789'", "more digits than microseconds"},
            {"TIMESTAMP => NULL", "not NULL"}, {"TIMESTAMP => 'soon'", "soon"}, {"SNAPSHOT => 3", "AT takes VERSION => or TIMESTAMP =>, not SNAPSHOT"},
            {"VERSION => 1, 2", "expected"}, {"VERSION => 99999999999999999999", "99999999999999999999"}, {"VERSION => 9e18::DECIMAL(38, 0) * 2", "out of its range"}})
     fails("lake.s.a AT (" + at + ")", text);
+}
+
+// Only drivers bind parameters, and none has catalogs of a host yet. A text is no time, and its "?" is not one either.
+void ParametersOfAVersion() {
+  Fixture f;
+  const auto ask = [&](const std::string& at, const sql::BoundParam& value) {
+    sql::ExecuteStatement(f.session, sql::ParseStatement("SELECT * FROM lake.s.a AT (" + at + ")"), {}, {}, {value});
+    return f.lake->TakeCalls().back();
+  };
+  sql::BoundParam text, number;
+  text.type = Type::Utf8;
+  text.text_val = "2026-01-02";
+  number.type = Type::Int64;
+  number.int_val = 1;
+  text.is_null = number.is_null = false;
+  CHECK(ask("VERSION => ?", number) == "a number int64 1" && ask("VERSION => ?", text) == "a name utf8 2026-01-02");
+  CHECK(ask("TIMESTAMP => CAST(? AS TIMESTAMP)", text) == "a time timestamp(us) 2026-01-02 00:00:00");
+  CHECK(Has(Fails([&] { ask("TIMESTAMP => ?", text); }), "takes a timestamp or a date, not utf8"));
 }
 
 // `at` was a name before, and still is.
@@ -503,6 +535,7 @@ int main() {
       {"versions", TablesAtAVersion},
       {"kinds", AVersionSaysItsKind},
       {"no version", NoVersionIsAnError},
+      {"parameters", ParametersOfAVersion},
       {"at", AtIsAName},
   };
   int failed = 0;

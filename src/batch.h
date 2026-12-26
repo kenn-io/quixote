@@ -47,6 +47,9 @@ Batch BuildBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schem
                  const std::function<Column(size_t)>& make_column);
 Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                 uint64_t rows, std::span<const Column> columns);
+// The same rows with other names and null rules, which they must fit. It keeps `batch`, so whoever counts the memory of that
+// one counts about as much for the new one. The new description of the columns is charged to `budget`.
+Batch WithSchema(const std::shared_ptr<QueryBudget>& budget, const Batch& batch, const Schema& schema);
 // Checks nothing. For columns that are checked before anything uses them, see UncheckedReads.
 Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                          uint64_t rows, std::span<const Column> columns);
