@@ -99,6 +99,7 @@ VORTEX_SKIPS = {
         "test_a_write_that_fails_halfway_names_the_file",
         "test_reading_names_the_file",
         "test_pathlike_and_list",
+        "test_folder_and_pattern",
         "test_sql_tables_accept_vortex_directories",
         "test_late_topk_vortex",
     )

@@ -170,7 +170,8 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   (`BoundPlan::call`) on top of FROM and WHERE. The item then reads the step's column, so
   the call is never folded, pushed down, copied or pruned as an expression. Every other
   place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
-  can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
+  can skip. A call that takes an aggregate gets its step after the grouping and HAVING, by the same
+  rules. `CheckFunctionName` plans `name()` to find out whether a name is built in.
 - **Host aggregates** (`Session::RegisterAggregate`): the parser marks calls of registered names, so
   every rule for aggregates in a statement holds for them. A `GROUP BY` with such a call is a plan step
   of its own (`src/host_aggregate.cc`), and no rewrite moves across it. The ordinary grouping has many

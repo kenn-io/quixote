@@ -58,8 +58,7 @@ def test_dirty_null_keys_and_overflow():
         assert pa.table(empty.collect()).num_rows == 0
         with empty.stream() as stream:
             assert pa.RecordBatchReader.from_stream(stream).read_all().num_rows == 0
-        with pytest.raises(ValueError):
-            q.group_by().agg(qe.count_rows())
+        assert pa.table(q.group_by().agg(qe.count_rows()).collect())[0].to_pylist() == [3]
         with pytest.raises(ValueError):
             q.group_by("missing").agg(qe.count_rows())
         with pytest.raises(ValueError):

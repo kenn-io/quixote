@@ -24,6 +24,8 @@ struct HostFunction;
 struct HostTableFunction;
 
 std::string FoldAscii(std::string_view text);
+// Whether an optional component reads and writes files of this format, by its lower-case name.
+bool KnownFileFormat(std::string_view format);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
 std::string FileFormatLabel(std::string_view format);
 
@@ -76,6 +78,13 @@ using SharedCatalogPayload = std::variant<TableCatalogEntry, FileCatalogEntry, V
 // A fresh, process-wide catalog object version.
 uint64_t NextCatalogVersion() noexcept;
 
+inline const Schema& SchemaOf(const SharedCatalogPayload& payload) noexcept {
+  if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
+  if (const auto* p = std::get_if<FileCatalogEntry>(&payload)) return p->schema;
+  if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
+  return std::get<ViewCatalogEntry>(payload).schema;
+}
+
 struct StoredCatalogObject {
   std::string catalog;
   std::string schema;
@@ -93,13 +102,12 @@ struct StoredCatalogObject {
   CatalogObjectKind kind() const noexcept {
     return std::holds_alternative<ViewCatalogEntry>(payload) ? CatalogObjectKind::View : CatalogObjectKind::Table;
   }
-  const Schema& table_schema() const noexcept {
-    if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
-    if (const auto* p = std::get_if<FileCatalogEntry>(&payload)) return p->schema;
-    if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
-    return std::get<ViewCatalogEntry>(payload).schema;
-  }
+  const Schema& table_schema() const noexcept { return SchemaOf(payload); }
 };
+
+// The columns of `schema` that a declared primary key names, spelled as there. Throws Invalid for a key without
+// columns, and for one that is unknown, ambiguous or listed twice.
+std::vector<std::string> ResolvePrimaryKey(std::string_view table, const Schema& schema, const std::vector<std::string>& columns);
 
 // Catalog of named tables and views, safe to share across ADBC connections on one
 // Database. A shared instance never stores QueryCatalogEntry (see above).
@@ -166,7 +174,8 @@ class DatabaseCatalog {
   friend class SessionCatalog;
   Key MakeKey(std::string_view schema, std::string_view name) const;
   // Pure builders: a new version derived from `base`; nothing is published.
-  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload) const;
+  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload,
+               std::vector<std::string> primary_key = {}) const;
   Version Without(const Version& base, std::string_view name, std::optional<CatalogObjectKind> expected_kind) const;
   std::string default_catalog_;
   std::string default_schema_;
@@ -242,7 +251,9 @@ class SessionCatalog {
                                          const std::function<bool()>& cancelled = {});
   // Registers a name so that it reads `payload`: a temporary registration also removes
   // the name from a session-owned main schema; a main one removes the temporary object.
-  void Register(bool temporary, std::string name, SharedCatalogPayload payload);
+  // With `primary_key`, no reader sees the object without its key, and a wrong key changes nothing.
+  void Register(bool temporary, std::string name, SharedCatalogPayload payload,
+                const std::vector<std::string>& primary_key = {});
   // Drops the object a statement would read: schema "" checks temp first, then main.
   // A visible object of another kind fails without removing anything.
   bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind,
@@ -314,7 +325,11 @@ struct CatalogAccess {
                                                        std::shared_ptr<DatabaseCatalog> shared_database);
   static void SetFormatHooks(Session& session, std::string format, FileFormatSqlHooks hooks);
   static void RegisterFileEntry(Session& session, std::string format, std::string name,
-                                std::vector<std::string> paths, Schema schema, bool temporary = false);
+                                std::vector<std::string> paths, Schema schema, bool temporary = false,
+                                const std::vector<std::string>& primary_key = {});
+  // Session::RegisterTable and RegisterQuery with a declared key, in one step.
+  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key);
+  static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
   static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
 };

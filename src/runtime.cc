@@ -1686,14 +1686,24 @@ void Session::Close() {
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
 void Session::RegisterTable(std::string name, Table table) {
-  state_->catalog->Register(false, std::move(name), detail::TableCatalogEntry{std::move(table)});
+  detail::CatalogAccess::RegisterWithKey(*this, std::move(name), std::move(table), {});
 }
 
 void Session::RegisterQuery(std::string name, Query query) {
+  detail::CatalogAccess::RegisterWithKey(*this, std::move(name), std::move(query), {});
+}
+
+void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Table table,
+                                            const std::vector<std::string>& primary_key) {
+  Get(session)->Register(false, std::move(name), TableCatalogEntry{std::move(table)}, primary_key);
+}
+
+void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Query query,
+                                            const std::vector<std::string>& primary_key) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table name must be nonempty");
-  if (!detail::QueryAccess::BelongsTo(*this, query))
+  if (!QueryAccess::BelongsTo(session, query))
     throw EngineError(ErrorCode::Invalid, "registered query must belong to the same session");
-  state_->catalog->Register(true, std::move(name), detail::QueryCatalogEntry{std::move(query)});
+  Get(session)->Register(true, std::move(name), QueryCatalogEntry{std::move(query)}, primary_key);
 }
 
 void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::string>& columns) {
@@ -1833,9 +1843,10 @@ void CatalogAccess::SetFormatHooks(Session& session, std::string format, FileFor
   session.state_->catalog->SetFormatHooks(std::move(format), std::move(hooks));
 }
 void CatalogAccess::RegisterFileEntry(Session& session, std::string format, std::string name,
-                                      std::vector<std::string> paths, Schema schema, bool temporary) {
+                                      std::vector<std::string> paths, Schema schema, bool temporary,
+                                      const std::vector<std::string>& primary_key) {
   session.state_->catalog->Register(temporary, std::move(name),
-                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema)});
+                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema)}, primary_key);
 }
 }  // namespace detail
 }  // namespace quixote

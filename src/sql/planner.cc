@@ -297,8 +297,7 @@ std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& 
 
 namespace {
 
-// File formats with SQL support in an optional component.
-bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
+using detail::KnownFileFormat;
 
 detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format, Position pos) {
   auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
@@ -2786,6 +2785,17 @@ void ForEachSubquery(const ExprAst& ast, const F& f) {
   ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
 }
 
+// Whether an alias made both from the same item: they are equal in everything, their places in the text too. Two others
+// can pass AstStructurallyEqual and still differ, for example in the quotes of "current_date".
+bool IsCopy(const ExprAst& a, const ExprAst& b) {
+  detail::CheckStack(a.nesting);
+  return a.kind == b.kind && a.pos == b.pos && a.text == b.text && a.qualifier == b.qualifier && a.extra == b.extra &&
+         a.flag == b.flag && a.flag2 == b.flag2 && a.param_index == b.param_index && a.order_flags == b.order_flags &&
+         a.arg_names == b.arg_names && a.physical == b.physical && a.resolved_type == b.resolved_type &&
+         a.window == b.window && a.subquery == b.subquery && std::ranges::equal(a.args, b.args, IsCopy) &&
+         (a.filter && b.filter ? IsCopy(*a.filter, *b.filter) : a.filter == b.filter);
+}
+
 // With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.
 Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows,
@@ -2906,7 +2916,8 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     const auto one_for_each_row = [](const SelectItemAst& it) {
       return !ContainsAggregate(it.expr) && !ContainsWindow(it.expr) && !ContainsUnnest(it.expr);
     };
-    if (limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && sel.group_by.empty() &&
+    // LIMIT 0 stays above everything, because then nothing may run.
+    if (limit && *limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && sel.group_by.empty() &&
         !sel.group_by_all && sel.grouping_sets.empty() && !sel.having && !sel.qualify &&
         std::ranges::all_of(items, one_for_each_row)) {
       rel.query = rel.query.Limit(*limit);
@@ -3049,7 +3060,10 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
       return target;
     }
-    if (auto aliased = resolve_select_alias(g)) return *aliased;
+    if (auto aliased = resolve_select_alias(g)) {
+      RefuseHostCalls(st, *aliased, "GROUP BY");
+      return *aliased;
+    }
     return host_calls.GroupKey(g, items);
   };
   auto find_key_index = [](const std::vector<ExprAst>& keys, const std::vector<ColumnRef>& scope,
@@ -3109,15 +3123,23 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
     // with the rewritten key so post-aggregate matching still finds them.
     std::optional<ExprAst> having_ast = sel.having;
-    if (having_ast) ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
-    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
-      if (AstStructurallyEqual(ast, from)) {
+    if (having_ast) {
+      ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
+      RefuseHostCalls(st, *having_ast, "HAVING");
+    }
+    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to, bool only_copies = false) -> void {
+      if (only_copies ? IsCopy(ast, from) : AstStructurallyEqual(ast, from)) {
         ast = to;
         return;
       }
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
-      for (auto& a : ast.args) self(self, a, from, to);
-      if (ast.filter) self(self, *ast.filter, from, to);
+      for (auto& a : ast.args) self(self, a, from, to, only_copies);
+      if (ast.filter) self(self, *ast.filter, from, to, only_copies);
+      if (ast.window && ContainsSubquery(ast)) {
+        ast.window = std::make_shared<WindowAst>(*ast.window);
+        for (auto& p : ast.window->partition_by) self(self, p, from, to, true);
+        for (auto& o : ast.window->order_by) self(self, o.expr, from, to, true);
+      }
     };
     for (auto& g : resolved_group_by) {
       if (!ContainsSubquery(g)) continue;
@@ -3185,16 +3207,25 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
     }
 
-    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping.
+    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias of a call of the
+    // host brings copies of it into other clauses. They stay equal, so that the call runs once for each group.
+    const bool share = HostCalls(st, rel, true).In(items);
+    std::vector<std::pair<ExprAst, ExprAst>> decorrelated;  // before and after
+    const auto decorrelate = [&](const ExprAst& ast) {
+      if (!share) return DecorrelateScalarSubqueries(st, rel, ast);
+      for (const auto& [before, after] : decorrelated)
+        if (IsCopy(before, ast)) return after;
+      return decorrelated.emplace_back(ast, DecorrelateScalarSubqueries(st, rel, ast)).second;
+    };
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
       detail::CheckStack(ast.nesting);
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
       if (IsAggregateCall(ast)) {
         for (auto& a : ast.args) {
-          if (ContainsSubquery(a)) a = DecorrelateScalarSubqueries(st, rel, a);
+          if (ContainsSubquery(a)) a = decorrelate(a);
         }
         if (ast.filter && ContainsSubquery(*ast.filter)) {
-          ast.filter = std::make_shared<ExprAst>(DecorrelateScalarSubqueries(st, rel, *ast.filter));
+          ast.filter = std::make_shared<ExprAst>(decorrelate(*ast.filter));
         }
         return;
       }
@@ -3593,6 +3624,17 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       check_no_ungrouped(check_no_ungrouped, h_ast);
       ApplyConjuncts(st, rel, Conjuncts(h_ast));
     }
+    // Functions of the host that take an aggregate, once for each group that is left.
+    HostCalls group_calls(st, rel, true);
+    const bool calls_with_groups = group_calls.In(items);
+    if (calls_with_groups) {
+      if (limit && *limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && !qualify_ast &&
+          std::ranges::none_of(items, [](const auto& it) { return ContainsWindow(it.expr) || ContainsUnnest(it.expr); })) {
+        rel.query = rel.query.Limit(*limit);
+        limit.reset();
+      }
+      group_calls.Take(items);
+    }
     if (source_key && items.front().expr.kind == ExprKind::Column &&
         items.front().expr.physical == genv.keys.front().physical) {
       GroupedKeys keys{rel.source->object, *source_key, genv.keys.front().physical, {}, rel.query};
@@ -3603,6 +3645,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     }
     if (qualify_ast) {
       *qualify_ast = rewrite_post_agg(rewrite_post_agg, *qualify_ast);
+      if (calls_with_groups) group_calls.TakeFrom(*qualify_ast);
       check_no_ungrouped(check_no_ungrouped, *qualify_ast);
     }
     // An unqualified ORDER BY name refers to an output alias before an input column,
@@ -3616,7 +3659,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) continue;
       const bool alias_ref = o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() &&
                              o.expr.physical.empty() && aliases.count(detail::FoldAscii(o.expr.text));
-      if (!alias_ref) o.expr = rewrite_post_agg(rewrite_post_agg, o.expr);
+      if (alias_ref) continue;
+      o.expr = rewrite_post_agg(rewrite_post_agg, o.expr);
+      if (calls_with_groups) group_calls.TakeFrom(o.expr);
     }
     for (auto& d : eff_distinct_on) {
       const bool alias_ref = d.kind == ExprKind::Column && d.qualifier.empty() &&
@@ -3629,7 +3674,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
           d.kind == ExprKind::Decimal ||
           (d.kind == ExprKind::Unary && d.text == "-" && d.args.size() == 1 &&
            d.args[0].kind == ExprKind::Number && !d.args[0].flag);
-      if (!alias_ref && !literal) d = rewrite_post_agg(rewrite_post_agg, d);
+      if (alias_ref || literal) continue;
+      d = rewrite_post_agg(rewrite_post_agg, d);
+      if (calls_with_groups) group_calls.TakeFrom(d);
     }
   }
 
@@ -5260,13 +5307,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   }
 
   if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
-    const auto format = detail::FoldAscii(cp->format);
-    if (!KnownFileFormat(format)) {
-      Fail(cp->pos, "COPY only supports FORMAT PARQUET or FORMAT VORTEX", ErrorCode::NotImplemented);
-    }
-    auto hooks = cat->GetFormatHooks(format);
+    auto hooks = cat->GetFormatHooks(cp->format);
     if (!hooks.write) {
-      const auto label = detail::FileFormatLabel(format);
+      const auto label = detail::FileFormatLabel(cp->format);
       Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });
