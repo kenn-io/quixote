@@ -3726,12 +3726,15 @@ class JoinState {
       if (!left.has_batch.load(std::memory_order_acquire) && !left.finished.load(std::memory_order_acquire))
         return InvokeResult::Waiting;
       bool wake_producer = false;
-      // Freed after both locks, because that can run host code or the cancel hook of a query.
+      // Freed after the locks, because that can run host code or the cancel hook of a query.
       std::array<std::optional<Batch>, 8> taken;
       {
-        std::unique_lock left_lock(left.mutex, std::try_to_lock);
-        if (!left_lock) return InvokeResult::Waiting;
-        std::unique_lock out_lock(output.mutex);
+        // Whoever has this lock takes what is there, so the others can sleep. The lock of the channel says no such thing:
+        // the scan's contexts take it too, only to see if there is room, and wake nobody after that.
+        StateLock passing(mutex_, broken_, std::try_to_lock);
+        if (!passing || broken_) return InvokeResult::Waiting;
+        std::lock_guard left_lock(left.mutex);
+        std::lock_guard out_lock(output.mutex);
         size_t forwarded_count = 0;
         while (left.batch && !output.Full() && forwarded_count < taken.size()) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
