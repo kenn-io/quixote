@@ -193,6 +193,10 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
   `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
   `list_concat(l || NULL)` is NULL and not an empty list.
+- `MAP {'a': 1, k: 2}` is a map. Unlike the names in a struct, its keys are expressions, so `k` is a column
+  here. `MAP(keys, values)` makes one of two lists. A key that is NULL or there twice is an error, also
+  `1` beside `1.0`. The entries keep their order, and two maps are equal only if it is the same.
+- `m[k]` is the value of a key, or NULL. `map_keys(m)`, `map_values(m)` and `cardinality(m)` read the whole map.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 

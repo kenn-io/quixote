@@ -1494,6 +1494,13 @@ std::shared_ptr<const Untyped> UntypedPart(std::string name, std::shared_ptr<con
   whole->parts.emplace_back(std::move(name), std::move(part));
   return whole;
 }
+std::shared_ptr<const Untyped> UntypedMap(std::shared_ptr<const Untyped> key, std::shared_ptr<const Untyped> value) {
+  if (!key && !value) return nullptr;
+  auto whole = std::make_shared<Untyped>();
+  if (key) whole->parts.emplace_back("key", std::move(key));
+  if (value) whole->parts.emplace_back("value", std::move(value));
+  return whole;
+}
 Shaped ShapeOf(const BoundVal& value) {
   if (!value.is_untyped_null) return {value.type, value.untyped_parts};
   auto untyped = std::make_shared<Untyped>();
@@ -1551,10 +1558,11 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
   if (all([](const Type& t) { return t.id() == TypeId::kMap; })) {
     std::vector<Shaped> keys, items;
     for (const auto* v : typed) {
-      keys.push_back({v->type.key_field().type, nullptr});
-      items.push_back({v->type.item_field().type, nullptr});
+      keys.push_back({v->type.key_field().type, PartOf(v->untyped, "key")});
+      items.push_back({v->type.item_field().type, PartOf(v->untyped, "value")});
     }
-    return {Type::Map(CommonShape(keys, pos).type, CommonShape(items, pos).type), nullptr};
+    const auto key = CommonShape(keys, pos), item = CommonShape(items, pos);
+    return {Type::Map(key.type, item.type), UntypedMap(key.untyped, item.untyped)};
   }
   // Beside a DOUBLE, decimals are doubles from the start. On their own they may need too many digits.
   const bool floats = std::ranges::any_of(typed, [](const Shaped* v) { return v->type.is_floating(); });
@@ -1577,6 +1585,9 @@ void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>&
   } else if (type.id() == TypeId::kStruct) {
     for (const auto& field : type.fields())
       if (const auto part = PartOf(untyped, field.name)) RecordUntypedParams(st, part, field.type);
+  } else if (type.id() == TypeId::kMap) {
+    if (const auto key = PartOf(untyped, "key")) RecordUntypedParams(st, key, type.key_field().type);
+    if (const auto item = PartOf(untyped, "value")) RecordUntypedParams(st, item, type.item_field().type);
   }
 }
 
@@ -1589,6 +1600,9 @@ Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& unty
     const auto item = ResolveUntyped(from.value_field().type, PartOf(untyped, ""), to.value_field().type);
     return from.offset_width() == 8 ? Type::LargeList(item) : Type::List(item);
   }
+  if (from.id() == TypeId::kMap && to.id() == TypeId::kMap)
+    return Type::Map(ResolveUntyped(from.key_field().type, PartOf(untyped, "key"), to.key_field().type),
+                     ResolveUntyped(from.item_field().type, PartOf(untyped, "value"), to.item_field().type));
   if (from.id() != TypeId::kStruct || to.id() != TypeId::kStruct) return from;
   std::vector<Field> fields(from.fields().begin(), from.fields().end());
   for (auto& field : fields)
@@ -1680,6 +1694,14 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       std::vector<Expr> items;
       for (const auto& [_, value] : node.fields) items.push_back(CastUntyped(detail::ExprAccess::Share(value), from.value_field().type, PartOf(untyped, ""), type.value_field().type, try_cast));
       return cast(ListPack(std::move(items)));
+    }
+    case detail::Op::MapPack: {
+      if (type.id() != TypeId::kMap) return cast(expr);
+      const auto list = [&](const auto& of, const char* part, const Field& own, const Field& to) {
+        return CastUntyped(detail::ExprAccess::Make(*of), Type::List(own.type), UntypedPart("", PartOf(untyped, part)), Type::List(to.type), try_cast);
+      };
+      return cast(detail::ExprAccess::MapPack(list(node.left, "key", from.key_field(), type.key_field()),
+                                              list(node.right, "value", from.item_field(), type.item_field())));
     }
     case detail::Op::StructPack: {
       if (type.id() != TypeId::kStruct) return cast(expr);
@@ -2032,6 +2054,39 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   // A decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
   if (type.id() == TypeId::Decimal128) return detail::ExprAccess::FindValue(op, in, value.expr);
   return list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
+}
+
+// MAP {'a': 1, 'b': 2}[key] is CASE key WHEN 'a' THEN 1 WHEN 'b' THEN 2 END, which compares blocks of rows and makes no
+// map. Nothing if the keys could be wrong, if a value could fail, or if the keys have another type than `key`.
+static std::optional<Expr> LookUpConstantKey(const BoundVal& map, const BoundVal& key) {
+  using detail::Op;
+  constexpr size_t kMost = 64;
+  const auto& type = map.type.key_field().type;
+  const auto& node = detail::ExprAccess::Get(map.expr);
+  if (node.op != Op::MapPack || node.left->op != Op::ListPack || node.right->op != Op::ListPack || key.type != type || type.is_nested() || type.is_floating()) return {};
+  const auto &keys = node.left->fields, &items = node.right->fields;
+  if (keys.empty() || keys.size() > kMost || keys.size() != items.size()) return {};
+  std::vector<Expr> when_then;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto& own = *keys[i].second;
+    const auto same = [&](const auto& other) { return other.second->value == own.value && other.second->decimal == own.decimal && other.second->name == own.name; };
+    if (own.op != Op::Literal || std::any_of(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(i), same)) return {};
+    if (const auto item = items[i].second->op; item != Op::Literal && item != Op::TypedNull && item != Op::Column) return {};
+    when_then.push_back(detail::ExprAccess::Share(keys[i].second));
+    when_then.push_back(detail::ExprAccess::Share(items[i].second));
+  }
+  return detail::ExprAccess::SimpleCase(key.expr, std::move(when_then), LitNull(map.type.item_field().type));
+}
+
+// The item that a map has for a key.
+static BoundVal MapItem(PlannerState& st, const BoundVal& map, BoundVal key, Position pos) {
+  const auto &type = map.type.key_field().type, &item = map.type.item_field().type;
+  if (!key.is_untyped_null) {
+    // Keys that are written as numbers are BIGINT, which has all smaller integers.
+    const bool widens = type == Type::Int64 && key.type.integer_bits() && key.type != Type::UInt64;
+    if (const auto found = LookUpConstantKey(map, widens ? CoerceTo(st, key, type, pos) : key)) return {*found, item, false, nullptr};
+  }
+  return {FindIn(st, detail::Op::MapGet, map.expr, std::move(key), type, pos), item, false, nullptr};
 }
 
 // A list and a value, so that the elements and the value have one type in which they can be compared.
@@ -3761,7 +3816,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
         auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        return {FindIn(st, detail::Op::MapGet, container.expr, std::move(key), kt, ast.args[1].pos), container.type.item_field().type, false, nullptr};
+        return MapItem(st, container, std::move(key), ast.args[1].pos);
       }
       if (container.type.id() == TypeId::kStruct) {
         const auto& name = ast.args[1];
@@ -4539,6 +4594,19 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);
         return {CompareWithElements(st, std::move(value), ast.extra, fn == "__compare_all", std::move(l), ast.args[0].pos), Type::Boolean, false, nullptr};
       }();
+      if (fn == "map") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (!ast.args.empty() && ast.args.size() != 2) Fail(ast.pos, "MAP requires a list of keys and a list of values");
+        std::vector<BoundVal> lists;
+        for (size_t i = 0; i < 2; ++i) {
+          lists.push_back(ast.args.empty() ? ListOf(st, {}, {}) : BindExpr(st, ast.args[i], cols, group_env, windows));
+          auto& list = lists.back();
+          if (list.is_untyped_null) list = CoerceTo(st, std::move(list), Type::List(Type::Int32), ast.args[i].pos);
+          if (!list.type.is_list()) Fail(ast.args[i].pos, "MAP requires a list of keys and a list of values, got " + list.type.ToString(), ErrorCode::Type);
+        }
+        const auto type = Type::Map(lists[0].type.value_field().type, lists[1].type.value_field().type);
+        return {detail::ExprAccess::MapPack(std::move(lists[0].expr), std::move(lists[1].expr)), type, false, nullptr, {},
+                lists[0].has_param || lists[1].has_param, UntypedMap(PartOf(lists[0].untyped_parts, ""), PartOf(lists[1].untyped_parts, ""))};
+      }();
       if (fn == "map_keys") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
@@ -4557,7 +4625,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
         const Type kt = m.type.key_field().type;
         auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        return {FindIn(st, detail::Op::MapGet, m.expr, std::move(k), kt, ast.args[1].pos), m.type.item_field().type, false, nullptr};
+        return MapItem(st, m, std::move(k), ast.args[1].pos);
       }();
 
       if (fn == "grouping") {

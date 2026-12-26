@@ -149,11 +149,12 @@ struct KeyJoin {
   Query joined;
 };
 
-// Which parts of a list or struct have no type of their own yet: the elements of [] and [NULL], or the
+// Which parts of a list, struct or map have no type of their own yet: the elements of [] and [NULL], or the
 // field of {'a': NULL}. Their type says INTEGER until another value or a CAST decides.
 struct Untyped {
   std::vector<size_t> params;  // of a part without a type: the parameters that would take it
-  // Of a value that has such parts: those, by the name of the field, or "" for the elements of a list.
+  // Of a value that has such parts: those, by the name of the field, or "" for the elements of a list, or "key" and
+  // "value" for those of a map.
   std::vector<std::pair<std::string, std::shared_ptr<const Untyped>>> parts;
 };
 
