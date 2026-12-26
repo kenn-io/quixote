@@ -250,7 +250,7 @@ def differs(expression: str) -> str | None:
 def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int) -> str | None:
     """How they differ for an aggregate over random rows, or whether rows that come later change a result before them."""
     checked = check(text)
-    data = series_for(columns, random.Random(seed), name in ("corr", "std", "mean"))
+    data = series_for(columns, random.Random(seed), name in ("corr", "std", "mean", "median", "quantile"))
     want, got = answer(Reference, checked, data), answer(Compiler, checked, data)
     if isinstance(want, RunError) or isinstance(got, RunError):
         return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}"
