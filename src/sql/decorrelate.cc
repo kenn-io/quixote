@@ -4022,6 +4022,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
         return {s.expr.Contains(RequireConstString(ast.args[1], "CONTAINS needle")), Type::Boolean, false, nullptr};
       }();
+      if (fn == "string_split" || fn == "str_split" || fn == "split" || fn == "string_to_array")
+        return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires a string and a separator");
+        const auto text = [&](const ExprAst& arg) {
+          auto v = BindExpr(st, arg, cols, group_env, windows, Type::Utf8);
+          if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Utf8, arg.pos);
+          if (!v.type.is_text()) Fail(arg.pos, fn + " requires a string, got " + v.type.ToString(), ErrorCode::Type);
+          return v;
+        };
+        auto whole = text(ast.args[0]);
+        return {whole.expr.Split(text(ast.args[1]).expr), Type::List(whole.type), false, nullptr};
+      }();
       if (fn == "split_part") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3) Fail(ast.pos, "SPLIT_PART requires 3 arguments");
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
