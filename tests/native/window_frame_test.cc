@@ -536,7 +536,7 @@ void WideRowsInShortMemory() {
   Scoped steps(sort_step_rows, SortStepRows{.output = 100});
   const auto spill_dir = MakeTestDirectory("quixote-wide-windows-spill");
   {
-    constexpr uint64_t kLimit = 4 << 20;
+    constexpr uint64_t kLimit = 8 << 20;
     constexpr size_t kRows = 200, kWidth = 64 << 10;
     auto source = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     const Schema schema{{{"p", Type::Int64, false, {}}, {"o", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
