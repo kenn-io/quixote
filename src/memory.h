@@ -273,8 +273,26 @@ class ReleaseScope {
   static void Keep(std::shared_ptr<void>& owner) noexcept;
 
  private:
+  friend class ApplicationCall;
   ReleaseScope* const outer_;
   std::vector<std::shared_ptr<void>>& kept_;
+  int in_application_ = -1;  // See ApplicationCall.
+};
+
+// Around a call of the application that can wait, such as the next read of a source. It can let go of memory of its own
+// and then wait for that in the same call, so this memory goes at once. But while an exception leaves the call, a
+// ReleaseScope keeps it: the query does not know of the error yet.
+class ApplicationCall {
+ public:
+  // With false, for the part of a source or a file that is code of the engine again.
+  explicit ApplicationCall(bool application = true) noexcept;
+  ~ApplicationCall();
+  ApplicationCall(const ApplicationCall&) = delete;
+  ApplicationCall& operator=(const ApplicationCall&) = delete;
+
+ private:
+  ReleaseScope* const scope_;
+  const int outer_;
 };
 
 class Allocation;

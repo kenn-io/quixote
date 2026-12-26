@@ -62,6 +62,9 @@ inline uint8_t SlotBytes(const Type& type, int bits) noexcept {
   return own && own <= bits ? 4 : 8;
 }
 
+// Arrays of so many bytes do not fit the nearest cache. What a later row adds to is then loaded ahead of time.
+constexpr size_t kLargeArrays = 128 << 10, kGroupAhead = 24;
+
 // A staged row stands for at most 256 rows, which adds eight bits to a sum.
 constexpr int kSummedBits = 32 - 8;
 
@@ -1322,6 +1325,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     }
   }
 
+  const size_t known = state.size();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!part.swiss) {
     for (size_t r = 0; r < n; ++r)
@@ -1338,48 +1342,65 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     return merged ? 1 + static_cast<uint64_t>(rows[r * stride + kRepeatOffset]) : 1;
   };
   auto* accs = state.accumulators().data();
+  // A group's part of each array is a load that misses the cache once there are many groups. Started for a later row, these
+  // loads overlap. New groups were just written, so they are there already.
+  const bool ahead = state.AccumulatorBytes() >= kLargeArrays && 2 * (state.size() - known) < n;
+  const auto each_row = [&](size_t a, bool decimals, auto add) {
+    if (!ahead) {
+      for (size_t r = 0; r < n; ++r) add(r);
+      return;
+    }
+    for (size_t r = 0; r < n; ++r) {
+      if (r + kGroupAhead < n) {
+        const uint32_t later = gids[r + kGroupAhead];
+        __builtin_prefetch(accs + static_cast<size_t>(later) * A + a, 1);
+        if (decimals) __builtin_prefetch(&state.Decimal(later, a), 1);
+      }
+      add(r);
+    }
+  };
   for (size_t a = 0; a < A; ++a) {
     const auto& as = layout_.aggs[a];
     const auto& expr = *plan_.values[a];
     const size_t bit_idx = K + a;
     switch (as.kind) {
       case RadixGroupLayout::AggKind::CountRows:
-        for (size_t r = 0; r < n; ++r) accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r);
+        each_row(a, false, [&](size_t r) { accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r); });
         break;
       case RadixGroupLayout::AggKind::Count:
-        for (size_t r = 0; r < n; ++r) {
+        each_row(a, false, [&](size_t r) {
           if (GetValidBit(rows + r * stride, bit_idx)) accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r);
-        }
+        });
         break;
       case RadixGroupLayout::AggKind::SumInt:
         WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
-          for (size_t r = 0; r < n; ++r) {
+          each_row(a, false, [&](size_t r) {
             const std::byte* src = rows + r * stride;
-            if (!GetValidBit(src, bit_idx)) continue;
+            if (!GetValidBit(src, bit_idx)) return;
             const int64_t val = LoadSlot<decltype(lane)>(src + offset);
             auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
             target.count += repeats(r);
             target.sum += static_cast<uint64_t>(val);
-          }
+          });
         });
         break;
       case RadixGroupLayout::AggKind::AvgInt:
         WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
-          for (size_t r = 0; r < n; ++r) {
+          each_row(a, false, [&](size_t r) {
             const std::byte* src = rows + r * stride;
-            if (!GetValidBit(src, bit_idx)) continue;
+            if (!GetValidBit(src, bit_idx)) return;
             const int64_t val = LoadSlot<decltype(lane)>(src + offset);
             auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
             AddNarrowAverage(target, state.aggregate_storage, expr.left->type, val, repeats(r));
-          }
+          });
         });
         break;
       case RadixGroupLayout::AggKind::SumDecimal64:
       case RadixGroupLayout::AggKind::AvgDecimal64: {
         bool overflow = false;
-        for (size_t r = 0; r < n; ++r) {
+        each_row(a, true, [&](size_t r) {
           const std::byte* src = rows + r * stride;
-          if (!GetValidBit(src, bit_idx)) continue;
+          if (!GetValidBit(src, bit_idx)) return;
           const int64_t val = LoadSlot<int64_t>(src + as.offset);
           const uint32_t gid = gids[r];
           auto& target = accs[static_cast<size_t>(gid) * A + a];
@@ -1387,16 +1408,16 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           overflow |= added > UINT64_MAX - target.count;
           target.count += added;
           state.Decimal(gid, a).Add(Int128{val});
-        }
+        });
         if (overflow) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
         break;
       }
       case RadixGroupLayout::AggKind::SumDecimal128:
       case RadixGroupLayout::AggKind::AvgDecimal128: {
         bool overflow = false;
-        for (size_t r = 0; r < n; ++r) {
+        each_row(a, true, [&](size_t r) {
           const std::byte* src = rows + r * stride;
-          if (!GetValidBit(src, bit_idx)) continue;
+          if (!GetValidBit(src, bit_idx)) return;
           Int128 val;
           std::memcpy(&val, src + as.offset, sizeof(Int128));
           const uint32_t gid = gids[r];
@@ -1405,7 +1426,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           overflow |= added > UINT64_MAX - target.count;
           target.count += added;
           state.Decimal(gid, a).Add(val);
-        }
+        });
         if (overflow) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
         break;
       }
