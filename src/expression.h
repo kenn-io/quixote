@@ -117,7 +117,7 @@ enum class Op {
   Minute,
   Second,
   DateTrunc,
-  TimeBucket,  // of `value` ticks, or days for a Date32
+  TimeBucket,  // of `value` ticks, or days for a Date32. A negative one counts months, two or more, from January 2000.
   LastDay,     // of the month of a Date32
   DayOfWeek,
   IsoDayOfWeek,
@@ -184,6 +184,7 @@ enum class Op {
   Lead,
   StructPack,
   ListPack,
+  Split,
   StructField,
   ListLength,
   ListElement,
@@ -335,6 +336,8 @@ struct ExprAccess {
   // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
   // or of the struct that a field is taken from.
   static Expr WithType(const Expr& expr, Type type);
+  // The list of the parts between the separators. An empty separator gives the characters, and a null one the whole string.
+  static Expr Split(Expr text, Expr separator);
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);
@@ -352,14 +355,17 @@ struct ExprAccess {
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
+  // In `decimal` of FirstKept, KeepFirst and KeepNumber, above two bits for each of up to 32 keys. See `latest` below.
+  static constexpr Int128 kLatestPlace = Int128{1} << 64;
   // An aggregate of collected.h over the struct that it stores. `order` is that of the keys KeepFirst and
   // KeepNumber compare, and `required` how many fields of a KeepNumber must not be null.
   static Expr Store(Op op, Expr operand, Int128 order, int64_t required = 0);
   struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
   // string_agg, list or the first `value` over the rows where `condition`, if any, is true. `option` is
   // whether to take each value once, or for FirstKept how many of the value and keys must not be null.
+  // `latest` is for FirstKept: of rows with equal keys, the last one in the input counts, and not the first.
   static Expr OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator = {},
-                               int64_t option = 0, std::optional<Expr> condition = {});
+                               int64_t option = 0, std::optional<Expr> condition = {}, bool latest = false);
   // The value at the least or greatest `by`, over rows where both are present. `ties` orders equal ones.
   static Expr ArgExtreme(Expr value, Expr by, bool max, std::optional<Expr> condition = {},
                          std::vector<OrderKey> ties = {});

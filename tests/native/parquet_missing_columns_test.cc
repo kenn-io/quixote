@@ -242,11 +242,12 @@ void EveryTypeCanHaveAValue() {
       CHECK(count(given.Filter(Col("v").Equal(literal).Equal(Col("id").GreaterEqual(Lit(int64_t{0}))))) == 1500);
       CHECK(count(given.GroupBy({Col("v")}, {Col("id").Sum().Alias("m")})) == 1);
       CHECK(count(null.GroupBy({Col("v")}, {Col("id").Sum().Alias("m")})) == 1);
-      if (value.type().is_time() || (value.type().id() == TypeId::Timestamp && value.type().unit() != TimeUnit::Micro)) continue;  // Not for our writer.
+      if (value.type().id() == TypeId::Timestamp && value.type().unit() != TimeUnit::Micro) continue;  // Not for our writer.
       // The file that comes out of it has the column.
       const auto written = (folder.dir / "written.parquet").string();
       WriteParquet(given, written, {.overwrite = true});
-      CHECK(count(ScanParquet(session, written).Filter(Col("v").Equal(literal))) == 1500);
+      const auto stored = ScanParquet(session, written);  // Parquet has milliseconds in place of seconds.
+      CHECK(count(stored.Filter(Col("v").Equal(literal.Cast(stored.schema().fields[1].type)))) == 1500);
     } catch (const std::exception& error) { throw std::runtime_error(name + ": " + error.what()); }
   }
 }

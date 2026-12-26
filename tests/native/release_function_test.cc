@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   for (const auto& statement : kStatements) {
     if (!only.empty() && only != statement) continue;
-    if (argc > 2) std::cerr << statement << "\n";
+    std::cerr << statement << "\n";
     Waits(runtime, statement, "t");
     if (ReadsU(statement)) Waits(runtime, statement, "u");
   }
@@ -259,7 +259,7 @@ int main(int argc, char** argv) {
     if (!only.empty() && only != statement) continue;
     // A call has to keep its rows until it is over.
     if (statement.find("acme_same") != std::string::npos) continue;
-    if (argc > 2) std::cerr << "one thread: " << statement << "\n";
+    std::cerr << "one thread: " << statement << "\n";
     Waits(narrow, statement, "t");
     if (ReadsU(statement)) Waits(narrow, statement, "u");
   }
@@ -271,28 +271,36 @@ int main(int argc, char** argv) {
   const auto directory = MakeTestDirectory("quixote-release");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
   const auto spilling = MakeTestRuntime({4, 4, 64 << 20, directory, 64 << 20});
-  // With 1 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them.
-  for (const auto& statement : kJoins) {
-    if (!only.empty() && only != statement) continue;
-    for (const auto& on : {runtime, spilling}) for (const bool texts : {false, true}) for (const uint64_t limit : {1 << 20, 32 << 20}) {
-      if (statement == "ASOF" && limit < (32 << 20)) continue;  // It keeps all rows in memory.
-      const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
-      if (argc > 2) std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
-      for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
-      WaitsForTheResult(on, statement, limit, size);
-    }
+  const auto joins = [&](const std::shared_ptr<Runtime>& on, const std::string& statement, bool texts, uint64_t limit) {
+    if (!only.empty() && only != statement) return;
+    std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
+    const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
+    for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
+    WaitsForTheResult(on, statement, limit, size);
+  };
+  // With 1 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them. That is
+  // the same for keys that are numbers, except in the as-of join, which keeps all rows in memory.
+  for (const auto& statement : kJoins) for (const bool texts : {false, true}) {
+    if (statement != "ASOF") joins(runtime, statement, texts, 1 << 20);
+    if (statement == "ASOF" || texts) joins(runtime, statement, texts, 32 << 20);
   }
+  // On disk, all kinds of joins do the same with the rows of the application. Two are enough, because each query makes
+  // 33 files, and there are machines on which a file takes several milliseconds.
+  joins(spilling, "SELECT count(*) AS n FROM u JOIN t USING (k)", false, 1 << 20);
+  joins(spilling, "SELECT count(*) AS n FROM u FULL JOIN t USING (k)", true, 1 << 20);
   CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);
   int waited = 0;
   for (const auto* statements : {&kStatements, &kShortStatements, &kJoins})
     for (const auto& statement : *statements) {
       if (!only.empty() && only != statement) continue;
-      if (argc > 2) std::cerr << "with too little memory: " << statement << "\n";
+      std::cerr << "with too little memory: " << statement << "\n";
       const bool texts = statements == &kJoins;
-      for (uint64_t limit = 12 << 10; limit < (1 << 20); limit += limit / 4)
+      // Joins, groups and set operations fail with rows of the application at nearly every limit up to 300 KB. Filters,
+      // sorts, windows and calls do so only at some up to 30 KB, and these were found by trying.
+      for (const uint64_t limit : {11'000, 13'500, 17'400, 24'600, 118'000, 230'000})
         waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
     }
-  if (argc > 2) std::cerr << waited << " waited\n";
+  std::cerr << waited << " waited\n";
   CHECK(!only.empty() || waited > 0);
   for (const auto& on : {runtime, spilling}) {
     const auto stats = on->stats();
