@@ -142,6 +142,11 @@ def test_a_window_reads_a_group_key_that_is_a_subquery(session, db):
     ):
         expected = db.execute(sql + " ORDER BY 1").fetchall()
         assert [tuple(row.values()) for row in rows(session.execute(sql + " ORDER BY 1"))] == expected, sql
+    # This one only looks like the key. The name of its field differs, so it is false for both rows.
+    is_a = "typeof({{'a': n}}::STRUCT({} INT)) = 'STRUCT(a INTEGER)'"
+    ranks = session.execute(f"SELECT (SELECT 1) AS n, {is_a.format('a')} AS k, i, rank() OVER (ORDER BY {is_a.format('A')} AND i = 2) AS r"
+                            " FROM (VALUES (1), (2)) t(i) GROUP BY k, i ORDER BY i")
+    assert [(row["k"], row["r"]) for row in rows(ranks)] == [(True, 1), (True, 1)]
 
 
 def test_deeply_nested_and_or_over_scalar_subqueries(session, db):

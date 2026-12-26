@@ -3128,18 +3128,18 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
       RefuseHostCalls(st, *having_ast, "HAVING");
     }
-    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
-      if (AstStructurallyEqual(ast, from)) {
+    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to, bool only_copies = false) -> void {
+      if (only_copies ? IsCopy(ast, from) : AstStructurallyEqual(ast, from)) {
         ast = to;
         return;
       }
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
-      for (auto& a : ast.args) self(self, a, from, to);
-      if (ast.filter) self(self, *ast.filter, from, to);
+      for (auto& a : ast.args) self(self, a, from, to, only_copies);
+      if (ast.filter) self(self, *ast.filter, from, to, only_copies);
       if (ast.window && ContainsSubquery(ast)) {
         ast.window = std::make_shared<WindowAst>(*ast.window);
-        for (auto& p : ast.window->partition_by) self(self, p, from, to);
-        for (auto& o : ast.window->order_by) self(self, o.expr, from, to);
+        for (auto& p : ast.window->partition_by) self(self, p, from, to, true);
+        for (auto& o : ast.window->order_by) self(self, o.expr, from, to, true);
       }
     };
     for (auto& g : resolved_group_by) {
