@@ -113,6 +113,11 @@ def same(a, b) -> bool:
     return type(a) is type(b) and a == b
 
 
+def without_dust(values: list) -> list:
+    """A mean or a correlation of nothing can be a rounding error away from zero."""
+    return [0.0 if isinstance(value, float) and abs(value) < 1e-9 else value for value in values]
+
+
 # Aggregates
 
 # A line, and how an argument is written along it. `r` stands for rows with a name.
@@ -245,7 +250,7 @@ def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int)
     if isinstance(want, RunError) or isinstance(got, RunError):
         return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}"
     if name == "corr":  # A correlation of nothing is a rounding error away from zero.
-        got = [0.0 if value is not None and abs(value) < 1e-9 else value for value in got]
+        got = without_dust(got)
     if len(got) != len(want) or not all(map(same, got, want)):
         return f"Quixote gives {got} and the interpreter {want}"
     if "each row of e\n" in text and "hindsight" not in text:
@@ -253,8 +258,8 @@ def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int)
         early = [row for row, time in enumerate(times) if time <= sorted(times)[len(times) // 2]]
         before = answer(Compiler, checked, data.take(early))
         if name == "corr" and not isinstance(before, RunError):
-            before = [0.0 if value is not None and abs(value) < 1e-9 else value for value in before]
-        if not isinstance(before, RunError) and not all(map(same, before, [got[row] for row in early])):
+            before = without_dust(before)
+        if isinstance(before, RunError) or len(before) != len(early) or not all(map(same, before, [got[row] for row in early])):
             return f"without the later rows Quixote gives {before} instead of {[got[row] for row in early]}"
     return None
 
@@ -319,7 +324,7 @@ def windows_differ(text: str, seed: int) -> str | None:
         return None
     if isinstance(want, RunError) or isinstance(got, RunError):
         return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}"
-    got, want = ([0.0 if isinstance(value, float) and abs(value) < 1e-9 else value for value in values] for values in (got, want))  # A mean of 0 can be rounded.
+    got, want = map(without_dust, (got, want))
     return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want}"
 
 
@@ -384,7 +389,7 @@ def lookups_differ(text: str, seed: int) -> str | None:
 
 # Errors: every place of a program where a value can stand, with values that are an error for some rows
 
-FAILING = ["int({0}f)", "TYPED", "prior({0}i)", "{0}i + 1", "round({0}d, 1)", "decimal({0}f, 3, 1)", "floor({0}f)", "year({0}day + 1 month)", "{0}i * {0}i", "sum(history of i)", "int(decimal({0}f, 4, 1))"]
+FAILING = ["int({0}f)", "TYPED", "{0}p * {1}q", "prior({0}i)", "{0}i + 1", "round({0}d, 1)", "decimal({0}f, 3, 1)", "floor({0}f)", "year({0}day + 1 month)", "{0}i * {0}i", "sum(history of i)", "int(decimal({0}f, 4, 1))"]
 PLACES = {
     "row": ["x = {x}", "x = {x} if b else 0", "x = 1 if b else {x}", "x = j otherwise {x}", "x = {x} otherwise 1", "x = ({x}) is missing", "x = prior({x})", "x = next({x}) if b else 0", "x = sum(last 2 rows of {x})",
             "x = sum(last up to 2 rows of {x} where b)", "x = count(history of j where {x} > 1)", "x = count(history of j where b and {x} > 1)", "x = max({x} within k)", "x = count(j within {x})", "x = rank({x} within k)",
@@ -409,18 +414,18 @@ PLACES = {
 
 
 def error_programs() -> list[str]:
-    head = 'let NY = "America/New_York"\ninput u\n  key id : int\n  v : int\ninput e\n  series k : int\n  time s : instant\n  i : int\n  j : int?\n  f : float\n  d : decimal(4, 2)\n  b : bool\n  w : bool?\n  day : date\n'
+    head = 'let NY = "America/New_York"\ninput u\n  key id : int\n  v : int\ninput e\n  series k : int\n  time s : instant\n  i : int\n  j : int?\n  f : float\n  d : decimal(4, 2)\n  p : decimal(30, 2)\n  q : decimal(30, 2)\n  b : bool\n  w : bool?\n  day : date\n'
     found = []
     for name in FAILING:
         if name == "TYPED":  # A column with a type of its own
             found.append(f"{head}hindsight table a: each row of e\n  x : decimal(4, 1) = i")
             continue
-        here, there = name.format(""), name.format("o.")
+        here, there = name.format("", ""), name.format("o.", "")
         found += [f"{head}hindsight table a: each row of e\n  {place.format(x=here)}" for place in PLACES["row"]]
         found += [f"{head}hindsight table a: each row of e\n  {place.format(x=here)}\n  x = {end}" for place in PLACES["where"] for end in ("i", "prior(j)")]
-        found += [f"{head}hindsight table a: each row of e\n  {place.format(x=name.format('r.') if 'let r' in place else there)}" for place in PLACES["other"]]
+        found += [f"{head}hindsight table a: each row of e\n  {place.format(x=name.format('r.', '') if 'let r' in place else there)}" for place in PLACES["other"]]
         found += [f"{head}hindsight table a: {place.format(x=here)}" for place in PLACES["group"]]
-        found += [f"{head}hindsight table a: {place.format(x=name.format('a.'))}" for place in PLACES["pair"]]
+        found += [f"{head}hindsight table a: {place.format(x=name.format('a.', 'b.'))}" for place in PLACES["pair"]]
         found.append(f"{head}hindsight table m: each row of e\n  keep k, b\n  y = {here}\nhindsight table a: each row of m\n  x = 1")
         found.append(f"{head}hindsight table m: each row of e\n  keep b\n  y = {here}\nhindsight table a: each row of m where b\n  x = y")
     return found + [f"{head}hindsight table a: {place}" for place in PLACES["points"]]
@@ -431,6 +436,7 @@ def errors_differ(text: str, seed: int) -> str | None:
     pick = random.Random(f"{seed} {text}")
     rows = sorted((pick.randrange(1, 3), pick.randrange(4)) for _ in range(pick.randrange(1, 6)))
     rare = pick.choice([0, .15, .15, .4])  # How often a value is one that has no result.
+    large, sides = Decimal("4611686018427387904000.00"), [pick.choice([0, 0, 1, 2]) for _ in rows]
 
     def one(good: list, bad: list):
         return pick.choice(bad if pick.random() < rare else good)
@@ -438,6 +444,8 @@ def errors_differ(text: str, seed: int) -> str | None:
         "k": pa.array([k for k, _ in rows], pa.int64()), "s": pa.array([1_772_442_000 * 10**9 + s * 10**9 for _, s in rows], pa.timestamp("ns", "UTC")),
         "i": pa.array([one([0, 1, 2, 3], [2**63 - 1, 2**62]) for _ in rows], pa.int64()), "j": pa.array([one([1, 2, 5], [None]) for _ in rows], pa.int64()),
         "f": pa.array([one([1.0, 2.0, 7.0], [1.5, math.nan, 1e30]) for _ in rows]), "d": pa.array([one([Decimal("1.25"), Decimal("-3.50")], [Decimal("99.99")]) for _ in rows], pa.decimal128(4, 2)),
+        # Both are large only in different rows, so that p * q has no room if they are from two of them.
+        "p": pa.array([large if side == 1 else Decimal("2.00") for side in sides], pa.decimal128(30, 2)), "q": pa.array([large if side == 2 else Decimal("-1.50") for side in sides], pa.decimal128(30, 2)),
         "b": pa.array([pick.random() < .6 for _ in rows]), "w": pa.array([pick.choice([True, True, False, None]) for _ in rows], pa.bool_()),
         "day": pa.array([one([dt.date(2026, 1, 31), dt.date(2026, 2, 1)], [dt.date(9999, 12, 5)]) for _ in rows], pa.date32())}),
         "u": pa.table({"id": pa.array([1, 2, 3, 7], pa.int64()), "v": pa.array([10, 20, 30, 70], pa.int64())})}
@@ -452,6 +460,7 @@ def compared(text: str, data: dict[str, pa.Table]) -> str | None:
         return None
     if isinstance(want, RunError) or isinstance(got, RunError):
         return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only {'the interpreter' if isinstance(want, RunError) else 'Quixote'} fails: {want if isinstance(want, RunError) else got}"
+    got, want = map(without_dust, (got, want))
     return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want}"
 
 

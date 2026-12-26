@@ -64,10 +64,8 @@ class Current:
 
 
 class Reference:
-    def __init__(self, program: Checked, inputs: dict[str, pa.Table | list[dict]], parameters: dict[str, object] | None = None,
-                 only: dict[TableInfo, set[str]] | None = None):
-        """`only` names the columns to compute of each table. By default they are all computed, and an error in any of them counts."""
-        self.program, self.inputs, self.only = program, inputs, only
+    def __init__(self, program: Checked, inputs: dict[str, pa.Table | list[dict]], parameters: dict[str, object] | None = None):
+        self.program, self.inputs = program, inputs
         self.parameters = given_values(program, parameters)
         for name, (_, default) in program.parameters.items():
             if name not in self.parameters:
@@ -131,8 +129,6 @@ class Reference:
             self.check_key(table, [row.own for row in rows], table.own_key)
         self.arrange(table, rows)
         for name, value in table.equations:
-            if self.only is not None and name not in self.only.get(table, ()):
-                continue
             values = [self.value(value, row, {}) for row in self.ordered]
             for row, result in zip(self.ordered, values):
                 row.own[name] = result

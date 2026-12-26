@@ -22,9 +22,10 @@ import quixote as qe
 from . import errors
 from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Literal, Members, Own, Parameter, Pick, Picked,
                    Rows, Shift, TableInfo, Type, fingerprint, walk)
-from .data import RunError, check_dates, check_schema, given_values, to_inside, to_outside
+from .data import RunError, check_dates, check_schema, to_inside, to_outside
 from .known import conjuncts
 from .numeric import INT64, WIDE, as_float, compare, join_keys, looks_like_a_number, summed
+from .reference import Reference
 from .scalar import (DATE32, FIRST_DAY, LAST_DAY, Unsupported, all_of, day_plus, either, engine_type, floor_mod, if_present, insist, literal,
                      reach_of, scalar, surely)
 from .zones import FIRST, LAST, date_of, zone
@@ -93,7 +94,7 @@ class Compiler:
         self.program, self.session = program, session or qe.Session()
         self.shared = session is not None  # Whether the queries that are given can take part in a larger one.
         self.sources = sources
-        self.parameters = given_values(program, parameters)
+        self.parameters = Reference(program, {}, parameters).parameters
         self.done: dict[TableInfo, Compiled] = {}
         # A message, or what makes one of a wrong row, and a query that finds rows only if something is wrong.
         self.checks: list[tuple[str | Callable[[dict], str], qe.Query]] = []
@@ -297,8 +298,9 @@ class Ranges:
         return self.compiler.table(table).reach(column.name) if table is not None else None
 
     def size(self, e: Call) -> int | None:
-        """At most how large a product of decimals gets, asked of all rows of the table that its columns come from."""
-        tables, columns = [], {}
+        """At most how large a product of decimals gets, asked of all rows of the table that its columns come from. They have to
+        come from one row of it: nothing is known of the factors of two rows but their ranges."""
+        rows: list[tuple] = []
 
         def about(part: Expr) -> qe.Expr:
             """How large it is at most, as a float."""
@@ -308,9 +310,10 @@ class Ranges:
                 return about(self.values[part.name])
             if isinstance(part, Column) and part.type.is_number and part.row.kind in ("source", "bound"):
                 table = self.table.sources[part.row.index] if part.row.kind == "source" else part.row.table
-                if table is not None and tables in ([], [table]):
-                    tables[:] = [table]
-                    return columns.setdefault(part.name, qe.col(part.name)).cast(qe.Type.float64).abs()
+                row = table, part.row.kind, part.row.index if part.row.kind == "source" else part.row.number
+                if table is not None and rows in ([], [row]):
+                    rows[:] = [row]
+                    return qe.col(part.name).cast(qe.Type.float64).abs()
             if isinstance(part, Call) and part.name in ("add", "subtract", "multiply", "negate", "abs", "convert"):
                 inside = [about(arg) for arg in part.args]
                 return inside[0] * inside[1] if part.name == "multiply" else inside[0] + inside[1] if len(inside) == 2 else inside[0]
@@ -319,7 +322,7 @@ class Ranges:
         if key not in self.sizes:
             try:
                 expr = about(e).max()
-                found = self.compiler.table(tables[0]).query.select(expr.alias("size")).collect().to_arrow()["size"][0].as_py() if tables else None
+                found = self.compiler.table(rows[0][0]).query.select(expr.alias("size")).collect().to_arrow()["size"][0].as_py() if rows else None
                 self.sizes[key] = math.ceil(found * (1 + 1e-9)) + 1 if found is not None and math.isfinite(found) else None
             except LookupError:
                 self.sizes[key] = None
@@ -487,8 +490,7 @@ class Frame:
         self.compiler.reasons.append(reason)
 
     def parameter(self, e: Parameter) -> qe.Expr:
-        kind, default = self.compiler.program.parameters[e.name]
-        return literal(self.compiler.parameters[e.name], kind) if e.name in self.compiler.parameters else self.get(default)
+        return literal(self.compiler.parameters[e.name], e.type)
 
     def compute(self, e: Expr) -> None:
         """Makes the column of a window, an aggregate or a lookup."""

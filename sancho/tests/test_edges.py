@@ -440,6 +440,25 @@ def test_values_for_parameters():
         Compiler(checked, {}, {"n": "a", "m": 1})
 
 
+@pytest.mark.parametrize("default, reason", [("9223372036854775807 + 1", "fit"), ("m + 1", "fit"), ("int(2.5)", "whole")])
+def test_a_default_that_is_an_error(run, default, reason):
+    """It is an error for every run that does not give another value, also if no table asks for it."""
+    program = f"parameter m : int = 9223372036854775807\nparameter n : int = {default}\n" + ONE + "table a: each row of t\n  x = id"
+    with pytest.raises(RunError, match=reason):
+        run(program, pa.table({"id": ids(1)}))
+    assert sancho.run(program, {"t": pa.table({"id": ids(1)})}, parameters={"n": 1})["x"].to_pylist() == [0]
+
+
+def test_a_product_of_two_rows(run):
+    """In one row the two are never large together, but in two rows they are."""
+    data = pa.table({"id": ids(2), "p": decimals(30, 2, "100000000000000000000.00", "2.00"), "q": decimals(30, 2, "0.50", "100000000000000000000.00")})
+    head = ONE + "  p : decimal(30, 2)\n  q : decimal(30, 2)\n"
+    assert run(head + "table a: each row of t\n  x = 0 if id >= 0 else count(t as o where o.q * p > 5)", data) == [0, 0]
+    assert run(head + "table a: each pair of t as a, t as b where a.id == b.id and a.p * b.q > 5\n  x = a.id", data) == [0, 1]
+    with pytest.raises(RunError, match="fit"):
+        run(head + "table a: each row of t\n  x = count(t as o where o.q * p > 5)", data)
+
+
 def test_private_tables_of_two_files():
     from sancho.check import check
     files = {name: f"input _t\n  key id : int\n  v : int\ntable {name}: each row of _t\n  x = _t.v" for name in ("one", "two")}
