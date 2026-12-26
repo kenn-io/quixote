@@ -972,7 +972,7 @@ class IntegerIndex {
       Find(keys, n, lanes, s);
       int absent;
       swiss_util::bit_util::bits_to_indexes(0, n, s.matches.data(), &absent, s.absent.data());
-      part.table.map_new_keys(absent, s.absent.data(), s.hashes.data(), s.groups.data(),
+      part.table.map_new_keys(absent, s.absent.data(), s.hashes.data(), s.slots.data(), s.groups.data(),
           &s.workspace, Compare, [](int count, const uint16_t* selection, void* opaque) {
             const auto& keys = *static_cast<Keys*>(opaque);
             for (int i = 0; i < count; ++i)
@@ -2085,7 +2085,7 @@ class BuildStore {
       for (uint32_t i = 0; i < count; ++i)
         if (scratch.valid[i] && !swiss_util::GetBit(scratch.matches.data(), i))
           scratch.absent[absent++] = i;
-      index_.map_new_keys(absent, scratch.absent.data(), scratch.hashes.data(), scratch.groups.data(),
+      index_.map_new_keys(absent, scratch.absent.data(), scratch.hashes.data(), scratch.slots.data(), scratch.groups.data(),
           &scratch.workspace, Compare, [](int n, const uint16_t* selection, void* opaque) {
             auto& keys = *static_cast<KeyBatch*>(opaque);
             for (int j = 0; j < n; ++j)
