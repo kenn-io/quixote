@@ -679,7 +679,7 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, detail::HostTa
   return of_name.back().table;
 }
 
-// The catalog among those that the statement reads. Its Begin() is called when it comes there.
+// The catalog among those that the statement reads. Its BeginStatement() is called when it comes there.
 detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const TableRefAst& ref) {
   auto& catalogs = st.statement.reads.catalogs;
   if (const auto known = std::ranges::find(catalogs, catalog, &detail::CatalogRead::catalog); known != catalogs.end()) {
@@ -689,7 +689,7 @@ detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& ca
   }
   const auto read = catalogs.insert(catalogs.end(), {catalog});
   detail::WithCleanup([&] {
-    read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->Begin(context); });
+    read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->BeginStatement(context); });
   }, [&] { catalogs.erase(read); });
   read->beginning = false;
   return *read;
@@ -715,8 +715,8 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
   detail::TableFunctionArguments key;
   auto shown = ref.catalog + "." + ref.schema + "." + ref.name;
   if (version) {
-    key = {version->value};  // Its type tells a number, a name and a time apart.
-    shown += " at " + version->value.ToString();
+    key = {version->value()};  // Its type tells a number, a name and a time apart.
+    shown += " at " + version->value().ToString();
   }
   // Without a transaction, a statement that the host plans to find an answer asks for its tables itself. It can run, and
   // a table that can be read only once would then be used up for the statement around it.
@@ -726,7 +726,7 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
                       shown, ref.pos, [&](const BindContext& context) {
     const TableName name{ref.schema, ref.name};
     if (version) return transaction->ResolveTableAt(context, name, *version);
-    return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, ref.schema, ref.name);
+    return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, name);
   });
 }
 

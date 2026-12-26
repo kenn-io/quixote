@@ -552,7 +552,7 @@ void OnePlanRunsTwiceAtOnce() {
 class Lake final : public Catalog {
  public:
   explicit Lake(Look look) : look_(std::move(look)) {}
-  std::optional<Query> ResolveTable(const BindContext& context, std::string_view, std::string_view) override {
+  std::optional<Query> ResolveTable(const BindContext& context, const TableName&) override {
     return ScanParquet(context.session(), Remotes(look_));
   }
 

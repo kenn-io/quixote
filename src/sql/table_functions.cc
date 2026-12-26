@@ -292,17 +292,17 @@ std::optional<TableVersion> VersionOf(PlannerState& st, const TableRefAst& ref) 
   const auto given = ValueOf(value.expr);
   if (given.is_null()) refuse("NULL");
   if (ref.at_time) {
-    if (value.type.id() == TypeId::Timestamp) return TableVersion{TableVersion::Kind::Time, given};
+    if (value.type.id() == TypeId::Timestamp) return TableVersion(given);
     if (!value.type.is_date() && !(value.type.is_text() && value.literal_ast)) refuse(value.type.ToString());
     const auto type = Type::Timestamp(TimeUnit::Micro);
     const auto time = Convert(st, value, type, what + " takes " + type.ToString() + ", ", pos);
     if (!time) refuse("'" + given.ToString() + "'; write TIMESTAMP '...' with its time zone");
-    return TableVersion{TableVersion::Kind::Time, *time};
+    return TableVersion(*time);
   }
-  if (value.type.is_text()) return TableVersion{TableVersion::Kind::Name, Value::Utf8(given.as_string())};
+  if (value.type.is_text()) return TableVersion(Value::Utf8(given.as_string()));
   if (!IsNumeric(value.type) || value.type.is_floating()) refuse(value.type.ToString());
   const auto number = Convert(st, value, Type::Int64, what + " takes a whole number, ", pos);
   if (!number) refuse(given.ToString());
-  return TableVersion{TableVersion::Kind::Number, *number};
+  return TableVersion(*number);
 }
 }  // namespace quixote::sql

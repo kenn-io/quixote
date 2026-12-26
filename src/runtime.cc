@@ -1674,9 +1674,21 @@ void Session::RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog
   state_->catalog->RegisterHost(name, std::move(catalog));
 }
 
-std::optional<Query> Catalog::ResolveTable(const BindContext&, std::string_view, std::string_view) { return {}; }
+std::optional<Query> Catalog::ResolveTable(const BindContext&, const TableName&) { return {}; }
 
-std::shared_ptr<CatalogTransaction> Catalog::Begin(const BindContext&) { return {}; }
+std::shared_ptr<CatalogTransaction> Catalog::BeginStatement(const BindContext&) { return {}; }
+
+TableVersion::TableVersion(Value value) : value_(std::move(value)) {
+  const auto id = value_.type().id();
+  if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
+    throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
+                                           (value_.is_null() ? "NULL" : value_.type().ToString()));
+}
+
+TableVersion::Kind TableVersion::kind() const noexcept {
+  const auto id = value_.type().id();
+  return id == TypeId::Int64 ? Kind::Number : id == TypeId::Utf8 ? Kind::Name : Kind::Time;
+}
 
 std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, const TableName& name, const TableVersion&) {
   throw EngineError(ErrorCode::NotImplemented, "the catalog of table " + std::string(name.schema) + "." + std::string(name.table) +
@@ -1684,15 +1696,12 @@ std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, cons
 }
 
 void Session::RegisterCatalog(std::string name,
-                              std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
-                                                                 std::string_view table)> resolve) {
+                              std::function<std::optional<Query>(const BindContext& context, const TableName& name)> resolve) {
   using Resolve = decltype(resolve);
   class Function final : public Catalog {
    public:
     explicit Function(Resolve resolve) : resolve_(std::move(resolve)) {}
-    std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema, std::string_view table) override {
-      return resolve_(context, schema, table);
-    }
+    std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) override { return resolve_(context, name); }
 
    private:
     const Resolve resolve_;

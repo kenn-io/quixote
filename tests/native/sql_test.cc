@@ -1463,7 +1463,7 @@ void ReviewRegressionTests() {
       auto nested_copy = std::make_shared<BlockingCancelSource>(Schema{{{"x", Type::Int64, false, {}}}, {}});
       copy_s.RegisterQuery("blocking_copy_src", copy_s.FromSource(nested_copy));
       Session asking(rt, 4 << 20);
-      asking.RegisterCatalog("remote", [&](const BindContext&, std::string_view, std::string_view) -> std::optional<Query> {
+      asking.RegisterCatalog("remote", [&](const BindContext&, const TableName&) -> std::optional<Query> {
         copy_s.Execute("COPY (SELECT x FROM blocking_copy_src) TO 'unused.parquet' (FORMAT PARQUET)");
         return std::nullopt;
       });

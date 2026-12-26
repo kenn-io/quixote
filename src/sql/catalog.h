@@ -197,7 +197,7 @@ using HostTables = std::map<HostName, std::deque<HostAnswer>>;
 // A catalog of the host that a statement reads.
 struct CatalogRead {
   std::shared_ptr<Catalog> catalog;
-  std::shared_ptr<CatalogTransaction> transaction = {};  // What Catalog::Begin() has returned. Can be nothing.
+  std::shared_ptr<CatalogTransaction> transaction = {};  // What Catalog::BeginStatement() has returned. Can be nothing.
   bool beginning = true;
   HostTables tables = {};
 };

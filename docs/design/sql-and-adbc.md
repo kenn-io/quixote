@@ -140,8 +140,8 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
   `Query`. Every planner state of a statement shares the answers. Looking up a name that
-  the thread is already looking up is an error, as a cyclic view is. `Catalog::Begin`
-  can return an object for the statement that answers instead, so that all tables come
+  the thread is already looking up is an error, as a cyclic view is.
+  `Catalog::BeginStatement` can return an object for the statement that answers instead, so that all tables come
   from one snapshot. `StatementReads` has these objects and their answers until the last
   planning ends, and with them the registered catalogs and the time of the statement. A
   statement that the host plans to find an answer uses those of the statement around it,
@@ -223,7 +223,7 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterQuery(std::string name, Query query);`
   - `bool Unregister(std::string_view name);`
   - `void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);`
-  - `void RegisterCatalog(std::string name, <function (BindContext, schema, table) -> optional<Query>>);`
+  - `void RegisterCatalog(std::string name, <function (BindContext, TableName) -> optional<Query>>);`
   - `bool UnregisterCatalog(std::string_view name);`
   - `void RegisterFunction(std::string name, ScalarFunction function);`
   - `bool UnregisterFunction(std::string_view name);`

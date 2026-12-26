@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Catalog::Begin: all tables of a statement come from one moment. FROM t AT (VERSION => 3) asks for another one.
+// Catalog::BeginStatement: all tables of a statement come from one moment. FROM t AT (VERSION => 3) asks for another one.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -57,15 +57,15 @@ class Lake : public Catalog {
     std::lock_guard lock(mutex_);
     return std::exchange(calls_, {});
   }
-  std::shared_ptr<CatalogTransaction> Begin(const BindContext& context) override {
+  std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext& context) override {
     Add("begin");
     on_begin(context);
     if (!transactions) return nullptr;
     if (versions) return std::make_shared<Versioned>(*this, version);
     return std::make_shared<Snapshot>(*this, version);
   }
-  std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema, std::string_view table) override {
-    return Answer(context, "plain " + std::string(schema) + "." + std::string(table), table, version);
+  std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) override {
+    return Answer(context, "plain " + std::string(name.schema) + "." + std::string(name.table), name.table, version);
   }
 
  private:
@@ -86,10 +86,10 @@ class Lake : public Catalog {
     using Snapshot::Snapshot;
     std::optional<Query> ResolveTableAt(const BindContext& context, const TableName& name, const TableVersion& at) override {
       static constexpr const char* kKinds[] = {"number", "name", "time"};
-      const auto call = std::string(name.table) + " " + kKinds[static_cast<int>(at.kind)] + " " + at.value.type().ToString() + " " + at.value.ToString();
-      if (at.kind != TableVersion::Kind::Number) return lake_.Answer(context, call, name.table, 1000);
-      const auto number = at.value.as_int64();
-      if (number > version_) throw std::runtime_error("version " + at.value.ToString() + " does not exist");
+      const auto call = std::string(name.table) + " " + kKinds[static_cast<int>(at.kind())] + " " + at.value().type().ToString() + " " + at.value().ToString();
+      if (at.kind() != TableVersion::Kind::Number) return lake_.Answer(context, call, name.table, 1000);
+      const auto number = at.value().as_int64();
+      if (number > version_) throw std::runtime_error("version " + at.value().ToString() + " does not exist");
       return lake_.Answer(context, call, name.table, number);
     }
   };
@@ -271,7 +271,7 @@ void ACatalogBeginsOnce() {
   CHECK(Has(Fails([&] { f.Ask("SELECT * FROM lake.s.replace"); }), "unknown catalog: lake"));
   f.session.RegisterCatalog("lake", f.lake);
   f.lake->TakeCalls();
-  // No catalog, no Begin().
+  // No catalog, no BeginStatement().
   CHECK(f.Ask("SELECT 1") == Cells{1});
   f.session.Sql("SHOW TABLES");
   CHECK(f.lake->TakeCalls().empty());
@@ -299,7 +299,7 @@ void TheTransactionEndsWithThePlanning() {
   (void)f.session.Sql("SELECT * FROM lake.s.a");
   f.session.Execute("EXPLAIN SELECT * FROM lake.s.a");
   CHECK(open == 0);
-  // An error, of the statement, of a lookup and of Begin() itself, reaches the caller as it is.
+  // An error, of the statement, of a lookup and of BeginStatement() itself, reaches the caller as it is.
   Fails([&] { (void)f.session.Sql("SELECT nothing FROM lake.s.a"); });
   CHECK(Has(Fails([&] { (void)f.session.Sql("SELECT * FROM lake.s.a, lake.s.missing"); }), "unknown table or view: lake.s.missing"));
   f.lake->before_answer = [&](const std::string&) { throw std::out_of_range("the lake is dry"); };
@@ -320,7 +320,7 @@ void TheTransactionEndsWithThePlanning() {
 
 void ACancelReleasesIt() {
   Fixture f;
-  // Within Begin(), whose answer comes too late, and within a lookup.
+  // Within BeginStatement(), whose answer comes too late, and within a lookup.
   f.lake->on_begin = [&](const BindContext&) { f.session.Cancel(); };
   Fails([&] { (void)f.session.Sql("SELECT * FROM lake.s.a"); }, ErrorCode::Cancelled);
   CHECK(f.lake->open == 0 && f.lake->TakeCalls() == Calls{"begin"});
@@ -398,6 +398,15 @@ void TablesAtAVersion() {
   CHECK(f.Ask("SELECT * FROM old") == Cells{2});
 }
 
+void AVersionSaysItsKind() {
+  using Kind = TableVersion::Kind;
+  const auto time = Value::Temporal(Type::Timestamp(TimeUnit::Milli), 5);
+  CHECK(TableVersion(Value::Int64(3)).kind() == Kind::Number && TableVersion(Value::Utf8("3")).kind() == Kind::Name && TableVersion(time).kind() == Kind::Time);
+  CHECK(TableVersion(Value::Int64(3)).value() == Value::Int64(3) && !(TableVersion(Value::Utf8("3")).value() == Value::Int64(3)));
+  for (const auto& wrong : {Value::Null(Type::Int64), Value::Integer(Type::Int32, 3), Value::Float64(3.0), Value::Boolean(true)})
+    CHECK(Has(Fails([&] { (void)TableVersion(wrong); }, ErrorCode::Type), "the version of a table is"));
+}
+
 // No row of the current table may come instead.
 void NoVersionIsAnError() {
   Fixture f;
@@ -407,6 +416,10 @@ void NoVersionIsAnError() {
   };
   CHECK(Fails<std::runtime_error>([&] { f.Ask("SELECT * FROM lake.s.a AT (VERSION => 5)"); }) == "version 5 does not exist");
   fails("lake.s.missing AT (VERSION => 1)", "unknown table or view: lake.s.missing at 1");
+  f.lake->TakeCalls();
+  // The plain lookup of the catalog could have such a table, of another moment.
+  fails("lake.s.missing", "unknown table or view: lake.s.missing");
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.missing"}));
   // The type of the NULL is not known. The planner tries several, but does not ask for the table each time.
   f.lake->TakeCalls();
   for (const std::string at : {"", " AT (VERSION => 1)"}) {
@@ -454,6 +467,7 @@ int main() {
       {"cancel", ACancelReleasesIt},
       {"overlap", StatementsOverlap},
       {"versions", TablesAtAVersion},
+      {"kinds", AVersionSaysItsKind},
       {"no version", NoVersionIsAnError},
       {"at", AtIsAName},
   };

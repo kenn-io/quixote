@@ -233,7 +233,8 @@ for it there.
 
 If your application has many tables, you do not have to register each of them.
 Register a catalog name and a function. When SQL reads `name.schema.table`,
-Quixote calls the function and reads the query that it returns.
+Quixote calls the function with a `TableName`, which is the schema and the table,
+and reads the query that it returns.
 
 ```cpp
 --8<-- "examples/cpp/catalog.cc"
@@ -278,9 +279,10 @@ derives from `Catalog` and overrides `ResolveTable`. It gets the same arguments.
 This feature is experimental and can still change.
 
 If somebody commits while a statement is planned, two of its tables could be from different
-moments. To prevent that, override `Begin` in your class. Quixote calls it before the first
-table of your catalog that a statement names. All tables of the statement then come from the
-object that it returns. The same object can give a table as it was before:
+moments. To prevent that, override `BeginStatement` in your class. Quixote calls it before the
+first table of your catalog that a statement names. All tables of the statement then come from
+the object that it returns, and none from `ResolveTable` of your class. The same object can give
+a table as it was before:
 
 ```cpp
 --8<-- "examples/cpp/catalog_versions.cc"
