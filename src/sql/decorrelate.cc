@@ -561,7 +561,8 @@ void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vect
   bool other = false;
   const ExprAst* outer = nullptr;
   ForEachColumn(call, [&](const ExprAst& c) {
-    if (ScopeHasColumn(own, c) || !AroundHas(st, c)) other = true;
+    if (ScopeHasColumn(own, c)) other = true;
+    else if (!AroundHas(st, c)) other = other || !IsCurrentDateOrTimestamp(c);
     else if (!outer || c.physical.empty()) outer = &c;  // a group key can be a column of the queries in between by now
   });
   if (outer && !other) FailOuterAggregate(st, call, *outer);

@@ -850,10 +850,12 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
 // Calls `replace` for the expressions in a subquery that read only the query with the columns `outer` around it, the
 // largest ones first, also in derived tables, set operations and subqueries further in. A name belongs to the nearest
 // query that has it. `further_in` says how many subqueries are around the expression inside this one. Returns the
-// subquery with what `replace` gives, or null if that is nothing.
+// subquery with what `replace` gives, or null if that is nothing. `unclear` gets those that may read only that query, where
+// the columns of a FROM further in are not known yet.
 using ReplaceOuter = std::function<std::optional<ExprAst>(const ExprAst&, size_t further_in)>;
+using NoteUnclear = std::function<void(const ExprAst&)>;
 std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
-                                            const ReplaceOuter& replace);
+                                            const ReplaceOuter& replace, const NoteUnclear& unclear = {});
 // A subquery whose subqueries read the query with the columns `outer` around it: these columns have their physical names
 // in there now. Without such reads it is the same one. Fails for an aggregate that belongs to that query. `lateral` is as
 // for OuterScope.

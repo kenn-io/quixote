@@ -52,6 +52,7 @@ INSIDE = [
     "(SELECT max(GROUPING(s.g)) OVER () FROM t AS s GROUP BY ROLLUP (s.g) LIMIT 1)",
     "(SELECT GROUPING(t.g) FROM u GROUP BY k LIMIT 1)",
     "(SELECT GROUPING(t.h) + GROUPING(k) FROM u GROUP BY k LIMIT 1)",
+    "(SELECT GROUPING(g) AS g)",
 ]
 
 
@@ -76,13 +77,66 @@ def test_other_clauses(connections):
     compare(connections, "SELECT g + 1 AS e, (SELECT GROUPING(g + 1)) AS x FROM t GROUP BY ROLLUP (g + 1)")
 
 
-@pytest.mark.parametrize("groups", ["ROLLUP (g, g % 2)", "CUBE (g % 2, g)", "GROUPING SETS ((g), (g, g % 2), (g % 2))", "ROLLUP (g, e)", "g, g % 2"])
-@pytest.mark.parametrize("value", ["(SELECT t.g % 2)", "(SELECT count(*) FROM u WHERE k >= g % 2)", "EXISTS (SELECT 1 FROM u WHERE k = t.g % 2)",
-                                   "1 IN (SELECT k * (g % 2) FROM u)", "(SELECT sum(x) FROM (SELECT k AS x FROM u UNION ALL SELECT t.g % 2) q)"])
-def test_a_computed_key_is_null_where_it_is_left_out(connections, groups, value):
+COMPUTED = ["ROLLUP (g, g % 2)", "CUBE (g % 2, g)", "GROUPING SETS ((g), (g, g % 2), (g % 2))", "ROLLUP (g, e)", "g, g % 2"]
+
+
+@pytest.mark.parametrize("groups", COMPUTED)
+@pytest.mark.parametrize("value,condition", [
+    ("(SELECT t.g % 2)", "= 1"),
+    ("(SELECT count(*) FROM u WHERE k >= g % 2)", "> 0"),
+    ("EXISTS (SELECT 1 FROM u WHERE k = t.g % 2)", ""),
+    ("(1 IN (SELECT k * (g % 2) FROM u))", ""),
+    ("(SELECT sum(x) FROM (SELECT k AS x FROM u UNION ALL SELECT t.g % 2) q)", "> 6"),
+    # An output column of the subquery has the name of the outer one. It means itself only in what comes after it.
+    ("(SELECT t.g % 2 AS g)", "= 1"),
+    ("(SELECT max(y) FROM (SELECT k AS g, g % 2 AS y FROM u) q)", "= 1"),
+    ("(SELECT count(*) FROM (SELECT k AS g FROM u WHERE t.g % 2 = 1) q)", "> 0"),
+    ("(SELECT max(k) AS g FROM u HAVING max(g % 2 + k) > 5)", "= 5"),
+])
+def test_a_computed_key_is_null_where_it_is_left_out(connections, groups, value, condition):
     """Its columns can be there all the same, if they are keys too."""
     compare(connections, f"SELECT g, g % 2 AS e, {value} AS x FROM t GROUP BY {groups}")
-    compare(connections, f"SELECT g, g % 2 AS e FROM t GROUP BY {groups} HAVING ({value}) IS NOT NULL")
+    compare(connections, f"SELECT g, g % 2 AS e FROM t GROUP BY {groups} HAVING {value} {condition}")
+
+
+@pytest.mark.parametrize("groups", COMPUTED)
+@pytest.mark.parametrize("value", ["(SELECT {} AS g)", "(SELECT max({} + k) AS g FROM u)", "(SELECT max(y) FROM (SELECT {} AS y, k AS g FROM u) q)"])
+def test_a_name_that_only_the_outer_query_can_mean(connections, groups, value):
+    """DuckDB refuses these without the name of the table. The subquery reads the outer column here, so it is the key."""
+    session, duck = connections
+    sql = f"SELECT g, g % 2 AS e, {value} AS x FROM t GROUP BY {groups}"
+    rows = pa.table(session.sql(sql.format("g % 2")).collect()).to_pylist()
+    expected = duck.execute(sql.replace(" AS g", " AS other").format("t.g % 2")).fetchall()
+    assert sorted((tuple(row.values()) for row in rows), key=repr) == sorted(expected, key=repr)
+
+
+@pytest.mark.parametrize("now", ["current_date", "CURRENT_TIMESTAMP", "today()"])
+@pytest.mark.parametrize("value", ["(SELECT t.d < {})", "EXISTS (SELECT 1 FROM u WHERE t.d < {})", "(SELECT count(*) FROM u WHERE (d < {}) IS NULL)"])
+def test_the_time_in_a_computed_key(connections, now, value):
+    days = "(SELECT DATE '2020-01-01' + CAST(v AS INTEGER) AS d FROM t)"
+    compare(connections, f"SELECT d, {value.format(now)} AS x FROM {days} AS t GROUP BY ROLLUP (d, d < {now})")
+
+
+def test_a_column_with_the_name_of_a_time(connections):
+    source = '(SELECT g, v AS "current_date" FROM t)'
+    key = '(g + "current_date")'
+    compare(connections, f'SELECT g, (SELECT {key}) AS x FROM {source} AS t GROUP BY ROLLUP (g, "current_date", {key})')
+    compare(connections, f'SELECT g, (SELECT max({key}) FROM (SELECT 5 AS "current_date") q) AS x FROM {source} AS t GROUP BY g')
+
+
+@pytest.mark.parametrize("source", [
+    "(SELECT u.* FROM u WHERE k >= t.g)", "(SELECT * EXCLUDE (w) FROM u WHERE k >= t.g)", "(WITH c AS (SELECT * FROM u) SELECT * FROM c WHERE k >= t.g)",
+    "(SELECT k FROM u WHERE k >= t.g UNION BY NAME SELECT k FROM u)",
+])
+def test_an_unclear_name_is_refused(connections, source):
+    """The columns of the source are not known in time, and one of them could be the name in the key."""
+    session, _ = connections
+    sql = f"SELECT g, (SELECT count(*) FROM {source} AS q WHERE g % 2 = 1) AS x FROM t GROUP BY "
+    with pytest.raises(NotImplementedError, match="group key"):
+        session.sql(sql + "ROLLUP (g, g % 2)").collect()
+    compare(connections, sql + "g, g % 2")
+    compare(connections, sql + "ROLLUP (g)")
+    compare(connections, f"SELECT g, (SELECT count(*) FROM {source} AS q WHERE e = 1) AS x FROM (SELECT g, g % 2 AS e FROM t) AS t GROUP BY ROLLUP (g, e)")
 
 
 @pytest.mark.parametrize("sql", [

@@ -3483,13 +3483,21 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     };
     // The same for what a subquery reads of the groups.
     const auto rewrite_subquery = [&](const std::shared_ptr<QueryAst>& sub) {
+      std::optional<Position> unclear;
       auto out = !into_subqueries ? nullptr : ReplaceOuterParts(st, sub, pre_cols, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
         for (const auto& gk : genv.keys)
           if (gk.ast && AstStructurallyEqual(part, *gk.ast, &pre_cols)) return column_of_group(gk.physical, part);
         if (IsGroupingCall(part)) return grouping_value(part);
         if (!IsAggregateCall(part)) return std::nullopt;
         return column_of_group(detail::ExprAccess::Get(BindExpr(st, part, pre_cols, &genv).expr).name, part);
+      }, [&](const ExprAst& part) {
+        for (const auto& gk : genv.keys)
+          if (gk.ast && gk.ast->kind != ExprKind::Column && AstStructurallyEqual(part, *gk.ast, &pre_cols)) unclear = part.pos;
       });
+      // Computed from its columns, the key would have a value where the grouping set leaves it out.
+      if (unclear && has_grouping_sets)
+        Fail(*unclear, "it is not clear whether this is the group key of the query around the subquery or reads columns in its FROM; "
+                       "compute the key in a subquery in FROM and group by its column", ErrorCode::NotImplemented);
       return out ? out : sub;
     };
     auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
