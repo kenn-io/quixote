@@ -95,6 +95,7 @@ class ColumnReader {
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
   // The pages are not from the file, so a profile must not count them.
   void SetMadeUp() { made_up_ = true; }
+  bool made_up() const { return made_up_; }
   bool decoding() const;
   // A suspended page that uses the context's Zstd state or holds a Brotli window.
   bool owns_decoder() const;

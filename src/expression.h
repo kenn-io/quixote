@@ -560,6 +560,9 @@ struct ScanProjection {
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
+  // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
+  // scan may deliver any other values for them.
+  std::vector<size_t> counted;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
@@ -580,5 +583,7 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = 
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection);
+// List the columns that nothing but COUNT reads in `counted`.
+void ProjectCounts(const BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail
