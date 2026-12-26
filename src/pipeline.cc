@@ -6717,8 +6717,9 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         StopUnreadParts(*stages);
         query.Wake();
       }
-      // A stage that keeps all rows can take them later. Contexts ask it whenever they look for work.
-      const bool published = !last && stage.output->sink_wake.exchange(false) && !stage.output->keeps_rows;
+      // Nobody is woken for the batches of a stage that keeps all rows. It can take them later, see below.
+      const bool added = !last && stage.output->sink_wake.exchange(false);
+      const bool published = added && !stage.output->keeps_rows;
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
@@ -6738,21 +6739,27 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;
-      // A context waiting to publish must remain available when the output
-      // slot opens or the preceding range finishes. Skip its input stages,
-      // unless its downstream consumer can immediately drain the full channel.
-      if (result == InvokeResult::OutputBlocked) {
-        // Nobody is woken for the batches of a stage that keeps all rows. All other contexts can have passed it, so this
-        // one has to ask it now. With a read under way it comes back anyway.
-        const bool asks = stage.output->keeps_rows || (hops < 3 && !query.ShouldYield());
-        if (stage.output->consumer != SIZE_MAX && stage.output->consumer != blocked_hop_consumer &&
-            asks && stage.output->has_batch.load(std::memory_order_acquire) &&
-            !query.IsTerminal() && !query.HasOutstandingIO(index)) {
+      const bool blocked = result == InvokeResult::OutputBlocked;
+      if (stage.output->consumer != SIZE_MAX && stage.output->has_batch.load(std::memory_order_acquire) &&
+          !query.HasOutstandingIO(index)) {
+        const bool asked = stage.output->consumer == blocked_hop_consumer;
+        // The rule for a stage that keeps all rows: a context that leaves batches in front of it and does not come back by
+        // itself has to ask it. That is so for every result but Ready, whatever the reason to wait, because all others can
+        // have passed that stage before, and nobody tells them. One with a read under way comes back. If another context is
+        // in that stage, it looks again, and after a write to disk all do. The stage can also leave the batches there on
+        // purpose, so it is asked again only if there are new ones.
+        const bool must_ask = stage.output->keeps_rows && (added || !asked);
+        // Any other consumer has been woken. This context is only faster, if it can drain the full channel at once.
+        if (must_ask || (blocked && !stage.output->keeps_rows && !asked && hops < 3 && !query.ShouldYield())) {
           ++hops;
           blocked_hop_consumer = stage.output->consumer;
           i = stage.output->consumer + 1;
           continue;
         }
+      }
+      // A context waiting to publish must remain available when the output
+      // slot opens or the preceding range finishes. Skip its input stages.
+      if (blocked) {
         i = stage.begin;
         continue;
       }

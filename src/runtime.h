@@ -194,7 +194,8 @@ struct RuntimeAccess {
   static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
-      std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)() = MakeWaitingThreads);
+      std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)() = MakeWaitingThreads,
+      std::unique_ptr<Executor> (*make_io)(std::size_t) = MakeThreadPool);
   // Cancels the queries that run now and waits for them, but not longer than `wait`. Returns how many
   // tasks are left, at least one for each query. The runtime stays open.
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);

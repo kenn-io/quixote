@@ -100,9 +100,10 @@ struct RuntimeState : MemoryObserver {
     }
   };
 
-  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> waiting_threads)
+  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> io_executor,
+               std::unique_ptr<Executor> waiting_threads)
       : options(options), ledger(std::make_shared<MemoryLedger>()),
-        cpu(std::move(cpu_executor)), io(MakeThreadPool(options.io_threads)), waiting(std::move(waiting_threads)),
+        cpu(std::move(cpu_executor)), io(std::move(io_executor)), waiting(std::move(waiting_threads)),
         metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes() + waiting->metadata_bytes()) {
     (void)QueryCancelled();  // before it is needed
   }
@@ -1609,11 +1610,13 @@ Runtime::~Runtime() {
   else detail::RuntimeState::CloseElsewhere(state_);
 }
 std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
-    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)()) {
+    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)(),
+    std::unique_ptr<Executor> (*make_io)(std::size_t)) {
   if (options.cpu_threads == 0 || options.io_threads == 0 || options.memory_limit == 0) {
     throw EngineError(ErrorCode::Invalid, "runtime capacities must be positive");
   }
-  auto state = std::make_shared<RuntimeState>(options, make_cpu(options.cpu_threads), make_waiting());
+  auto cpu = make_cpu(options.cpu_threads);  // First, because a test can make the other one of it.
+  auto state = std::make_shared<RuntimeState>(options, std::move(cpu), make_io(options.io_threads), make_waiting());
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
