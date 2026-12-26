@@ -124,7 +124,20 @@ void NullEmptyOverflowAndBinding() {
     try { operation(); } catch (const EngineError& e) { CHECK(e.code() == code); failed = true; }
     CHECK(failed);
   };
-  rejected([&] { input.GroupBy({}, {CountRows()}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({}, {}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({}, {Col("v")}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({}, {CountRows(), Col("v")}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({}, {Lit(int64_t{1})}); }, ErrorCode::Invalid);
+  // Without keys all rows are one group, also when there are none.
+  const std::vector<Expr> totals{CountRows().Alias("n"), Col("v").Count().Alias("c"), Col("v").Max().Alias("m"), Col("v").CountDistinct().Alias("d")};
+  const auto none = session.FromTable(Table::FromBatches(schema, {}));
+  for (const auto& of : {std::vector<Expr>(totals.begin(), totals.end() - 1), totals}) {
+    std::vector<Cell> all{4, 2, std::numeric_limits<int64_t>::max()}, nothing{0, 0, {}};
+    if (of.size() == 4) all.push_back(2), nothing.push_back(0);
+    for (const auto& grouped : {input.GroupBy({}, of), input.Select(of)}) CHECK(SortedRows(grouped.Collect()) == Rows{all});
+    for (const auto& grouped : {none.GroupBy({}, of), input.Limit(0).GroupBy({}, of), input.Filter(Lit(false)).GroupBy({}, of), none.Select(of)})
+      CHECK(SortedRows(grouped.Collect()) == Rows{nothing});
+  }
   rejected([&] { input.GroupBy({Col("missing")}, {CountRows()}); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({Col("k")}, {Col("v")}); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({Col("k").Sum()}, {CountRows()}); }, ErrorCode::Invalid);

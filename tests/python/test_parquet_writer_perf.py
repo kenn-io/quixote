@@ -51,7 +51,7 @@ def test_sliced_pages_across_batches(tmp_path, codec):
 def test_dictionary_miss_after_packed_groups(tmp_path):
     # Three-bit IDs, a partial final group and a miss late in the second page.
     keys = [65535, 4, 280, 9, 0, 4, 9, 4, 280, 9, 4]
-    source = pa.table({"k": pa.array(keys + keys[:-1] + [6] + keys, pa.uint16())})
+    source = pa.table({"k": pa.array(keys + keys[:-1] + [6] + keys * 7, pa.uint16())})
     path = tmp_path / "fallback.parquet"
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
         session.from_arrow(source).sink_parquet(path, page_rows=11, compression="uncompressed")
@@ -70,7 +70,7 @@ def test_float_dictionary_bounds(tmp_path, dtype, word):
     source = pa.table({"x": values})
     path = tmp_path / "bounds.parquet"
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
-        session.from_arrow(source).sink_parquet(path, row_group_rows=10, page_rows=10)
+        session.from_arrow(source).sink_parquet(path, row_group_rows=10, page_rows=10, compression="uncompressed")
         meta = pq.read_metadata(path)
         chunk = meta.row_group(0).column(0)
         assert "RLE_DICTIONARY" in chunk.encodings

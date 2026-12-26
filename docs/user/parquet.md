@@ -58,11 +58,13 @@ the files have not changed, and drops the rest.
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
-Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level up to 22,
+Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 to 22,
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
-per group as per page. The writer closes the temporary file before publishing
+per group as per page. A dictionary takes at most as much space as two pages without
+one, so larger pages allow dictionaries with more values. With little memory left, the
+writer does without one. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.
 
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
@@ -106,9 +108,12 @@ class StoredObject final : public quixote::RandomAccessFile {
 - **One version.** The bytes must never change. If the store can replace the object, ask for the
   version that you opened, and throw if the store has another one.
 - **Threads.** Quixote calls `ReadAt` on several threads at once: up to 32 for each scan, or one for
-  each context of the query if that is more. By default a query has one context for each CPU thread.
-  `ReadAt` can take as long as it needs, and other queries go on meanwhile. `size()` and `name()`
-  must not wait.
+  each CPU thread if that is more. If the requests take 1 ms or longer, a query that reads many row
+  groups waits for up to 32 of them at a time, also with few CPU threads. It needs 32 MiB of its
+  memory limit for each, and with many queries at once each waits for fewer. A stream that can give
+  its first rows early begins with one for each CPU thread and gets to more as you take batches.
+  With `max_contexts` you set the number yourself. `ReadAt` can take as long as it needs, and other
+  queries go on meanwhile. `size()` and `name()` must not wait.
 - **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
   error too.
 - **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
@@ -123,10 +128,10 @@ class StoredObject final : public quixote::RandomAccessFile {
   them: at most 1 MiB, and in requests of more than 128 KiB never more than what is needed. A column
   that is only needed for rows that pass a filter comes later, unless it is small and lies close by.
 - **Memory.** What was read ahead counts toward the memory limit of the query. It takes at most
-  16 MiB for each context, and all contexts together take at most a quarter of the memory that the
-  query has left at that time. The query gives it up when it needs the memory for something else,
-  except for a call of `ReadAt` that still runs. With too little memory, Quixote asks for one page at
-  a time.
+  16 MiB for each context. When a context starts to read, it aims at its share of a quarter of the
+  memory that the query has left at that time. The query gives this memory up when it needs it for
+  something else, except for a call of `ReadAt` that still runs. With too little memory, Quixote asks
+  for one page at a time.
 
 An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
 write a file again when they delete a few of its rows. They keep the positions of these rows:
@@ -278,7 +283,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
-| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller |
+| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller. It covers a whole row group, inside lists and structs only the values of the first page |
 | BYTE_STREAM_SPLIT | FLOAT, DOUBLE, FLOAT16, INT32, INT64 and fixed-length bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta when that is smaller than PLAIN: integers, Date32, Date64 and Timestamp, also inside lists, structs and maps, and top-level decimals with up to 18 digits. With little memory left, a page can stay PLAIN |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes. Bytes of a fixed length and UUIDs with DELTA_BYTE_ARRAY only | Can choose either |
@@ -311,8 +316,10 @@ files are unsupported.
 
 - Row-group null counts and usable min/max bounds can rule out entire groups
   before the scan reads their pages. For example, a date range can exclude a
-  group whose latest date is too early. Quixote writes these statistics for
-  every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
+  group whose latest date is too early. Quixote writes null counts for every
+  column, and bounds for every type. A group has no bounds for a column that holds
+  only nulls or only NaNs, and some very long values have no maximum (see below).
+  Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
 - Bounds of INT96 timestamps are not used, because programs wrote them in different orders.
   A dictionary without any value that passes the filter still lets the scan skip its pages.

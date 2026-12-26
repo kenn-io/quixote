@@ -5,8 +5,10 @@
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "sql/ast.h"
+#include "sql/catalog.h"
 #ifdef QUIXOTE_WITH_PARQUET
 #include "quixote/parquet.h"
+#include "parquet/file.h"
 #include "parquet/write.h"
 #endif
 #ifdef QUIXOTE_WITH_TBB
@@ -14,7 +16,7 @@
 #endif
 #ifdef QUIXOTE_WITH_VORTEX
 #include "quixote/vortex.h"
-#include "sql/catalog.h"
+#include "vortex/scan_plan.h"
 #include "vortex/write.h"
 #endif
 #include <chrono>
@@ -31,6 +33,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/map.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/make_iterator.h>
 
@@ -362,8 +365,15 @@ Query SqlSource(PySession& session, nb::handle source) {
 std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
   std::map<std::string, Query> out;
   if (tables.is_none()) return out;
-  if (!PyDict_Check(tables.ptr())) throw nb::type_error("tables must be a dict mapping names to sources");
-  for (auto [key, value] : nb::cast<nb::dict>(tables)) {
+  if (!PyDict_Check(tables.ptr()) && !nb::isinstance(tables, nb::module_::import_("collections.abc").attr("Mapping")))
+    throw nb::type_error("tables must be a mapping of names to sources, such as a dict");
+  // A list, so that a mapping that changes meanwhile does no harm.
+  const auto items = nb::steal<nb::list>(PyMapping_Items(tables.ptr()));
+  if (!items.is_valid()) throw nb::python_error();
+  for (nb::handle item : items) {
+    auto [key, value] = nb::cast<std::pair<nb::object, nb::object>>(item);
+    if (!PyUnicode_Check(key.ptr()))
+      throw nb::type_error(("tables must map names to sources, and a name is a str, not " + nb::cast<std::string>(key.type().attr("__name__"))).c_str());
     out.insert_or_assign(nb::cast<std::string>(key), SqlSource(session, value));
   }
   return out;
@@ -441,49 +451,60 @@ std::optional<Query> ResolveCallerTable(PySession& session, const CallerScope& s
   }
   return std::nullopt;
 }
-void RegisterSource(PySession& session, std::string name, nb::handle source) {
+// The table is there with its key or, after an error, not at all: the name keeps what it had.
+void RegisterSource(PySession& session, std::string name, nb::handle source, const std::vector<std::string>& primary_key) {
+  using Catalog = detail::CatalogAccess;
   if (nb::isinstance<PyQuery>(source)) {
     auto query = SqlSource(session, source);
     WithoutGil unlock;
-    session.value->RegisterQuery(std::move(name), std::move(query));
+    Catalog::RegisterWithKey(*session.value, std::move(name), std::move(query), primary_key);
     return;
   }
   if (nb::isinstance<Table>(source)) {
     auto table = nb::cast<Table>(source);
     WithoutGil unlock;
-    session.value->RegisterTable(std::move(name), std::move(table));
+    Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key);
     return;
   }
   if (nb::isinstance<Batch>(source)) {
     auto batch = nb::cast<Batch>(source);
     WithoutGil unlock;
-    session.value->RegisterTable(std::move(name), Table::FromBatches(batch.schema(), {batch}));
+    Catalog::RegisterWithKey(*session.value, std::move(name), Table::FromBatches(batch.schema(), {batch}), primary_key);
     return;
   }
   if (IsPathLike(source) || IsPathList(source)) {
 #ifdef QUIXOTE_WITH_VORTEX
     if (auto paths = FilePaths(source); VortexPaths(paths)) {
       WithoutGil unlock;
-      RegisterVortex(*session.value, std::move(name), VortexFiles(paths));
+      detail::vortex::RegisterVortexWithKey(*session.value, std::move(name), paths, primary_key);
       return;
     }
 #endif
 #ifdef QUIXOTE_WITH_PARQUET
     auto paths = FilePaths(source);
     WithoutGil unlock;
-    if (paths.size() == 1) RegisterParquet(*session.value, std::move(name), paths[0]);
-    else RegisterParquet(*session.value, std::move(name), paths);
+    detail::parquet_scan::RegisterParquetWithKey(*session.value, std::move(name), paths, primary_key);
     return;
 #else
     throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
   }
   // Arrow producers may be one-shot streams; materialize so the name can be queried repeatedly.
+  // The key is checked before the only read of a stream. A caller with a wrong key can then still use it.
+  const auto check_key = [&](const Schema& schema) {
+    if (!primary_key.empty()) (void)detail::ResolvePrimaryKey(name, schema, primary_key);
+  };
+  if (nb::isinstance<PyStream>(source)) {  // It is closed once it is imported.
+    auto& stream = nb::cast<PyStream&>(source);
+    Busy busy(stream);
+    check_key(stream.value->schema());
+  }
   auto imported = FromArrow(session, source);
+  check_key(imported->value->schema());
   auto table = Materialize(*imported->value);
   imported.reset();
   WithoutGil unlock;
-  session.value->RegisterTable(std::move(name), std::move(table));
+  Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key);
 }
 // The runtimes that Python has made, for the end of the program. Only used with the GIL.
 std::vector<std::weak_ptr<Runtime>>& Runtimes() {
@@ -628,7 +649,7 @@ void Bind(nb::module_& module) {
   module.def("_after_fork_in_child", &AfterForkInChild);
   RegisterErrors(module);
   BindTypes(module);
-  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux keeps memory so far.")
+  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux with 4 KiB pages keeps memory so far.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor, nb::handle directory, nb::handle max_spill, nb::handle kept) {
       auto options = RuntimeOptions::HostDefaults();
@@ -772,20 +793,16 @@ void Bind(nb::module_& module) {
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
        "Scan a local Vortex file or an iterable of files in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
     .def("register", [](PySession& self, std::string name, nb::handle source, nb::handle primary_key) {
-      // Read the key before registering, so an argument of the wrong kind registers nothing.
-      std::vector<std::string> key;
-      if (!primary_key.is_none()) key = ColumnNames(primary_key);
-      RegisterSource(self, name, source);
-      if (primary_key.is_none()) return;
-      WithoutGil unlock;
-      self.value->DeclarePrimaryKey(name, key);
+      const auto key = ColumnNames(primary_key);
+      if (!primary_key.is_none() && key.empty()) throw nb::value_error("a primary key needs at least one column");
+      RegisterSource(self, std::move(name), source, key);
     }, "name"_a, "source"_a, nb::kw_only(), "primary_key"_a = nb::none(),
          "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
          "or a Parquet or Vortex file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
          "Registering an existing name replaces it.\n"
          "primary_key names columns whose values are unique and never null. It is a promise, not a check:\n"
          "the SQL planner relies on it, and a table that breaks it can give wrong results. Writing to the\n"
-         "table drops it. A key that names an unknown column raises after the table is registered without one.")
+         "table drops it. If anything is wrong, also with the key, this raises and the name keeps what it had.")
     .def("unregister", [](PySession& self, std::string_view name) {
       WithoutGil unlock; return self.value->Unregister(name);
     }, "name"_a, "Remove a registered table or view. Returns False when the name is unknown.")
@@ -815,7 +832,8 @@ void Bind(nb::module_& module) {
       WithoutGil unlock;
       return std::make_unique<PyQuery>(sql::PlanText(*self.value, statement, extra, resolver), self.value);
     }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "python_tables"_a = false,
-       "Plan one read-only SQL statement as a lazy Query without reading data.\n"
+       "Plan one read-only SQL statement as a lazy Query. Planning can read metadata, such as the\n"
+       "footers of Parquet files, so a missing file raises here. Rows are read when the Query runs.\n"
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
@@ -852,12 +870,13 @@ void Bind(nb::module_& module) {
        "CREATE TABLE AS, DROP TABLE and COPY. Each statement commits on its own.\n"
        "Pass python_tables=True (when tables is omitted) to resolve missing unqualified names\n"
        "from the caller's Python scope (except inside CREATE VIEW).\n"
-       "Returns the last statement's Result, or None when it produces no rows.")
+       "Returns the last statement's Result, or None if that statement is not a query. A query that\n"
+       "finds nothing returns a Result without rows.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
     .def("close", [](PySession& self) { CloseNow(*self.value); })
     .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PySession& self, nb::handle, nb::handle, nb::handle) { CloseNow(*self.value); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
-  nb::class_<Expr>(module, "Expr", "Lazy native expression. Use &, | and ~ for booleans, with parentheses around comparisons.\n\nExpressions have no Python truth value. Types and field names bind when added\nto a query; arithmetic/comparison operands do not receive implicit casts.")
+  nb::class_<Expr>(module, "Expr", "Lazy native expression. Use &, | and ~ for booleans, with parentheses around comparisons.\n\nExpressions have no Python truth value. Types and field names bind when added\nto a query. Integers and floating-point numbers of different types are widened to a common one,\nexcept that UInt64 and a signed integer can only be compared. Other operands must have the same\ntype: use cast().")
     .def("__add__", [](const Expr& self, nb::handle other) { return self.Add(Expression(other)); }, nb::is_operator())
     .def("__radd__", [](const Expr& self, nb::handle other) { return Expression(other).Add(self); }, nb::is_operator())
     .def("__sub__", [](const Expr& self, nb::handle other) { return self.Subtract(Expression(other)); }, nb::is_operator())
@@ -1261,7 +1280,7 @@ void Bind(nb::module_& module) {
       for (nb::handle key : expressions)
         keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
       return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
-    }, "Group by integer, floating-point, UTF-8, boolean or Date32 expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
+    }, "Group by column names or expressions of any type, then call agg. Null keys group together;\noutput order is unspecified. Groups that do not fit the query budget need a spill directory.\nThe values that one group keeps for a quantile, string_agg or list_agg must always fit.")
     .def("union_all", [](const PyQuery& self, const PyQuery& other) {
       return std::make_unique<PyQuery>(self.value->UnionAll(*other.value), self.session);
     }, "other"_a, "Append the rows of another query from the same session in input order.")
@@ -1369,7 +1388,7 @@ void Bind(nb::module_& module) {
       }
       return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
     }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
-       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. Sort state and engine-owned buffers must fit the query budget; no spilling.")
+       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
@@ -1440,9 +1459,9 @@ void Bind(nb::module_& module) {
       auto table = Run([&] { return detail::QueryAccess::StartCollect(*self.value, options); });
       return polars.attr("DataFrame")(nb::cast(std::move(table)));
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
-       "Execute and return a Polars DataFrame (zero-copy via Arrow C Stream). Requires polars.\n"
-       "Uses the same working budget and Ctrl-C handling as collect(). Retained buffers count\n"
-       "toward runtime held_bytes until released.")
+       "Execute and return a Polars DataFrame through the Arrow C Stream interface. Requires polars.\n"
+       "Uses the same working budget and Ctrl-C handling as collect(). Polars copies types that it\n"
+       "stores in another way. Buffers that it shares count toward runtime held_bytes until released.")
     .def("__repr__", [](const PyQuery& self) {
       return "Query(schema=" + FormatSchemaSummary(self.value->schema()) + ")";
     })
@@ -1461,7 +1480,7 @@ void Bind(nb::module_& module) {
       std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
       for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
       return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
-    }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.");
+    }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.\nWithout keys, all rows are one group, also when there are none.");
   nb::class_<QueryProfile>(module, "QueryProfile")
     .def("summary", &QueryProfile::Summary)
     .def("to_dict", [](const QueryProfile& p) {
@@ -1498,7 +1517,7 @@ void Bind(nb::module_& module) {
     }, "Return a PyArrow Table (zero-copy via Arrow C Stream). Requires pyarrow.\nRetained buffers count toward runtime held_bytes until released.")
     .def("to_polars", [](nb::handle self) {
       return ImportOptional("polars", "to_polars").attr("DataFrame")(self);
-    }, "Return a Polars DataFrame (zero-copy via Arrow C Stream). Requires polars.\nRetained buffers count toward runtime held_bytes until released.")
+    }, "Return a Polars DataFrame through the Arrow C Stream interface. Requires polars.\nPolars copies types that it stores in another way. Buffers that it shares count toward runtime\nheld_bytes until released.")
     .def("__repr__", [](const Table& self) {
       return "Result(num_rows=" + std::to_string(self.num_rows()) +
              ", schema=" + FormatSchemaSummary(self.schema()) + ")";

@@ -32,6 +32,24 @@ const DatabaseCatalog::Version& EmptyVersion() {
 }
 }  // namespace
 
+std::vector<std::string> ResolvePrimaryKey(std::string_view table, const Schema& schema, const std::vector<std::string>& columns) {
+  if (columns.empty()) throw EngineError(ErrorCode::Invalid, "a primary key needs at least one column");
+  std::vector<std::string> resolved;
+  for (const auto& column : columns) {
+    const auto folded = FoldAscii(column);
+    const auto matches = [&](const Field& f) { return FoldAscii(f.name) == folded; };
+    const auto field = std::ranges::find_if(schema.fields, matches);
+    if (field == schema.fields.end())
+      throw EngineError(ErrorCode::Invalid, "primary key column not found in " + std::string(table) + ": " + column);
+    if (std::ranges::count_if(schema.fields, matches) > 1)
+      throw EngineError(ErrorCode::Invalid, "primary key column is ambiguous in " + std::string(table) + ": " + column);
+    if (std::ranges::find(resolved, field->name) != resolved.end())
+      throw EngineError(ErrorCode::Invalid, "primary key column listed twice: " + column);
+    resolved.push_back(field->name);
+  }
+  return resolved;
+}
+
 DatabaseCatalog::DatabaseCatalog(std::string default_catalog, std::string default_schema)
     : default_catalog_(std::move(default_catalog)), default_schema_(std::move(default_schema)),
       entries_(EmptyVersion()) {}
@@ -80,21 +98,7 @@ DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view sch
   if (it == entries_->end()) return nullptr;
   if (it->second.kind() == CatalogObjectKind::View)
     throw EngineError(ErrorCode::Invalid, "a view cannot have a declared primary key: " + std::string(name));
-  if (columns.empty()) throw EngineError(ErrorCode::Invalid, "a primary key needs at least one column");
-  const auto& fields = it->second.table_schema().fields;
-  std::vector<std::string> resolved;
-  for (const auto& column : columns) {
-    const auto folded = FoldAscii(column);
-    const auto matches = [&](const Field& f) { return FoldAscii(f.name) == folded; };
-    const auto field = std::ranges::find_if(fields, matches);
-    if (field == fields.end())
-      throw EngineError(ErrorCode::Invalid, "primary key column not found in " + std::string(name) + ": " + column);
-    if (std::ranges::count_if(fields, matches) > 1)
-      throw EngineError(ErrorCode::Invalid, "primary key column is ambiguous in " + std::string(name) + ": " + column);
-    if (std::ranges::find(resolved, field->name) != resolved.end())
-      throw EngineError(ErrorCode::Invalid, "primary key column listed twice: " + column);
-    resolved.push_back(field->name);
-  }
+  auto resolved = ResolvePrimaryKey(name, it->second.table_schema(), columns);
   auto next = std::make_shared<Entries>(*entries_);
   next->at(key).primary_key = std::move(resolved);
   return std::exchange(entries_, std::move(next));
@@ -117,12 +121,15 @@ DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::s
 }
 
 DatabaseCatalog::Version DatabaseCatalog::With(const Version& base, std::string schema, std::string name,
-                                               const SharedCatalogPayload& payload) const {
+                                               const SharedCatalogPayload& payload,
+                                               std::vector<std::string> primary_key) const {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table or view name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto next = std::make_shared<Entries>(*base);
   auto key = MakeKey(schema, name);
-  next->insert_or_assign(std::move(key), StoredCatalogObject{default_catalog_, std::move(schema), std::move(name), payload});
+  StoredCatalogObject object{default_catalog_, std::move(schema), std::move(name), payload};
+  object.primary_key = std::move(primary_key);
+  next->insert_or_assign(std::move(key), std::move(object));
   return next;
 }
 
@@ -408,7 +415,10 @@ DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, 
   return target.RewriteTable(schema, name, expected_version, std::move(replacement), cancelled, &retired);
 }
 
-void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload) {
+void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload,
+                              const std::vector<std::string>& primary_key) {
+  std::vector<std::string> key;
+  if (!primary_key.empty()) key = ResolvePrimaryKey(name, SchemaOf(payload), primary_key);
   DatabaseCatalog::Version previous_temp, previous_main;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
@@ -417,10 +427,10 @@ void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPay
   if (temporary) {
     // A shared main schema belongs to other sessions too; there the temporary name shadows it.
     next_main = owns_database_ ? database->Without(database->entries_, name, std::nullopt) : database->entries_;
-    next_temp = temp->With(temp->entries_, temp->default_schema(), std::move(name), payload);
+    next_temp = temp->With(temp->entries_, temp->default_schema(), std::move(name), payload, std::move(key));
   } else {
     next_temp = temp->Without(temp->entries_, name, std::nullopt);
-    next_main = database->With(database->entries_, database->default_schema(), std::move(name), payload);
+    next_main = database->With(database->entries_, database->default_schema(), std::move(name), payload, std::move(key));
   }
   previous_temp = std::exchange(temp->entries_, std::move(next_temp));
   previous_main = std::exchange(database->entries_, std::move(next_main));

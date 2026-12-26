@@ -8,8 +8,11 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
 # SQL
 
 `qe.sql(statement)` (or `session.sql(statement)` on an explicit `Session`) turns
-one SQL query into the same lazy `Query` the Python API builds. Nothing is read
-until you call `collect()`, `to_arrow()`, `to_polars()` or `stream()`.
+one SQL query into the same lazy `Query` the Python API builds. Planning it can read
+what it must know about the sources, such as the footers of Parquet files. So an unknown
+column or a missing file is an error here already. The rows are read when you call
+`collect()`, `to_arrow()`, `to_polars()` or `stream()`, or write them with
+`sink_parquet()`.
 
 ## Register tables and run a query
 
@@ -28,10 +31,11 @@ them, so the name can be queried many times. Registering a name again replaces
 it. `unregister(name)` removes it and `tables()` lists the names. Use
 `with qe.Session() as session:` when you want an isolated catalog without
 creating a separate runtime. Pass `primary_key=[...]` to
-[declare the table's key](#declare-a-primary-key).
+[declare the table's key](#declare-a-primary-key). If registering raises an error, also for a
+key that names no column, the name keeps what it had.
 
-To use a source for one statement only, pass `tables={"name": source}` to
-`sql()` or `execute()`. From an Arrow table or stream, the statement then takes
+To use a source for one statement only, pass `tables={"name": source}`, or any other
+mapping, to `sql()` or `execute()`. From an Arrow table or stream, the statement then takes
 only the columns that it needs.
 
 ## Query Polars and Arrow variables directly
@@ -63,13 +67,16 @@ Run `examples/sql_parquet.py` to query two files with a glob pattern:
 --8<-- "examples/sql_parquet.py"
 ```
 
-Both `FROM 'path'` and `read_parquet(...)` accept:
+`FROM 'path'` and `FROM read_parquet('path')` do the same. The path can be:
 
 - a single file: `FROM 'sales.parquet'`
 - a directory of `.parquet` files: `FROM 'sales/'`
 - a glob pattern with `*`, `?`, `[...]` or recursive `**`: `FROM 'sales/**/*.parquet'`
+
+Only `read_parquet` also takes:
+
 - a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
-- bound string parameters in ADBC prepared statements: `FROM read_parquet(?)`
+- a bound string parameter in an ADBC prepared statement: `FROM read_parquet(?)`
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
@@ -108,10 +115,13 @@ A step of months is added to the value before it, as in DuckDB and PostgreSQL. A
 31 January and 29 February comes 29 March.
 
 Both functions also make a list where an expression can stand. The start, the stop and an
-integer step can then be columns:
+integer step can then be columns. The second query gives a row for each of the three days:
 
 ```sql
 SELECT range(3), generate_series(10, 1, -4);    -- [0, 1, 2], [10, 6, 2]
+
+CREATE TABLE trips AS
+  SELECT 1 AS id, DATE '2024-01-30' AS first_day, DATE '2024-02-01' AS last_day;
 SELECT id, unnest(generate_series(first_day, last_day, INTERVAL 1 DAY)) AS day FROM trips;
 ```
 
@@ -133,24 +143,36 @@ To give the columns of a table other names, write them after an alias:
 ## Scripts, views and tables
 
 `session.execute(script)` runs one or more statements separated by semicolons
-and returns the last statement's `Result`, or `None` when it returns no rows.
-The whole script is parsed first, so a syntax error runs none of it. After that,
+and returns the last statement's `Result`, or `None` if that statement is not a query,
+such as `CREATE TABLE` or `INSERT`. A query that finds nothing gives a `Result` with its
+columns and no rows. The whole script is parsed first, so a syntax error runs none of it. After that,
 each statement takes effect when it finishes; a later failure does not undo it.
 `execute()` responds to Ctrl+C only after the running statement finishes; use
 `sql(...).collect()` for long queries you may need to interrupt.
 
-- `CREATE [OR REPLACE] [TEMP] VIEW name AS query` and `DROP VIEW [IF EXISTS] name`
-- `CREATE [OR REPLACE] [TEMP] TABLE name AS query` and `DROP TABLE [IF EXISTS] name`
-- `CREATE [TEMP] TABLE name (column type [NOT NULL], ...)` and
+- `CREATE [OR REPLACE] [TEMP] VIEW [IF NOT EXISTS] name [(column, ...)] AS query` and
+  `DROP VIEW [IF EXISTS] name`
+- `CREATE [OR REPLACE] [TEMP] TABLE [IF NOT EXISTS] name AS query` and
+  `DROP TABLE [IF EXISTS] name`
+- `CREATE [OR REPLACE] [TEMP] TABLE [IF NOT EXISTS] name (column type [NOT NULL], ...)` and
   `INSERT INTO name [(columns)] VALUES (...), ... | query`
 - `UPDATE name SET column = value, ... [WHERE condition]` and
   `DELETE FROM name [WHERE condition]`
 - `MERGE INTO name USING source ON condition WHEN ... THEN ...`
   (see [Change and add rows with MERGE](#change-and-add-rows-with-merge))
-- `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
+- `COPY name TO 'file.parquet'` and `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`, with
+  the options `COMPRESSION`, `COMPRESSION_LEVEL` and `OVERWRITE`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
-- `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
+- `SHOW TABLES`, `DESCRIBE name`, `DESCRIBE query`, `DESCRIBE 'file.parquet'`,
+  `EXPLAIN query` and `EXPLAIN ANALYZE query`
+
+`TEMPORARY` and `DESC` are other spellings of `TEMP` and `DESCRIBE`. `OR REPLACE` puts the
+new table or view in place of an old one, and `IF NOT EXISTS` keeps the old one as it is.
+Write only one of the two.
+
+`COPY` replaces a file that is there already. With `(OVERWRITE FALSE)` that is an error, as
+it is by default for `sink_parquet()` in Python.
 
 `INSERT`, `UPDATE` and `MERGE` convert each value to its column's type as `CAST` would,
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
@@ -189,8 +211,8 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
   subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
 - `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
-  Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
-  no element, `l[i]` is NULL and a slice is empty.
+  Positions count from 1, as in strings, and can be computed: `l[i]`, `l[i:]`. Where there is
+  no element, as in `l[0]`, `l[i]` is NULL and a slice is empty.
 - `x IN l` is true if the list has the value, as `list_contains(l, x)` and `array_has(l, x)`
   are, and `list_position(l, x)` says where: from 1, or NULL if it is not there.
 - `x = ANY(l)` and `x < ALL(l)` compare with the elements as with the rows of a subquery, so
@@ -215,7 +237,8 @@ column in `CREATE TABLE`, and work in casts:
 - A cast converts every element, key, value or field, so
   `prices::DECIMAL(9,2)[]` works on a list of text.
 - The fields of a struct go by name. A field that the value does not have becomes
-  null, and one that the type does not have is left out.
+  null, and one that the type does not have is left out. If the two have no field in
+  common, the cast is an error, also with `TRY_CAST`.
 - `TRY_CAST` makes only the element or field null that it cannot convert. A map
   becomes null if one of its keys cannot be converted.
 - There is no cast between nested types and text, and no array of a fixed size.
@@ -224,9 +247,12 @@ column in `CREATE TABLE`, and work in casts:
 `unnest(list)` gives a row for each element of a list, and the rest of the row repeats:
 
 ```sql
-SELECT id, unnest(tags) AS tag FROM posts;
-SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag;
-SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
+CREATE TABLE posts AS
+  SELECT * FROM (VALUES (1, ['a', 'b']), (2, []), (3, NULL)) AS t(id, tags);
+
+SELECT id, unnest(tags) AS tag FROM posts;                                -- (1, a), (1, b)
+SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag;             -- (a, 1), (b, 1)
+SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);  -- (1, a, 1), (1, b, 2)
 ```
 
 - A row whose list is empty or NULL gives no rows. In `FROM`,
@@ -245,7 +271,8 @@ SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
-`sql()` accepts only read-only statements; use `execute()` for the others.
+`sql()` accepts queries, `SHOW TABLES`, `DESCRIBE` and `EXPLAIN`. Use `execute()` for the
+others, also for `EXPLAIN ANALYZE`, because that runs the query.
 
 ## Change and add rows with MERGE
 
@@ -337,7 +364,8 @@ with `PRI` in its `key` column. A view cannot have a key.
 Quixote follows PostgreSQL syntax with DuckDB's analytical conventions. It runs
 DuckDB's TPC-H queries Q01 through Q22 unchanged. The sections below say where
 Quixote differs from one of them, and which forms each area does not support
-yet. An unsupported form raises `NotImplementedError` or `ValueError`.
+yet. An unsupported form raises `NotImplementedError` or `ValueError`, and types that do
+not go together raise `TypeError`, as in `[1, 2]::VARCHAR`.
 
 ### Short forms
 
@@ -354,6 +382,23 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   joined tables. DuckDB replaces the first and drops the others.
 
 Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
+
+### Function names
+
+Names in parentheses do the same as the one before them. Letter case does not matter. The
+sections below and [Behavior and limits](semantics.md#values-and-reductions) say what
+is special about some of them.
+
+| For | Functions |
+| --- | --- |
+| Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
+| Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
+| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime` |
+| Lists | `list_value` (`list_pack`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `range`, `generate_series`, `unnest` (`unlist`) |
+| Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_keys`, `map_values`, `cardinality` |
+| Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
+| Aggregates | `count`, `sum`, `avg`, `min`, `max`, `count_if` (`countif`), `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `stddev` (`stddev_samp`), `stddev_pop`, `variance` (`var_samp`), `var_pop`, `corr`, `covar_pop`, `covar_samp`, `regr_slope`, `regr_count`, `median`, `quantile_cont`, `quantile_disc` (`quantile`), `percentile_cont`, `percentile_disc`, `string_agg` (`group_concat`, `listagg`), `list` (`array_agg`), `arg_max` (`argmax`, `max_by`), `arg_min` (`argmin`, `min_by`), `first`, `last`, `any_value`, `grouping` |
+| Windows, with `OVER` | `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and [most aggregates](#grouping-and-aggregates) |
 
 ### Numbers and casts
 
@@ -377,15 +422,17 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   PostgreSQL, `-3 ^ 2` is 9, `2 ^ 3 ^ 2` is 64, the operators `&`, `|`, `<<` and
   `>>` have one precedence below `+`, so `1 | 2 & 3` is 3, and `~1 + 1` is
   `~(1 + 1)`.
-- `SUM` of signed integers returns `int64`, not a decimal.
-- `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
+- `sum` of signed integers returns `BIGINT` and that of unsigned ones `UBIGINT`, not a
+  decimal. With `OVER`, both return `DECIMAL(38, 0)`.
+- `CAST` and `::` round as in DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
   ties away from zero. Python and C++ `cast()` still truncate toward zero.
 - A cast from `DOUBLE` or `REAL` to a decimal gives the decimal nearest to the
-  exact value of the number, up to all 38 digits. With up to 15 digits, a number
-  also counts as a tie if its product with the power of ten is one: `0.015 * 100`
-  is 1.5, so 0.015 becomes 0.02 in `DECIMAL(9, 2)`, but `1.005 * 100` is
-  100.49999999999999, so 1.005 becomes 1.00.
+  exact value of the number, up to all 38 digits. This differs from DuckDB:
+  `0.75::DOUBLE::DECIMAL(38, 26)` is exactly 0.75 here and 0.75000000000000007868514304
+  there. With up to 15 digits, a number also counts as a tie if its product with the
+  power of ten is one, as in DuckDB: `0.015 * 100` is 1.5, so 0.015 becomes 0.02 in
+  `DECIMAL(9, 2)`, but `1.005 * 100` is 100.49999999999999, so 1.005 becomes 1.00.
 - `greatest(...)` and `least(...)` ignore nulls unless every argument is null,
   matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
   `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
@@ -714,7 +761,9 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
 
 Not supported yet: `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
-the `ON` of an outer join, and an equality between two lists or structs in `ON`.
+the `ON` of an outer join, and an equality between two lists or structs in `ON`. To look up
+the latest row at a time, use [`asof_join`](semantics.md#the-latest-row-at-a-time) in Python
+or C++.
 `LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
 after a comma.
 
@@ -732,9 +781,13 @@ links that go round in a circle:
 --8<-- "examples/sql_recursive.py"
 ```
 
-- `UNION` drops a row that is there already, so it ends on data with circles.
-  `UNION ALL` keeps every row and never ends on such data. It stops at a `LIMIT`,
-  or when you cancel it, or at the memory limit.
+- `UNION` drops a row if one with the same values in all columns is there already. So it
+  ends on data with circles, as long as the rows repeat. A column that changes in every
+  round, such as a depth or a path, makes each row a new one. Then give the recursion an
+  end, such as `WHERE depth < 10` in its last part.
+- `UNION ALL` keeps every row. It ends when the last part finds no more, for example
+  because of its `WHERE`. On data with circles it goes on until a `LIMIT` or until you
+  cancel it, unless the query fails at its memory limit before.
 - A `LIMIT` after the last part, as in `... UNION ALL SELECT n + 1 FROM r LIMIT 100`,
   counts all rows, with those of the first part, and ends the recursion. SQLite
   does the same. DuckDB and PostgreSQL refuse it. `LIMIT` on the query that reads
@@ -760,7 +813,8 @@ recursive query that reads the query around it.
 
 ## Query optimizer
 
-The SQL frontend runs seven main optimization passes:
+The SQL frontend rewrites a query before it runs. These are its main optimizations. The
+order of the list says nothing about the order in which they happen:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
@@ -788,24 +842,18 @@ The SQL frontend runs seven main optimization passes:
   picks `n` groups from the first rows and skips the rows of all others.
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
-In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
-default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries
-in **13.01 s** (1.8 GiB peak on Q09), with 20 of 22 queries within 1.5x of
-Quixote's hand-written plans (10.71 s, 1.4 GiB peak).
-
-See the [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores)
-for the per-query numbers and 1 to 64 core scaling.
+The [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores) compares
+SQL with Quixote's hand-written plans for all 22 TPC-H queries, and shows how both scale
+from 1 to 64 cores. Its numbers are from release 0.5.0.
 
 ## Known limits
 
 - **Metadata-only cardinality estimates.** Cost-based join ordering currently
   uses Parquet row-group metadata without column histograms or distinct-value
   sketches.
-- **Remaining 1.21x gap to hand-written plans.** Twenty of 22 TPC-H queries run
-  within 1.5x of hand-written plans at SF 100. The largest remaining gaps are
-  Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
-  [#119](https://github.com/kenn-io/quixote/issues/119) (see
-  [open problems](contribute.md#open-problems)).
+- **Some plans are slower than hand-written ones.** In release 0.5.0, 20 of the 22 TPC-H
+  queries ran within 1.5x of a hand-written plan at SF 100, and Q18 and Q21 took twice as
+  long. [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
 - **Large constants.** An argument of `range` or `generate_series` and the
   default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million

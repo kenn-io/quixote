@@ -384,8 +384,9 @@ std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t alway
   return requests;
 }
 
-HostFile::HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel)
-    : file_(std::move(file)), name_(std::make_shared<const std::string>(file_->name())), cancel_(std::move(cancel)) {
+HostFile::HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel, std::shared_ptr<RequestTimes> times)
+    : file_(std::move(file)), name_(std::make_shared<const std::string>(file_->name())), cancel_(std::move(cancel)),
+      times_(std::move(times)) {
   const auto size = file_->size();
   if (size > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
   size_ = static_cast<int64_t>(size);
@@ -395,8 +396,13 @@ void HostFile::Request(int64_t offset, std::span<std::byte> to, const CancelToke
   if (cancel.cancelled()) ThrowCancelled();
   const auto read = [&] {
     ProfileScope io(profile, "ParquetScan.IO", ProfilePhase::Read);
+    // What the thread computes meanwhile, such as a copy from memory, is no waiting. More threads would not help it.
+    const auto began = std::chrono::steady_clock::now();
+    const auto cpu = QueryProfiler::ThreadCpu();
     const ApplicationCall call;
     io.bytes = file_->ReadAt(static_cast<uint64_t>(offset), to, cancel);
+    const auto took = std::chrono::nanoseconds(std::chrono::steady_clock::now() - began).count();
+    times_->Note(std::max<int64_t>(0, took - static_cast<int64_t>(QueryProfiler::ThreadCpu() - cpu)));
     return io.bytes;
   }();
   if (cancel.cancelled()) ThrowCancelled();
@@ -648,13 +654,14 @@ class State final : public ScanState {
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
   void SetOwner(const ScanOwner& owner) override { owner_ = &owner; }
-  bool HasToRest(const QueryState&, std::size_t index) const override {
-    return index < contexts_.size() && contexts_[index].rests && contexts_[index].rests == room_.load(std::memory_order_seq_cst);
-  }
   void RequestCancel() noexcept override;
   bool IsReading(std::size_t index) const override {
     return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
   }
+  bool HasToRest(const QueryState&, std::size_t) const override;
+  void CallerMayStop() override { caller_may_stop_ = true; }
+  size_t Readers(const QueryState&) const;
+  bool IsSurplus(const QueryState&, std::size_t index) const;
 #if defined(__APPLE__)
   void EnableAdaptiveIO() override {
     // The reduction planner qualified a complete contiguous Apple range.
@@ -677,8 +684,9 @@ class State final : public ScanState {
   // and down as they get to the next page. So as much as this one needs has to stay free, and some for the next stages.
   bool HasRoom(uint64_t starting, uint64_t bytes) const;
   uint64_t Needs(const Range&) const;
-  void EndRead(Context&);
-  void NoteRoom(QueryState&);
+  // Whether no context reads any more.
+  bool EndRead(Context&);
+  void NoteRoom(QueryState&, bool nobody_reads = false);
   void CheckUnopened(const Context&);
   void CheckEmpty();
   void CheckEmptyBefore(size_t group);
@@ -815,6 +823,9 @@ class State final : public ScanState {
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
+  const RequestTimes* times_ = nullptr;  // Of the files of the application.
+  std::atomic<size_t> allowed_{1};       // As Readers() said when a context last took a row group.
+  bool caller_may_stop_ = false;
   std::atomic<bool> empty_checked_{false};
   std::pmr::vector<uint8_t> checked_{&resource_};  // For each of several files, read and set through atomic_ref.
 #if defined(__APPLE__)
@@ -1038,6 +1049,18 @@ class Plan final : public ScanPlan {
   std::shared_ptr<const UnreadColumns> unread() const override { return metadata.unread; }
   const char* ProfileName() const override { return "ParquetScan"; }
   bool ReadsHostFiles() const override { return reads_host_files; }
+  size_t HostGroups(std::span<const std::shared_ptr<const BoundExpr>> predicates, size_t most) const override {
+    if (!reads_host_files) return 0;
+    std::vector<size_t> columns(metadata.schema.fields.size());
+    std::iota(columns.begin(), columns.end(), size_t{0});
+    size_t found = 0;
+    for (size_t g = 0; g < metadata.groups.size() && found < most; ++g) {
+      const auto& group = metadata.groups[g];
+      found += VisibleRows(group) && IsHostFile(file ? file.get() : bound->parts[group.file_index]->file.get()) &&
+               (predicates.empty() || MayMatch(Layout(group), group, columns, predicates));
+    }
+    return found;
+  }
   // Adds the most that a reader holds for one column of a row group, other than
   // the text it decodes. False if the file does not tell.
   bool AddReader(WorkingBound& bytes, WorkingBound& pages, uint64_t& brotli, const RowGroup& group, size_t c) const {
@@ -1554,8 +1577,12 @@ class Plan final : public ScanPlan {
   std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
   uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
-  bool reads_host_files = std::ranges::any_of(bound->parts, [](const auto& part) { return IsHostFile(part->file.get()); }) ||
-                          IsHostFile(file.get());
+  bool reads_host_files = Note(std::ranges::any_of(bound->parts, [](const auto& part) { return IsHostFile(part->file.get()); }) ||
+                               IsHostFile(file.get()));
+  static bool Note(bool reads) {
+    if (reads) host_files_seen.store(true, std::memory_order_relaxed);
+    return reads;
+  }
   // Its row counts and statistics include hidden rows. They can rule rows out, but they can answer a
   // question only for a row group without hidden rows, where VisibleRows(group) == group.rows.
   const FileMetadata& metadata;
@@ -1749,7 +1776,13 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());
     ProfileSlot::Add(op->op.row_groups_pruned, next_ticket_.load());
   }
-  if (plan.ReadsHostFiles()) host_reads_ = std::make_unique<std::atomic<bool>[]>(contexts);
+  if (plan.ReadsHostFiles()) {
+    host_reads_ = std::make_unique<std::atomic<bool>[]>(contexts);
+    // All of them have the same.
+    const auto note = [&](const File* file) { if (const auto* of_host = dynamic_cast<const HostFile*>(file)) times_ = &of_host->times(); };
+    note(plan.file.get());
+    for (const auto& part : plan.bound->parts) if (!times_) note(part->file.get());
+  }
   contexts = std::clamp<size_t>(plan.metadata.groups.size() + boundaries_.size(), 1, contexts);
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
@@ -1964,6 +1997,28 @@ std::optional<State::Range> State::RangeAt(size_t ticket) const {
   return range;
 }
 
+// How many contexts may ask the application for rows now.
+size_t State::Readers(const QueryState& query) const {
+  if (!times_->AreLong()) return std::min(threads_, query.UsualContexts());
+  return caller_may_stop_ ? std::min(threads_, query.WantedContexts()) : threads_;
+}
+
+// Whether this context should not begin a part now: more requests to the application would gain nothing, or the caller
+// may not want more rows. With nothing left to take, it has to find that out, because a scan ends when all contexts have.
+bool State::IsSurplus(const QueryState& query, std::size_t index) const {
+  if (!host_reads_) return false;
+  const bool gains_nothing = index >= query.UsualContexts() && index >= Readers(query);
+  return (gains_nothing || (caller_may_stop_ && !query.MayBeginPart())) && NextPart(false).range;
+}
+
+bool State::HasToRest(const QueryState& query, std::size_t index) const {
+  if (index >= contexts_.size()) return false;
+  const auto& context = contexts_[index];
+  if (context.rests) return context.rests == room_.load(std::memory_order_seq_cst);
+  // One that has read says first that it does not go on, see ReadNext().
+  return !context.counted && IsSurplus(query, index);
+}
+
 // With `larger`, this takes those behind it in its row group as well: all that were made to read ahead, and otherwise about
 // as many rows as a part has whose bytes do not count. One reader does with less work what several do sooner.
 State::Part State::NextPart(bool larger) const {
@@ -2042,17 +2097,18 @@ std::optional<State::Part> State::MayRead(Context& context, bool larger) {
   }
 }
 
-void State::EndRead(Context& context) {
-  if (!std::exchange(context.counted, false)) return;
+bool State::EndRead(Context& context) {
+  if (!std::exchange(context.counted, false)) return false;
   starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
-  readers_.fetch_sub(1, std::memory_order_seq_cst);
+  return readers_.fetch_sub(1, std::memory_order_seq_cst) == 1;
 }
 
-// Wakes the contexts that rest if one of them may go on now, or if there is nothing left for them.
-void State::NoteRoom(QueryState& query) {
+// Wakes the contexts that wait for room if one of them may go on now, or if there is nothing left for them. If nobody
+// reads, one of them goes on without room, because nobody else would wake them.
+void State::NoteRoom(QueryState& query, bool nobody_reads) {
   if (!resting_.load(std::memory_order_seq_cst)) return;
   const auto part = NextPart(query.OthersWork());
-  if (part.range && !HasRoom(starting_.load(std::memory_order_seq_cst), Needs(*part.range))) return;
+  if (!nobody_reads && part.range && !HasRoom(starting_.load(std::memory_order_seq_cst), Needs(*part.range))) return;
   room_.fetch_add(1, std::memory_order_seq_cst);
   query.Wake();
 }
@@ -2560,6 +2616,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.active = false;
   }
   if (!context.active) {
+    if (IsSurplus(query, index)) {
+      // From here on it neither reads nor waits for room. Those that do must not count on it.
+      if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
+      NoteRoom(query, EndRead(context));
+      return {ScanStatus::Waiting, {}, 0};
+    }
     do {
       std::optional<Part> part;
       do {
@@ -2575,6 +2637,11 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         if (groups.empty() || end_row_ > groups.back().ordinal + groups.back().rows) CheckEmpty();
       }
       NoteRoom(query);
+      if (host_reads_) {
+        allowed_.store(Readers(query), std::memory_order_relaxed);
+        if (part->range && caller_may_stop_) query.BeginsPart();
+        if (part->range && !NextPart(false).range) query.Wake();  // Those that are too many can finish now.
+      }
       if (!part->range) return {ScanStatus::Finished, {}, 0};
     } while (!context.end);
     if (context.located && (context.located != context.group || !context.split)) {
@@ -3655,7 +3722,9 @@ int64_t State::WindowBytes(const Context& context) const {
   constexpr int64_t kLeast = 256 << 10;
   const auto& state = *budget_->state();
   std::lock_guard lock(state.ledger->mutex);
-  const int64_t share = (state.reservation - state.used) / threads_ / 4;
+  // Fewer can be allowed now than still read what they have begun.
+  const auto readers = std::max<size_t>(allowed_.load(std::memory_order_relaxed), readers_.load(std::memory_order_relaxed));
+  const int64_t share = (state.reservation - state.used) / readers / 4;
   const auto bytes = std::min(share, HostReadAhead().window.load()) - static_cast<int64_t>(context.windows->bytes());
   return bytes < kLeast ? 0 : bytes;
 }
@@ -4161,14 +4230,16 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
 }
 
 void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
-                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
+                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now(),
+                             const std::vector<std::string>& primary_key = {}) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
   const auto scan = OpenParquet(session, expanded, std::nullopt, Reader::Sql);
   const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
   detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), plan.schema(), false);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), plan.schema(), false,
+                                           primary_key);
 }
 
 }  // namespace
@@ -4199,6 +4270,7 @@ static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session
   const auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   std::vector<detail::parquet_scan::ScanFile> inputs;
   inputs.reserve(files.size());
+  const auto times = std::make_shared<detail::parquet_scan::RequestTimes>();
   for (auto& [path, file, hidden, values, field_ids] : files) {
     if (path.empty() == !file)
       throw EngineError(ErrorCode::Invalid, "a ParquetFile needs either a path or a file");
@@ -4214,7 +4286,7 @@ static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session
       auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(memory->owner), memory->bytes);
       input.file = std::make_shared<detail::parquet_scan::BytesInMemory>(std::move(bytes), memory->name());
     } else {
-      input.file = std::make_shared<detail::parquet_scan::HostFile>(std::move(file), cancel);
+      input.file = std::make_shared<detail::parquet_scan::HostFile>(std::move(file), cancel, times);
     }
   }
   return inputs;
@@ -4294,6 +4366,11 @@ void RegisterParquet(Session& session, std::string name, const std::string& path
 }
 
 void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
+  detail::parquet_scan::RegisterParquetWithKey(session, std::move(name), paths, {});
+}
+
+void detail::parquet_scan::RegisterParquetWithKey(Session& session, std::string name, const std::vector<std::string>& paths,
+                                                  const std::vector<std::string>& primary_key) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   std::vector<std::string> expanded;
   expanded.reserve(paths.size());
@@ -4301,6 +4378,6 @@ void RegisterParquet(Session& session, std::string name, const std::vector<std::
     auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  RegisterExpandedParquet(session, std::move(name), std::move(expanded));
+  RegisterExpandedParquet(session, std::move(name), std::move(expanded), std::chrono::system_clock::now(), primary_key);
 }
 }  // namespace quixote
