@@ -56,3 +56,25 @@ def test_texts_longer_than_a_batch_has_room_for():
         result = s.sql("SELECT sum(length(long)) AS n, sum(length(long) * i) AS m, max(long) AS most FROM p JOIN b ON p.k = b.k").collect()
         assert pa.table(result).to_pylist() == [
             {"n": sum(lengths), "m": sum(n * i for i, n in enumerate(lengths)), "most": max(texts["long"](k) for k in keys)}]
+
+
+@pytest.mark.parametrize("how", ["inner", "full"])
+def test_texts_of_a_join_on_disk(tmp_path, how):
+    """The build side does not fit into memory, so parts of it are joined one after the other. The query itself compares each text."""
+    rows = 20_000
+
+    def text(k):
+        return None if k % 7 == 0 else "" if k % 7 == 1 else f"{k} " * (k % 60)
+
+    same = "CASE WHEN k % 7 = 0 THEN NULL WHEN k % 7 = 1 THEN '' ELSE repeat(CAST(k AS VARCHAR) || ' ', k % 60) END"
+    keys = [(i * 7919) % (rows + 100) for i in range(rows)]
+    texts = [text(k) for k in keys if k < rows] + ([text(k) for k in set(range(rows)) - set(keys)] if how == "full" else [])
+    alone = sum(k >= rows for k in keys) if how == "full" else 0
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path, max_spill_bytes=1 << 30) as rt, qe.Session(rt) as s:
+        s.register("p", pa.table({"p": pa.array(keys, pa.int64())}))
+        s.register("b", pa.Table.from_batches(pa.table({"k": pa.array(range(rows), pa.int64()), "s": [text(k) for k in range(rows)]}).to_batches(max_chunksize=1000)))
+        result = s.sql(f"SELECT count(*) AS n, count(s) AS texts, sum(octet_length(s)) AS bytes, count(*) FILTER (WHERE s IS DISTINCT FROM {same}) AS wrong "
+                       f"FROM p {how} JOIN b ON p = k").collect(memory_limit=3 << 19, profile=True)
+    assert result.profile.total_spilled_bytes
+    assert pa.table(result).to_pylist() == [
+        {"n": len(texts) + alone, "texts": sum(x is not None for x in texts), "bytes": sum(len(x) for x in texts if x), "wrong": 0}]
