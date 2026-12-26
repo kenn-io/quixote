@@ -56,6 +56,13 @@ uint32_t FooterLength(const std::vector<std::byte>& file) {
   return length;
 }
 
+// The names of the columns that Quixote has no type for.
+std::vector<std::string> Unread(const FileMetadata& got) {
+  std::vector<std::string> names;
+  if (got.unread) for (const auto& column : *got.unread) names.push_back(column.name);
+  return names;
+}
+
 // Reads a footer in one piece, and again in many small ones on four threads. Wherever a piece
 // begins, both ways must give the same metadata or fail alike.
 FileMetadata Read(const std::vector<std::byte>& bytes, const std::optional<std::vector<std::string>>& columns = {}) {
@@ -76,6 +83,7 @@ FileMetadata Read(const std::vector<std::byte>& bytes, const std::optional<std::
     try {
       const auto split = ReadMetadata(file, columns, nullptr, share);
       CHECK(whole && split.schema == whole->schema && split.groups.size() == whole->groups.size());
+      CHECK(Unread(split) == Unread(*whole));
       for (size_t g = 0; g < split.groups.size(); ++g) {
         const auto &a = split.groups[g], &b = whole->groups[g];
         CHECK(a.rows == b.rows && a.ordinal == b.ordinal && a.index == b.index && a.indexed == b.indexed);
@@ -180,6 +188,15 @@ std::vector<size_t> AllLeaves(const format::FileMetaData& ref) {
   return leaves;
 }
 
+// Without the columns that Quixote has no type for. A damaged footer can say that a column is one of these.
+std::vector<size_t> ReadLeaves(const FileMetadata& got, const format::FileMetaData& ref) {
+  const auto unread = Unread(got);
+  auto leaves = AllLeaves(ref);
+  std::erase_if(leaves, [&](size_t leaf) { return std::ranges::find(unread, ref.schema[leaf + 1].name) != unread.end(); });
+  CHECK(leaves.size() + unread.size() == ref.schema.size() - 1);
+  return leaves;
+}
+
 // Undamaged files: every column, then a reordered subset.
 void MatchesGeneratedReader(const std::vector<std::byte>& bytes) {
   const auto ref = Reference(bytes);
@@ -240,7 +257,7 @@ void SurvivesDamage(const std::vector<std::byte>& original, std::mt19937& random
     // The first pass has checked every chunk, so decoding the columns cannot fail.
     for (const auto& group : got->groups)
       for (size_t c = 0; c < got->schema.fields.size(); ++c) { group.Column(c); group.Indexes(c); group.Nested(c); }
-    if (ref && Flat(*ref) && !Encrypted(*ref)) Compare(*got, *ref, AllLeaves(*ref));
+    if (ref && Flat(*ref) && !Encrypted(*ref)) Compare(*got, *ref, ReadLeaves(*got, *ref));
   }
 }
 

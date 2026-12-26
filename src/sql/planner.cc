@@ -8,6 +8,7 @@
 #include "nested.h"
 #include "query.h"
 #include "runtime.h"
+#include "scan.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "table_function.h"
@@ -137,6 +138,7 @@ Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, ui
       const auto& type = schema.fields[c].type;
       return detail::PackCells(budget, type, end - begin, [&](size_t i) -> detail::CellValue {
         const auto& value = node(begin + i, c);
+        if (type.is_nested()) return value.op == detail::Op::Literal ? detail::DecodeCell(type, value.name) : detail::CellValue{};
         return {value.op == detail::Op::Literal, type.id() == TypeId::Decimal128 ? value.decimal : value.value, value.name, {}};
       });
     }));
@@ -170,23 +172,38 @@ StatementState::StatementState(const detail::ActiveStatement& active, detail::Ca
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names) {
+                    const std::vector<std::string>* override_names, const detail::UnreadColumns* unread) {
   const auto& sc = q.schema();
-  const size_t named = override_names ? override_names->size() : 0;
-  if (named > sc.fields.size()) throw EngineError(ErrorCode::Invalid, TooManyNames(named, sc.fields.size()));
+  const size_t named = override_names ? override_names->size() : 0, others = unread ? unread->size() : 0;
+  const size_t total = sc.fields.size() + others;
+  if (named > total) throw EngineError(ErrorCode::Invalid, TooManyNames(named, total));
   std::vector<Expr> proj;
-  proj.reserve(sc.fields.size());
+  proj.reserve(total);
   out_cols.clear();
-  out_cols.reserve(sc.fields.size());
+  out_cols.reserve(total);
   const std::string fq = detail::FoldAscii(qualifier);
-  for (size_t i = 0; i < sc.fields.size(); ++i) {
-    const auto& f = sc.fields[i];
-    std::string disp = i < named ? (*override_names)[i] : f.name;
+  for (size_t i = 0, other = 0; i < total; ++i) {
     std::string phys = st.FreshCol("__c");
+    if (other < others && (*unread)[other].place == i) {
+      const auto& column = (*unread)[other++];
+      // A name with a dot can mean a field of a struct. Nothing else depends on the type.
+      auto type = column.is_struct ? Type::Struct({{column.name, Type::Boolean, true, {}}}) : Type::Boolean;
+      proj.push_back(detail::ExprAccess::Unreadable(type, column.why).Alias(phys));
+      const std::string disp = i < named ? (*override_names)[i] : column.name;
+      out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type)});
+      out_cols.back().unreadable = std::make_shared<const std::string>(column.why);
+      continue;
+    }
+    const auto& f = sc.fields[i - other];
+    std::string disp = i < named ? (*override_names)[i] : f.name;
     proj.push_back(Col(f.name).Alias(phys));
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, f.type, f.nullable, false});
   }
   return q.Select(std::move(proj));
+}
+
+void RequireReadable(const ColumnRef& column, Position pos) {
+  if (column.unreadable) Fail(pos, *column.unreadable, ErrorCode::NotImplemented);
 }
 
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
@@ -300,6 +317,12 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   Query q = hooks.scan(st.session, paths, left);
   opened = detail::QueryAccess::Data(q).input->scan;
   return q;
+}
+
+// The columns that the files behind this query have besides. Null if there are none, or if it does not read files.
+std::shared_ptr<const detail::UnreadColumns> UnreadOf(const Query& files) {
+  const auto& input = detail::QueryAccess::Data(files).input;
+  return input && input->scan ? input->scan->unread() : nullptr;
 }
 
 // Thrown only while the types of parameters are found, when an argument of a table function has no
@@ -458,9 +481,9 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     parts.push_back(one_row.Select(std::move(row)));
   };
   const auto memory_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(st.session), {});
-  std::vector<std::vector<Expr>> literals;
+  std::vector<std::vector<Expr>> literals, written;  // `written` has the same rows, with lists and the like as expressions
   const auto add_literals = [&] {
-    const auto run = std::exchange(literals, {});
+    const auto run = std::exchange(literals, {}), as_written = std::exchange(written, {});
     if (run.size() > 1) {
       Schema schema;
       for (size_t c = 0; c < ncols; ++c) schema.fields.push_back({phys_names[c], out_cols[c].type, false, {}});
@@ -472,19 +495,33 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
         if (error.code() != ErrorCode::ResourceLimit) throw;
       }
     }
-    std::ranges::for_each(run, add_row);
+    std::ranges::for_each(as_written.empty() ? run : as_written, add_row);
   };
+  const auto nested = [&](size_t c) { return out_cols[c].type.is_nested(); };
+  const bool any_nested = std::ranges::any_of(std::views::iota(size_t{0}, ncols), nested);
   for (size_t r = 0; r < bound_rows.size(); ++r) {
     std::vector<Expr> row;
     row.reserve(ncols);
-    bool literal = true;
+    std::vector<BoundVal> lists;  // and other nested values, which are folded only if all others are literals
+    bool literal = bound_rows.size() > 1 || !any_nested;
     for (size_t c = 0; c < ncols; ++c) {
       auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
                               : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
+      if (any_nested && literal && nested(c)) lists.push_back(value);
       row.push_back(FoldConstantVal(st, std::move(value)).expr);
-      literal = literal && IsLiteralOf(row.back(), out_cols[c].type);
+      literal = literal && (IsLiteralOf(row.back(), out_cols[c].type) || nested(c));
     }
-    if (literal) {
+    auto constants = literal && any_nested ? row : std::vector<Expr>{};
+    for (size_t c = 0, at = 0; literal && c < ncols; ++c) {
+      if (!nested(c)) continue;
+      const auto constant = FoldNestedVal(st, lists[at++]);
+      if (constant) constants[c] = *constant;
+      literal = constant && IsLiteralOf(*constant, out_cols[c].type);
+    }
+    if (literal && any_nested) {
+      literals.push_back(std::move(constants));
+      written.push_back(std::move(row));
+    } else if (literal) {
       literals.push_back(std::move(row));
     } else {
       add_literals();
@@ -514,9 +551,9 @@ std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, 
 Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject& obj, bool is_temp,
                             std::string qualifier, const std::vector<std::string>* col_aliases, Position pos) {
   // A table, a registered query or a file: every read of it gives the same rows.
-  auto read = [&](Query q) {
+  auto read = [&](Query q, const detail::UnreadColumns* unread = nullptr) {
     std::vector<ColumnRef> cols;
-    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
+    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases, unread);
     auto keys = DeclaredKeys(obj, cols);
     Relation rel{q, std::move(cols), std::move(keys)};
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
@@ -525,7 +562,8 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(st.session.FromTable(t->table));
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) return read(r->query);
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
-    return read(ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths));
+    const auto files = ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths);
+    return read(files, UnreadOf(files).get());
   }
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
   const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +
@@ -1199,6 +1237,8 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
     for (const auto& uname : using_cols) {
       const auto* lc = ResolveColumn(left.columns, "", uname, ref.pos);
       const auto* rc = ResolveColumn(right.columns, "", uname, ref.pos);
+      RequireReadable(*lc, ref.pos);
+      RequireReadable(*rc, ref.pos);
       const size_t li = static_cast<size_t>(lc - left.columns.data());
       const size_t ri = static_cast<size_t>(rc - right.columns.data());
       const Type common = lc->untyped_null ? rc->type
@@ -1720,6 +1760,14 @@ void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
 
 namespace {
 
+// Filters `rel` by a condition without subqueries. A semi join can have settled all of the written one, and then TRUE is
+// left. A filter for that would copy each row.
+void KeepRowsWhere(PlannerState& st, Relation& rel, const ExprAst& condition) {
+  if (condition.kind == ExprKind::Boolean && condition.flag) return;
+  auto bound = CoerceTo(st, BindExpr(st, condition, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, condition.pos);
+  rel.query = rel.query.Filter(std::move(bound.expr));
+}
+
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
   detail::CheckStack(ref.nesting);
   switch (ref.kind) {
@@ -1763,7 +1811,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
-      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
+      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases, UnreadOf(q).get());
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Join: {
@@ -1775,8 +1823,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
         Relation rel = PlanInnerRegion(st, std::move(leaves), std::move(preds), leftover);
         for (const auto& p : leftover) {
           ExprAst rw = DecorrelatePredicate(st, rel, p, true);
-          auto pb = CoerceTo(st, BindExpr(st, rw, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
-          rel.query = rel.query.Filter(std::move(pb.expr));
+          KeepRowsWhere(st, rel, rw);
         }
         return rel;
       }
@@ -1805,8 +1852,7 @@ void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds)
   std::stable_partition(preds.begin(), preds.end(), [](const ExprAst& p) { return !ContainsSubquery(p); });
   for (const auto& p : preds) {
     ExprAst rw = DecorrelatePredicate(st, rel, p, true);
-    auto pb = CoerceTo(st, BindExpr(st, rw, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
-    rel.query = rel.query.Filter(std::move(pb.expr));
+    KeepRowsWhere(st, rel, rw);
   }
 }
 
@@ -1863,6 +1909,7 @@ static std::pair<const ColumnRef*, std::vector<ColumnRef>> FieldsOfStar(const Ex
   if (folded.empty() || std::ranges::find(cols, folded, &ColumnRef::folded_qualifier) != cols.end()) return {};
   if (std::ranges::none_of(cols, [&](const auto& c) { return !c.hidden && c.folded_name == folded; })) return {};
   const auto* column = ResolveColumn(cols, "", star.qualifier, star.pos);
+  RequireReadable(*column, star.pos);
   if (column->type.id() != TypeId::kStruct)
     Fail(star.pos, star.qualifier + ".* needs a table or a struct, but the column '" + column->name + "' is " +
                        column->type.ToString(), ErrorCode::Type);
@@ -1931,6 +1978,8 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           expanded.expr = it.expr.args[i];
           expanded.alias = it.replace[i];
         }
+        if (c.unreadable && expanded.expr.physical == c.physical)
+          Fail(it.expr.pos, *c.unreadable + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
         out.push_back(std::move(expanded));
       }
       if (matched == 0) {
@@ -4420,7 +4469,7 @@ Table BuildDescribe(const Relation& rel, const std::vector<std::string>& key = {
       if (f.name == c.physical) nullable = f.nullable;
     }
     const bool in_key = std::ranges::find(key, c.physical) != key.end();
-    rows.push_back({c.name, c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
+    rows.push_back({c.name, c.unreadable ? "cannot be read" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
   }
   return MakeUtf8Table({"column_name", "column_type", "null", "key"}, std::move(rows));
 }
