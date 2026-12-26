@@ -1160,11 +1160,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else {
         ProfileScope acquire(output_->scan_op);
         resumes = texts_ && texts_->own[index].count;
-        if (resumes && enough_) {
-          work = SkipOwnRows(index);
-          wake_after_lock = true;
-          return InvokeResult::Ready;
-        }
         if (!resumes) work = Acquire<spillable>(query, index, remaining, wake_after_lock);
         if (resumes ? !TakeOwnRows(index) : !work) {
           if (eof_ && active_ == 0) {
@@ -2320,8 +2315,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   };
 
   void FindLongTexts(const ScanProjection& projection) {
-    if (input_->shared || plan_->aggregate) return;
     const bool scan = input_->scan != nullptr;
+    // A limit has a stage of its own, which only hands on columns. It could end while a context still keeps rows.
+    if (input_->shared || plan_->aggregate || (!scan && plan_->row_limit)) return;
     const auto holds_text = [](const Type& type) { return type.has_byte_offsets() || type.is_nested(); };
     auto found_texts = std::make_unique<LongTexts>();
     auto& texts = *found_texts;
@@ -2490,19 +2486,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!own.now) return false;
     ordered_.Reserve(index, own.ordinal, own.count);
     return true;
-  }
-  // A limit needs no more rows. Others can wait for the turn of these. The caller frees them without the lock.
-  Work SkipOwnRows(size_t index) {
-    auto& own = texts_->own[index];
-    ordered_.Reserve(index, own.ordinal, own.count);
-    ordered_.Publish(index, {});
-    DrainOrdered();
-    if (std::exchange(own.alone, false)) --texts_->alone;
-    own.count = 0;
-    --active_;
-    Work work{std::move(*own.input), 0, 0};
-    own.input.reset();
-    return work;
   }
   // Gives back what a context keeps between its steps, and says whether there was anything.
   bool LeaveMemory(size_t index) {
