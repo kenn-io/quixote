@@ -168,9 +168,9 @@ void OneThatIsTooManyGivesWay(const std::string& path) {
     if (first && self.first) query.Wake();
     if (result.status == ScanStatus::Finished) return Finish(self);
     if (result.status != ScanStatus::Waiting) return InvokeResult::Ready;
-    if (index == kExtra && !first && !self.scan->IsReading(index) && !std::exchange(gave_way, true)) {
-      CHECK(self.rows == kGroupRows && self.scan->HasToRest(query, index) && !self.scan->HasToRest(query, 0));
-    }
+    // It has given out all rows of its part and does not begin another one.
+    if (index == kExtra && self.rows == kGroupRows && !std::exchange(gave_way, true))
+      CHECK(!self.scan->IsReading(index) && self.scan->HasToRest(query, index) && !self.scan->HasToRest(query, 0));
     return InvokeResult::Waiting;
   }, 1);
   CHECK(gave_way && reader.rows == kGroups * kGroupRows);
