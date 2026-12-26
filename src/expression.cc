@@ -32,9 +32,7 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
-Expr Expr::Split(Expr separator) const {
-  return detail::ExprAccess::Make({detail::Op::Split, {}, 0, {}, node_, separator.node_});
-}
+Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }

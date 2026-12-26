@@ -626,9 +626,10 @@ void ListsOfValues() {
                         .Select({Col("a").ListElement(1), Col("b").ListElement(0)}).Collect();
   CHECK(Values(ends, 0) == std::vector<Cell>{10} && Values(ends, 1) == std::vector<Cell>{3});
   // The parts of a string, from a computed one as well.
-  const auto text = Col("x").Cast(Type::Utf8).Concat(LitUtf8(",b,,")).Split(LitUtf8(","));
+  using detail::ExprAccess;
+  const auto text = ExprAccess::Split(Col("x").Cast(Type::Utf8).Concat(LitUtf8(",b,,")), LitUtf8(","));
   const auto parts = query.Select({text.ListLength(), text.ListElement(0).Cast(Type::Int64), text.ListElement(-1).ByteLength(),
-                                   LitUtf8("abc").Split(LitUtf8("")).ListLength()}).Collect();
+                                   ExprAccess::Split(LitUtf8("abc"), LitUtf8("")).ListLength()}).Collect();
   CHECK(Values(parts, 0) == (std::vector<Cell>{4, 4, 4}) && Values(parts, 1) == (std::vector<Cell>{1, 2, 3}));
   CHECK(Values(parts, 2) == (std::vector<Cell>{0, 0, 0}) && Values(parts, 3) == (std::vector<Cell>{3, 3, 3}));
   // An error of an element counts only in a row that is read.
@@ -2820,7 +2821,7 @@ void CancelEndsTheSplitOfAText() {
   using namespace quixote::detail;
   Session session(Runtime::Make({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 20}), 1 << 20);
   for (const char* separator : {"", ","}) {
-    const auto plan = BindSelect(BindInput(Schema{{{"s", Type::Utf8}}}), {Col("s").Split(LitUtf8(separator)).Alias("p")});
+    const auto plan = BindSelect(BindInput(Schema{{{"s", Type::Utf8}}}), {ExprAccess::Split(Col("s"), LitUtf8(separator)).Alias("p")});
     uint64_t parts = 0;
     bool cancelled = false;
     const auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {

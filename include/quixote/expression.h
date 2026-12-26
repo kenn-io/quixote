@@ -179,9 +179,6 @@ class QUIXOTE_EXPORT Expr {
   Expr RegexpExtract(std::string pattern, int64_t group = 0) const;
   Expr RegexpReplace(std::string pattern, std::string replacement, bool replace_all = false) const;
   Expr SplitPart(std::string delimiter, int64_t part_number) const;
-  // The list of the parts between the separators. An empty separator gives the characters, and a null
-  // one the whole string.
-  Expr Split(Expr separator) const;
   // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;

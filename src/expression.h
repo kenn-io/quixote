@@ -336,6 +336,8 @@ struct ExprAccess {
   // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
   // or of the struct that a field is taken from.
   static Expr WithType(const Expr& expr, Type type);
+  // The list of the parts between the separators. An empty separator gives the characters, and a null one the whole string.
+  static Expr Split(Expr text, Expr separator);
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);

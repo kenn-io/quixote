@@ -4032,7 +4032,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           return v;
         };
         auto whole = text(ast.args[0]);
-        return {whole.expr.Split(text(ast.args[1]).expr), Type::List(whole.type), false, nullptr};
+        return {detail::ExprAccess::Split(whole.expr, text(ast.args[1]).expr), Type::List(whole.type), false, nullptr};
       }();
       if (fn == "split_part") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3) Fail(ast.pos, "SPLIT_PART requires 3 arguments");

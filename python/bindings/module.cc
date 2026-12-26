@@ -1029,8 +1029,6 @@ void Bind(nb::module_& module) {
     .def("regexp_replace", &Expr::RegexpReplace, "pattern"_a, "replacement"_a,
          nb::kw_only(), "replace_all"_a.noconvert() = false)
     .def("split_part", &Expr::SplitPart, "delimiter"_a, "part_number"_a)
-    .def("split", [](const Expr& self, nb::handle separator) { return self.Split(Expression(separator)); }, "separator"_a,
-         "The list of the parts between the separators, or of the characters if the separator is empty.")
     .def("left", [](const Expr& self, nb::handle count) { return self.Left(Expression(count)); }, "count"_a)
     .def("right", [](const Expr& self, nb::handle count) { return self.Right(Expression(count)); }, "count"_a)
     .def("lpad", [](const Expr& self, nb::handle length, nb::handle pad) {

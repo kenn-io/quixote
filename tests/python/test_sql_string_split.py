@@ -79,14 +79,9 @@ def test_a_null_text_hides_an_error_in_the_separator(session):
         session.sql(f"SELECT {split.format(1)} FROM t WHERE id = 1").collect()
 
 
-def test_types_and_python(session):
+def test_types(session):
     result = pa.table(session.sql("SELECT string_split(s, ','), string_split(large, ',') FROM t").collect())
     assert result.schema.types == [pa.list_(pa.string()), pa.list_(pa.large_string())]
-    query = session.sql("SELECT s, sep FROM t").select(
-        qe.col("s").split(",").alias("fixed"), qe.col("s").split(qe.col("sep")).list_length().alias("n")
-    )
-    assert pa.table(query.collect()).column("fixed").to_pylist()[:3] == [[""], None, ["", ""]]
-    assert pa.table(query.collect()).column("n").to_pylist() == [1, None, 1, 4, 12, 2, 3, 1, 2]
 
 
 @pytest.mark.parametrize(
