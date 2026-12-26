@@ -94,6 +94,16 @@ def test_the_range_of_a_key_goes_through_joins_of_different_widths(session, hund
     assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [100, 100] + [150] * copies
 
 
+@pytest.mark.parametrize("copies", [1, 11])
+def test_a_condition_that_stands_twice_counts_once(session, copies):
+    names = [f"c{i}" for i in range(copies)]
+    result = session.sql(f"""SELECT count(*) AS n FROM many AS m, visits32 AS v, {', '.join(f'customers AS {c}' for c in names)}
+        WHERE m.k = v.k AND v.k = m.k AND {' AND '.join(f'v.customer = {c}.customer' for c in names)}""").collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [DAYS]
+    # The visits are in a hash table once, to look for their hundred keys in the other table.
+    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [150] * copies + [DAYS]
+
+
 def test_an_outer_join_leaves_the_range_of_its_partners(session):
     result = session.sql("""SELECT count(*) AS n FROM (SELECT many.k AS k, visits.customer AS customer FROM visits LEFT JOIN many ON visits.k = many.k) AS seen,
         hundred, customers WHERE seen.k = hundred.k AND seen.customer = customers.customer""").collect(profile=True)

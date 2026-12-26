@@ -231,6 +231,7 @@ struct DirectEq {
   ColumnDomain lhs;
   ColumnDomain rhs;
   std::optional<size_t> group;  // Of KeyGroups, if both sides are columns.
+  bool repeated = false;  // The query compares the same columns twice. The second time says nothing about the rows.
 };
 
 struct ResidualInfo {
@@ -658,6 +659,12 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       }
       de.lhs_column = c0;
       de.rhs_column = c1;
+      const auto same = [](const std::optional<ResolvedLeafCol>& a, const std::optional<ResolvedLeafCol>& b) {
+        return a && b && a->leaf == b->leaf && a->col_idx == b->col_idx;
+      };
+      de.repeated = std::ranges::any_of(direct_eqs, [&](const DirectEq& other) {
+        return (same(other.lhs_column, c0) && same(other.rhs_column, c1)) || (same(other.lhs_column, c1) && same(other.rhs_column, c0));
+      });
       if (c0) de.lhs = LeafDomain(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
       if (c1) de.rhs = LeafDomain(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
       direct_eqs.push_back(de);
@@ -882,6 +889,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         for (const auto& ec : equiv_classes)
           if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) keys.emplace_back(domains[ec.group].In(s1), domains[ec.group].In(s2));
         for (const auto& de : direct_eqs) {
+          if (de.repeated) continue;
           const bool forward = (de.lhs_mask & g1) == de.lhs_mask && (de.rhs_mask & g2) == de.rhs_mask;
           if (!forward && ((de.rhs_mask & g1) != de.rhs_mask || (de.lhs_mask & g2) != de.lhs_mask)) continue;
           if (de.group) keys.emplace_back(domains[*de.group].In(s1), domains[*de.group].In(s2));
@@ -1001,6 +1009,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           const uint32_t gj = comp_roots[j].global_mask;
           std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
           for (const auto& de : direct_eqs) {
+            if (de.repeated) continue;
             const auto in_i = [&](size_t leaf) { return gi >> leaf & 1; };
             const auto in_j = [&](size_t leaf) { return gj >> leaf & 1; };
             if ((de.lhs_mask & gi) == de.lhs_mask && (de.rhs_mask & gj) == de.rhs_mask) {
@@ -1175,6 +1184,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           if (ec.HasMember(in_cur) && ec.HasMember(is_cand))
             keys.emplace_back(*key_groups.DomainIn(ec.group, in_cur), *key_groups.DomainIn(ec.group, is_cand));
         for (const auto& de : direct_eqs) {
+          if (de.repeated) continue;
           const auto& pi = multi[de.pred_idx];
           if (IsSubsetSet(pi.lhs_deps, cur_node.leaf_set) && IsSubsetSet(pi.rhs_deps, cand_set)) {
             keys.push_back(domains_of(de, in_cur, is_cand));
