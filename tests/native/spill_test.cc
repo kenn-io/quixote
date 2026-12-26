@@ -271,22 +271,23 @@ void CheckPartitionTopK(const std::filesystem::path& directory) {
   }
 }
 
+struct BatchesSource : BatchSource {
+  explicit BatchesSource(std::vector<Batch> input) : batches(std::move(input)) {}
+  const Schema& schema() const override { return batches.front().schema(); }
+  std::optional<Batch> Next() override {
+    std::lock_guard lock(mu);
+    if (next == batches.size()) return {};
+    return batches[next++];
+  }
+  void RequestCancel() noexcept override {}
+  std::mutex mu;
+  std::vector<Batch> batches;
+  size_t next = 0;
+};
+
 // Rows that each start a group wait for the end of the input if the query keeps few groups, also with a spill directory, as
 // long as there is memory for all of them. If it runs short after all, they go to disk with the groups.
 void CheckRowsThatWait(const std::filesystem::path& directory) {
-  struct Source : BatchSource {
-    explicit Source(std::vector<Batch> input) : batches(std::move(input)) {}
-    const Schema& schema() const override { return batches.front().schema(); }
-    std::optional<Batch> Next() override {
-      std::lock_guard lock(mu);
-      if (next == batches.size()) return {};
-      return batches[next++];
-    }
-    void RequestCancel() noexcept override {}
-    std::mutex mu;
-    std::vector<Batch> batches;
-    size_t next = 0;
-  };
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int32}, {"v", Type::Int16}}};
   constexpr size_t kRows = 500;  // Of a batch.
   enum class Path {
@@ -311,10 +312,10 @@ void CheckRowsThatWait(const std::filesystem::path& directory) {
       batches.push_back(FixtureBatch(schema, {std::move(a), std::move(b), std::move(v)}));
     }
     const auto collect = [&](Session& session, uint32_t contexts, std::optional<uint64_t> estimate) {
-      return session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<Source>(batches); },
+      return session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<BatchesSource>(batches); },
                                 {.estimated_rows = estimate})
           .GroupBy({Col("a"), Col("b")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
-          .Sort({{"n", true}, {"b", true}, {"a", true}}).Limit(50)
+          .Sort({{"a", true}}).Limit(50)
           .Select({Col("a"), Col("b").Cast(Type::Int64).Alias("b"), Col("n"), Col("s"), Col("m")})
           .Collect({.max_contexts = contexts, .profile = true});
     };
@@ -355,6 +356,71 @@ void CheckRowsThatWait(const std::filesystem::path& directory) {
   for (const bool repeats : {false, true}) {
     check(repeats, 20'000, {Path::Wait, Path::FlushInTheMiddle, Path::FlushAtTheEnd, Path::TooMany, Path::Unknown});
     check(repeats, 100'000, {Path::MoreThanExpected});
+  }
+}
+
+// All partitions are grouped before the first one is handed on. So rows can wait with a spill directory only if a
+// partition gives its memory back when the limit has dropped its groups. Here all rows fit, but something stays of each
+// group. If the rows waited, the first two cases would run out of memory, and the third would only just fit.
+void CheckGroupsThatStay(const std::filesystem::path& directory) {
+  const Schema schema{{{"k", Type::Int64}, {"v", Type::Int64}, {"w", Type::Int16}}};
+  constexpr size_t kBatches = 120, kRows = 500;
+  std::vector<Batch> batches;
+  for (size_t batch = 0; batch < kBatches; ++batch) {
+    std::vector<Cell> k(kRows), v(kRows), w(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto row = int64_t(batch * kRows + i);
+      k[i] = row * 1'000'003;
+      v[i] = row * 7919 % 60'000;  // No value comes twice.
+      w[i] = row % 100;
+    }
+    batches.push_back(FixtureBatch(schema, {std::move(k), std::move(v), std::move(w)}));
+  }
+  const auto v = Col("v"), w = Col("w");
+  const auto wide = Type::Decimal128(38, 0);
+  enum class Kept { Ties, KeyBytes, Moments };
+  for (const auto& [kept, limit_kib] : {std::pair<Kept, uint64_t>{Kept::Ties, 5000}, {Kept::KeyBytes, 8300}, {Kept::Moments, 16000}}) {
+    const auto collect = [&, kept = kept](Session& session, uint32_t contexts) {
+      const auto input = session.FromSource(
+          schema, [&](const ScanRequest&) { return std::make_shared<BatchesSource>(batches); },
+          {.estimated_rows = kBatches * kRows});
+      const auto top = [](const Query& groups) { return groups.Sort({{"s", true}}).Limit(10).Select({Col("s")}); };
+      switch (kept) {
+        case Kept::Ties:
+          return input.GroupBy({Col("k")}, {CountRows().Alias("n"), Col("v").Sum().Alias("a"), w.Avg().Alias("b"),
+                                            w.Min().Alias("c"), w.Max().Alias("d")})
+              .Sort({{"n", true}, {"k", true}}).Limit(10)
+              .Select({Col("k"), Col("n"), Col("a"), Col("b"), Col("c").Cast(Type::Int64).Alias("c"), Col("d").Cast(Type::Int64).Alias("d")})
+              .Collect({.max_contexts = contexts});
+        case Kept::KeyBytes:
+          return top(input.GroupBy({Col("k").Cast(wide).Alias("k"), Col("v").Cast(wide).Alias("l")}, {Col("v").Sum().Alias("s"), w.Sum().Alias("a")}))
+              .Collect({.max_contexts = contexts});
+        case Kept::Moments:
+          return top(input.GroupBy({Col("k")}, {Col("v").Sum().Alias("s"), v.VarSamp().Alias("a"), v.VarPop().Alias("b"),
+                                                v.StddevSamp().Alias("c"), v.StddevPop().Alias("d"), w.VarSamp().Alias("e"),
+                                                w.VarPop().Alias("f"), w.StddevSamp().Alias("g"), w.StddevPop().Alias("h")}))
+              .Collect({.max_contexts = contexts});
+      }
+      throw std::logic_error("no such case");
+    };
+    const auto expected = [&] {
+      auto runtime = Runtime::Make({1, 1, 64 << 20});
+      Session session(runtime, 64 << 20);
+      return SortedRows(collect(session, 1));
+    }();
+    CHECK(expected.size() == 10);
+    for (const uint32_t threads : {1, 8}) {
+      auto runtime = Runtime::Make({threads, 1, 64 << 20, directory, 64 << 20});
+      Session session(runtime, limit_kib << 10);
+      const auto result = [&] {
+        NumericPartitionTestGuard guard(300, 1, 64);
+        return collect(session, std::max(2u, threads));
+      }();
+      CHECK(SortedRows(result) == expected);
+      const auto stats = runtime->stats();
+      CHECK(stats.total_spilled_bytes > 1 << 20);  // The groups, not only a few rows of the sort.
+      CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 && std::filesystem::is_empty(directory));
+    }
   }
 }
 
@@ -1002,6 +1068,7 @@ int main(int argc, char** argv) {
     CheckPartitionTopK(name);
     CheckNumericPartitionDiskTransitions(name);
     CheckRowsThatWait(name);
+    CheckGroupsThatStay(name);
     CheckPrepareMergeHeadroomSpill(name);
 #endif
     CheckGroupReplay(ledger);

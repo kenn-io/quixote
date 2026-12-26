@@ -3590,8 +3590,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // because the partitions differ.
   uint64_t OnePartitionEach(uint64_t rows) const { return rows * groups_.size() * GroupRowBytes() / 4 * 5; }
   // Whether the whole input can wait and be grouped in three quarters of the memory that is left. A filter can only make
-  // it fewer rows.
+  // it fewer rows. All partitions are grouped before the first one is handed on. So this holds only if each gives its
+  // memory back once the limit has dropped its groups. With a second sort key all groups can tie and stay, and the bytes
+  // of wide keys and the moments of a variance stay in any case.
   bool RowsCanWait(size_t partitions) const {
+    if (GroupLimit()->keep_ties || moment_bytes_per_group_ ||
+        std::ranges::any_of(plan_->keys, [](const auto& key) { return InternedGroupKey(key->type); })) return false;
     const auto bytes = input_rows_known_ ? RadixGroupState::DeferredBytes(*plan_, input_rows_) : std::nullopt;
     const auto room = budget_->state()->Available() / 4 * 3;
     return bytes && *bytes <= room && OnePartitionEach(input_rows_ / partitions) <= room - *bytes;
