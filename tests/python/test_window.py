@@ -206,6 +206,7 @@ def test_decimal_scan_and_null_peers(tmp_path):
     assert actual.to_pydict() == expected.to_pydict()
 
 
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
 @pytest.mark.parametrize("frame", [None, qe.rows_between(None, None)], ids=["all", "unbounded"])
 @pytest.mark.parametrize("numbers", [
     ["999999999.999", "1.000"], ["-999999999.999", "-2.500"], [None, "-999999999.999", "-2.500", "123456.789"],
