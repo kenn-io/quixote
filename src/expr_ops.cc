@@ -819,7 +819,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.strings[row] = !expr.right ? Substring(text_at(row), expr.value, expr.length)
               : Substring(text_at(row), ReadLane(right, row), expr.otherwise ? ReadLane(other, row) : Int128{1} << 100);
           break;
-        case Op::Slice: out.strings[row] = SliceString(text_at(row), ReadLane(right, row), ReadLane(other, row)); break;
+        case Op::Slice: out.strings[row] = SliceString(text_at(row), ReadLane(right, row), ReadLane(expr.otherwise ? other : right, row)); break;
         case Op::Left: {
           const auto n = ReadLane(right, row);
           const bool neg = n < 0;

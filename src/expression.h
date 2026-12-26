@@ -13,9 +13,6 @@ enum class Op {
   Column,
   Literal,
   TypedNull,
-  // A column that the files have and that cannot be read. The query fails if it computes this. Until then nothing can go
-  // wrong with it, so it is pruned like any other column, and filters pass it.
-  Unreadable,
   Add,
   Multiply,
   Less,
@@ -49,6 +46,9 @@ enum class Op {
   Between,
   InExprs,
   Assert,
+  // A column that the files have and that cannot be read. The query fails if it computes this. Until then nothing can go
+  // wrong with it, so it is pruned like any other column, and filters pass it.
+  Unreadable,
   ConcatWs,
   IsDistinctFrom,
   SimpleCase,
@@ -335,6 +335,11 @@ struct ExprAccess {
   // of `a` that has no cast to that one is NULL in every row.
   static constexpr int64_t kOnlyNulls = 4;  // in the value of the node, beside the mode of the cast
   static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
+  // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
+  // or of the struct that a field is taken from.
+  static Expr WithType(const Expr& expr, Type type);
+  // The character at a position, as text, or a list of the element there: Slice(position, position).
+  static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
