@@ -162,6 +162,8 @@ def writers(session, path, overwrite, rows="SELECT 1 AS a"):
 def test_writing_names_the_file(session, folder, name, overwrite):
     path = str(folder / name)
     expected = error_of(lambda: open(path, "wb" if overwrite else "xb"))
+    if WINDOWS and name == "folder" and not overwrite:
+        expected = FileExistsError(errno.EEXIST, "", path)  # Python says there that it has no permission.
     for write in writers(session, path, overwrite):
         assert_same_error(error_of(write), expected)
 
