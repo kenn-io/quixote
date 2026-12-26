@@ -42,7 +42,10 @@ def test_texts_that_differ_in_one_byte(session, type_, length):
     got = run(session, f"SELECT CASE WHEN s = {c} THEN true ELSE false END AS a, CASE WHEN {c} <> s THEN true ELSE false END AS b, "
                        f"CASE WHEN NOT s = {c} THEN true ELSE false END AS c FROM t", table)
     assert got == {"a": same, "b": other, "c": other}
-    for where, rows in ((f"s = {c} OR k = 1", [k for k, s in enumerate(same) if s or k == 1]),
+    for where, rows in ((f"s = {c}", [k for k, s in enumerate(same) if s]), (f"{c} <> s", [k for k, o in enumerate(other) if o]),
+                        (f"k % 3 = 1 AND s = {c}", [k for k, s in enumerate(same) if s and k % 3 == 1]),
+                        (f"k % 40 = 1 AND s <> {c}", [k for k, o in enumerate(other) if o and k % 40 == 1]),
+                        (f"s = {c} OR k = 1", [k for k, s in enumerate(same) if s or k == 1]),
                         (f"NOT (s = {c} OR k < 9)", [k for k, o in enumerate(other) if o and k >= 9])):
         assert run(session, f"SELECT k FROM t WHERE {where} ORDER BY k", table)["k"] == rows
     assert run(session, f"SELECT count(*) FILTER (WHERE s = {c}) AS n, sum(k) FILTER (WHERE s <> {c}) AS m FROM t", table) == {
