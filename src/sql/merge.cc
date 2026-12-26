@@ -24,10 +24,6 @@ using Clause = MergeClauseAst;
 using Rows = Clause::Rows;
 using Action = Clause::Action;
 
-constexpr const char* kPlace = "__qx_place";
-
-std::string ValueName(size_t column) { return "__qx_value" + std::to_string(column); }
-
 std::string_view Written(Rows rows) {
   return rows == Rows::Matched ? "WHEN MATCHED" : rows == Rows::NotMatched ? "WHEN NOT MATCHED" : "WHEN NOT MATCHED BY SOURCE";
 }
@@ -35,32 +31,9 @@ std::string_view Written(Rows rows) {
 // Whether a clause needs the rows of its kind: it changes something, or its condition reads them.
 bool Reads(const Clause& c) { return c.action != Action::Nothing || c.condition; }
 
-ExprAst PhysicalColumn(const std::string& physical, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Column;
-  out.pos = pos;
-  out.text = out.physical = physical;
-  return out;
-}
-
-ExprAst BooleanLiteral(bool value, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Boolean;
-  out.pos = pos;
-  out.flag = value;
-  return out;
-}
-
 // A column that no query can name.
 ColumnRef Unnamed(const std::string& physical, Type type, bool nullable) {
   return {"", "", "", "", physical, std::move(type), nullable, true};
-}
-
-std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos) {
-  auto out = std::make_shared<TableRefAst>();
-  out->pos = pos;
-  out->planned = std::make_shared<const Relation>(std::move(rel));
-  return out;
 }
 
 // Adds a column that is null only in rows that the other side of a join has alone.
@@ -86,13 +59,13 @@ class TakenRows {
   }
 
   // What one clause makes of its rows.
-  Query Changes(size_t clause, std::vector<SelectItemAst> items) const {
+  Query Changes(size_t clause, std::vector<ExprAst> values, const PreparedChanges& prepared) const {
     const auto& c = merge_.clauses[clause];
     Relation rows{rel_.query.Filter(Col(taken_by_).Equal(Lit(static_cast<int64_t>(clause)))), Visible(c.rows)};
     for (const auto& column : rel_.columns)
       if (column.folded_name.empty()) rows.columns.push_back(column);
-    items.insert(items.begin(), {{PlaceOf(c), kPlace}, {BooleanLiteral(c.action == Action::Delete, c.pos), "__qx_removed"}});
-    return PlanQuery(st_, SelectFrom(PlannedTable(std::move(rows), c.pos), std::move(items), std::nullopt, c.pos)).query;
+    return SelectChanges(st_, std::move(rows), c.action == Action::Insert ? "" : place_, c.action == Action::Delete,
+                         std::move(values), prepared, c.pos);
   }
   // An expression of a clause with its names settled: each is a column that the clause can see, and none can mean
   // an output of the SELECT that the expression becomes a part of.
@@ -119,13 +92,8 @@ class TakenRows {
   }
 
   void Join(bool places) {
-    Relation target{*st_.rewrite_source, {}};
-    target.query = RenameToFresh(st_, target.query, merge_.alias, target.columns);
-    if (places) {
-      auto& place = target.columns.back();
-      place_ = place.physical;
-      place = Unnamed(place_, place.type, place.nullable);
-    }
+    auto [target, place] = ReadTarget(st_, merge_.alias, places);
+    place_ = std::move(place);
     {
       SelectAst from;  // for the conditions of the joins in the source
       from.from = merge_.source;
@@ -209,12 +177,6 @@ class TakenRows {
             std::move(rel_.columns)};
   }
 
-  ExprAst PlaceOf(const Clause& clause) const {
-    ExprAst none;  // NULL
-    none.pos = clause.pos;
-    return CastTo(clause.action == Action::Insert ? std::move(none) : PhysicalColumn(place_, clause.pos), Type::Int64, clause.pos);
-  }
-
   PlannerState& st_;
   const MergeAst& merge_;
   // Which kinds of rows a clause reads: pairs that match, rows of the source without a match, and rows of the table.
@@ -226,12 +188,8 @@ class TakenRows {
 
 }  // namespace
 
-PreparedMerge PrepareMerge(const detail::SessionCatalog& cat, const detail::CatalogSnapshot& snapshot,
-                           const MergeAst& merge) {
-  PreparedMerge out{ResolveStoredTable(cat, snapshot, merge.catalog, merge.schema, merge.name, "MERGE INTO", merge.pos),
-                    false, {}, {}};
+void PrepareMerge(const MergeAst& merge, PreparedChanges& out) {
   const Schema& schema = out.stored.table.schema();
-  out.updated.resize(schema.fields.size());
   bool inserts = false;
   std::array<const Clause*, 3> last{};  // the clause that takes all rows of a kind that are left
   for (const auto& clause : merge.clauses) {
@@ -248,35 +206,32 @@ PreparedMerge PrepareMerge(const detail::SessionCatalog& cat, const detail::Cata
     for (const auto& a : clause.assignments) check(a.second);
     for (const auto& v : clause.values) check(v);
 
-    std::vector<bool> taken(schema.fields.size());
-    for (const auto& [column, value] : clause.assignments)
-      out.updated[StoredColumn(schema, column, taken, "UPDATE", clause.pos)] = true;
-    for (const auto& column : clause.columns) (void)StoredColumn(schema, column, taken, "INSERT", clause.pos);
     if (clause.action == Action::Insert) {
       const auto columns = clause.columns.empty() ? schema.fields.size() : clause.columns.size();
       const auto count = [](size_t n, const char* what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); };
       if (columns != clause.values.size())
         Fail(clause.pos, "INSERT has " + count(columns, "column") + " but " + count(clause.values.size(), "value"));
     }
+    const auto values = ValuesOf(clause, schema);
+    for (size_t i = 0; clause.action == Action::Update && i < values.size(); ++i)
+      if (values[i]) out.updated[i] = true;
     inserts |= clause.action == Action::Insert;
     out.places |= clause.rows != Rows::NotMatched && Reads(clause);
   }
   for (size_t i = 0; i < schema.fields.size(); ++i)
     if (inserts || out.updated[i]) out.columns.push_back(i);
-  return out;
 }
 
 std::vector<const ExprAst*> ValuesOf(const Clause& clause, const Schema& schema) {
+  if (clause.action != Action::Insert) return ValuesOf(clause.assignments, schema, clause.pos);
   std::vector<const ExprAst*> out(schema.fields.size(), nullptr);
   std::vector<bool> taken(schema.fields.size());
-  for (const auto& [column, value] : clause.assignments)
-    out[StoredColumn(schema, column, taken, "UPDATE", clause.pos)] = &value;
   for (size_t v = 0; v < clause.values.size(); ++v)
     out[clause.columns.empty() ? v : StoredColumn(schema, clause.columns[v], taken, "INSERT", clause.pos)] = &clause.values[v];
   return out;
 }
 
-std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const PreparedMerge& prepared) {
+std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const PreparedChanges& prepared) {
   const Schema& schema = prepared.stored.table.schema();
   const TakenRows rows(st, merge, prepared.places);
   std::vector<Query> changes;
@@ -284,19 +239,19 @@ std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const Pr
     const auto& clause = merge.clauses[i];
     if (clause.action == Action::Nothing) continue;
     const auto value_of = ValuesOf(clause, schema);
-    std::vector<SelectItemAst> items;
+    std::vector<ExprAst> values;
     for (const auto column : prepared.columns) {
       ExprAst value;  // NULL
       value.pos = clause.pos;
       if (value_of[column]) value = rows.Settled(clause, *value_of[column]);
       else if (clause.action == Action::Update && prepared.updated[column]) value = rows.Old(column, clause.pos);
-      items.push_back({CastTo(std::move(value), schema.fields[column].type, clause.pos), ValueName(column)});
+      values.push_back(std::move(value));
     }
-    changes.push_back(rows.Changes(i, std::move(items)));
+    changes.push_back(rows.Changes(i, std::move(values), prepared));
   }
   if (changes.empty()) return {};
   auto all = detail::UnionAllInOrder(changes);
   const auto only_new = std::ranges::all_of(merge.clauses, [](const Clause& c) { return c.action == Action::Insert || c.action == Action::Nothing; });
-  return only_new ? all : all.Sort({{kPlace}});
+  return only_new ? all : SortChanges(all);
 }
 }  // namespace quixote::sql

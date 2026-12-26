@@ -25,6 +25,7 @@ struct ValueEncoding {
 };
 // Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
 void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
+constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
   int32_t length = 0;
@@ -171,6 +172,7 @@ class FooterReader {
   explicit FooterReader(size_t files) : files_(files) {}
   Footer Read(const File&);
  private:
+  uint8_t* Place(size_t bytes);
   size_t files_;  // Left to read.
   std::shared_ptr<uint8_t[]> block_;
   size_t used_ = 0, size_ = 0;
@@ -194,11 +196,15 @@ struct PageSelection {
 };
 bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_t footer_start,
                    int64_t rows, std::pmr::vector<PageLocation>&);
+// `before_rest` runs if rows are left, before the pages of the columns behind the first `eager` ones are read.
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
                  size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
-                 const HiddenRows* hidden = nullptr);
+                 const HiddenRows* hidden = nullptr,
+                 const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);
+// A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
+Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);

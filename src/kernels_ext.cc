@@ -453,13 +453,13 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
     ++a.count;
     return;
   }
-  if (e.type.is_nested()) {
+  if (e.type.is_nested() && e.op == Op::AnyValue) {
     if (!a.count) {
       a.sum = aggregate_storage.strings.size();
       auto& saved = aggregate_storage.strings.emplace_back();
       AppendCell(saved, e.type, CellAt(e.type, v, row));
     }
-  } else if (e.type.has_byte_offsets()) {
+  } else if (e.type.has_byte_offsets() || e.type.is_nested()) {  // the least or greatest list has the least or greatest key
     UpdateStringExtremum(e, *ReadString(v, row), a, aggregate_storage, kept);
   } else {
     auto value = ReadLane(v, row);

@@ -594,7 +594,7 @@ class HostGroupStep {
                                bool& in_host) const {
     const auto budget = query.budget();
     BudgetResource resource(budget);
-    const auto own = ReduceGroups(budget, &resource, step_.groups, part.groups, begin, count);
+    const auto own = ReduceGroups(budget, &resource, step_.groups, part.groups, begin, count, &query);
     std::pmr::vector<Column> columns(Columns(own).begin() + (step_.has_keys ? 0 : 1), Columns(own).end(), &resource);
     std::pmr::vector<uint32_t> rows(count, &resource);
     std::iota(rows.begin(), rows.end(), 0U);

@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT
+// A source can own its rows. Quixote then calls its release function on the thread that lets go of them last. The
+// function is code of the application: it can wait for something that the query still has to do, or cancel it. So no
+// lock may be held around it that the rest of the query needs.
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <iostream>
+#include <latch>
+#include <memory>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "batch.h"
+#include "check.h"
+#include "executor.h"
+#include "memory.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "runtime.h"
+#include "runtime_factory.h"
+
+using namespace quixote;
+
+namespace {
+constexpr int kBatches = 16;
+constexpr int64_t kRows = 100;
+const Schema kSchema{{{"i", Type::Int64, false, {}}, {"k", Type::Int64, false, {}}}, {}};
+
+// Each column of a batch has memory of its own. `release` gets the number of its batch.
+class ForeignRows final : public BatchSource {
+ public:
+  explicit ForeignRows(std::function<void(int)> release = [](int) {}, std::function<void(int)> read = [](int) {})
+      : release_(std::move(release)), read_(std::move(read)) {}
+  ~ForeignRows() override { read_(kBatches); }
+  const Schema& schema() const override { return kSchema; }
+  std::optional<Batch> Next() override {
+    const int batch = next_++;
+    read_(batch);
+    if (batch >= kBatches) return {};
+    std::vector<detail::Column> columns;
+    for (int c = 0; c < 2; ++c) {
+      const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(kRows), [release = release_, batch](auto* data) {
+        release(batch);
+        delete data;
+      });
+      for (int64_t row = 0; row < kRows; ++row) (*values)[row] = c ? row % 10 : batch * kRows + row;
+      columns.emplace_back(detail::Buffer::Import(ledger_, values, std::as_bytes(std::span(*values))));
+    }
+    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), kSchema, kRows, columns);
+  }
+  void RequestCancel() noexcept override { read_(kBatches); }
+
+ private:
+  std::function<void(int)> release_, read_;
+  std::shared_ptr<detail::MemoryLedger> ledger_ = std::make_shared<detail::MemoryLedger>();
+  int next_ = 0;
+};
+
+const std::vector<std::string> kStatements{
+    "SELECT i + 1 AS x FROM t",
+    "SELECT i, k FROM t",
+    "SELECT i FROM t WHERE k > 3",
+    "SELECT i FROM t WHERE k > 30",
+    "SELECT count(*) AS n, sum(k) AS s FROM t",
+    "SELECT k, sum(i) AS s FROM t GROUP BY k",
+    "SELECT DISTINCT k FROM t",
+    "SELECT i + 1 AS x FROM t LIMIT 1550",
+    "SELECT i + 1 AS x FROM t LIMIT 10 OFFSET 1500",
+    "SELECT i, k FROM t LIMIT 10 OFFSET 1500",
+    "SELECT i, k FROM t ORDER BY k, i",
+    "SELECT i, k FROM t ORDER BY i DESC LIMIT 3",
+    "SELECT i, sum(k) OVER (ORDER BY i ROWS 2 PRECEDING) AS s FROM t",
+    "SELECT i, row_number() OVER (PARTITION BY k ORDER BY i) AS n FROM t",
+    "SELECT t.i, u.i AS j FROM t JOIN u USING (k) WHERE u.i < 10",
+    "SELECT t.i, u.i AS j FROM u JOIN t USING (k) WHERE u.i < 10",
+    "SELECT t.i, u.i AS j FROM t LEFT JOIN (SELECT i, k FROM u WHERE i < 5) AS u USING (k)",
+    "SELECT t.i, u.i AS j FROM t FULL JOIN (SELECT i, k + 5 AS k FROM u WHERE i < 10) AS u USING (k)",
+    "SELECT i, j FROM latest",
+    "SELECT i, n FROM around",
+    "SELECT i FROM t WHERE k IN (SELECT k FROM u)",
+    "SELECT count(*) AS n FROM t WHERE k IN (SELECT k FROM u)",
+    "SELECT i FROM t WHERE k NOT IN (SELECT k FROM u WHERE k > 5)",
+    "SELECT i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k)",
+    "SELECT i FROM t WHERE EXISTS (SELECT 1 FROM u)",
+    "SELECT i FROM t UNION ALL SELECT i FROM u",
+    "SELECT k FROM t UNION SELECT k FROM u",
+    "SELECT k FROM t INTERSECT SELECT k FROM u",
+    "SELECT i FROM t EXCEPT SELECT i FROM u",
+    "SELECT i FROM t EXCEPT ALL SELECT i FROM u",
+    "WITH c AS (SELECT i, k FROM t) SELECT count(*) AS n FROM c AS a JOIN c AS b USING (i)",
+    "WITH c AS (SELECT i, k FROM t) SELECT i FROM c UNION ALL SELECT k FROM c",
+    "WITH c AS (SELECT i, k FROM t) (SELECT i FROM c LIMIT 5) UNION ALL (SELECT k FROM c LIMIT 1550)",
+};
+
+// The first batches are enough for a limit in these. Nobody asks for a later one.
+const std::vector<std::string> kShortStatements{
+    "SELECT i FROM t LIMIT 5",
+    "SELECT k FROM t GROUP BY k LIMIT 3",
+    "SELECT t.i, u.i AS j FROM t JOIN (SELECT * FROM u LIMIT 3) AS u ON t.i < u.i",
+    "WITH c AS (SELECT i, k FROM t) SELECT i FROM c LIMIT 5",
+};
+
+// Joins that SQL has no words for.
+void RegisterSeriesJoins(Session& session) {
+  const auto left = session.Sql("SELECT i, k FROM t"), right = session.Sql("SELECT i AS j, k FROM u");
+  session.RegisterQuery("latest", left.AsofJoin(right, {"k"}, {"k"}, "i", "j"));
+  session.RegisterQuery("around", left.WindowJoin(right, {"k"}, {"k"}, "i", "j", {Col("j").Count().Alias("n")}, {-20, 20}));
+}
+
+bool ReadsU(const std::string& statement) {
+  return statement.find(" u") != std::string::npos || statement.ends_with(" latest") || statement.ends_with(" around");
+}
+
+uint64_t Rows(Session& session, const std::string& statement) {
+  uint64_t rows = 0;
+  auto stream = session.Sql(statement).Stream({.max_contexts = 4});
+  while (auto batch = stream.Next()) rows += batch->num_rows();
+  return rows;
+}
+
+// The release function of a batch waits until the source has been asked for a later one, or for none any more. This is
+// so much later that all steps have to go on for it. The batch is not one of the first: only one context can start the
+// build of a join, and it could be the one that waits. It does not wait on the thread that takes the results either,
+// because the query cannot go on without it.
+void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement, const std::string& waiting) {
+  // The session keeps the source, so it goes first.
+  std::latch asked(1);
+  std::atomic<bool> done = false;
+  Session session(runtime, 32 << 20);
+  const auto source = std::make_shared<ForeignRows>(
+      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) asked.wait(); },
+      [&](int batch) { if (batch >= 12 && !done.exchange(true)) asked.count_down(); });
+  for (const std::string name : {"t", "u"}) session.RegisterQuery(name, session.FromSource(name == waiting ? source : std::make_shared<ForeignRows>()));
+  RegisterSeriesJoins(session);
+  Rows(session, statement);
+}
+
+// The release function of a batch cancels the query. The query ends, with the error or because it was done anyway.
+void Cancels(const std::shared_ptr<Runtime>& runtime, const std::string& statement, int at) {
+  Session session(runtime, 32 << 20);
+  for (const std::string name : {"t", "u"})
+    session.RegisterQuery(name, session.FromSource(std::make_shared<ForeignRows>([&](int batch) { if (batch == at) session.Cancel(); })));
+  RegisterSeriesJoins(session);
+  try { Rows(session, statement); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const auto runtime = MakeTestRuntime({4, 2, 64 << 20});
+  const std::string only = argc > 1 ? argv[1] : "";
+  for (const auto& statement : kStatements) {
+    if (!only.empty() && only != statement) continue;
+    if (argc > 2) std::cerr << statement << "\n";
+    Waits(runtime, statement, "t");
+    if (ReadsU(statement)) Waits(runtime, statement, "u");
+  }
+  // With one thread for all calls of the application. If a call held rows for longer than it has to, their release
+  // function would wait on that thread for the next call.
+  const auto narrow = detail::RuntimeAccess::Make({4, 1, 64 << 20}, MakeTestExecutor,
+                                                  [] { return detail::MakeWaitingThreads(std::chrono::hours(1), 1); });
+  for (const auto& statement : kStatements) {
+    if (!only.empty() && only != statement) continue;
+    if (argc > 2) std::cerr << "one thread: " << statement << "\n";
+    Waits(narrow, statement, "t");
+    if (ReadsU(statement)) Waits(narrow, statement, "u");
+  }
+  for (const auto* statements : {&kStatements, &kShortStatements})
+    for (const auto& statement : *statements)
+      if (only.empty() || only == statement)
+        for (const int at : {0, 3, kBatches - 1}) Cancels(runtime, statement, at);
+  const auto stats = runtime->stats();
+  CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+}

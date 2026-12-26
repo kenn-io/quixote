@@ -42,6 +42,8 @@ int64_t FloatKey(Float value) {
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
                       Selection, KernelScratch::Slot&, const QueryState* query = nullptr);
 // CASE, COALESCE, GREATEST, LEAST and NULLIF, or false for an operator or types that EvaluateExprOp has to do.
+// Whether the operator computes blocks of rows, and not one row after the other, which takes many times as long.
+bool RunsInBlocks(Op op);
 bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, const Vector& other, uint64_t count,
                     Selection, KernelScratch::Slot&, Vector& result);
 // The rows for which to compute an operand of CASE, COALESCE, AND or OR once `decides`, the first one, is known:
@@ -50,11 +52,16 @@ bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, c
 // `otherwise` is the last operand of a CASE.
 Selection RowsThatNeed(KernelScratch&, Op, const BoundExpr& operand, bool otherwise, const Vector& decides, uint64_t begin,
                        uint64_t count, Selection, bool narrow_decimals);
+// Whether the operator computes many rows at once. All others go row by row.
+bool RunsInBlocks(Op);
 // Whether AND or OR should compute its second operand first, because only the first one is expensive.
 bool SecondGoesFirst(const KernelScratch&, const BoundExpr& expr, uint64_t begin, uint64_t count, Selection, bool narrow_decimals);
 // The rows where a simple condition is true, as bits. An unknown one is not. False if it is not that simple.
 bool EvaluateCondition(KernelScratch&, const BoundExpr& condition, std::span<const Column>, uint64_t begin, uint64_t count,
                        Selection, Vector& result);
+// CASE with several arms whose conditions are simple. Its result lies in `slot`. False if they are not that simple.
+bool EvaluateArms(KernelScratch&, size_t slot, const BoundExpr& expr, std::span<const Column>, uint64_t begin, uint64_t count,
+                  Selection, bool narrow_decimals, Vector& result);
 // A numeric lane as a floating-point number.
 double NumericValue(Int128 lane, Type type);
 Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count);
@@ -79,6 +86,16 @@ inline double RoundHalfToEven(double x) noexcept {
   return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
 }
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round = false);
+// Parts of dates and timestamps, their truncation to years, quarters and months, intervals added to them, and their
+// differences. False for all others.
+bool EvaluateDates(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
+                   Vector& result);
+// Numbers, dates and timestamps as text, also with a time format. False for all others.
+bool EvaluateFormat(const BoundExpr&, const Vector& from, uint64_t count, Selection, KernelScratch::Slot&, Vector& result);
+// The characters or bytes of texts. False for all others.
+bool EvaluateLengths(const BoundExpr&, const Vector& from, uint64_t count, Selection, KernelScratch::Slot&, Vector& result);
+// The days of a date since 1970, or false if there is no such date or it is out of the range of a Date32.
+bool MakeDate(Int128 year, Int128 month, Int128 day, int64_t& days);
 // ABS and rounding of decimals and floating-point numbers, and functions of one or two numbers that give a
 // DOUBLE. False for all others.
 bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
@@ -147,6 +164,21 @@ using LaneBlock = std::array<int64_t, kLaneBlock>;
 // Loads what ReadLane has for each row, for a vector of any type but Boolean, DECIMAL, text and nested ones.
 // A lane of a UInt64 has its bits.
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
+// The same for a decimal, if all of these rows fit 64 bits.
+bool LoadDecimals(const Vector&, const LaneRows&, LaneBlock& to);
+// The same lanes, where they are in memory if possible, and otherwise in `space`.
+inline const int64_t* LanesOf(const Vector& from, const LaneRows& rows, LaneBlock& space) {
+  // A constant has no memory to compute an address in.
+  if (from.kind == Vector::Integers && !rows.selected) {
+    const auto* values = from.values + (from.offset + rows.begin) * sizeof(int64_t);
+    if (reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) return reinterpret_cast<const int64_t*>(values);
+  }
+  LoadLanes(from, rows, space);
+  return space.data();
+}
+using Doubles = std::array<double, kLaneBlock>;
+// Loads numbers of any type as DOUBLEs.
+void LoadDoubles(const Vector&, const Type&, const LaneRows&, Doubles& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :

@@ -65,6 +65,9 @@ DEFAULT_COOLDOWN_SECONDS = 1800
 # After a noisy run a PR waits this long at most before its next one.
 MAX_COOLDOWN_SECONDS = 7200
 DEFAULT_PRUNE_CLOSED_SECONDS = 7 * 86400
+# Longer than one run with its wait for the machine. The bot asks again before each run, so this only ends the request
+# of a bot that died.
+GO_FIRST_SECONDS = 7200
 DEFAULT_MAX_INFRA_FAILURES = 3
 
 DEFAULT_TOTAL_REGRESSION_PCT = 3.0
@@ -150,7 +153,7 @@ class GitHubAPIError(RuntimeError):
 
 
 class HeadMovedError(RuntimeError):
-    """Raised when a PR's head commit, or the branch that it targets, is no longer the one that was polled."""
+    """Raised when a PR's head commit, or the branch that it targets, is no longer the one that was polled, or it is closed."""
 
 
 class MergeConflictError(RuntimeError):
@@ -188,7 +191,7 @@ class PullRequest:
 class GitHubAPI(Protocol):
     def get_token(self, repo: str) -> str: ...
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
-    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]: ...
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]: ...
     def list_pr_files(self, repo: str, number: int) -> list[str]: ...
     def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
     def get_collaborator_permission(self, repo: str, username: str) -> str | None: ...
@@ -359,11 +362,11 @@ class GitHubClient:
             )
         return result
 
-    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]:
-        """The head commit of a PR and the branch that it targets."""
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]:
+        """The head commit of a PR, the branch that it targets, and whether it is open."""
         owner, repo_name = _split_repo(repo)
         raw, _ = self._raw_request("GET", f"{self.api_base}/repos/{owner}/{repo_name}/pulls/{number}", bearer=self.get_token(repo))
-        return str(raw["head"]["sha"]), str(raw["base"]["ref"])
+        return str(raw["head"]["sha"]), str(raw["base"]["ref"]), raw["state"] == "open"
 
     def list_pr_files(self, repo: str, number: int) -> list[str]:
         owner, repo_name = _split_repo(repo)
@@ -2881,6 +2884,12 @@ def _mark_comment_outdated(client: GitHubAPI, repo: str, rec: PRRecord) -> None:
     rec.outdated_comment_id = rec.comment_id
 
 
+def _ask_to_go_first(path: Path | None, until: float) -> None:
+    """Tell other benchmarks on the machine to leave it to the waiting PRs until the Unix time `until`."""
+    if path is not None:
+        path.write_text(f"{int(until)}\n", encoding="ascii")
+
+
 def poll_once(
     client: GitHubAPI,
     *,
@@ -2920,6 +2929,7 @@ def poll_once(
     clickbench_memory_limit: str = DEFAULT_CLICKBENCH_MEMORY_LIMIT,
     clickbench_query_memory_limit: str = DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT,
     clickbench_max_spill_bytes: str = DEFAULT_CLICKBENCH_MAX_SPILL_BYTES,
+    go_first_file: Path | None = None,
     now_fn: Any = time.time,
     compare_fn: Any = run_paired_comparison,
     fetch_fn: Any = fetch_pr_commits,
@@ -2929,6 +2939,8 @@ def poll_once(
     state = PollerState.load(state_path)
     now = float(now_fn())
     if state.rate_limit_until is not None and now < state.rate_limit_until:
+        if not dry_run:
+            _ask_to_go_first(go_first_file, 0)
         print(f"rate limited until {int(state.rate_limit_until)}; skipping tick", flush=True)
         return []
 
@@ -3067,6 +3079,7 @@ def poll_once(
     outcomes: list[dict[str, Any]] = []
     repo_dir = work_dir / "repo"
     runs_completed = 0
+    taken = 0
     redact_paths = [work_dir, data_dir, repo_dir, REPO_ROOT]
     if clickbench_data_dir is not None:
         redact_paths.append(clickbench_data_dir)
@@ -3074,6 +3087,9 @@ def poll_once(
     for pr, rec in eligible:
         if runs_completed >= max_runs:
             break
+        if not dry_run:
+            _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS)
+        taken += 1
         key = str(pr.number)
         prev_last_attempt_at = rec.last_attempt_at
         try:
@@ -3145,14 +3161,16 @@ def poll_once(
             rec.last_conflict_base_sha = None
             print(f"PR #{pr.number} ({pr.head_sha[:8]}): benchmarking against {pr.base_ref} ({base_sha[:8]})", flush=True)
 
-            def stop_if_outdated(pr: PullRequest = pr) -> None:
+            def stop_if_outdated(pr: PullRequest = pr, *, finished: bool = False) -> None:
                 # The next PR should not wait for a result that nobody needs. Without an answer the run goes on.
                 try:
-                    head_sha, base_ref = client.get_pr_head(repo, pr.number)
+                    head_sha, base_ref, is_open = client.get_pr_head(repo, pr.number)
                 except (GitHubAPIError, OSError, http.client.HTTPException):
                     return
                 if (head_sha, base_ref) != (pr.head_sha, pr.base_ref):
                     raise HeadMovedError(f"{pr.head_sha[:8]} is outdated, now {head_sha[:8]} into {base_ref}")
+                if not is_open and not finished:
+                    raise HeadMovedError(f"closed during the run of {pr.head_sha[:8]}")
 
             result = compare_fn(
                 repo_dir,
@@ -3189,7 +3207,8 @@ def poll_once(
                 clickbench_max_spill_bytes=clickbench_max_spill_bytes,
                 before_step=stop_if_outdated,
             )
-            stop_if_outdated()  # The push can come in the last round.
+            # The push can come in the last round. If the PR was closed then, its finished result still counts.
+            stop_if_outdated(finished=True)
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
             if (
@@ -3214,6 +3233,7 @@ def poll_once(
                 state.save(state_path)
                 print(f"PR #{pr.number} ({pr.head_sha[:8]}): deferred (host busy)", flush=True)
                 outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_busy"})
+                taken -= 1  # It can run in the next tick.
                 break
 
             # Count every completed comparison toward max_runs before publication so
@@ -3301,7 +3321,7 @@ def poll_once(
             rec.last_attempt_at = prev_last_attempt_at
             state.prs[key] = rec
             state.save(state_path)
-            print(f"PR #{pr.number}: {exc}; deferring to next tick", flush=True)
+            print(f"PR #{pr.number}: {exc}; going on with the next one", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "head_moved"})
         except GitHubAPIError as exc:
             if exc.rate_limit_reset is not None:
@@ -3332,6 +3352,10 @@ def poll_once(
             print(f"PR #{pr.number}: error ({exc}); continuing", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "error", "error": str(exc)})
 
+    if not dry_run:
+        # While GitHub does not answer, no PR can run.
+        still_waits = taken < len(eligible) and state.rate_limit_until is None
+        _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS if still_waits else 0)
     return outcomes
 
 
@@ -3457,6 +3481,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_poll.add_argument("--max-runs", type=int, default=1, help="Max PRs benchmarked per tick")
     p_poll.add_argument("--dry-run", action="store_true", help="Evaluate PRs without building or commenting")
+    p_poll.add_argument(
+        "--go-first-file",
+        type=Path,
+        default=None,
+        help="While PRs wait, write the Unix time into this file until which other benchmarks on the machine should let them go first",
+    )
     p_poll.add_argument("--github-api-base", default="https://api.github.com")
     p_poll.add_argument("--github-app-id", default=None)
     p_poll.add_argument("--github-app-key", default=None)
@@ -3571,6 +3601,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_runs=args.max_runs,
                 max_other_cpus=None if args.no_noise_limit else args.max_other_cpus,
                 dry_run=args.dry_run,
+                go_first_file=args.go_first_file,
                 build_jobs=args.build_jobs,
                 host_label=args.host_label,
                 total_regression_pct=args.total_regression_pct,
@@ -3588,6 +3619,11 @@ def main(argv: list[str] | None = None) -> int:
                 clickbench_query_memory_limit=args.clickbench_query_memory_limit,
                 clickbench_max_spill_bytes=args.clickbench_max_spill_bytes,
             )
+    except BaseException:
+        if args.command == "poll" and not args.dry_run:
+            # No PR can run now. The next tick asks again if one waits.
+            _ask_to_go_first(args.go_first_file, 0)
+        raise
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
     return 0

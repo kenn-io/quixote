@@ -125,8 +125,8 @@ void StringPool::Grow() {
 
 char* BuiltText::Allocate(size_t size) {
   if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < size) {
-    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
-    blocks_.emplace_back().reserve(std::max(doubled, size));
+    const auto next = NextRoom();
+    blocks_.emplace_back().reserve(std::max(next, size));
   }
   // The block has room, so growing it does not move it.
   auto& block = blocks_.back();
@@ -537,6 +537,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
+  if (Vector chosen; EvaluateArms(scratch, slot, expr, batch, begin, count, selection, narrow_decimals, chosen)) return chosen;
   const bool connects = expr.op == Op::And || expr.op == Op::Or;
   const bool reversed = connects && SecondGoesFirst(scratch, expr, begin, count, selection, narrow_decimals);
   Vector left;

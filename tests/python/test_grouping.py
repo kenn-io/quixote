@@ -1000,8 +1000,9 @@ def test_external_float_sum_keeps_single_context_addition_order(spill_path, scan
             data = s.scan_parquet(path) if scan else s.from_arrow(table)
             q = data.filter(qe.col("keep")).group_by("k").agg(
                 qe.col("v").sum().alias("s"), qe.col("v").avg().alias("avg"))
-            got = pa.table(q.filter(qe.col("k") == 0).stream(memory_limit=limit))
-            assert got.to_pylist() == [{"k": 0, "s": 1., "avg": 1. / 3.}]
+            # A filter on k would run before the grouping, which then has nothing to spill.
+            got = pa.table(q.stream(memory_limit=limit)).to_pylist()
+            assert [row for row in got if row["k"] == 0] == [{"k": 0, "s": 1., "avg": 1. / 3.}]
             assert (rt.stats()["total_spilled_bytes"] > 0) == (directory is not None)
 
 

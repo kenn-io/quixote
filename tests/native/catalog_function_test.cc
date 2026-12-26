@@ -301,7 +301,8 @@ void AnErrorOfTheHostStaysAsItIs() {
     // While a statement runs that changes a table.
     (void)f.session.Execute("CREATE TABLE kept AS SELECT id, rating FROM feedback.public.reviews");
     for (const auto* sql : {"INSERT INTO kept SELECT id, rating FROM broken", "DELETE FROM kept WHERE id IN (SELECT id FROM broken)",
-                            "UPDATE kept SET rating = (SELECT max(rating) FROM broken)", "CREATE TABLE other AS SELECT * FROM broken"}) {
+                            "UPDATE kept SET rating = (SELECT max(rating) FROM broken)", "CREATE TABLE other AS SELECT * FROM broken",
+                            "MERGE INTO kept USING broken ON kept.id = broken.id WHEN MATCHED THEN DELETE"}) {
       f.session.RegisterQuery("broken", f.session.FromSource(std::make_shared<Breaks>(code)));
       CHECK(DownIn([&] { (void)f.session.Execute(sql); }) == 7);
     }

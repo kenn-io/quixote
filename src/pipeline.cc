@@ -18,6 +18,7 @@
 #include "distinct_group.h"
 #include "radix_group.h"
 #include "spill.h"
+#include "state_lock.h"
 #include "utf8.h"
 #include "string_ops_view.h"
 #include "filtered_collect.h"
@@ -647,7 +648,7 @@ struct GroupOutput {
   GroupPruning pruning;
 };
 
-class Pipeline : public std::enable_shared_from_this<Pipeline> {
+class Pipeline final : public std::enable_shared_from_this<Pipeline>, public ScanOwner {
  public:
   // The rebound allocate_shared object must fit this checked envelope.
   static constexpr std::size_t AllocationBytes() { return 2 * sizeof(Pipeline); }
@@ -666,14 +667,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   Pipeline(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
       std::shared_ptr<OutputState> output, bool collect, std::size_t contexts,
-      ScanProjection& projection, const JoinFilters* filters, const GroupOutput& group_output,
+      ScanProjection& projection, const std::shared_ptr<JoinFilters>& filters, const GroupOutput& group_output,
       std::optional<Table> replay)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(DistinctState::HasDistinct(*plan) ? DistinctStoragePlan(plan) : plan),
         output_(std::move(output)), collect_(collect), pruning_(group_output.pruning),
         prefix_(group_output.prefix),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
-        runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
+        join_filters_(filters), runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         filtered_(input_->scan &&
                   (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
                    input_->scan->HidesRows())),
@@ -688,6 +689,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
+    if (input_->table) input_rows_ = input_->table->num_rows();
+    else if (const auto rows = input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows) input_rows_ = *rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
@@ -766,7 +769,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!spill_ && !prefix_ && !SumPredicate() && !has_distinct_ && !(Page() && Page()->complete))
       for (auto& group : groups_) group.state->AllowAppending();
 #endif
-    for (auto group = filters; group && !eof_; group = group->downstream.get()) {
+    for (const JoinFilters* group = filters.get(); group && !eof_; group = group->downstream.get()) {
       for (const auto& binding : group->keys) {
         const auto& filter = *binding.filter;
         if (filter.empty()) { eof_ = true; break; }
@@ -774,7 +777,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         auto pos = std::ranges::find(projection.filters, binding.source_column);
         // A later join cannot force a payload read in a group rejected by
         // the first join. Apply its bitmap to hydrated survivors instead.
-        if (group != filters && !runtime_filters_.empty() && !filter.words().empty() &&
+        if (group != filters.get() && !runtime_filters_.empty() && !filter.words().empty() &&
             pos == projection.filters.end()) {
           auto output = std::ranges::find(projection.outputs, binding.source_column);
           if (output != projection.outputs.end()) {
@@ -837,6 +840,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       ProfileScope open(output_->scan_op);
       scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
       scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
+      if (input_->scan->ReadsHostFiles()) scan_->SetOwner(*this);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
         const auto key = projection.outputs[plan_->keys.front()->column];
@@ -883,6 +887,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   InvokeResult Invoke(QueryState& query, std::size_t index) {
     return spill_ ? InvokeInput<true>(query, index) : InvokeInput<false>(query, index);
   }
+
+  std::shared_ptr<const void> Keep() const override { return shared_from_this(); }
+  // Nobody needs more rows of the scan. Interrupts what the application reads for it.
+  void StopScan() noexcept { if (scan_) scan_->RequestCancel(); }
+  // Whether this stage has ended its input itself, with rows left to read.
+  bool enough() const { return enough_; }
 
  private:
   // A scan that can take a filter after it has opened reads the tested key
@@ -945,21 +955,35 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
+      FreeSpent(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
   }
 
-  // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
-  // the merge and others not. The query then fails, but contexts that wait for the lock get it before
-  // the runtime knows. So the state is marked first, and they leave it alone.
-  class StateLock : public std::unique_lock<std::mutex> {
-   public:
-    explicit StateLock(Pipeline& pipeline) : unique_lock(pipeline.mutex_), broken_(pipeline.broken_) {}
-    ~StateLock() { if (std::uncaught_exceptions() > exceptions_) broken_ = true; }
+  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
+  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
+  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
+  void Spend(std::optional<Batch>& batch) {
+    if (batch && IsForeign(*batch, *budget_)) {
+      spent_.push_back(*batch);
+      has_spent_.store(true, std::memory_order_relaxed);
+    }
+    batch.reset();
+  }
+  void FreeSpent(QueryState& query) {
+    if (!has_spent_.load(std::memory_order_relaxed)) return;
+    std::vector<Batch> spent;
+    {
+      std::lock_guard lock(mutex_);
+      spent.swap(spent_);
+      has_spent_.store(false, std::memory_order_relaxed);
+    }
+    query.Wake();
+  }
 
-   private:
-    std::atomic<bool>& broken_;
-    const int exceptions_ = std::uncaught_exceptions();
+  // Holds mutex_. After an error, some group tables can be ready for the merge and others not.
+  struct StateLock : detail::StateLock {
+    explicit StateLock(Pipeline& pipeline) : detail::StateLock(pipeline.mutex_, pipeline.broken_) {}
   };
 
   template<bool spillable>
@@ -1089,13 +1113,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
           else if (dense_merge_) result = MergeDenseRange(query, lock);
 #endif
-          else result = FinishGroups(lock);
+          else result = FinishGroups(query, lock);
           // Only progress consumes the invocation and wakes the scan contexts.
           if (result == InvokeResult::Ready) remaining = 0;
           if (finished_) query.Wake();
           return result;
         }
-        Finish();
+        Finish(query);
         if (!finished_) return InvokeResult::OutputBlocked;
       }
       if (finished_) {
@@ -1109,6 +1133,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         output_->Notify();
         return InvokeResult::Finished;
       }
+      // It gave up its place in this stage when the read began. If it took one again, it would wake contexts that wait
+      // for room, although there is none, and they would wake it, for as long as the read takes.
+      if (scan_ && scan_->IsReading(index) && !(held_ && (*held_)[index].due)) return InvokeResult::Waiting;
       // A context that has not taken a batch yet may miss this. It is then the
       // same as before the first batch, and its slot is free.
       const bool pass = PassesGroups();
@@ -1443,7 +1470,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // sets may add: they are for a plan without distinct aggregates.
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
-                                     budget_->state()->limit / groups_.size() / 3, groups_.size())) {
+                                     std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
+                                     groups_.size(), input_rows_ / groups_.size())) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
@@ -1638,7 +1666,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // Imported descriptors must not overlap the scalar output's budget peak.
         work.reset();
         current_.reset();
-        Finish();
+        Finish(query);
         return InvokeResult::Waiting;
       }
     }
@@ -1738,6 +1766,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan_work.read_bytes = 0;
         return InvokeResult::Ready;
       }
+      // The application can take any time for its read, and these rows can be all that the query still needs. Then
+      // only they can end the read.
+      if (gathered && !gathered->batches.empty() && input_->scan->ReadsHostFiles() && !query.HasOutstandingIO(index))
+        if (const auto result = PublishGathered(*gathered); result != InvokeResult::Ready) return result;
       return InvokeResult::Waiting;
     }
     if (!next.rows || next.rows > remaining)
@@ -2142,7 +2174,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<Work> Acquire(QueryState& query, size_t index, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
-      current_.reset();
+      // A table keeps its batches, so nothing of the application can run here.
+      if (input_->table) current_.reset();
+      else Spend(current_);
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2173,7 +2207,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (reading_) return {};
         if (!received_ready_) {
           reading_ = true;
-          query.StartStreamRead([self = shared_from_this(), &query] {
+          query.StartHostCall([self = shared_from_this(), &query] {
             std::optional<Batch> batch;
             try { batch = ReadSource(*self->input_->source, query); }
             catch (const EngineError& error) {
@@ -2185,6 +2219,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             {
               StateLock lock(*self);
               self->received_ = std::move(batch);
+              // Moving copies the reference. The last one must not go on this thread: with rows of the application that
+              // calls a release function, which can wait for the next call.
+              batch.reset();
               self->received_ready_ = true;
               self->reading_ = false;
             }
@@ -2199,8 +2236,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        const auto received = std::exchange(current_, std::nullopt);
-        current_ = ImportBatch(budget_, resource_.get(), *received, !input_->table);
+        // Spent before the import, which can fail.
+        const auto received = *current_;
+        if (!input_->table) Spend(current_);
+        current_ = ImportBatch(budget_, resource_.get(), received, !input_->table);
       }
     }
     if (eof_) return {};
@@ -2539,9 +2578,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool DrainReady() {
     bool drained = false;
     while (ordered_.front_ready()) {
-      // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
-      // query, and the hook of this one takes the lock.
-      std::optional<Batch> batch, current, received;
+      // Destroyed after the output is unlocked. A cancel takes that lock.
+      std::optional<Batch> batch;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed) return drained;
@@ -2555,11 +2593,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       uint64_t ordinal = 0;
       batch = ordered_.Take(&ordinal);
       drained = true;
-      if (!batch || quota_met) continue;
+      if (quota_met) Spend(batch);
+      if (!batch) continue;
       if (plan_->row_limit) {
         const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
         skipped_rows_ += skip;
-        if (skip == batch->num_rows()) continue;
+        if (skip == batch->num_rows()) {
+          Spend(batch);
+          continue;
+        }
         const auto rows = std::min(batch->num_rows() - skip, *plan_->row_limit - emitted_rows_);
         if (rows != batch->num_rows()) {
           auto columns = Columns(*batch);
@@ -2575,9 +2617,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          current.swap(current_);
-          received.swap(received_);
-          output_->limit_reached = true;
+          Spend(current_);
+          Spend(received_);
+          enough_ = output_->limit_reached = true;
         }
       }
       output_->CountOutput(batch->num_rows());
@@ -2586,6 +2628,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         output_->PushBatch(std::move(*batch), ordinal);
         output_->Notify();
       }
+      // Moving copies the reference. The consumer must not be done with the batch before this one goes.
+      batch.reset();
     }
     return drained;
   }
@@ -2594,9 +2638,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // enough. Called with mutex_ held.
   void StopInput() {
     eof_ = true;
-    current_.reset();
-    received_.reset();
-    output_->limit_reached = true;
+    Spend(current_);
+    Spend(received_);
+    enough_ = output_->limit_reached = true;
   }
 
   std::optional<Batch> KeepGroups(Batch groups) const {
@@ -2606,11 +2650,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool CountsPrefixes(const BoundPlan& groups) const { return prefix_ && &groups == plan_.get(); }
 
   // Finishes `count` groups. Returns nothing if the next stage needs none.
-  std::optional<Batch> FinishRows(const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
+  std::optional<Batch> FinishRows(const QueryState& query, const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
     if (SumPredicate()) return SumPredicate()->Reduce(budget_, resource_.get(), groups, begin, count);
     if (CountsPrefixes(groups.plan))
       return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count));
-    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count));
+    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query));
   }
 
   struct GroupSlice {
@@ -2737,6 +2781,31 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return plan_->aggregate && !choice_ && input_->channel && input_->channel->keys_once.load(std::memory_order_relaxed);
   }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // The context whose arrays cover the groups of all others, if there is one. A context that only had small batches
+  // has a hash table. Its few groups go into those arrays here, so that the others need no hash table for its sake.
+  // Without room for that, the merge goes on with hash tables, which it can write to disk.
+  std::optional<size_t> GatherDense() {
+    size_t widest = 0;
+    const auto width = [&](size_t i) { return std::pair(groups_[i].state->DistinctWords(), groups_[i].state->size()); };
+    for (size_t i = 1; i < groups_.size(); ++i) if (width(i) > width(widest)) widest = i;
+    auto& target = *groups_[widest].state;
+    if (!target.DistinctWords()) return {};
+    size_t hashed = 0;
+    for (const auto& group : groups_) {
+      if (target.CoversDistinct(*group.state)) continue;
+      hashed += group.state->size();
+      if (hashed > target.size() || !target.FitsDense(*group.state)) return {};
+    }
+    if (hashed && target.DenseBytesToCome(hashed) > GroupHeadroom() / 2) return {};
+    if (hashed) for (auto& group : groups_) if (!target.CoversDistinct(*group.state)) {
+      target.AddToDense(*group.state);
+      group.state->Reset();
+    }
+    return widest;
+  }
+#endif
+
   template<bool spillable>
   void PrepareMerge() {
     if (PassesGroups()) {
@@ -2777,13 +2846,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     bool appended = false;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     appended = std::ranges::any_of(groups_, [](const auto& g) { return g.state->HasAppended(); });
-    const auto& destination = *groups_[largest].state;
-    if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); })) {
+    if (const auto dense = prefix_ ? std::nullopt : GatherDense()) {
+      merge_target_ = dense;
       // Merge disjoint blocks of the shared key domain in parallel.
       dense_merge_ = locals_.size() > 1 && groups_.size() > 1 &&
-                     destination.DistinctWords() > GroupState::kDenseBlockWords;
+                     groups_[*dense].state->DistinctWords() > GroupState::kDenseBlockWords;
       return;
     }
+    const auto& destination = *groups_[largest].state;
     if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
           return g.state->DistinctWords() != 0;
         })) && MergeWouldExceedShare(to_merge + destination.size())) {
@@ -3165,7 +3235,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     {
       // This looks at each group, so not under the lock.
       count = StringBatchRows(target, begin, count, locals_.size());
-      batch = FinishRows(target.plan, target, begin, count);
+      batch = FinishRows(query, target.plan, target, begin, count);
     }
     lock.lock();
     slice.begin += count;
@@ -3593,7 +3663,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::exception_ptr refused;
     while (reduced) {
       try {
-        batch = FinishRows(target.plan, target, begin, reduced);
+        batch = FinishRows(query, target.plan, target, begin, reduced);
         break;
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
@@ -3966,7 +4036,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (spill.distinct_replay_op == spill.distinct_runs.size()) {
         if (groups_.empty()) {
-          Finish();
+          Finish(query);
           return finished_ ? InvokeResult::Ready : InvokeResult::OutputBlocked;
         }
         spill.Push(spill.partitions, 1);
@@ -4246,7 +4316,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::optional<Batch> batch;
       while (true) {
         try {
-          batch = FinishRows(plan, target, position, n);
+          batch = FinishRows(query, plan, target, position, n);
           break;
         } catch (const EngineError& error) {
           if (error.code() != ErrorCode::ResourceLimit || n <= 1) throw;
@@ -4263,7 +4333,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
-  InvokeResult FinishGroups(std::unique_lock<std::mutex>& lock) {
+  InvokeResult FinishGroups(QueryState& query, std::unique_lock<std::mutex>& lock) {
     auto& target = *groups_[*merge_target_].state;
     if (!merged_) {
       std::size_t remaining = 32768;
@@ -4326,7 +4396,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
     if (group_output_ < end) {
       const auto count = OutputBatchRows(target, group_output_, end, 32768, 1);
-      auto batch = FinishRows(target.plan, target, group_output_, count);
+      auto batch = FinishRows(query, target.plan, target, group_output_, count);
       group_output_ += count;
       if (batch) {
         output_->CountOutput(batch->num_rows());
@@ -4346,7 +4416,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
-  void Finish() {
+  void Finish(QueryState& query) {
     ProfileScope phase(output_->op);
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return;
@@ -4377,7 +4447,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // Final columns and their published descriptors overlap. Once all
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
-      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage);
+      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage, &query);
       output_->CountOutput(batch.num_rows());
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
@@ -4403,6 +4473,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
+  uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
@@ -4462,9 +4533,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Set once the contexts hold enough groups that the parallel merge will run.
   std::atomic<bool> group_merge_certain_{false};
   std::atomic<bool> radix_active_{false};
+  std::atomic<bool> enough_{false};  // See enough().
   uint32_t dense_merging_ = 0;
   std::unique_ptr<ScanState> scan_;
   size_t scan_columns_ = 0;  // How many columns its Next returns.
+  const std::shared_ptr<const JoinFilters> join_filters_;  // Has the filters of the next two.
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
   std::pmr::vector<PayloadFilter> payload_filters_;
   // Slots per context for a filtered scan that feeds another stage.
@@ -4487,11 +4560,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
+  std::vector<Batch> spent_;  // See Spend.
+  std::atomic<bool> has_spent_{false};
 };
 struct LazyPipeline {
   std::mutex mutex;
   std::atomic<bool> ready{false};
   std::shared_ptr<Pipeline> value;
+  // Nobody needs more rows of its scan. Can come before it is ready, and then counts from there on.
+  std::atomic<bool> stop_scan{false};
   ScanProjection projection{};
   std::optional<SharedReader> reader;
 };
@@ -4617,6 +4694,13 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
     std::optional<SharedReader> reader = {}) {
   auto* op = output->op;
+  if (!input->scan) {
+    if (auto conditions = OrderConditions(plan->predicates)) {
+      auto ordered = std::make_shared<BoundPlan>(*plan);
+      ordered->predicates = std::move(*conditions);
+      plan = std::move(ordered);
+    }
+  }
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
@@ -4695,7 +4779,17 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   }
   const auto reservation = restrict_memory ?
       Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;
-  return {[input = std::move(input), plan = std::move(plan), output = std::move(output),
+  // What tells the application to stop its reads, for a LIMIT of another stage and for the end of the query.
+  std::function<void()> cancel;
+  if (input->scan && input->scan->ReadsHostFiles())
+    cancel = [weak = std::weak_ptr(lazy)] {
+      const auto stage = weak.lock();
+      if (!stage) return;
+      stage->stop_scan = true;
+      if (stage->ready) stage->value->StopScan();
+    };
+  const bool stops_reads = cancel != nullptr;
+  return {[input = std::move(input), plan = std::move(plan), output = std::move(output), stops_reads,
           collect, contexts, lazy = std::move(lazy), restrict_memory, group_output = std::move(group_output),
           filters = std::move(filters)](QueryState& query, std::size_t index) {
     // The invocation owns lazy throughout Invoke. Publish its immutable
@@ -4720,7 +4814,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
         auto created = std::allocate_shared<Pipeline>(
             ResourceAllocator<Pipeline, Pipeline::AllocationBytes()>(resource),
             resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection,
-            filters.get(), group_output, std::move(replay));
+            filters, group_output, std::move(replay));
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
         if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
         if (input->source) {
@@ -4731,14 +4825,17 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
         if (lazy->reader) lazy->reader->Release();
         lazy->value = std::move(created);
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);)
-        lazy->ready.store(true, std::memory_order_release);
+        lazy->ready = true;
       }
     }
     // Internal output slots are not the public cancellation target. Recheck
     // after lazy initialization before starting any source I/O.
     if (output->internal_sink && query.IsTerminal()) return InvokeResult::Cancelled;
-    return lazy->value->Invoke(query, index);
-  }, reservation};
+    const auto result = lazy->value->Invoke(query, index);
+    // Ends the reads of the other contexts, if a LIMIT in this stage has its rows.
+    if (stops_reads && (lazy->value->enough() || lazy->stop_scan)) lazy->value->StopScan();
+    return result;
+  }, reservation, false, std::move(cancel)};
 }
 
 namespace {
@@ -4980,7 +5077,6 @@ bool KeepsBuildOrder(const JoinPlan& plan) {
   }
 }
 
-namespace {
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
       plan.row_limit || plan.single_row || plan.schema != schema) return false;
@@ -4989,6 +5085,7 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   return true;
 }
 
+namespace {
 // One output row for each input row, in the same order.
 bool IsProjection(const BoundPlan& plan) {
   return !plan.upstream && !plan.aggregate && plan.predicates.empty() && plan.order.empty() &&
@@ -5088,6 +5185,7 @@ class DeferredFetchPlan final : public ScanPlan {
       : base_(std::move(base)), shared_(std::move(shared)) {}
   const Schema& schema() const override { return base_->schema(); }
   bool IsPositionFetch() const override { return true; }
+  bool ReadsHostFiles() const override { return base_->ReadsHostFiles(); }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
       const ScanProjection& projection, std::size_t contexts,
       std::span<const ScanKeyFilter> keys) const override {
@@ -5546,14 +5644,14 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   }
 
   auto key_scan_prepared = MakeStagePipeline(input, key_scan_plan, key_scan_ch, false, contexts, limit, false);
-  stages.push_back({std::move(key_scan_prepared.invoke), key_scan_ch, begin});
+  stages.push_back({std::move(key_scan_prepared.invoke), key_scan_ch, begin, nullptr, std::move(key_scan_prepared.cancel_sources)});
 
   auto key_topk_input = std::make_shared<Input>(key_scan_plan->schema, key_scan_ch);
   auto key_topk_prepared = MakeStagePipeline(key_topk_input, key_topk_plan, key_topk_ch, false, contexts, limit, false);
   stages.push_back({std::move(key_topk_prepared.invoke), key_topk_ch, begin});
 
   auto fetch_prepared = MakeStagePipeline(fetch_input, fetch_plan, fetch_ch, false, contexts, limit, false);
-  Stage fetch_stage{std::move(fetch_prepared.invoke), fetch_ch, idx_fetch};
+  Stage fetch_stage{std::move(fetch_prepared.invoke), fetch_ch, idx_fetch, nullptr, std::move(fetch_prepared.cancel_sources)};
   fetch_stage.build_gates.push_back(fetch_gate);
   stages.push_back(std::move(fetch_stage));
 
@@ -5568,13 +5666,8 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   return true;
 }
 
-// Integer addition, subtraction and multiplication wrap at the lane width.
-// A cast or other operation inside them must itself be safe to skip.
 bool SafeGroupProjection(const BoundExpr& e) {
-  CheckStack();
   if (e.type.has_byte_offsets() || e.type.is_nested()) return e.op == Op::Column || e.op == Op::Literal;
-  if (e.type.integer_bits() && (e.op == Op::Add || e.op == Op::Subtract || e.op == Op::Multiply))
-    return SafeGroupProjection(*e.left) && SafeGroupProjection(*e.right);
   return IsNonThrowingScanExpr(e);
 }
 
@@ -5860,9 +5953,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     for (const auto& part : iterate->borrowed) kept.push_back(ReadPart(stages, part, channel));
     auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), std::move(kept), channel, input->schema, contexts,
                                                  limit, quota, spill_enabled);
+    auto cancel = [weak = std::weak_ptr(iteration)] { if (const auto running = weak.lock()) running->RequestCancel(); };
     stages.push_back({Timed(channel->op, [iteration = std::move(iteration)](QueryState& query, size_t index) {
                         return iteration->Invoke(query, index);
-                      }), channel, begin});
+                      }), channel, begin, nullptr, std::move(cancel)});
     input = std::make_shared<Input>(input->schema, channel);
   } else if (auto join = input->join) {
     // Internal identity projections can forward the join's own private batch.
@@ -5873,9 +5967,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     joined->may_stop = stops;
     // These need all probe rows before their first result.
     left->may_stop = stops && join->type != JoinType::RightSemi && join->type != JoinType::RightAnti;
-    // Among rows with the same time, the order decides which one an as-of join takes.
-    right->ordered_output = ordered || join->asof || KeepsBuildOrder(*join);
-    right->accepts_gathered = !right->ordered_output;
+    // Among rows with the same time, the order decides which one an as-of join takes. It keeps all of them until
+    // it has the last, so a scan can hand over its batches as they come: they carry their place in the source.
+    const auto& rows = *join->right.plan;
+    const bool placed = join->asof && join->right.input->scan && !rows.upstream && !rows.aggregate && !rows.ExtendsRows() &&
+                        !rows.single_row && !rows.row_limit && rows.order.empty() && rows.distinct == BoundPlan::Distinct::None;
+    right->ordered_output = !placed && (ordered || join->asof || KeepsBuildOrder(*join));
+    right->accepts_gathered = !right->ordered_output && !placed;
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
@@ -5974,6 +6072,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
       destination->accepts_gathered = next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
       if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
+      if (next != plans.rend() && (*next)->window && !stage->order.empty() && !stage->row_limit)
+        destination->totals = WindowTotals::For(stage->schema, *next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
         destination->cutoff = BindCutoff(*input, *stage, **next);
       // A multi-context scan feeding a sort or top-K directly can deliver

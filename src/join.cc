@@ -11,6 +11,7 @@
 #include "simd_filter.h"
 #include "kernels_ext.h"
 #include "spill.h"
+#include "state_lock.h"
 #include "swiss_table.h"
 #include "text_hash.h"
 #include "utf8.h"
@@ -3394,10 +3395,11 @@ class JoinState {
         // A blocking producer can spend most of the query computing one batch.
         // Leave that empty channel to context zero until it starts streaming.
         if (index && !received_build_batch_.load(std::memory_order_relaxed)) return InvokeResult::Waiting;
+        std::optional<Batch> batch;
         // Serialize channel removal and append so the index retains build order.
         // A context decoding the next scan batch need not drain this one first.
-        std::unique_lock append(mutex_, std::try_to_lock);
-        if (!append || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
+        StateLock append(mutex_, broken_, std::try_to_lock);
+        if (!append || broken_ || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
           return InvokeResult::Waiting;
         const bool defer_keys = locals_.size() > 1 && (store_->HasHashedKeys() ||
             (!resource_->ledger()->spill && store_->CanDeferIntegerKeys()));
@@ -3412,7 +3414,6 @@ class JoinState {
         bool wake_producer = false;
         const uint64_t burst = defer_keys ? 524288 : 65536;
         for (;;) {
-          std::optional<Batch> batch;
           {
             std::lock_guard lock(right.mutex);
             batch = right.TakeBatch(&wake_producer);
@@ -3456,10 +3457,13 @@ class JoinState {
               if (!base) sequence_.reset();
               else sequence_->matches = false;
             }
-            store_->Append(std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
+            // Rows of the application go after the lock, because their release function can do anything.
+            const bool foreign = IsForeign(*batch, *budget_);
+            store_->Append(foreign ? *batch : std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
+            wake |= foreign;
             if (defer_keys && rows) deferred_keys_ = true;
             appended_rows += rows;
-            if (appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
+            if (foreign || appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
               break;
           } else {
             if (sequence_) {
@@ -3598,12 +3602,14 @@ class JoinState {
       if (!left.has_batch.load(std::memory_order_acquire) && !left.finished.load(std::memory_order_acquire))
         return InvokeResult::Waiting;
       bool wake_producer = false;
+      // Freed after both locks, because that can run host code or the cancel hook of a query.
+      std::array<std::optional<Batch>, 8> taken;
       {
         std::unique_lock left_lock(left.mutex, std::try_to_lock);
         if (!left_lock) return InvokeResult::Waiting;
         std::unique_lock out_lock(output.mutex);
         size_t forwarded_count = 0;
-        while (left.batch && !output.Full() && forwarded_count < 8) {
+        while (left.batch && !output.Full() && forwarded_count < taken.size()) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           std::optional<Batch> forwarded;
           if (plan_.output_columns.empty() && plan_.schema.fields.size() == left.batch->schema().fields.size()) {
@@ -3614,7 +3620,8 @@ class JoinState {
             projected.reserve(plan_.schema.fields.size());
             for (auto col : plan_.output_columns) projected.push_back(probe[col]);
             forwarded = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
-            left.TakeBatch(&wake_producer);
+            taken[forwarded_count] = left.TakeBatch(&wake_producer);
+            wake_producer |= IsForeign(*taken[forwarded_count], *budget_);
           }
           const auto rows = forwarded->num_rows();
           output.PushBatch(std::move(*forwarded));
@@ -3640,7 +3647,10 @@ class JoinState {
       if (wake_producer) query.Wake();
       return InvokeResult::Ready;
     }
-    std::unique_lock lock(mutex_);
+    // Freed after the lock and the wake, as above.
+    std::optional<Batch> probed;
+    StateLock lock(mutex_, broken_);
+    if (broken_) return InvokeResult::Waiting;
     if (ended_) return InvokeResult::Finished;
     // Without keys, a semi join asks whether there is any build row. If not, nobody needs its other input.
     if (plan_.type == JoinType::LeftSemi && plan_.right_keys.empty() && !store_->row_count()) {
@@ -3669,7 +3679,8 @@ class JoinState {
           if (!publisher_.Add(local.ordinal, local.pending, output, ordered)) return leave(InvokeResult::OutputBlocked);
         }
         if (local.lane == local.count) {
-          local.left.reset();
+          probed.swap(local.left);
+          wake |= probed && IsForeign(*probed, *budget_);
           local.tail = false;
           publisher_.Finish(local.ordinal, ordered);
           if (ordered) wake |= publisher_.Publish(output);
@@ -3969,6 +3980,7 @@ class JoinState {
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
   // Set under mutex_ when the join has published its last rows.
   bool ended_ = false;
+  std::atomic<bool> broken_{false};  // After an error, see StateLock.
   bool filter_non_throwing_ = false;
   enum class BuildPhase : uint8_t {
     Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
@@ -4003,11 +4015,12 @@ class SpillableJoinState final : public JoinState {
   InvokeResult Invoke(QueryState& query, size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (in_memory_) return JoinState::Invoke(query, index, left, right, output, built, filters);
-    std::unique_lock lock(mutex_, std::defer_lock);
+    StateLock lock(mutex_, broken_, std::defer_lock);
     // During replay only the owner of the next range can publish it. That
     // worker must observe the current output slot even if a peer holds the lock.
     if (built) lock.lock();
     else if (!lock.try_lock()) return InvokeResult::Waiting;
+    if (broken_) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
     auto local = [this](size_t i) -> ProbeContext& { return Local(i); };
     if (built) return grace_.Replay(query, index, left, output, local, lock);
