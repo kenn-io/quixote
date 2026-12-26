@@ -59,6 +59,43 @@ def test_a_bucket_that_starts_at_noon_is_the_date_of_that_day(kind, midnight):
     assert got.type == kind and got.cast(pa.int32() if kind == pa.date32() else pa.int64()).to_pylist() == [midnight]
 
 
+def bucket_of_months(day, months):
+    """The first day of the bucket of so many months that a day lies in, counted from January 2000."""
+    at = date(1970, 1, 1) + timedelta(days=day)
+    first = (at.year - 2000) * 12 + at.month - 1
+    first -= first % months
+    return (date(2000 + first // 12, first % 12 + 1, 1) - date(1970, 1, 1)).days
+
+
+def bucket_of_minutes(day, minutes):
+    """The day on which the bucket starts that midnight of a day lies in, counted from Monday, 3 January 2000."""
+    return (day * 1440 - (day - MONDAY) * 1440 % minutes) // 1440
+
+
+@pytest.mark.parametrize("width, bucket, size", [
+    ((90, "minute"), bucket_of_minutes, 90), ((6, "hour"), bucket_of_minutes, 6 * 60), ((1, "day"), bucket_of_minutes, 1440),
+    ((7, "hour"), bucket_of_minutes, 7 * 60), ((36, "hour"), bucket_of_minutes, 36 * 60), ((10, "day"), bucket_of_minutes, 14_400),
+    ((1, "week"), bucket_of_minutes, 7 * 1440), ((1, "month"), bucket_of_months, 1), ((5, "month"), bucket_of_months, 5), ((1, "year"), bucket_of_months, 12)])
+def test_a_date_with_a_time_of_day_is_its_day(width, bucket, size):
+    """A Date64 holds milliseconds and can have a time of day in it. In SQL, in Python and as a Date32 only the day counts."""
+    per_day = 86_400_000
+    days = [-10_958, -366, -3, -2, -1, 0, 1, 2, 3, 10_958, 10_959, 10_960, 10_961, 10_962, 19_782]
+    raw = [day * per_day + time for day in days for time in (0, 1, per_day * 3 // 4, per_day - 1)]
+    want = [bucket(value // per_day, size) for value in raw]
+    dates = pa.Array.from_buffers(pa.date64(), len(raw), pa.array(raw, pa.int64()).buffers())
+    assert dates.cast(pa.int64()).to_pylist() == raw  # with the times of day
+    session = qe.Session()
+    session.register("t", pa.table({"i": range(len(raw)), "d": dates}))
+    source, d = session.sql("SELECT * FROM t"), qe.col("d")
+    for given in (d, d.cast(qe.Type.date32)):
+        got = source.select("i", given.time_bucket(width).alias("b")).sort("i").to_arrow()["b"]
+        per_unit = per_day if given is d else 1
+        assert got.type == (pa.date64() if given is d else pa.date32())
+        assert got.cast(pa.int64() if given is d else pa.int32()).to_pylist() == [day * per_unit for day in want]
+    in_sql = session.sql(f"SELECT time_bucket(INTERVAL '{width[0]} {width[1]}s', d) AS b FROM t ORDER BY i").to_arrow()["b"]
+    assert in_sql.type == pa.date32() and in_sql.cast(pa.int32()).to_pylist() == want
+
+
 def test_a_bucket_of_a_bucket_is_bound_once():
     # This would not end if every level bound its input twice.
     bucket = qe.col("t")

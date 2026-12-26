@@ -53,7 +53,7 @@ the query uses them.
 - **Dates and text.** Use `Col("shipped").DateDiffDays(Col("ordered"))` for
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
-  to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
+  or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
   `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
@@ -76,7 +76,6 @@ the query uses them.
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
   `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
-  `Col("ts").TimeBucket(15, "minute")` gives the start of a bucket of time.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only

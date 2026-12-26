@@ -1596,6 +1596,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       throw EngineError(ErrorCode::Type, "time_bucket requires Date32, Date64 or Timestamp");
     const auto steps = StepsToBucket(type, node.length ? node.value : 0, node.length ? 0 : node.value);
     left.field = {"time_bucket(" + left.field.name + ", '" + node.name + "')", type, left.field.nullable, {}};
+    if (type.is_date()) Widen(left, Type::Date32);  // A Date64 can hold a time of day, which does not count.
     Widen(left, steps.from);
     if (steps.unit || steps.width) {
       result->op = steps.unit ? Op::DateTrunc : Op::TimeBucket;
@@ -1605,7 +1606,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->left = std::exchange(left.expr, result);
     }
     Widen(left, steps.type);
-    if (type.is_date()) Widen(left, type);  // By way of a Date32, so that a Date64 stays at midnight.
+    if (type.is_date()) Widen(left, type);  // By way of a Date32 again, so that the result is at midnight.
     return left;
   }();
   if (node.op >= Op::Year) return [&]() QUIXOTE_OWN_FRAME -> Binding {
