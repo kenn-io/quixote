@@ -29,12 +29,12 @@ def small(columns, file):
         file.query(f"SELECT * FROM {left} {one['operation']} SELECT * FROM {right} ORDER BY {order}")
 
 
-def large(columns, file):
+def large(columns, count, file):
     for name, rows in (("few", 700), ("many", 12_000)):
         tables(file, name, rows, columns)
     # Many rows are left of the large table, so they are counted for some of the values.
     counts = ", ".join(f"count(c{n}) AS n{n}, count(DISTINCT c{n}) AS d{n}, min(c{n}) AS a{n}, max(c{n}) AS b{n}" for n in range(len(columns)))
-    for one in file.some(5, operation=OPERATIONS, left=SIDES, right=SIDES):
+    for one in file.some(count, operation=OPERATIONS, left=SIDES, right=SIDES):
         few, many, operation = one["left"].format("few"), one["right"].format("many"), one["operation"]
         if operation != "UNION":
             file.query(f"SELECT * FROM {few} {operation} SELECT * FROM {many}")
@@ -42,4 +42,5 @@ def large(columns, file):
 
 
 FILES = ({"_and_".join(columns): functools.partial(small, columns) for columns in COLUMNS} |
-         {f"large_{'_and_'.join(columns)}": functools.partial(large, columns) for columns in (["integer"], ["text"], ["number", "integer"])})
+         # All combinations for whole numbers. Those of the others are slow with little memory, and the ways through the engine are the same.
+         {f"large_{'_and_'.join(columns)}": functools.partial(large, columns, count) for columns, count in ((["integer"], 20), (["text"], 5), (["number", "integer"], 5))})

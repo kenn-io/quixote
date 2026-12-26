@@ -1,7 +1,5 @@
 """INTERSECT and EXCEPT between a small and a large table, where one side only has to look for the rows of the other."""
 import collections
-import random
-from decimal import Decimal
 
 import duckdb
 import pyarrow as pa
@@ -9,50 +7,6 @@ import pytest
 
 import quixote as qe
 from runtime_factory import make_runtime
-
-LARGE, SMALL = 30_000, 700
-KINDS = {
-    "integer": (pa.int64(), lambda i: i),
-    "small integer": (pa.int32(), lambda i: i % 9000),
-    "text": (pa.string(), lambda i: f"text {i % 9000}"),
-    "decimal": (pa.decimal128(12, 2), lambda i: Decimal(i % 9000) / 4),
-    "number": (pa.float64(), lambda i: i % 9000 / 8),
-    "flag": (pa.bool_(), lambda i: i % 3 == 0),
-}
-
-
-def table(names, rows, nulls, seed):
-    """Rows of these kinds of columns. Some values are null, and in some rows all of them."""
-    draw = random.Random(seed)
-    values = [draw.randrange(20_000) for _ in range(rows)]
-    empty = [nulls and draw.random() < 0.02 for _ in range(rows)]
-    columns, fields = [], []
-    for n, name in enumerate(names):
-        kind, value = KINDS[name]
-        columns.append(pa.array([None if e or nulls and draw.random() < 0.1 else value(v) for v, e in zip(values, empty)],
-                                kind))
-        fields.append(pa.field(f"c{n}", kind, nullable=bool(nulls)))
-    return pa.table(columns, schema=pa.schema(fields))
-
-
-@pytest.mark.parametrize("nulls", ["", "large", "small", "both"])
-@pytest.mark.parametrize("names", [("integer",), ("text",), ("integer", "small integer"), ("integer", "text", "flag"),
-                                   ("decimal",), ("number", "integer")], ids=" and ".join)
-def test_same_rows_as_duckdb(names, nulls):
-    large = table(names, LARGE, nulls in ("large", "both"), 1)
-    small = table(names, SMALL, nulls in ("small", "both"), 2)
-    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session, duckdb.connect() as duck:
-        for connection in (session, duck):
-            connection.register("large", large)
-            connection.register("small", small)
-        for operation in ("INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL"):
-            for sides in (("large", "small"), ("small", "large")):
-                query = f"SELECT * FROM {sides[0]} {operation} SELECT * FROM {sides[1]}"
-                order = " ORDER BY " + ", ".join(f"{i + 1} NULLS LAST" for i in range(len(names)))
-                expected = duck.execute(query + order).to_arrow_table().to_pylist()
-                assert pa.table(session.sql(query + order).collect()).to_pylist() == expected, query
-                with session.sql(query).stream() as stream:
-                    assert sum(batch.num_rows for batch in stream) == len(expected), query
 
 
 def test_null_equals_null():

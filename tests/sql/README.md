@@ -68,6 +68,19 @@ uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tes
 uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
 ```
 
+## Tests that a program writes
+
+A test for each of twenty types or for two hundred conditions would be a long file of copies. Such tests come from templates in
+`tests/sql_templates`. Python writes the files, with the answers of its own arithmetic or of DuckDB, and `sqltest` runs them like
+the files here. They are not in the repository, and the same seed gives the same files.
+
+```sh
+uv run --no-sync python tests/sql_templates/generate.py build/generated-sql
+build/dev/sqltest --stress build/generated-sql
+```
+
+A test here is an example that a person reads. A template is for combinations.
+
 ## What a file can say
 
 Each file starts with an empty database. A line that begins with `#` is a comment.

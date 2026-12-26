@@ -72,35 +72,6 @@ OF_B = ["b.y > 0", "b.y IS NULL", "b.k IS NULL", "b.y IS NOT NULL", "NOT (b.y IS
         "CAST(t AS INTEGER) > 1", "10 // b.y > 2", "lower(t) LIKE 'q%'", "year(b.d) = 2024", "b.d >= DATE '2024-01-01'",
         # The planner simplifies these until they read no column.
         "(b.y IN (NULL)) IS NULL", "NOT ((b.y NOT IN (NULL)) IS NOT NULL)"]
-OF_BOTH = ["a.x > b.y", "a.x > 1 OR b.y > 1", "a.x > 1 OR b.y IS NULL", "coalesce(a.x, b.y) > 1", "a.k IS NULL AND b.k IS NULL",
-           "a.x IS DISTINCT FROM b.y", "a.x IN (b.y, 1)", "a.x > 0 AND b.y IS NULL", "a.x > 0 AND b.y > 0",
-           "(b.y IN (NULL)) IS NULL AND a.x > 0"]
-OF_C = ["c.z > 0", "c.z IS NULL", "c.k = b.k", "c.k = a.k AND b.y IS NULL", "c.z > b.y OR a.x > 1"]
-OF_KEY = ["k = 2", "k IS NULL", "coalesce(k, 0) < 3", "k = a.k", "k = b.k", "k > a.x", "k > 0 AND b.y > 0"]
-SUBQUERIES = ["a.k IN (SELECT k FROM b WHERE y > 0)", "a.x > (SELECT min(y) FROM b) AND b.y > 0",
-              "a.k NOT IN (SELECT k FROM b WHERE y = 1) AND b.y IS NULL"]
-TWO = OF_A + OF_B + OF_BOTH + SUBQUERIES + ["false", "NULL"]
-
-
-@pytest.mark.parametrize("kind", ["LEFT", "RIGHT", "FULL"])
-@pytest.mark.parametrize("tables, conditions", [
-    ("a {} JOIN b ON a.k = b.k", TWO),
-    ("a {} JOIN b ON a.k = b.k AND a.x > 0 AND b.y < 4", TWO),
-    ("a {} JOIN b ON a.k < b.k", TWO),
-    ("a {} JOIN b USING (k)", TWO + OF_KEY),
-    ("a NATURAL {} JOIN b", OF_KEY),
-    ("a {} JOIN b ON a.k = b.k, c", TWO + OF_C),
-    ("a {} JOIN b ON a.k = b.k JOIN c ON c.k = b.k", TWO + OF_C),
-    ("a JOIN c ON a.k = c.k {} JOIN b ON a.k = b.k AND c.z > 0", TWO + OF_C),
-    ("a {} JOIN (b JOIN c ON b.k = c.k) ON a.k = b.k", TWO + OF_C),
-    ("a {} JOIN b ON a.k = b.k LEFT JOIN c ON c.k = b.k", TWO + OF_C),
-    ("a {} JOIN b ON a.k = b.k FULL JOIN c ON c.k = b.k", TWO + OF_C),
-    ("a {} JOIN (b LEFT JOIN c ON c.k = b.k) ON a.k = b.k", TWO + OF_C),
-    ("a {} JOIN b USING (k) LEFT JOIN c USING (k)", OF_KEY + OF_BOTH),
-    ("a {} JOIN b USING (k) RIGHT JOIN c USING (k)", OF_KEY + OF_BOTH),
-])
-def test_same_rows_as_duckdb(session, db, kind, tables, conditions):
-    check(session, db, [f"SELECT * FROM {tables.format(kind)} WHERE {c}" for c in conditions])
 
 
 @pytest.mark.parametrize("kind", ["SEMI", "ANTI"])

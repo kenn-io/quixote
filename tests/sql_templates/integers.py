@@ -1,6 +1,7 @@
 """Operators and casts of whole numbers, against Python's arithmetic. DuckDB would not do: it fails where Quixote goes around at the
 end of a type."""
 import functools
+import math
 
 BITS = {"TINYINT": 8, "SMALLINT": 16, "INTEGER": 32, "BIGINT": 64, "UTINYINT": 8, "USMALLINT": 16, "UINTEGER": 32, "UBIGINT": 64}
 COPIES = 14  # The rows fill several of the blocks that the engine evaluates at once.
@@ -32,6 +33,7 @@ def operators(kind):
         "a + b": lambda a, b: around(a + b), "a - b": lambda a, b: around(a - b), "a * b": lambda a, b: around(a * b),
         "a & b": lambda a, b: a & b, "a | b": lambda a, b: a | b, "xor(a, b)": lambda a, b: a ^ b,
         "a >> b": lambda a, b: a >> b if 0 <= b < bits else 0,
+        "a / b": lambda a, b: float(a) / float(b) if b else math.copysign(math.inf, a) if a else math.nan,
         "a < b": lambda a, b: a < b, "a <= b": lambda a, b: a <= b, "a = b": lambda a, b: a == b, "a <> b": lambda a, b: a != b}
     fails = {
         "a % b": lambda a, b: a - b * quotient(a, b) if b else None, "a // b": lambda a, b: fits(quotient(a, b)) if b else None,
@@ -41,7 +43,9 @@ def operators(kind):
 
 
 def result(expression, kind):
-    return "boolean" if any(word in expression for word in (" < ", " <= ", " = ", " <> ")) else arrow(kind)
+    if any(word in expression for word in (" < ", " <= ", " = ", " <> ")):
+        return "boolean"
+    return "float64" if " / " in expression else arrow(kind)
 
 
 def numbers(file, kind):
