@@ -489,6 +489,8 @@ std::string InProcess(const Body& body, const End& end, int signal) {
   if (!child) {
     dup2(pipes[1], STDOUT_FILENO), dup2(pipes[1], STDERR_FILENO);
     close(pipes[0]), close(pipes[1]);
+    // Whoever runs the tests in the background ignores the interrupt.
+    std::signal(SIGINT, SIG_DFL);
     alarm(40);  // Ends the process if `end` never does. Then this test fails, and nothing is left behind.
     sqltest::NameRunningAtTheEnd();
     body();
