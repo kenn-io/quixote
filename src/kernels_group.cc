@@ -367,7 +367,7 @@ void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colu
 }
 
 // The rows of a batch that start a run, as bits. A search that needs no memory of the query cannot make one fail.
-constexpr size_t kMostRunRows = 32'768, kRunTile = 1024;
+constexpr size_t kMostRunRows = 32'768, kRunTile = 1024, kFewRows = 128;
 using RunStarts = std::array<uint64_t, kMostRunRows / 64>;
 
 // Finds the runs of a batch, if they are long enough to look up only their first rows, and returns how many. Else
@@ -380,12 +380,23 @@ size_t FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   const bool fast_pairs = plan.keys.size() == 2 && work.fast_pairs;
   if (rows < 64 || rows > kMostRunRows || OneInteger(plan) || fast_pairs || groups.Appending() || !work.run_gauge.Look()) return 0;
   alignas(uint64_t) std::array<uint8_t, kRunTile> changed;
+  const auto mark = [&](size_t first, size_t n) {
+    MarkKeyChanges(scratch, plan.keys, input, selection ? begin : begin + first, selection ? count : n,
+                   selection ? Selection(selection->subspan(first, n)) : selection, std::span(changed).first(n));
+  };
+  // Mostly a few rows show that there are no runs. In case of doubt the search decides.
+  if (rows > kFewRows) {
+    mark(0, kFewRows);
+    if (2 * std::ranges::count(std::span(changed).first(kFewRows), uint8_t{1}) > ptrdiff_t{kFewRows}) {
+      work.run_gauge.Miss();
+      return 0;
+    }
+  }
   size_t runs = 0;
   for (size_t first = 0; first < rows; first += kRunTile) {
     const size_t n = std::min(kRunTile, rows - first);
     // The first row of a tile always starts a run.
-    MarkKeyChanges(scratch, plan.keys, input, selection ? begin : begin + first, selection ? count : n,
-                   selection ? Selection(selection->subspan(first, n)) : selection, std::span(changed).first(n));
+    mark(first, n);
     std::fill(changed.begin() + n, changed.end(), uint8_t{0});
     for (size_t w = 0; w * 64 < n; ++w) {
       uint64_t bits = 0;
