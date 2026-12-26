@@ -1743,27 +1743,12 @@ class BuildStore {
 
   size_t row_count() const { return rows_.size(); }
 
-  // How much of the query's memory the build rows keep alive, without what is in the resource of the join. Columns and
-  // batches can share an allocation, and it counts once. 0 if there is no memory to find that out.
-  uint64_t ChargedBytes(const QueryBudget& budget) const try {
-    std::pmr::vector<Buffer::Storage> parts(batches_.get_allocator().resource());
-    const auto add = [&](const auto& self, const Column& column) -> void {
-      for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
-        if (buffer->capacity() && buffer->ChargedTo(budget)) parts.push_back(buffer->storage());
-      if (column.children)
-        for (const auto& child : column.children->columns) self(self, child);
-    };
-    for (const auto& batch : batches_)
-      for (const auto& column : Columns(batch)) add(add, column);
-    for (const auto& column : key_columns_) add(add, column);
-    std::ranges::sort(parts, {}, &Buffer::Storage::origin);
+  // How much memory the query gets back with the build rows, without what is in the resource of the join.
+  uint64_t OwnedBytes(const QueryBudget& budget) const {
     uint64_t bytes = 0;
-    for (size_t i = 0; i < parts.size(); ++i)
-      if (!i || parts[i].origin != parts[i - 1].origin) bytes += parts[i].bytes;
+    for (const auto& batch : batches_) bytes += detail::OwnedBytes(batch, budget);
+    for (const auto& column : key_columns_) bytes += detail::OwnedBytes(column, budget);
     return bytes;
-  } catch (const EngineError& error) {
-    if (error.code() != ErrorCode::ResourceLimit) throw;
-    return 0;
   }
 
   // The bytes of these columns in all build rows.
@@ -3424,7 +3409,7 @@ class JoinState {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
           store_->FinishBuild();
-          output.Hold(resource_, store_->ChargedBytes(*budget_));
+          output.Hold(resource_, store_->OwnedBytes(*budget_));
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
         }
@@ -3950,10 +3935,10 @@ class JoinState {
       announce();
       query.Wake();
     }
+    output.ReleaseBatches();
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
-    output.ReleaseBatches();
     if (!early) announce();
     return InvokeResult::Finished;
   }

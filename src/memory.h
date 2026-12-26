@@ -268,6 +268,8 @@ class Buffer {
     std::size_t bytes = 0;
   };
   Storage storage() const noexcept;
+  // Whether another view keeps the same allocation alive too.
+  bool shared() const noexcept { return owner_.use_count() > 1; }
   bool ChargedTo(const QueryBudget& budget) const noexcept;
   bool ChargedTo(const BudgetResource& resource) const noexcept;  // to the budget of the resource
   Buffer Slice(std::size_t offset, std::size_t length) const;

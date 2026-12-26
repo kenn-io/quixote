@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -126,12 +127,20 @@ struct OutputState {
     holds.store(true, std::memory_order_release);
   }
   void ReleaseBatches() noexcept { held_batches.store(0, std::memory_order_relaxed); }
-  // What that stage and those before it hold in this way right now.
+  // What that stage and those before it hold in this way right now. A plan can have any depth, so this looks at the
+  // nearest 64 stages, and what is further down counts as if it were not held.
   uint64_t Held() const noexcept {
+    std::array<std::shared_ptr<const OutputState>, 64> stages;
+    size_t found = 0;
     uint64_t bytes = 0;
-    if (holds.load(std::memory_order_acquire))
-      bytes = std::min(held_state->live(), held_at_most) + held_batches.load(std::memory_order_relaxed);
-    for (const auto& channel : below) if (const auto input = channel.lock()) bytes += input->Held();
+    const auto add = [&](const OutputState& stage) {
+      if (stage.holds.load(std::memory_order_acquire))
+        bytes += std::min(stage.held_state->live(), stage.held_at_most) + stage.held_batches.load(std::memory_order_relaxed);
+      for (const auto& channel : stage.below)
+        if (found < stages.size()) if (auto input = channel.lock()) stages[found++] = std::move(input);
+    };
+    add(*this);
+    for (size_t i = 0; i < found; ++i) add(*stages[i]);
     return bytes;
   }
   std::mutex mutex;
