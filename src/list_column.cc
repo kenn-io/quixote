@@ -76,30 +76,27 @@ Column PackValues(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
   return result;
 }
 
-// A bitmap that is written bit by bit.
-class ValidityWriter {
+// Writes a bitmap bit by bit. It does not own the bitmap, so that a loop can keep all of this in registers.
+class BitWriter {
  public:
-  ValidityWriter(const std::shared_ptr<QueryBudget>& budget, uint64_t count)
-      : out_(MutableBuffer::Allocate(budget, count / 8 + (count % 8 != 0))), to_(reinterpret_cast<uint8_t*>(out_.data())) {}
-  void Add(bool valid) {
-    nulls_ |= !valid;
-    bits_ |= static_cast<uint32_t>(valid) << filled_;
+  explicit BitWriter(MutableBuffer& bitmap) : to_(reinterpret_cast<uint8_t*>(bitmap.data())) {}
+  void Add(bool bit) {
+    all_ &= bit;
+    bits_ |= static_cast<uint32_t>(bit) << filled_;
     if (++filled_ < 8) return;
     *to_++ = static_cast<uint8_t>(bits_);
     bits_ = filled_ = 0;
   }
-  // Nothing if all are valid.
-  Buffer Finish() && {
-    if (!nulls_) return {};
+  // Returns whether all bits are set.
+  bool End() {
     if (filled_) *to_ = static_cast<uint8_t>(bits_);
-    return std::move(out_).Freeze();
+    return all_;
   }
 
  private:
-  MutableBuffer out_;
   uint8_t* to_;
   uint32_t bits_ = 0, filled_ = 0;
-  bool nulls_ = false;
+  bool all_ = true;
 };
 
 // `count` rows of a source from `begin` on, or as many nulls. At most kRunRows, as in a ColumnRun.
@@ -110,6 +107,17 @@ struct Piece {
 };
 using Pieces = std::pmr::vector<Piece>;
 
+// Adds the rows from `begin` to `end`. This stays out of the loops that find them, and what is rare stays out of this.
+[[gnu::noinline]] void AddLong(Pieces& pieces, uint32_t source, uint64_t begin, uint64_t end) {
+  for (; end - begin > kRunRows; begin += kRunRows) pieces.push_back({begin, source, kRunRows});
+  pieces.push_back({begin, source, static_cast<uint32_t>(end - begin)});
+}
+void AddPiece(Pieces& pieces, uint32_t source, uint64_t begin, uint64_t end) {
+  if (begin == end) return;
+  if (end - begin > kRunRows || pieces.size() == pieces.capacity()) return AddLong(pieces, source, begin, end);
+  pieces.push_back({begin, source, static_cast<uint32_t>(end - begin)});
+}
+
 // Makes one piece of rows that follow each other. The last one stays here until it ends, as a change in the vector for
 // each row costs more than all the rest.
 class PieceWriter {
@@ -117,15 +125,14 @@ class PieceWriter {
   explicit PieceWriter(Pieces& pieces) : pieces_(pieces) {}
   void Add(uint32_t source, uint64_t begin, uint64_t count) {
     if (source != source_ || begin != end_) {
-      End();
+      AddPiece(pieces_, source_, begin_, end_);
       source_ = source, begin_ = end_ = begin;
     }
     end_ += count;
   }
   void AddNulls(uint64_t count) { Add(Piece::kNull, source_ == Piece::kNull ? end_ : 0, count); }
   void End() {
-    for (; end_ - begin_ > kRunRows; begin_ += kRunRows) pieces_.push_back({begin_, source_, kRunRows});
-    if (begin_ != end_) pieces_.push_back({begin_, source_, static_cast<uint32_t>(end_ - begin_)});
+    AddPiece(pieces_, source_, begin_, end_);
     begin_ = end_;
   }
 
@@ -231,12 +238,16 @@ class Packer {
 
   Buffer Validity(const Sources& sources, const Pieces& pieces, uint64_t count) {
     if (std::ranges::none_of(pieces, [&](const Piece& piece) { return piece.source == Piece::kNull || sources[piece.source].values.validity; })) return {};
-    ValidityWriter out(budget_, count);
+    auto out = MutableBuffer::Allocate(budget_, count / 8 + (count % 8 != 0));
+    BitWriter writer(out);
     for (const auto [begin, source, size] : pieces) {
-      const auto* const from = source == Piece::kNull ? nullptr : &sources[source].values;
-      for (uint64_t row = begin; row < begin + size; ++row) out.Add(from && IsValid(*from, row));
+      const auto* const valid = source == Piece::kNull ? nullptr : sources[source].values.validity;
+      const auto first = source == Piece::kNull ? 0 : sources[source].values.offset + begin;
+      if (valid) for (uint64_t i = 0; i < size; ++i) writer.Add(bits::GetBit(valid, first + i));
+      else for (uint64_t i = 0; i < size; ++i) writer.Add(source != Piece::kNull);
     }
-    return std::move(out).Finish();
+    if (writer.End()) return {};
+    return std::move(out).Freeze();
   }
 
   std::optional<Column> Structs(const Type& type, const Sources& sources, Pieces& pieces, uint64_t count) {
@@ -443,7 +454,8 @@ class Packer {
     auto offsets = MutableBuffer::Allocate(budget_, CheckedSize(count + 1, sizeof(Offset)));
     auto* end = reinterpret_cast<Offset*>(offsets.data());
     *end = 0;
-    ValidityWriter validity(budget_, count);
+    auto bitmap = MutableBuffer::Allocate(budget_, count / 8 + (count % 8 != 0));
+    BitWriter validity(bitmap);
     uint64_t total = 0;
     const auto add = [&](bool valid, uint64_t size) {
       validity.Add(valid);
@@ -501,7 +513,7 @@ class Packer {
     out.offset_width = sizeof(Offset);
     out.offsets = std::move(offsets).Freeze();
     out.values = std::move(values).Freeze();
-    out.validity = std::move(validity).Finish();
+    if (!validity.End()) out.validity = std::move(bitmap).Freeze();
     return out;
   }
 
