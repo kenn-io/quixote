@@ -81,7 +81,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/semi_joins.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/semi_joins.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/partition_totals.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -1015,8 +1015,8 @@ if(BUILD_TESTING)
   target_link_libraries(swiss_table_test PRIVATE Quixote::core)
   add_test(NAME swiss_table COMMAND swiss_table_test)
   set_tests_properties(swiss_table PROPERTIES LABELS core TIMEOUT 20)
-  set(quixote_multithreaded_core_tests runtime query sort window_frame unnest parallel scan grouping join)
-  foreach(name executor runtime submission completion_wait query sort window_frame unnest cancellation lifecycle release_function parallel scan grouping distinct_group join sink)
+  set(quixote_multithreaded_core_tests runtime query sort window_frame partition_totals unnest parallel scan grouping join)
+  foreach(name executor runtime submission completion_wait query sort window_frame partition_totals unnest cancellation lifecycle release_function parallel scan grouping distinct_group join sink)
     add_executable(${name}_test tests/native/${name}_test.cc)
     target_include_directories(${name}_test PRIVATE src tests/support)
     target_link_libraries(${name}_test PRIVATE Quixote::core)
