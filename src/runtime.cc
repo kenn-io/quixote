@@ -409,6 +409,7 @@ struct RuntimeState : MemoryObserver {
     constexpr unsigned executor_check_interval = 8;
     constexpr unsigned max_handoffs = 8;
     bool queued = true, went_on = false;
+    unsigned turn = 0;
     for (unsigned handoffs = 0;;) {
       NextCpuTask next;
       {
@@ -424,8 +425,11 @@ struct RuntimeState : MemoryObserver {
           if (!query->IsTerminal()) {
             QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
             auto& context = (*query->contexts_)[index];
-            if (!went_on) slice_began.reset();
-            for (unsigned turn = 0;; ++turn) {
+            if (!went_on) {
+              slice_began.reset();
+              turn = 0;
+            }
+            for (;; ++turn) {
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
               completion.wake_generation = gen;
               {
@@ -455,6 +459,7 @@ struct RuntimeState : MemoryObserver {
                   !executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) break;
               if (!completion.released.empty()) {
                 completion.goes_on = true;
+                ++turn;
                 break;
               }
             }
