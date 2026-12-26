@@ -171,6 +171,16 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
   Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
   no element, `l[i]` is NULL and a slice is empty.
+- `x IN l` is true if the list has the value, as `list_contains(l, x)` and `array_has(l, x)`
+  are, and `list_position(l, x)` says where: from 1, or NULL if it is not there.
+- `x = ANY(l)` and `x < ALL(l)` compare with the elements as with the rows of a subquery, so
+  the result is NULL if a NULL among them could change it. Without elements `ANY` is false and
+  `ALL` is true.
+- `len(l)` and `cardinality(l)` count the elements.
+- `l || m` joins two lists and is NULL if one of them is. `list_concat(l, m, ...)` takes any number, and a
+  NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
+  `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
+  `list_concat(l || NULL)` is NULL and not an empty list.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -448,7 +458,7 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 ### Strings and patterns
 
-- `concat(...)` skips nulls; `a || b` returns null when either side is null.
+- `concat(...)` skips nulls; `a || b` returns null when either side is null. Both join lists too.
 - `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
   Negative positions count from the end and either end can be left out: `s[-3:]`.
   A `BLOB` cannot be sliced.

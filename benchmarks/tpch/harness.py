@@ -8,13 +8,13 @@ JSON shape so `suite.py` and the chart renderer can read every engine alike.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import statistics
+import sys
 import time
 
 import pyarrow as pa
@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 
 from benchmarks import file_reads, first_run as first_runs
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION
+from benchmarks.failures import failure, in_seconds, say_failures, total_ms
 from benchmarks.kept_queries import KeptQueries
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.cpus import Turns
@@ -153,16 +154,6 @@ def limits(runtime, session) -> dict[str, int]:
             "query_memory_limit_bytes": session.query_memory_limit}
 
 
-@contextlib.contextmanager
-def naming_failure(query: str):
-    """Add the query to an engine's error. The suites record the end of what a failed runner says."""
-    try:
-        yield
-    except Exception as exc:
-        exc.add_note(f"Query {query} failed.")
-        raise
-
-
 def time_queries(
     data_dir: Path,
     execute: Callable[[int], pa.Table] | None = None,
@@ -177,7 +168,7 @@ def time_queries(
     rel_tol: float = 1e-5,
     abs_tol: float = 1e-5,
 ) -> list[dict]:
-    """Verify then time each query; raise on the first wrong answer.
+    """Verify then time each query. One that fails or has a wrong answer gets a record with the error, and the next one runs.
 
     `register(tables)` makes tables known to the engine. In a warm session that is all of
     them, before any timer starts. A `first_run` is one query: the clock covers registering
@@ -203,20 +194,28 @@ def time_queries(
             records.append(kept.records[qname])
             continue
         golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
-        with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
-            if not first_run:
-                answer, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
-            elif measure_first:
-                answer, times = measure_first(qid)
-            else:
-                answer, times = first_runs.measure(qname, lambda: register(TPCH_SPECS[qid].tables), lambda: execute(qid))
-            actual = normalize(answer, golden) if normalize else answer
-            cmp = compare_tables(actual, golden, TPCH_SPECS[qid], rel_tol=rel_tol, abs_tol=abs_tol)
-            if not cmp.ok:
-                raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
-            if not first_run:
-                samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
-                times = warm_times(samples_ms)
+        # A machine that is never quiet ends the run. Only a query's own failure is recorded.
+        failed: dict = {}
+        with turns.query(last=qid == selected[-1]) as turn:
+            try:
+                if not first_run:
+                    answer, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
+                elif measure_first:
+                    answer, times = measure_first(qid)
+                else:
+                    answer, times = first_runs.measure(qname, lambda: register(TPCH_SPECS[qid].tables), lambda: execute(qid))
+                actual = normalize(answer, golden) if normalize else answer
+                cmp = compare_tables(actual, golden, TPCH_SPECS[qid], rel_tol=rel_tol, abs_tol=abs_tol)
+                if not cmp.ok:
+                    raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
+                if not first_run:
+                    samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
+                    times = warm_times(samples_ms)
+            except Exception as exc:
+                failed = failure(qname, exc)
+        if failed:
+            records.append({**failed, **({"turn": turn} if turn else {})})
+            continue
         records.append({"query": qname, "status": "pass", "rows": answer.num_rows, **times, **({"turn": turn} if turn else {})})
         kept.add(records[-1])
         print(f"{qname}: median={times['median_ms']:9.1f} ms  rows={answer.num_rows}", flush=True)
@@ -244,17 +243,18 @@ def build_report(
         "runs": runs,
         "settings": settings or {},
         "host": host_info(),
-        "total_median_ms": round(sum(r["median_ms"] for r in records), 3),
-        "summary": {"passed": len(records), "failed": 0, "total": len(records)},
+        "total_median_ms": total_ms(records),
+        "summary": {"passed": sum(r["status"] == "pass" for r in records), "failed": sum(r["status"] != "pass" for r in records), "total": len(records)},
         "queries": records,
     }
 
 
 def write_report(report: dict, out: Path | None) -> None:
+    """Write the report, and then end with an error if a query failed."""
     print(
         f"{report['engine']} {report['version']} SF={report['scale']} "
         f"{report['threads']}t: {report['summary']['passed']}/{report['summary']['total']} "
-        f"passed, total={report['total_median_ms'] / 1000:.2f} s",
+        f"passed, total={in_seconds(report['total_median_ms'])}",
         flush=True,
     )
     if out:
@@ -262,6 +262,8 @@ def write_report(report: dict, out: Path | None) -> None:
         tmp = out.with_suffix(out.suffix + ".tmp")
         tmp.write_text(json.dumps(report, indent=2) + "\n")
         tmp.replace(out)
+    if say_failures(report["queries"]):
+        sys.exit(1)
 
 
 def parse_queries(text: str | None) -> list[int] | None:

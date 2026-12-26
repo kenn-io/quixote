@@ -271,6 +271,150 @@ void CheckPartitionTopK(const std::filesystem::path& directory) {
   }
 }
 
+struct BatchesSource : BatchSource {
+  explicit BatchesSource(std::vector<Batch> input) : batches(std::move(input)) {}
+  const Schema& schema() const override { return batches.front().schema(); }
+  std::optional<Batch> Next() override {
+    std::lock_guard lock(mu);
+    if (next == batches.size()) return {};
+    return batches[next++];
+  }
+  void RequestCancel() noexcept override {}
+  std::mutex mu;
+  std::vector<Batch> batches;
+  size_t next = 0;
+};
+
+// Rows that each start a group wait for the end of the input if the query keeps few groups, also with a spill directory, as
+// long as there is memory for all of them. If it runs short after all, they go to disk with the groups.
+void CheckRowsThatWait(const std::filesystem::path& directory) {
+  const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
+  // Of a batch. There are many batches for each context, so that one of them always gets its second one early. The
+  // partitions start then.
+  constexpr size_t kRows = 100;
+  enum class Path {
+    Wait,
+    FlushInTheMiddle,
+    FlushAtTheEnd,
+    TooMany,           // The host says that they do not fit. So they never wait,
+    Unknown,           // and neither do they if it says nothing.
+    MoreThanExpected,  // The source has more rows than its host said, and more than fit.
+  };
+  const auto check = [&](bool repeats, size_t rows, std::initializer_list<Path> paths) {
+    // Every row starts a group, or those of the second half repeat groups of the first.
+    std::vector<Batch> batches;
+    for (size_t batch = 0; batch < rows / kRows; ++batch) {
+      std::vector<Cell> a(kRows), b(kRows), v(kRows);
+      for (size_t i = 0; i < kRows; ++i) {
+        const size_t row = batch * kRows + i, key = repeats && row >= rows / 2 ? row * 7 % (rows / 2) : row;
+        a[i] = key % 1000 == 999 ? Cell{} : Cell{int64_t(key) * 1'000'003};
+        b[i] = key % 777 == 5 ? Cell{} : Cell{int64_t(key)};
+        v[i] = row % 13 == 0 ? Cell{} : Cell{int64_t(row % 2001) - 1000};
+      }
+      batches.push_back(FixtureBatch(schema, {std::move(a), std::move(b), std::move(v)}));
+    }
+    const auto collect = [&](Session& session, uint32_t contexts, std::optional<uint64_t> estimate) {
+      return session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<BatchesSource>(batches); },
+                                {.estimated_rows = estimate})
+          .GroupBy({Col("a"), Col("b")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m"), Col("b").Sum().Alias("t")})
+          .Sort({{"a", true}}).Limit(50)
+          .Collect({.max_contexts = contexts, .profile = true});
+    };
+    const auto expected = [&] {
+      auto runtime = Runtime::Make({1, 1, 64 << 20});
+      Session session(runtime, 64 << 20);
+      return SortedRows(collect(session, 1, rows));
+    }();
+    CHECK(expected.size() == 50);
+    for (const uint32_t threads : {1, 8}) {
+      for (const auto path : paths) {
+        auto runtime = Runtime::Make({threads, 1, 128 << 20, directory, 64 << 20});
+        // In 128 MiB there is room for a million rows, which is what the engine guesses if nobody knows.
+        Session session(runtime, path == Path::MoreThanExpected ? 3 << 20 : 128 << 20);
+        const auto result = [&] {
+          NumericPartitionTestGuard guard(150, 1, 64, path == Path::FlushInTheMiddle ? 256 << 10 : 0,
+                                          path == Path::FlushAtTheEnd ? 1 : 0);
+          std::optional<uint64_t> estimate = rows;
+          if (path == Path::TooMany) estimate = 100'000'000;
+          if (path == Path::MoreThanExpected) estimate = 1000;
+          if (path == Path::Unknown) estimate.reset();
+          return collect(session, std::max(2u, threads), estimate);
+        }();
+        CHECK(SortedRows(result) == expected);
+        const bool waits = path != Path::TooMany && path != Path::Unknown;
+        CHECK((NumericPartitionHooks().numeric_activations.load() != 0) == !waits);
+        // When memory runs short, eight threads can spill before there are partitions.
+        if (threads == 1 || (path != Path::FlushInTheMiddle && path != Path::MoreThanExpected)) {
+          CHECK(std::ranges::any_of(result.profile()->spans, [](const auto& span) { return span.name == "GroupBy.RadixBuild"; }) ==
+                waits);
+        }
+        const auto stats = runtime->stats();
+        if (waits) CHECK((stats.total_spilled_bytes != 0) == (path != Path::Wait));
+        CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+        CHECK(std::filesystem::is_empty(directory));
+      }
+    }
+  };
+  for (const bool repeats : {false, true})
+    check(repeats, 10'000, {Path::Wait, Path::FlushInTheMiddle, Path::FlushAtTheEnd, Path::TooMany, Path::Unknown});
+  check(false, 50'000, {Path::MoreThanExpected});
+}
+
+// All partitions are grouped before the first one is handed on. So rows can wait with a spill directory only if a
+// partition gives its memory back when the limit has dropped its groups. Here all rows fit, but something stays of each
+// group, and that does not.
+void CheckGroupsThatStay(const std::filesystem::path& directory) {
+  const Schema schema{{{"k", Type::Int64}, {"v", Type::Int64}, {"w", Type::Int16}}};
+  constexpr size_t kBatches = 80, kRows = 500;
+  constexpr int64_t kAll = kBatches * kRows;
+  std::vector<Batch> batches;
+  for (size_t batch = 0; batch < kBatches; ++batch) {
+    std::vector<Cell> k(kRows), v(kRows), w(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto row = int64_t(batch * kRows + i);
+      k[i] = row;
+      v[i] = row * 7919 % kAll;  // Each value from 0 on comes once.
+      w[i] = row % 100;
+    }
+    batches.push_back(FixtureBatch(schema, {std::move(k), std::move(v), std::move(w)}));
+  }
+  std::vector<Cell> largest;
+  for (int64_t i = 1; i <= 10; ++i) largest.push_back(kAll - i);
+  const auto v = Col("v"), w = Col("w");
+  const auto wide = Type::Decimal128(38, 0);
+  const auto check = [&](uint32_t threads, uint64_t limit, auto top) {
+    auto runtime = Runtime::Make({threads, 1, 64 << 20, directory, 64 << 20});
+    Session session(runtime, limit);
+    const auto result = [&] {
+      NumericPartitionTestGuard guard(300, 1, 64);
+      return top(session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<BatchesSource>(batches); },
+                                    {.estimated_rows = kAll}))
+          .Collect({.max_contexts = std::max(2u, threads)});
+    }();
+    CHECK(Values(result, 0) == largest);
+    const auto stats = runtime->stats();
+    CHECK(stats.total_spilled_bytes > 1 << 20);  // The groups, not only a few rows of the sort.
+    CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 && std::filesystem::is_empty(directory));
+  };
+  // All groups tie on the first sort key.
+  check(1, 3450 << 10, [&](const Query& input) {
+    return input.GroupBy({Col("k")}, {CountRows().Alias("n"), v.Sum().Alias("a"), w.Avg().Alias("b"), w.Min().Alias("c"), w.Max().Alias("d")})
+        .Sort({{"n", true}, {"k", true}}).Limit(10);
+  });
+  // The bytes of the keys.
+  check(8, 7100 << 10, [&](const Query& input) {
+    return input.GroupBy({Col("k").Cast(wide).Alias("k"), v.Cast(wide).Alias("l")}, {v.Sum().Alias("s"), w.Sum().Alias("a")})
+        .Sort({{"s", true}}).Limit(10).Select({Col("s")});
+  });
+  // The moments of variances. At this limit they would just fit.
+  check(8, 12000 << 10, [&](const Query& input) {
+    return input.GroupBy({Col("k")}, {v.Sum().Alias("s"), v.VarSamp().Alias("a"), v.VarPop().Alias("b"), v.StddevSamp().Alias("c"),
+                                      v.StddevPop().Alias("d"), w.VarSamp().Alias("e"), w.VarPop().Alias("f"),
+                                      w.StddevSamp().Alias("g"), w.StddevPop().Alias("h")})
+        .Sort({{"s", true}}).Limit(10).Select({Col("s")});
+  });
+}
+
 void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
   struct VectorSource : BatchSource {
@@ -914,6 +1058,8 @@ int main(int argc, char** argv) {
     CheckBufferedReplay(name);
     CheckPartitionTopK(name);
     CheckNumericPartitionDiskTransitions(name);
+    CheckRowsThatWait(name);
+    CheckGroupsThatStay(name);
     CheckPrepareMergeHeadroomSpill(name);
 #endif
     CheckGroupReplay(ledger);
