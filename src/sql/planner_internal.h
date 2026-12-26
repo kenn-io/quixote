@@ -317,6 +317,10 @@ struct PlannerState {
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
   bool outer_read = false;        // the same, for a column that is out of reach
+  // The same, for a subquery that reads an aggregate or a computed group key of this SELECT around it.
+  const SelectAst* grouped_read = nullptr;
+  // Where the SELECTs begin for which that has happened. They are planned with a look into their subqueries at once.
+  std::set<std::pair<size_t, size_t>> read_by_subqueries;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
@@ -495,6 +499,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// The name of an output, before one that repeats it gets another.
+std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& cols);
 // Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
                                              const std::vector<ColumnRef>& cols);
@@ -635,6 +641,10 @@ class CteScope {
 // supported, are reported when they are bound there.
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
+// Whether `ast`, which names something in `cols`, is a field of a struct column there and not a column. As a group key
+// it is a computed one.
+bool NamesField(const std::vector<ColumnRef>& cols, const ExprAst& ast);
+
 // Settles the names in one condition of the ON of a join, before the tables after it are collected.
 // `starts` holds the first leaf of the join, and before it those of the joins around it that have it on
 // their right side. As in DuckDB, a name that no table of the join has belongs to the nearest table
@@ -647,7 +657,10 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 // Fails if an aggregate reads only columns of queries around this one. SQL evaluates it there.
-void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
+void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
+// The same for each aggregate in an expression of a subquery with the tables `own`, once FindOuterReads has settled its
+// names: an outer column has a physical name.
+void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 // Fails if a call cannot work whatever its columns are, because the function is unknown or not
 // supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
@@ -696,6 +709,25 @@ class WithoutTablesBeside {
   PlannerState& st_;
   std::vector<PlannerState::OuterColumns> hidden_;
 };
+
+template <class Visit>
+void ForEachPart(const WindowAst& window, const Visit& visit) {
+  for (const auto& p : window.partition_by) visit(p);
+  for (const auto& o : window.order_by) visit(o.expr);
+  if (const auto& frame = window.frame) {
+    if (frame->start.offset) visit(*frame->start.offset);
+    if (frame->end.offset) visit(*frame->end.offset);
+  }
+}
+
+// Calls `visit` for each expression in `ast` that `ast` evaluates itself. Subqueries are
+// planned on their own, but what IN or ANY compares with one belongs to `ast`.
+template <class Visit>
+void ForEachPart(const ExprAst& ast, const Visit& visit) {
+  for (const auto& arg : ast.args) visit(arg);
+  if (ast.filter) visit(*ast.filter);
+  if (ast.window) ForEachPart(*ast.window, visit);
+}
 
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except
 // for the left side of IN, ANY and ALL.
@@ -781,6 +813,23 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
 // only if they are `ordered`.
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right, const std::vector<OrderAst>& order_by,
                       std::optional<uint64_t> limit, uint64_t offset, const std::vector<std::string>& keys = {}, bool ordered = true);
+// Calls `replace` for the expressions in a subquery that read only the query with the columns `outer` around it, the
+// largest ones first, also in derived tables and set operations but not in subqueries further in. Returns the subquery
+// with what it gives for them, or null if it gives nothing.
+using ReplaceOuter = std::function<std::optional<ExprAst>(const ExprAst&)>;
+std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
+                                            const ReplaceOuter& replace);
+// Calls `f` for each expression in the clauses of a SELECT that a subquery can stand in, apart from its FROM.
+template <class Select, class Orders, class F>
+void ForEachClause(Select& sel, Orders& order_by, const F& f) {
+  for (auto& it : sel.items) f(it.expr);
+  if (sel.where) f(*sel.where);
+  for (auto& e : sel.group_by) f(e);
+  if (sel.having) f(*sel.having);
+  if (sel.qualify) f(*sel.qualify);
+  for (auto& e : sel.distinct_on) f(e);
+  for (auto& o : order_by) f(o.expr);
+}
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
