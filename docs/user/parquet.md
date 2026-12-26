@@ -111,7 +111,10 @@ class StoredObject final : public quixote::RandomAccessFile {
   memory limit for each, and with many queries at once each waits for fewer. A stream that can give
   its first rows early begins with one for each CPU thread and gets to more as you take batches.
   With `max_contexts` you set the number yourself. `ReadAt` can take as long as it needs, and other
-  queries go on meanwhile. `size()` and `name()` must not wait.
+  queries go on meanwhile. But it must not wait for a query of the same runtime. `size()` and
+  `name()` must not wait at all.
+- **Memory.** Write only to `to`, and only until `ReadAt` returns. A request that still runs after
+  that must not write there any more.
 - **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
   error too.
 - **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
