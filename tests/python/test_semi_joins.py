@@ -18,6 +18,9 @@ def session(tmp_path_factory):
         "shops": {"shop": range(20), "town": [i % 4 for i in range(20)]},
         "visits": {"shop": [i * 7 % 20 for i in range(100)], "day": [i % 10 for i in range(100)]},
         "wide": {"shop": [i * 7 % 20 * 1000 for i in range(100)]},
+        # Every id once. As doubles, all of them are the same number.
+        "ids": {"id": [2**60 + i for i in range(100)], "day": [i % 10 for i in range(100)]},
+        "twice": {"id": [2**60 + i // 2 for i in range(200)]},
     }
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as s:
         for name, columns in tables.items():
@@ -34,6 +37,17 @@ def test_a_join_below_distinct_gives_a_row_once_if_keys_repeat(session, source, 
     result = session.sql(f"SELECT DISTINCT visits.day FROM {source}").collect(profile=True)
     assert sorted(pa.table(result)["day"].to_pylist()) == list(range(10))
     assert [op["rows_out"] for op in result.profile.operators if op["name"] == "HashJoin"] == [joined]
+
+
+@pytest.mark.parametrize("source, kind", [
+    ("ids JOIN ids AS other ON ids.id = other.id", "inner"),  # One partner for each, so nothing is gained.
+    ("ids JOIN ids AS other ON ids.id = other.id AND ids.day = other.day", "inner"),
+    ("ids JOIN twice ON ids.id = twice.id", "right_semi"),
+])
+def test_the_range_of_large_ids_is_exact(session, source, kind):
+    result = session.sql(f"SELECT DISTINCT ids.day FROM {source}").collect(profile=True)
+    assert sorted(pa.table(result)["day"].to_pylist()) == list(range(10))
+    assert [op["detail"] for op in result.profile.operators if op["name"] == "HashJoin"] == [kind]
 
 
 def test_a_condition_on_the_repeated_side_still_holds(session):

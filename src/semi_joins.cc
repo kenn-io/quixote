@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "semi_joins.h"
+#include "decimal.h"
 #include "query.h"
 #include "scan_predicate.h"
 #include "stack_guard.h"
@@ -56,13 +57,16 @@ class Rewriter {
     for (const auto key : keys) wanted[key] = true;
     const auto known = input.scan->EstimateScan({}, wanted);
     if (!known) return {};
-    double values = 1;
+    // Exact, because ids can be so large that a double takes hundreds of them for one value.
+    const UInt128 rows = known->total_rows;
+    UInt128 values = 1;
     for (const auto key : keys) {
       const auto& column = known->columns.at(key);
       if (!column.has_total_bounds) return {};
-      values *= static_cast<double>(column.total_max_int) - static_cast<double>(column.total_min_int) + 1;
+      const auto last = static_cast<uint64_t>(column.total_max_int) - static_cast<uint64_t>(column.total_min_int);
+      values = std::min(rows, values * (UInt128{last} + 1));
     }
-    return values < static_cast<double>(known->total_rows);
+    return values < rows;
   }
 
   TreePtr<Input> VisitInput(const TreePtr<Input>& input, bool once) {

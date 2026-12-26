@@ -22,10 +22,11 @@ constexpr Cell null = std::nullopt;
 struct Found {
   Rows rows;                     // sorted
   std::vector<uint64_t> joined;  // How many rows each join gives, sorted.
+  int64_t inner;                 // How many of them are inner joins.
 };
 Found Run(Session& session, const std::string& sql) {
   const auto table = session.Sql(sql).Collect({.profile = true});
-  Found found{Rows(table.num_rows()), {}};
+  Found found{Rows(table.num_rows()), {}, 0};
   for (size_t c = 0; c < table.schema().fields.size(); ++c) {
     const auto values = Values(table, c);
     for (size_t r = 0; r < values.size(); ++r) found.rows[r].push_back(values[r]);
@@ -33,7 +34,10 @@ Found Run(Session& session, const std::string& sql) {
   std::ranges::sort(found.rows);
   const auto profile = *table.profile();
   for (const auto& op : profile.operators)
-    if (op.name == "HashJoin") found.joined.push_back(op.rows_out);
+    if (op.name == "HashJoin") {
+      found.joined.push_back(op.rows_out);
+      found.inner += op.detail == "inner";
+    }
   std::ranges::sort(found.joined);
   return found;
 }
@@ -93,16 +97,17 @@ int main() {
     }
   }
   CHECK(!wrong);
-  // The condition can fail for a pair that comes behind the first partner. So all pairs are still tested.
-  const auto cast = [](const std::string& table) {
-    return "SELECT count(*) FROM orders WHERE o IN (SELECT a.o FROM parts a, " + table +
-        " b WHERE a.o = b.o AND a.w + CAST(b.text AS INTEGER) > 0)";
+  // The condition can fail for a pair that comes behind the first partner. So this join stays an inner one.
+  const auto below_in = [](const std::string& table, const std::string& condition) {
+    return "SELECT count(*) FROM orders WHERE o IN (SELECT a.o FROM parts a, " + table + " b WHERE a.o = b.o AND " + condition + ")";
   };
-  const auto found = Run(session, cast("parts"));
-  CHECK(found.rows == (Rows{{10}}) && found.joined == (std::vector<uint64_t>{10, 160}));
+  const std::string cast = "a.w + CAST(b.text AS INTEGER) > 0";
+  const auto safe = Run(session, below_in("parts", "a.w + b.w >= 0")), inner = Run(session, below_in("parts", cast));
+  CHECK(safe.rows == (Rows{{10}}) && safe.joined == (std::vector<uint64_t>{10, 40}) && !safe.inner);
+  CHECK(inner.rows == (Rows{{10}}) && inner.joined == (std::vector<uint64_t>{10, 160}) && inner.inner == 1);
   bool failed = false;
   try {
-    Run(session, cast("typo"));
+    Run(session, below_in("typo", cast));
   } catch (const EngineError&) {
     failed = true;
   }
