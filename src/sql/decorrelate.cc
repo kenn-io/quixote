@@ -1208,7 +1208,7 @@ void NarrowComparisonLiterals(BoundVal& a, BoundVal& b) {
   else NarrowComparisonLiterals(a, {&b, 1});
 }
 
-// Whether a timestamp is one of `ticks` of its unit, or of those and NULL.
+// Whether a timestamp or a time is one of `ticks` of its unit, or of those and NULL.
 Expr InTicks(const Expr& value, Type type, std::vector<detail::Int128> ticks, bool null) {
   auto list = std::make_shared<detail::InList>();
   std::ranges::sort(ticks);
@@ -1233,15 +1233,16 @@ std::optional<Expr> InTicks(const Expr& value, const Type& type, std::span<const
   return InTicks(value, type, std::move(ticks), null);
 }
 
-// A timestamp compared with constants of other units. Casting the timestamp to the finer
+// A timestamp or a time compared with constants of other units. Casting the value to the finer
 // unit would hide the bounds of its row groups, and fail where that unit does not reach the
 // constant. So this finds the ticks of its own unit that the constant lies between instead.
 class TickComparison {
  public:
-  // Nothing if `value` is no timestamp, if `constants` are not all dates, timestamps, quoted ones or
-  // NULL, or if none of them has another unit.
+  // Nothing if `value` is no timestamp and no time, if `constants` are not all of its kind, dates for a
+  // timestamp, quoted ones or NULL, or if none of them has another unit.
   static std::optional<TickComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants, Position pos) {
-    if (value.type.id() != TypeId::Timestamp || value.is_untyped_null) return {};
+    const bool time = value.type.is_time();
+    if ((!time && value.type.id() != TypeId::Timestamp) || value.is_untyped_null) return {};
     // A quoted constant has the common type of the others.
     auto common = value.type;
     bool converted = false;
@@ -1251,7 +1252,7 @@ class TickComparison {
       const auto op = detail::ExprAccess::Get(c.expr).op;
       if (op != detail::Op::Literal && op != detail::Op::TypedNull) return {};
       if (c.is_untyped_null || IsQuotedStringLiteral(c)) continue;
-      if (!c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
+      if (time ? !c.type.is_time() : !c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
       converted |= op == detail::Op::Literal && c.type != value.type;
       common = CommonSqlType(common, c.type, pos);
     }
@@ -1291,10 +1292,10 @@ class TickComparison {
     // compared, because computing it can fail.
     const bool unknown = symmetric && (!low || !high);
     if (symmetric && !unknown && std::pair(high->first, high->last) < std::pair(low->first, low->last)) std::swap(low, high);
-    if (!unknown && ((low && low->first > kMost) || (high && high->last < kLeast) || (low && high && low->first > high->last)))
+    if (!unknown && ((low && low->first > most_) || (high && high->last < least_) || (low && high && low->first > high->last)))
       return Never();
-    return detail::ExprAccess::Between(value_, low ? Tick(std::clamp(low->first, kLeast, kMost)) : LitNull(type_),
-                                       high ? Tick(std::clamp(high->last, kLeast, kMost)) : LitNull(type_), unknown);
+    return detail::ExprAccess::Between(value_, low ? Tick(std::clamp(low->first, least_, most_)) : LitNull(type_),
+                                       high ? Tick(std::clamp(high->last, least_, most_)) : LitNull(type_), unknown);
   }
 
   // Equal to one of the constants.
@@ -1311,18 +1312,22 @@ class TickComparison {
  private:
   using Wide = __int128;
   static constexpr int64_t kNanos = 1'000'000'000;
-  static constexpr Wide kLeast = std::numeric_limits<int64_t>::min(), kMost = std::numeric_limits<int64_t>::max();
   struct Around { Wide first, last; };  // The first tick from the constant on, and the last one up to it.
 
-  explicit TickComparison(const BoundVal& value) : value_(value.expr), type_(value.type) {}
-  static bool Fits(Wide tick) { return tick >= kLeast && tick <= kMost; }
+  explicit TickComparison(const BoundVal& value) : value_(value.expr), type_(value.type) {
+    if (type_.id() != TypeId::kTime32) return;
+    least_ = std::numeric_limits<int32_t>::min();
+    most_ = std::numeric_limits<int32_t>::max();
+  }
+  bool Fits(Wide tick) const { return tick >= least_ && tick <= most_; }
   Expr Tick(Wide tick) const { return LitTicks(static_cast<int64_t>(tick), type_); }
   // NULL for a NULL, as every comparison.
-  Expr Never() const { return value_.Less(Tick(kLeast)); }
-  Expr Always() const { return value_.GreaterEqual(Tick(kLeast)); }
+  Expr Never() const { return value_.Less(Tick(least_)); }
+  Expr Always() const { return value_.GreaterEqual(Tick(least_)); }
 
   Expr value_;
   Type type_;
+  Wide least_ = std::numeric_limits<int64_t>::min(), most_ = std::numeric_limits<int64_t>::max();  // Of a tick.
   std::vector<std::optional<Around>> ticks_;  // Nothing for NULL.
 };
 
@@ -3346,7 +3351,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       const Type target = *unified;
 
-      if (auto ticks = target.id() == TypeId::Timestamp ? InTicks(probe.expr, target, items) : std::nullopt)
+      if (auto ticks = target.id() == TypeId::Timestamp || target.is_time() ? InTicks(probe.expr, target, items) : std::nullopt)
         return {ast.flag ? ticks->Not() : std::move(*ticks), Type::Boolean, false, nullptr};
       // Prefer fast Expr::IsIn when all items are literals of a supported type.
       bool can_use_isin = IsIsInSupportedType(target);

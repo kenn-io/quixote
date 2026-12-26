@@ -48,6 +48,23 @@ Codec ReadCodec(format::CompressionCodec::type codec) {
   }
 }
 
+// The unit of a TIME, or nothing for another type. Whether a time is in UTC has no place in an Arrow type, as in PyArrow.
+std::optional<TimeUnit> TimeOfDay(const format::SchemaElement& field) {
+  const bool legacy_millis = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIME_MILLIS;
+  const bool legacy_micros = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIME_MICROS;
+  const bool logical = field.__isset.logicalType && field.logicalType.__isset.TIME;
+  if (!logical && !legacy_millis && !legacy_micros) return {};
+  // The annotations of old files have no nanoseconds. If both kinds are there, they must agree.
+  const auto& unit = field.logicalType.TIME.unit.__isset;
+  const bool millis = logical ? unit.MILLIS : legacy_millis, micros = logical ? unit.MICROS : legacy_micros,
+             nanos = logical && unit.NANOS;
+  if (millis + micros + nanos != 1 || (field.__isset.logicalType && !logical) ||
+      (field.__isset.converted_type && !(legacy_millis && millis) && !(legacy_micros && micros)) ||
+      field.type != (millis ? format::Type::INT32 : format::Type::INT64))
+    Unsupported("unsupported Parquet TIME annotation");
+  return millis ? TimeUnit::Milli : micros ? TimeUnit::Micro : TimeUnit::Nano;
+}
+
 Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
   const auto& logical = field.logicalType;
   const auto& set = logical.__isset;
@@ -125,6 +142,10 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
       Invalid("inconsistent Parquet integer annotations or physical type");
     encoding = {uint8_t(type.integer_bits() == 64 ? 8 : 4), false};
     return type;
+  }
+  if (const auto unit = TimeOfDay(field)) {
+    encoding = {uint8_t(*unit == TimeUnit::Milli ? 4 : 8), false};
+    return Type::Time(*unit);
   }
   if (field.type == format::Type::INT32) {
     const bool date = (field.__isset.converted_type && field.converted_type == format::ConvertedType::DATE) ||

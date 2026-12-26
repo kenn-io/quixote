@@ -45,15 +45,17 @@ template <class Key> const SwissTable::AppendImpl kAppend = Input<Key>::Append;
 bool WriteDictionary::Number(std::span<const int64_t> words, bool add, uint32_t* numbers) {
   std::array<uint32_t, kBatch> hashes;
   std::array<uint16_t, kBatch> missing;
+  std::array<uint8_t, kBatch> slots;
   for (size_t i = 0; i < words.size(); ++i) hashes[i] = HashWord(words[i]);
   const int count = static_cast<int>(words.size());
   table_.prefetch_blocks(count, hashes.data());
   const auto unknown = table_.find_one_batch(count, hashes.data(), words.data(), kPresent.data(), words_.data(),
-                                             present_.data(), numbers, missing.data());
+                                             present_.data(), slots.data(), numbers, missing.data());
   if (!unknown) return true;
   if (!add) return false;
   Input<int64_t> input{words, words_};
-  table_.map_new_keys(unknown, missing.data(), hashes.data(), numbers, &temporary_, kCompare<int64_t>, kAppend<int64_t>, &input);
+  table_.map_new_keys(unknown, missing.data(), hashes.data(), slots.data(), numbers, &temporary_, kCompare<int64_t>,
+                      kAppend<int64_t>, &input);
   present_.resize(words_.size(), 1);
   return true;
 }
@@ -73,8 +75,8 @@ bool WriteDictionary::Number(std::span<const std::string_view> texts, bool add, 
   swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &unknown, missing.data());
   if (!unknown) return true;
   if (!add) return false;
-  table_.map_new_keys(unknown, missing.data(), hashes.data(), numbers, &temporary_, kCompare<std::string_view>,
-                      kAppend<std::string_view>, &input);
+  table_.map_new_keys(unknown, missing.data(), hashes.data(), slots.data(), numbers, &temporary_,
+                      kCompare<std::string_view>, kAppend<std::string_view>, &input);
   return true;
 }
 }  // namespace quixote::detail::parquet_write
