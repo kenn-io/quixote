@@ -1581,20 +1581,21 @@ void ColumnsThatAreHandedOnTakeOneThread() {
   const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
   Session session(runtime, 32 << 20);
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  // No query runs here, and only the number of rows matters. So the columns have one row, and the batches say more.
   constexpr size_t rows = 10 * detail::kRowsPerContext;
-  const std::vector<int64_t> ones(rows, 1);
-  const Column numbers{Buffer::Copy(budget, std::as_bytes(std::span(ones)))};
-  const auto texts = MakeStrings(budget, rows, 4, [](size_t) { return StringValue{"a"}; });
+  const int64_t one = 1;
+  const Column numbers{Buffer::Copy(budget, std::as_bytes(std::span(&one, 1)))};
+  const auto texts = MakeStrings(budget, 1, 4, [](size_t) { return StringValue{"a"}; });
   const auto pair = [&](bool nullable) {
     const auto type = Type::Struct({{"n", Type::Int64, nullable, {}}});
     Column column;
-    column.children = NestedColumns::Make(budget, type, rows, [&](size_t) { return numbers; });
+    column.children = NestedColumns::Make(budget, type, 1, [&](size_t) { return numbers; });
     return std::pair{type, column};
   };
   const auto [loose, loose_pairs] = pair(true);
   const auto [strict, strict_pairs] = pair(false);
   const Schema schema{{{"n", Type::Int64, false, {}}, {"t", Type::Utf8, true, {}}, {"p", loose, true, {}}, {"q", strict, true, {}}}, {}};
-  const auto batch = MakeBatch(budget, schema, rows, std::vector{numbers, texts, loose_pairs, strict_pairs});
+  const auto batch = MakeUncheckedBatch(budget, schema, rows, std::vector{numbers, texts, loose_pairs, strict_pairs});
   const auto table = Table::FromBatches(schema, {batch});
   const auto threads = [&](const Query& query, bool collect = true) {
     return detail::InputContexts(detail::QueryAccess::Data(query), {}, collect);
@@ -1614,7 +1615,7 @@ void ColumnsThatAreHandedOnTakeOneThread() {
   // The offsets of a stream are still to be checked, also in a column that the query leaves out.
   const auto stream = [&](size_t columns) {
     const Schema first{{schema.fields.begin(), schema.fields.begin() + ptrdiff_t(columns)}, {}};
-    return session.FromSource(std::make_shared<WaitingSource>(MakeBatch(budget, first, rows, Columns(batch).first(columns))));
+    return session.FromSource(std::make_shared<WaitingSource>(MakeUncheckedBatch(budget, first, rows, Columns(batch).first(columns))));
   };
   CHECK(threads(stream(1)) == 1 && threads(stream(1), false) == 2 && threads(stream(1).Filter(some)) == 8);
   CHECK(threads(stream(2)) == 8 && threads(stream(2).Select({Col("n")})) == 8 && threads(stream(3)) == 8);
