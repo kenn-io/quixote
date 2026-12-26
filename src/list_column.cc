@@ -76,11 +76,31 @@ Column PackValues(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
   return result;
 }
 
-StringValue TextAt(const Vector& from, uint64_t at, StopCheck& stop) {
-  const auto value = IsValid(from, at) ? ReadString(from, at) : std::nullopt;
-  stop.Add(value ? value->size() : 0);
-  return value;
-}
+// A bitmap that is written bit by bit.
+class ValidityWriter {
+ public:
+  ValidityWriter(const std::shared_ptr<QueryBudget>& budget, uint64_t count)
+      : out_(MutableBuffer::Allocate(budget, count / 8 + (count % 8 != 0))), to_(reinterpret_cast<uint8_t*>(out_.data())) {}
+  void Add(bool valid) {
+    nulls_ |= !valid;
+    bits_ |= static_cast<uint32_t>(valid) << filled_;
+    if (++filled_ < 8) return;
+    *to_++ = static_cast<uint8_t>(bits_);
+    bits_ = filled_ = 0;
+  }
+  // Nothing if all are valid.
+  Buffer Finish() && {
+    if (!nulls_) return {};
+    if (filled_) *to_ = static_cast<uint8_t>(bits_);
+    return std::move(out_).Freeze();
+  }
+
+ private:
+  MutableBuffer out_;
+  uint8_t* to_;
+  uint32_t bits_ = 0, filled_ = 0;
+  bool nulls_ = false;
+};
 
 // `count` rows of a source from `begin` on, or as many nulls. At most kRunRows, as in a ColumnRun.
 struct Piece {
@@ -104,8 +124,9 @@ class PieceWriter {
   }
   void AddNulls(uint64_t count) { Add(Piece::kNull, source_ == Piece::kNull ? end_ : 0, count); }
   void End() {
-    for (; begin_ != end_; begin_ += pieces_.back().count)
-      pieces_.push_back({begin_, source_, static_cast<uint32_t>(std::min(end_ - begin_, kRunRows))});
+    for (; end_ - begin_ > kRunRows; begin_ += kRunRows) pieces_.push_back({begin_, source_, kRunRows});
+    if (begin_ != end_) pieces_.push_back({begin_, source_, static_cast<uint32_t>(end_ - begin_)});
+    begin_ = end_;
   }
 
  private:
@@ -210,20 +231,12 @@ class Packer {
 
   Buffer Validity(const Sources& sources, const Pieces& pieces, uint64_t count) {
     if (std::ranges::none_of(pieces, [&](const Piece& piece) { return piece.source == Piece::kNull || sources[piece.source].values.validity; })) return {};
-    auto out = MutableBuffer::Allocate(budget_, (count + 7) / 8);
-    auto* bits = reinterpret_cast<uint8_t*>(out.data());
-    std::memset(bits, 0, out.size());
-    uint64_t to = 0;
-    bool nulls = false;
-    for (const auto& piece : pieces) {
-      for (uint64_t i = 0; i < piece.count; ++i, ++to) {
-        const bool valid = piece.source != Piece::kNull && IsValid(sources[piece.source].values, piece.begin + i);
-        nulls |= !valid;
-        bits[to / 8] |= static_cast<uint8_t>(valid << (to % 8));
-      }
+    ValidityWriter out(budget_, count);
+    for (const auto [begin, source, size] : pieces) {
+      const auto* const from = source == Piece::kNull ? nullptr : &sources[source].values;
+      for (uint64_t row = begin; row < begin + size; ++row) out.Add(from && IsValid(*from, row));
     }
-    if (!nulls) return {};
-    return std::move(out).Freeze();
+    return std::move(out).Finish();
   }
 
   std::optional<Column> Structs(const Type& type, const Sources& sources, Pieces& pieces, uint64_t count) {
@@ -393,16 +406,12 @@ class Packer {
   Column Across(const Type& type, std::span<const Vector> from, const Pieces& rows, uint64_t count) {
     const auto width = from.size();
     if (type.has_byte_offsets()) {
-      const Piece* piece = nullptr;
-      uint64_t row = 0, column = 0;
-      return MakeStrings(budget_, count * width, type.offset_width(), [&](size_t i) {
-        if (!i) piece = rows.data(), row = column = 0;
-        const auto value = TextAt(from[column], piece->begin + row, stop_);
-        if (++column == width) {
-          column = 0;
-          if (++row == piece->count) ++piece, row = 0;
-        }
-        return value;
+      Sources sources(&resource_);
+      for (const auto& vector : from) sources.emplace_back(vector);
+      return PackTexts(type, count * width, [&](const auto& copy) {
+        for (const auto [begin, source, size] : rows)
+          for (uint64_t row = begin; row < begin + size; ++row)
+            for (const auto& one : sources) copy(&one, row, 1);
       });
     }
     const bool nullable = std::ranges::any_of(from, [](const Vector& vector) { return vector.validity != nullptr; });
@@ -419,21 +428,81 @@ class Packer {
   }
 
   Column Texts(const Type& type, const Sources& sources, const Pieces& pieces, uint64_t count) {
-    // The places come in order, twice.
-    size_t piece = 0;
-    uint64_t row = 0, end = 0;
-    const Vector* from = nullptr;
-    const auto enter = [&](size_t i) {
-      piece = i;
-      row = pieces[i].begin, end = row + pieces[i].count;
-      from = pieces[i].source == Piece::kNull ? nullptr : &sources[pieces[i].source].values;
-    };
-    return MakeStrings(budget_, count, type.offset_width(), [&](size_t i) {
-      if (!i) enter(0);
-      else if (row == end) enter(piece + 1);
-      const auto at = row++;
-      return from ? TextAt(*from, at, stop_) : StringValue();
+    return PackTexts(type, count, [&](const auto& copy) {
+      for (const auto [begin, source, size] : pieces) copy(source == Piece::kNull ? nullptr : &sources[source], begin, size);
     });
+  }
+
+  // `visit(copy)` calls copy(source, begin, size) for all pieces in their order, and without a source for nulls.
+  template <class Visit>
+  Column PackTexts(const Type& type, uint64_t count, const Visit& visit) {
+    return type.offset_width() == 8 ? PackTextsWithOffsets<int64_t>(count, visit) : PackTextsWithOffsets<int32_t>(count, visit);
+  }
+  template <class Offset, class Visit>
+  Column PackTextsWithOffsets(uint64_t count, const Visit& visit) {
+    auto offsets = MutableBuffer::Allocate(budget_, CheckedSize(count + 1, sizeof(Offset)));
+    auto* end = reinterpret_cast<Offset*>(offsets.data());
+    *end = 0;
+    ValidityWriter validity(budget_, count);
+    uint64_t total = 0;
+    const auto add = [&](bool valid, uint64_t size) {
+      validity.Add(valid);
+      total += size;
+      if (total > static_cast<uint64_t>(std::numeric_limits<Offset>::max()))
+        throw EngineError(ErrorCode::ResourceLimit, sizeof(Offset) == 4 ? "byte data exceeds 32-bit offsets" : "byte data exceeds 64-bit offsets");
+      *++end = static_cast<Offset>(total);
+    };
+    // A computed text, or nothing for a null.
+    const auto text = [](const Vector& values, uint64_t row) { return IsValid(values, row) ? ReadString(values, row) : std::nullopt; };
+    visit([&](const Source* source, uint64_t begin, uint64_t size) {
+      stop_.Add(size * sizeof(int64_t));
+      if (!source) {
+        for (uint64_t i = 0; i < size; ++i) add(false, 0);
+      } else if (source->column && !source->HasOwnNulls()) {
+        const auto& column = *source->column;
+        const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+        begin += source->values.offset;
+        auto last = StringOffset(column, begin);
+        for (uint64_t i = 0; i < size; ++i) {
+          const auto first = std::exchange(last, StringOffset(column, begin + i + 1));
+          const bool holds = !valid || bits::GetBit(valid, begin + i);
+          add(holds, holds ? static_cast<uint64_t>(last - first) : 0);
+        }
+      } else {
+        for (uint64_t row = begin; row < begin + size; ++row) {
+          const auto value = text(source->values, row);
+          add(value.has_value(), value ? value->size() : 0);
+        }
+      }
+    });
+    auto values = MutableBuffer::Allocate(budget_, total);
+    auto* to = values.data();
+    const auto copy = [&](const void* bytes, uint64_t size) {
+      stop_.Add(size);
+      if (size) std::memcpy(to, bytes, size);
+      to += size;
+    };
+    visit([&](const Source* source, uint64_t begin, uint64_t size) {
+      if (!source) return;
+      if (source->column && !source->HasOwnNulls()) {
+        const auto& column = *source->column;
+        const auto* bytes = column.values.data();
+        const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+        begin += source->values.offset;
+        if (!valid) return copy(bytes + StringOffset(column, begin), static_cast<uint64_t>(StringOffset(column, begin + size) - StringOffset(column, begin)));
+        for (uint64_t row = begin; row < begin + size; ++row)
+          if (bits::GetBit(valid, row)) copy(bytes + StringOffset(column, row), static_cast<uint64_t>(StringOffset(column, row + 1) - StringOffset(column, row)));
+      } else {
+        for (uint64_t row = begin; row < begin + size; ++row)
+          if (const auto value = text(source->values, row)) copy(value->data(), value->size());
+      }
+    });
+    Column out;
+    out.offset_width = sizeof(Offset);
+    out.offsets = std::move(offsets).Freeze();
+    out.values = std::move(values).Freeze();
+    out.validity = std::move(validity).Finish();
+    return out;
   }
 
   Column Values(const Type& type, const Sources& sources, const Pieces& pieces, uint64_t count) {

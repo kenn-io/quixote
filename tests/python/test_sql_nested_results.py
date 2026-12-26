@@ -125,6 +125,22 @@ def test_many_vectors(rows):
     assert structs == [[{"n": None if v is None else v[j], "w": f"t{i % 9}"} for j in range(width)] for i, v in enumerate(add)]
 
 
+@pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])
+def test_bytes_under_nulls(rows, kind):
+    full = pa.array([f"text {i}" for i in range(ROWS)], kind)
+    every_third = pa.array([i % 3 != 0 for i in range(ROWS)])
+    # The NULLs still have their bytes.
+    texts = pa.Array.from_buffers(kind, ROWS, [every_third.buffers()[1], *full.buffers()[1:]])
+    lists = pa.ListArray.from_arrays(pa.array(range(0, ROWS + 1, 2), pa.int32()), texts)
+    data = pa.table({"id": range(ROWS // 2), "w": texts.slice(0, ROWS // 2), "l": lists}).slice(5)
+    w = [f"text {i}" if i % 3 else None for i in range(ROWS)]
+    pairs = [w[2 * i : 2 * i + 2] for i in range(ROWS // 2)]
+    kept = range(5, ROWS // 2)
+    assert rows("{'w': w, 'l': l}", data) == [{"w": w[i], "l": pairs[i]} for i in kept]
+    assert rows("[w, w || '', 'x']", data) == [[w[i], w[i], "x"] for i in kept]
+    assert rows("[l, [w], l[2:]]", data) == [[pairs[i], [w[i]], pairs[i][1:]] for i in kept]
+
+
 def test_no_rows(rows):
     t = Table("int64")
     for expression in ("{'x': a, 'y': l}", "[[a], l]", "[s]", "sl[2:]", "coalesce(l, [a])"):
