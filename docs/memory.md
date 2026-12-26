@@ -49,8 +49,8 @@ descriptors must never share the same resource.
 - `active_reserved_bytes`: capacity reserved for active executions.
 - `working_live_bytes`: requested payload and PMR storage bytes still charged to
   those executions, including undelivered batches.
-  Its peak is exact with one query. With several, it can be up to 4 MiB too high
-  for each.
+  Its peak is exact with one query. With several, it adds up what each has used
+  at most lately, which is not always at the same moment.
 - `held_bytes`: full engine allocation bytes handed to consumers.
 - `imported_logical_bytes`: declared imported buffer lengths, counted once per
   imported owner across its slices. Separate imports can describe overlapping
@@ -68,9 +68,10 @@ descriptors must never share the same resource.
 
 All threads of a query share one number for its memory, `BudgetState::remaining`,
 because with many threads they wait for its cache line at every allocation. What
-is in use follows from it. The runtime hears only of larger changes, and of more
-memory always before it is used. So kept pages make room in time, for each query
-at most 4 MiB more than it needs.
+is in use follows from it. The other queries only see what a query announces.
+That is never less than it uses, except while it is announced, and at most about
+twice as much, so it changes rarely. Kept pages make room for the exact memory of
+a thread's own query and for what the others have announced.
 
 The runtime also reports logical scheduler metadata, with exclusions defined in
 `runtime.md`. Held-storage release notifies a weak admission observer only after

@@ -200,7 +200,7 @@ void ManyThreadsNearTheLimit() {
   CHECK(refused > 0 && wrong == 0 && granted == kKept);
   CHECK(state->Used() == kKept && state->Available() == state->reservation - kKept);
   CHECK(ledger->stats().working_live_bytes == kKept && ledger->stats().peak_working_bytes <= ledger->stats().peak_reserved_bytes);
-  CHECK(ledger->working_announced >= kKept && ledger->working_announced <= kKept + BudgetState::kMostSlack);
+  CHECK(ledger->working_announced >= kKept && ledger->working_announced <= 3 * kKept);
   budget->Close();
   CHECK(ledger->working_announced == kKept && ledger->queries == 1);
   state->ReleaseWorking(kKept);
@@ -218,7 +218,7 @@ void AnnouncementsKeepUpWithClaims() {
   std::atomic<int> wrong{0};
   std::barrier step(kClaims + 1, [&]() noexcept {
     const auto used = state->Used(), announced = ledger->working_announced.load();
-    if (announced < used || announced > used + BudgetState::kMostSlack || announced != state->announced) ++wrong;
+    if (announced < used || announced > 3 * used + (128 << 10) || announced != state->announced) ++wrong;
   });
   std::vector<std::thread> workers;
   for (int t = 0; t <= kClaims; ++t) workers.emplace_back([&, t] {

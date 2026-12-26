@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -46,7 +47,7 @@ struct MemoryLedger {
   std::unique_ptr<PageHeap> pages;
   // Whoever has added to used or held memory calls this before the memory is used, so that kept
   // pages go back first, and whoever has freed a block of the heap calls it after that.
-  // `working` is `working_announced` after the change.
+  // `working` is what its own query uses after the change, and what the others have announced.
   void MakeRoom(uint64_t working) const noexcept {
     if (pages) pages->MakeRoom(working + held.load(std::memory_order_seq_cst));
   }
@@ -80,11 +81,12 @@ struct MemoryLedger {
   void NotifyRelease() noexcept;
   alignas(64) mutable std::mutex mutex;
   MemoryStats counters;
-  // The working memory of all queries, or a little more: see BudgetState::announced. stats() adds up what they really use.
+  // What all queries have announced, at least their working memory: see BudgetState::announced. stats() adds up what they
+  // really use.
   alignas(64) std::atomic<uint64_t> working_announced{0};
   std::atomic<uint32_t> queries{0};
-  // Exact with one query. With several, it is the most that they have announced together, which can be up to
-  // BudgetState::kMostSlack too high for each.
+  // Exact with one query. With several, it is the most that they have announced together: what each has used at most
+  // lately, and not always at the same moment.
   alignas(64) std::atomic<uint64_t> peak_working{0};
   alignas(64) std::atomic<uint64_t> metadata_logical{0};
   // Changes under the mutex.
@@ -126,13 +128,13 @@ struct BudgetState {
   void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
   // After this, nobody calls it any more.
   void RemoveSpare(void* owner) noexcept;
-  // Returns what all queries have announced after this, or nothing if an optional request does not fit.
+  // Returns the working memory of all queries for MakeRoom, or nothing if an optional request does not fit.
   virtual std::optional<uint64_t> Reserve(uint64_t bytes, bool optional = false);
   std::optional<uint64_t> Claim(uint64_t bytes, bool optional, uint64_t& usage);
   uint64_t Available() noexcept;
   // The working memory of the query. While a claim fails, it can read too high for an instant, but never too low.
   uint64_t Used() const noexcept;
-  // Returns what all queries have announced after this.
+  // Returns the same without these bytes.
   uint64_t ReleaseWorking(uint64_t bytes) noexcept;
   BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
   std::shared_ptr<MemoryLedger> ledger;
@@ -144,8 +146,7 @@ struct BudgetState {
   alignas(64) std::atomic<uint64_t> remaining;
   // Claims between their subtraction and its result. The others wait at `settling`.
   std::atomic<uint32_t> claiming{0};
-  // What the ledger counts for this query. Never less than it uses, so that kept pages have made room before the memory
-  // is used, and at most slack_ more. Nothing any more when the query is closed and has given all back.
+  // What the other queries take this one for when they make room for their memory. See AnnouncedFits.
   std::atomic<uint64_t> announced{0};
   // Threads mostly read these.
   alignas(64) std::atomic<bool> settling{false};
@@ -164,16 +165,18 @@ struct BudgetState {
     BudgetState& state_;
   };
   MetadataCharge metadata;
-  static constexpr uint64_t kMostSlack = 4 << 20;
 
  private:
+  // How much more than it uses a query announces at once. Small queries take small steps.
+  static uint64_t Step(uint64_t used) noexcept { return std::clamp<uint64_t>(used / 8, 64 << 10, 16 << 20); }
+  static constexpr uint64_t kSpareSteps = 2;
+  bool AnnouncedFits() const noexcept;
   void Announce() noexcept;
-  // `announced` changes only under this one. That is rare: see slack_.
-  std::mutex announce_mutex_;
-  bool registered_ = true;
+  uint64_t Working(uint64_t used) const noexcept;
+  std::atomic<bool> announcing_{false};  // Whoever sets it may change `announced`.
+  std::atomic<bool> registered_{true};
   std::atomic<uint32_t> grant_changes_{0};  // Odd while `remaining` and `reservation` do not fit together.
   friend class QueryBudget;
-  const uint64_t slack_;
   struct Spare {
     void* owner;
     void (*give_back)(void* owner) noexcept;
