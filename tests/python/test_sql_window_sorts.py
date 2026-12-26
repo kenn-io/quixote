@@ -62,8 +62,7 @@ def test_window_functions_share_a_sort(columns, sorts, threads):
     # A sum whose last digits depend on the order stays by itself.
     ("sum(v) OVER (ORDER BY id) AS a, sum(d) OVER () AS b", 2),
     ("sum(v) OVER () AS a, count(*) OVER () AS b", 1),
-    # The sum needs one thread. The count does not, but a window of its own would cost a second sort. It only gets one
-    # together with a function that has its own window in any case.
+    # The sum needs one thread. The count does not, but a window of its own would cost a second sort.
     ("count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, "
      "sum(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS b", 1),
     ("count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, "
@@ -77,6 +76,19 @@ def test_totals_of_all_rows_need_no_window_of_their_own(columns, windows, thread
         result = session.sql(query, tables={"t": ROWS}).collect(profile=True)
         assert result.to_arrow().sort_by("id").to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
         assert [operator["name"] for operator in result.profile.operators].count("Window") == windows
+
+
+def test_a_second_sort_takes_few_results_along():
+    # row_number() has a window of its own beside the sum of d, which needs one thread. The other two would not need one,
+    # but their results would have to go through the second sort. With little memory that means to disk.
+    end = "OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
+    query = f"SELECT id, row_number() OVER (ORDER BY id) AS a, sum(v) {end} AS b, sum(d) {end} AS c, sum(v) OVER () AS e FROM t"
+    with qe.Session(make_runtime(cpu_threads=4)) as session, duckdb.connect() as duck:
+        duck.register("t", ROWS)
+        result = session.sql(query, tables={"t": ROWS}).collect(profile=True)
+        assert result.to_arrow().sort_by("id").to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
+        first, second = [op["detail"].split(", ") for op in result.profile.operators if op["name"] == "Sort"]
+        assert len(second) == len(first) + 1
 
 
 def test_sums_to_the_end_fit_although_the_rows_before_do_not():
