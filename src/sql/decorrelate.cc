@@ -126,42 +126,6 @@ void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target) {
 
 namespace {
 
-// The text of an expression as it counts when two are compared. Case matters in a string and in the names of the fields
-// of a cast to a nested type.
-std::string ComparedText(const ExprAst& a) {
-  return a.kind == ExprKind::String || a.resolved_type ? a.text : detail::FoldAscii(a.text);
-}
-
-std::string AstSignature(const ExprAst& a) {
-  std::ostringstream out;
-  out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
-      << ComparedText(a) << ":"
-      << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << ":"
-      << a.order_flags << "(";
-  for (const auto& name : a.arg_names) out << name.size() << ":" << name << ",";
-  for (size_t i = 0; i < a.args.size(); ++i) {
-    if (i) out << ",";
-    out << AstSignature(a.args[i]);
-  }
-  if (a.filter) out << "|F:" << AstSignature(*a.filter);
-  if (a.subquery) out << "|Q:" << a.subquery.get();
-  if (a.window) {
-    out << "|W:" << detail::FoldAscii(a.window->ref_name) << ":";
-    for (const auto& p : a.window->partition_by) out << AstSignature(p) << ",";
-    out << ";";
-    for (const auto& o : a.window->order_by) out << AstSignature(o.expr) << o.descending << o.nulls_first << ",";
-    if (const auto& frame = a.window->frame) {
-      out << ";" << int(frame->unit) << int(frame->exclude);
-      for (const auto* bound : {&frame->start, &frame->end}) {
-        out << "," << int(bound->kind);
-        if (bound->offset) out << AstSignature(*bound->offset);
-      }
-    }
-  }
-  out << ")";
-  return out.str();
-}
-
 // Evaluate constant integer argument (e.g. ROUND digits, SPLIT_PART index).
 int64_t RequireConstInt(const ExprAst& ast, std::string_view what) {
   if (ast.kind == ExprKind::Number && !ast.flag) return ParseSqlInt64(ast.text, ast.pos);
@@ -1030,6 +994,26 @@ bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<C
          same_bound(a.frame->start, b.frame->start) && same_bound(a.frame->end, b.frame->end);
 }
 
+namespace {
+// The text of an expression as it counts in a comparison. The text of a string has a case, also after DATE.
+std::string ComparedText(const ExprAst& a) {
+  return a.kind == ExprKind::String || a.kind == ExprKind::Date || a.kind == ExprKind::Timestamp ? a.text : detail::FoldAscii(a.text);
+}
+
+// Each text comes with its length, so that no two that follow each other can be taken for others.
+void WriteText(std::ostream& out, std::string_view text) { out << text.size() << ":" << text; }
+
+void WriteType(std::ostream& out, const Type& type) {
+  if (type.fields().empty()) return WriteText(out, type.ToString());
+  out << static_cast<int>(type.id()) << "<";
+  for (const auto& field : type.fields()) {
+    WriteText(out, field.name);
+    WriteType(out, field.type);
+  }
+  out << ">";
+}
+}  // namespace
+
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
   if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
     if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
@@ -1038,14 +1022,17 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   // in case are different: a struct would take them for the same, a map not.
   if (IsFieldAccess(a) && IsFieldAccess(b))
     return a.args[1].text == b.args[1].text && AstStructurallyEqual(a.args[0], b.args[0], cols);
-  const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
+  // The type decides, and not how it is written: INT is INTEGER, but STRUCT(a INT) is not STRUCT(A INT).
+  if (a.kind == ExprKind::Cast && b.kind == ExprKind::Cast)
+    return a.flag == b.flag && AstStructurallyEqual(a.args[0], b.args[0], cols) && ParseSqlType(a) == ParseSqlType(b);
+  // Quotes do not matter for a name, except that "current_date" is always a column.
+  const bool same_flag = a.kind == ExprKind::Column ? IsCurrentDateOrTimestamp(a) == IsCurrentDateOrTimestamp(b) : a.flag == b.flag;
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
       a.order_flags != b.order_flags || a.arg_names != b.arg_names) {
     return false;
   }
-  if (ComparedText(a) != ComparedText(b)) return false;
-  if (a.kind != ExprKind::String && detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
+  if (ComparedText(a) != ComparedText(b) || detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
   if (static_cast<bool>(a.filter) != static_cast<bool>(b.filter)) return false;
   if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter, cols)) return false;
   // Subqueries are not compared structurally; only the same node is equal.
@@ -1059,6 +1046,40 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
     if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
   }
   return true;
+}
+
+std::string AstSignature(const ExprAst& a) {
+  // As in AstStructurallyEqual.
+  const bool cast = a.kind == ExprKind::Cast;
+  std::ostringstream out;
+  out << static_cast<int>(a.kind) << ":";
+  if (cast) WriteType(out, ParseSqlType(a));
+  else WriteText(out, ComparedText(a));
+  for (const auto& text : {detail::FoldAscii(a.qualifier), a.physical, a.extra, a.order_flags}) WriteText(out, text);
+  out << (a.kind == ExprKind::Column ? IsCurrentDateOrTimestamp(a) : a.flag) << a.flag2 << ":" << a.param_index << "(";
+  for (const auto& name : a.arg_names) WriteText(out, name);
+  for (size_t i = 0; i < (cast ? 1 : a.args.size()); ++i) {
+    if (i) out << ",";
+    out << AstSignature(a.args[i]);
+  }
+  if (a.filter) out << "|F:" << AstSignature(*a.filter);
+  if (a.subquery) out << "|Q:" << a.subquery.get();
+  if (a.window) {
+    out << "|W:";
+    WriteText(out, detail::FoldAscii(a.window->ref_name));
+    for (const auto& p : a.window->partition_by) out << AstSignature(p) << ",";
+    out << ";";
+    for (const auto& o : a.window->order_by) out << AstSignature(o.expr) << o.descending << o.nulls_first << ",";
+    if (const auto& frame = a.window->frame) {
+      out << ";" << int(frame->unit) << int(frame->exclude);
+      for (const auto* bound : {&frame->start, &frame->end}) {
+        out << "," << int(bound->kind);
+        if (bound->offset) out << AstSignature(*bound->offset);
+      }
+    }
+  }
+  out << ")";
+  return out.str();
 }
 
 void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out) {

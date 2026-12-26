@@ -517,6 +517,8 @@ bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
+// Texts that are the same for equal expressions, to find one among many. They tell l[1].a from l[1]['a'].
+std::string AstSignature(const ExprAst& a);
 // Whether two windows have the same PARTITION BY and ORDER BY, and the same frame.
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
