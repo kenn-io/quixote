@@ -812,7 +812,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!filtered_ && plan_->distinct == BoundPlan::Distinct::None) ahead_->end = output_->wanted_rows;
       ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
       // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
-      if (output_->may_stop && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;
+      if ((output_->may_stop & OutputState::kLimit) && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;
       if (!output_->internal_sink && !collect_) {
         // Many batches can be complete when the turn of their row group comes. The caller need not wake
         // the contexts for each of them.
@@ -840,6 +840,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ProfileScope open(output_->scan_op);
       scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
       scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
+      if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       if (input_->scan->ReadsHostFiles()) scan_->SetOwner(*this);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
@@ -5775,13 +5776,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   // and limit and window operations can observe input order. A call keeps it.
   bool ordered = output->ordered_output;
   // A limit stops its input early, unless a step in between needs all rows first.
-  bool stops = output->may_stop;
-  std::vector<bool> stage_order, stage_stops;
+  auto stops = output->may_stop;
+  std::vector<bool> stage_order;
+  std::vector<uint8_t> stage_stops;
   for (const auto& stage : plans) {
     stage_order.push_back(ordered);
     stage_stops.push_back(stops);
-    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty()) stops = false;
-    else if (stage->row_limit) stops = true;
+    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty()) stops = 0;
+    else if (stage->row_limit) stops |= OutputState::kLimit;
     if (stage->aggregate || stage->host_groups) ordered = false;
     if (stage->row_limit || stage->single_row || stage->window || stage->call || !stage->order.empty()) ordered = true;
   }
@@ -5821,7 +5823,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       auto& branch = branches.emplace_back(output->profiler);
       const auto first = stages.size();
       auto child = projection ? Channel(output->profiler) : branch.channel;
-      child->may_stop = stops || quota;
+      child->may_stop = stops | (quota ? OutputState::kLimit : 0);
       AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, spill_enabled);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
@@ -5887,7 +5889,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->ordered_output = ordered;
     joined->may_stop = stops;
     // These need all probe rows before their first result.
-    left->may_stop = stops && join->type != JoinType::RightSemi && join->type != JoinType::RightAnti;
+    left->may_stop = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti ? 0 : stops;
     // Among rows with the same time, the order decides which one an as-of join takes.
     right->ordered_output = ordered || join->asof || KeepsBuildOrder(*join);
     right->accepts_gathered = !right->ordered_output;

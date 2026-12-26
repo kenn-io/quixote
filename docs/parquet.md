@@ -44,11 +44,13 @@ waiting gains nothing. All files of a table share a `RequestTimes`, the mean of 
 about 16 requests waited, without what their threads computed. The footers already count.
 From 1 ms on, the others take part. If the requests get fast, each finishes its row group
 and rests again. They only read and decode for a top 10: each context finds best rows of its
-own first, so `ParallelTopKState` has no more than the usual number. The rows of a stream
-may not all be wanted, so it begins with the usual number, and the number doubles with each
-batch that the caller takes after the first (`WantMore`). A context that rests looks again
-after each wake of the query. It has to be woken when the last row group is taken, because a
-scan ends when all its contexts have.
+own first, so `ParallelTopKState` has no more than the usual number. A caller that takes the
+rows of a stream as they come may not want all of them. So a scan that it can stop early
+(`OutputState::kCaller`) begins with the usual number, and the number doubles with each
+batch that the caller takes after the first (`WantMore`). A scan behind a sort or a
+grouping, or on the build side of a join, has to be read in full for the first row, and does
+not begin small. A context that rests looks again after each wake of the query. It has to be
+woken when the last row group is taken, because a scan ends when all its contexts have.
 
 A footer is read while a query is planned, on the thread that plans it and on waiting
 threads beside it. A scan that is planned without SQL is an `ActiveStatement` for this, or

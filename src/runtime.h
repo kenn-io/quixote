@@ -83,13 +83,10 @@ class QueryState {
   // itself, without StartPublish.
   bool IsLastTask() const noexcept;
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
-  // gains nothing. If the caller may want only the first rows, not even all of them are wanted at first. Comes before the
-  // query starts.
-  void SetExtra(std::size_t usual, bool wants_all) noexcept {
-    usual_contexts_ = std::min(usual, context_count_);
-    wanted_contexts_ = wants_all ? context_count_ : usual_contexts_;
-  }
+  // gains nothing. Comes before the query starts.
+  void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
   std::size_t UsualContexts() const noexcept { return usual_contexts_; }
+  // How many may read for a caller that takes the rows as they come, and may want only the first ones.
   std::size_t WantedContexts() const noexcept { return wanted_contexts_.load(std::memory_order_acquire); }
   // Twice as many as before, because the caller goes on taking rows. Only one thread at a time calls this.
   void WantMore() noexcept;
@@ -190,7 +187,7 @@ struct RuntimeAccess {
   static std::shared_ptr<QueryState> Start(const SessionBinding& binding, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
-      std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX, bool wants_all = true);
+      std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

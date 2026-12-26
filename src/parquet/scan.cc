@@ -650,6 +650,7 @@ class State final : public ScanState {
     return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
   }
   bool HasToRest(const QueryState&, std::size_t) const override;
+  void CallerMayStop() override { caller_may_stop_ = true; }
   // How many contexts may take a row group now.
   size_t Readers(const QueryState&) const;
 #if defined(__APPLE__)
@@ -786,6 +787,7 @@ class State final : public ScanState {
   std::atomic<std::size_t> next_ticket_{0};
   const RequestTimes* times_ = nullptr;  // Of the files of the application.
   std::atomic<size_t> readers_{1};       // As Readers() said when a context last took a row group.
+  bool caller_may_stop_ = false;
   std::atomic<bool> empty_checked_{false};
   std::pmr::vector<uint8_t> checked_{&resource_};  // For each of several files, read and set through atomic_ref.
 #if defined(__APPLE__)
@@ -1809,7 +1811,8 @@ std::optional<State::Range> State::RangeAt(size_t ticket) const {
 }
 
 size_t State::Readers(const QueryState& query) const {
-  return std::min(contexts_.size(), times_->AreLong() ? query.WantedContexts() : query.UsualContexts());
+  if (!times_->AreLong()) return std::min(contexts_.size(), query.UsualContexts());
+  return caller_may_stop_ ? std::min(contexts_.size(), query.WantedContexts()) : contexts_.size();
 }
 
 bool State::HasToRest(const QueryState& query, std::size_t index) const {
@@ -2245,7 +2248,7 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
-  if (IsReading(index)) return {ScanStatus::Waiting, {}, 0};
+  if (IsReading(index) || HasToRest(query, index)) return {ScanStatus::Waiting, {}, 0};
   const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
   auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this

@@ -356,7 +356,10 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   auto execution = std::make_unique<StreamData>();
   execution->runtime = data.binding.runtime;
   execution->output = std::make_shared<OutputState>();
-  if (!collect) execution->schema = data.plan->schema;
+  if (!collect) {
+    execution->schema = data.plan->schema;
+    execution->output->may_stop = OutputState::kCaller;
+  }
   if (options.profile) execution->StartProfile(data.binding);
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
@@ -367,7 +370,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, collect);
+      counts.usual);
   execution->cancel->query = execution->query;
   return execution;
 }
