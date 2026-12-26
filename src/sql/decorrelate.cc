@@ -1807,6 +1807,11 @@ bool HasUntypedParam(const BoundVal& val) {
   return (val.literal_ast && val.literal_ast->kind == ExprKind::Param) || !val.untyped_params.empty();
 }
 
+// For an argument that nothing else gives a type: a column that is a bare NULL has one of its own, INTEGER.
+void KeepColumnType(const PlannerState& st, BoundVal& val) {
+  if (!st.inferred_params && detail::ExprAccess::Get(val.expr).op == detail::Op::Column) val.is_untyped_null = false;
+}
+
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
   RecordParamDefault(st, val, fallback);
   const Type t = (st.inferred_params && st.params.empty() && HasUntypedParam(val)) ? st.placeholder_type : fallback;
@@ -2226,6 +2231,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (ast.args.size() != arity) Fail(ast.pos, fn + " requires " + std::to_string(arity) + " argument" + (arity > 1 ? "s" : ""));
     const auto& value_ast = ast.args[within_group ? 1 : 0];
     auto v = bind_arg(value_ast);
+    KeepColumnType(st, v);
     if (v.is_untyped_null) {
       const bool numeric_agg = quantile || fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
                                fn == "stddev_pop" || fn == "var_samp" || fn == "variance" || fn == "var_pop";
@@ -2579,6 +2585,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     if (ast.flag && numeric_win && fn != "sum" && fn != "avg")
       Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
     auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, numeric_win ? std::nullopt : expected_type);
+    if (numeric_win || !expected_type) KeepColumnType(st, val);
     if (val.is_untyped_null) {
       if (numeric_win) {
         val = CoerceTo(st, std::move(val), Type::Float64, ast.args[0].pos);
@@ -2696,7 +2703,8 @@ BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type>
     }
     return {Col(c.physical), c.type, true, nullptr, c.untyped_params, true};
   }
-  return {Col(c.physical), c.type, false, nullptr};
+  // A column that is a bare NULL takes the type of what it meets, as the NULL itself does.
+  return {Col(c.physical), c.type, c.untyped_null, nullptr};
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
@@ -3787,6 +3795,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
+        KeepColumnType(st, v);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
         if (fn == "abs") return {v.expr.Abs(), v.type, false, nullptr};
         const Type out_t = (v.type.id() == TypeId::Decimal128) ? Type::Decimal128(v.type.precision(), 0) : v.type;
