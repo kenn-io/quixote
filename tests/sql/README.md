@@ -51,8 +51,11 @@ A query has to give the same answer under all of them, and a file needs nothing 
 | Condition | What it does | Runs as |
 |---|---|---|
 | `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and 1,000 times each night |
-| `--little-memory` | Gives each query 256, 64, 32 and 16 KiB. It gives the right answer or says that it needs more memory. | `sql_memory/NAME` in CTest, and 1,000 times each night |
+| `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. | `sql_memory/NAME` in CTest, and 1,000 times each night |
 | Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. | `check_sql_tests.py quixote-parquet` in CI |
+
+`--little-memory` can hang in a build with the thread sanitizer, which does not support a `std::call_once` that throws.
+AddressSanitizer is fine.
 
 If the program crashes, or if you stop a test that hangs, it names all tests that had not ended.
 
