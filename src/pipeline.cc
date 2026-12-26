@@ -1810,7 +1810,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (output_->op && survivors) output_->op->Input(survivors);
-    if (!survivors) return InvokeResult::Ready;
+    if (!survivors) {
+      // Without this, a guess that is far too high would make small batches for as long as no row is left.
+      if (texts_) NoteScanned(scan_work, filter_input, index, local, nullptr);
+      return InvokeResult::Ready;
+    }
     std::optional<Column> row_positions;
     if (plan_->emit_row_position)
       row_positions.emplace(MakePositionColumn(next.ordinal, count, source_rows, hydrated_compacted, selection));
