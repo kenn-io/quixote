@@ -256,7 +256,7 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
   if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type.has_byte_offsets() && !encoding.bytes) return;
   if ((!type.integer_bits() && !type.is_floating() && type.id() != TypeId::Timestamp && type != Type::Date32 &&
-       type.id() != TypeId::Decimal128) ||
+       !type.is_time() && type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
