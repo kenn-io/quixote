@@ -42,6 +42,11 @@ void CheckSchema(const Schema& expected, const Schema& actual) {
   throw EngineError(ErrorCode::Type, message + " in its metadata");
 }
 
+std::optional<Batch> ReadNext(BatchSource& source) {
+  const ApplicationCall call;
+  return source.Next();
+}
+
 class OpenedSource final : public BatchSource {
  public:
   OpenedSource(Schema schema, ScanRequest request, std::shared_ptr<const OpenSource> open,
@@ -58,7 +63,7 @@ class OpenedSource final : public BatchSource {
         Drop(query);
         return {};
       }
-      batch = source_->Next();
+      batch = ReadNext(*source_);
       if (batch) CheckSchema(schema_, batch->schema());
     } catch (...) {
       Drop(query, true);
@@ -121,7 +126,10 @@ class OpenedSource final : public BatchSource {
     auto request = request_;
     if (!AddBounds(request)) return false;
     request.cancel = cancel_.token();
-    auto source = (*open_)(request);
+    auto source = [&] {
+      const ApplicationCall call;
+      return (*open_)(request);
+    }();
     if (!source) throw EngineError(ErrorCode::Invalid, "table source returned no batch source");
     if (!Input::Claim(*source))
       throw EngineError(ErrorCode::Invalid, "table source returned a batch source that is already in use");
@@ -253,9 +261,8 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
 }
 
 std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query) {
-  const ApplicationCall call;
   if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query);
-  return source.Next();
+  return ReadNext(source);
 }
 }  // namespace quixote::detail
 

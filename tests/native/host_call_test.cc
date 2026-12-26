@@ -1113,6 +1113,32 @@ void ACallWaitsForItsOwnMemory() {
   CHECK(Values(session.Sql("SELECT CAST(sum(acme_waits(x)) AS BIGINT) AS n FROM t").Collect()) == Cells{20});
 }
 
+// A source can also keep memory until it is destroyed, which the engine does at the end of the read. That is no call of the
+// application: the query has to know of the end before a release function runs, which can wait for the result.
+void AResultComesBeforeTheMemoryOfItsSource() {
+  struct Keeps final : BatchSource {
+    explicit Keeps(std::function<void()> release)
+        : value(new int64_t(1), [release = std::move(release)](auto* data) { release(); delete data; }),
+          memory(detail::Buffer::Import(std::make_shared<detail::MemoryLedger>(), value, std::as_bytes(std::span(value.get(), 1)))) {
+      value.reset();
+    }
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override { return calls++ < 3 ? std::optional(Row(1)) : std::nullopt; }
+    void RequestCancel() noexcept override {}
+    std::shared_ptr<int64_t> value;
+    const detail::Buffer memory;
+    int calls = 0;
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  Session session(runtime, 32 * MiB);
+  std::latch received{1};
+  auto stream = session.FromSource(kX, [&](const ScanRequest&) { return std::make_shared<Keeps>([&] { received.wait(); }); })
+                    .Select({Col("x").Sum()}).Stream();
+  CHECK(Values(Table::FromBatches(stream.schema(), {*stream.Next()})) == Cells{3});
+  received.count_down();
+  CHECK(!stream.Next());
+}
+
 // A batch does not have the schema that the source had, or the source throws while it holds one. Its release function waits
 // until the source is cancelled.
 void AnErrorIsToldFirst(bool throws) {
@@ -1168,6 +1194,7 @@ int main(int count, char** names) {
       {"throws", [] { AnErrorIsToldFirst(true); }},
       {"reuses", ASourceReusesItsMemory},
       {"waits for itself", ACallWaitsForItsOwnMemory},
+      {"result first", AResultComesBeforeTheMemoryOfItsSource},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
       {"calls end", ACancelEndsTheCalls},
       {"released", AStreamIsReleasedOnce},
