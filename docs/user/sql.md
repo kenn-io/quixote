@@ -94,8 +94,8 @@ SELECT * FROM generate_series(10, 1, -4) AS n;  -- 10, 6, 2
 ```
 
 The column is a `BIGINT` with the name of the function, or of the alias if you give
-one. The arguments must be constants, parameters or expressions of them, such as
-`current_date - 7`, not columns of another table.
+one. The arguments are constants, parameters or expressions of them, such as
+`current_date - 7`.
 
 With dates or timestamps, the step is an interval and the column is a `TIMESTAMP`:
 
@@ -106,6 +106,22 @@ FROM generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) t(d);
 
 A step of months is added to the value before it, as in DuckDB and PostgreSQL. After
 31 January and 29 February comes 29 March.
+
+Both functions also make a list where an expression can stand. The start, the stop and an
+integer step can then be columns:
+
+```sql
+SELECT range(3), generate_series(10, 1, -4);    -- [0, 1, 2], [10, 6, 2]
+SELECT id, unnest(generate_series(first_day, last_day, INTERVAL 1 DAY)) AS day FROM trips;
+```
+
+If an argument is NULL, so is the list. A step of zero gives an empty list, as in DuckDB, while it
+is an error in `FROM`.
+
+In `FROM` the arguments can also be columns of the tables to the left:
+`FROM trips t, generate_series(t.first_day, t.last_day, INTERVAL 1 DAY) AS d(day)`. This and
+`unnest(range(...))` count without a list, so that a long series needs no memory. Only with steps of months
+is there a list for each row.
 
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
@@ -135,8 +151,9 @@ each statement takes effect when it finishes; a later failure does not undo it.
 
 `INSERT`, `UPDATE` and `MERGE` convert each value to its column's type as `CAST` would,
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
-`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
-reports how many rows it added, changed or removed.
+`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Through
+[ADBC](adbc.md) and in C++ (`rows_affected`), each statement reports how many rows
+it added, changed or removed. In Python, `execute()` returns `None` for it.
 
 `EXPLAIN` shows a part of the plan at each place that reads it. A join or set
 operation that would appear more than eight times gets a number, as in
@@ -181,6 +198,10 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
   `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
   `list_concat(l || NULL)` is NULL and not an empty list.
+- `MAP {'a': 1, k: 2}` is a map. Unlike the names in a struct, its keys are expressions, so `k` is a column
+  here. `MAP(keys, values)` makes one of two lists. A key that is NULL or there twice is an error, also
+  `1` beside `1.0`. The entries keep their order, and two maps are equal only if it is the same.
+- `m[k]` is the value of a key, or NULL. `map_keys(m)`, `map_values(m)` and `cardinality(m)` read the whole map.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -364,9 +385,9 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   release as a `VARCHAR`, the same string as Python's `quixote.__version__`.
 - `TRY_CAST(x AS type)` supports the same source/target pairs as `CAST` and
   returns `NULL` wherever Quixote's `CAST` raises a conversion, overflow, or
-  parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
-  looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
-  `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+  parse error, while keeping errors from `x` itself. Text that DuckDB's looser
+  parsers accept and Quixote's `CAST` rejects, such as `'0x10'` or `'1_000'` for
+  an integer, returns `NULL` under `TRY_CAST`.
 - A whole number that needs more than 64 bits is an exact `DECIMAL` with up to 38
   digits. Beside a `UBIGINT` column it is a `UBIGINT` if it fits.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
@@ -529,8 +550,9 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
-- `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases
-  (whereas DuckDB implicitly casts integers and picks the last duplicate alias).
+- `QUALIFY` takes a boolean or a number, which is true unless it is zero, as
+  `WHERE` does. It rejects ambiguous `SELECT` aliases, where DuckDB picks the last
+  of them.
 - Named `WINDOW` definitions follow DuckDB's left-to-right resolution and
   non-override extension rules, and are also visible in `ORDER BY` of the same
   `SELECT` as in PostgreSQL.
@@ -614,8 +636,8 @@ specification under `QUALIFY`.
   not supported inside correlated subqueries.
 
 Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
-`GROUPING(...)` inside `IN (SELECT ...)`; and subqueries in grouping-set keys.
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
+subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -632,7 +654,8 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
 - A subquery can compare its rows with the outer query in any way, not only with
   `=`. It can also use outer columns in its `SELECT` list, in `HAVING`,
   in `ORDER BY` and inside an aggregate, as in
-  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`.
+  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`. A subquery
+  inside another one can read every query around it.
 - For the latest row of each key, write
   `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
   Use `LATERAL` for several columns or rows.
@@ -652,17 +675,17 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   there first if it is in both places.
 
 Not supported yet, each with an error that names the form: reading the outer query
-from `GROUP BY`, `VALUES`, a common table expression, the `ON` of a join in `FROM` or
-a subquery further in. A correlated subquery that is not a plain `EXISTS` on an
-equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
-SETS`.
+from `GROUP BY`, `VALUES`, a common table expression or the `ON` of a join in `FROM`.
+A correlated subquery that is not a plain `EXISTS` on an equality also cannot use
+window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 ### Joins and common table expressions
 
 - `ON` takes any comparison for every kind of join. Without an equality between
   the two tables, a join tests every pair of rows, so its time grows with the
-  product of their row counts. It keeps one of the tables in memory and does not
-  spill. An outer join keeps the one it estimates to be smaller.
+  product of their row counts. Comparisons of numbers, dates and times are much
+  faster there than functions and texts. The join keeps one of the tables in memory
+  and does not spill. An outer join keeps the one it estimates to be smaller.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as

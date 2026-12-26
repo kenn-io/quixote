@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// The SQL table functions range and generate_series.
+// range and generate_series, as tables and as lists.
 #include <algorithm>
 #include <span>
 
@@ -51,13 +51,9 @@ std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, const E
 
 // The number of values, where `with_stop` includes one that is equal to `stop`.
 uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t step, bool with_stop, Position pos) {
-  const auto distance = step > 0 ? detail::Int128{stop} - start : detail::Int128{start} - stop;
-  const auto width = step > 0 ? detail::Int128{step} : -detail::Int128{step};
-  // The last value lies at `distance`, or before it.
-  const auto reach = with_stop ? distance : distance - 1;
-  const auto rows = reach < 0 ? detail::Int128{0} : reach / width + 1;
+  const auto rows = detail::SeriesLength(start, stop, step, with_stop);
   if (rows > INT64_MAX) Fail(pos, fn + " has too many rows");
-  return static_cast<uint64_t>(rows);
+  return rows;
 }
 
 // Whether an argument is INTERVAL ..., which has no value of its own.
@@ -83,29 +79,34 @@ std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& f
   return ReadInterval(text, fn);
 }
 
-// A series of timestamps, in UTC if an end has a time zone.
+detail::CalendarStep ToCalendar(const std::string& fn, const IntervalValue& step, Position pos) {
+  const auto micros = step.days * 86'400'000'000 + step.micros;
+  if ((step.months > 0 || step.days > 0 || step.micros > 0) && (step.months < 0 || step.days < 0 || step.micros < 0))
+    Fail(pos, fn + " does not support an interval that goes both forward and back", ErrorCode::NotImplemented);
+  if (step.months > INT32_MAX || step.months < -INT32_MAX || micros > INT64_MAX || micros < -INT64_MAX)
+    Fail(pos, fn + ": the interval is out of range");
+  return {static_cast<int64_t>(step.months), static_cast<int64_t>(micros)};
+}
+
+// The type of a series of timestamps: in UTC if an end has a time zone.
+Type CalendarType(const BoundVal& start, const BoundVal& stop) {
+  const auto zoned = [](const BoundVal& v) { return v.type.id() == TypeId::Timestamp && !v.type.timezone().empty(); };
+  return zoned(start) || zoned(stop) ? Type::TimestampUtc() : Type::TimestampUs();
+}
+
 std::shared_ptr<detail::ScanPlan> CalendarSeries(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args,
                                                  const std::vector<BoundVal>& types, bool with_stop) {
   if (args.size() != 3) Fail(args[0].pos, fn + " of dates requires a start, a stop and a step such as INTERVAL 1 DAY");
-  const auto zoned = [](const BoundVal& v) { return v.type.id() == TypeId::Timestamp && !v.type.timezone().empty(); };
-  const Type type = zoned(types[0]) || zoned(types[1]) ? Type::TimestampUtc() : Type::TimestampUs();
+  const auto type = CalendarType(types[0], types[1]);
   const auto start = Constant(st, fn, args[0], type);
   const auto stop = Constant(st, fn, args[1], type);
   const auto interval = IntervalStep(st, fn, args[2]);
   if (!start || !stop || !interval) return detail::MakeSeries(fn, type, 0, 1, 0);
 
-  const auto& step = *interval;
-  const auto micros = step.days * 86'400'000'000 + step.micros;
-  const bool up = step.months > 0 || step.days > 0 || step.micros > 0;
-  if (up && (step.months < 0 || step.days < 0 || step.micros < 0))
-    Fail(args[2].pos, fn + " does not support an interval that goes both forward and back", ErrorCode::NotImplemented);
-  if (!step.months && !micros) Fail(args[2].pos, fn + " requires a step other than zero");
-  if (step.months > INT32_MAX || step.months < -INT32_MAX || micros > INT64_MAX || micros < -INT64_MAX)
-    Fail(args[2].pos, fn + ": the interval is out of range");
-  const auto time = static_cast<int64_t>(micros);
-  if (step.months)
-    return detail::MakeCalendarSeries(fn, type, *start, {static_cast<int64_t>(step.months), time}, *stop, with_stop);
-  return detail::MakeSeries(fn, type, *start, time, CountSteps(fn, *start, *stop, time, with_stop, args[0].pos));
+  const auto step = ToCalendar(fn, *interval, args[2].pos);
+  if (!step.months && !step.micros) Fail(args[2].pos, fn + " requires a step other than zero");
+  if (step.months) return detail::MakeCalendarSeries(fn, type, *start, step, *stop, with_stop);
+  return detail::MakeSeries(fn, type, *start, step.micros, CountSteps(fn, *start, *stop, step.micros, with_stop, args[0].pos));
 }
 
 std::shared_ptr<detail::ScanPlan> IntegerSeries(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args,
@@ -122,7 +123,61 @@ std::shared_ptr<detail::ScanPlan> IntegerSeries(PlannerState& st, const std::str
   if (step == 0) Fail(args[2].pos, fn + " requires a step other than zero");
   return detail::MakeSeries(fn, Type::Int64, start, step, CountSteps(fn, start, stop, step, with_stop, args[0].pos));
 }
+
+// A list of timestamps for each row. The step is a constant.
+BoundVal CalendarList(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args, BoundVal start, BoundVal stop,
+                      bool with_stop) {
+  const auto type = CalendarType(start, stop);
+  const auto end = [&](BoundVal value, Position pos) {
+    if (!value.is_untyped_null && !IsQuotedStringLiteral(value) && !IsTemporal(value.type))
+      Fail(pos, fn + " requires dates or timestamps with an INTERVAL, got " + value.type.ToString(), ErrorCode::Type);
+    return CoerceTo(st, std::move(value), type, pos);
+  };
+  const bool has_param = start.has_param || stop.has_param;
+  auto first = end(std::move(start), args[0].pos), last = end(std::move(stop), args[1].pos);
+  if (!IsStandaloneExpr(args[2], true)) Fail(args[2].pos, fn + " requires a constant INTERVAL", ErrorCode::NotImplemented);
+  const auto interval = IntervalStep(st, fn, args[2]);
+  const auto step = interval ? ToCalendar(fn, *interval, args[2].pos) : detail::CalendarStep{};
+  return {detail::ExprAccess::Series(std::move(first.expr), std::move(last.expr), interval ? Lit(step.micros) : LitNull(Type::Int64), step.months, with_stop),
+          Type::List(type), false, nullptr, {}, has_param};
+}
+
+// The list that range(...) or generate_series(...) gives for each row.
+BoundVal SeriesList(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                    std::vector<WindowBinding>* windows) {
+  const bool with_stop = fn == "generate_series";
+  const auto& args = ast.args;
+  if (args.empty() || args.size() > 3) Fail(ast.pos, fn + " requires a stop, or a start, a stop and an optional step");
+  const bool by_interval = args.size() == 3 && IsInterval(args[2]);
+  std::vector<BoundVal> values;
+  for (const auto& arg : std::span(args).first(args.size() - by_interval)) values.push_back(BindExpr(st, arg, cols, group_env, windows));
+  if (by_interval || std::ranges::any_of(values, [](const auto& v) { return !v.is_untyped_null && IsTemporal(v.type); })) {
+    if (args.size() != 3) Fail(ast.pos, fn + " of dates requires a start, a stop and a step such as INTERVAL 1 DAY");
+    return CalendarList(st, fn, args, std::move(values[0]), std::move(values[1]), with_stop);
+  }
+  bool has_param = false;
+  std::vector<Expr> ends;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (!values[i].is_untyped_null && !IsQuotedStringLiteral(values[i]) && !values[i].type.integer_bits())
+      Fail(args[i].pos, fn + " requires integers, got " + values[i].type.ToString(), ErrorCode::Type);
+    has_param |= values[i].has_param;
+    ends.push_back(CoerceTo(st, std::move(values[i]), Type::Int64, args[i].pos).expr);
+  }
+  if (ends.size() == 1) ends.insert(ends.begin(), Lit(int64_t{0}));
+  if (ends.size() == 2) ends.push_back(Lit(int64_t{1}));
+  return {detail::ExprAccess::Series(std::move(ends[0]), std::move(ends[1]), std::move(ends[2]), 0, with_stop), Type::List(Type::Int64), false,
+          nullptr, {}, has_param};
+}
 }  // namespace
+
+std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& name, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                                       GroupEnv* group_env, std::vector<WindowBinding>* windows) {
+  if (name == "range" || name == "generate_series") return SeriesList(st, name, ast, cols, group_env, windows);
+  if (name != "__range" && name != "__generate_series") return std::nullopt;
+  auto list = SeriesList(st, name.substr(2), ast, cols, group_env, windows);
+  list.expr = detail::ExprAccess::WithStrictStep(list.expr);
+  return list;
+}
 
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
   const auto fn = detail::FoldAscii(ref.name);

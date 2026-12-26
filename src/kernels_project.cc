@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "kernels_visit.h"
 #include "list_column.h"
+#include "list_series.h"
 #include "nested.h"
 #include "nested_copy.h"
 #include "nested_key.h"
@@ -290,13 +291,17 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
           }, scratch.query));
       continue;
     }
+    if (expr.op == Op::SeriesParts) {
+      columns.push_back(PackSeriesParts(scratch, budget, expr, input, begin, count, selection));
+      continue;
+    }
     if (expr.type.is_nested() && expr.op != Op::Column) {
       scratch.next = 0;
       auto value = Evaluate(scratch, expr, input, begin, count, selection);
       if (const auto row = FirstError(value, {}, count, selection, false))
         ThrowFailure(scratch, expr, input, begin, count, *row);
-      auto lists = PackLists(budget, expr.type, value, count, selection, scratch.query);
-      columns.push_back(lists ? std::move(*lists) : PackCells(budget, expr.type, rows, [&](size_t i) {
+      auto packed = PackNested(budget, expr.type, value, count, selection, scratch.query);
+      columns.push_back(packed ? std::move(*packed) : PackCells(budget, expr.type, rows, [&](size_t i) {
         return CellAt(expr.type, value, filtered ? (*selection)[i] : i);
       }));
       continue;

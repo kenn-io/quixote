@@ -163,6 +163,7 @@ def test_in_from(session, duck, query):
     "query",
     [
         "SELECT id, (SELECT sum(x) FROM unnest(l) AS u(x)) FROM t",
+        "SELECT id, (SELECT (SELECT count(*) FROM unnest(l))) FROM t",
         "SELECT id, (SELECT count(*) FROM unnest(t.l)) FROM t",
         "SELECT id, (SELECT max(x) FROM unnest(l) AS u(x) WHERE x < n) FROM t",
         "SELECT id, (SELECT sum(x) FROM unnest(l) AS u(x) WHERE x = id) FROM t",
@@ -460,13 +461,12 @@ def test_a_condition_on_the_table_alone_runs_before_it(session):
         ("SELECT unnest()", "takes one list"),
         ("SELECT * FROM unnest([1], [2])", "takes one list"),
         ("SELECT * FROM unnest([1]) AS u(x, y)", "2 names, expected 1"),
-        ("SELECT * FROM range(3) WITH ORDINALITY", "only after unnest"),
+        ("SELECT * FROM read_csv('no.csv') WITH ORDINALITY", "only after unnest"),
         ("SELECT * FROM t RIGHT JOIN unnest(l) AS u ON true", "INNER or LEFT"),
         ("SELECT * FROM t LEFT JOIN (unnest(l) AS u(x) JOIN t v ON v.id = x) ON true", "starts with unnest"),
         ("SELECT * FROM unnest(l) AS u, t", "unknown column: l"),
         ("SELECT (SELECT count(*) FROM unnest(zz)) FROM t", "unknown column: zz"),
         ("SELECT (SELECT count(*) FROM unnest(n)) FROM t", "requires a list, got int32"),
-        ("SELECT (SELECT (SELECT count(*) FROM unnest(l))) FROM t", "more than one query further out"),
         ("SELECT (SELECT sum(x) FROM s2, unnest(CASE WHEN s2.id > 1 THEN t.l END) AS u(x)) FROM t", "the outer query and a table to its left at once"),
         # A list that names a column of both, but reads the inner one, beside another mistake.
         ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s, s2 LEFT JOIN unnest(l) AS a(x) ON x = s.k)", "'s.k' from a table before the comma"),

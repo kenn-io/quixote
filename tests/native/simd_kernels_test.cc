@@ -15,10 +15,12 @@
 #include "parquet/rle_avx2.h"
 #endif
 #endif
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <vector>
 #include "test_platform.h"
 
 using namespace quixote::detail;
@@ -395,6 +397,44 @@ void CheckGroupHashes() {
   }
 }
 
+// Multiples of a number, and keys that differ only in some of their bits, wherever these are. Tables find the place of a
+// key by the first or by the last bits of its hash, so the keys must spread in both.
+void CheckGroupHashSpread() {
+  constexpr size_t kKeys = 4096, kPlaces = 1024;
+  std::vector<int64_t> keys;
+  std::vector<uint32_t> hashes(kKeys);
+  const auto check = [&] {
+    HashGroupKeys(keys.data(), keys.size(), hashes.data());
+    std::array<unsigned, kPlaces> first{}, last{};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      CHECK(hashes[i] == HashNumericGroupKey(keys[i], true));
+      ++first[hashes[i] / (UINT32_MAX / kPlaces + 1)];
+      ++last[hashes[i] % kPlaces];
+    }
+    // At most four keys for each place on average.
+    CHECK(*std::ranges::max_element(first) <= 24 && *std::ranges::max_element(last) <= 24);
+  };
+  keys.resize(kKeys);
+  for (int64_t step = 1; step <= 5000; ++step) {
+    for (size_t i = 0; i < kKeys; ++i) keys[i] = static_cast<int64_t>(i) * step;
+    check();
+  }
+  for (int shift = 0; shift < 64; ++shift) {
+    for (const uint64_t step : {1, 3, 10, 1000}) {
+      if (step > 1 && shift > 40) continue;  // The largest key has 64 bits.
+      for (const uint64_t start : {uint64_t{0}, uint64_t{1}, uint64_t{INT64_MAX}, 0 - uint64_t{1000}}) {
+        keys.resize(shift < 52 ? kKeys : size_t{1} << (64 - shift));
+        for (size_t i = 0; i < keys.size(); ++i) keys[i] = std::bit_cast<int64_t>(start + (i * step << shift));
+        check();
+      }
+    }
+  }
+  // Whole numbers as DOUBLE differ mostly in their first bits too.
+  keys.resize(kKeys);
+  for (size_t i = 0; i < keys.size(); ++i) keys[i] = std::bit_cast<int64_t>(static_cast<double>(i));
+  check();
+}
+
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
 void CheckPackedIndices() {
   GuardPage input, output;
@@ -553,6 +593,7 @@ int main() {
 #endif
   CheckDateParts();
   CheckGroupHashes();
+  CheckGroupHashSpread();
   CheckFilters<int32_t>();
   CheckFilters<int64_t>();
   CheckCompoundMask();

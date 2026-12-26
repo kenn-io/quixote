@@ -33,6 +33,14 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop) {
+  return Make({.op = Op::Series, .value = with_stop, .left = start.node_, .right = stop.node_, .otherwise = step.node_, .length = months});
+}
+Expr detail::ExprAccess::WithStrictStep(const Expr& series) {
+  auto node = Get(series);
+  if (node.op == Op::Series) node.value |= kStrictStep;
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
 Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
   return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
@@ -1161,6 +1169,31 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = left.field.nullable;
     return {result, {"split(" + left.field.name + ", " + separator.field.name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::Series) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto stop = Bind(*node.right, input, false, extract), step = Bind(*node.otherwise, input, false, extract);
+    const auto& type = left.field.type;
+    const bool micros = type == Type::TimestampUs() || type == Type::TimestampUtc();
+    if (stop.field.type != type || step.field.type != Type::Int64 || !(micros || (type == Type::Int64 && !node.length)))
+      throw EngineError(ErrorCode::Type, "a series requires two integers or two timestamps, and a step");
+    result->left = left.expr;
+    result->right = stop.expr;
+    result->otherwise = step.expr;
+    result->value = node.value;
+    result->length = node.length;
+    result->type = Type::List(type);
+    result->nullable = left.field.nullable || stop.field.nullable || step.field.nullable;
+    return {result, {std::string(node.value & 1 ? "generate_series(" : "range(") + left.field.name + ", " + stop.field.name + ", " + step.field.name + ")",
+                     result->type, result->nullable}};
+  }();
+  if (node.op == Op::MapPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto values = Bind(*node.right, input, false, extract);
+    if (!left.field.type.is_list() || !values.field.type.is_list()) throw EngineError(ErrorCode::Type, "a map requires a list of keys and a list of values");
+    result->left = left.expr;
+    result->right = values.expr;
+    result->type = Type::Map(left.field.type.value_field().type, values.field.type.value_field().type);
+    result->nullable = left.field.nullable || values.field.nullable;
+    return {result, {"map(" + left.field.name + ", " + values.field.name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
     result->type = left.field.type;
@@ -2123,10 +2156,11 @@ BoundPlan BindInput(const Schema& schema) {
 }
 
 // Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
-// values here. Making or reading a key is the whole value of a column and goes into no other expression.
+// values here. Making or reading a key, and the parts of a series, are the whole value of a column and go into no other
+// expression.
 static bool NeedsStage(const BoundPlan& input) {
   return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
-         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey; });
+         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey || value->op == Op::SeriesParts; });
 }
 
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
@@ -2266,6 +2300,17 @@ bool CanFailOnAnyRow(const BoundExpr& e) {
   return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
          (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
          std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+}
+
+bool MakesSeries(const BoundExpr& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field); });
+}
+bool MakesSeries(const ExprNode& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field.second); });
 }
 
 namespace {
@@ -2623,7 +2668,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::MapPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });
@@ -3541,6 +3586,19 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
       value = std::move(column);
     }
   }
+}
+
+void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
+  if (!plan.aggregate) return;
+  std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
+  for (const auto& key : plan.keys) reads(*key);
+  for (const auto& value : plan.values) {
+    if (value->op == Op::Count && value->left->op == Op::Column) counted[value->left->column] = true;
+    else reads(*value);
+  }
+  for (size_t slot = 0; slot < counted.size(); ++slot)
+    if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {

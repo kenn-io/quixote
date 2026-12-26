@@ -543,7 +543,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     auto unnest = std::make_shared<UnnestPlan>(*stage.unnest);
     unnest->outputs.clear();
     for (size_t i = 0; i < stage.unnest->outputs.size(); ++i)
-      if (const auto& o = stage.unnest->outputs[i]; actual_out[i]) unnest->outputs.push_back({up_map.slots[o.column], o.elements});
+      if (const auto& o = stage.unnest->outputs[i]; actual_out[i]) unnest->outputs.push_back({up_map.slots[o.column], o.elements, o.series});
     for (auto& list : unnest->lists) list = up_map.slots[list];
     if (auto& gap = unnest->gap) {
       gap->time = up_map.slots[gap->time];
