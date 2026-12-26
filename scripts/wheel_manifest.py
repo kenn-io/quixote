@@ -137,38 +137,68 @@ EXPECTED_SKIPS = {
 # All wheels of a platform hold the same engine, and write_manifest() checks that. So one of them runs all tests, and
 # the others only those of the binding. The oldest Python runs all, because other workflows do that with a newer one.
 FULL_SUITE_ABI = EXPECTED_ABIS[0]
-# What can differ between versions of Python: exchange of data, errors, threads, signals, lifetimes and the exit.
+# What can differ between versions of Python: exchange of data, errors, threads, signals, lifetimes and the exit. And
+# every public name once, because each version compiles its own binding. test_wheel_manifest.py checks the names.
 BINDING_TESTS = (
     "test_adbc",
     "test_adbc_append_schemas",
     "test_adbc_bound_slices",
     "test_adbc_many_rows",
     "test_arrow_needed_columns",
+    "test_binding_calls",
+    "test_bit_aggregates",
     "test_cancellation",
     "test_capsules",
+    "test_date_format",
     "test_ergonomics",
     "test_errors",
+    "test_ewm_mean",
+    "test_executor",
     "test_expression_ops",
+    "test_fill_gaps",
+    "test_finer_offsets",
     "test_inspection",
     "test_installed",
+    "test_integers",
     "test_interchange_batch_perf",
+    "test_kept_memory",
     "test_large_types",
     "test_leak_warnings",
     "test_lifecycle",
+    "test_list_length",
+    "test_map",
+    "test_math_expr",
+    "test_nested_parquet",
     "test_package",
+    "test_pair_aggregates",
+    "test_parquet_brotli",
     "test_parquet_write",
     "test_paths",
     "test_polars",
+    "test_profiling",
+    "test_quantiles",
     "test_query",
+    "test_radix_swiss_regex_perf",
+    "test_regex",
     "test_retention",
     "test_runtime_bindings_perf",
     "test_shutdown",
     "test_sql",
+    "test_sql_create_table_as",
+    "test_sql_dates",
+    "test_sql_nested_casts",
     "test_sql_scalar_input",
+    "test_stats_expr",
     "test_stream_inputs",
+    "test_string_and_list_aggregates",
+    "test_struct_group_keys",
     "test_temporal_units",
+    "test_text_expr",
+    "test_time_bucket",
     "test_timestamp_binary",
     "test_waiting_streams",
+    "test_window_frame_sides",
+    "test_window_join",
 )
 
 
@@ -185,12 +215,10 @@ def validate_checks(path, *, platform=None, macos=None, abi=FULL_SUITE_ABI):
     expected = EXPECTED_SKIPS[platform]
     modules = {part for case in suite.findall("testcase") for part in case.get("classname", "").split(".")
                if part.startswith("test_")}
-    if abi == FULL_SUITE_ABI:
-        require(modules - set(BINDING_TESTS), "only the tests of the binding ran")
-    else:
-        require(modules == set(BINDING_TESTS),
-                f"not the tests of the binding ran: {sorted(modules ^ set(BINDING_TESTS))}")
-        expected = {skip for skip in expected if skip[0] in modules}
+    wanted = (set(BINDING_TESTS) if abi != FULL_SUITE_ABI else
+              {path.stem for path in (Path(__file__).resolve().parents[1] / "tests/python").glob("test_*.py")})
+    require(modules == wanted, f"other test files ran than expected: {sorted(modules ^ wanted)}")
+    expected = {skip for skip in expected if skip[0] in modules}
     require(counts["failures"] == counts["errors"] == 0 and counts["tests"] > counts["skipped"],
             "JUnit contains failed checks or no passing tests")
     if not (counts["skipped"] == len(skips) == len(expected) and set(skips) == expected):

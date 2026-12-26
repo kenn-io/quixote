@@ -113,11 +113,13 @@ def test_retirement_replaces_a_read_only_container_receipt(capture_case, manifes
     assert wheel.is_file()
 
 
-def wheel_junit(platform, *, classname_prefix="", extra_skips=(), drop_skips=(), modules=("test_join",)):
-    """The report of a run in which one test of each module passes. The default stands for a run of all tests."""
+ALL_TESTS = tuple(sorted(path.stem for path in (ROOT / "tests/python").glob("test_*.py")))
+
+
+def wheel_junit(platform, *, classname_prefix="", extra_skips=(), drop_skips=(), modules=ALL_TESTS):
+    """The report of a run in which one test of each module passes."""
     expected = _load_manifest_tool().EXPECTED_SKIPS[platform]
-    skips = [entry for entry in sorted(expected) if entry not in set(drop_skips)
-             and (modules == ("test_join",) or entry[0] in modules)]
+    skips = [entry for entry in sorted(expected) if entry not in set(drop_skips) and entry[0] in modules]
     skips.extend(extra_skips)
     cases = "".join(f'<testcase classname="{classname_prefix}{module}" name="test_collect"/>' for module in modules)
     for module_name, case_name, reason in skips:
@@ -163,22 +165,40 @@ def test_wheel_checks_reject_extra_and_missing_vortex_skips(manifest_tool, tmp_p
 
 def test_one_wheel_runs_all_tests_and_the_others_those_of_the_binding(manifest_tool, tmp_path):
     binding = manifest_tool.BINDING_TESTS
-    assert list(binding) == sorted(set(binding))
-    assert [name for name in binding if not (ROOT / f"tests/python/{name}.py").is_file()] == []
+    assert list(binding) == sorted(set(binding)) and set(binding) < set(ALL_TESTS)
     path = tmp_path / "checks.xml"
     for platform in manifest_tool.EXPECTED_SKIPS:
-        path.write_bytes(wheel_junit(platform, classname_prefix="tests.python.", modules=binding))
-        counts = manifest_tool.validate_checks(path, platform=platform, abi="cp315")
-        assert counts["tests"] - counts["skipped"] == len(binding)
-        with pytest.raises(ValueError, match="only the tests of the binding ran"):
-            manifest_tool.validate_checks(path, platform=platform, abi="cp311")
-    path.write_bytes(wheel_junit("linux"))
-    manifest_tool.validate_checks(path, platform="linux", abi="cp311")
-    with pytest.raises(ValueError, match="not the tests of the binding ran.*test_join"):
-        manifest_tool.validate_checks(path, platform="linux", abi="cp312")
-    path.write_bytes(wheel_junit("linux", modules=binding[1:]))
-    with pytest.raises(ValueError, match=f"not the tests of the binding ran.*{binding[0]}"):
-        manifest_tool.validate_checks(path, platform="linux", abi="cp312")
+        for abi, modules, others in [("cp311", ALL_TESTS, binding), ("cp312", binding, ALL_TESTS)]:
+            path.write_bytes(wheel_junit(platform, classname_prefix="tests.python.", modules=modules))
+            counts = manifest_tool.validate_checks(path, platform=platform, abi=abi)
+            assert counts["tests"] - counts["skipped"] == len(modules)
+            for wrong in others, modules[1:]:
+                path.write_bytes(wheel_junit(platform, modules=wrong))
+                with pytest.raises(ValueError, match="other test files ran than expected"):
+                    manifest_tool.validate_checks(path, platform=platform, abi=abi)
+
+
+def test_the_binding_tests_use_every_public_name(manifest_tool):
+    """Each version of Python compiles its own binding, so each has to call all of it."""
+    public = set()
+    for node in ast.walk(ast.parse((ROOT / "python/quixote/__init__.pyi").read_text(encoding="utf-8"))):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and not node.name.startswith("_"):
+            public.add(node.name)
+        if isinstance(node, ast.FunctionDef):
+            public.update(f"{argument.arg}=" for argument in node.args.kwonlyargs)
+    used = set()
+    for name in manifest_tool.BINDING_TESTS:
+        for node in ast.walk(ast.parse((ROOT / f"tests/python/{name}.py").read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Attribute):
+                used.add(node.attr)
+            elif isinstance(node, ast.keyword):
+                used.add(f"{node.arg}=")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                used.add(node.value)  # For tests that go through a list of names with getattr().
+    # The wheels are built without Vortex.
+    missing = public - used - {"scan_vortex", "sink_vortex"}
+    assert not missing, (f"no quick test uses {sorted(missing)}: add one to tests/python/test_binding_calls.py, "
+                         "or its file to BINDING_TESTS in scripts/wheel_manifest.py if that takes no longer than a second")
 
 
 def test_the_engine_is_compared_without_the_time_of_the_build(manifest_tool, tmp_path):
@@ -472,8 +492,8 @@ def candidates(tmp_path, request):
         )
         for minor in range(11, 16):
             abi = f"cp3{minor}"
-            modules = ("test_join",) if minor == 11 else _load_manifest_tool().BINDING_TESTS
-            skipped_count = len([skip for skip in expected_skips[platform_os] if minor == 11 or skip[0] in modules])
+            modules = ALL_TESTS if minor == 11 else _load_manifest_tool().BINDING_TESTS
+            skipped_count = len([skip for skip in expected_skips[platform_os] if skip[0] in modules])
             payload = f"native fixture {platform} {abi}".encode()
             wheel = wheels / f"quixote_engine-0.1.0a1-{abi}-{abi}-{platform}.whl"
             module_name = f"_native.{abi}-win_amd64.pyd" if platform_os == "windows" else "_native.so"
@@ -604,7 +624,7 @@ def test_manifest_rejects_incomplete_or_unqualified_collection(candidates, tmp_p
         elif fault == "flags":
             (directory / "CMakeCache.txt").write_bytes(b"different flags")
         else:
-            expected_tests = 1 + len(module.EXPECTED_SKIPS["linux"])
+            expected_tests = len(ALL_TESTS) + len(module.EXPECTED_SKIPS["linux"])
             original = (directory / "checks.xml").read_bytes()
             data = original.replace(
                 f'tests="{expected_tests}"'.encode(),
