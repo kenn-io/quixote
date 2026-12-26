@@ -466,17 +466,17 @@ class Query:
     @overload
     def sink_parquet(self, path: str | _PathLike[str], *,
                      compression: Literal["zstd", "snappy", "lz4", "gzip", "uncompressed"] = "zstd",
-                     row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
+                     compression_level: int | None = None, row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
                      memory_limit: _Bytes | None = None, max_contexts: int | None = None, profile: Literal[False] = False) -> None: ...
     @overload
     def sink_parquet(self, path: str | _PathLike[str], *,
                      compression: Literal["zstd", "snappy", "lz4", "gzip", "uncompressed"] = "zstd",
-                     row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
+                     compression_level: int | None = None, row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
                      memory_limit: _Bytes | None = None, max_contexts: int | None = None, profile: Literal[True]) -> QueryProfile: ...
     @overload
     def sink_parquet(self, path: str | _PathLike[str], *,
                      compression: Literal["zstd", "snappy", "lz4", "gzip", "uncompressed"] = "zstd",
-                     row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
+                     compression_level: int | None = None, row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
                      memory_limit: _Bytes | None = None, max_contexts: int | None = None, profile: bool) -> QueryProfile | None: ...
     write_parquet = sink_parquet
     @overload
