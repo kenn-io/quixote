@@ -63,7 +63,8 @@ struct MemoryLedger {
   }
   std::shared_ptr<SpillDirectory> spill;
   uint64_t max_spill_bytes = 0, reserved_spill_bytes = 0;
-  void ReserveSpill(uint64_t bytes);
+  // `optional` bytes can stay in memory. They get at most half of the room, since others may have no other way.
+  void ReserveSpill(uint64_t bytes, bool optional = false);
   void FinishWrite(uint64_t reserved, uint64_t written, ProfileSlot* op = nullptr) noexcept;
   void ReleaseSpill(uint64_t bytes, ProfileSlot* op = nullptr) noexcept;
   MemoryStats stats() const;
@@ -186,6 +187,8 @@ class BudgetResource : public std::pmr::memory_resource {
       std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
   uint64_t Export();  // as for a Buffer
   bool SameBudget(const BudgetResource& other) const noexcept { return state_ == other.state_; }
+  // What is allocated through this resource right now.
+  uint64_t live() const noexcept { return live_bytes_.load(std::memory_order_relaxed); }
   const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
  private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;
@@ -284,6 +287,8 @@ class Buffer {
     std::size_t bytes = 0;
   };
   Storage storage() const noexcept;
+  // Whether another view keeps the same allocation alive too.
+  bool shared() const noexcept { return owner_.use_count() > 1; }
   bool ChargedTo(const QueryBudget& budget) const noexcept;
   bool ChargedTo(const BudgetResource& resource) const noexcept;  // to the budget of the resource
   Buffer Slice(std::size_t offset, std::size_t length) const;

@@ -157,8 +157,6 @@ def test_names_of_columns(connections):
     ("SELECT t.id FROM t WHERE EXISTS (SELECT max(t.v) FROM u WHERE u.g = t.g)", NotImplementedError, "belongs to the outer query"),
     ("SELECT t.h FROM t GROUP BY t.h HAVING (SELECT count(*) FILTER (WHERE max(u.v) > 3) FROM u) > 1", ValueError, "not allowed in FILTER"),
     ("SELECT t.h FROM t, LATERAL (SELECT sum(t.v) AS s FROM u) l", NotImplementedError, "belongs to the outer query"),
-    ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM u w WHERE w.v = u.v AND w.v > sum(t.v)))",
-     NotImplementedError, "belongs to the outer query|more than one query"),
     ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE u.v = t.v)", ValueError, "must appear in the GROUP BY clause"),
     ("SELECT s.a FROM st GROUP BY s.a HAVING EXISTS (SELECT 1 FROM u WHERE u.v = s.b)", ValueError, "'s.b' must appear in the GROUP BY clause"),
     ("SELECT t.id, (SELECT count(*) FROM u WHERE u.v > sum(t.v)) FROM t", ValueError, "must appear in the GROUP BY clause"),

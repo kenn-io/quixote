@@ -131,7 +131,6 @@ class QueryState {
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
-  std::atomic<bool> works_{false};  // Whether any CPU task runs, for a look without the lock.
   std::size_t publisher_ = SIZE_MAX;  // the context whose I/O waits for all other tasks
   std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
@@ -140,6 +139,9 @@ class QueryState {
   bool io_queued_ = false, has_runnable_cpu_ = false;
   // True while at least one context of this query is Ready and waiting for a CPU slot.
   std::atomic<bool> has_cpu_ready_{false};
+  // Whether any CPU task runs, for a look without the lock. It fills a gap here. Further up, it would push `wake_state_`
+  // off the cache line of the fields above, and each wake would touch one line more.
+  std::atomic<bool> works_{false};
   // Low bit records parked contexts. Each broadcast advances the generation by two.
   std::atomic<uint64_t> wake_state_{0};
   // Keep frequently updated context I/O bits off the scheduler bookkeeping line.

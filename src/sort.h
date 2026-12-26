@@ -17,7 +17,23 @@ struct SortRow { std::size_t batch; uint64_t row; };
 // shrink the steps for one submission without changing any worker's state.
 struct SortStepRows {
   std::size_t order = 65536, output = 32768;
+  // The largest limits for which one context keeps a heap, and each of 20 contexts one of its own. With a larger limit the
+  // sort looks for a bound in a sample of this size (see SortState::Cut). There one context takes in all rows, so heaps
+  // pay up to larger limits the more contexts there are.
+  std::size_t heap = 2048, heaps = 8192, sample = 4096;
+  // It does so when it has this many times as many rows as the limit. A bound then leaves out nine of ten.
+  std::size_t cut = 16;
+  // The largest limit for which a sort uses a heap to stay off the disk.
+  std::size_t spill_heap = 16384;
 };
+// The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
+// at the same distance could show the sample only one of its values.
+inline uint64_t SampledRow(uint64_t index, double stride) {
+  uint64_t mixed = (index + 1) * 0x9e3779b97f4a7c15ULL;
+  mixed = (mixed ^ (mixed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebULL;
+  return static_cast<uint64_t>((double(index) + double(mixed >> 32) * 0x1p-32) * stride);
+}
 inline thread_local SortStepRows sort_step_rows;
 
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
@@ -129,6 +145,8 @@ class KeyOrder {
   // Valid from Sorted until destruction. Only batch and row are meaningful
   // for output, since different runs may have finished on different words.
   std::size_t size() const { return count_; }
+  // Forgets all but the first `count` rows, from Sorted on.
+  void Keep(std::size_t count);
   Entry operator[](std::size_t i) const { return compact_ ? Decode(compact_[i]) : entries_[i]; }
   // Select the representation once per output chunk. Spill runs are
   // always serial and use the wide index.

@@ -498,6 +498,12 @@ static void FailToResolve(const std::vector<ColumnRef>& cols, const ExprAst& ast
 
 static std::string WrittenName(const ExprAst& ast) { return ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text; }
 
+// Notes for `select` that a subquery reads more of it than the ordinary way of planning gives. It is planned again if that
+// is news.
+static void PlanAgain(PlannerState& st, PlannerState::FailedReads::Places& places, Position place, const SelectAst* select) {
+  if (select && places.emplace(place.line, place.column).second) st.reads.plan_again = select;
+}
+
 static bool ScopeHasColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast) {
   return ast.physical.empty() ? ScopeHas(columns, ast) : std::ranges::find(columns, ast.physical, &ColumnRef::physical) != columns.end();
 }
@@ -518,7 +524,7 @@ static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& arou
     bool reads = false;
     if (key.kind != ExprKind::Column || NamesField(around.from, key)) ForEachColumn(key, [&](const ExprAst& c) { reads = reads || detail::FoldAscii(c.text) == name; });
     if (!reads) continue;
-    st.grouped_read = &around.sel;
+    PlanAgain(st, st.reads.aggregates, around.sel.pos, &around.sel);
     Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) + "' as a part of a computed group key of the query around it; "
                   "compute the key in a subquery in FROM and group by its column", ErrorCode::NotImplemented);
   }
@@ -532,22 +538,26 @@ static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& arou
   for (const auto& scope : std::views::reverse(st.outer_scopes)) {
     found = found || ScopeHasColumn(*scope.columns, column) || (scope.select && ScopeHas(scope.select->from, column));
     if (!found || !scope.select) continue;
-    st.grouped_read = &scope.select->sel;
+    PlanAgain(st, st.reads.aggregates, scope.select->sel.pos, &scope.select->sel);
     break;
   }
   Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + column.text +
                      "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
 }
 
+// Whether a query around this one has a column, or had it before its grouping. Such a one has no physical name.
+static bool AroundHas(const PlannerState& st, const ExprAst& column) {
+  return std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
+    return ScopeHasColumn(*scope.columns, column) || (scope.select && column.physical.empty() && ScopeHas(scope.select->from, column));
+  });
+}
+
 void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own) {
   bool other = false;
   const ExprAst* outer = nullptr;
   ForEachColumn(call, [&](const ExprAst& c) {
-    const bool around = c.physical.empty() && !ScopeHas(own, c) && std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
-      return ScopeHas(*scope.columns, c) || (scope.select && ScopeHas(scope.select->from, c));
-    });
-    if (around) outer = &c;
-    else other = true;
+    if (ScopeHasColumn(own, c) || !AroundHas(st, c)) other = true;
+    else if (!outer || c.physical.empty()) outer = &c;  // a group key can be a column of the queries in between by now
   });
   if (outer && !other) FailOuterAggregate(st, call, *outer);
 }
@@ -558,12 +568,11 @@ void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vect
     bool other = false;
     const ExprAst* outer = nullptr;
     ForEachColumn(ast, [&](const ExprAst& c) {
-      const bool is_own = ScopeHasColumn(own, c);  // current_date without parentheses is neither
-      other = other || is_own;
-      if (!c.physical.empty() && !is_own) outer = &c;
+      if (ScopeHasColumn(own, c)) other = true;  // current_date without parentheses is neither
+      else if (c.physical.empty() ? AroundHas(st, c) : !outer) outer = &c;
     });
-    if (outer && !other) FailOuterAggregate(st, ast, *outer);
-    if (!outer) RefuseOuterAggregate(st, ast, own);  // its columns are gone after the grouping, and have their names
+    if (outer && !other && !outer->physical.empty()) FailOuterAggregate(st, ast, *outer);
+    RefuseOuterAggregate(st, ast, own);  // a column that is gone after the grouping has only its name
   }
   ForEachPart(ast, [&](const ExprAst& part) { RefuseOuterAggregates(st, part, own); });
 }
@@ -578,10 +587,12 @@ void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<Col
       continue;
     }
     // The clauses of the subquery itself are bound already, so this is another mistake.
-    if (reader.empty() && i + 1 == st.outer_scopes.size()) return;
-    st.outer_read = true;
+    const bool nearest = i + 1 == st.outer_scopes.size();
+    if (reader.empty() && nearest && !st.outer_scopes[i].only_from) return;
+    st.reads.outer = true;
+    PlanAgain(st, st.reads.further_in, st.outer_scopes[i].subquery, st.outer_scopes[i].part_of);
     Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) +
-                      "' " + (reader.empty() ? "from more than one query further out" : std::string(reader)),
+                      "' " + (!reader.empty() ? std::string(reader) : nearest ? "in FROM" : "from more than one query further out"),
          ErrorCode::NotImplemented);
   }
 }
@@ -3673,7 +3684,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                                    : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
                                               else_val.literal_ast})
                              .expr;
-        return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
+        const auto makes_series = [](const Expr& e) { return detail::MakesSeries(detail::ExprAccess::Get(e)); };
+        if (makes_series(else_expr) || std::ranges::any_of(when_then, makes_series)) {
+          // A CASE of conditions computes the list of a series only for the rows that take it.
+          for (size_t i = when_then.size(); i; i -= 2) else_expr = IfElse(operand.expr.Equal(when_then[i - 2]), when_then[i - 1], std::move(else_expr));
+        } else {
+          else_expr = detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr));
+        }
+        return {std::move(else_expr),
                 target, !has_type, nullptr, std::move(untyped_params), false, std::move(untyped_parts)};
       }
 
@@ -4493,6 +4511,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
         return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int64, false, nullptr};
       }();
+      if (auto series = BindSeriesList(st, fn, ast, cols, group_env, windows)) return std::move(*series);
       if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");
         std::vector<BoundVal> lists;
@@ -4753,7 +4772,7 @@ OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std
   };
   if (raw.having) bind_aggregates(bind_aggregates, *raw.having);
   RefuseHiddenAliases(st, raw, own);
-  OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}, own, std::ranges::any_of(raw.windows, is_used)};
+  OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}, own, false, std::ranges::any_of(raw.windows, is_used)};
   std::set<std::string> read;
   auto note = [&](const ExprAst& e) { read.insert(e.physical); };
   for (auto& o : out.order_by) {
@@ -4788,10 +4807,43 @@ OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std
     note_all(w.spec.partition_by);
     for (const auto& o : w.spec.order_by) ForEachColumn(o.expr, note);
   }
+  if (!st.reads.further_in.empty() || !st.reads.aggregates.empty()) {
+    ForEachClause(sel, out.order_by, [&](ExprAst e) {
+      (void)MapColumnsFurtherIn(e, [&](const ExprAst& c) -> std::optional<ExprAst> {
+        if (ScopeHasColumn(outer, c)) {
+          read.insert(c.physical);
+          out.further_in = true;
+        }
+        return std::nullopt;
+      });
+    });
+  }
   for (size_t i = 0; i < outer.size(); ++i) {
     if (read.contains(outer[i].physical)) out.columns.push_back(i);
   }
   return out;
+}
+
+std::shared_ptr<QueryAst> SettleReadsFurtherIn(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer, bool lateral) {
+  if (!st.reads.further_in.contains({sub->pos.line, sub->pos.column})) return sub;
+  std::optional<ExprAst> aggregate;
+  auto settled = ReplaceOuterParts(st, sub, outer, [&](const ExprAst& part, size_t further_in) -> std::optional<ExprAst> {
+    if (!further_in) return std::nullopt;
+    if (!aggregate && IsAggregateCall(part)) aggregate = part;
+    if (part.kind != ExprKind::Column) return std::nullopt;
+    ExprAst column = part;
+    BindOuterRefsToPhysical(column, {}, outer);
+    if (column.kind == ExprKind::Column && column.physical.empty()) return std::nullopt;
+    return column;
+  });
+  if (aggregate) {
+    // The outer query has to compute it. With a physical name for its column it would look like one of the subquery.
+    const OuterScope scope(st, outer, *sub, lateral);
+    const ExprAst* column = nullptr;
+    ForEachColumn(std::as_const(*aggregate), [&](const ExprAst& c) { column = &c; });
+    FailOuterAggregate(st, *aggregate, *column);
+  }
+  return settled ? settled : sub;
 }
 
 namespace {
@@ -4866,17 +4918,18 @@ class OnlyNames {
 class JoinableSubquery {
  public:
   JoinableSubquery(PlannerState& st, Relation& rel, const std::shared_ptr<QueryAst>& subquery, SubqueryUse use)
-      : st_(st), names_(rel, subquery->on_scope.get()), sub_(*subquery), scope_(st, rel.columns, sub_) {
-    auto& facts = st.FactsOf(subquery);
+      : st_(st), names_(rel, subquery->on_scope.get()), settled_(SettleReadsFurtherIn(st, subquery, rel.columns, false)), sub_(*settled_),
+        scope_(st, rel.columns, sub_) {
+    auto& facts = st.FactsOf(settled_);
     auto& from = facts.from;
     const auto find_reads = [&] { return FindOuterReads(st, query(), *from, rel.columns); };
     if (std::holds_alternative<SelectAst>(sub_.body)) {
       if (facts.parts_read_outer != true && from && find_reads().columns.empty()) return;
-    } else if (!PartsReadOuter(st, subquery, rel.columns, false)) {
+    } else if (!PartsReadOuter(st, settled_, rel.columns, false)) {
       return;
     }
     const CteScope ctes = scope_.PlanCtes(sub_);
-    if (!from && facts.parts_read_outer != true) from_ = scope_.PlanFromAlone(subquery);
+    if (!from && facts.parts_read_outer != true) from_ = scope_.PlanFromAlone(settled_);
     if (facts.parts_read_outer == true) {
       with_parts_ = PlanPartsForOuter(st, rel, sub_);
       if (!from) from_ = scope_.PlanFrom(query());
@@ -4886,7 +4939,7 @@ class JoinableSubquery {
     if (reads.columns.empty()) return;
     // Also those that EXISTS does not evaluate: with an aggregate of its own the subquery always has a row.
     ForEachClause(reads.sel, reads.order_by, [&](const ExprAst& e) { RefuseOuterAggregates(st, e, *from); });
-    if (JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
+    if (!reads.further_in && JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
       columns_ = *from;
       return;
     }
@@ -4918,6 +4971,7 @@ class JoinableSubquery {
  private:
   PlannerState& st_;
   OnlyNames names_;
+  const std::shared_ptr<QueryAst> settled_;
   const QueryAst& sub_;
   OuterScope scope_;
   std::optional<QueryAst> with_parts_;  // from PlanPartsForOuter

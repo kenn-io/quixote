@@ -358,6 +358,11 @@ Parquet helpers in `include/quixote/parquet.h`:
   to cancellation, and a range of probe rows covers about a million pairs, so a few
   probe rows still use every worker. The build input stays in memory and fails the
   query over its budget. It does not spill.
+- If the filter of such a join only compares numbers, dates and times, and cannot
+  fail, nothing is copied before the filter has kept a pair (`src/pair_filter.h`).
+  One row of a side at a time becomes constants in a copy of the filter, which then
+  reads a run of rows of the other side. That side is the longer one of the build
+  input and the block of probe rows at hand.
 
 ### 3.3 Exact subquery decorrelation (`src/sql/decorrelate.cc`)
 
@@ -468,6 +473,16 @@ correlated subquery is not checked for the rows they remove.
     - After that an outer column has only a physical name. Outside `WHERE` it is an
       `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
       `USING` and the check for ungrouped columns do not see it.
+
+    A subquery can also read a query more than one step further out. Looking for that
+    takes time in every nested query, and few do it, so the planner first plans
+    without. Such a read then fails, and notes in `PlannerState::reads` where the
+    subquery begins that has to pass the column on. `PlanSelectQuery` plans the
+    `SELECT` around that subquery again. `SettleReadsFurtherIn` now gives the column
+    its physical name in there, and it becomes one of the columns that the subquery
+    reads, so its domain has it. Each place is noted once, so the work grows with the
+    number of subqueries and does not double with each level. Aggregates and computed
+    group keys that a subquery reads are found in the same way.
 
     DuckDB also puts the outer column first in `QUALIFY`, in the windows it uses,
     and in the text of an alias that `HAVING` or `QUALIFY` names. The last one gives

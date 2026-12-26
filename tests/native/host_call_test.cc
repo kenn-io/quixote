@@ -1084,6 +1084,31 @@ void ASourceReusesItsMemory() {
   }
 }
 
+// Until the query knows that a call has failed, its contexts still come by: the other sources wake them all the time. None
+// may call the source again. It has ended, and that would pass for the end of its rows. Without that rule, about every
+// fifth run makes such a call.
+void NobodyCallsASourceThatHasFailed() {
+  auto runtime = Observed::Make({4, 1, 64 * MiB});
+  for (int run = 0; run < 200; ++run) {
+    Session session(runtime, 32 * MiB);
+    std::atomic<int> calls{0};
+    // Not opened by the query, so that each call gets here.
+    session.RegisterQuery("a", session.FromSource(std::make_shared<Endless>(calls, 1, [](int call) {
+      if (call) throw std::out_of_range("the server is gone");
+    })));
+    std::string sql = "SELECT a.x FROM range(10) AS r JOIN a ON a.x = r.range";
+    for (const std::string name : {"b", "c", "d", "e", "f", "g"}) {
+      session.RegisterQuery(name, session.FromSource(std::make_shared<Source>(Cells(50, Cell(2)), [] {})));
+      sql += " JOIN " + name + " ON " + name + ".x = r.range";
+    }
+    bool failed = false;
+    try { (void)session.Sql(sql).Collect(); }
+    catch (const std::out_of_range&) { failed = true; }
+    CHECK(failed);
+    CHECK(calls == 2);
+  }
+}
+
 // The same within one call, which can be one of a function too.
 void ACallWaitsForItsOwnMemory() {
   const auto lets_go_and_waits = [] {
@@ -1223,6 +1248,7 @@ int main(int count, char** names) {
       {"changed", [] { AnErrorIsToldFirst(false); }},
       {"throws", [] { AnErrorIsToldFirst(true); }},
       {"reuses", ASourceReusesItsMemory},
+      {"failed", NobodyCallsASourceThatHasFailed},
       {"waits for itself", ACallWaitsForItsOwnMemory},
       {"result first", AResultComesBeforeTheMemoryOfItsSource},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
