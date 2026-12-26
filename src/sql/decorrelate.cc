@@ -2095,7 +2095,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     const auto op = first ? detail::Op::FirstKept : text ? detail::Op::StringAgg : detail::Op::ListAgg;
     raw_agg = detail::ExprAccess::OrderedAggregate(op, std::move(v.expr), std::move(order),
                                                    first ? fn : std::move(separator),
-                                                   first ? fn == "any_value" : ast.flag, filter_cond);
+                                                   first ? fn == "any_value" : ast.flag, filter_cond, fn == "last");
     Schema sc;
     sc.fields.reserve(cols.size());
     for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});

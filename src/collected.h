@@ -17,6 +17,10 @@ namespace quixote::detail {
 // row, a number that is smaller for a row that comes first. Accumulator::sum is whether the value is
 // valid. BoundExpr::value is how many of the value and the key a row must have to count.
 //
+// Among rows with equal keys both keep the one that stands first in the input, or last with kLatestPlace. A rank
+// has the place of its row below the key. The bytes of KeepFirst are the fields without a size, and the place in
+// kPlaceBytes. Without keys any row will do.
+//
 // A quantile collects bare numbers at the width of their type, or strings after their
 // 32-bit length, without the nulls. string_agg and list collect a struct of a condition,
 // the value and the ordering keys. Each row that meets the condition is a 32-bit size and
@@ -59,36 +63,60 @@ struct RankedNumber {
   Int128 value;
   bool valid;
 };
-// Reads the rows of Op::KeepNumber's operand.
+// Reads the rows of Op::KeepNumber's operand. Comparing the upper halves of two ranks is mostly enough. The rest of a
+// rank and the value are read only if they are needed.
 class RankedNumbers {
  public:
+  // How to read: numbers of any type, or both the value and the key as 64 bits in memory, which is quicker, in rows
+  // that all meet the condition. Quicker again if none is null.
+  enum class Lanes { Any, Words, ValidWords };
+  struct Key {
+    uint64_t half;  // The upper half of the rank: the key as an unsigned number, in the same order for all types.
+    bool ranked;    // Not null.
+  };
   RankedNumbers(const BoundExpr& aggregate, const Vector& rows);
-  // Whether each row meets the condition and both numbers have 64 bits in memory, which are quicker to read.
-  bool Direct() const {
-    const auto& condition = rows_.packed_fields[0];
-    return condition.kind == Vector::Scalar && !condition.validity && condition.scalar &&
-           value_.kind == Vector::Integers && key_ && key_->kind == Vector::Integers;
+  bool HasKey() const { return key_ != nullptr; }
+  Lanes BestLanes() const {
+    if (!all_ || value_.kind != Vector::Integers || !key_ || key_->kind != Vector::Integers) return Lanes::Any;
+    return value_.validity || key_->validity ? Lanes::Words : Lanes::ValidWords;
   }
-  // Whether the row counts. If it does, `out` is its number.
-  template <bool kDirect = false>
-  bool Read(uint64_t row, RankedNumber& out) const {
-    const auto lane = [&](const Vector& v) -> Int128 {
-      if constexpr (kDirect) return LoadLane<int64_t>(v, row);
-      else return ReadLane(v, row);
-    };
-    if (!kDirect && !Collects(rows_, row)) return false;
-    const bool valid = IsValid(value_, row), ranked = !key_ || IsValid(*key_, row);
-    if ((required_ > 0 && !valid) || (required_ > 1 && !ranked)) return false;
-    out = {!key_ ? 0 : ranked ? Rank(lane(*key_)) : null_rank_, valid ? lane(value_) : 0, valid};
+  // Whether the row counts. If it does, `out` is its key.
+  template <Lanes kLanes = Lanes::Any>
+  bool Read(uint64_t row, Key& out) const {
+    if (kLanes == Lanes::Any && !all_ && !Collects(rows_, row)) return false;
+    const bool ranked = kLanes == Lanes::ValidWords || !key_ || IsValid(*key_, row);
+    if (kLanes != Lanes::ValidWords && ((required_ > 0 && !IsValid(value_, row)) || (required_ > 1 && !ranked))) return false;
+    out = {!key_ ? 0 : ranked ? Half(Lane<kLanes>(*key_, row)) : null_half_, ranked};
     return true;
+  }
+  // The lower half. Its highest bit tells a null from the key that is as far on that side, the lowest one is zero,
+  // and the place has the others.
+  uint64_t Low(uint64_t row, bool ranked) const {
+    return key_ ? (ranked ? ranked_low_ : null_low_) + step_ * row : 0;
+  }
+  UInt128 Rank(uint64_t row, const Key& key) const { return UInt128{key.half} << 64 | Low(row, key.ranked); }
+  bool Before(uint64_t row, const Key& key, UInt128 rank) const {
+    const auto half = static_cast<uint64_t>(rank >> 64);
+    return key.half < half || (key.half == half && Low(row, key.ranked) < static_cast<uint64_t>(rank));
+  }
+  // Whether the value of a row that counts is not null. If so, `out` is the value, and otherwise zero.
+  template <Lanes kLanes = Lanes::Any>
+  bool Value(uint64_t row, Int128& out) const {
+    const bool valid = kLanes == Lanes::ValidWords || required_ > 0 || IsValid(value_, row);
+    out = valid ? Lane<kLanes>(value_, row) : 0;
+    return valid;
   }
 
  private:
-  // The same order for all types: that of unsigned numbers.
-  UInt128 Rank(Int128 lane) const {
-    if (!floating_) return base_ | (static_cast<uint64_t>(Lane64(lane, type_)) ^ flip_);
+  template <Lanes kLanes>
+  static Int128 Lane(const Vector& values, uint64_t row) {
+    if constexpr (kLanes == Lanes::Any) return ReadLane(values, row);
+    else return LoadLane<int64_t>(values, row);
+  }
+  uint64_t Half(Int128 lane) const {
+    if (!floating_) return static_cast<uint64_t>(Lane64(lane, type_)) ^ flip_;
     const auto bits = static_cast<uint64_t>(FloatKey(FloatValue(lane, type_)));
-    return base_ | ((bits >> 63 ? ~bits : bits | uint64_t{1} << 63) ^ flip_);
+    return (bits >> 63 ? ~bits : bits | uint64_t{1} << 63) ^ flip_;
   }
 
   const Vector& rows_;
@@ -96,9 +124,10 @@ class RankedNumbers {
   const Vector* key_ = nullptr;
   Type type_;
   int64_t required_;
+  bool all_;  // Whether every row meets the condition.
   bool floating_ = false;
-  uint64_t flip_ = 0;
-  UInt128 base_ = 0, null_rank_ = 0;
+  uint64_t flip_ = 0, null_half_ = 0;
+  uint64_t ranked_low_ = 0, null_low_ = 0, step_ = 0;  // Of the first row, and from row to row.
 };
 inline void KeepNumber(Accumulator& state, DecimalSum& kept, const RankedNumber& next, uint64_t count = 1) {
   if (!state.count || next.rank < kept.high) {

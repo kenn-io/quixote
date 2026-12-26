@@ -847,6 +847,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     nested.fields.clear();
     for (const auto& field : expr.fields) nested.fields.push_back(operand(*field));
     result.packed_fields = nested.fields.data();
+    result.place = scratch.place + begin;
     auto& errors = scratch.slots[slot].errors;
     errors.assign((count + 7) / 8, 0);
     for (const auto& v : nested.fields) if (v.errors) {
