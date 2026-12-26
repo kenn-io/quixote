@@ -51,7 +51,8 @@ int main() {
   // Ten orders of four parts each, from warehouses 0 to 3. Orders 0 to 4 have all parts from warehouse 0. One part has
   // no order.
   session.Execute("CREATE TABLE parts AS SELECT NULLIF(range // 4, 10) AS o, CASE WHEN range < 20 THEN 0 ELSE range % 4 END AS w,"
-              " range AS price, CASE WHEN range = 39 THEN 'x' ELSE '5' END AS text FROM range(0, 41)");
+              " range AS price, '5' AS text FROM range(0, 41)");
+  session.Execute("CREATE TABLE typo AS SELECT o, w, CASE WHEN price = 39 THEN 'x' ELSE text END AS text FROM parts");
   session.Execute("CREATE TABLE orders AS SELECT range AS o, range % 3 AS shop, NULLIF(range % 2, 1) AS flag FROM range(0, 12)");
   const std::string pairs = "SELECT a.o FROM parts a, parts b WHERE a.o = b.o AND a.w <> b.w";
   const std::string both = "FROM orders JOIN parts ON orders.o = parts.o";
@@ -92,10 +93,16 @@ int main() {
     }
   }
   CHECK(!wrong);
-  // The condition fails for one pair. It is tested although another partner was found before.
+  // The condition can fail for a pair that comes behind the first partner. So all pairs are still tested.
+  const auto cast = [](const std::string& table) {
+    return "SELECT count(*) FROM orders WHERE o IN (SELECT a.o FROM parts a, " + table +
+        " b WHERE a.o = b.o AND a.w + CAST(b.text AS INTEGER) > 0)";
+  };
+  const auto found = Run(session, cast("parts"));
+  CHECK(found.rows == (Rows{{10}}) && found.joined == (std::vector<uint64_t>{10, 160}));
   bool failed = false;
   try {
-    Run(session, "SELECT count(*) FROM orders WHERE o IN (SELECT a.o FROM parts a, parts b WHERE a.o = b.o AND a.w + CAST(b.text AS INTEGER) > 0)");
+    Run(session, cast("typo"));
   } catch (const EngineError&) {
     failed = true;
   }
