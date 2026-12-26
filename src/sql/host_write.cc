@@ -66,9 +66,9 @@ std::unique_ptr<HostWrite> HostWrite::To(const detail::ActiveStatement& statemen
 }
 
 HostWrite::~HostWrite() {
-  if (writer_) writer_->Abandon();
+  if (writer_) detail::ActiveStatement::OnItsOwn([&] { writer_->Abandon(); });
   writer_.reset();
-  if (target_ && !ended_) transaction_->Rollback();
+  if (target_ && !ended_) detail::ActiveStatement::OnItsOwn([&] { transaction_->Rollback(); });
 }
 
 bool HostWrite::HasDefault(size_t column) const noexcept {
@@ -107,7 +107,7 @@ int64_t HostWrite::Insert(const detail::ActiveStatement& statement, const Query&
     const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
     while (const auto batch = stream.Next()) {
       if (!batch->num_rows()) continue;
-      const Batch checked = MakeBatch(budget, schema, batch->num_rows(), Columns(*batch));
+      const Batch checked = WithSchema(budget, *batch, schema);
       try {
         (void)statement.AskHost([&](const BindContext&) {
           RuntimeAccess::GiveRows(statement.session(), [&] { writer_->Insert(checked); });
@@ -136,7 +136,7 @@ int64_t HostWrite::Insert(const detail::ActiveStatement& statement, const Query&
   check_cancelled();
   // The host decides from here on, also about a cancel.
   ended_ = true;
-  transaction_->Commit(statement.token());
+  ActiveStatement::OnItsOwn([&] { transaction_->Commit(statement.token()); });
   return static_cast<int64_t>(count);
 }
 }  // namespace sql

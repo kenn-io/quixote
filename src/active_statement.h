@@ -60,7 +60,7 @@ class ActiveStatement {
   template <class F>
   auto AskHost(F ask) const {
     Check();
-    const Asking asking(*this);
+    const Asking asking(this);
     return WithCleanup([&] {
       auto answer = [&] {
         try { return ask(context_); }
@@ -72,6 +72,13 @@ class ActiveStatement {
       Check();
       return answer;
     }, [&] { Check(); });
+  }
+  // Runs a call to the host that is no part of any statement on this thread, such as a commit. What the host plans inside
+  // of it reads a moment of its own, and is not cancelled together with the statement that ends here.
+  template <class F>
+  static void OnItsOwn(F call) {
+    const Asking asking(nullptr);
+    call();
   }
   // Throws what the host has thrown when it was asked, if it did. The planner can try something else after an error,
   // such as another type. It must not do that after an error of the host, which would be asked again.
@@ -91,10 +98,10 @@ class ActiveStatement {
 
  private:
   friend class ActiveStatements;
-  // While the host is asked on this thread. A statement that it plans to find its answer belongs to this one.
+  // While the host is asked on this thread. A statement that it plans to find its answer belongs to this one, if any.
   class Asking {
    public:
-    explicit Asking(const ActiveStatement& statement) noexcept;
+    explicit Asking(const ActiveStatement* statement) noexcept;
     ~Asking();
     Asking(const Asking&) = delete;
     Asking& operator=(const Asking&) = delete;

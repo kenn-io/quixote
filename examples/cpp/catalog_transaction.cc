@@ -21,6 +21,11 @@ const Schema kImports{{{"number", Type::Int64, false, {}}}, {}};
 using Tables = std::map<std::string, std::vector<Batch>>;
 const Tables kEmpty{{"orders", {}}, {"imports", {}}};
 const Schema& SchemaOf(std::string_view table) { return table == "orders" ? kOrders : kImports; }
+// Returns new tables, so that nothing has changed if this throws.
+Tables Joined(Tables tables, const Tables& rows) {
+  for (const auto& [name, batches] : rows) tables[name].insert(tables[name].end(), batches.begin(), batches.end());
+  return tables;
+}
 
 // What all sessions see. A real shop would be a server or a lake.
 struct Shop {
@@ -32,7 +37,7 @@ struct Shop {
   }
   void Add(const Tables& rows) {
     std::lock_guard lock(mutex);
-    for (const auto& [name, batches] : rows) tables[name].insert(tables[name].end(), batches.begin(), batches.end());
+    tables = Joined(tables, rows);
   }
 };
 
@@ -83,8 +88,7 @@ class ShopSession : public Catalog {
     // The statement has succeeded. While the session has work open, its rows only join that.
     void Commit(const CancelToken&) override {
       if (!session_.work_) return session_.shop_->Add(rows_);
-      for (auto* to : {&session_.work_->tables, &session_.work_->added})
-        for (const auto& [name, batches] : rows_) (*to)[name].insert((*to)[name].end(), batches.begin(), batches.end());
+      session_.work_ = Work{Joined(session_.work_->tables, rows_), Joined(session_.work_->added, rows_)};
     }
     void Rollback() noexcept override { rows_.clear(); }
 

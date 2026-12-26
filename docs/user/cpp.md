@@ -339,12 +339,13 @@ The program prints `copied=2` and `refused, orders=4`.
 
 - **The order of the calls.** `BeginStatement`, `ResolveWriteTarget`, `open`, one `Insert` for
   each batch, `Finish`, `Commit`. They come one after another on the thread that called
-  `Execute`, and each may wait. Without rows, only `Insert` is left out. The number of rows that `Execute`
-  returns is what `Insert` got.
+  `Execute`, and each may wait. Without rows, only `Insert` is left out. The number of rows that
+  `Execute` returns is what `Insert` got.
 - **Failures.** If the query, a call or a cancel ends the statement before `Commit`, Quixote
   calls `Abandon`, unless there is no writer or it called `Finish` before, and then
-  `Rollback`. The caller of `Execute` gets the error that came first. An exception of yours
-  arrives unchanged.
+  `Rollback`. The caller of `Execute` gets the error that came first. An exception from
+  one of these calls arrives unchanged. An `EngineError` from your source or function in the query
+  can get the name of the table in front of its text.
 - **The commit.** What `Commit` does is the result, also if somebody cancels meanwhile. If it
   throws, Quixote calls nothing more, and the caller gets your exception. The rows may be there
   even so, for example if the answer of a server was lost. So say in your exception whether it
@@ -367,7 +368,7 @@ The program prints `copied=2` and `refused, orders=4`.
   `Insert`. If you keep batches, their memory counts as held by you. This does not stop the
   statement, so limit it yourself. But another query, such as one that you run in `Commit`,
   fails at its start if the runtime has too little room beside them.
-- **Slow writers.** Until your last `Insert` returns, the query keeps the memory that it has
+- **Slow writers.** While you are in `Insert`, the query mostly keeps the memory that it has
   reserved, and other queries of the runtime may have to wait for it. In `Finish` and `Commit`
   it has given it back. So a long upload is better placed there than in `Insert`.
 - **Small batches.** Batches come as the query makes them, and one can have a single row. If

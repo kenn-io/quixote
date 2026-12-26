@@ -670,14 +670,32 @@ void StatementsInsideOfCalls() {
     CHECK(f.store->TakeCalls() == expected);
   }
   CHECK(f.Column(0, "log") == (Cells{1, 1, 2, 3}) && f.Column(0).size() == 3);
-  // What such a call reads is not from the moment of the statement around all this, which is older than the first INSERT.
-  Cells seen;
-  f.store->on_call = [&](const std::string& call, const CancelToken&) {
-    if (call == "finish") seen.push_back(Values(*f.session.Execute("SELECT count(*) FROM store.s.log").table, 0).at(0));
-  };
-  f.store->on_read = [&](const BindContext&) { f.session.Execute("INSERT INTO store.s.log VALUES (4); INSERT INTO store.s.log VALUES (5)"); };
-  CHECK(Values(*f.session.Execute("SELECT v.one + count(l.n) FROM store.s.view AS v, store.s.log AS l GROUP BY v.one").table, 0) == Cells{5});
-  CHECK(seen == (Cells{4, 5}) && f.Column(0, "log").size() == 6);
+}
+
+// What a call of the writer or the transaction reads is not from the moment of a lookup around the INSERT, which is older.
+// It does not matter which session runs the INSERT.
+void CallsReadTheirOwnMoment() {
+  for (const bool same_session : {true, false}) {
+    for (const std::string where : {"open 0", "finish", "commit", "abandon", "rollback"}) {
+      Fixture f;
+      Session other(f.runtime, 16 << 20);
+      other.RegisterCatalog("store", f.store);
+      Session& writes = same_session ? f.session : other;
+      Cells seen;
+      f.store->on_call = [&](const std::string& call, const CancelToken&) {
+        if (call == where) seen.push_back(Values(*f.session.Execute("SELECT count(*) FROM store.s.log").table, 0).at(0));
+      };
+      f.store->on_read = [&](const BindContext&) {
+        writes.Execute("INSERT INTO store.s.log VALUES (1); INSERT INTO store.s.log VALUES (2)");
+        // The column of the other table takes no null.
+        Fails([&] { writes.Execute("INSERT INTO store.s.t VALUES (NULL, 1)"); });
+      };
+      const auto result = f.session.Execute("SELECT v.one + count(l.n) FROM store.s.view AS v LEFT JOIN store.s.log AS l ON true GROUP BY v.one");
+      CHECK(Values(*result.table, 0) == Cells{1});  // The statement around all this keeps its own.
+      const Cells expected = where == "abandon" || where == "rollback" ? Cells{2} : Cells{0, 1};
+      if (seen != expected || f.Column(0, "log").size() != 2) throw std::runtime_error(where + (same_session ? "" : ", another session"));
+    }
+  }
 }
 
 // While the host takes rows, their query keeps its memory, so another one could wait for it for ever.
@@ -758,9 +776,9 @@ void MoreRowsThanMemory() {
   class Sum : public TableWriter {
    public:
     Sum(int64_t& rows, const Runtime& runtime) : rows_(rows), runtime_(runtime) {}
-    // The query keeps its memory while it gives rows, and no longer.
+    // The query keeps its memory while it gives rows, and no longer. Its end can come while the last ones are here.
     void Insert(const Batch& rows) override {
-      CHECK(runtime_.stats().active_reserved_bytes > 0);
+      CHECK(rows_ || runtime_.stats().active_reserved_bytes > 0);
       rows_ += rows.num_rows();
     }
     void Finish() override { CHECK(runtime_.stats().active_reserved_bytes == 0); }
@@ -805,6 +823,25 @@ void BatchesThatAWriterKeeps() {
   writer->kept.clear();
   CHECK(f.runtime->stats().held_bytes == 0);
   CHECK(f.session.Execute("SELECT 1").table->num_rows() == 1);
+  // Small batches are mostly the descriptions of their columns. They count as those of a stream do.
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  f.session.RegisterTable("tiny", Table::FromBatches(schema, {FixtureBatch(schema, {{1}})}));
+  std::string rows = "SELECT x + 1 AS id, x AS v FROM tiny";
+  for (int i = 0; i < 5; ++i) rows += " UNION ALL " + rows;
+  std::vector<Batch> streamed;
+  {
+    auto stream = f.session.Sql(rows).Stream();
+    while (const auto batch = stream.Next()) streamed.push_back(*batch);
+  }
+  const auto of_a_stream = f.runtime->stats().held_bytes;
+  const auto batches = streamed.size();
+  streamed.clear();
+  CHECK(batches == 32 && f.runtime->stats().held_bytes == 0);
+  f.store->on_call = [](const std::string&, const CancelToken&) {};
+  CHECK(f.Run("INSERT INTO store.s.t " + rows) == 32);
+  CHECK(writer->kept.size() == batches && f.runtime->stats().held_bytes >= of_a_stream);
+  writer->kept.clear();
+  CHECK(f.runtime->stats().held_bytes == 0);
 }
 }  // namespace
 
@@ -827,6 +864,7 @@ int main() {
       {"failed allocations", WithoutMemory},
       {"more rows than memory", MoreRowsThanMemory},
       {"kept batches", BatchesThatAWriterKeeps},
+      {"a moment of their own", CallsReadTheirOwnMoment},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
