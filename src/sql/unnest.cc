@@ -502,11 +502,20 @@ Rows WithDomain(const Domain& domain, const Query& joined, Relation rel) {
 
 RowsOfDomain PlanRowsFor(PlannerState& st, const std::shared_ptr<QueryAst>& query, Relation& outer, Domains& domains, bool ordered);
 
+// Plans a query without outer values, which fails, and so says which part of it reads the outer query where none can. Its
+// common table expressions are in scope.
+[[noreturn]] void FailToRead(PlannerState& st, QueryAst query) {
+  query.ctes.clear();
+  (void)PlanQuery(st, query);
+  Fail(query.pos, "a subquery cannot read the outer query here", ErrorCode::NotImplemented);
+}
+
 // Both sides have their rows for each row of one domain, which is a further part of what they are compared by.
 RowsOfDomain PlanSetOpFor(PlannerState& st, const QueryAst& query, const SetOpAst& op, Relation& outer, Domains& domains, bool ordered) {
   std::optional<RowsOfDomain> left, right;
   if (PartReadsOuter(st, op.left, outer.columns)) left = PlanRowsFor(st, op.left, outer, domains, false);
   if (PartReadsOuter(st, op.right, outer.columns)) right = PlanRowsFor(st, op.right, outer, domains, false);
+  if (!left && !right) FailToRead(st, query);
   auto domain = left ? left->domain : right->domain;
   if (left && right && left->domain != right->domain) {
     std::vector<size_t> columns;
@@ -559,10 +568,7 @@ RowsOfDomain PlanRowsFor(PlannerState& st, const std::shared_ptr<QueryAst>& quer
   const auto& select = with_parts ? *with_parts : *query;
   if (!from) from = scope.PlanFrom(select).columns;
   const auto reads = FindOuterReads(st, select, *from, outer.columns);
-  if (reads.columns.empty()) {
-    (void)PlanQuery(st, select);  // says which part of it reads the outer query
-    Fail(query->pos, "a subquery cannot read the outer query here", ErrorCode::NotImplemented);
-  }
+  if (reads.columns.empty()) FailToRead(st, select);
   const auto domain = domains.Of(st, outer, reads.columns);
   return {PlanRows(st, select, reads, *domain, ordered), domain};
 }
@@ -677,7 +683,7 @@ KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAs
 
 }  // namespace
 
-bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer) {
+bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer, bool ctes_known) {
   auto& known = st.FactsOf(query).parts_read_outer;
   if (known) return *known;
   const auto* op = std::get_if<SetOpAst>(&query->body);
@@ -689,8 +695,13 @@ bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, co
   bool found = any_part([&](const auto& part) { return NamesOuter(*part, outer); });
   if (found) {
     OuterScope scope(st, outer, *query, true);
-    const CteScope ctes = scope.PlanCtes(*query);
-    found = any_part([&](const auto& part) { return PartReadsOuter(st, part, outer); });
+    const auto look = [&] { return any_part([&](const auto& part) { return PartReadsOuter(st, part, outer); }); };
+    if (ctes_known) {
+      found = look();
+    } else {
+      const CteScope ctes = scope.PlanCtes(*query);
+      found = look();
+    }
   }
   known = found;
   return found;
@@ -698,7 +709,7 @@ bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, co
 
 bool ReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer) {
   if (!NamesOuter(*query, outer)) return false;
-  if (!std::holds_alternative<SelectAst>(query->body)) return PartsReadOuter(st, query, outer);
+  if (!std::holds_alternative<SelectAst>(query->body)) return PartsReadOuter(st, query, outer, false);
   auto& facts = st.FactsOf(query);
   if (facts.parts_read_outer == true) return true;
   auto& from = facts.from;
@@ -966,7 +977,7 @@ std::optional<Relation> OuterScope::PlanFromAlone(const std::shared_ptr<QueryAst
   }
   // Not in the handler, as in WithCleanup.
   st_.outer_scopes.back().reader = "";
-  if (!std::exchange(st_.outer_read, before) || !PartsReadOuter(st_, sub, *st_.outer_scopes.back().columns)) std::rethrow_exception(std::move(error));
+  if (!std::exchange(st_.outer_read, before) || !PartsReadOuter(st_, sub, *st_.outer_scopes.back().columns, true)) std::rethrow_exception(std::move(error));
   return std::nullopt;
 }
 

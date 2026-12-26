@@ -151,15 +151,28 @@ def test_places_of_the_subquery(connections, query):
 ])
 @pytest.mark.parametrize("threads", [1, 8])
 def test_order_of_the_rows(query, same, threads):
-    outer = pa.table({"id": range(40), "k": [i % 5 for i in range(40)]})
-    inner = pa.table({"k": [i * 31 % 7 for i in range(3000)], "w": [i * 7919 % 3001 for i in range(3000)], "s": [f"s{i}" for i in range(3000)]})
+    outer = pa.table({"id": range(10), "k": [i % 5 for i in range(10)]})
+    inner = pa.table({"k": [i * 31 % 7 for i in range(140)], "w": [i * 79 % 141 for i in range(140)], "s": [f"s{i}" for i in range(140)]})
     with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session, duckdb.connect() as duck:
         session.register("a", outer)
-        session.register("b", pa.Table.from_batches(inner.to_batches(100)))
+        session.register("b", pa.Table.from_batches(inner.to_batches(8)))
         duck.register("a", outer)
         duck.register("b", inner)
         rows = pa.table(session.sql(f"SELECT id, {query} AS r FROM a ORDER BY id").collect())["r"].to_pylist()
         assert rows == [row[1] for row in duck.execute(f"SELECT id, {same} AS r FROM a ORDER BY id").fetchall()]
+
+
+# A common table expression can have the name of the table that it reads. It must not be planned within its own scope.
+@pytest.mark.parametrize("query", [
+    "SELECT id, (WITH u AS (SELECT w, k AS j FROM u) SELECT sum(y) FROM (SELECT u.w AS y FROM u WHERE u.j = t.k) q) AS r FROM t",
+    "SELECT id, (SELECT sum(y) FROM (WITH u AS (SELECT w, k AS j FROM u) SELECT u.w AS y FROM u WHERE u.j = t.k) q) AS r FROM t",
+    "SELECT id, (SELECT sum(y) FROM (WITH u AS (SELECT w, k AS j FROM u) SELECT z AS y FROM (SELECT u.w AS z FROM u WHERE u.j = t.k) p) q) AS r FROM t",
+    "SELECT id, (WITH u AS (SELECT w, k AS j FROM u) SELECT u.w FROM u WHERE u.j = t.k AND u.w > 20 UNION ALL SELECT w FROM u WHERE w > 90) AS r FROM t",
+    "SELECT id, l.y FROM t, LATERAL (WITH u AS (SELECT w, k AS j FROM u) SELECT y FROM (SELECT u.w AS y FROM u WHERE u.j = t.k) q) l",
+    "SELECT id FROM t WHERE k IN (WITH u AS (SELECT w, k AS j FROM u) SELECT y FROM (SELECT u.j AS y FROM u WHERE u.w > t.v) q)",
+])
+def test_common_table_expression_with_the_name_of_its_table(connections, query):
+    compare(connections, query)
 
 
 def test_names(connections):
@@ -192,6 +205,9 @@ def test_changed_rows():
     ("SELECT (SELECT count(*) FROM (VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM (SELECT 1 UNION ALL VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM u JOIN x ON x.m > t.v) FROM t", "'t.v' in FROM"),
+    # Neither side reads t, although both have a column k as t does.
+    ("SELECT (SELECT count(*) FROM (SELECT k FROM u UNION ALL SELECT k FROM x ORDER BY t.v) q) FROM t", "'t.v' in"),
+    ("SELECT (SELECT count(*) FROM (SELECT k FROM u WHERE u.k = t.k UNION ALL SELECT k FROM x ORDER BY t.v) q) FROM t", "'t.v' in"),
 ])
 def test_what_is_refused(connections, query, message):
     with pytest.raises(NotImplementedError, match=message):

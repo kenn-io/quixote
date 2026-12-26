@@ -658,7 +658,7 @@ class OuterScope {
   CteScope PlanCtes(const QueryAst& sub);
   Relation PlanFrom(const QueryAst& sub);
   // The same, for a SELECT whose facts do not tell its columns yet. Nothing if a derived table in it reads the outer query,
-  // which PlanPartsForOuter then plans. A FROM that needs none of that is planned once.
+  // which PlanPartsForOuter then plans. A FROM that needs none of that is planned once. After PlanCtes, like PlanFrom.
   std::optional<Relation> PlanFromAlone(const std::shared_ptr<QueryAst>& sub);
 
  private:
@@ -753,7 +753,9 @@ struct Unnested {
   std::vector<std::string> outer_keys, inner_keys;
 };
 // Whether a derived table in the FROM of a query, or an arm of a set operation, reads the query with the columns `outer`.
-bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer);
+// `ctes_known` says that its common table expressions are in scope. Planned again there, one that is called like the table
+// it reads would read itself.
+bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer, bool ctes_known);
 // Whether a query reads the outer one, there or in its own clauses.
 bool ReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer);
 // The same query with those parts planned, each for the outer values that it reads. They are tables now, whose keys

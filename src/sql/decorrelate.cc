@@ -4641,7 +4641,7 @@ class JoinableSubquery {
     const auto find_reads = [&] { return FindOuterReads(st, query(), *from, rel.columns); };
     if (std::holds_alternative<SelectAst>(sub_.body)) {
       if (facts.parts_read_outer != true && from && find_reads().columns.empty()) return;
-    } else if (!PartsReadOuter(st, subquery, rel.columns)) {
+    } else if (!PartsReadOuter(st, subquery, rel.columns, false)) {
       return;
     }
     const CteScope ctes = scope_.PlanCtes(sub_);
