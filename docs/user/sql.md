@@ -552,11 +552,14 @@ specification under `QUALIFY`.
   value itself.
 - `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
   from the row with the greatest or least `y`, ignoring rows where either is
-  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
-  without the `ORDER BY` it takes any.
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them in that
+  order.
 - `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
+- Where rows still tie, `last` takes the one that stands last in a table or in its
+  files, and the others the one that stands first. After a join, a grouping, a
+  union, a window or a sort they take any.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
