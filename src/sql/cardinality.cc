@@ -720,6 +720,14 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     JoinCardEstimate inner = EstimateEquiJoinCardinality(
         left.rows, left.base_rows, right.rows, right.base_rows, keys);
     double inner_rows = inner.rows;
+    // Keys without a partner are gone from the result. Only their shared range is left for the next join.
+    const auto keep_shared = [](QueryStats& side, size_t c, const ColumnDomain& own, const ColumnDomain& other) {
+      if (c < side.domains.size()) side.domains[c] = SharedDomain(own, other);
+    };
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (j.type == JoinType::Inner || j.type == JoinType::LeftSemi) keep_shared(left, j.left_keys[i], keys[i].first, keys[i].second);
+      if (j.type == JoinType::Inner || j.type == JoinType::RightSemi) keep_shared(right, j.right_keys[i], keys[i].second, keys[i].first);
+    }
     if (j.filter) {
       ApplyPredicates(inner_rows, j.filter->predicates, {});
     }
