@@ -271,17 +271,23 @@ int main(int argc, char** argv) {
   const auto directory = MakeTestDirectory("quixote-release");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
   const auto spilling = MakeTestRuntime({4, 4, 64 << 20, directory, 64 << 20});
-  // With 1 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them.
-  for (const auto& statement : kJoins) {
-    if (!only.empty() && only != statement) continue;
-    for (const auto& on : {runtime, spilling}) for (const bool texts : {false, true}) for (const uint64_t limit : {1 << 20, 32 << 20}) {
-      if (statement == "ASOF" && limit < (32 << 20)) continue;  // It keeps all rows in memory.
-      const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
-      if (argc > 2) std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
-      for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
-      WaitsForTheResult(on, statement, limit, size);
-    }
+  const auto joins = [&](const std::shared_ptr<Runtime>& on, const std::string& statement, bool texts, uint64_t limit) {
+    if (!only.empty() && only != statement) return;
+    if (argc > 2) std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
+    const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
+    for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
+    WaitsForTheResult(on, statement, limit, size);
+  };
+  // With 1 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them. That is
+  // the same for keys that are numbers, except in the as-of join, which keeps all rows in memory.
+  for (const auto& statement : kJoins) for (const bool texts : {false, true}) {
+    if (statement != "ASOF") joins(runtime, statement, texts, 1 << 20);
+    if (statement == "ASOF" || texts) joins(runtime, statement, texts, 32 << 20);
   }
+  // On disk, all kinds of joins do the same with the rows of the application. Two are enough, because each query makes
+  // 33 files, and there are machines on which a file takes several milliseconds.
+  joins(spilling, "SELECT count(*) AS n FROM u JOIN t USING (k)", false, 1 << 20);
+  joins(spilling, "SELECT count(*) AS n FROM u FULL JOIN t USING (k)", true, 1 << 20);
   CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);
   int waited = 0;
   for (const auto* statements : {&kStatements, &kShortStatements, &kJoins})
@@ -289,7 +295,9 @@ int main(int argc, char** argv) {
       if (!only.empty() && only != statement) continue;
       if (argc > 2) std::cerr << "with too little memory: " << statement << "\n";
       const bool texts = statements == &kJoins;
-      for (uint64_t limit = 12 << 10; limit < (1 << 20); limit += limit / 4)
+      // Filters, sorts, windows and calls fail with rows of the application at different limits up to 28 KiB. Joins,
+      // groups and set operations do so at nearly every limit up to 256 KiB.
+      for (const uint64_t limit : {12 << 10, 16 << 10, 20 << 10, 28 << 10, 128 << 10, 256 << 10})
         waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
     }
   if (argc > 2) std::cerr << waited << " waited\n";

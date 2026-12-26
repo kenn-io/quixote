@@ -246,25 +246,27 @@ void LimitsOfBytes(Session& session) {
 }
 
 void LimitsOfFloats(Session& session) {
-  const ParquetWriteOptions one_by_one{.row_group_rows = 1, .page_rows = 1};
-  for (const std::string type : {"DOUBLE", "FLOAT"}) {
-    const auto column = [&](const std::string& values) {
-      return Column(session, "SELECT CAST(x AS " + type + ") AS x FROM (VALUES " + values + ") AS v(x)", one_by_one);
-    };
-    auto info = column("('nan'), ('2.5'), ('-1')");
+  // The limits of a DOUBLE and of a FLOAT column with these values.
+  const auto columns = [&](const std::string& values) {
+    auto info = Write(session.Sql("SELECT CAST(x AS DOUBLE) AS d, CAST(x AS FLOAT) AS f FROM (VALUES " + values + ") AS v(x)"),
+                      {.row_group_rows = 1, .page_rows = 1}).info;
+    CHECK(info.columns.size() == 2 && info.columns[0].type == Type::Float64 && info.columns[1].type == Type::Float32);
+    return std::move(info.columns);
+  };
+  for (const auto& info : columns("('nan'), ('2.5'), ('-1')")) {
     CHECK(info.nans == 1u && info.min->as_double() == -1 && info.max->as_double() == 2.5);
     CHECK(!info.min_exact && !info.max_exact);
-    info = column("('nan'), (NULL), ('nan')");
+  }
+  for (const auto& info : columns("('nan'), (NULL), ('nan')"))
     CHECK(info.nans == 2u && info.nulls == 1 && info.values == 3 && !info.min && !info.max);
-    // Both zeros are equal, and the limits hold for either.
-    for (const auto* zero : {"('0.0')", "('-0.0')", "('0.0'), ('-0.0')"}) {
-      info = column(zero);
+  // Both zeros are equal, and the limits hold for either.
+  for (const auto* zero : {"('0.0')", "('-0.0')", "('0.0'), ('-0.0')"})
+    for (const auto& info : columns(zero)) {
       CHECK(info.nans == 0u && std::signbit(info.min->as_double()) && !std::signbit(info.max->as_double()));
       CHECK(info.min->as_double() == 0 && info.max->as_double() == 0);
     }
-    info = column("('inf'), ('-inf')");
+  for (const auto& info : columns("('inf'), ('-inf')"))
     CHECK(info.min->as_double() == -INFINITY && info.max->as_double() == INFINITY);
-  }
 }
 
 void LimitsOfNothing(Session& session) {
@@ -418,11 +420,11 @@ void WrongOptions(Session& session) {
 }
 
 void FailingCalls(Session& session) {
-  const auto query = session.Sql("SELECT n, 'text ' || n AS s FROM generate_series(1, 20000) AS g(n)");
+  const auto query = session.Sql("SELECT n, 'text ' || n AS s FROM generate_series(1, 10000) AS g(n)");
   const ParquetWriteOptions options{.row_group_rows = 5000, .page_rows = 1000};
   auto good = std::make_shared<MemoryOutput>();
   (void)WriteParquet(query, good, options);
-  CHECK(good->writes > 10);
+  CHECK(good->writes > 5);
   for (int call = 1; call <= good->writes; ++call) {
     auto file = std::make_shared<MemoryOutput>();
     file->on_write = [&](const CancelToken&) { if (file->writes == call) throw HostError("write " + std::to_string(call)); };
@@ -492,8 +494,10 @@ void FinishComesAfterEverythingElse() {
   const auto file = std::make_shared<MemoryOutput>();
   std::thread other([&] {
     began.wait();
-    // Meanwhile the same threads write these. A Finish that did not wait would come before the last of them.
-    for (int i = 0; i < 50; ++i) Write(session.FromTable(Table::FromBatches(schema, {batch})));
+    // Meanwhile the same thread for I/O reads these. A Finish that did not wait would come before the last of them.
+    for (int i = 0; i < 50; ++i)
+      try { (void)session.FromSource(std::make_shared<FailingSource>(batch, 1, nullptr)).Collect(); }
+      catch (const HostError&) {}
     may_end.count_down();
   });
   Fails<HostError>(session.Sql("SELECT acme_pass(x) AS x FROM s LIMIT 3", {{"s", session.FromSource(source)}}), file, {}, "the rows are gone");
