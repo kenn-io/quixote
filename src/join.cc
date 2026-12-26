@@ -3090,10 +3090,13 @@ class GraceJoin {
   }
 
   // Every context can hold a batch, so bound them together by the limit. More of them than holders_ can wait in the
-  // next steps if there are few cores. So the last eighth of the memory has room for one in each context.
+  // next steps if there are few cores: for each context one until its turn comes, and one that a later step works with.
+  // So the last part of the memory has room for these. That is an eighth of the limit for their rows, and what a batch
+  // takes without any row, which can be more if it has many columns.
   uint64_t PairShare() const {
     const auto limit = budget_->state()->limit, free = budget_->state()->Available();
-    const auto large = free > limit / 8 ? (free - limit / 8) / 4 : 0;
+    const auto last = limit / 8 + 2 * all_contexts_ * plan_.schema.fields.size() * sizeof(Column);
+    const auto large = free > last ? (free - last) / 4 : 0;
     return std::min(limit / 16 / holders_, std::max(large, free / 4 / all_contexts_));
   }
 

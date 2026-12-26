@@ -384,7 +384,8 @@ class ColumnEncoder {
     const auto type = schema.fields[source_index_].type;
     if (type == Type::Boolean)
       return EncodeBooleans(slices, rows, schema.fields[source_index_].nullable, options);
-    if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type == Type::Date64() || type.id() == TypeId::Timestamp)
+    if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type == Type::Date64() ||
+        type.id() == TypeId::Timestamp || type.is_time())
       return EncodeDictionaryOrDelta(slices, rows, schema.fields[source_index_], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
@@ -978,6 +979,7 @@ uint64_t WriterWorkingBytes(const Schema& schema, const EncodingOptions& options
   total.Add(workers, EncoderAllowance(schema, options) + sizeof(ExecutionContext) + sizeof(ColumnEncoder));
   total.Add(input.variable_bytes, 32); // payload trials, retained min/max and footer copies
   total.Add(rows, 4 * sizeof(Slice));
+  total.Add(2, IndexSpool::MostMemory(limit));  // Two while it grows.
   for (const auto& field : schema.fields) {
     if (field.type.is_nested()) return limit;
     const auto width = field.type.has_byte_offsets() ? field.type.offset_width() : FixedPayloadWidth(field.type);
@@ -1002,7 +1004,7 @@ class Writer final : public QuerySink {
         file_(std::move(file)), options_(options), footer_(std::move(footer)),
         groups_{Group(resource_.get()), Group(resource_.get())}, spent_(resource_.get()),
         group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
-        encoders_(EncoderCount(preparations), resource_.get()) {}
+        spool_(resource_.get(), budget_->limit), encoders_(EncoderCount(preparations), resource_.get()) {}
 
   InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
     if (cancelled_) return InvokeResult::Cancelled;
@@ -1178,7 +1180,6 @@ class Writer final : public QuerySink {
         : bytes(std::move(value)), indexes(resource), final(last) {}
   };
   bool wait_for_chunk_ = false;
-  IndexSpool spool_;
   int64_t index_bytes_ = 0;
   struct Group {
     uint64_t profile_start = 0;
@@ -1258,6 +1259,7 @@ class Writer final : public QuerySink {
   std::pmr::vector<int64_t> group_rows_;
   std::pmr::vector<ColumnSummary> summaries_;
   std::pmr::string bounds_;
+  IndexSpool spool_;
   std::pmr::vector<ColumnEncoder> encoders_;
   std::optional<Batch> carry_;
   uint64_t carry_offset_ = 0;

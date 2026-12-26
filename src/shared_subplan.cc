@@ -5,6 +5,7 @@
 #include "host_function.h"
 #include "iterate.h"
 #include "scan_predicate.h"
+#include "semi_joins.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
@@ -339,7 +340,7 @@ size_t OrderDependentStages(const BoundPlan& plan) {
   };
   size_t count = 0;
   for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-    count += stage->row_limit.has_value() + stage->ExtendsRows() +
+    count += stage->row_limit.has_value() + stage->CanAnswerDifferently() +
              (stage->aggregate && !std::ranges::all_of(stage->values, order_free));
   }
   return count;
@@ -696,6 +697,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   auto [root, producers] = BuildPlan(data, collect, contexts);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
+  UseSemiJoins(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);
 }
