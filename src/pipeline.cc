@@ -2186,10 +2186,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // follows an offset.
   uint64_t BatchBytes(const Batch& batch) {
     uint64_t bytes = 256;
-    const auto columns = Columns(batch);
-    for (size_t c = 0; c < columns.size(); ++c) {
-      const void* const buffer = columns[c].offsets.size() ? columns[c].offsets.data() : columns[c].values.data();
-      if (std::exchange(last_buffers_[c], buffer) != buffer || !buffer) bytes += BackingBytes(columns[c]);
+    auto last = last_buffers_.begin();
+    for (const auto& column : Columns(batch)) {
+      // Each by itself: texts of the same length can share their offsets.
+      for (const auto* buffer : {&column.values, &column.offsets, &column.validity})
+        if (const void* const at = buffer->data(); std::exchange(*last++, at) != at) bytes += buffer->capacity();
+      if (column.children)
+        for (const auto& child : column.children->columns) bytes += BackingBytes(child);
     }
     return bytes;
   }
@@ -2202,7 +2205,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::list<Received> next;
     std::exception_ptr error;
     try {
-      last_buffers_.resize(input_->schema.fields.size());
+      last_buffers_.resize(3 * input_->schema.fields.size());
       auto& batch = next.emplace_back().batch;
       batch = ReadSource(*input_->source, query);
       if (batch && batch->schema() != input_->schema) throw EngineError(ErrorCode::Type, "source batch schema changed");

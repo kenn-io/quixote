@@ -457,43 +457,53 @@ void EmptyBatchesCountToo() {
   }
 }
 
-// Rows from the end of large arrays. If each batch has an array of its own, few of them may wait. If all are slices of the
-// same one, they take no more memory than one of them.
+// Batches of one row that hold a large array. If each has an array of its own, few of them may wait, also if they share
+// another buffer: texts of the same length can have the same offsets. If all are slices of the same array, they take no more
+// memory than one of them.
 void LargeArraysDoNotPileUp() {
   const Quick quick(true);
-  struct Slices final : BatchSource {
-    Slices(bool s, std::atomic<int>& c) : same(s), calls(c) {}
-    const Schema& schema() const override { return kX; }
+  enum class Kind { Own, Texts, Same };
+  struct Large final : BatchSource {
+    Large(Kind k, std::atomic<int>& c) : kind(k), names{{{"x", k == Kind::Texts ? Type::Utf8 : Type::Int64, false, {}}}, {}}, calls(c) {}
+    const Schema& schema() const override { return names; }
     std::optional<Batch> Next() override {
       if (calls >= 100) return {};
       ++calls;
-      if (!same || !values) values = std::make_shared<const std::vector<int64_t>>(4000, 1);
+      const auto import = [&](auto values) { return detail::Buffer::Import(ledger, values, std::as_bytes(std::span(*values))); };
+      if (kind != Kind::Same || !values) values = std::make_shared<std::vector<int64_t>>(4000, 0x6161616161616161);
       std::vector<detail::Column> columns;
-      columns.emplace_back(detail::Buffer::Import(ledger, std::const_pointer_cast<std::vector<int64_t>>(values), std::as_bytes(std::span(*values))));
-      columns.back().offset = 3999;
-      return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), kX, 1, columns);
+      columns.emplace_back(import(values));
+      if (kind == Kind::Texts) columns.back().offsets = import(offsets);
+      else columns.back().offset = 3999;
+      return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), names, 1, columns);
     }
     void RequestCancel() noexcept override {}
-    const bool same;
+    const Kind kind;
+    const Schema names;
     std::atomic<int>& calls;
-    std::shared_ptr<const std::vector<int64_t>> values;
+    std::shared_ptr<std::vector<int64_t>> values;
+    const std::shared_ptr<std::vector<int32_t>> offsets = std::make_shared<std::vector<int32_t>>(std::initializer_list<int32_t>{0, 32000});
     std::shared_ptr<detail::MemoryLedger> ledger = std::make_shared<detail::MemoryLedger>();
   };
   auto runtime = Observed::Make({2, 1, 64 * MiB});
-  for (const bool same : {false, true}) {
+  for (const auto kind : {Kind::Own, Kind::Texts, Kind::Same}) {
     // A sixteenth of the memory limit is as much as two arrays.
     Session session(runtime, 1 * MiB);
     std::atomic<int> calls{0};
-    auto stream = From(session, std::make_shared<Slices>(same, calls)).Select({Col("x").Add(Lit(int64_t{1}))}).Stream({.max_contexts = 1});
+    const auto from = [&] {
+      calls = 0;
+      const auto source = std::make_shared<Large>(kind, calls);
+      return session.FromSource(source->schema(), [source](const ScanRequest&) { return source; });
+    };
+    auto stream = from().Stream({.max_contexts = 1});
     for (int i = 0; i < 40; ++i) CHECK(stream.Next()->num_rows() == 1);
     for (int i = 0; i < 1000; ++i) std::this_thread::yield();
     Observed::last->Drain();
-    if (!same) CHECK(calls <= 40 + 2 + 3);
+    if (kind != Kind::Same) CHECK(calls <= 40 + 2 + 3);
     stream.Close();
     Observed::calls = 0;
-    calls = 0;
-    CHECK(Values(From(session, std::make_shared<Slices>(same, calls)).Select({Col("x").Sum()}).Collect()) == Cells{100});
-    if (same) CHECK(Observed::calls <= 9);
+    CHECK(from().Collect().num_rows() == 100);
+    if (kind == Kind::Same) CHECK(Observed::calls <= 9);
   }
 }
 
