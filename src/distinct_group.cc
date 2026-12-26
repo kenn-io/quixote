@@ -740,6 +740,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   op.chunk_rows = chosen_chunk;
   op.more_partitions = chosen_p > usual_p;
   op.max_queued_bytes = std::clamp<size_t>(headroom / 8, 256ULL << 10, 32ULL << 20);
+  op.most_pass_rows = std::clamp(op.max_queued_bytes / (chosen_p * op.layout.row_stride), kFewestPassRows, kMostPassRows);
   op.max_recycled_chunks = std::clamp<size_t>(
       op.max_queued_bytes / std::max<size_t>(1, chosen_p * chosen_chunk * op.layout.row_stride * 2),
       1, kMaxRecycledChunks);
@@ -1667,7 +1668,7 @@ void DistinctState::DrainPartitionTry(size_t d, size_t p) {
   // use this table again, and the query fails with the error the drain raised.
   DrainPartitionLoop(d, p);
   if (operands_[d].more_partitions && part.table)
-    part.pass_rows.store(std::clamp(part.table->size(), kFewestPassRows, kMostPassRows), std::memory_order_relaxed);
+    part.pass_rows.store(std::clamp(part.table->size(), kFewestPassRows, operands_[d].most_pass_rows), std::memory_order_relaxed);
   part.draining.store(false, std::memory_order_release);
 }
 
@@ -1887,6 +1888,7 @@ void DistinctState::ResetAfterSpill() {
     op.chunk_rows = 0;
     op.more_partitions = false;
     op.max_queued_bytes = 0;
+    op.most_pass_rows = 0;
     op.max_recycled_chunks = 0;
     op.queued_bytes.store(0, std::memory_order_relaxed);
     op.spill_worker = 0;

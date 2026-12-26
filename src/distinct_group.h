@@ -345,6 +345,7 @@ class DistinctState {
     size_t chunk_rows = 0;
     bool more_partitions = false;  // Than usual, for a table each that fits into a cache.
     size_t max_queued_bytes = 0;
+    size_t most_pass_rows = 0;  // If all partitions wait for so many, the queues are full.
     size_t max_recycled_chunks = 0;
     std::atomic<size_t> queued_bytes{0};
     std::pmr::deque<Partition> partitions;
