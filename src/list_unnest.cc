@@ -385,11 +385,11 @@ uint64_t Plus(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX :
 // The number of elements in column `column` of the output of `plan`, at most. `rows` is that of its steps so far.
 std::optional<uint64_t> MostElements(const BoundPlan* plan, size_t column, uint64_t rows, const Table& table) {
   for (; plan; plan = plan->upstream.get()) {
-    if (plan->unnest) return {};
-    if (plan->window || plan->call) {
+    if (plan->AddsColumns()) {
       if (column >= plan->upstream->schema.fields.size()) return {};
-      continue;  // its first columns are those of the input
+      continue;
     }
+    if (plan->ExtendsRows()) return {};
     if (plan->aggregate && column >= plan->keys.size()) return {};
     const auto& value = *(plan->aggregate ? plan->keys : plan->values)[column];
     if (value.op == Op::TypedNull) return 0;

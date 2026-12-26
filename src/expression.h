@@ -454,10 +454,15 @@ struct BoundPlan {
   std::shared_ptr<const CallPlan> call;
   std::shared_ptr<const HostGroupPlan> host_groups;  // The stage groups its rows, but `aggregate` is not set.
   std::shared_ptr<const UnnestPlan> unnest;
+  // Questions about the kind of the stage. A new kind has to be in each that is true for it.
+  // Whether a second run over the same rows can give other ones: a window numbers tied rows as they arrive, and the
+  // host can answer in another way.
+  bool CanAnswerDifferently() const { return window || call || host_groups; }
+  // Whether every row of the input stays one row, with its columns in front of the new ones.
+  bool AddsColumns() const { return window || call; }
   // Whether the stage computes columns that depend on more than an expression: on the other rows,
-  // on the host, or on the number of rows it makes of one. Nothing may move across it, and running
-  // it twice is not the same as once.
-  bool ExtendsRows() const { return window || call || host_groups || unnest; }
+  // on the host, or on the number of rows it makes of one. Nothing may move across it.
+  bool ExtendsRows() const { return CanAnswerDifferently() || unnest; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
   // How many of the last columns no expression finds by their name.

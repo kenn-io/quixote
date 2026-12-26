@@ -167,13 +167,20 @@ void MemoryIsCharged() {
   const auto query = [&] { return Unnest(session.FromTable(table), {"a", "b"}).Select({CountRows()}); };
   const std::vector<Cell> count{int64_t(Expand(20000, true, false).id.size())};
   CHECK(Values(query().Collect({.memory_limit = 1 << 20, .max_contexts = 1})) == count);
-  bool refused = false;
-  try {
-    (void)Unnest(session.FromTable(table), {"a", "b"}).Sort({{"a"}}).Collect({.memory_limit = 64 << 10, .max_contexts = 1});
-  } catch (const EngineError& error) {
-    refused = error.code() == ErrorCode::ResourceLimit;
-  }
-  CHECK(refused);
+  // The same sum without the step fits the least limit, and with it does not.
+  const auto fits = [&](const Query& rows, uint64_t limit) {
+    try {
+      (void)rows.Select({Col("id").Sum()}).Collect({.memory_limit = limit, .max_contexts = 1});
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      return false;
+    }
+    return true;
+  };
+  uint64_t least = 1 << 10;
+  while (!fits(session.FromTable(table), least)) least += 1 << 10;
+  const auto expanded = Unnest(session.FromTable(table), {"a"});
+  CHECK(!fits(expanded, least + (4 << 10)) && fits(expanded, 1 << 20));
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 

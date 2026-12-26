@@ -201,8 +201,8 @@ SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
   NULL. In `FROM` every element meets every other one.
 - In a `SELECT` list it runs after window functions, and before `DISTINCT`, `ORDER BY`
   and `LIMIT`. As a key of `GROUP BY` it runs before the groups.
-- It cannot stand in `WHERE`, in an aggregate or in a window function. Call it in a
-  subquery in `FROM` and use the column there.
+- It cannot stand in `WHERE`, in an aggregate, in a window function or before `IN` and
+  `ANY` with a subquery. Call it in a subquery in `FROM` and use the column there.
 - Not supported yet: `unnest` of a struct or of an outer query's list, more than one
   level at a time, and `LEFT JOIN unnest(...)` with another condition than `true`.
 

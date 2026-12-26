@@ -244,7 +244,7 @@ class UnionThreads {
     std::vector<const BoundPlan*> stages;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
     for (const auto* stage : std::views::reverse(stages)) {
-      if (stage->window || stage->call || stage->unnest) return {};
+      if (stage->ExtendsRows()) return {};
       size_t parts = 0;
       for (const auto* exprs : {&stage->values, &stage->predicates, &stage->keys})
         for (const auto& e : *exprs) if (!IsPlain(*e, parts)) return {};

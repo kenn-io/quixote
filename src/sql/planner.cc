@@ -3527,6 +3527,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (!ast.args.empty()) self(self, ast.args[0], true);
       return;
     }
+    // The probe is computed before the rows are made.
+    if (in_probe && ast.kind == ExprKind::Call && (ast.text == "unnest" || ast.text == "unlist"))
+      Fail(ast.pos, ast.text + " cannot be compared with a subquery by IN, ANY or ALL. Call it in a subquery in FROM", ErrorCode::NotImplemented);
     if (in_probe && ast.kind == ExprKind::Call && ast.window) {
       auto bv = BindExpr(st, ast, rel.columns, nullptr, &windows);
       if (windows.size() > materialized_windows) {

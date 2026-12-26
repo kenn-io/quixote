@@ -923,6 +923,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
         if (const auto& o = stage.unnest->outputs[i]; !o.elements && o.column < stats.col_ndv.size())
           ndv[i] = stats.col_ndv[o.column];
       stats.col_ndv = std::move(ndv);
+      stats.unique.clear();
       stats.has_parquet_probe = false;
       continue;
     }

@@ -25,6 +25,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "host_aggregate.h"
+#include "list_unnest.h"
 #include "query.h"
 #include "quixote/aggregate_function.h"
 #include "quixote/error.h"
@@ -207,6 +208,9 @@ void SameAsSum() {
       {"SELECT count(*), sum(s) FROM (SELECT g, @(x) AS s FROM t GROUP BY g)"},
       {"WITH s AS (SELECT g, @(x) AS v FROM t GROUP BY g) SELECT a.g, a.v, b.v FROM s a JOIN s b ON a.g = b.g + 1"},
       {"SELECT @(x) FROM t UNION ALL SELECT @(id) FROM t"},
+      {"SELECT g, @(x), unnest(list(x)) FROM t GROUP BY g"},
+      {"SELECT s, unnest(l) FROM (SELECT @(x) AS s, list(id) AS l FROM t GROUP BY g)"},
+      {"WITH s AS (SELECT g, @(x) AS v FROM t GROUP BY g) SELECT v, unnest([g, v]) FROM s UNION ALL SELECT g, v FROM s"},
       {"SELECT g, @(x) - (SELECT @(x) FROM t) FROM t GROUP BY g"},
       {"SELECT t.g, @(u.x) FROM t JOIN t u ON t.id = u.g GROUP BY t.g"},
       {"SELECT DISTINCT @(x) > 0 FROM t GROUP BY g"},
@@ -711,6 +715,42 @@ Batch TextResult(size_t rows, size_t length) {
 
 // When the copy of a result does not fit, Quixote asks for fewer groups at a time, and for some of them again.
 // An error of the host is final, also one about memory.
+// The host can give other results when it is asked again, so both sides of a union read the same ones.
+void ACommonPartRunsOnce() {
+  Fixture f;
+  const std::string groups = "SELECT g, acme_sum(x) AS s FROM t GROUP BY g";
+  for (const size_t contexts : {1, 4}) {
+    const auto finished = [&](const std::string& sql) {
+      f.host.finishes = 0;
+      (void)f.Run(sql, contexts);
+      return f.host.finishes.load();
+    };
+    detail::host_group_settings = {};
+    const auto once = finished(groups);
+    CHECK(once && finished("WITH q AS (" + groups + ") SELECT s FROM q UNION ALL SELECT g + s FROM q") == once);
+  }
+}
+
+// The number of threads for an unnest comes from the length of its lists. No column of the table tells it for the
+// lists that the host makes, whose columns have other places than those of the input.
+void NobodyKnowsHowLongAListOfTheHostIs() {
+  Fixture f;
+  f.session.RegisterAggregate("acme_items", Aggregate<int>{
+      .arguments = {Type::Int64},
+      .result = Type::List(Type::Int64),
+      .create = [](const AggregateRequest&) { return 0; },
+      .update = [](const Batch&, AggregateStates<int>) {},
+      .merge = [](auto, auto) {},
+      .finish = [](AggregateStates<const int>) -> Batch { throw std::logic_error("no query runs here"); },
+  });
+  for (const char* sql : {"SELECT unnest(acme_items(x)) FROM t GROUP BY g", "SELECT unnest(acme_items(x)) FROM t",
+                          "SELECT unnest(l) FROM (SELECT g, acme_sum(x), acme_sum(id), count(x), acme_items(x) AS l FROM t GROUP BY g)"}) {
+    const auto query = f.session.Sql(sql);
+    const auto& data = detail::QueryAccess::Data(query);
+    CHECK(data.input->table && !detail::MostRows(*data.plan, *data.input->table));
+  }
+}
+
 void ResultsAreAskedForAgain() {
   Fixture f(256 << 10);
   std::atomic<size_t> asked{0}, most{0};
@@ -818,7 +858,8 @@ int main(int argc, char** argv) {
       {"CancelBeforeTheMerge", CancelBeforeTheMerge}, {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
       {"ALimitEndsTheStates", ALimitEndsTheStates}, {"ALimitWaitsForTheLastThread", ALimitWaitsForTheLastThread},
       {"StopsEarly", StopsEarly},
-      {"MemoryLimit", MemoryLimit}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
+      {"MemoryLimit", MemoryLimit}, {"ACommonPartRunsOnce", ACommonPartRunsOnce},
+      {"NobodyKnowsHowLongAListOfTheHostIs", NobodyKnowsHowLongAListOfTheHostIs}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
       {"WrongResults", WrongResults}, {"Names", Names}, {"Refusals", Refusals}};
   int failed = 0;
   for (const auto& [name, test] : tests) {

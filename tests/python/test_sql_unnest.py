@@ -297,6 +297,8 @@ def test_a_condition_on_the_table_alone_runs_before_it(session):
         ("SELECT * FROM unnest(l) AS u, t", "unknown column: l"),
         ("SELECT * FROM t, unnest(l) AS u(x) JOIN s ON t.id = k", "from a table before the comma; write CROSS JOIN"),
         ("SELECT * FROM t, unnest(l) AS u(x) JOIN s USING (id)", "id"),
+        ("SELECT unnest(l) IN (SELECT 1) FROM t", "unnest cannot be compared with a subquery"),
+        ("SELECT id FROM t ORDER BY unnest(l) = ANY (SELECT 1)", "unnest cannot be compared with a subquery"),
         ("SELECT * FROM t, other.unnest(l)", "unknown table function: other.unnest"),
         ("SELECT (SELECT count(*) FROM unnest(l)) FROM t", "cannot read 'l' in FROM"),
     ],
