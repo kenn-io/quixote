@@ -2977,8 +2977,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   struct GroupSlice {
     size_t source, begin, end;
-    // The range counts bitmap words of dense counts, not group IDs.
+    // The range counts bitmap words of dense counts, not group IDs. It is one block, or the second half of one, and has so
+    // many keys.
     bool dense_words = false;
+    uint32_t dense_rows = 0;
   };
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -3169,7 +3171,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Merge disjoint blocks of the shared key domain in parallel.
       dense_merge_ = locals_.size() > 1 && groups_.size() > 1 &&
                      groups_[*dense].state->DistinctWords() > GroupState::kDenseBlockWords;
-      if (dense_merge_) dense_rows_.resize(groups_[*dense].state->DistinctWords() / GroupState::kDenseBlockWords);
+      if (dense_merge_) group_slices_.resize(groups_[*dense].state->DistinctWords() / GroupState::kDenseBlockWords);
       return;
     }
     const auto& destination = *groups_[largest].state;
@@ -3476,8 +3478,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (i == *merge_target_ || begin >= source.DistinctWords()) continue;
       added += target.MergeDistinctRange(source, begin, std::min(count, source.DistinctWords() - begin), carries);
     }
-    dense_rows_[begin / GroupState::kDenseBlockWords] = static_cast<uint32_t>(target.DistinctRows(begin, count));
+    const auto rows = static_cast<uint32_t>(target.DistinctRows(begin, count));
     lock.lock();
+    // Emitting is independent per key as well, so every context emits different
+    // blocks. The first one is the last slice, because they are taken from the
+    // back, and the ordered buffer keeps key order.
+    group_slices_[group_slices_.size() - 1 - begin / GroupState::kDenseBlockWords] = {*merge_target_, begin, begin + count, true, rows};
     target.FinishDistinctRange(added, carries);
     if (--dense_merging_ == 0 && merge_offset_ == words) {
       // Each context frees its own counts before it emits. Freeing all of
@@ -3488,9 +3494,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       merge_offset_ = 0;
       dense_merge_ = false;
       merged_ = true;
-      // Emitting is independent per key as well. Let every context emit a
-      // different part of the range; the ordered buffer keeps key order.
-      group_slices_.push_back({*merge_target_, 0, target.DistinctWords(), true});
       CountUnpublished();
       parallel_output_ = true;
       query.Wake();
@@ -3505,15 +3508,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return std::min<uint64_t>(16384, GroupHeadroom() / (publishers * 8 * kRowBytes));
   }
 
-  // The words of the next batch from `begin` on, once MergeDenseRange has counted the keys of each block.
-  size_t DenseBatchWords(size_t begin, size_t end) const {
-    constexpr auto block = GroupState::kDenseBlockWords;
+  // Takes the words of the next batch: half a block if it has too many keys, or else as many blocks as fit.
+  GroupSlice TakeDenseSlice() {
     const auto most = DenseBatchRows(locals_.size());
-    if (begin % block || dense_rows_[begin / block] > most) return block / 2;
-    end = std::min(end, begin + GroupState::kDenseStepWords);
-    size_t rows = 0, at = begin;
-    while (at < end && (rows += dense_rows_[at / block]) <= most) at += block;
-    return at - begin;
+    auto slice = group_slices_.back();
+    if (slice.dense_rows > most && slice.end - slice.begin == GroupState::kDenseBlockWords) {
+      slice.end = group_slices_.back().begin += GroupState::kDenseBlockWords / 2;
+      return slice;
+    }
+    group_slices_.pop_back();
+    while (!group_slices_.empty() && slice.dense_rows + group_slices_.back().dense_rows <= most &&
+           slice.end - slice.begin < GroupState::kDenseStepWords) {
+      slice.end = group_slices_.back().end;
+      slice.dense_rows += group_slices_.back().dense_rows;
+      group_slices_.pop_back();
+    }
+    return slice;
   }
 #endif
 
@@ -3564,16 +3574,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return InvokeResult::Ready;
     }
     auto slice = group_slices_.back();
-    auto& source = SliceSource(slice);
-    const auto begin = slice.begin;
     const bool dense_words = slice.dense_words;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    auto count = dense_words ? DenseBatchWords(begin, slice.end) : GroupBatchRows(*source.state, begin, slice.end);
-#else
-    auto count = GroupBatchRows(*source.state, begin, slice.end);
+    if (dense_words) slice = TakeDenseSlice();
 #endif
-    slice.end = begin + count;
-    if ((group_slices_.back().begin += count) == group_slices_.back().end) group_slices_.pop_back();
+    auto& source = SliceSource(slice);
+    const auto begin = slice.begin;
+    auto count = dense_words ? slice.end - begin : GroupBatchRows(*source.state, begin, slice.end);
+    if (!dense_words) {
+      slice.end = begin + count;
+      if ((group_slices_.back().begin += count) == group_slices_.back().end) group_slices_.pop_back();
+    }
     ordered_.Reserve(index, next_ordinal_++, 1);
     lock.unlock();
     auto& target = *source.state;
@@ -4754,7 +4765,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (target.DistinctWords()) {
       end = target.DistinctWords();
-      // As in DenseBatchWords, but nobody has counted the keys before.
+      // As in TakeDenseSlice, but nobody has counted the keys before.
       const auto last = std::min(end, group_output_ + GroupState::kDenseStepWords);
       const auto most = DenseBatchRows(1);
       size_t words = 0, rows = 0;
@@ -4906,7 +4917,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<GroupSlice> group_slices_{resource_.get()};
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
-  std::pmr::vector<uint32_t> dense_rows_{resource_.get()};  // How many keys each block of the merged arrays has.
   std::optional<ParallelGroupMerge> parallel_merge_;
   std::shared_ptr<RadixGroupState> radix_;
   // dense_merge_: contexts are adding ranges of dense counts to the merge
