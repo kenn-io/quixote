@@ -909,6 +909,32 @@ void EstimatesDecideWhichSideAJoinKeeps() {
   }
 }
 
+// Too few rows keep a grouping by numbers of a wide range from using arrays, but only if they were counted. A
+// host can be wrong, and a later change from a hash table to arrays costs time and memory.
+void AnEstimateKeepsNoGroupingFromArrays() {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const auto peak = [&](std::optional<uint64_t> estimate) {
+    auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    const auto table = session.FromSource(schema, [&](const ScanRequest&) {
+      return std::make_shared<EventSource>(std::make_shared<Log>(), schema, [&](int call) -> std::optional<Batch> {
+        if (call == 40) return {};
+        std::vector<Cell> keys;
+        for (int64_t i = 0; i < 1000; ++i) keys.push_back((i * 40 + call) * 100);
+        // Without a mask of nulls, which arrays do not take.
+        const auto batch = FixtureBatch(schema, {keys});
+        auto column = detail::Columns(batch)[0];
+        column.validity = {};
+        auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1 << 20);
+        return detail::MakeBatch(budget, schema, keys.size(), {&column, 1});
+      });
+    }, {.estimated_rows = estimate});
+    CHECK(Values(table.GroupBy({Col("k")}, {}).Select({CountRows()}).Collect()) == std::vector<Cell>{40'000});
+    return runtime->stats().peak_working_bytes;
+  };
+  CHECK(peak(1000) == peak({}));
+}
+
 // "2:3..8" is a range of the third column, "2:3.." one without an upper end. "10:='x'" is a text
 // that a value must equal and "10:!'x'" one that it must not. "2:null" and "2:not null" stand
 // alone; beside every other condition a null cannot pass.
@@ -1711,6 +1737,7 @@ int main() {
       {"late cancel", ALateCancelPreventsTheFirstRead},
       {"same results", ResultsMatchAnInMemoryTable},
       {"estimates", EstimatesDecideWhichSideAJoinKeeps},
+      {"an estimate and a grouping", AnEstimateKeepsNoGroupingFromArrays},
       {"join keys", JoinsTellTheSourceTheirKeys},
       {"join in a recursion", ARecursionTellsNothingOfItsRounds},
       {"other join keys", JoinBoundsOfOtherTypesAndLargeSides},
