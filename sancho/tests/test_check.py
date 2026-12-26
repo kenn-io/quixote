@@ -73,6 +73,9 @@ REFUSED = {
     "a time out of a total":
         ("table total: each group of trades by sym\n  at = max(ts)\ntable a: each row of total\n  time t = at", "total is complete only at the end"),
     "a time that is an earlier one": ("table a: each row of daily where prior(date) is present\n  time d = prior(date)", "looks at other rows"),
+    "an order made of a name for an earlier value": ("table a: each row of E\n  let p = prior(x)\n  order k = p otherwise 0", "looks at other rows"),
+    "an order made of a column with an earlier value": ("table a: each row of E\n  p = prior(x) otherwise 0\n  order k = p + 1", "looks at other rows"),
+    "an order made of a window with a name": ("table a: each row of E\n  let r = last 2 rows of this\n  order k = sum(r.x) otherwise 0", "looks at other rows"),
     "a year is at least one day": ("table a: each row of daily\n  x = last(daily of sym through date - 1 year + 372 days).close", "not known yet"),
     "a pair at its earlier time":
         ("table a: each pair of daily as a, daily as b\n  where a.date < b.date\n  time date = a.date\n  series sym = a.sym", "not later than the time"),

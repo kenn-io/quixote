@@ -241,6 +241,89 @@ def test_a_rank_leaves_the_rows_where_they_are(run):
     assert run(SERIES + "hindsight table a: each row of t\n  r = rank(price within sym)\n  x = size", data, "r", "x") == [[4, 2, 3, 1], [1, 2, 3, 4]]
 
 
+def test_a_window_beside_a_rank_goes_along_the_series(run):
+    data = pa.table({"sym": ["A"] * 5, "ts": at(1, 1, 1, 2, 2), "price": [0.0] * 5, "size": [3, 1, 2, 9, 4]})
+    program = SERIES + "hindsight table a: each row of t\n  r = rank(size within sym)\n  x = prior(size)\n  y = sum(last 2 rows of size)\n  z = prior(rank(size within sym))"
+    assert run(program, data, "r", "x", "y", "z") == [[3, 1, 2, 5, 4], [None, 3, 1, 2, 9], [None, 4, 3, 11, 13], [None, 3, 1, 2, 5]]
+
+
+def test_digits_that_an_exponent_moves_away(run):
+    program = ONE + "  s : text\ntable a: each row of t\n  x = decimal(s, 4, 1)"
+    assert run(program, pa.table({"id": ids(5), "s": ["1.5e0", "12000e-3", "0.0e-9", "1.20e2", "-50e-2"]})) == [Decimal(x) for x in ("1.5", "12.0", "0.0", "120.0", "-0.5")]
+    for lost in ("1e-20", "1e-100", "125e-2", "1e4", "0.05e0"):
+        with pytest.raises(RunError):
+            run(program, pa.table({"id": ids(1), "s": [lost]}))
+
+
+FIRST, LAST, HOUR = -2**63, 2**63 - 1, 3600 * 10**9
+
+
+def moments(*nanoseconds: int) -> pa.Array:
+    return pa.array(nanoseconds, pa.timestamp("ns", "UTC"))
+
+
+def test_a_delay_at_the_ends_of_time(run):
+    inputs = "input t\n  key id : int\n  at : instant\ninput q\n  series k : int\n  time ts : instant\n  known ts + 1 h\n  v : int\n"
+    tables = {"t": pa.table({"id": ids(3), "at": moments(FIRST + 5, 0, LAST)}), "q": pa.table({"k": [1, 1, 1], "ts": moments(FIRST, -HOUR, LAST - 5), "v": [1, 2, 3]})}
+    program = inputs + "hindsight table a: each row of t\n  let r = q as o known by at\n  x = count(r)\n  y = last(r).v\n  z = count(q as o known by at where o.v > id)"
+    assert run(program, tables, "x", "y", "z") == [[0, 2, 2], [None, 2, 2], [0, 1, 0]]
+
+
+def test_a_window_that_starts_before_all_time(run):
+    data = pa.table({"sym": ["A"] * 3, "ts": moments(FIRST, FIRST + HOUR, LAST), "price": [1.0, 2.0, 4.0], "size": [1, 2, 4]})
+    assert run(SERIES + "table a: each row of t\n  x = sum(last 2 h of size)\n  y = median(last 2 h of price)", data, "x", "y") == [[1, 3, 4], [1.0, 1.5, 4.0]]
+    days = pa.table({"d": [dt.date(1, 1, 1), dt.date(1, 1, 2), dt.date(9999, 12, 31)], "v": [1, 2, 4]})
+    program = 'input t\n  time d : date in "UTC"\n  v : int\nhindsight table a: each row of t\n  x = sum(last 5 days of v)\n  y = sum(next 1 month of v)'
+    assert run(program, days, "x", "y") == [[1, 3, 4], [2, 0, 0]]
+
+
+def test_rounding_down_to_no_instant(run):
+    program = SERIES + "table a: each row of t\n  x = floor(ts, 1 h) == ts"
+    assert run(program, pa.table({"sym": ["A"], "ts": moments(FIRST + HOUR), "price": [1.0], "size": [1]})) == [False]
+    with pytest.raises(RunError):
+        run(program, pa.table({"sym": ["A"], "ts": moments(FIRST), "price": [1.0], "size": [1]}))
+
+
+def test_a_half_life_over_the_days_of_another_table(run):
+    """The night of March 8, 2026 is an hour shorter in New York."""
+    inputs = 'input t\n  key id : int\n  at : instant\ninput q\n  time day : date in "America/New_York"\n  v : float\n'
+    tables = {"t": pa.table({"id": ids(1), "at": moments(1_775_000_000 * 10**9)}), "q": pa.table({"day": [dt.date(2026, 3, 7), dt.date(2026, 3, 8)], "v": [0.0, 1.0]})}
+    program = inputs + "hindsight table a: each row of t\n  x = decayed_mean((q as o where o.v > id - 1).v, half_life: 23 h)"
+    assert run(program, tables) == [pytest.approx(2 / 3)]
+
+
+def test_a_sum_in_a_branch_that_is_not_taken(run):
+    data = pa.table({"sym": ["A", "A"], "ts": at(1, 2), "price": [1.0, 2.0], "size": [2**63 - 1, 5]})
+    assert run(SERIES + "table a: each group of t by sym\n  x = count() > 100 and sum(size) > 0\n  y = count() > 1 or sum(size) > 0", data, "x", "y") == [[False], [True]]
+    with pytest.raises(RunError):
+        run(SERIES + "table a: each group of t by sym\n  x = count() > 1 and sum(size) > 0", data)
+
+
+def test_a_condition_is_for_the_rows_of_the_line_only(run):
+    """The int in the last row has no successor. That is an error only for a row that looks at it."""
+    data = pa.table({"sym": ["A"] * 3, "ts": at(1, 2, 9), "price": [1.0] * 3, "size": [1, 5, 2**63 - 1]})
+    for value in ("count(t as o before 2026-01-05T12:00:05Z where o.size + 1 > 2)", "sum((t as o before 2026-01-05T12:00:05Z).size - 3)", "last(t as o before 2026-01-05T12:00:05Z where o.size + 1 > 2).size",
+                  "count(t as o where o.size < 9 and o.size + 1 > 2)"):
+        assert run(SERIES + f"hindsight table a: each row of t\n  x = {value}", data) == [{"c": 1, "s": 0, "l": 5}[value[0]]] * 3
+    assert run(SERIES + "table a: each pair of t as a, t as b where a.ts == b.ts and a.size < 9 and b.size + 1 > 2\n  x = b.size", data) == [5]
+    with pytest.raises(RunError):
+        run(SERIES + "hindsight table a: each row of t\n  x = count(t as o where o.size + 1 > 2)", data)
+
+
+@pytest.mark.parametrize("value", ["count(q as o from at - 1 h)", "first(q as o from at - 1 h).v", "max((q as o from at - 1 h where o.v > id).v)"])
+def test_a_limit_that_is_no_instant(run, value):
+    """It is an error also if there is no row to compare with it."""
+    inputs = "input t\n  key id : int\n  at : instant\ninput q\n  series k : int\n  time ts : instant\n  v : int\n"
+    none = pa.table({"k": pa.array([], pa.int64()), "ts": moments(), "v": pa.array([], pa.int64())})
+    with pytest.raises(RunError):
+        run(inputs + f"hindsight table a: each row of t\n  x = {value}", {"t": pa.table({"id": ids(1), "at": moments(FIRST)}), "q": none})
+
+
+def test_points_up_to_the_last_date(run):
+    data = pa.table({"id": ids(1), "d": [dt.date(9999, 12, 30)]})
+    assert run(ONE + "  d : date\ntable a: each row of t, at from d through 9999-12-31 every 1 day\n  x = at", data) == [dt.date(9999, 12, 30), dt.date(9999, 12, 31)]
+
+
 def test_private_parameters_of_two_files():
     files = {name: f"parameter _n : int = {n}\nfunction {name}(x) = x * _n" for name, n in (("one", 1), ("two", 2))}
     program = 'use one from "one"\nuse two from "two"\nparameter _n : int = 10\ninput t\n  key id : int\ntable a: each row of t\n  x = one(id) + two(id) + _n'

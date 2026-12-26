@@ -34,10 +34,11 @@ COLUMNS = {
     "g": ("decimal(38, 0)", pa.decimal128(38, 0), [Decimal(x) for x in ("1", "-9007199254740993", "99999999999999999999999999999999999999")]),
     "h": ("decimal(38, 38)", pa.decimal128(38, 38), [Decimal("0.5"), Decimal("-0.12345678901234567890123456789012345678")]),
     "t": ("text", pa.string(), ["", "a", "Abc", " x\t", "naïve ☃", "50%", "a_b"]),
-    "n": ("text", pa.string(), ["12", "-7", "1.25", "1_000", "1e3", "9223372036854775808", "0.1", "x1", "-", " 5"]),
+    "n": ("text", pa.string(), ["12", "-7", "1.25", "1_000", "1e3", "1e-20", "9223372036854775808", "0.1", "x1", "-", " 5"]),
     "day": ("date", pa.date32(), [dt.date(1, 1, 1), dt.date(1969, 12, 31), dt.date(2024, 2, 29), dt.date(2026, 3, 8), dt.date(2026, 10, 31), dt.date(9999, 12, 31)]),
     "at": ("instant", pa.timestamp("ns", "UTC"), [dt.datetime(1970, 1, 1, tzinfo=UTC), dt.datetime(1950, 6, 1, 13, tzinfo=UTC), dt.datetime(2026, 3, 8, 7, tzinfo=UTC),
-                                                  dt.datetime(2026, 11, 1, 5, 59, 59, tzinfo=UTC), dt.datetime(2199, 12, 31, 23, tzinfo=UTC), dt.datetime(2230, 1, 1, tzinfo=UTC)]),
+                                                  dt.datetime(2026, 11, 1, 5, 59, 59, tzinfo=UTC), dt.datetime(2199, 12, 31, 23, tzinfo=UTC), dt.datetime(2230, 1, 1, tzinfo=UTC),
+                                                  -2**63 + 5, 2**63 - 5]),
     "du": ("duration", pa.duration("ns"), [0, 1, -1, 90 * 10**9, -24 * HOUR, 2**63 - 1]),
     "clock": ("time_of_day", pa.time64("ns"), [0, 9 * HOUR + HOUR // 2, 24 * HOUR - 1]),
 }
@@ -188,9 +189,9 @@ def series_for(columns: tuple[str, ...], pick, moderate: bool = False) -> pa.Tab
 LIMITS = {"upper(t)": "only the letters A to Z", "f * du": "goes by way of floats", "du * f": "goes by way of floats"}
 
 
-def answer(backend, checked, data: pa.Table):
+def answer(backend, checked, data: pa.Table | dict[str, pa.Table]):
     try:
-        return results(backend(checked, {"e": data}).run("a"))
+        return results(backend(checked, data if isinstance(data, dict) else {"e": data}).run("a"))
     except RunError as error:
         return error
 
@@ -219,6 +220,16 @@ def differs(expression: str) -> str | None:
         for row in failing[::max(1, len(failing) // 4)]:
             if not isinstance(got := answer(Compiler, checked, data.slice(row, 1)), RunError):
                 return f"only the interpreter fails in row {row}, and Quixote gives {got[0]!r}"
+        if failing:  # Where nobody asks for it, it is no error.
+            data = data.slice(failing[0], 1)
+            unasked = check(program(f"id < 0 and ({expression}) is present"))
+            if isinstance(got := answer(Compiler, unasked, data), RunError):
+                return f"Quixote fails in a branch that is not taken: {got}"
+            for test in (f"id < 0 and ({expression}) is present", f"id < 0\n  where ({expression}) is present"):
+                before, after = program("id").split("table a: each row of e")
+                used = program(expression).split("table a: ")[0]
+                if (got := answer(Compiler, check(f"{used}table a: each row of e\n  where {test}{after}"), data)) != []:
+                    return f"Quixote fails for a row that is left out: {got}"
     except Unsupported:
         pass
     return None
@@ -246,6 +257,119 @@ def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int)
     return None
 
 
+# Two windows in one table, next to each other and one inside the other
+
+WINDOWS = ["prior({0})", "prior({0}, 2)", "next({0})", "sum(history of {0})", "sum(last 2 rows of {0})", "sum(last up to 2 rows of {0})", "sum(last 1 s of {0})", "last(last 1 s of {0})", "sum(next 2 rows of {0})",
+           "first(history of {0})", "last(history of {0})", "median(history of {0})", "decayed_mean(history of {0}, span: 3)", "decayed_mean(history of {0}, half_life: 2 s)", "rank({0} within k)", "place({0} within k)",
+           "rank({0} within s)", "place({0} within s)", "place({0} down within all)", "sum({0} within k)", "first({0} within k)", "last({0} within all)", "rank(history of {0})", "place(last 3 rows of {0})",
+           "last(e of k before s).v + {0}", "sum((e of k through s).v) + {0}", "first(e as o where o.v > {0}).v"]
+
+
+# Tables between the input and the windows. Each has `k`, `s` and `v`, and rows with equal times.
+MADE = {
+    "ranked": "hindsight table m: each row of e\n  keep v\n  r = rank(v within k)\n",
+    "numbered": "hindsight table m: each row of e\n  keep v\n  r = place(v down within all)\n  sort by r\n",
+    "united": "table m: each row of e or e\n  keep v\n",
+    "spread": "table m: each row of e, at from s through s + 1 s every 1 s\n  keep k, v\n  series k\n  time s = at\n",
+    "paired": "table m: each pair of e as a, e as b where a.k == b.k and b.s <= a.s\n  series k = a.k\n  time s = a.s\n  v = b.v\n",
+    "grouped": "table m: each group of e by k, time s, part = mod(v otherwise 0, 3)\n  v = sum(v)\n",
+    "looked up": "hindsight table m: each row of e\n  keep v\n  other = first(e as o where o.v > v and o.s <= s).v\n",
+    "limited": "hindsight table m: each row of e\n  keep v\n  sort by v down\n  first 4 rows for each k\n",
+}
+GROUPED = ["first(v)", "last(v)", "sum(v)", "sum(distinct v)", "mean(distinct v)", "median(v)", "arg_max(v, s)", "arg_min(v, v)", "decayed_mean(v, half_life: 2 s)", "decayed_mean(v, span: 3)", "count(distinct v)",
+           "last(v where v > 0)", "first(v / 2)", "max(v)", "std(v)"]
+SPANS = ["1 s", "2 h", "300 days", "1 day", "3 days", "1 month", "1 year"]
+SPANNED = ["sum(last {1} of {0})", "sum(next {1} of {0})", "last(last {1} of {0})", "median(last {1} of {0})", "first(next {1} of {0})", "rank(last {1} of {0})", "count(next {1} of {0})", "min(last {1} of {0})"]
+
+
+def window_programs() -> list[str]:
+    head = "input e\n  series k : int\n  time s : instant\n  v : int?\nhindsight table a: each row of e\n"
+    beside = [f"{head}  y = {a.format('v')}\n  x = {b.format('v')}" for a in WINDOWS for b in WINDOWS]
+    inside = [f"{head}  x = {b.format(a.format('v'))}" for a in WINDOWS for b in WINDOWS]
+    spans = [f"{start}  y = rank(v within k)\n  x = {window.format('v', span)}" for start in (head, 'let NY = "America/New_York"\n' + head.replace(": instant", ": date in NY")) for window in SPANNED for span in SPANS]
+    plain = head[:head.index("hindsight")]
+    over = [f"{plain}{made}hindsight table a: each row of m\n  x = {window.format('v').replace('(e ', '(m ')}" for made in MADE.values() for window in WINDOWS]
+    groups = [f"{plain}{before}table a: each group of {source} by k\n  y = {a}\n  x = {b}" for source, before in (("e", ""), ("m", MADE["ranked"])) for a in GROUPED for b in GROUPED]
+    return beside + inside + spans + over + groups
+
+
+def windows_differ(text: str, seed: int) -> str | None:
+    """How the backends differ for a program with several windows, over rows of which many have the same time."""
+    pick = random.Random(f"{seed} {text}")  # Other data for each program.
+    rows = [(k, s) for k in (1, 2) for s in sorted(pick.randrange(3) for _ in range(pick.randrange(1, 6)))]
+    pick.shuffle(rows)
+    if ": date" in text:
+        first = pick.choice([dt.date(2026, 2, 27), dt.date(1, 1, 1), dt.date(9999, 12, 29)])
+        times = pa.array([first + dt.timedelta(days=s) for _, s in rows], pa.date32())
+    else:
+        first = pick.choice([1_772_442_000 * 10**9, 1_772_442_000 * 10**9, -2**63, 2**63 - 1 - 2 * 10**9])
+        times = pa.array([first + s * 10**9 for _, s in rows], pa.timestamp("ns", "UTC"))
+    data = pa.table({"k": pa.array([k for k, _ in rows], pa.int64()), "s": times,
+                     "v": pa.array([None if pick.random() < .15 else pick.randrange(-9, 10) for _ in rows], pa.int64())})
+    checked = check(text)
+    want = answer(Reference, checked, data)
+    try:
+        got = answer(Compiler, checked, data)
+    except Unsupported:
+        return None
+    if isinstance(want, RunError) or isinstance(got, RunError):
+        return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}"
+    got, want = ([0.0 if isinstance(value, float) and abs(value) < 1e-9 else value for value in values] for values in (got, want))  # A mean of 0 can be rounded.
+    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want}"
+
+
+# Lookups in another table
+
+CUTS = ["", " through {0}", " before {0}", " from {0}", " from {0} - 1 h through {0}", " from {0} - 24 h before {0}", " after {0} before {0} + 2 h", " known by ts", " from {0} - 48 h known by ts", " known by ts last 2 rows", " through {0} last up to 2 rows"]
+FOUND = ["count({0})", "sum({0}.v)", "first({0}.v)", "last({0}.v)", "max({0}.v)", "decayed_mean({0}.v, half_life: 3 h)", "decayed_mean({0}.v, span: 3)", "median({0}.v)", "last({0}).v", "first({0}).v", "max({0}.v + 1)", "last({0}.v * 2)", "count({0} where {0}.v + 1 > 3)"]
+TESTS = ["", " where o.v != 3", " where o.v > w", " where o.j == k and o.v < 5", " where o.v + 1 > 3", " where o.v * w > 3", " where o.v < 9 and o.v + w > 3"]
+
+
+def lookup_programs() -> list[str]:
+    """Aggregates and picked rows of a table whose time is an instant or a day, known at once or later."""
+    found = []
+    for time, delays in (("instant", (None, "1 h", "36 h")), ("date in NY", (None, "2 h"))):
+        for delay, rows, cut, test in itertools.product(delays, ("q of k as o", "q as o"), CUTS, TESTS):
+            me = "ts" if time == "instant" else "date(ts, NY)"
+            if time != "instant":
+                cut = cut.replace("1 h", "1 day").replace("24 h", "2 days").replace("48 h", "2 days").replace("2 h", "1 day")
+            head = (f'let NY = "America/New_York"\ninput e\n  series k : int\n  time ts : instant\n  w : int\ninput q\n  series j : int\n  time at : {time}\n'
+                    f"{f'  known at + {delay}' + chr(10) if delay else ''}  v : int\nhindsight table a: each row of e\n  let r = {rows}{cut.format(me)}{test}\n  x = ")
+            # The README names one limit: an argument that fails counts on Quixote also in a window that is not full.
+            found += [head + function.format("r") for function in FOUND if not (cut.endswith("last 2 rows") and any(sign in function for sign in "+*"))]
+            if rows == "q as o" and cut == "":
+                pairs = head[:head.index("table a: ")] + "table a: each pair of e as a, q as o where "
+                found += [pairs + conditions + "\n  x = o.v" for conditions in ("a.k == o.j and o.v + 1 > 3", "o.v + 1 > 3 and a.k == o.j", "o.v + a.w > 3", "o.v < 9 and a.w * o.v > 3", "o.v + 1 > 3\n  where a.k == o.j")]
+    return found
+
+
+def lookups_differ(text: str, seed: int) -> str | None:
+    pick = random.Random(f"{seed} {text}")  # Other data for each program.
+    hour = HOUR
+    # Around both changes of the clock in New York, and at both ends of what an instant can be.
+    start = pick.choice([1_772_780_400 * 10**9, 1_793_340_000 * 10**9, -2**63, 2**63 - 1 - 80 * hour]) if "date in NY" not in text else pick.choice([1_772_780_400 * 10**9, 1_793_340_000 * 10**9])
+
+    def moments(count: int) -> list[int]:
+        return [start + pick.choice([0, 1, hour, pick.randrange(80) * hour, pick.randrange(80 * hour)]) for _ in range(count)]
+
+    ours, theirs = moments(pick.randrange(1, 6)), moments(pick.randrange(8))
+    values = [*range(8), 2**63 - 1] if pick.random() < .3 else range(8)
+    if "date in NY" in text:
+        kind, theirs = pa.date32(), [dt.date(1970, 1, 1) + dt.timedelta(days=at // (24 * hour)) for at in theirs]
+    else:
+        kind = pa.timestamp("ns", "UTC")
+    data = {"e": pa.table({"k": pa.array([pick.randrange(1, 3) for _ in ours], pa.int64()), "ts": pa.array(ours, pa.timestamp("ns", "UTC")), "w": pa.array([pick.randrange(8) for _ in ours], pa.int64())}),
+            "q": pa.table({"j": pa.array([pick.randrange(1, 3) for _ in theirs], pa.int64()), "at": pa.array(theirs, kind), "v": pa.array([pick.choice(values) for _ in theirs], pa.int64())})}
+    checked = check(text)
+    try:
+        want, got = answer(Reference, checked, data), answer(Compiler, checked, data)
+    except Unsupported:
+        return None
+    if isinstance(want, RunError) or isinstance(got, RunError):
+        return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}; the other gives {got if isinstance(want, RunError) else want}"
+    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want} for {data['e'].to_pydict()} and {data['q'].to_pydict()}"
+
+
 def main() -> None:
     import sys
     part, parts = map(int, sys.argv[1:3]) if len(sys.argv) > 2 else (0, 1)
@@ -260,6 +384,13 @@ def main() -> None:
             for seed in range(3):
                 count += 1
                 if found := aggregate_differs(name, text, columns, number * 100 + seed):
+                    print(f"{text}\n    {found}")
+                    break
+    for programs, compare in ((window_programs(), windows_differ), (lookup_programs(), lookups_differ)):
+        for text in filter(lambda text: accepts((text, ())), programs[part::parts]):
+            for seed in range(4):
+                count += 1
+                if found := compare(text, seed):
                     print(f"{text}\n    {found}")
                     break
     print(f"{count} checks")

@@ -189,6 +189,20 @@ class EdgeWriter:
             lines.append(f"  keep only {self.one(names[0], ', '.join(names), 'ts, ' + names[0], 'sym, ' + names[0])}")
         return "\n".join(lines)
 
+    def date_grid(self) -> str:
+        """Points between dates up to the ends of the calendar. A length that is too large would make too many of them."""
+        stop = self.one("before day + 3 days", "through day + 3 days", "through day", "before day", "through day + 1 month", "through 9999-12-31")
+        return (f"table s: each row of odd where {'day > 9999-01-01' if '9999' in stop else self.one('small > 0', 'day > 9000-01-01', 'day < 1000-01-01')}\n  keep day, small\ntable t: each row of s, at from day {stop} every {self.one('1 day', '2 days', '1 week', '1 month', '1 year')}\n"
+                f"  {self.name()} = {self.one('small', 'year(at)', 'at + 1 day' if self.pick.random() < .3 else 'at')}")
+
+    def ordered_table(self) -> str:
+        """A new order, made of values that stand above it. Most of the values that look at other rows are refused there."""
+        value = self.one("size", "times(size)", "rank(size within sym)", "prior(size) otherwise 0", "sum(last two rows of size) otherwise 0", "sum(size within sym)", "count(history of size)")
+        by = self.one("p", "p + 1", "-p", "times(p)", value)
+        lines = ["hindsight table t: each row of trades", f"  {self.one('', 'let ')}p = {value}", f"  {self.one('order', 'order', 'key')} q = {by}"]
+        lines += [f"  {self.name()} = {self.trade_value()}" for _ in range(self.pick.randrange(1, 3))]
+        return "\n".join(lines)
+
     def grid_table(self) -> str:
         stop = self.one("before ts + 2 min", "through ts + 2 min", "through ts", "before ts - 1 min", "through ts + w")
         return (f"table t: each row of trades, at from ts {stop} every {self.one('30 s', 'w', '45 s', 'back')}\n  {self.name()} = {self.one('price', 'times(size)')}"
@@ -206,6 +220,6 @@ class EdgeWriter:
         return "\n".join(lines)
 
     def program(self) -> str:
-        make = self.one(self.odd_table, self.odd_table, self.odd_table, self.trades_table, self.trades_table, self.grid_table, self.group_table, self.pair_table, self.made_table, self.union_table)
+        make = self.one(self.odd_table, self.odd_table, self.odd_table, self.trades_table, self.trades_table, self.grid_table, self.date_grid, self.ordered_table, self.group_table, self.pair_table, self.made_table, self.union_table)
         further = "" if make == self.made_table else self.one("", "", "\ntable u: each row of t\n  keep x1\n  p = 1", "\ntable u: one group of t\n  n = count()\n  a = count(x1)")
         return INPUTS + make() + further

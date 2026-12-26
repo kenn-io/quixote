@@ -556,7 +556,7 @@ class TableMaker:
             before = len(self.looks_along)
             getattr(self, "line_" + line.kind)(line, local)
             if (local or line.kind == "role") and len(self.looks_along) > before:
-                what = "above a `where`" if local and line.kind != "where" else "in `where`" if line.kind == "where" else f"for a {line.role}"
+                what = "above a `where`" if local and line.kind != "where" else "in `where`" if line.kind == "where" else f"for the {line.role}"
                 self.fail(f"this looks at other rows of the table, and {what} it is not settled yet which rows there are", self.looks_along[before][0],
                           "pick rows of the result with `having`, or make a table of its own first" if line.kind == "where"
                           else "write this line below the last `where`, or make a table of its own first")
@@ -663,6 +663,8 @@ class TableMaker:
         if line.type is not None:
             value = functions.convert(value, self.checker.type(line.type), line)
         self.no_missing_type(value, line)
+        if self.looks_at_rows(value):
+            self.fail(f"this looks at other rows of the table, and for the {line.role} it is not settled yet which rows there are", line, "make a table of its own first")
         if line.role == "time":
             self.checker.check_clock(value.type, line)
             if value.type.optional:
@@ -678,6 +680,12 @@ class TableMaker:
         self.known.roles.add(line.name)
         self.known.equations[line.name] = value
         self.names[line.name] = Name(line.name, "role", value)
+
+    def looks_at_rows(self, value: Expr) -> bool:
+        """Whether a value depends on other rows of this table, also by way of the equations above."""
+        return any(isinstance(part, Shift) or isinstance(getattr(getattr(part, "picked", part), "line", None), Own)
+                   or isinstance(part, Column) and part.row is OWN and part.name in self.known.equations and self.looks_at_rows(self.known.equations[part.name])
+                   for part in walk(value))
 
     stated = None
     stated_line = time_line = 0

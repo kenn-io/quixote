@@ -336,7 +336,7 @@ They pick rows of the table being made as they are in step 5: those that passed 
 | Window | Rows |
 |---|---|
 | `last n rows of` | the current row and the n − 1 before it in its series |
-| `last D of` | the current row and those before it in its series with a time after t − D |
+| `last D of` | the current row and those before it in its series with a time after t − D; all of them, if t − D lies before the first possible time |
 | `history of` | the current row and all before it in its series |
 | `next n rows of`, `next D of` | rows after j in its series: n of them, or those with a time up to t + D |
 | `… within k`, `… within (k₁, …)`, `… within all` | all rows with the *same* k₁, …, or all rows |

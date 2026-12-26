@@ -171,7 +171,10 @@ class Reference:
             count = 0
             while True:
                 step = grid.step
-                point = begin + count * step if isinstance(step, int) else add_period(begin, count * step[0], count * step[1])
+                try:
+                    point = begin + count * step if isinstance(step, int) else add_period(begin, count * step[0], count * step[1])
+                except ValueError:  # After the last date that there is.
+                    break
                 if point > stop or point == stop and not grid.closed:
                     break
                 points.append(Current(row.sources, own={grid.name: point}))
@@ -230,6 +233,7 @@ class Reference:
         if isinstance(e, AtRow):
             return self.value(e.value, bound[e.row.number], bound)
         if isinstance(e, Shift):
+            assert row.line, "the rows have no order yet"
             place = row.place - e.count
             return self.value(e.value, row.line[place], bound) if 0 <= place < len(row.line) else None
         if isinstance(e, Pick):
@@ -261,6 +265,7 @@ class Reference:
         return self.table_line(line, row, bound)
 
     def own_line(self, line: Own, row: Current, bound: dict[int, object]) -> list[Current]:
+        assert row.line, "the rows have no order yet"
         before, after = row.line[:row.place + 1], row.line[row.place + 1:]
         if line.way == "history":
             return before
@@ -279,8 +284,11 @@ class Reference:
             return before[-line.rows:] if line.way == "last" else after[:line.rows]
         time = self.table.own_time
 
-        def shift(value: int, sign: int) -> int:
-            return value + sign * line.span if isinstance(line.span, int) else add_period(value, sign * line.span[0], sign * line.span[1])
+        def shift(value: int, sign: int) -> float:
+            try:
+                return value + sign * line.span if isinstance(line.span, int) else add_period(value, sign * line.span[0], sign * line.span[1])
+            except ValueError:  # There is no such date, and so no limit.
+                return sign * math.inf
 
         if line.way == "last":
             limit = shift(row.own[time], -1)

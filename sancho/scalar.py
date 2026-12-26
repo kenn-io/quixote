@@ -12,7 +12,7 @@ from decimal import Decimal
 
 import quixote as qe
 
-from .core import Call, Expr, IsThere, Literal, Pick, Type, fingerprint, walk
+from .core import Aggregate, Call, Expr, IsThere, Literal, Pick, Type, fingerprint, walk
 from .zones import DAY, EPOCH, FIRST, LAST, SECOND, date_of, zone
 
 INT64, FLOAT64, UTF8, DATE32, BOOLEAN = qe.Type.int64, qe.Type.float64, qe.Type.utf8, qe.Type.date32, qe.Type.boolean
@@ -83,13 +83,48 @@ def insist(value: qe.Expr, good: qe.Expr, kind: qe.Type) -> qe.Expr:
 
 
 # What can fail for a row. Behind `and` and `or` it must not run where the answer is already known.
-RISKY = {"add", "subtract", "multiply", "negate", "abs", "to_int", "to_decimal", "floor", "ceil", "round", "add_period", "date_in", "time_of_day", "floor_zoned", "midnight", "instant_at"}
+RISKY = {"add", "subtract", "multiply", "negate", "abs", "to_int", "to_decimal", "floor", "ceil", "round", "round_to", "add_period", "date_in", "time_of_day", "floor_instant", "floor_zoned", "midnight",
+         "instant_at"}
 
 
 def risks(e: Expr) -> set[str]:
     """The parts of an expression that can fail."""
-    return {fingerprint(part) for part in walk(e) if isinstance(part, Call) and part.name in RISKY and part.type.name != "float"
-            or isinstance(part, (Pick, IsThere)) and part.picked.way == "single"}
+    def risky(part: Expr) -> bool:
+        if isinstance(part, Aggregate):
+            return part.function == "sum" and part.type.name in ("int", "duration")
+        return isinstance(part, Call) and part.name in RISKY and part.type.name != "float" or isinstance(part, (Pick, IsThere)) and part.picked.way == "single"
+
+    return {fingerprint(part) for part in walk(e) if risky(part)}
+
+
+def can_fail(e: Expr, reach) -> bool:
+    """Whether a value can be an error for some row. It cannot where the ranges of the data rule that out; `reach` gives them."""
+    def surely(part: Expr) -> bool:
+        name, kind = part.name, part.type
+        if name not in ("add", "subtract", "multiply", "negate", "abs", "add_period", "floor_instant", "date_in", "time_of_day", "floor_zoned", "midnight", "instant_at"):
+            return False
+        if name in ("date_in", "time_of_day", "floor_zoned"):
+            before = reach(part.args[0])
+            return before is not None and before[0] >= EVER[0] + 400 * DAY and before[1] <= EVER[1] - DAY
+        if name in ("midnight", "instant_at"):
+            before = reach(part.args[0])
+            return before is not None and before[0] >= FIRST // 86_400 and before[1] < LAST // 86_400
+        found = reach(part)
+        if found is None:
+            return False
+        if kind.name == "decimal":
+            return max(-found[0], found[1]) < 10 ** (kind.precision - kind.scale)
+        least, most = (FIRST_DAY, LAST_DAY) if kind.name == "date" else (-2**63, 2**63 - 1)
+        return least <= found[0] and found[1] <= most
+
+    for part in walk(e):
+        if isinstance(part, Call) and part.name in RISKY and part.type.name != "float" and not surely(part) or isinstance(part, (Pick, IsThere)) and part.picked.way == "single":
+            return True
+        if isinstance(part, Aggregate) and part.function == "sum" and part.type.name != "float":
+            found, most = reach(part), 10 ** (38 - part.type.scale) if part.type.name == "decimal" else 2**63
+            if found is None or max(-found[0], found[1]) >= most:
+                return True
+    return False
 
 
 MIRRORED = {"==": "==", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
@@ -252,11 +287,12 @@ def conversion(name: str, a: qe.Expr, have: Type, kind: Type) -> qe.Expr:
         plain = a.replace("_", "")
         value = plain.try_cast(engine_type(kind))
         if name == "to_decimal":
-            # The engine rounds, and gives nothing for what is too large. Digits that would be lost are zeros. Of a number with
-            # an exponent nobody sees them in the text, so it is compared with one that has room for more.
+            # The engine rounds, and gives nothing for what is too large. Digits that would be lost have to be zeros. An exponent
+            # moves the point: 1.50e-3 has one digit after it that counts, and three more places.
             zeros = plain.regexp_like(rf"^-?\d+(\.\d{{0,{kind.scale}}}0*)?$")
-            more = plain.try_cast(qe.Type.decimal128(38, min(37, kind.scale + 12)))
-            exact = qe.if_else(a.contains("e"), qe.coalesce(more == value, value.is_not_null()), zeros)
+            after, ending = plain.regexp_extract(r"\.(\d+)e", 1), plain.regexp_extract(r"([0.]*)e", 1).replace(".", "")
+            places = after.length() - ending.length() - plain.regexp_extract(r"e(-?\d+)$", 1).try_cast(INT64)
+            exact = qe.if_else(a.contains("e"), plain.regexp_like(r"^-?[0.]+e") | qe.coalesce(places <= kind.scale, False), zeros)
             value = insist(value, value.is_not_null() & exact, engine_type(kind))
         return if_present(a.regexp_like(number), value, kind)
     if name == "to_float":
@@ -340,10 +376,10 @@ def by_steps(x: qe.Expr, steps: list[tuple[object, qe.Expr | int]]) -> qe.Expr:
 
 
 def local(x: qe.Expr, name: str, reach: tuple[int, int]) -> qe.Expr:
-    if reach[0] < EVER[0] or reach[1] > EVER[1]:
-        x = require(x, (x >= EVER[0]) & (x <= EVER[1]))
     low, high = min(max(reach[0], EVER[0]), EVER[1]), max(min(reach[1], EVER[1]), EVER[0])
-    return x + by_steps(x, zone(name).changes(low, max(low, high)))
+    shift = by_steps(x, zone(name).changes(low, max(low, high)))
+    # The check stands outside of the steps, or it would be computed for each of them.
+    return (require(x, (x >= EVER[0]) & (x <= EVER[1])) if reach[0] < EVER[0] or reach[1] > EVER[1] else x) + shift
 
 
 def days_of(x: qe.Expr) -> qe.Expr:
@@ -362,15 +398,14 @@ def begin_of_day(x: qe.Expr, name: str, reach: tuple[int, int]) -> qe.Expr:
 def day_plus(x: qe.Expr, instant, reach: tuple[int, int]) -> qe.Expr:
     """An instant that lies in each date at the same distance from midnight, but for a few dates."""
     least, most = FIRST // 86_400, LAST // 86_400 - 1
-    if reach[0] < least or reach[1] > most:
-        x = insist(x, (x >= date_of(least)) & (x <= date_of(most)), DATE32)
+    sure = insist(x, (x >= date_of(least)) & (x <= date_of(most)), DATE32) if reach[0] < least or reach[1] > most else x
     first, last = min(max(reach[0], least), most), max(min(reach[1], most), least)
     steps: list[tuple[object, int]] = []
     for day in range(first, max(first, last) + 1):
         shift = instant(day) - day * DAY
         if not steps or steps[-1][1] != shift:
             steps.append((date_of(day), shift))
-    return days_of(x) * DAY + by_steps(x, steps)
+    return days_of(sure) * DAY + by_steps(x, steps)
 
 
 def time(name: str, e: Call, args: list[qe.Expr], reach) -> qe.Expr:
@@ -383,7 +418,8 @@ def time(name: str, e: Call, args: list[qe.Expr], reach) -> qe.Expr:
             return moved
         return insist(moved, (moved >= datetime.date.min) & (moved <= datetime.date.max), DATE32)
     if name == "floor_instant":
-        return a - floor_mod(a, detail, reach(e.args[0])[0])
+        low, rest = reach(e.args[0])[0], floor_mod(a, detail, reach(e.args[0])[0])
+        return a - rest if low >= -2**63 + detail else require(a - rest, a >= rest + -2**63)
     if name == "floor_date":
         unit = {(0, 1): "day", (0, 7): "week", (1, 0): "month", (3, 0): "quarter", (12, 0): "year"}[detail]
         return a if unit == "day" else a.date_trunc(unit)
@@ -409,20 +445,26 @@ def time(name: str, e: Call, args: list[qe.Expr], reach) -> qe.Expr:
     return part().cast(INT64)
 
 
-def reach_of(e: Expr, column) -> tuple[int, int] | None:
-    """The least and largest value that an instant, a date or a duration can have; None if it cannot be said."""
-    from .core import Aggregate, AtRow, Column, Pick, Shift
+def reach_of(e: Expr, column, rows=lambda e: None) -> tuple[int, int] | None:
+    """The least and largest value that a number, an instant, a date or a duration can have; None if it cannot be said. `column`
+    gives them for a column, and `rows` says how many rows an aggregate can have."""
+    from .core import AtRow, Column, Shift
     if isinstance(e, Literal):
-        return (e.value, e.value) if isinstance(e.value, int) else None
+        return (math.floor(e.value), math.ceil(e.value)) if isinstance(e.value, (int, Decimal)) else None
     if isinstance(e, Column):
-        return column(e)
+        most = 10 ** (e.type.precision - e.type.scale) if e.type.name == "decimal" else 0
+        return column(e) or ((-most, most) if most else None)
     if isinstance(e, (Shift, AtRow, Pick)):
-        return reach_of(e.value, column)
+        return reach_of(e.value, column, rows)
     if isinstance(e, Aggregate):
-        return reach_of(e.args[0], column) if e.function in ("min", "max", "first", "last", "arg_min", "arg_max") else None
+        if e.function in ("min", "max", "first", "last", "arg_min", "arg_max"):
+            return reach_of(e.args[0], column, rows)
+        count = rows(e) if e.function in ("sum", "count", "rank", "place") else None
+        found = (0, 1) if e.function != "sum" else reach_of(e.args[0], column, rows) if count is not None else None
+        return None if count is None or found is None else (min(found[0] * count, 0), max(found[1] * count, 0))
     if not isinstance(e, Call):
         return None
-    inside = [reach_of(arg, column) for arg in e.args]
+    inside = [reach_of(arg, column, rows) for arg in e.args]
     name = e.name
     if name in ("least", "greatest", "otherwise", "if", "present_value", "strip_zone"):
         inside = inside[1:] if name == "if" else inside
@@ -436,6 +478,10 @@ def reach_of(e: Expr, column) -> tuple[int, int] | None:
         corners = [x * y for x in inside[0] for y in inside[1]]
         return min(corners), max(corners)
     low, high = inside[0]
+    if name in ("negate", "abs"):
+        return (-high, -low) if name == "negate" else (0, max(-low, high))
+    if name == "convert":
+        return low, high
     if name == "floor_instant":
         return low - e.detail, high
     if name == "date_in":
@@ -452,4 +498,4 @@ def reach_of(e: Expr, column) -> tuple[int, int] | None:
     return None
 
 
-__all__ = ["EPOCH", "EVER", "FIRST_DAY", "LAST_DAY", "Unsupported", "compare", "either", "insist", "engine_type", "literal", "reach_of", "scalar"]
+__all__ = ["EPOCH", "EVER", "FIRST_DAY", "LAST_DAY", "Unsupported", "can_fail", "compare", "either", "insist", "engine_type", "literal", "reach_of", "scalar"]
