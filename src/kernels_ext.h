@@ -90,7 +90,8 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
 // DOUBLE. False for all others.
 bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
                   Vector& result);
-Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
+// With `most` it copies nothing if there are more bytes, and the column has no offsets then.
+Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>, uint64_t most = UINT64_MAX);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
 // Evaluates an operator on integers or floating-point numbers, or returns false if number_ops.cc does not have it.
