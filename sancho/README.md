@@ -112,7 +112,7 @@ moment and looks whether something changed that was known before.
   digits there. `std` and `corr` need the squares of numbers, which floats hold only for sizes between about 10^-150 and
   10^150. The interpreter does all of this exactly.
 - The last digits of a sum of floats can differ from run to run on Quixote, because it adds in parallel. The interpreter
-  adds exactly. The last digit of a `decayed_mean` can differ between the two, so a comparison with `==` or `rank` can too.
+  adds exactly. The last digit of a `decayed_mean` can differ between the two, and so can a sort or `rank` by it.
 - `upper` and `lower` change only the letters A to Z on Quixote.
 - Quixote refuses these forms so far, with an `Unsupported` that says why. `sancho.run(…, reference=True)` runs them all on
   the interpreter:

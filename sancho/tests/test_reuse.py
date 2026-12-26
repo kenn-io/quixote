@@ -1,4 +1,5 @@
 """Definitions, measures, tables with parameters, sizes with a name, and files."""
+import re
 from pathlib import Path
 
 import pytest
@@ -63,9 +64,13 @@ def table(program, name="a"):
 
 def same(program, written_out, *columns, name="a"):
     """Whether columns of two tables have the same meaning."""
-    left, right = dict(table(program, name).equations), dict(table(written_out, name).equations)
+    def meaning(text):
+        checked = check(MARKET + text)
+        names = {str(table.number): table.name for table in checked.tables.values()}  # Each program numbers its tables anew.
+        return {column: re.sub(r"(?<=rows\()\d+", lambda found: names[found[0]], fingerprint(value)) for column, value in checked.names[name].equations}
+    left, right = meaning(program), meaning(written_out)
     for column in columns:
-        assert fingerprint(left[column]) == fingerprint(right[column])
+        assert left[column] == right[column]
 
 
 def refused(program, reason):
