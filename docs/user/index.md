@@ -128,7 +128,7 @@ The repository supplies the rules and the verification harness:
 - `benchmarks/tpch/profile.py` exports Perfetto timelines and diffs operator
   CPU and memory between before and after.
 
-Right now the main open work is closing the remaining 1.25x gap between SQL and
+Right now the main open work is closing the remaining gap between SQL and
 hand-written plans, speeding up multi-key and string `GROUP BY`, and scaling
 past 32 cores. Open issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
