@@ -186,7 +186,7 @@ uint64_t Rows(Session& session, const std::string& statement) {
 // go on without it.
 void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement, const std::string& waiting,
            uint64_t limit = 32 << 20, Size size = {}) {
-  for (const int waits : {0, 1, 5}) {
+  for (int waits = 0; waits < 6; ++waits) {
     // The session keeps the source, so it goes first.
     std::latch asked(1);
     std::atomic<bool> done = false;

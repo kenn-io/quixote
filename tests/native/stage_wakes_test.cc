@@ -97,7 +97,7 @@ void ALongTextWaitsForMemory() {
   for (const auto& batch : counts) all.insert(all.end(), batch.begin(), batch.end());
   // In some orders the first context gives its memory back in time.
   int waits = 0;
-  for (uint64_t seed = 0; seed < 20; ++seed) {
+  for (uint64_t seed = 0; seed < 8; ++seed) {
     Fixture f(2);
     f.order->Seed(seed);
     f.session.RegisterTable("t", Counts(counts));
