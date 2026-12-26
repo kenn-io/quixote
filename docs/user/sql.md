@@ -661,8 +661,9 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 - `ON` takes any comparison for every kind of join. Without an equality between
   the two tables, a join tests every pair of rows, so its time grows with the
-  product of their row counts. It keeps one of the tables in memory and does not
-  spill. An outer join keeps the one it estimates to be smaller.
+  product of their row counts. Comparisons of numbers, dates and times are much
+  faster there than functions and texts. The join keeps one of the tables in memory
+  and does not spill. An outer join keeps the one it estimates to be smaller.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
