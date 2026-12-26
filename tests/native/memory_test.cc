@@ -202,9 +202,9 @@ void ManyThreadsNearTheLimit() {
   CHECK(ledger->stats().working_live_bytes == kKept && ledger->stats().peak_working_bytes <= ledger->stats().peak_reserved_bytes);
   CHECK(ledger->working_announced >= kKept && ledger->working_announced <= 3 * kKept);
   budget->Close();
-  CHECK(ledger->working_announced == kKept && ledger->queries == 1);
+  CHECK(ledger->working_announced == kKept);
   state->ReleaseWorking(kKept);
-  CHECK(ledger->working_announced == 0 && ledger->queries == 0 && ledger->stats().working_live_bytes == 0);
+  CHECK(ledger->working_announced == 0 && ledger->stats().working_live_bytes == 0);
 }
 
 // One thread gives a large block back, so what the query has announced goes down, while others claim. When all stand still,

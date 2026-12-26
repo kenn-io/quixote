@@ -115,11 +115,10 @@ uint64_t MemoryLedger::Working() const {
 void MemoryLedger::Register(const BudgetState* budget) {
   std::lock_guard lock(budgets_mutex_);
   budgets_.push_back(budget);
-  queries.fetch_add(1, std::memory_order_seq_cst);
 }
 void MemoryLedger::Unregister(const BudgetState* budget) noexcept {
   std::lock_guard lock(budgets_mutex_);
-  if (std::erase(budgets_, budget)) queries.fetch_sub(1, std::memory_order_seq_cst);
+  std::erase(budgets_, budget);
 }
 
 void MemoryLedger::ReserveSpill(uint64_t bytes) {
@@ -275,7 +274,6 @@ void BudgetState::Announce() noexcept {
     const auto target = closed ? used : std::max(used, std::min(reservation.load(std::memory_order_relaxed), used + Step(used)));
     if (target > before) {
       const auto all = ledger->working_announced.fetch_add(target - before, std::memory_order_seq_cst) + (target - before);
-      if (ledger->queries.load(std::memory_order_seq_cst) > 1) RecordPeak(ledger->peak_working, all);
       announced.store(target, std::memory_order_seq_cst);
       ledger->MakeRoom(all - target + used);
     } else if (target < before) {
@@ -289,11 +287,13 @@ void BudgetState::Announce() noexcept {
 
 // What this query uses, and what the others have announced. So each thread makes room for the memory of its own query
 // exactly, and does not depend on when that is announced.
-uint64_t BudgetState::Working(uint64_t used) const noexcept {
+uint64_t BudgetState::Working(uint64_t used, bool claimed) const noexcept {
   const auto told = announced.load(std::memory_order_seq_cst);
   const auto all = ledger->working_announced.load(std::memory_order_seq_cst);
-  if (!announcing_.load(std::memory_order_seq_cst) && announced.load(std::memory_order_seq_cst) == told) return all - told + used;
-  return all + used;  // Too much, for as long as another thread changes the two.
+  // While another thread changes the two, they do not fit together. Then this returns too much.
+  const bool fit = !announcing_.load(std::memory_order_seq_cst) && announced.load(std::memory_order_seq_cst) == told;
+  if (claimed) RecordPeak(ledger->peak_working, fit ? all - told + used : used);
+  return fit ? all - told + used : all + used;
 }
 
 uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
@@ -302,7 +302,7 @@ uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
   const auto used = reservation.load(std::memory_order_relaxed) - left;
   if (announced.load(std::memory_order_seq_cst) - used > used + kSpareSteps * Step(used) ||
       (!used && !active.load(std::memory_order_seq_cst))) Announce();
-  return Working(used);
+  return Working(used, false);
 }
 
 BudgetState::Exact::Exact(BudgetState& state) noexcept : state_(state) {
@@ -377,8 +377,7 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     throw EngineError(ErrorCode::Invalid, "query budget is closed");
   }
   if (announced.load(std::memory_order_seq_cst) < usage) Announce();
-  RecordPeak(ledger->peak_working, usage);  // For several queries together, see Announce.
-  return Working(usage);
+  return Working(usage, true);
 }
 
 void BudgetState::AddSpare(void* owner, void (*give_back)(void* owner) noexcept) {

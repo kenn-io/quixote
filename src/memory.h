@@ -84,9 +84,8 @@ struct MemoryLedger {
   // What all queries have announced, at least their working memory: see BudgetState::announced. stats() adds up what they
   // really use.
   alignas(64) std::atomic<uint64_t> working_announced{0};
-  std::atomic<uint32_t> queries{0};
-  // Exact with one query. With several, it is the most that they have announced together: what each has used at most
-  // lately, and not always at the same moment.
+  // Exact with one query. With several, each claim counts for the others what they have announced. So this is not too
+  // low, but it can be too high.
   alignas(64) std::atomic<uint64_t> peak_working{0};
   alignas(64) std::atomic<uint64_t> metadata_logical{0};
   // Changes under the mutex.
@@ -172,7 +171,7 @@ struct BudgetState {
   static constexpr uint64_t kSpareSteps = 2;
   bool AnnouncedFits() const noexcept;
   void Announce() noexcept;
-  uint64_t Working(uint64_t used) const noexcept;
+  uint64_t Working(uint64_t used, bool claimed) const noexcept;
   std::atomic<bool> announcing_{false};  // Whoever sets it may change `announced`.
   std::atomic<bool> registered_{true};
   std::atomic<uint32_t> grant_changes_{0};  // Odd while `remaining` and `reservation` do not fit together.

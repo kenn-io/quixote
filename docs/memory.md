@@ -49,8 +49,8 @@ descriptors must never share the same resource.
 - `active_reserved_bytes`: capacity reserved for active executions.
 - `working_live_bytes`: requested payload and PMR storage bytes still charged to
   those executions, including undelivered batches.
-  Its peak is exact with one query. With several, it adds up what each has used
-  at most lately, which is not always at the same moment.
+  Its peak is exact with one query. With several, it can be too high, because
+  a claim counts for the other queries what they have announced, see below.
 - `held_bytes`: full engine allocation bytes handed to consumers.
 - `imported_logical_bytes`: declared imported buffer lengths, counted once per
   imported owner across its slices. Separate imports can describe overlapping
