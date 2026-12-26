@@ -49,6 +49,9 @@ descriptors must never share the same resource.
 - `active_reserved_bytes`: capacity reserved for active executions.
 - `working_live_bytes`: requested payload and PMR storage bytes still charged to
   those executions, including undelivered batches.
+  Its peak is exact with one query. With several, a claim that could make a new
+  peak adds them all up right after it, so the peak can miss memory that another
+  query gave back at that moment. It is never too high.
 - `held_bytes`: full engine allocation bytes handed to consumers.
 - `imported_logical_bytes`: declared imported buffer lengths, counted once per
   imported owner across its slices. Separate imports can describe overlapping
@@ -63,6 +66,12 @@ descriptors must never share the same resource.
   immutable input metadata. The collecting sink uses a separate budgeted PMR
   descriptor vector and hands its resource to the Table, transferring that
   vector and its payloads to held usage together.
+
+All threads of a query share one number for its memory, `BudgetState::remaining`,
+because with many threads they wait for its cache line at every allocation. What
+is in use follows from it. The runtime hears only of larger changes, and of more
+memory always before it is used. So kept pages make room in time, for each query
+at most 4 MiB more than it needs.
 
 The runtime also reports logical scheduler metadata, with exclusions defined in
 `runtime.md`. Held-storage release notifies a weak admission observer only after
