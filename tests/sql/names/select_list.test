@@ -27,8 +27,15 @@ SELECT * FROM (VALUES (1)) t(x) GROUP BY x
 x int64
 1
 
-# A name that is there twice gets a number, which is unique without regard to upper and lower case.
-# DuckDB leaves both names as they are.
+# A name that is there again gets a number. DuckDB leaves the names as they are.
+skipif duckdb
+query
+SELECT 1 AS x, 2 AS x, 3 AS x
+----
+x int64  x_1 int64  x_2 int64
+1        2          3
+
+# No other column has the new name, without regard to upper and lower case. DuckDB leaves the names as they are.
 skipif duckdb
 query
 SELECT 1 AS x, 2 AS x, 3 AS x_1
@@ -36,12 +43,20 @@ SELECT 1 AS x, 2 AS x, 3 AS x_1
 x int64  x_2 int64  x_1 int64
 1        2          3
 
-# DuckDB leaves both names as they are.
+# DuckDB leaves the names as they are.
 skipif duckdb
 query
 SELECT 1 AS x, 2 AS x, 3 AS X_1
 ----
 x int64  x_2 int64  X_1 int64
+1        2          3
+
+# DuckDB leaves the names as they are.
+skipif duckdb
+query
+SELECT 1 AS X, 2 AS X, 3 AS x_1
+----
+X int64  X_2 int64  x_1 int64
 1        2          3
 
 # ORDER BY takes the name of a result before that of a column.
