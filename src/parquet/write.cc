@@ -3,6 +3,7 @@
 #include "nested.h"
 #include "dremel.h"
 #include "block_codec.h"
+#include "compression.h"
 #include "gzip_codec.h"
 #include "integer.h"
 #include "write_values.h"
@@ -1282,12 +1283,9 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
        options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Gzip &&
        options.compression != ParquetCompression::Uncompressed))
     throw EngineError(ErrorCode::Invalid, "invalid Parquet writer options or schema");
-  if (options.compression_level) {
-    if (options.compression != ParquetCompression::Zstd)
-      throw EngineError(ErrorCode::Invalid, "only zstd has a compression level");
-    if (*options.compression_level < 1 || *options.compression_level > ZSTD_maxCLevel())
-      throw EngineError(ErrorCode::Invalid, "the compression level must be from 1 to " + std::to_string(ZSTD_maxCLevel()));
-  }
+  if (options.compression_level)
+    if (auto wrong = WrongParquetLevel(options.compression, *options.compression_level); !wrong.empty())
+      throw EngineError(ErrorCode::Invalid, std::move(wrong));
   CheckFieldIds(schema, options.field_ids);
   constexpr const char* codecs[] = {"uncompressed", "zstd", "snappy", "lz4_raw", "gzip"};
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});

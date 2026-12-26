@@ -4,6 +4,7 @@
 import os
 
 import duckdb
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
@@ -37,7 +38,7 @@ def test_replaces_the_file(session, target, options):
 
 @pytest.mark.parametrize("value", ["false", "FALSE", "'no'", "'f'", "0", "'0'"])
 def test_keeps_the_file(session, target, value):
-    with pytest.raises(OSError, match="File exists"):
+    with pytest.raises(OSError):  # Each system has its own words for a file that exists.
         session.execute(f"COPY (SELECT 1 AS a) TO '{target}' (OVERWRITE {value})")
     assert target.read_bytes() == OLD
     session.execute(f"COPY (SELECT 1 AS a) TO '{target.with_name('new.parquet')}' (OVERWRITE {value})")
@@ -53,6 +54,9 @@ WRONG = [
     ("COMPRESSION ''", ValueError, "expected a name for COMPRESSION"), ("COMPRESSION", ValueError, "expected a name for COMPRESSION, got '\\)'"),
     ("COMPRESSION strong", ValueError, "unknown Parquet compression: strong"), ("COMPRESSION_LEVEL high", ValueError, "expected an integer"),
     ("FORMAT csv", NotImplementedError, "FORMAT PARQUET or FORMAT VORTEX"), ("FORMAT ''", ValueError, "expected a name for FORMAT"),
+    ("COMPRESSION_LEVEL 23", ValueError, "from 1 to 22"), ("COMPRESSION_LEVEL 0, COMPRESSION zstd", ValueError, "from 1 to 22"),
+    ("COMPRESSION_LEVEL 3, COMPRESSION snappy", ValueError, "only zstd has a compression level"), ("COMPRESSION none, COMPRESSION_LEVEL 3", ValueError, "only zstd"),
+    ("COMPRESSION zstd, FORMAT vortex", ValueError, "Vortex files do not take"), ("FORMAT vortex, COMPRESSION_LEVEL 3", ValueError, "Vortex files do not take"),
     ("OVERWRITTEN true", NotImplementedError, "unsupported COPY option: overwritten"), ("FILENAME 5", NotImplementedError, "unsupported COPY option: filename"),
 ]
 
@@ -67,6 +71,17 @@ def test_a_wrong_option_leaves_the_file_alone(session, target, monkeypatch, opti
     assert os.listdir(target.parent) == ["out.parquet"] and target.read_bytes() == OLD
 
 
+@pytest.mark.parametrize(("options", "error", "message"), WRONG)
+def test_a_script_with_a_wrong_option_runs_nothing(session, target, options, error, message):
+    session.execute("CREATE TABLE t AS SELECT 7 AS a")
+    copy = f"COPY t TO '{target}' ({options})"
+    for script in (f"DROP TABLE t; {copy}", f"CREATE OR REPLACE TABLE t AS SELECT 8 AS a; {copy}", f"CREATE TABLE u AS FROM t; {copy}; DROP TABLE t"):
+        with pytest.raises(error, match=message):
+            session.execute(script)
+    assert session.tables() == ["t"] and pa.table(session.sql("FROM t").collect()).to_pylist() == [{"a": 7}]
+    assert target.read_bytes() == OLD
+
+
 def test_errors_say_where(session, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     statement = "COPY (SELECT 1 AS a) TO 'x.parquet' (OVERWRITE false, OVERWRITE maybe)"
@@ -76,7 +91,7 @@ def test_errors_say_where(session, tmp_path, monkeypatch):
         session.execute(statement.replace("OVERWRITE false, ", ""))
 
 
-@pytest.mark.parametrize("options", [options for options, _, _ in WRONG if not options.startswith(("COMPRESSION strong", "FORMAT csv", "COMPRESSION_LEVEL high"))])
+@pytest.mark.parametrize("options", [options for options, _, _ in WRONG if not options.startswith(("COMPRESSION strong", "FORMAT csv", "COMPRESSION_LEVEL high", "COMPRESSION_LEVEL 23", "COMPRESSION_LEVEL 0,"))])
 def test_duckdb_refuses_the_same(target, options):
     with duckdb.connect() as db, pytest.raises(duckdb.Error):
         db.execute(f"COPY (SELECT 1 AS a) TO '{target}' ({options})")

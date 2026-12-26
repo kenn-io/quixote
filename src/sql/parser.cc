@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/ast.h"
 #include "cast_text.h"
+#include "parquet/compression.h"
 #include "stack_guard.h"
 #include "sql/catalog.h"
 #include "sql/interval.h"
@@ -715,10 +716,11 @@ class Parser {
     return c;
   }
 
-  // What stands in the parentheses after the path. Anything that is wrong is an error here, before the query runs and before
-  // a file is opened: an option taken for another one could replace a file that should stay.
+  // What stands in the parentheses after the path. Anything that is wrong is an error here, before a script runs its first
+  // statement and before a file is opened: an option taken for another one could replace a file that should stay.
   void ParseCopyOptions(CopyAst& c) {
     std::vector<std::string> given;
+    Position format_at, compression_at, level_at;
     do {
       const Position p = Peek().pos;
       const auto opt = detail::FoldAscii(ParseIdent());
@@ -737,6 +739,7 @@ class Parser {
         if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
           Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
         c.compression_level = level;
+        level_at = t.pos;
       } else if (opt == "overwrite") {
         const bool word = t.kind == TokKind::String || t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent || t.kind == TokKind::Number;
         if (!word || !detail::ParseSqlBoolean(t.text, c.overwrite)) Fail(t.pos, "OVERWRITE is true or false, not " + Describe(t));
@@ -744,9 +747,22 @@ class Parser {
         if ((t.kind != TokKind::String && t.kind != TokKind::Ident && t.kind != TokKind::QuotedIdent) || t.text.empty())
           Fail(t.pos, "expected a name for " + std::string(opt == "format" ? "FORMAT" : "COMPRESSION") + ", got " + Describe(t));
         (opt == "format" ? c.format : c.compression) = detail::FoldAscii(t.text);
+        (opt == "format" ? format_at : compression_at) = t.pos;
       }
       Advance();
     } while (MatchSym(","));
+    // The options can stand in any order, so what they mean together is known only now.
+    if (!detail::KnownFileFormat(c.format))
+      Fail(format_at, "COPY only supports FORMAT PARQUET or FORMAT VORTEX", ErrorCode::NotImplemented);
+    if (c.format != "parquet") {
+      if (!c.compression.empty() || c.compression_level)
+        Fail(c.compression.empty() ? level_at : compression_at, detail::FileFormatLabel(c.format) + " files do not take a COPY compression option");
+      return;
+    }
+    const auto codec = c.compression.empty() ? ParquetCompression::Zstd : detail::ParquetCodec(c.compression);
+    if (!codec) Fail(compression_at, "unknown Parquet compression: " + c.compression);
+    if (c.compression_level)
+      if (const auto wrong = detail::WrongParquetLevel(*codec, *c.compression_level); !wrong.empty()) Fail(level_at, wrong);
   }
 
   ShowTablesAst ParseShow() {

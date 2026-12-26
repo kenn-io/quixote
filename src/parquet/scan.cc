@@ -9,6 +9,7 @@
 #include "file.h"
 #include "path_text.h"
 #include "column.h"
+#include "compression.h"
 #include "constant_column.h"
 #include "kernels_output.h"
 #include "nested_reader.h"
@@ -4271,12 +4272,7 @@ void EnableParquetSql(Session& session) {
     ParquetWriteOptions wo;
     wo.overwrite = overwrite;
     wo.compression_level = compression_level;
-    if (compression.empty() || compression == "zstd") wo.compression = ParquetCompression::Zstd;
-    else if (compression == "uncompressed" || compression == "none") wo.compression = ParquetCompression::Uncompressed;
-    else if (compression == "snappy") wo.compression = ParquetCompression::Snappy;
-    else if (compression == "lz4") wo.compression = ParquetCompression::Lz4Raw;
-    else if (compression == "gzip") wo.compression = ParquetCompression::Gzip;
-    else throw EngineError(ErrorCode::Invalid, "unknown Parquet compression: " + std::string(compression));
+    if (!compression.empty()) wo.compression = detail::ParquetCodec(compression).value();  // The parser has checked it.
     return detail::parquet_write::StartWrite(query, detail::parquet_write::OpenWriteFile(path, wo.overwrite, cancelled),
                                              wo, options);
   };
