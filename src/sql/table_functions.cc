@@ -292,10 +292,11 @@ std::optional<TableVersion> VersionOf(PlannerState& st, const TableRefAst& ref) 
   const auto given = ValueOf(value.expr);
   if (given.is_null()) refuse("NULL");
   if (ref.at_time) {
-    if (value.type.id() == TypeId::Timestamp) return TableVersion(given);
-    if (!value.type.is_date() && !(value.type.is_text() && value.literal_ast)) refuse(value.type.ToString());
-    const auto type = Type::Timestamp(TimeUnit::Micro);
+    const bool has_zone = value.type.id() == TypeId::Timestamp;
+    if (!has_zone && !value.type.is_date() && !IsQuotedStringLiteral(value)) refuse(value.type.ToString());
+    const auto type = Type::Timestamp(TimeUnit::Micro, has_zone ? std::string(value.type.timezone()) : "");
     const auto time = Convert(st, value, type, what + " takes " + type.ToString() + ", ", pos);
+    if (!time && has_zone) refuse(given.ToString() + ", which has more digits than microseconds");
     if (!time) refuse("'" + given.ToString() + "'; write TIMESTAMP '...' with its time zone");
     return TableVersion(*time);
   }
