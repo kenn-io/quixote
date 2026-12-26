@@ -27,6 +27,7 @@ struct Vector {
   const Column* nested_column = nullptr;
   const NestedRow* nested_rows = nullptr;
   const Vector* packed_fields = nullptr;
+  uint64_t place = 0;  // Of the first row, for a struct that is made row by row. See KernelScratch.
 };
 Vector ColumnVector(const Type&, const Column&, uint64_t begin = 0);
 inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }

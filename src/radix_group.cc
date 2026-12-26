@@ -45,8 +45,8 @@ inline bool GetValidBit(const std::byte* row, size_t bit_index) noexcept {
   return (static_cast<uint8_t>(row[4 + (bit_index >> 3)]) >> (bit_index & 7)) & 1u;
 }
 
-// In a staged rank: the number that belongs to it is valid. Ranks themselves end far below.
-constexpr UInt128 kKeptValid = UInt128{1} << 127;
+// In a staged rank: the number that belongs to it is valid. Ranks themselves have a zero there.
+constexpr UInt128 kKeptValid = 1;
 
 // These aggregates take a condition, the value and ordering keys, or two numbers, as a struct.
 inline size_t EncodedBytes(const Batch& partials) { return Columns(partials)[0].values.size(); }

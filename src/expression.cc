@@ -166,7 +166,7 @@ Expr detail::ExprAccess::PairAggregate(Op op, Expr y, Expr x, std::optional<Expr
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator,
-                                          int64_t option, std::optional<Expr> condition) {
+                                          int64_t option, std::optional<Expr> condition, bool latest) {
   if (order.size() > 32) throw EngineError(ErrorCode::Invalid, "an aggregate takes at most 32 ordering keys");
   ExprNode node{op, std::move(separator), option, Type::Int64, value.node_};
   if (condition) node.otherwise = condition->node_;
@@ -174,6 +174,7 @@ Expr detail::ExprAccess::OrderedAggregate(Op op, Expr value, std::vector<OrderKe
     node.decimal |= Int128((order[k].descending ? 1 : 0) + (order[k].nulls_first ? 2 : 0)) << (2 * k);
     AddField(node, "key", std::move(order[k].value));
   }
+  if (latest) node.decimal |= kLatestPlace;
   return Make(std::move(node));
 }
 namespace {

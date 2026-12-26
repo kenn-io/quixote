@@ -17,6 +17,9 @@ namespace quixote::detail {
 // row, a number that is smaller for a row that comes first. Accumulator::sum is whether the value is
 // valid. BoundExpr::value is how many of the value and the key a row must have to count.
 //
+// Among rows with equal keys both keep the one that stands first in the input, or last with kLatestPlace. A rank
+// has the place of its row below the key, and the bytes of KeepFirst end with it. Without keys any row will do.
+//
 // A quantile collects bare numbers at the width of their type, or strings after their
 // 32-bit length, without the nulls. string_agg and list collect a struct of a condition,
 // the value and the ordering keys. Each row that meets the condition is a 32-bit size and
@@ -69,7 +72,7 @@ class RankedNumbers {
     return condition.kind == Vector::Scalar && !condition.validity && condition.scalar &&
            value_.kind == Vector::Integers && key_ && key_->kind == Vector::Integers;
   }
-  // Whether the row counts. If it does, `out` is its number.
+  // Whether the row counts. If it does, `out` is its number. The lowest bit of a rank is always zero.
   template <bool kDirect = false>
   bool Read(uint64_t row, RankedNumber& out) const {
     const auto lane = [&](const Vector& v) -> Int128 {
@@ -79,16 +82,18 @@ class RankedNumbers {
     if (!kDirect && !Collects(rows_, row)) return false;
     const bool valid = IsValid(value_, row), ranked = !key_ || IsValid(*key_, row);
     if ((required_ > 0 && !valid) || (required_ > 1 && !ranked)) return false;
-    out = {!key_ ? 0 : ranked ? Rank(lane(*key_)) : null_rank_, valid ? lane(value_) : 0, valid};
+    const auto rank = !key_ ? 0 : (ranked ? Rank(lane(*key_)) : null_rank_) | ((place_ + 2 * row) ^ latest_);
+    out = {rank, valid ? lane(value_) : 0, valid};
     return true;
   }
 
  private:
-  // The same order for all types: that of unsigned numbers.
+  // The upper half of a rank is the key as an unsigned number, in the same order for all types. The highest bit
+  // of the lower half tells a null from the key that is as far on that side, and the place has the others.
   UInt128 Rank(Int128 lane) const {
-    if (!floating_) return base_ | (static_cast<uint64_t>(Lane64(lane, type_)) ^ flip_);
+    if (!floating_) return base_ | UInt128{static_cast<uint64_t>(Lane64(lane, type_)) ^ flip_} << 64;
     const auto bits = static_cast<uint64_t>(FloatKey(FloatValue(lane, type_)));
-    return base_ | ((bits >> 63 ? ~bits : bits | uint64_t{1} << 63) ^ flip_);
+    return base_ | UInt128{(bits >> 63 ? ~bits : bits | uint64_t{1} << 63) ^ flip_} << 64;
   }
 
   const Vector& rows_;
@@ -97,7 +102,7 @@ class RankedNumbers {
   Type type_;
   int64_t required_;
   bool floating_ = false;
-  uint64_t flip_ = 0;
+  uint64_t flip_ = 0, place_ = 0, latest_ = 0;
   UInt128 base_ = 0, null_rank_ = 0;
 };
 inline void KeepNumber(Accumulator& state, DecimalSum& kept, const RankedNumber& next, uint64_t count = 1) {

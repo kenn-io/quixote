@@ -305,8 +305,31 @@ void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr
   }
 }
 
+namespace {
+// The bytes of Op::KeepFirst end with the place of the row, if there are keys. Less is better.
+uint64_t PlaceOf(const BoundExpr& aggregate, const Vector& values, uint64_t row) {
+  const auto place = values.place + row;
+  return aggregate.decimal & ExprAccess::kLatestPlace ? ~place : place;
+}
+uint64_t StoredPlace(std::string_view state) {
+  uint64_t place;
+  std::memcpy(&place, state.data() + state.size() - sizeof(place), sizeof(place));
+  return place;
+}
+void StoreRow(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out) {
+  const auto before = out.size();
+  CollectValue(aggregate.left->type, values, row, out);
+  if (aggregate.op != Op::KeepFirst || aggregate.left->type.fields().size() == 2) return;
+  try { AppendBytes(out, PlaceOf(aggregate, values, row)); }
+  catch (...) {
+    out.resize(before);
+    throw;
+  }
+}
+}  // namespace
+
 void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out) {
-  if (aggregate.op != Op::CoMoments) return CollectValue(aggregate.left->type, values, row, out);
+  if (aggregate.op != Op::CoMoments) return StoreRow(aggregate, values, row, out);
   const auto pair = PairAt(aggregate, values, row);
   out.append(reinterpret_cast<const char*>(&pair), sizeof(pair));
 }
@@ -329,11 +352,11 @@ void AddToStored(const BoundExpr& aggregate, const Vector& values, uint64_t row,
     const int order = CompareKeys(aggregate.decimal, fields.size() - 2, key_type,
         [&](size_t k) { return ValueAt(key_type(k), values.packed_fields[k + 2], row); },
         [&](size_t k) { return TakeValue(key_type(k), kept); });
-    if (order >= 0) return;
+    if (order > 0 || (!order && PlaceOf(aggregate, values, row) > StoredPlace(state))) return;
   }
   // Build the row aside, so that running out of memory leaves the state as it was.
   std::pmr::string next(state.get_allocator());
-  CollectValue(type, values, row, next);
+  StoreRow(aggregate, values, row, next);
   state.swap(next);
 }
 
@@ -349,12 +372,12 @@ void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::s
   } else {
     const auto fields = aggregate.left->type.fields();
     const auto key_type = [&](size_t k) -> const Type& { return fields[k + 2].type; };
+    if (fields.size() == 2) return;
     auto kept = StoredKeys(fields, state.data()), candidate = StoredKeys(fields, other.data());
-    if (CompareKeys(aggregate.decimal, fields.size() - 2, key_type,
-                    [&](size_t k) { return TakeValue(key_type(k), candidate); },
-                    [&](size_t k) { return TakeValue(key_type(k), kept); }) < 0) {
-      state.assign(other);
-    }
+    const int order = CompareKeys(aggregate.decimal, fields.size() - 2, key_type,
+        [&](size_t k) { return TakeValue(key_type(k), candidate); },
+        [&](size_t k) { return TakeValue(key_type(k), kept); });
+    if (order < 0 || (!order && StoredPlace(other) < StoredPlace(state))) state.assign(other);
   }
 }
 
@@ -376,7 +399,11 @@ RankedNumbers::RankedNumbers(const BoundExpr& aggregate, const Vector& rows)
   const bool descending = (aggregate.decimal & 1) != 0, nulls_first = (aggregate.decimal & 2) != 0;
   // Signed numbers become unsigned ones in the same order. Floating-point numbers are there already.
   flip_ = (floating_ || type_ == Type::UInt64 ? 0 : uint64_t{1} << 63) ^ (descending ? ~uint64_t{0} : 0);
-  (nulls_first ? base_ : null_rank_) = UInt128{1} << 64;
+  // Nulls that come last are behind the greatest key, and others before the least one.
+  if (nulls_first) base_ = UInt128{1} << 63;
+  else null_rank_ = ~UInt128{0} << 63;
+  place_ = 2 * rows.place;
+  if (aggregate.decimal & ExprAccess::kLatestPlace) latest_ = (uint64_t{1} << 63) - 2;
 }
 
 void KeepNumbers(const BoundExpr& aggregate, const Vector& values, size_t rows, Selection selection,
