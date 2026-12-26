@@ -8,6 +8,10 @@
 #include <variant>
 #include <vector>
 
+#include "array_fixture.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
 #include "sql/ast.h"
 #include "sql/planner_internal.h"
 
@@ -18,7 +22,7 @@ namespace {
 struct Pair {
   const char *a, *b;
   bool same;
-  bool one_signature = same;
+  bool found = same;  // by its signature
 };
 
 const Pair kPairs[]{
@@ -63,7 +67,8 @@ const Pair kPairs[]{
     {"sum(x) FILTER (WHERE y > 1)", "sum(x) filter (where y > 1)", true}, {"sum(x) FILTER (WHERE y > 1)", "sum(x) FILTER (WHERE y > 2)", false},
     {"sum(x) FILTER (WHERE y > 1)", "sum(x)", false}, {"list(x ORDER BY y)", "list(x order by y)", true}, {"list(x ORDER BY y)", "list(x ORDER BY y DESC)", false},
     {"list(x ORDER BY y)", "list(x ORDER BY y NULLS FIRST)", false}, {"list(x ORDER BY y)", "list(x, y)", false},
-    {"struct_pack(a := x)", "struct_pack(a := X)", true}, {"struct_pack(a := x)", "struct_pack(A := x)", false}, {"{'a': x}", "{'A': x}", false},
+    {"struct_pack(a := x)", "struct_pack(a := X)", true}, {"struct_pack(a := x)", "struct_pack(A := x)", false},
+    {"struct_pack('ab0:1:x')", "struct_pack(\"7:ab\" := x)", false}, {"{'a': x}", "{'A': x}", false},
     {"rank() OVER (ORDER BY x)", "RANK() over (order by X)", true}, {"rank() OVER (ORDER BY x)", "rank() OVER (ORDER BY x DESC)", false},
     {"rank() OVER (ORDER BY x)", "rank() OVER (ORDER BY x NULLS FIRST)", false}, {"rank() OVER (ORDER BY x)", "rank() OVER (PARTITION BY y ORDER BY x)", false},
     {"rank() OVER w", "rank() OVER W", true}, {"rank() OVER w", "rank() OVER v", false},
@@ -100,9 +105,54 @@ void Expect(bool holds, const std::string& what) {
   std::cerr << what << '\n';
   ++failed;
 }
+
+// Each of these computes several aggregates or windows, and some of them twice. If all signatures are the same, the
+// comparison alone keeps them apart.
+void ASignatureOnlyFindsCandidates() {
+  const char* const queries[]{
+      "SELECT g, sum(x) AS a, sum(y) AS b, sum(x) AS c, count(*) AS d, max(x + y) AS e, min(x) AS f FROM t GROUP BY g ORDER BY g",
+      "SELECT sum(x) FILTER (WHERE y > 1) AS a, sum(x) FILTER (WHERE y > 2) AS b, count(DISTINCT g) AS c, count(g) AS d FROM t",
+      "SELECT g, sum(x) AS a FROM t GROUP BY g HAVING max(y) > 1 AND sum(x) > 1 ORDER BY max(x) DESC, g",
+      "SELECT (SELECT 1) AS n, max(x + n) AS a, max(y + n) AS b, max(x + n) + 1 AS c, min(x + (SELECT 5)) AS d FROM t",
+      "SELECT g, max(x + (SELECT 1)) AS a, max(x + (SELECT 2)) AS b FROM t GROUP BY g ORDER BY a + b, g",
+      "SELECT g, sum(x) AS a, rank() OVER (ORDER BY sum(x)) AS b, rank() OVER (ORDER BY sum(y) DESC) AS c, sum(sum(x)) OVER () AS d FROM t GROUP BY g ORDER BY g",
+      "SELECT count(*) FILTER (WHERE typeof(NULL::STRUCT(a INT)) = 'STRUCT(a INTEGER)') AS a,"
+      " count(*) FILTER (WHERE typeof(NULL::STRUCT(A INT)) = 'STRUCT(a INTEGER)') AS b FROM t",
+      "SELECT max(\"a:b\".c) AS a, max(a.\"b:c\") AS b FROM (VALUES (1)) \"a:b\"(c), (VALUES (2)) a(\"b:c\")",
+      "SELECT length(typeof(any_value(struct_pack('ab0:1:x')))) AS a, length(typeof(any_value(struct_pack(\"7:ab\" := x)))) AS b FROM t",
+      "SELECT x::INT % 2 AS a, sum(y::BIGINT) AS b, sum(y::INT) AS c, max(y::DECIMAL(10, 2))::INT AS d FROM t GROUP BY x::INTEGER % 2 ORDER BY a",
+      "SELECT DISTINCT ON (g) g, max(y) AS a, min(y) AS b FROM t GROUP BY g, x ORDER BY g, max(y) + min(y) DESC",
+  };
+  Session session(MakeTestRuntime({2, 1, 64 << 20}), 16 << 20);
+  session.Execute("CREATE TABLE t AS SELECT i % 3 AS g, i AS x, i * i % 7 AS y FROM range(20) r(i)");
+  const auto run = [&](const std::string& sql) {
+    const auto result = session.Sql(sql).Collect();
+    std::vector<std::vector<Cell>> columns;
+    // As numbers, whatever their type.
+    session.RegisterTable("result", result);
+    std::string names;
+    for (const auto& field : result.schema().fields) names += (names.empty() ? "" : ", ") + ("CAST(\"" + field.name + "\" AS BIGINT) AS \"" + field.name + "\"");
+    const auto numbers = session.Sql("SELECT " + names + " FROM result").Collect();
+    for (size_t c = 0; c < numbers.schema().fields.size(); ++c) columns.push_back(Values(numbers, c));
+    return columns;
+  };
+  for (const std::string sql : queries) {
+    const auto expected = run(sql);
+    signature_length = 0;
+    const auto columns = run(sql);
+    signature_length = SIZE_MAX;
+    Expect(columns == expected, sql + ": another result if all signatures are the same");
+  }
+  // The pairs with one text, which gave the value of the first twice.
+  Expect(run(queries[6]) == std::vector<std::vector<Cell>>{{20}, {0}}, "two casts to a struct");
+  Expect(run(queries[7]) == std::vector<std::vector<Cell>>{{1}, {2}}, "two names with a colon");
+  const auto packed = run(queries[8]);
+  Expect(packed[0] != packed[1], "two kinds of struct_pack");
+}
 }  // namespace
 
 int main() {
+  ASignatureOnlyFindsCandidates();
   std::set<ExprKind> seen;
   for (const auto& pair : kPairs) {
     const std::string shown = std::string(pair.a) + " | " + pair.b;
@@ -110,7 +160,8 @@ int main() {
       const auto parsed = Parse(std::string("SELECT ") + pair.a + ", " + pair.b);
       const auto &a = parsed.at(0), &b = parsed.at(1);
       Expect(AstStructurallyEqual(a, b) == pair.same && AstStructurallyEqual(b, a) == pair.same, shown + (pair.same ? ": not the same" : ": the same"));
-      Expect((AstSignature(a) == AstSignature(b)) == pair.one_signature, shown + ": signatures");
+      // Others can have the same signature too.
+      Expect(!pair.found || AstSignature(a) == AstSignature(b), shown + ": the signatures differ");
       for (const auto& one : parsed) {
         const auto copy = one;  // what an alias makes
         Expect(AstStructurallyEqual(one, copy) && AstSignature(one) == AstSignature(copy), shown + ": a copy is not the same");

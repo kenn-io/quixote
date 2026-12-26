@@ -24,6 +24,7 @@
 #include <ranges>
 #include <sstream>
 #include <typeinfo>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -3199,11 +3200,14 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
 
     // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias brings copies of an
     // item into other clauses. They stay equal, so that the aggregate and the calls above it are computed once.
-    std::unordered_map<std::string, ExprAst> decorrelated;  // by the signature before
+    struct Decorrelated { ExprAst before, after; };
+    std::unordered_multimap<std::string, Decorrelated> decorrelated;  // by the signature before
     const auto decorrelate = [&](const ExprAst& ast) {
       auto signature = AstSignature(ast);
-      if (const auto known = decorrelated.find(signature); known != decorrelated.end()) return known->second;
-      return decorrelated.emplace(std::move(signature), DecorrelateScalarSubqueries(st, rel, ast)).first->second;
+      const auto [first, last] = decorrelated.equal_range(signature);
+      for (auto known = first; known != last; ++known)
+        if (AstStructurallyEqual(known->second.before, ast)) return known->second.after;
+      return decorrelated.emplace(std::move(signature), Decorrelated{ast, DecorrelateScalarSubqueries(st, rel, ast)})->second.after;
     };
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
       detail::CheckStack(ast.nesting);
