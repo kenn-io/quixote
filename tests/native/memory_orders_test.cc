@@ -3,6 +3,19 @@
 // This runs the real code of memory.cc in every order of its steps, for two or three threads that do one or two things each.
 // See tests/support/all_orders.h. docs/memory.md has the list of what is read together, and why that is right.
 
+#include <iostream>
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SANITIZED
+#endif
+#endif
+#if !defined(__GLIBC__) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(SANITIZED)
+int main() {
+  std::cout << "This needs glibc and no sanitizer.\n";
+  return 77;  // CTest shows it as skipped.
+}
+#else
+
 // All headers that memory.cc needs come first. After that, its atomics and mutexes are those of the test.
 #include <algorithm>
 #include <array>
@@ -15,7 +28,6 @@
 #include <cstring>
 #include <exception>
 #include <functional>
-#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -444,3 +456,4 @@ int main(int argc, char** argv) {
   }
   return failed ? 1 : 0;
 }
+#endif
