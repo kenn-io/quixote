@@ -948,12 +948,13 @@ void EnableVortexSql(Session& session) {
 }
 
 namespace {
-void RegisterExpandedVortex(Session& session, std::string name, std::vector<std::string> expanded) {
+void RegisterExpandedVortex(Session& session, std::string name, std::vector<std::string> expanded,
+                            const std::vector<std::string>& primary_key = {}) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterVortex requires at least one path");
   EnableVortexSql(session);
   auto schema = ScanVortex(session, expanded).schema();
   detail::CatalogAccess::RegisterFileEntry(session, "vortex", std::move(name), std::move(expanded), std::move(schema),
-                                           false);
+                                           false, primary_key);
 }
 }  // namespace
 
@@ -962,6 +963,11 @@ void RegisterVortex(Session& session, std::string name, const std::string& path)
 }
 
 void RegisterVortex(Session& session, std::string name, const std::vector<std::string>& paths) {
+  detail::vortex::RegisterVortexWithKey(session, std::move(name), paths, {});
+}
+
+void detail::vortex::RegisterVortexWithKey(Session& session, std::string name, const std::vector<std::string>& paths,
+                                           const std::vector<std::string>& primary_key) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterVortex requires at least one path");
   std::vector<std::string> expanded;
   expanded.reserve(paths.size());
@@ -969,6 +975,6 @@ void RegisterVortex(Session& session, std::string name, const std::vector<std::s
     auto ex = detail::CatalogAccess::ExpandFilePath(p, "vortex");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  RegisterExpandedVortex(session, std::move(name), std::move(expanded));
+  RegisterExpandedVortex(session, std::move(name), std::move(expanded), primary_key);
 }
 }  // namespace quixote

@@ -179,4 +179,7 @@ std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>&, std::shared_ptr
 // not changed for a while, and a test cannot wait for that.
 void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,
                        std::chrono::system_clock::time_point now);
+// RegisterParquet with a declared primary key, in one step. A wrong key changes nothing.
+void RegisterParquetWithKey(Session&, std::string name, const std::vector<std::string>& paths,
+                            const std::vector<std::string>& primary_key);
 }  // namespace quixote::detail::parquet_scan

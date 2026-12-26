@@ -62,8 +62,7 @@ def test_mixed_counts_with_post_aggregation():
                         f"count(distinct x+1), sum(x), count(x), count(*), min(y), max(y), avg(y) from t {group}")
             assert db.sql(f"({expected}) except all from actual").fetchall() == []
             assert db.sql(f"from actual except all ({expected})").fetchall() == []
-        with pytest.raises(ValueError):
-            q.select(x.count_distinct())
+        assert pa.table(q.select(x.count_distinct()).collect())[0].to_pylist() == [2]
         with pytest.raises(ValueError):
             q.group_by("k").agg(x.sum().count_distinct())
         with pytest.raises(ValueError):

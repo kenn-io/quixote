@@ -31,10 +31,11 @@ them, so the name can be queried many times. Registering a name again replaces
 it. `unregister(name)` removes it and `tables()` lists the names. Use
 `with qe.Session() as session:` when you want an isolated catalog without
 creating a separate runtime. Pass `primary_key=[...]` to
-[declare the table's key](#declare-a-primary-key).
+[declare the table's key](#declare-a-primary-key). If registering raises an error, also for a
+key that names no column, the name keeps what it had.
 
-To use a source for one statement only, pass `tables={"name": source}` to
-`sql()` or `execute()`. From an Arrow table or stream, the statement then takes
+To use a source for one statement only, pass `tables={"name": source}`, or any other
+mapping, to `sql()` or `execute()`. From an Arrow table or stream, the statement then takes
 only the columns that it needs.
 
 ## Query Polars and Arrow variables directly
