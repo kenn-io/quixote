@@ -371,6 +371,18 @@ uint64_t RadixGroupState::FreeBytes() const {
   return state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed));
 }
 
+std::optional<uint64_t> RadixGroupState::DeferredBytes(const BoundPlan& plan, uint64_t rows) {
+  const auto layout = RadixGroupLayout::Build(plan);
+  if (!layout.text_offsets.empty() || rows > UINT64_MAX / layout.row_stride) return std::nullopt;
+  return rows * layout.row_stride;
+}
+
+size_t RadixGroupState::LongestQueue() const {
+  size_t rows = 0;
+  for (const auto& part : partitions_) rows = std::max(rows, part.queued_rows.load(std::memory_order_relaxed));
+  return rows;
+}
+
 void RadixGroupState::Defer() {
   if (!layout_.text_offsets.empty()) return;
   const size_t chunk_bytes = chunk_rows_ * layout_.row_stride;
