@@ -1054,52 +1054,95 @@ void HostCallLeavesItsContextFree() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
-// An I/O step can be the last one that holds memory of the application. The release function may then wait for whatever
-// the query does next, even in the context of that step. The query ends after it.
-void ReleaseAfterIoLeavesTheContextFree() {
-  auto runtime = MakeTestRuntime({1, 1, MiB});
-  Session session(runtime, 4096);
-  const auto ledger = std::make_shared<MemoryLedger>();
-  const auto foreign = [&](std::function<void()> release) {
-    const std::shared_ptr<std::byte> memory(new std::byte{}, [release = std::move(release)](std::byte* data) {
-      release();
-      delete data;
-    });
-    return Buffer::Import(ledger, memory, {memory.get(), 1});
-  };
-  std::latch called_again{1};
-  bool released = false;
-  int calls = 0;
-  RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
-    if (++calls == 1) {
-      state.StartIO(index, [memory = foreign([&] { called_again.wait(); released = true; })] {});
-      return InvokeResult::Ready;
-    }
-    called_again.count_down();
-    return InvokeResult::Finished;
-  })->Wait();
-  CHECK(released && calls == 2);
-
-  ControlledCall release;
-  bool started = false;
-  auto finished = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
-    if (std::exchange(started, true)) return InvokeResult::Finished;
-    state.StartIO(index, [memory = foreign([&] { release(); })] {});
-    return InvokeResult::Ready;
+// Memory of the application, one byte of it.
+Buffer Foreign(std::function<void()> release) {
+  const std::shared_ptr<std::byte> memory(new std::byte{}, [release = std::move(release)](std::byte* data) {
+    release();
+    delete data;
   });
-  release.entered.wait();
-  CHECK(!finished->WaitFor(0ms));
-  release.release.count_down();
-  finished->Wait();
+  return Buffer::Import(std::make_shared<MemoryLedger>(), memory, {memory.get(), 1});
+}
 
-  // After an error, the sources are cancelled first.
-  std::latch cancelled{1};
-  auto failed = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
-    state.StartIO(index, [memory = foreign([&] { cancelled.wait(); })] { throw EngineError(ErrorCode::IO, "the disk is full"); });
-    return InvokeResult::Waiting;
-  }, {}, [&] { cancelled.count_down(); });
-  CHECK(Failed(failed, ErrorCode::IO));
+// A step can be the last one that holds memory of the application. The release function may then wait for whatever the
+// query does next, even in the same context. The query ends after it.
+void ReleaseLeavesTheContextFree() {
+  // The release function takes one worker, and the context goes on with the other.
+  auto runtime = MakeTestRuntime({2, 1, MiB});
+  Session session(runtime, 4096);
+  const auto fail = [] { throw EngineError(ErrorCode::IO, "the disk is full"); };
+  enum class Step { Turn, IO, HostCall };
+  for (const auto step : {Step::Turn, Step::IO, Step::HostCall}) {
+    // Does this in a step that lets go of the memory.
+    const auto run = [step](QueryState& state, std::size_t index, Buffer memory, std::function<void()> work) {
+      if (step == Step::IO) state.StartIO(index, [memory = std::move(memory), work] { work(); });
+      if (step == Step::HostCall) state.StartHostCall([memory = std::move(memory), work] { work(); });
+      if (step == Step::Turn) {
+        const auto held = std::move(memory);
+        work();
+      }
+    };
+    std::latch called_again{1};
+    std::atomic<bool> released = false;
+    int calls = 0;
+    RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+      if (++calls == 1) {
+        run(state, index, Foreign([&] { called_again.wait(); released = true; }), [] {});
+        return InvokeResult::Ready;
+      }
+      called_again.count_down();
+      return InvokeResult::Finished;
+    })->Wait();
+    CHECK(released && calls == 2);
+
+    ControlledCall release;
+    bool started = false;
+    auto finished = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+      if (std::exchange(started, true)) return InvokeResult::Finished;
+      run(state, index, Foreign([&] { release(); }), [] {});
+      return InvokeResult::Ready;
+    });
+    release.entered.wait();
+    CHECK(!finished->WaitFor(0ms));
+    release.release.count_down();
+    finished->Wait();
+
+    // After an error, the sources are cancelled first.
+    std::latch cancelled{1};
+    auto failed = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+      run(state, index, Foreign([&] { cancelled.wait(); }), fail);
+      return InvokeResult::Waiting;
+    }, {}, [&] { cancelled.count_down(); });
+    CHECK(Failed(failed, ErrorCode::IO));
+  }
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// While a release function runs, its thread keeps the context if another worker is busy. That one has to go on with the
+// context when it is done, or before it runs a cancel hook.
+void ABusyWorkerTakesTheContextOfARelease() {
+  auto runtime = MakeTestRuntime({3, 1, MiB});
+  Session session(runtime, 4096);
+  for (const bool fails : {false, true}) {
+    std::latch busy{1}, releasing{1}, called_again{1};
+    auto other = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      busy.count_down();
+      releasing.wait();
+      if (fails) throw EngineError(ErrorCode::IO, "the disk is full");
+      return InvokeResult::Finished;
+    }, {}, [&] { called_again.wait(); });
+    busy.wait();
+    bool started = false;
+    RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      if (std::exchange(started, true)) {
+        called_again.count_down();
+        return InvokeResult::Finished;
+      }
+      const auto memory = Foreign([&] { releasing.count_down(); called_again.wait(); });
+      return InvokeResult::Ready;
+    })->Wait();
+    if (fails) CHECK(Failed(other, ErrorCode::IO));
+    else other->Wait();
+  }
 }
 
 void PendingIOCancellationAndSessionClose() {
@@ -1988,7 +2031,8 @@ int main() {
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
     HostCallLeavesItsContextFree();
-    ReleaseAfterIoLeavesTheContextFree();
+    ReleaseLeavesTheContextFree();
+    ABusyWorkerTakesTheContextOfARelease();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();
