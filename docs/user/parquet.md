@@ -62,7 +62,9 @@ Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
-per group as per page. The writer closes the temporary file before publishing
+per group as per page. A dictionary takes at most as much space as two pages without
+one, so larger pages allow dictionaries with more values. With little memory left, the
+writer does without one. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.
 
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
@@ -111,7 +113,10 @@ class StoredObject final : public quixote::RandomAccessFile {
   memory limit for each, and with many queries at once each waits for fewer. A stream that can give
   its first rows early begins with one for each CPU thread and gets to more as you take batches.
   With `max_contexts` you set the number yourself. `ReadAt` can take as long as it needs, and other
-  queries go on meanwhile. `size()` and `name()` must not wait.
+  queries go on meanwhile. But it must not wait for a query of the same runtime. `size()` and
+  `name()` must not wait at all.
+- **Memory.** Write only to `to`, and only until `ReadAt` returns. A request that still runs after
+  that must not write there any more.
 - **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
   error too.
 - **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
@@ -262,7 +267,7 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as UUID.
+A file can also have columns of a type that is not in this table, such as INTERVAL.
 SQL reads the other columns, and a query that needs such a column fails and names
 it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
 name the columns that you want. In Python and C++, pass the columns to read to the scan.
@@ -272,19 +277,26 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Boolean, all signed and unsigned integer widths, Float32, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
 | FLOAT16 | Reads as Float32 | Not written |
 | INT32 with UNKNOWN annotation, for columns that are NULL in every row | Reads as Int32, the type of an untyped `NULL` in SQL | Not written |
-| Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
+| Binary, LargeBinary | Unannotated BYTE_ARRAY, and unannotated FIXED_LEN_BYTE_ARRAY as Binary | BYTE_ARRAY |
+| JSON, ENUM, BSON | BYTE_ARRAY with JSON or ENUM annotation reads as text, and with BSON annotation as Binary | Not written |
+| UUID | FIXED_LEN_BYTE_ARRAY(16) with UUID annotation, as text: see below | Not written. The text is a string column. |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as microseconds without a time zone. Further digits, which files of Impala and Hive can have, are cut off. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
-| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller |
-| BYTE_STREAM_SPLIT | FLOAT, DOUBLE, FLOAT16, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
+| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller. It covers a whole row group, inside lists and structs only the values of the first page |
+| BYTE_STREAM_SPLIT | FLOAT, DOUBLE, FLOAT16, INT32, INT64 and fixed-length bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta when that is smaller than PLAIN: integers, Date32, Date64 and Timestamp, also inside lists, structs and maps, and top-level decimals with up to 18 digits. With little memory left, a page can stay PLAIN |
-| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |
+| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes. Bytes of a fixed length and UUIDs with DELTA_BYTE_ARRAY only | Can choose either |
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |
+
+A UUID column reads as text in lower case with hyphens, such as
+`12345678-90ab-cdef-1234-567890abcdef`. Write UUIDs in a query in the same way, because
+upper case, braces or a UUID without hyphens match nothing. Use `lower` for a column of
+another table that has them in upper case.
 
 A string column must hold valid UTF-8, also inside lists and structs. Quixote
 checks every string that a query takes from the file, and raises an error that

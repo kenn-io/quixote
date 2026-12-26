@@ -24,6 +24,7 @@
 #include <ranges>
 #include <sstream>
 #include <typeinfo>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -318,8 +319,7 @@ std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& 
 
 namespace {
 
-// File formats with SQL support in an optional component.
-bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
+using detail::KnownFileFormat;
 
 detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format, Position pos) {
   auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
@@ -2865,17 +2865,6 @@ void ForEachSubquery(const ExprAst& ast, const F& f) {
   ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
 }
 
-// Whether an alias made both from the same item: they are equal in everything, their places in the text too. Two others
-// can pass AstStructurallyEqual and still differ, for example in the quotes of "current_date".
-bool IsCopy(const ExprAst& a, const ExprAst& b) {
-  detail::CheckStack(a.nesting);
-  return a.kind == b.kind && a.pos == b.pos && a.text == b.text && a.qualifier == b.qualifier && a.extra == b.extra &&
-         a.flag == b.flag && a.flag2 == b.flag2 && a.param_index == b.param_index && a.order_flags == b.order_flags &&
-         a.arg_names == b.arg_names && a.physical == b.physical && a.resolved_type == b.resolved_type &&
-         a.window == b.window && a.subquery == b.subquery && std::ranges::equal(a.args, b.args, IsCopy) &&
-         (a.filter && b.filter ? IsCopy(*a.filter, *b.filter) : a.filter == b.filter);
-}
-
 // With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.
 Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows,
@@ -3207,18 +3196,18 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
       RefuseHostCalls(st, *having_ast, "HAVING");
     }
-    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to, bool only_copies = false) -> void {
-      if (only_copies ? IsCopy(ast, from) : AstStructurallyEqual(ast, from)) {
+    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
+      if (AstStructurallyEqual(ast, from)) {
         ast = to;
         return;
       }
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
-      for (auto& a : ast.args) self(self, a, from, to, only_copies);
-      if (ast.filter) self(self, *ast.filter, from, to, only_copies);
+      for (auto& a : ast.args) self(self, a, from, to);
+      if (ast.filter) self(self, *ast.filter, from, to);
       if (ast.window && ContainsSubquery(ast)) {
         ast.window = std::make_shared<WindowAst>(*ast.window);
-        for (auto& p : ast.window->partition_by) self(self, p, from, to, true);
-        for (auto& o : ast.window->order_by) self(self, o.expr, from, to, true);
+        for (auto& p : ast.window->partition_by) self(self, p, from, to);
+        for (auto& o : ast.window->order_by) self(self, o.expr, from, to);
       }
     };
     for (auto& g : resolved_group_by) {
@@ -3287,15 +3276,16 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
     }
 
-    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias of a call of the
-    // host brings copies of it into other clauses. They stay equal, so that the call runs once for each group.
-    const bool share = HostCalls(st, rel, true).In(items);
-    std::vector<std::pair<ExprAst, ExprAst>> decorrelated;  // before and after
+    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias brings copies of an
+    // item into other clauses. They stay equal, so that the aggregate and the calls above it are computed once.
+    struct Decorrelated { ExprAst before, after; };
+    std::unordered_multimap<std::string, Decorrelated> decorrelated;  // by the signature before
     const auto decorrelate = [&](const ExprAst& ast) {
-      if (!share) return DecorrelateScalarSubqueries(st, rel, ast);
-      for (const auto& [before, after] : decorrelated)
-        if (IsCopy(before, ast)) return after;
-      return decorrelated.emplace_back(ast, DecorrelateScalarSubqueries(st, rel, ast)).second;
+      auto signature = AstSignature(ast);
+      const auto [first, last] = decorrelated.equal_range(signature);
+      for (auto known = first; known != last; ++known)
+        if (AstStructurallyEqual(known->second.before, ast)) return known->second.after;
+      return decorrelated.emplace(std::move(signature), Decorrelated{ast, DecorrelateScalarSubqueries(st, rel, ast)})->second.after;
     };
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
       detail::CheckStack(ast.nesting);
@@ -4526,10 +4516,12 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     };
     std::optional<std::vector<Type>> types;
     std::optional<EngineError> error;
+    std::exception_ptr as_thrown;
     try {
       types = TypesOfNulls(st, nulls.size(), plan);
     } catch (const EngineError& e) {
       error = e;
+      as_thrown = std::current_exception();
     }
     st.statement.active.CheckHost();
     // Not in the handler, because one recursion can stand inside another. On Windows a handler runs on top of the
@@ -4542,7 +4534,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
         return folded.find("unknown column: " + detail::FoldAscii(names[i]) + ".") != std::string::npos;
       });
       const bool said = message.find(" as a NULL without a type") != std::string::npos;  // by a recursion inside this one
-      if (said || (field == nulls.end() && error->code() != ErrorCode::Type)) throw EngineError(*error);
+      if (said || (field == nulls.end() && error->code() != ErrorCode::Type)) std::rethrow_exception(as_thrown);
       std::string columns;
       for (const auto i : nulls)
         if (field == nulls.end() || i == *field) columns += (columns.empty() ? "'" : ", '") + names[i] + "'";
@@ -4748,7 +4740,7 @@ Query PlanAs(const detail::ActiveStatement& active, const Session& session, cons
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
     if (ex->analyze) {
-      Fail(ex->pos, "EXPLAIN ANALYZE executes the query; use Session::Execute()", ErrorCode::Invalid);
+      Fail(ex->pos, "sql() plans a query and does not run it. Pass EXPLAIN ANALYZE to execute()", ErrorCode::Invalid);
     }
     Query planned = PlanQuery(st, *ex->query).query;
     Table t = MakeUtf8Table({"plan"}, {{planned.Explain()}});
@@ -4772,7 +4764,7 @@ Query PlanAs(const detail::ActiveStatement& active, const Session& session, cons
       return session.FromTable(BuildDescribe(table, table.keys.empty() ? std::vector<std::string>{} : table.keys[0].key));
     }
   }
-  throw EngineError(ErrorCode::Invalid, "DDL/COPY statements must be run through Session::Execute()");
+  throw EngineError(ErrorCode::Invalid, "sql() plans a query and does not run it. Pass statements such as CREATE, INSERT and COPY to execute()");
 }
 }  // namespace
 
@@ -5431,13 +5423,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   }
 
   if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
-    const auto format = detail::FoldAscii(cp->format);
-    if (!KnownFileFormat(format)) {
-      Fail(cp->pos, "COPY only supports FORMAT PARQUET or FORMAT VORTEX", ErrorCode::NotImplemented);
-    }
-    auto hooks = cat->GetFormatHooks(format);
+    auto hooks = cat->GetFormatHooks(cp->format);
     if (!hooks.write) {
-      const auto label = detail::FileFormatLabel(format);
+      const auto label = detail::FileFormatLabel(cp->format);
       Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });

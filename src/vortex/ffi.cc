@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include "vortex/ffi.h"
 
+#include <cerrno>
 #include <filesystem>
 #include <mutex>
 #include <optional>
 #include <vector>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+
+#include "file_error.h"
 
 namespace quixote::detail::vortex {
 ErrorSlot::~ErrorSlot() {
@@ -19,15 +24,27 @@ vx_error** ErrorSlot::out() noexcept {
   return &error_;
 }
 
-void ErrorSlot::Check(std::string_view operation, ErrorCode code) {
-  if (!error_) return;
+std::pair<std::string, bool> ErrorSlot::Take(std::string_view operation) {
   vx_error* error = std::exchange(error_, nullptr);
   const bool panic = vx_error_get_code(error) == VX_ERROR_CODE_PANIC;
   std::string message(operation);
   message += panic ? ": Vortex panicked: " : ": ";
   message += View(vx_error_message(error));
   vx_error_free(error);
+  return {std::move(message), panic};
+}
+
+void ErrorSlot::Check(std::string_view operation, ErrorCode code) {
+  if (!error_) return;
+  auto [message, panic] = Take(operation);
   throw EngineError(panic ? ErrorCode::Internal : code, std::move(message));
+}
+
+void ErrorSlot::CheckFile(std::string_view operation, const std::string& path) {
+  if (!error_) return;
+  auto [message, panic] = Take(operation);
+  if (panic) throw EngineError(ErrorCode::Internal, message + ": '" + path + "'");
+  throw FileError(std::errc::io_error, std::move(message), path);
 }
 
 namespace {
@@ -101,11 +118,15 @@ std::string LiteralPath(const std::string& path) {
   // Vortex will see, including the working directory a relative path gains.
   std::error_code error;
   const auto resolved = std::filesystem::weakly_canonical(std::filesystem::absolute(path, error), error);
-  if (error) throw EngineError(ErrorCode::IO, "resolve Vortex path '" + path + "': " + error.message());
+  if (error) throw FileError(error, path);
   auto text = resolved.string();
   if (text.find_first_of("*?[]{}") != std::string::npos)
     throw EngineError(ErrorCode::NotImplemented,
                       "Vortex paths with glob characters (*?[]{}) are not supported: '" + text + "'");
+  // Vortex takes a missing file for a pattern without a match, so ask the system first. A named pipe must not wait here.
+  const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (file < 0) throw FileError({errno, std::generic_category()}, path);
+  ::close(file);
   return text;
 }
 

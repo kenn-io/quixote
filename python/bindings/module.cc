@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "file_error.h"
 #include "path_text.h"
 #include "profile.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "sql/ast.h"
+#include "sql/catalog.h"
 #ifdef QUIXOTE_WITH_PARQUET
 #include "quixote/parquet.h"
+#include "parquet/file.h"
 #include "parquet/write.h"
 #endif
 #ifdef QUIXOTE_WITH_TBB
@@ -14,7 +17,7 @@
 #endif
 #ifdef QUIXOTE_WITH_VORTEX
 #include "quixote/vortex.h"
-#include "sql/catalog.h"
+#include "vortex/scan_plan.h"
 #include "vortex/write.h"
 #endif
 #include <chrono>
@@ -31,6 +34,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/map.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/make_iterator.h>
 
@@ -161,6 +165,23 @@ Expr Literal(nb::handle input) {
   }
   throw nb::type_error("literal must be int, float, str, bytes, bool, date, datetime or Decimal");
 }
+// A value that has to be of one type. Without this, nanobind raises a RuntimeError with the text "std::bad_cast".
+template <typename T>
+T As(nb::handle value, const char* message) {
+  T result;
+  if (!nb::try_cast(value, result)) throw nb::type_error(message);
+  return result;
+}
+// Named expressions, such as aggregates or window functions, each an argument of its own.
+std::vector<Expr> Functions(nb::args values, const char* message) {
+  std::vector<Expr> functions;
+  functions.reserve(values.size());
+  for (nb::handle value : values) {
+    if (!nb::isinstance<Expr>(value)) throw nb::type_error(message);
+    functions.push_back(nb::cast<Expr>(value));
+  }
+  return functions;
+}
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
@@ -183,10 +204,11 @@ std::vector<SortKey> SortKeys(nb::handle order_by) {
   else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
   return keys;
 }
+constexpr const char* kInterval = "an interval is a (count, unit) pair such as (1, 'month')";
 // The count and unit of a timedelta or a pair such as (1, "month"). Nothing for any other value.
 std::optional<std::pair<int64_t, std::string>> Interval(nb::handle value) {
   if (PyTuple_Check(value.ptr()) && nb::len(value) == 2)
-    return std::pair{nb::cast<int64_t>(value[0]), nb::cast<std::string>(value[1])};
+    return std::pair{As<int64_t>(value[0], kInterval), As<std::string>(value[1], kInterval)};
   const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
   if (!nb::isinstance(value, timedelta)) return {};
   // Python's division of two timedeltas is exact.
@@ -195,7 +217,7 @@ std::optional<std::pair<int64_t, std::string>> Interval(nb::handle value) {
 FrameBound FrameEdge(nb::handle offset) {
   if (offset.is_none()) return {};
   if (auto interval = Interval(offset)) return {interval->first, std::move(interval->second)};
-  if (PyTuple_Check(offset.ptr())) throw nb::type_error("an interval frame offset is a (count, unit) pair");
+  if (PyTuple_Check(offset.ptr())) throw nb::type_error(kInterval);
   return Literal(offset);
 }
 // The time columns and the keys of a join that matches rows by time.
@@ -218,13 +240,14 @@ SeriesColumnNames SeriesNames(nb::handle on, nb::handle by, nb::handle left_on, 
 }
 WindowFrame::Exclude FrameExclusion(nb::handle exclude) {
   if (exclude.is_none()) return WindowFrame::Exclude::None;
-  const auto name = nb::cast<std::string>(exclude);
+  constexpr const char* choices = "exclude must be 'current_row', 'group', 'ties', 'following', 'preceding' or None";
+  const auto name = As<std::string>(exclude, choices);
   if (name == "current_row") return WindowFrame::Exclude::CurrentRow;
   if (name == "group") return WindowFrame::Exclude::Group;
   if (name == "ties") return WindowFrame::Exclude::Ties;
   if (name == "following") return WindowFrame::Exclude::Following;
   if (name == "preceding") return WindowFrame::Exclude::Preceding;
-  throw nb::value_error("exclude must be 'current_row', 'group', 'ties', 'following', 'preceding' or None");
+  throw nb::value_error(choices);
 }
 ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   ExecutionOptions options;
@@ -362,8 +385,15 @@ Query SqlSource(PySession& session, nb::handle source) {
 std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
   std::map<std::string, Query> out;
   if (tables.is_none()) return out;
-  if (!PyDict_Check(tables.ptr())) throw nb::type_error("tables must be a dict mapping names to sources");
-  for (auto [key, value] : nb::cast<nb::dict>(tables)) {
+  if (!PyDict_Check(tables.ptr()) && !nb::isinstance(tables, nb::module_::import_("collections.abc").attr("Mapping")))
+    throw nb::type_error("tables must be a mapping of names to sources, such as a dict");
+  // A list, so that a mapping that changes meanwhile does no harm.
+  const auto items = nb::steal<nb::list>(PyMapping_Items(tables.ptr()));
+  if (!items.is_valid()) throw nb::python_error();
+  for (nb::handle item : items) {
+    auto [key, value] = nb::cast<std::pair<nb::object, nb::object>>(item);
+    if (!PyUnicode_Check(key.ptr()))
+      throw nb::type_error(("tables must map names to sources, and a name is a str, not " + nb::cast<std::string>(key.type().attr("__name__"))).c_str());
     out.insert_or_assign(nb::cast<std::string>(key), SqlSource(session, value));
   }
   return out;
@@ -441,49 +471,60 @@ std::optional<Query> ResolveCallerTable(PySession& session, const CallerScope& s
   }
   return std::nullopt;
 }
-void RegisterSource(PySession& session, std::string name, nb::handle source) {
+// The table is there with its key or, after an error, not at all: the name keeps what it had.
+void RegisterSource(PySession& session, std::string name, nb::handle source, const std::vector<std::string>& primary_key) {
+  using Catalog = detail::CatalogAccess;
   if (nb::isinstance<PyQuery>(source)) {
     auto query = SqlSource(session, source);
     WithoutGil unlock;
-    session.value->RegisterQuery(std::move(name), std::move(query));
+    Catalog::RegisterWithKey(*session.value, std::move(name), std::move(query), primary_key);
     return;
   }
   if (nb::isinstance<Table>(source)) {
     auto table = nb::cast<Table>(source);
     WithoutGil unlock;
-    session.value->RegisterTable(std::move(name), std::move(table));
+    Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key);
     return;
   }
   if (nb::isinstance<Batch>(source)) {
     auto batch = nb::cast<Batch>(source);
     WithoutGil unlock;
-    session.value->RegisterTable(std::move(name), Table::FromBatches(batch.schema(), {batch}));
+    Catalog::RegisterWithKey(*session.value, std::move(name), Table::FromBatches(batch.schema(), {batch}), primary_key);
     return;
   }
   if (IsPathLike(source) || IsPathList(source)) {
 #ifdef QUIXOTE_WITH_VORTEX
     if (auto paths = FilePaths(source); VortexPaths(paths)) {
       WithoutGil unlock;
-      RegisterVortex(*session.value, std::move(name), VortexFiles(paths));
+      detail::vortex::RegisterVortexWithKey(*session.value, std::move(name), paths, primary_key);
       return;
     }
 #endif
 #ifdef QUIXOTE_WITH_PARQUET
     auto paths = FilePaths(source);
     WithoutGil unlock;
-    if (paths.size() == 1) RegisterParquet(*session.value, std::move(name), paths[0]);
-    else RegisterParquet(*session.value, std::move(name), paths);
+    detail::parquet_scan::RegisterParquetWithKey(*session.value, std::move(name), paths, primary_key);
     return;
 #else
     throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
   }
   // Arrow producers may be one-shot streams; materialize so the name can be queried repeatedly.
+  // The key is checked before the only read of a stream. A caller with a wrong key can then still use it.
+  const auto check_key = [&](const Schema& schema) {
+    if (!primary_key.empty()) (void)detail::ResolvePrimaryKey(name, schema, primary_key);
+  };
+  if (nb::isinstance<PyStream>(source)) {  // It is closed once it is imported.
+    auto& stream = nb::cast<PyStream&>(source);
+    Busy busy(stream);
+    check_key(stream.value->schema());
+  }
   auto imported = FromArrow(session, source);
+  check_key(imported->value->schema());
   auto table = Materialize(*imported->value);
   imported.reset();
   WithoutGil unlock;
-  session.value->RegisterTable(std::move(name), std::move(table));
+  Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key);
 }
 // The runtimes that Python has made, for the end of the program. Only used with the GIL.
 std::vector<std::weak_ptr<Runtime>>& Runtimes() {
@@ -583,6 +624,23 @@ nb::list ProfileSpans(const QueryProfile& profile) {
 }
 // Keep translator payloads in interpreter-owned state, so deleting a module
 // reference cannot invalidate a translator registered with nanobind.
+// Sets the OSError that Python's own `open` raises. The number picks the class, such as FileNotFoundError.
+void Raise(const detail::FileError& e) {
+  const auto text = nb::steal(PyUnicode_DecodeLocale(e.text().c_str(), "surrogateescape"));
+  const auto path = nb::steal(PyUnicode_DecodeFSDefaultAndSize(e.path().data(), std::ssize(e.path())));
+  if (!text.is_valid() || !path.is_valid()) return;
+  const int number = e.error().value();
+  nb::object error;
+#if defined(_WIN32)
+  // Python finds the number that belongs to an error of Windows.
+  if (e.error().category() == std::system_category())
+    error = nb::steal(PyObject_CallFunction(PyExc_OSError, "iOOi", 0, text.ptr(), path.ptr(), number));
+  else
+#endif
+  error = nb::steal(PyObject_CallFunction(PyExc_OSError, "iOO", number, text.ptr(), path.ptr()));
+  if (error.is_valid()) PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(error.ptr())), error.ptr());
+}
+
 void RegisterErrors(nb::module_& module) {
   nb::object resource = nb::steal(PyErr_NewException("quixote.ResourceLimitError", PyExc_MemoryError, nullptr));
   if (!resource.is_valid()) throw nb::python_error();
@@ -599,6 +657,7 @@ void RegisterErrors(nb::module_& module) {
     if (!error) StopThread();
     try { std::rethrow_exception(error); }
     catch (const PythonProducerError& e) { e.Restore(); }
+    catch (const detail::FileError& e) { Raise(e); }
     catch (const EngineError& e) {
       auto* types = static_cast<PyObject*>(payload);
       PyObject* type = PyExc_RuntimeError;
@@ -770,22 +829,18 @@ void Bind(nb::module_& module) {
       NoVortex();
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
-       "Scan a local Vortex file or an iterable of files in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
+       "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
     .def("register", [](PySession& self, std::string name, nb::handle source, nb::handle primary_key) {
-      // Read the key before registering, so an argument of the wrong kind registers nothing.
-      std::vector<std::string> key;
-      if (!primary_key.is_none()) key = ColumnNames(primary_key);
-      RegisterSource(self, name, source);
-      if (primary_key.is_none()) return;
-      WithoutGil unlock;
-      self.value->DeclarePrimaryKey(name, key);
+      const auto key = ColumnNames(primary_key);
+      if (!primary_key.is_none() && key.empty()) throw nb::value_error("a primary key needs at least one column");
+      RegisterSource(self, std::move(name), source, key);
     }, "name"_a, "source"_a, nb::kw_only(), "primary_key"_a = nb::none(),
          "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
          "or a Parquet or Vortex file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
          "Registering an existing name replaces it.\n"
          "primary_key names columns whose values are unique and never null. It is a promise, not a check:\n"
          "the SQL planner relies on it, and a table that breaks it can give wrong results. Writing to the\n"
-         "table drops it. A key that names an unknown column raises after the table is registered without one.")
+         "table drops it. If anything is wrong, also with the key, this raises and the name keeps what it had.")
     .def("unregister", [](PySession& self, std::string_view name) {
       WithoutGil unlock; return self.value->Unregister(name);
     }, "name"_a, "Remove a registered table or view. Returns False when the name is unknown.")
@@ -1129,9 +1184,9 @@ void Bind(nb::module_& module) {
     .def("ewm_mean", [](const Expr& e, nb::handle span, nb::handle half_life, nb::handle alpha, bool adjust) {
       if ((!span.is_none()) + (!half_life.is_none()) + (!alpha.is_none()) != 1)
         throw nb::value_error("give one of span, half_life and alpha");
-      if (!alpha.is_none()) return e.EwmMean(nb::cast<double>(alpha), adjust);
+      if (!alpha.is_none()) return e.EwmMean(As<double>(alpha, "alpha must be a number"), adjust);
       if (!span.is_none()) {
-        const auto rows = nb::cast<double>(span);
+        const auto rows = As<double>(span, "span must be a number of rows");
         if (!(rows >= 1)) throw nb::value_error("span must be at least 1");
         return e.EwmMean(2 / (rows + 1), adjust);
       }
@@ -1317,8 +1372,7 @@ void Bind(nb::module_& module) {
       auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
       if (closed != "both" && closed != "left" && closed != "right" && closed != "none")
         throw nb::value_error("closed must be 'both', 'left', 'right' or 'none'");
-      std::vector<Expr> functions;
-      for (auto expr : aggregates) functions.push_back(nb::cast<Expr>(expr));
+      auto functions = Functions(aggregates, "window_join() takes each aggregate as an argument of its own, not as a list or a name");
       TimeRange range{FrameEdge(start), FrameEdge(end), closed == "both" || closed == "left", closed == "both" || closed == "right"};
       return std::make_unique<PyQuery>(self.value->WindowJoin(*other.value, std::move(left_keys), std::move(right_keys),
           std::move(left_time), std::move(right_time), std::move(functions), std::move(range)), self.session);
@@ -1343,8 +1397,7 @@ void Bind(nb::module_& module) {
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
     .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by,
                       const WindowFrame* frame) {
-      std::vector<Expr> functions;
-      for (auto expr : expressions) functions.push_back(nb::cast<Expr>(expr));
+      auto functions = Functions(expressions, "window() takes each window function as an argument of its own, not as a list or a name");
       return std::make_unique<PyQuery>(self.value->Window(ColumnNames(partition_by),
           SortKeys(order_by), std::move(functions), frame ? *frame : WindowFrame{}), self.session);
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
@@ -1463,7 +1516,7 @@ void Bind(nb::module_& module) {
       std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
       for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
       return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
-    }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.");
+    }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.\nWithout keys, all rows are one group, also when there are none.");
   nb::class_<QueryProfile>(module, "QueryProfile")
     .def("summary", &QueryProfile::Summary)
     .def("to_dict", [](const QueryProfile& p) {

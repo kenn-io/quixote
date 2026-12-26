@@ -147,10 +147,29 @@ std::optional<ResolvedLeafCol> ResolveUniqueLeafColumn(const ExprAst& ast,
   return found;
 }
 
+using Range = std::pair<double, double>;
+
 struct EquivMember {
   size_t leaf = 0;
   size_t col_idx = 0;
   std::optional<double> ndv;
+  std::optional<Range> range;
+};
+
+// What is known of a key in the join of some leaves.
+struct SideKey {
+  std::optional<double> ndv;
+  std::optional<Range> range;
+  // Only the values in the other range are left, at least one. Returns which part of all it is.
+  double Narrow(const std::optional<Range>& other) {
+    if (!range || !other) return 1.0;
+    const double low = std::max(range->first, other->first), high = std::max(low, std::min(range->second, other->second));
+    const double part = (high - low + 1.0) / (range->second - range->first + 1.0);
+    if (part >= 1.0) return 1.0;
+    if (ndv) ndv = std::max(1.0, *ndv * part);
+    range = {low, high};
+    return part;
+  }
 };
 
 struct LookupFilter {
@@ -200,6 +219,10 @@ constexpr double kOutputCost = 0.5;
 constexpr double kResidualSel = 0.5;
 constexpr double kMaxPlanMetric = 1e300;
 constexpr size_t kMaxDpccpLeaves = 12;
+constexpr double kSaferOrder = 1.25;
+// So many pairs of joins are compared a second time at most. Nine tables with one common key have 9,330, and planning them
+// again takes 2 ms. Twelve have 261,625.
+constexpr size_t kMaxPairsTwice = 10000;
 
 double SafeMul(double a, double b) {
   if (a <= 0.0 || b <= 0.0) return 0.0;
@@ -257,6 +280,28 @@ size_t LeafField(const Relation& leaf, size_t col_idx) {
 std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
   const auto field = LeafField(leaf, col_idx);
   return field < stats.col_ndv.size() ? stats.col_ndv[field] : std::nullopt;
+}
+
+std::optional<Range> LookupLeafColRange(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+  const auto field = LeafField(leaf, col_idx);
+  return field < stats.col_range.size() ? stats.col_range[field] : std::nullopt;
+}
+
+// Whether the ranges of the keys can change the order of these leaves, and are known well enough for that. If a table
+// says nothing about its keys, or the types of two keys differ, the number of rows is a guess anyway. A better number
+// for one part of it often made the order worse.
+bool RangesDecide(const std::vector<EquivClass>& equiv_classes, const std::vector<DirectEq>& direct_eqs, uint32_t leaves) {
+  if (!direct_eqs.empty()) return false;
+  bool differ = false;
+  for (const auto& ec : equiv_classes) {
+    if (!(ec.leaf_mask & leaves)) continue;
+    for (const auto& m : ec.members) {
+      if (!m.range) return false;
+      // Less than half of a table's keys are in the range of another one.
+      for (const auto& other : ec.members) differ |= SideKey{m.ndv, m.range}.Narrow(other.range) < 0.5;
+    }
+  }
+  return differ;
 }
 
 // Preserves original FROM-clause connected left-deep join order when a multi-leaf
@@ -553,6 +598,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     double ec_min_domain = std::numeric_limits<double>::infinity();
     for (auto& m : ec.members) {
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
+      m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
       ec_min_domain = std::min(ec_min_domain, dom);
     }
@@ -752,42 +798,58 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         uint32_t right_local = 0;
         double rows = 0.0;
         double base_rows = 0.0;
+        double filtered = 1.0;  // The part of the rows that filters have left, as far as that is known.
         double cost = std::numeric_limits<double>::infinity();
         // Whether each row of a join is known to meet at most one on the other side: in all joins of these leaves,
         // and in all but the last one of the chosen order.
         bool bounded = false, inputs_bounded = false;
         bool has_parquet_probe = false;
       };
-      std::vector<DpEntry> dp(num_masks);
-      for (size_t li = 0; li < k; ++li) {
-        auto& e = dp[uint32_t{1} << li];
-        e.valid = true;
-        e.rows = leaf_stats[comp[li]].rows;
-        e.base_rows = leaf_stats[comp[li]].base_rows;
-        e.cost = 0.0;
-        e.bounded = true;
-        e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
-      }
+      std::vector<DpEntry> dp;
+      const auto add_leaves = [&] {
+        dp.assign(num_masks, {});
+        for (size_t li = 0; li < k; ++li) {
+          auto& e = dp[uint32_t{1} << li];
+          e.valid = true;
+          e.rows = leaf_stats[comp[li]].rows;
+          e.base_rows = leaf_stats[comp[li]].base_rows;
+          // Without ranges, something else than a filter can have dropped rows.
+          if (e.rows > 0.0 && e.rows < e.base_rows && !leaf_stats[comp[li]].col_range.empty()) e.filtered = e.rows / e.base_rows;
+          e.cost = 0.0;
+          e.bounded = true;
+          e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
+        }
+      };
 
       // Nine tables with one common key have 18,000 pairs to look at, so they share this list.
       std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
-      auto eval_directed = [&](uint32_t probe_l, uint32_t build_l) {
-        const auto& P = dp[probe_l];
-        const auto& B = dp[build_l];
-        if (!P.valid || !B.valid) return;
-        const uint32_t g1 = local_to_global[probe_l];
-        const uint32_t g2 = local_to_global[build_l];
-        const uint32_t gunion = g1 | g2;
-
+      // The rows of a join of two sets of leaves. The usual estimate only counts how many values a key has, which takes
+      // the rows that a filter leaves for evenly spread over them. The other one takes the opposite for true: as many of
+      // these rows as possible lie in the range that both sides have, where alone they can find a partner. This is so
+      // for one year of a long calendar if only a few years have sales.
+      bool in_shared_range = false;
+      const auto join = [&](uint32_t s1, uint32_t s2, const DpEntry& P, const DpEntry& B) {
+        const uint32_t g1 = local_to_global[s1];
+        const uint32_t g2 = local_to_global[s2];
+        DpEntry out;
         key_ndvs.clear();
+        double part1 = 1.0, part2 = 1.0;
         for (const auto& ec : equiv_classes) {
           if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
-            std::optional<double> nl, nr;
+            SideKey key1, key2;
             for (const auto& m : ec.members) {
-              if (!nl && (g1 & (uint32_t{1} << m.leaf))) nl = m.ndv;
-              if (!nr && (g2 & (uint32_t{1} << m.leaf))) nr = m.ndv;
+              const bool first = g1 & (uint32_t{1} << m.leaf);
+              if (!first && !(g2 & (uint32_t{1} << m.leaf))) continue;
+              auto& key = first ? key1 : key2;
+              if (!key.ndv) key = {m.ndv, m.range};
+              else if (in_shared_range) key.Narrow(m.range);
             }
-            key_ndvs.emplace_back(nl, nr);
+            if (in_shared_range) {
+              const auto range1 = key1.range;
+              part1 *= key1.Narrow(key2.range);
+              part2 *= key2.Narrow(range1);
+            }
+            key_ndvs.emplace_back(key1.ndv, key2.ndv);
           }
         }
         for (const auto& de : direct_eqs) {
@@ -797,21 +859,31 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
             key_ndvs.emplace_back(de.rhs_ndv, de.lhs_ndv);
           }
         }
-        if (key_ndvs.empty()) return;
-
-        JoinCardEstimate est = EstimateEquiJoinCardinality(P.rows, P.base_rows, B.rows, B.base_rows, key_ndvs);
-        double out_rows = est.rows;
+        if (key_ndvs.empty()) return out;
+        const auto est = EstimateEquiJoinCardinality(P.rows * std::min(1.0, part1 / P.filtered), P.base_rows * part1,
+                                                     B.rows * std::min(1.0, part2 / B.filtered), B.base_rows * part2, key_ndvs);
+        out.valid = true;
+        out.rows = est.rows;
+        out.base_rows = est.base_rows;
+        out.filtered = std::min(1.0, P.filtered / part1) * std::min(1.0, B.filtered / part2);
+        const uint32_t gunion = g1 | g2;
         for (const auto& ri : residuals) {
           if ((ri.deps_mask & gunion) == ri.deps_mask &&
               (ri.deps_mask & g1) != 0 && (ri.deps_mask & g2) != 0) {
-            if (out_rows > 0.0) out_rows = std::max(1.0, out_rows * kResidualSel);
+            if (out.rows > 0.0) out.rows = std::max(1.0, out.rows * kResidualSel);
           }
         }
-        const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
+        out.bounded = P.bounded && B.bounded && (meets_one(g1, g2) || meets_one(g2, g1));
+        return out;
+      };
+      auto consider = [&](uint32_t probe_l, uint32_t build_l, const DpEntry& out) {
+        const auto& P = dp[probe_l];
+        const auto& B = dp[build_l];
+        const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out.rows);
         const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
         const bool inputs_bounded = P.bounded && B.bounded;
         auto& dst = dp[probe_l | build_l];
-        dst.bounded = dst.bounded || (inputs_bounded && (meets_one(g1, g2) || meets_one(g2, g1)));
+        dst.bounded = dst.bounded || out.bounded;
         // The estimate takes each key for unique if nothing is known about it. So orders with equal costs can give
         // any number of rows on the way, unless each step is known to give no more than it reads.
         const bool tie = std::abs(total_cost - dst.cost) <= 1e-9 * total_cost;
@@ -819,8 +891,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           dst.valid = true;
           dst.left_local = probe_l;
           dst.right_local = build_l;
-          dst.rows = out_rows;
-          dst.base_rows = est.base_rows;
+          dst.rows = out.rows;
+          dst.base_rows = out.base_rows;
+          dst.filtered = out.filtered;
           dst.cost = total_cost;
           dst.inputs_bounded = inputs_bounded;
           dst.has_parquet_probe = P.has_parquet_probe;
@@ -838,9 +911,15 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         return nb & ~(S | X);
       };
 
+      // Both sides can be the one that the join keeps in memory. The rows are the same.
+      size_t pairs = 0;
       auto emit_pair = [&](uint32_t s1, uint32_t s2) {
-        eval_directed(s1, s2);
-        eval_directed(s2, s1);
+        ++pairs;
+        if (!dp[s1].valid || !dp[s2].valid) return;
+        const auto out = join(s1, s2, dp[s1], dp[s2]);
+        if (!out.valid) return;
+        consider(s1, s2, out);
+        consider(s2, s1, out);
       };
 
       // DPccp EnumerateCmpRec (Moerkotte & Neumann 2006) with Carry-Ripple ascending subset order.
@@ -880,11 +959,38 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
       };
 
-      for (int i = static_cast<int>(k) - 1; i >= 0; --i) {
-        const uint32_t s = uint32_t{1} << i;
-        const uint32_t bi = s - 1u;
-        emit_csg(s);
-        enumerate_csg_rec(enumerate_csg_rec, s, bi | s);
+      const auto find_order = [&] {
+        add_leaves();
+        for (int i = static_cast<int>(k) - 1; i >= 0; --i) {
+          const uint32_t s = uint32_t{1} << i;
+          const uint32_t bi = s - 1u;
+          emit_csg(s);
+          enumerate_csg_rec(enumerate_csg_rec, s, bi | s);
+        }
+      };
+      find_order();
+
+      const uint32_t all = num_masks - 1u;
+      if (pairs <= kMaxPairsTwice && RangesDecide(equiv_classes, direct_eqs, local_to_global[all])) {
+        const auto usual = std::move(dp);
+        in_shared_range = true;
+        find_order();
+        // What an order costs by the estimate in use.
+        const auto cost_of = [&](auto&& self, const std::vector<DpEntry>& order, uint32_t mask) -> DpEntry {
+          if (std::has_single_bit(mask)) return order[mask];
+          const uint32_t left = order[mask].left_local, right = order[mask].right_local;
+          const auto P = self(self, order, left), B = self(self, order, right);
+          auto out = join(left, right, P, B);
+          out.cost = SafeAdd(SafeAdd(P.cost, B.cost), ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out.rows));
+          out.has_parquet_probe = P.has_parquet_probe;
+          return out;
+        };
+        // Nothing tells which estimate is right. So this looks at how many times too much each order costs if it is the
+        // other one, and leaves the usual order only for one that is clearly safer.
+        const double risk_of_usual = cost_of(cost_of, usual, all).cost / dp[all].cost;
+        in_shared_range = false;
+        const double risk_of_other = cost_of(cost_of, dp, all).cost / usual[all].cost;
+        if (!(risk_of_usual > kSaferOrder * risk_of_other)) dp = usual;
       }
 
       // Materialize DP table entry into JoinTreeNode pool.
@@ -911,8 +1017,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         return id;
       };
 
-      const uint32_t full_mask = num_masks - 1u;
-      comp_roots.push_back({build_dp_node(build_dp_node, full_mask), local_to_global[full_mask]});
+      comp_roots.push_back({build_dp_node(build_dp_node, all), local_to_global[all]});
     }
 
     // Combine multiple connected components:

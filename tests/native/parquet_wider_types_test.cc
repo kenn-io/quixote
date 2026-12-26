@@ -18,6 +18,7 @@
 #include "parquet_compare.h"
 #include "parquet_field_ids.h"
 #include "parquet_files.h"
+#include "parquet/column.h"
 #include "parquet_plain_page.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -294,6 +295,67 @@ void TheTableDecidesAboutInt96() {
     CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(type); }), "is timestamp(us)"));
 }
 
+// A UUID is text, unless a table wants its 16 bytes.
+void TheTableDecidesAboutUuids() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  namespace format = quixote::detail::parquet_format;
+  format::SchemaElement type;
+  type.__set_type(format::Type::FIXED_LEN_BYTE_ARRAY);
+  type.__set_type_length(16);
+  format::LogicalType logical;
+  logical.__set_UUID({});
+  type.__set_logicalType(logical);
+  std::string bytes;
+  for (int i = 0; i < 48; ++i) bytes += static_cast<char>(i * 5);
+  const auto file = InMemory(WithLastColumn(*Load(folder.Write(session, "SELECT range AS id, 0 AS u FROM range(0, 3)")), type, bytes, bytes.substr(0, 16), bytes.substr(32)));
+  const auto table = [&](const Type& wanted) {
+    session.RegisterQuery("t", ScanParquet(session, {file}, {.columns = {{.name = "id", .type = Type::Int64}, {.name = "u", .type = wanted}}}));
+  };
+  const auto pruned = [&](const std::string& condition) {
+    const auto result = session.Sql("SELECT count(*) FROM t WHERE " + condition).Collect({.profile = true});
+    const auto profile = *result.profile();
+    for (const auto& op : profile.operators) if (op.name == "ParquetScan") return op.row_groups_pruned == 1;
+    return false;
+  };
+  using Lines = std::vector<std::string>;
+  table(Type::Utf8);
+  CHECK(Ask(session, "SELECT u FROM t ORDER BY id") == (Lines{"00050a0f-1419-1e23-282d-32373c41464b", "50555a5f-6469-6e73-787d-82878c91969b", "a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb"}));
+  CHECK(Ask(session, "SELECT id FROM t WHERE u > '50555a5f-6469-6e73-787d-82878c91969b'") == Lines{"2"});
+  CHECK(pruned("u > 'a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb'") && !pruned("u = 'a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb'"));
+  table(Type::Binary());
+  CHECK(Ask(session, "SELECT hex(u) FROM t ORDER BY id LIMIT 1") == Lines{"00050A0F14191E23282D32373C41464B"});
+  CHECK(Ask(session, "SELECT id FROM t WHERE u = X'50555a5f64696e73787d82878c91969b'") == Lines{"1"});
+  CHECK(pruned("u > X'a0a5aaafb4b9bec3c8cdd2d7dce1e6eb'") && !pruned("u = X'a0a5aaafb4b9bec3c8cdd2d7dce1e6eb'"));
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(Type::Int64); }), "is utf8"));
+}
+
+// The texts of three UUIDs take 120 bytes with their lengths, and the UUIDs only 48.
+void APageCanGetTooLarge() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  namespace format = quixote::detail::parquet_format;
+  format::SchemaElement type;
+  type.__set_type(format::Type::FIXED_LEN_BYTE_ARRAY);
+  type.__set_type_length(16);
+  format::LogicalType logical;
+  logical.__set_UUID({});
+  type.__set_logicalType(logical);
+  const auto old = Load(folder.Write(session, "SELECT range AS id, 0 AS u FROM range(0, 3)"));
+  const std::string bytes = std::string(16, '\x01') + std::string(16, '\x02') + std::string(16, '\x03');
+  auto& largest = quixote::detail::parquet_scan::LargestConvertedPage();
+  const auto usual = largest.load();
+  for (const bool dictionary : {false, true}) {
+    session.RegisterQuery("t", ScanParquet(session, {InMemory(WithLastColumn(*old, type, bytes, bytes.substr(0, 16), bytes.substr(32), dictionary))}));
+    largest = 119;
+    for (const char* query : {"SELECT u FROM t", "SELECT count(*) FROM t WHERE u > '02'", "SELECT sum(length(u)) FROM t"})
+      CHECK(Has(Fails(ErrorCode::ResourceLimit, [&] { (void)session.Sql(query).Collect(); }), "too large to convert"));
+    largest = 120;
+    CHECK(Ask(session, "SELECT id FROM t WHERE u = '02020202-0202-0202-0202-020202020202'") == std::vector<std::string>{"1"});
+    largest = usual;
+  }
+}
+
 // FLOAT16 reads as FLOAT, and a table can have DOUBLE by now.
 void HalfFloats() {
   Folder folder;
@@ -355,6 +417,8 @@ int main(int argc, char** argv) {
       {"large page", ALargePageIsWidenedInPlace},
       {"damage", [&] { DamageDoesNotPass(fixtures); }},
       {"int96", TheTableDecidesAboutInt96},
+      {"uuids", TheTableDecidesAboutUuids},
+      {"too large", APageCanGetTooLarge},
       {"half floats", HalfFloats},
       {"other types", OtherTypesAreErrors},
   };

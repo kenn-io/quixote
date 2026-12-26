@@ -132,7 +132,9 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
   finishes.
 - Bulk ingest (`adbc_ingest`) supports `create`, `append`, `replace`, and
   `create_append` modes. Quixote holds data bound as a stream in memory and
-  counts it against `quixote.query_memory_limit`.
+  counts it against `quixote.query_memory_limit`. If the data of an ingest cannot
+  be bound, the statement goes back to the query it had before. Set the target
+  table again to repeat the ingest.
 - Appended data must have the names and types of the table's columns, in the
   same order. The table keeps its own metadata and its own rules on nulls: an
   append fails only if there is a null in a column that allows none.

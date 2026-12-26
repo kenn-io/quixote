@@ -81,7 +81,8 @@ struct ParquetScanOptions {
   //   has no IDs is an error: a name could belong to a column that was dropped. ParquetFile::field_ids can tell.
   //   Without IDs, no name may have belonged to another column before.
   // - A file that has a column must have it with this type or a narrower one: an integer with fewer bits and as
-  //   signed or unsigned, Float32 for Float64, or a decimal with fewer digits and the same scale.
+  //   signed or unsigned, Float32 for Float64, or a decimal with fewer digits and the same scale. A UUID in the file
+  //   can be Type::Utf8, as SQL reads it, or Type::Binary() with its 16 bytes.
   // - A struct, list or map must have the same fields inside, whose types can be narrower too. What a file calls
   //   the items of a list and the keys and values of a map does not matter. No map can be one with sorted keys,
   //   which a scan does not check.

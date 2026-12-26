@@ -676,11 +676,15 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     if (scan) {
       stats.base_rows = static_cast<double>(scan->total_rows);
       stats.rows = static_cast<double>(scan->surviving_rows);
+      stats.col_range.resize(ncols);
       for (size_t c = 0; c < ncols && c < scan->columns.size(); ++c) {
         const auto& cs = scan->columns[c];
         if (cs.has_total_bounds && stats.base_rows > 0.0) {
           const double span = static_cast<double>(cs.total_max_int) - static_cast<double>(cs.total_min_int) + 1.0;
           stats.col_ndv[c] = std::min(stats.base_rows, std::max(1.0, span));
+          const Type type = input.schema.fields[c].type;
+          if (type.integer_bits() || type == Type::Date32)
+            stats.col_range[c].emplace(static_cast<double>(cs.total_min_int), static_cast<double>(cs.total_max_int));
         }
       }
       return stats;
@@ -914,6 +918,9 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       having_cap.reset();
     }
 
+    if (stage.single_row || stage.row_limit || stage.unnest || stage.host_groups || stage.aggregate || stage.ExtendsRows() || !stage.order.empty())
+      stats.col_range.clear();
+
     if (stage.single_row) {
       stats.rows = 1.0;
       stats.base_rows = 1.0;
@@ -1030,13 +1037,16 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 
     // Project / Select stage: propagate column NDV through column passthroughs.
     std::vector<std::optional<double>> next_ndv(stage.values.size(), std::nullopt);
+    std::vector<std::optional<std::pair<double, double>>> next_range(stats.col_range.empty() ? 0 : stage.values.size());
     for (size_t i = 0; i < stage.values.size(); ++i) {
       const auto* col = UnwrapLosslessCol(stage.values[i].get());
       if (col && col->column < stats.col_ndv.size()) {
         next_ndv[i] = stats.col_ndv[col->column];
       }
+      if (col && col->op == Op::Column && col->column < stats.col_range.size()) next_range[i] = stats.col_range[col->column];
     }
     stats.col_ndv = std::move(next_ndv);
+    stats.col_range = std::move(next_range);
     KeepUnique(stage, stats.unique);
   }
 

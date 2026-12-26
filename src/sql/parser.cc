@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/ast.h"
+#include "cast_text.h"
+#include "parquet/compression.h"
 #include "stack_guard.h"
 #include "sql/catalog.h"
 #include "sql/interval.h"
@@ -606,6 +608,15 @@ class Parser {
     return ExplainAst{p, analyze, std::move(q)};
   }
 
+  bool ParseIfNotExists(bool or_replace) {
+    const Position p = Peek().pos;
+    if (!MatchKw("if")) return false;
+    ExpectKw("not");
+    ExpectKw("exists");
+    if (or_replace) Fail(p, "CREATE takes either OR REPLACE or IF NOT EXISTS, not both");
+    return true;
+  }
+
   StatementBody ParseCreate() {
     const Position p = Peek().pos;
     ExpectKw("create");
@@ -617,7 +628,7 @@ class Parser {
       v.pos = p;
       v.or_replace = or_replace;
       v.temporary = temp;
-      if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); v.if_not_exists = true; }
+      v.if_not_exists = ParseIfNotExists(or_replace);
       ParseQualifiedName(v.catalog, v.schema, v.name);
       if (AtSym("(")) v.columns = ParseColumnAliasList();
       ExpectKw("as");
@@ -633,7 +644,7 @@ class Parser {
       t.pos = p;
       t.or_replace = or_replace;
       t.temporary = temp;
-      if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); t.if_not_exists = true; }
+      t.if_not_exists = ParseIfNotExists(or_replace);
       ParseQualifiedName(t.catalog, t.schema, t.name);
       if (MatchSym("(")) {
         do { t.columns.push_back(ParseColumnDef()); } while (MatchSym(","));
@@ -712,34 +723,59 @@ class Parser {
     if (Peek().kind != TokKind::String) Fail(Peek().pos, "expected destination path string in COPY TO");
     c.path = Advance().text;
     if (MatchSym("(")) {
-      if (!AtSym(")")) {
-        do {
-          const auto opt = detail::FoldAscii(ParseIdent());
-          if (opt == "compression_level") {
-            const auto& t = Peek();
-            const auto* end = t.text.data() + t.text.size();
-            int level = 0;
-            if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
-              Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
-            c.compression_level = level;
-            Advance();
-            continue;
-          }
-          std::string val;
-          if (Peek().kind == TokKind::String || Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) {
-            val = detail::FoldAscii(Advance().text);
-          } else {
-            Fail(Peek().pos, "expected option value in COPY");
-          }
-          if (opt == "format") c.format = val;
-          else if (opt == "compression") c.compression = val;
-          else if (opt == "overwrite") c.overwrite = (val == "true" || val == "1");
-          else Fail(Peek().pos, "unsupported COPY option: " + opt, ErrorCode::NotImplemented);
-        } while (MatchSym(","));
-      }
+      if (!AtSym(")")) ParseCopyOptions(c);
       ExpectSym(")");
     }
     return c;
+  }
+
+  // What stands in the parentheses after the path. Anything that is wrong is an error here, before a script runs its first
+  // statement and before a file is opened: an option taken for another one could replace a file that should stay.
+  void ParseCopyOptions(CopyAst& c) {
+    std::vector<std::string> given;
+    Position format_at, compression_at, level_at;
+    do {
+      const Position p = Peek().pos;
+      const auto opt = detail::FoldAscii(ParseIdent());
+      if (opt != "format" && opt != "compression" && opt != "compression_level" && opt != "overwrite")
+        Fail(p, "unsupported COPY option: " + opt, ErrorCode::NotImplemented);
+      if (std::ranges::find(given, opt) != given.end()) Fail(p, "COPY has the option " + opt + " twice");
+      given.push_back(opt);
+      if (opt == "overwrite" && (AtSym(",") || AtSym(")"))) {
+        c.overwrite = true;
+        continue;
+      }
+      const auto& t = Peek();
+      if (opt == "compression_level") {
+        const auto* end = t.text.data() + t.text.size();
+        int level = 0;
+        if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
+          Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
+        c.compression_level = level;
+        level_at = t.pos;
+      } else if (opt == "overwrite") {
+        const bool word = t.kind == TokKind::String || t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent || t.kind == TokKind::Number;
+        if (!word || !detail::ParseSqlBoolean(t.text, c.overwrite)) Fail(t.pos, "OVERWRITE is true or false, not " + Describe(t));
+      } else {
+        if ((t.kind != TokKind::String && t.kind != TokKind::Ident && t.kind != TokKind::QuotedIdent) || t.text.empty())
+          Fail(t.pos, "expected a name for " + std::string(opt == "format" ? "FORMAT" : "COMPRESSION") + ", got " + Describe(t));
+        (opt == "format" ? c.format : c.compression) = detail::FoldAscii(t.text);
+        (opt == "format" ? format_at : compression_at) = t.pos;
+      }
+      Advance();
+    } while (MatchSym(","));
+    // The options can stand in any order, so what they mean together is known only now.
+    if (!detail::KnownFileFormat(c.format))
+      Fail(format_at, "COPY only supports FORMAT PARQUET or FORMAT VORTEX", ErrorCode::NotImplemented);
+    if (c.format != "parquet") {
+      if (!c.compression.empty() || c.compression_level)
+        Fail(c.compression.empty() ? level_at : compression_at, detail::FileFormatLabel(c.format) + " files do not take a COPY compression option");
+      return;
+    }
+    const auto codec = c.compression.empty() ? ParquetCompression::Zstd : detail::ParquetCodec(c.compression);
+    if (!codec) Fail(compression_at, "unknown Parquet compression: " + c.compression);
+    if (c.compression_level)
+      if (const auto wrong = detail::WrongParquetLevel(*codec, *c.compression_level); !wrong.empty()) Fail(level_at, wrong);
   }
 
   ShowTablesAst ParseShow() {
