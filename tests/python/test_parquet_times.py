@@ -104,12 +104,10 @@ def nanoseconds(constant):
     return (int(hours) * 3600 + int(minutes) * 60 + int(whole)) * 10**9 + int(digits.ljust(9, "0"))
 
 
-@pytest.mark.parametrize("source", ["arrow", "parquet"])
-@pytest.mark.parametrize("unit", ["s", *TICKS])
+# Parquet has no times in seconds.
+@pytest.mark.parametrize("unit, source", [("s", "arrow"), *((unit, source) for unit in TICKS for source in ("arrow", "parquet"))])
 def test_constants_of_another_unit(tmp_path, unit, source):
     """They are compared as if both had all digits."""
-    if source == "parquet" and unit == "s":
-        pytest.skip("Parquet has no times in seconds")
     one = 10**9 // TICKS.get(unit, 1)
     values = sorted({n // one + d for n in map(nanoseconds, CONSTANTS) for d in (-1, 0, 1) if 0 <= n // one + d < 86_400 * 10**9 // one})
     table = pa.table({"t": pa.array([*values, None], time_type(unit))})
