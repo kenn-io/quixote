@@ -188,7 +188,7 @@ void TestKeptScanAfterAnEmptySeed(const Files& files, std::size_t workers) {
 void TestKeptScanDuringAnotherScan(const Files& files, std::size_t workers) {
   auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
   Session session(runtime, 32 << 20);
-  const auto scan = [&](const std::string& name, const std::string& sql, uint64_t row_group_rows) {
+  const auto scan = [&](const std::string& name, const std::string& sql, uint32_t row_group_rows) {
     const auto path = (files.dir / name).string();
     WriteParquet(session.Sql(sql), path, {.row_group_rows = row_group_rows, .page_rows = row_group_rows, .overwrite = true});
     return ScanParquet(session, path);
