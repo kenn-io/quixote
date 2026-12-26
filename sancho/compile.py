@@ -199,8 +199,8 @@ class Compiler:
         if table.name not in self.sources:
             raise RunError(f"there are no data for the input {table.name}")
         source = self.sources[table.name]
-        if isinstance(source, qe.Query) and not self.shared:
-            # It belongs to a session of its own, and may run only once.
+        if isinstance(source, qe.Query) and (not self.shared or "stream" in source.explain()):
+            # It belongs to a session of its own, or it reads a stream, which can run only once.
             there = {f.name for f in source.schema.fields}
             source = (source.select(*table.columns) if there >= set(table.columns) else source.limit(0)).to_arrow()
         units: dict[str, pa.DataType] = {}

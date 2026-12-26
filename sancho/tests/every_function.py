@@ -26,6 +26,7 @@ from sancho.compile import Compiler, Unsupported
 from sancho.data import RunError
 from sancho.reference import Reference
 from sancho.syntax import SanchoError
+from sancho.tests.conditions import drawn
 
 UTC = dt.timezone.utc
 HOUR = 3600 * 10**9
@@ -200,9 +201,9 @@ REFUSED = re.compile(r"mod\(…\)|decimal\(x, 38, n\)|text\(…\)|replace\(…\)
 LIMITS = {"upper(t)": "only the letters A to Z", "f * du": "goes by way of floats", "du * f": "goes by way of floats"}
 
 
-def answer(backend, checked, data: pa.Table | dict[str, pa.Table]):
+def answer(backend, checked, data: pa.Table | dict[str, pa.Table], **given):
     try:
-        return results(backend(checked, data if isinstance(data, dict) else {"e": data}).run("a"))
+        return results(backend(checked, data if isinstance(data, dict) else {"e": data}, **given).run("a"))
     except RunError as error:
         assert "no column" not in str(error) and "no data" not in str(error), error  # Then nothing would be compared.
         return error
@@ -538,18 +539,21 @@ class Moving(Compiler):
 
 
 def compared(text: str, data: dict[str, pa.Table], turn: bool = False) -> str | None:
-    """How they differ. With `turn` every join by keys gives its rows in the opposite order."""
+    """How they differ, under conditions that depend on the program and the data. With `turn` every join by keys gives its rows in
+    the opposite order."""
     checked = check(text)
+    given, session, words = drawn(random.Random(f"{text} {data} {turn}"), checked, data)
     try:
         with unittest.mock.patch("sancho.compile.join_rows", turned) if turn else contextlib.nullcontext():
-            got = answer(Moving if turn else Compiler, checked, data)
+            got = answer(Moving if turn else Compiler, checked, given, session=session)
         want = answer(Reference, checked, data)
     except Unsupported:
         return None
     if isinstance(want, RunError) or isinstance(got, RunError):
-        return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only {'the interpreter' if isinstance(want, RunError) else 'Quixote'} fails: {want if isinstance(want, RunError) else got}"
+        return None if isinstance(want, RunError) and isinstance(got, RunError) else (
+            f"only {'the interpreter' if isinstance(want, RunError) else 'Quixote'} fails: {want if isinstance(want, RunError) else got} with {words}")
     got, want = map(without_dust, (got, want))
-    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want}"
+    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want} with {words}"
 
 
 # Numbers of two types that have to find each other

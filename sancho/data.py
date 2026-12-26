@@ -44,7 +44,7 @@ def fits(have: pa.DataType, want: Type) -> bool:
     t = pa.types
     if t.is_dictionary(have):
         have = have.value_type
-    return {
+    return t.is_null(have) or {
         "bool": t.is_boolean(have), "int": t.is_integer(have) and have != pa.uint64(),
         "float": t.is_floating(have) or t.is_integer(have), "text": t.is_string(have) or t.is_large_string(have) or t.is_string_view(have),
         "date": t.is_date32(have), "instant": t.is_timestamp(have) and have.tz is not None, "duration": t.is_duration(have),
@@ -87,7 +87,8 @@ def types_in_files(table: TableInfo, files: list) -> tuple[dict[str, pa.DataType
 
 def to_inside(array: pa.ChunkedArray, kind: Type) -> pa.ChunkedArray:
     if pa.types.is_dictionary(array.type):
-        array = pc.cast(array, array.type.value_type)
+        values = pa.string() if pa.types.is_string_view(array.type.value_type) else array.type.value_type  # Arrow cannot take views.
+        array = pa.chunked_array([chunk.dictionary.cast(values).take(chunk.indices) for chunk in array.chunks], values)
     if kind.name == "decimal" and pa.types.is_integer(array.type):
         array = array.cast(pa.decimal128(38, 0))  # Arrow asks for room for every int, and not only for those that are there.
     try:
