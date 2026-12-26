@@ -258,8 +258,10 @@ def test_list_offset_width_and_masked_materialization():
             assert [pc.list_value_length(pa.record_batch(batch)["l"]).to_pylist() for batch in rows] == [[2**30], [2**30]]
         probe = s.from_arrow(pa.record_batch({"k": [1], "v": lists(t, [0, 2**30], half)}))
         build = s.from_arrow(pa.record_batch({"j": [1, 1]}))
-        with pytest.raises(qe.ResourceLimitError, match="32-bit"):
-            probe.join(build, left_on="k", right_on="j").collect()
+        # Both rows of the join in one batch would exceed the 32-bit offsets.
+        joined = pa.table(probe.join(build, left_on="k", right_on="j").collect())["v"]
+        assert [len(chunk) for chunk in joined.chunks] == [1, 1]
+        assert pc.list_value_length(joined).to_pylist() == [2**30, 2**30]
 
 
 def test_required_child_only_checked_in_live_rows():

@@ -26,6 +26,12 @@ Expr StructPack(std::vector<std::pair<std::string, Expr>> fields) {
   for (auto& [name, value] : fields) detail::ExprAccess::AddField(node, std::move(name), std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr ListPack(std::vector<Expr> values) {
+  detail::ExprNode node{detail::Op::ListPack};
+  node.fields.reserve(values.size());
+  for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
+  return detail::ExprAccess::Make(std::move(node));
+}
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -107,6 +113,9 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
+Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
+  return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
+}
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -132,10 +141,14 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   for (auto& e : when_then) AddField(node, {}, std::move(e));
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::LastDay(Expr date) { return Make({Op::LastDay, {}, 0, Type::Date32, date.node_}); }
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
 Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
+Expr detail::ExprAccess::PartsOfMinute(Expr value, int64_t parts) {
+  return Make({Op::Second, {}, parts, Type::Int64, value.node_});
+}
 Expr detail::ExprAccess::SumDistinct(Expr value) {
   return Make({Op::SumDistinct, {}, 0, Type::Int64, value.node_});
 }
@@ -489,7 +502,21 @@ Expr Expr::IsIn(std::vector<InValue> values) const {
   }
   std::ranges::sort(list->integers);
   std::ranges::sort(list->strings);
+  list->SetBits();
   return detail::ExprAccess::In(*this, std::move(list));
+}
+void detail::InList::SetBits() {
+  // Up to 128 bytes for each number. The search among so few would not take longer than to miss a cache.
+  constexpr uint64_t kSpanOfNumber = 1024, kMostBits = uint64_t{1} << 19;
+  bits.clear();
+  if (integers.empty()) return;
+  const auto last = static_cast<UInt128>(integers.back()) - static_cast<UInt128>(integers.front());
+  if (last >= std::min(kSpanOfNumber * integers.size(), kMostBits)) return;
+  bits.resize(static_cast<uint64_t>(last) / 64 + 1);
+  for (const auto n : integers) {
+    const auto at = static_cast<uint64_t>(n - integers.front());
+    bits[at / 64] |= uint64_t{1} << (at % 64);
+  }
 }
 Expr detail::ExprAccess::In(Expr probe, std::shared_ptr<const InList> list) {
   ExprNode node{Op::IsIn, {}, 0, Type::Boolean, probe.node_};
@@ -739,6 +766,7 @@ bool IsAggregate(Op op) {
 using BindReduction = std::function<Binding(const ExprNode&)>;
 
 Binding BindCoalesce(const ExprNode&, const BoundPlan&, const BindReduction*);
+Type UnifyTerms(std::span<Binding> terms, Op op);
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract = nullptr);
@@ -754,11 +782,12 @@ const Field* SameField(std::span<const Field> fields, std::string_view name, int
 }
 
 Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
-  return mode & 1 ? ExprAccess::RoundingCast(value, type, (mode & 2) != 0) : mode & 2 ? value.TryCast(type) : value.Cast(type);
+  return ExprAccess::Make({Op::Cast, {}, mode, type, ExprAccess::Node(value)});
 }
 
 // What becomes of the parts of a nested value in a cast to `to`: the elements of a list, the
-// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast.
+// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast. With kOnlyNulls it
+// allows parts of types that cannot be cast, since these are NULL in every row.
 std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to, int64_t mode) {
   CheckStack();
   const auto fail = [&](const std::string& why = {}) {
@@ -783,8 +812,16 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   bool found = false;
   for (size_t i = 0; i < target.size(); ++i) {
     const auto* part = structs ? SameField(source, target[i].name, mode) : &source[i];
-    const auto value = part ? Col(part->name) : LitNull(target[i].type);
-    auto bound = Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false);
+    const auto bind = [&](const Expr& value) { return Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false); };
+    const auto cast = [&] {
+      try {
+        return bind(Col(part->name));
+      } catch (const EngineError& error) {
+        if (!(mode & ExprAccess::kOnlyNulls) || error.code() != ErrorCode::Type) throw;
+        return bind(LitNull(target[i].type));
+      }
+    };
+    auto bound = part ? cast() : bind(LitNull(target[i].type));
     found |= part != nullptr;
     // TRY_CAST makes a map null if it cannot convert one of its keys.
     if (!target[i].nullable && bound.field.nullable && !(maps && i == 0 && !source[i].nullable))
@@ -795,26 +832,54 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   return casts;
 }
 
-// A struct that is packed only to be cast takes its values in the right types from the start.
-// So a NULL among them can become anything. Nothing if the names or null rules do not allow it, or
-// if the cast leaves a value out. That one can still fail.
+// A struct or list that is packed only to be cast takes its values in the right types from the start.
+// So a NULL or an empty list among them can become anything. Nothing if the names or null rules do not
+// allow it, or if the cast leaves a value out. That one can still fail.
 std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int64_t mode, const BoundPlan& input,
                                     const BindReduction* extract) {
-  std::vector<Field> given;
-  for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
-  ExprNode cast{Op::StructPack};
-  size_t taken = 0;
-  for (const auto& field : type.fields()) {
-    const auto* part = SameField(given, field.name, mode);
-    taken += part != nullptr;
-    const auto* value = part ? &pack.fields[part - given.data()].second : nullptr;
-    const bool null = !value || (*value)->op == Op::TypedNull;
-    ExprAccess::AddField(cast, field.name, null ? LitNull(field.type) : CastAs(ExprAccess::Share(*value), field.type, mode));
+  const auto cast_to = [&](const TreePtr<const ExprNode>* value, const Type& to) {
+    return !value || (*value)->op == Op::TypedNull ? LitNull(to) : CastAs(ExprAccess::Share(*value), to, mode);
+  };
+  ExprNode cast{pack.op};
+  // Elements whose types must be known first. The cast reads them from here, because binding them once more would double
+  // the work with every level.
+  BoundPlan elements;
+  const auto packs = [](const auto& field) { return field.second->op == Op::ListPack || field.second->op == Op::StructPack; };
+  if (pack.op == Op::ListPack && pack.fields.size() > 1 && std::ranges::none_of(pack.fields, packs)) {
+    // Numbers of different types take their common one first, as in a list that is not cast at once: 1 beside 2.5 is
+    // '1.0'. Nested elements of different types have no common one.
+    std::vector<Binding> values;
+    for (const auto& [_, value] : pack.fields) {
+      values.push_back(Bind(*value, input, false, extract));
+      elements.values.push_back(values.back().expr);
+      elements.schema.fields.push_back(values.back().field);
+    }
+    std::optional<Type> common;
+    const auto differs = [&](const Binding& value) { return value.field.type != values.front().field.type; };
+    if (!values.front().field.type.is_nested() && std::ranges::any_of(values, differs)) common = UnifyTerms(values, pack.op);
+    for (size_t i = 0; i < pack.fields.size(); ++i) {
+      const auto element = ExprAccess::ColumnAt(i);
+      const auto unified = pack.fields[i].second->op == Op::TypedNull ? pack.fields[i].second
+                                                                      : ExprAccess::Node(common ? CastAs(element, *common, mode) : element);
+      ExprAccess::AddField(cast, {}, cast_to(&unified, type.value_field().type));
+    }
+  } else if (pack.op == Op::ListPack) {
+    for (const auto& [_, value] : pack.fields) ExprAccess::AddField(cast, {}, cast_to(&value, type.value_field().type));
+  } else {
+    std::vector<Field> given;
+    for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
+    size_t taken = 0;
+    for (const auto& field : type.fields()) {
+      const auto* part = SameField(given, field.name, mode);
+      taken += part != nullptr;
+      ExprAccess::AddField(cast, field.name, cast_to(part ? &pack.fields[part - given.data()].second : nullptr, field.type));
+    }
+    if (taken != given.size()) return std::nullopt;
   }
-  if (taken != given.size()) return std::nullopt;
-  auto bound = Bind(cast, input, false, extract);
-  for (size_t i = 0; i < type.fields().size(); ++i)
-    if (bound.expr->fields[i]->nullable && !type.fields()[i].nullable) return std::nullopt;
+  auto bound = elements.values.empty() ? Bind(cast, input, false, extract) : Bind(cast, elements, false);
+  // The type says that each part can be null, even if none of these values can.
+  for (size_t i = 0; i < cast.fields.size(); ++i)
+    if (bound.expr->fields[i]->nullable && !type.fields()[pack.op == Op::ListPack ? 0 : i].nullable) return std::nullopt;
   auto packed = std::make_shared<BoundExpr>(*bound.expr);
   packed->type = bound.field.type = type;
   bound.expr = std::move(packed);
@@ -984,9 +1049,24 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Struct(std::move(fields));
     return {result, {"struct", result->type, false}};
   }();
+  if (node.op == Op::ListPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    std::vector<Binding> values;
+    values.reserve(node.fields.size());
+    for (const auto& [_, expr] : node.fields) values.push_back(Bind(*expr, input, false, extract));
+    const auto item = values.empty() ? Type(Type::Int32) : UnifyTerms(values, node.op);
+    std::string name = "list(";
+    for (auto& value : values) {
+      if (!result->fields.empty()) name += ", ";
+      name += value.field.name;
+      result->fields.push_back(std::move(value.expr));
+    }
+    result->type = Type::List(item);
+    return {result, {name + ")", result->type, false}};
+  }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
-  if (node.op == Op::Cast && node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct)
+  if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct) ||
+                              (node.left->op == Op::ListPack && node.type.is_list())))
     if (auto packed = BindPackedAs(*node.left, node.type, node.value, input, extract)) return std::move(*packed);
   auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::StructField) return [&]() QUIXOTE_OWN_FRAME -> Binding {
@@ -1048,10 +1128,16 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op == Op::NullIf) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto right = Bind(*node.right, input, false, extract);
     const auto &a = left.field.type, &b = right.field.type;
-    const auto instant = [](const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; };
     // The kernel compares two numbers, two points in time, or two texts with offsets of two widths.
-    const bool mixed = node.value && a != b && ((Numeric(a) && Numeric(b)) || (instant(a) && instant(b)) || (a.is_time() && b.is_time()) ||
-                                                (a.is_text() && b.is_text()) || (a.is_binary() && b.is_binary()));
+    const bool nested = node.value && a != b && a.is_nested() && b.is_nested();
+    const bool mixed = nested || (node.value && a != b && (CanBeEqual(a, b) || (a.is_text() && b.is_text()) || (a.is_binary() && b.is_binary())));
+    // It converts nested values itself, only to compare them. So the first argument is computed once.
+    if (nested) {
+      BoundPlan value;
+      value.schema.fields.push_back({"value", a});
+      value.values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, a, true}));
+      result->part_casts.push_back(Bind(ExprAccess::Get(CastAs(Col("value"), b, node.value)), value, false).expr);
+    }
     result->type = mixed ? a : ConditionalType(left, right);
     result->nullable = true;
     result->left = left.expr;
@@ -1086,8 +1172,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op == Op::Between) {
     auto low = Bind(*node.right, input, false, extract);
     auto high = Bind(*node.otherwise, input, false, extract);
-    if (left.field.type.is_nested() || low.field.type.is_nested() || high.field.type.is_nested())
-      throw EngineError(ErrorCode::Type, "between requires scalar operands");
+    const bool nullable = left.field.nullable || low.field.nullable || high.field.nullable;
+    const Field inside{"between(" + left.field.name + ", " + low.field.name + ", " + high.field.name + ")", Type::Boolean, nullable};
+    if (left.field.type.is_nested() && low.field.type.is_nested() && high.field.type.is_nested()) {
+      const auto make = [&](Op op, auto a, auto b) { return std::make_shared<const BoundExpr>(BoundExpr{op, Type::Boolean, nullable, 0, 0, a, b}); };
+      const auto within = [&](const Binding& from, const Binding& to) {
+        NestedCommonType(from.field.type, left.field.type);
+        return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
+      };
+      // The second is for SYMMETRIC.
+      return {node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high), inside};
+    }
     auto unify = [&](Binding& a, Binding& b) {
       Promote(a, b, true);
       if (a.field.type != b.field.type &&
@@ -1128,9 +1223,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->otherwise = high.expr;
     result->value = node.value;
     result->type = Type::Boolean;
-    result->nullable = left.field.nullable || low.field.nullable || high.field.nullable;
-    return {result, {"between(" + left.field.name + ", " + low.field.name + ", " + high.field.name + ")",
-                     Type::Boolean, result->nullable}};
+    result->nullable = nullable;
+    return {result, inside};
   }
   if (node.op == Op::InExprs) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.fields.empty()) {
@@ -1415,6 +1509,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
           throw EngineError(ErrorCode::Invalid, "invalid date truncation unit: " + node.name);
         result->type = type;
         break;
+      case Op::LastDay:
+        name = "last_day";
+        if (type != Type::Date32) throw EngineError(ErrorCode::Internal, "last_day requires Date32");
+        break;
       case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear: case Op::Week: case Op::Quarter:
         name = node.op == Op::DayOfWeek ? "day_of_week" : node.op == Op::IsoDayOfWeek ? "iso_day_of_week" :
                node.op == Op::DayOfYear ? "day_of_year" : node.op == Op::Week ? "week" : "quarter";
@@ -1489,6 +1587,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
           auto days = std::make_shared<InList>(list);
           std::erase_if(days->integers, [](Int128 ms) { return ms % 86400000 != 0; });
           for (auto& ms : days->integers) ms /= 86400000;
+          days->SetBits();
           result->membership = std::move(days);
         } else result->membership = node.membership;
         result->nullable |= list.has_null;
@@ -1812,13 +1911,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     const bool same_decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
     bool compatible = left.field.type == right.field.type;
-    if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
+    const bool nested = !arithmetic && left.field.type.is_nested();
+    if (!compatible && nested) {
       NestedCommonType(left.field.type, right.field.type);
       compatible = true;
     }
     if (!same_decimals && (!compatible ||
         (arithmetic && !Numeric(left.field.type)) ||
-        (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
+        (!arithmetic && !nested && node.op != Op::Equal && node.op != Op::NotEqual &&
          !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
          !left.field.type.is_date() && !left.field.type.is_time()))) {
       throw EngineError(ErrorCode::Type, "expression operand types do not match");
@@ -1844,35 +1944,25 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
 }
 
-Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
-  const Op op = root.op;
-  const char* op_name = op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : "least";
-  // Resolve one type for the whole argument list before binding its balanced
-  // evaluation tree. Pairwise promotion would depend on the argument order.
-  std::vector<Binding> terms;
-  auto collect = [&](auto& self, const ExprNode& node) -> void {
-    CheckStack();
-    if (node.op != op) {
-      terms.push_back(Bind(node, input, false, extract));
-      return;
-    }
-    self(self, *node.left);
-    self(self, *node.right);
-  };
-  collect(collect, root);
+const char* TermsName(Op op) {
+  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : "a list";
+}
+
+// Gives all terms the one type that they have in common, but for what is nullable in a nested one.
+Type UnifyTerms(std::span<Binding> terms, Op op) {
+  const char* op_name = TermsName(op);
+  const bool keeps = op == Op::Coalesce || op == Op::ListPack;
   auto type = terms.front().field.type;
-  if (op != Op::Coalesce && type.is_nested())
-    throw EngineError(ErrorCode::Type, std::string(op_name) + " does not support nested types");
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
-    if (op == Op::Coalesce && type.is_nested()) {
+    if (type.is_nested()) {
       for (const auto& term : terms) type = NestedCommonType(type, term.field.type);
     } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
     else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();
     else if (all([](Type t) { return t.is_date(); })) type = Type::Date64();
     else if (all([](Type t) { return t.integer_bits(); })) {
       for (const auto& term : terms) type = CommonInteger(type, term.field.type);
-    } else if (op != Op::Coalesce && all([](Type t) { return t.id() == TypeId::Decimal128; })) {
+    } else if (!keeps && all([](Type t) { return t.id() == TypeId::Decimal128; })) {
       int max_int = 0, max_scale = 0;
       for (const auto& term : terms) {
         max_int = std::max(max_int, term.field.type.precision() - term.field.type.scale());
@@ -1888,6 +1978,26 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
     } else throw EngineError(ErrorCode::Type, std::string(op_name) + " requires compatible argument types");
     if (!type.is_nested()) for (auto& term : terms) Widen(term, type);
   }
+  return type;
+}
+
+Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
+  const Op op = root.op;
+  const char* op_name = TermsName(op);
+  // Resolve one type for the whole argument list before binding its balanced
+  // evaluation tree. Pairwise promotion would depend on the argument order.
+  std::vector<Binding> terms;
+  auto collect = [&](auto& self, const ExprNode& node) -> void {
+    CheckStack();
+    if (node.op != op) {
+      terms.push_back(Bind(node, input, false, extract));
+      return;
+    }
+    self(self, *node.left);
+    self(self, *node.right);
+  };
+  collect(collect, root);
+  const auto type = UnifyTerms(terms, op);
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
     CheckStack();
@@ -2411,7 +2521,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });

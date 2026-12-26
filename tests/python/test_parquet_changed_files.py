@@ -227,6 +227,28 @@ def test_a_limit_does_not_need_the_files_behind_it(tmp_path, session, empty):
         scan.collect(max_contexts=1)
 
 
+# One reader, four that do not read ahead because they have too little memory for it, and four that do.
+READERS = [{"max_contexts": 1}, {"max_contexts": 4, "memory_limit": "64 MiB"}, {"max_contexts": 4, "memory_limit": "512 MiB"}]
+
+
+@pytest.mark.parametrize("readers", READERS)
+@pytest.mark.parametrize("group_rows", [500, ROWS])
+def test_a_limit_needs_the_files_before_its_last_row(tmp_path, readers, group_rows):
+    # The second and the last file were empty and have got rows since.
+    paths = [tmp_path / f"{i}.parquet" for i in range(4)]
+    for path, rows in zip(paths, (ROWS, 0, ROWS, 0)):
+        pq.write_table(pa.table({"a": pa.array(range(rows), pa.int64())}), path, row_group_size=group_rows)
+    with make_runtime(cpu_threads=2, memory_limit="1 GiB") as runtime, qe.Session(runtime, query_memory_limit="1 GiB") as session:
+        first, all_files = session.scan_parquet(paths[:2]), session.scan_parquet(paths)
+        for path in (paths[1], paths[3]):
+            write(path, 0)
+        for scan in (first, all_files):
+            for limit in (1, ROWS):
+                assert scan.limit(limit).collect(**readers).num_rows == limit
+            with pytest.raises(OSError, match=CHANGED):
+                scan.limit(ROWS + 1).collect(**readers)
+
+
 @pytest.mark.parametrize("count", [1, 2])
 def test_a_condition_that_nothing_meets_needs_no_file(tmp_path, session, count):
     paths = make_files(tmp_path, count)
