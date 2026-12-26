@@ -192,6 +192,14 @@ To aggregate all rows around a time instead of taking one, use `window_join`:
 --8<-- "examples/window_join.py"
 ```
 
+`fill_gaps` adds the rows that are missing between the times of a series:
+
+```python
+--8<-- "examples/fill_gaps.py"
+```
+
+See [missing rows of a series](semantics.md#missing-rows-of-a-series) for the rules.
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.
@@ -206,6 +214,14 @@ same region. Pass `frame=qe.rows_between(-2, 0)` to total each sale with the two
 before it, or `frame=qe.range_between(-timedelta(days=7), 0)` to total the last
 week of a date key. See [window functions](semantics.md#window-functions) for
 all frames. Chain another `window()` to change the partition, ordering or frame.
+
+A frame by distance also takes later rows with the same key. In a backtest, a trade
+would then see others of the same moment that come after it. Pass
+`exclude="following"` to stop at the current row:
+
+```python
+--8<-- "examples/trailing_price.py"
+```
 
 ## Disk spilling
 

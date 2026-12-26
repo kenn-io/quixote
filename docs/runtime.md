@@ -113,6 +113,21 @@ next slice, while delivered batches retain immutable buffers independently.
 Predicate and payload CPU phases share the same invocation and do not block on
 another worker.
 
+A context that finds nothing to do looks for a wake for 20 µs before its thread goes
+to sleep. A sleeping thread takes longer to get up than many steps of a query last, so
+a query with many small steps would mostly wait for its own threads. The look ends at
+once if another context, another query or any other work could use the thread. It does
+not begin while the context waits for its own I/O. `LookTime` in `src/runtime.h` holds
+the time, and a test can change it.
+
+With more than 16 CPU threads, only four look at the same time (`kMostLook`), and the others
+sleep at once. All that look go for the next batch. If a query gets one batch at a time,
+such as from a single source, 30 or 60 threads at the same lock cost more than the look gains.
+
+For the same reason, a step that only one context can do should go to the first one
+that comes. If it belongs to a fixed one, such as context zero, all others can wait for
+a thread that sleeps, although one of them is awake.
+
 ## Starting the threads
 
 A runtime creates its threads when it is made. On Linux each thread creates two

@@ -57,6 +57,13 @@ void FramesFromCpp() {
   CHECK(run(CountRows(), {Unit::Groups, -1, 0}) == (std::vector<Cell>{1, 3, 3, 3, 2}));
   CHECK(run(CountRows(), {Unit::Range, -1, LitDecimal("3.5")}) == (std::vector<Cell>{3, 4, 4, 1, 1}));
   CHECK(run(CountRows(), {Unit::Range, LitDecimal("0.5"), {}}) == (std::vector<Cell>{4, 2, 2, 1, 1}));
+  // Only up to the current row, or only after it. The two rows with k = 2 differ.
+  CHECK(run(CountRows(), {Unit::Range, -1, 0, Exclude::Following}) == (std::vector<Cell>{1, 2, 3, 1, 1}));
+  CHECK(run(CountRows(), {Unit::Range, {}, 0, Exclude::Following}) == (std::vector<Cell>{1, 2, 3, 4, 5}));
+  CHECK(run(CountRows(), {Unit::Groups, -1, 0, Exclude::Following}) == (std::vector<Cell>{1, 2, 3, 3, 2}));
+  CHECK(run(CountRows(), {Unit::Rows, -1, 1, Exclude::Following}) == (std::vector<Cell>{1, 2, 2, 2, 2}));
+  CHECK(run(CountRows(), {Unit::Range, 0, 3, Exclude::Preceding}) == (std::vector<Cell>{2, 2, 1, 0, 0}));
+  CHECK(run(Col("v").LastValue(), {Unit::Range, {}, 0, Exclude::Following}) == (std::vector<Cell>{10, 20, {}, 40, 50}));
   CHECK(run(Col("v").FirstValue(), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, {}, 40, 50, {}}));
   CHECK(run(Col("v").FirstValue(true), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, 40, 40, 50, {}}));
   CHECK(run(Col("v").LastValue(), {}) == (std::vector<Cell>{10, {}, {}, 40, 50}));

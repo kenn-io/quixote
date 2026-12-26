@@ -81,13 +81,13 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/semi_joins.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/semi_joins.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/date_ops.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/sql/host_calls.cc src/sql/unnest_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/unnest_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc)
@@ -704,6 +704,11 @@ if(BUILD_TESTING)
   target_link_libraries(window_join_test PRIVATE Quixote::core)
   add_test(NAME window_join COMMAND window_join_test)
   set_tests_properties(window_join PROPERTIES PROCESSORS 4)
+  add_executable(fill_gaps_test tests/native/fill_gaps_test.cc)
+  target_include_directories(fill_gaps_test PRIVATE src tests/support)
+  target_link_libraries(fill_gaps_test PRIVATE Quixote::core)
+  add_test(NAME fill_gaps COMMAND fill_gaps_test)
+  set_tests_properties(fill_gaps PROPERTIES PROCESSORS 4)
   add_executable(ordered_scan_test tests/native/ordered_scan_test.cc)
   target_include_directories(ordered_scan_test PRIVATE src tests/support)
   target_link_libraries(ordered_scan_test PRIVATE Quixote::core)
@@ -919,6 +924,11 @@ if(BUILD_TESTING)
   target_link_libraries(iterate_test PRIVATE Quixote::core)
   add_test(NAME iterate COMMAND iterate_test)
   set_tests_properties(iterate PROPERTIES LABELS core TIMEOUT 60)
+  add_executable(look_for_wake_test tests/native/look_for_wake_test.cc)
+  target_include_directories(look_for_wake_test PRIVATE src tests/support)
+  target_link_libraries(look_for_wake_test PRIVATE Quixote::core)
+  add_test(NAME look_for_wake COMMAND look_for_wake_test)
+  set_tests_properties(look_for_wake PROPERTIES LABELS core TIMEOUT 60)
   add_executable(semi_joins_test tests/native/semi_joins_test.cc)
   target_include_directories(semi_joins_test PRIVATE src tests/support)
   target_link_libraries(semi_joins_test PRIVATE Quixote::core)
@@ -993,6 +1003,11 @@ if(BUILD_TESTING)
     target_link_libraries(small_keys_test PRIVATE Quixote::core)
     add_test(NAME small_keys COMMAND small_keys_test)
     set_tests_properties(small_keys PROPERTIES LABELS core TIMEOUT 20)
+    add_executable(early_partition_test tests/native/early_partition_test.cc)
+    target_include_directories(early_partition_test PRIVATE src tests/support)
+    target_link_libraries(early_partition_test PRIVATE Quixote::core)
+    add_test(NAME early_partition COMMAND early_partition_test)
+    set_tests_properties(early_partition PROPERTIES LABELS core TIMEOUT 20)
     add_executable(grouped_runs_test tests/native/grouped_runs_test.cc)
     target_include_directories(grouped_runs_test PRIVATE src tests/support)
     target_link_libraries(grouped_runs_test PRIVATE Quixote::core)

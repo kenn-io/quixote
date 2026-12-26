@@ -662,7 +662,6 @@ class SortState {
           pending_.swap(batch);
           KeepBest();
           MaybeFlush();
-          query.Wake();
           return InvokeResult::Ready;
         }
         if (cut_.drops && !DropAfterBound(*batch, batch_ordinal)) return InvokeResult::Ready;
@@ -688,7 +687,6 @@ class SortState {
           return InvokeResult::Ready;
         }
         MaybeFlush();
-        query.Wake();
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;

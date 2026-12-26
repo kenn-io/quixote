@@ -75,7 +75,10 @@ def main():
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
         os.environ["QUIXOTE_TEST_EXTENSION_DIR"] = str(build)
         os.environ["QUIXOTE_TEST_PARQUET"] = "1"
-        run(*python, "-m", "pytest", "tests/python", "-q", "--junitxml=checks.xml")
+        abi = f"cp{sys.version_info[0]}{sys.version_info[1]}"
+        tests = (["tests/python"] if abi == manifest["FULL_SUITE_ABI"] else
+                 [f"tests/python/{name}.py" for name in manifest["BINDING_TESTS"]])
+        run(*python, "-m", "pytest", *tests, "-q", "--junitxml=checks.xml")
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
         run(*python, ROOT / "examples/sql.py")
@@ -85,10 +88,12 @@ def main():
         run(*python, ROOT / "examples/sql_merge.py")
         run(*python, ROOT / "examples/sql_window_frames.py")
         run(*python, ROOT / "examples/asof_join.py")
+        run(*python, ROOT / "examples/fill_gaps.py")
         run(*python, ROOT / "examples/window_join.py")
+        run(*python, ROOT / "examples/trailing_price.py")
         run(*python, ROOT / "examples/sql_recursive.py")
         platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]
-        counts = manifest["validate_checks"]("checks.xml", platform=platform_name)
+        counts = manifest["validate_checks"]("checks.xml", platform=platform_name, abi=abi)
         import pyarrow
         import pyarrow.parquet
         if sys.platform == "win32":

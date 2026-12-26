@@ -94,8 +94,8 @@ SELECT * FROM generate_series(10, 1, -4) AS n;  -- 10, 6, 2
 ```
 
 The column is a `BIGINT` with the name of the function, or of the alias if you give
-one. The arguments must be constants, parameters or expressions of them, such as
-`current_date - 7`, not columns of another table.
+one. The arguments are constants, parameters or expressions of them, such as
+`current_date - 7`.
 
 With dates or timestamps, the step is an interval and the column is a `TIMESTAMP`:
 
@@ -116,7 +116,15 @@ SELECT id, unnest(generate_series(first_day, last_day, INTERVAL 1 DAY)) AS day F
 ```
 
 If an argument is NULL, so is the list. A step of zero gives an empty list, as in DuckDB, while it
-is an error in `FROM`. All lists of a batch of rows are in memory at the same time, also below `unnest`.
+is an error in `FROM`.
+
+In `FROM` the arguments can also be columns of the tables to the left:
+`FROM trips t, generate_series(t.first_day, t.last_day, INTERVAL 1 DAY) AS d(day)`. This and
+`unnest(range(...))` count without a list, so that a long series needs no memory. Only with steps of months
+is there a list for each row.
+
+`fill_gaps`, which adds the [missing rows of a series](semantics.md#missing-rows-of-a-series) and
+fills their columns, exists only in Python and C++.
 
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
@@ -193,6 +201,10 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
   `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
   `list_concat(l || NULL)` is NULL and not an empty list.
+- `MAP {'a': 1, k: 2}` is a map. Unlike the names in a struct, its keys are expressions, so `k` is a column
+  here. `MAP(keys, values)` makes one of two lists. A key that is NULL or there twice is an error, also
+  `1` beside `1.0`. The entries keep their order, and two maps are equal only if it is the same.
+- `m[k]` is the value of a key, or NULL. `map_keys(m)`, `map_values(m)` and `cardinality(m)` read the whole map.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -369,6 +381,11 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
 - `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
   ties away from zero. Python and C++ `cast()` still truncate toward zero.
+- A cast from `DOUBLE` or `REAL` to a decimal gives the decimal nearest to the
+  exact value of the number, up to all 38 digits. With up to 15 digits, a number
+  also counts as a tie if its product with the power of ten is one: `0.015 * 100`
+  is 1.5, so 0.015 becomes 0.02 in `DECIMAL(9, 2)`, but `1.005 * 100` is
+  100.49999999999999, so 1.005 becomes 1.00.
 - `greatest(...)` and `least(...)` ignore nulls unless every argument is null,
   matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
   `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
@@ -602,10 +619,8 @@ specification under `QUALIFY`.
 - `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
-- Where rows still tie, `last` takes the one that stands last in a table or in its
-  files, and the others the one that stands first. The rows of `unnest` stand in the
-  order of the elements. After a join, a grouping, a union, a window or a sort they
-  take any.
+- Where rows still tie, their order in the source decides, by
+  [the same rules as in Python](semantics.md#values-and-reductions).
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
@@ -627,10 +642,8 @@ specification under `QUALIFY`.
   not supported inside correlated subqueries.
 
 Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
-`GROUPING(...)` on the left of `IN (SELECT ...)`, where `= ANY (SELECT ...)` works;
-`GROUPING(...)` of the outer query's groups inside a subquery; and subqueries in
-grouping-set keys.
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
+subqueries in grouping-set keys.
 
 ### Subqueries
 

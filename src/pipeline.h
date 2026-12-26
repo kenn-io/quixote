@@ -118,7 +118,9 @@ struct OutputState {
       --extra_count;
     }
     has_batch.store(batch.has_value(), std::memory_order_release);
-    if (wake_producer && first) *wake_producer |= std::exchange(producer_blocked, false);
+    // A wake-up readies every context that waits for a place, so let there be places for many of them.
+    if (wake_producer && first && 2 * Count() <= max_buffered && (!max_buffered_rows || 2 * buffered_rows <= max_buffered_rows))
+      *wake_producer |= std::exchange(producer_blocked, false);
     return first;
   }
   // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the
@@ -207,7 +209,8 @@ struct OutputState {
   std::atomic<bool> holds{false};
 };
 
-// When and how far an ordered scan reads ahead, and a source of the application. A test can change the numbers.
+// When and how far an ordered scan reads ahead, how far a scan divides row groups, and how it takes the rows of a source
+// of the application. A test can change the numbers.
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
@@ -216,6 +219,10 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> ahead_bytes{16 << 20};
   // A query with less memory for each context does not read ahead. It needs all of it to get by.
   std::atomic<uint64_t> query_bytes{64 << 20};
+  // A row group that several contexts share has parts of 65,536 rows, or smaller ones if each of them still has
+  // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
+  // up to a quarter more CPU time.
+  std::atomic<uint64_t> part_bytes{4 << 20};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.

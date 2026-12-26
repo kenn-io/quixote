@@ -37,6 +37,9 @@ struct TimeSlices {
   TimeSlices();
 };
 TimeSlices& TimeSliceSettings();
+// How many nanoseconds a context that has found nothing looks for a wake before it sleeps. A thread takes longer to get
+// up than many steps of a query last. It gives way at once to anybody who has work. A test can change this.
+std::atomic<int64_t>& LookTime();
 
 struct ExecutionContext {
   explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}

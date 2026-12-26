@@ -40,31 +40,6 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
 
 double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
 
-namespace {
-
-bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
-  const auto exponent = (bits >> 23) & 255;
-  if (exponent == 255) return false;
-  const auto mantissa = (bits & 0x7fffff) + (exponent ? 1u << 23 : 0);
-  if (!mantissa) { result = 0; return true; }
-  // Scale the exact binary fraction by 5^scale and a power of two. The
-  // 24-bit significand times 5^38 fits in 113 bits on both supported hosts.
-  UInt128 magnitude = mantissa * static_cast<UInt128>(DecimalPower(to.scale()) >> to.scale());
-  int shift = static_cast<int>(exponent ? exponent : 1) - 150 + to.scale();
-  const UInt128 limit = DecimalPower(to.precision()) - 1;
-  if (shift >= 0) {
-    if (shift >= 128 || magnitude > (limit >> shift)) return false;
-    magnitude <<= shift;
-  } else {
-    magnitude = shift <= -128 ? 0 : magnitude >> -shift;
-    if (magnitude > limit) return false;
-  }
-  result = static_cast<Int128>(magnitude);
-  if (bits >> 31) result = -result;
-  return true;
-}
-}  // namespace
-
 bool GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends, uint64_t most) {
   ends[0] = 0;
   for (size_t i = 0; i < selection.size(); ++i) {
@@ -176,18 +151,11 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
   }
-  if (!round && from == Type::Float32 && to.id() == TypeId::Decimal128)
-    return Float32ToDecimal(static_cast<uint32_t>(input), to, result);
   if (from.is_floating()) {
+    const double x = FloatValue(input, from);
+    if (!std::isfinite(x)) return false;
+    if (to.id() == TypeId::Decimal128) return FloatToDecimal(x, to, round, result);
     if (round) {
-      const double x = FloatValue(input, from);
-      if (!std::isfinite(x)) return false;
-      if (to.id() == TypeId::Decimal128) {
-        const double v = std::round(x * static_cast<double>(DecimalPower(to.scale())));
-        if (!std::isfinite(v) || std::fabs(v) >= static_cast<double>(DecimalPower(to.precision()))) return false;
-        result = static_cast<Int128>(v);
-        return FitsDecimal(result, to);
-      }
       const double r = RoundHalfToEven(x);
       if (to == Type::UInt64) {
         if (r < 0.0 || r >= std::ldexp(1.0, 64)) return false;
@@ -198,9 +166,8 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
       result = static_cast<int64_t>(r);
       return to.integer_bits() ? FitsInteger(result, to) : true;
     }
-    auto v = std::trunc(static_cast<long double>(Number(input, from)) * DecimalPower(to.scale()));
-    if (!std::isfinite(v) || v < -std::ldexp(1.L, 127) || v >= std::ldexp(1.L, 127)) return false;
-    result = static_cast<Int128>(v);
+    if (std::fabs(x) >= 0x1p127) return false;
+    result = static_cast<Int128>(x);
   } else if (from.scale() > to.scale()) {
     const auto divisor = DecimalPower(from.scale() - to.scale());
     result = input / divisor;

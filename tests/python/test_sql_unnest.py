@@ -461,7 +461,7 @@ def test_a_condition_on_the_table_alone_runs_before_it(session):
         ("SELECT unnest()", "takes one list"),
         ("SELECT * FROM unnest([1], [2])", "takes one list"),
         ("SELECT * FROM unnest([1]) AS u(x, y)", "2 names, expected 1"),
-        ("SELECT * FROM range(3) WITH ORDINALITY", "only after unnest"),
+        ("SELECT * FROM read_csv('no.csv') WITH ORDINALITY", "only after unnest"),
         ("SELECT * FROM t RIGHT JOIN unnest(l) AS u ON true", "INNER or LEFT"),
         ("SELECT * FROM t LEFT JOIN (unnest(l) AS u(x) JOIN t v ON v.id = x) ON true", "starts with unnest"),
         ("SELECT * FROM unnest(l) AS u, t", "unknown column: l"),
