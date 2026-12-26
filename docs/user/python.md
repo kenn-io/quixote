@@ -243,6 +243,13 @@ List expressions support `list_length()`, `list_element(index)` and
 row with `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
 int32; cast it to another list type.
 
+`query.unnest("tags")` gives a row for each element of a list column. The column
+then holds the elements, and the other columns repeat. The order of rows and
+elements stays. `query.unnest(["a", "b"])` puts the lists of a row side by side,
+and the shorter ones end with nulls. A row without elements gives no rows; pass
+`keep_empty=True` to keep it once, with nulls. `position="n"` adds a column with
+the place of each element in its list, from 1.
+
 Inspect child descriptors through `type.fields`, `list_type.value_field` and
 `list_type.value_type`. Construct them with `qe.Type.struct([qe.Field("id", qe.Type.int64)])`,
 `qe.Type.list_(item)` and `qe.Type.large_list(item)`.
