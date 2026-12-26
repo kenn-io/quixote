@@ -242,14 +242,15 @@ def test_a_dictionary_leaves_no_memory_to_the_next_column(tmp_path):
     assert pq.ParquetFile(tmp_path / "t.parquet").metadata.row_group(0).column(0).has_dictionary_page
 
 
-def test_a_row_group_with_more_rows_than_a_dictionary_numbers(tmp_path):
-    """Pages after the first million values use the dictionary as well, but not one with a value that is not in it."""
+@pytest.mark.parametrize("options, plain", [({}, 60_000), ({"page_rows": 1_050_000}, 210_000)], ids=["small pages", "a page of a million rows"])
+def test_a_row_group_with_more_rows_than_a_dictionary_numbers(tmp_path, options, plain):
+    """Values after the first million use the dictionary as well, but not a page with a value that is not in it."""
     rows = 1_100_000
     values = [i * 7919 % 1000 * 65_537 for i in range(rows)]
     values[-1] = 1
     table = pa.table({"x": pa.array(values, pa.int32())})
     path = tmp_path / "t.parquet"
-    write(path, table, row_group_rows=rows, compression="uncompressed")
+    write(path, table, row_group_rows=rows, compression="uncompressed", **options)
     chunk = pq.read_metadata(path).row_group(0).column(0)
     assert set(chunk.encodings) == {"PLAIN", "RLE", "RLE_DICTIONARY", "DELTA_BINARY_PACKED"}
-    assert chunk.total_compressed_size < rows * 10 / 8 + 60_000
+    assert chunk.total_compressed_size < rows * 10 / 8 + plain

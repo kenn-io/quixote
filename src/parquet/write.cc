@@ -332,7 +332,7 @@ void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
 // that needs a single row has to read it first, and that should not take much longer than reading one page. A limit in
 // bytes would not do: long texts gain most from a dictionary, and their pages are large as well.
 constexpr size_t kMostDictionaryPages = 2;
-// So many values get a number. Later pages of a larger row group can use the dictionary, but add nothing to it.
+// The values of so many rows get a number. Those after them can use the dictionary, but add nothing to it.
 constexpr size_t kMostNumbers = 1 << 20;
 
 class ColumnEncoder {
@@ -774,7 +774,7 @@ class ColumnEncoder {
     }
   }
 
-  // Before the first page: numbers the values of a column, with each call the rows of one page. The answer is true at the
+  // Before the first page: numbers the values of a column, with each call the rows of one page at most. The answer is true at the
   // end. If a dictionary is worth it, its page is written then, and dictionary_ and numbers_ stay for the other pages.
   bool NumberPage(std::span<const Slice> slices, uint64_t rows, const Field& field, const EncodingOptions& options) {
     bool more = false;
@@ -784,15 +784,15 @@ class ColumnEncoder {
         numbers_.reserve(std::min<uint64_t>(rows, kMostNumbers));
       }
       std::pmr::vector<std::string_view> texts(raw_.get_allocator().resource());
-      const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
+      // A page can have more rows than get a number.
+      const auto numbered = std::min<uint64_t>(rows, kMostNumbers);
+      const auto count = std::min<uint64_t>(options.page_rows, numbered - column_rows_);
       raw_.clear();
       Gather(slices, count, field, nullptr, texts);
       const PageValues values{texts, raw_, WordSize(field.type)};
       column_rows_ += count;
-      if (numbers_.size() + values.size() <= kMostNumbers) {
-        if (!AddValues(field.type, values, double(rows) / column_rows_, options.page_rows, options.compression)) dictionary_.reset();
-        more = dictionary_ && column_rows_ < rows;
-      }
+      if (!AddValues(field.type, values, double(rows) / column_rows_, options.page_rows, options.compression)) dictionary_.reset();
+      more = dictionary_ && column_rows_ < numbered;
       if (!more && dictionary_ && !ChooseDictionary(slices, rows, field, options)) dictionary_.reset();
     } catch (const EngineError& error) {
       // An optional trial must fit the current query grant.
