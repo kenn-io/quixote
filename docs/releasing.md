@@ -10,10 +10,14 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 A release delivers one source distribution, fifteen tested wheels, relocated
 Linux and macOS C++ SDKs, and a user guide built from that source. The current
 development version is not the final alpha, and building candidates does not
-authorize publication. Write the release's section of
-[the changelog](user/changelog.md) from the changes merged since the last
-release as part of preparing it. See [the roadmap](roadmap.md) for remaining
-work and [development](development.md) for toolchain and qualification commands.
+authorize publication. Write the release's section of [the
+changelog](user/changelog.md) from the changes merged since the last release as
+part of preparing it. In the same change, name the new release and its Python
+versions in `README.md`, `docs/user/index.md` and `docs/user/installation.md`,
+and remove the note there that the release cannot do all that the guide
+describes. Put the note back with the first feature after the release. See [the
+roadmap](roadmap.md) for remaining work and [development](development.md) for
+toolchain and qualification commands.
 
 ## Candidate identity
 
@@ -68,8 +72,12 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    of previous wheels does not qualify those workflows.
 
 4. **Verify every repaired wheel.** Each wheel runs the bare standalone Parquet
-   check before installing optional consumers, then runs the complete installed
-   runtime suite and `examples/getting_started.py`. Retain module hashes,
+   check before installing optional consumers. Then it runs the installed tests and
+   the examples that `tests/wheel/run.py` lists. The wheel for the oldest Python
+   runs the whole Python suite, and the others only the tests that can depend on the
+   version of Python (`FULL_SUITE_ABI` and `BINDING_TESTS` in
+   `scripts/wheel_manifest.py`). The manifest check refuses wheels of one platform
+   that do not hold the same engine. Retain module hashes,
    loaded-library mappings, JUnit, and actual CMake and Ninja files for
    every cell. A source or editable import fails qualification, and structured
    counts in a build log do not replace those files.
@@ -150,12 +158,14 @@ does not establish that it ran against an installed artifact.
 | Arrow interchange and independent result lifetimes | `tests/python/test_capsules.py`, `test_lifecycle.py`; installed `tests/consumer/interchange_consumer.cc` and optional `arrow_query.cc` |
 | Retained streams beyond budgets, failures and interruption | `tests/python/test_parallel.py`, `test_errors.py`, `test_cancellation.py`, `test_parquet.py`; native lifecycle/runtime tests |
 | Parquet read/query/write and exact Q6 | `tests/python/test_parquet_write.py`, installed `tests/consumer/parquet.cc`, actual `examples/tpch/q6.py` |
+| SQL queries, scripts and files | `tests/python/test_sql_*.py`; `examples/sql.py`, `sql_parquet.py`, `sql_merge.py`, `sql_recursive.py` and `sql_window_frames.py` |
+| ADBC connections, ingest, parameters and options | `tests/python/test_adbc*.py` |
 | Ordinary Python/C++ installation | `examples/getting_started.py`, `examples/cpp`; bare repaired-wheel checks and relocated CMake consumers |
 
-Compare the public headers, Python exports and stubs, and six user pages while
-reviewing those workflows. Distinguish in-memory boolean support from
-unsupported selected Parquet booleans, and ordinary C interchange from the
-optional official Arrow adapter. A supported-workflow audit does not replace the
+Compare the public headers, Python exports and stubs, and all pages of the guide
+(`nav` in `zensical.toml`) while reviewing those workflows. Write a boolean column
+to Parquet and read it back. Distinguish ordinary C interchange from the optional
+official Arrow adapter. A supported-workflow audit does not replace the
 final branch review or retained performance gates.
 
 The candidate handoff contains source, wheel, and SDK checksums, verified

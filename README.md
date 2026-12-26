@@ -36,7 +36,9 @@ driver.
 - **Pass Arrow data in and out.** Quixote reads Arrow arrays and streams
   through the Arrow C Data Interface and hands results back the same way, so
   PyArrow, Polars and other Arrow libraries can exchange data with it without
-  copying. It handles 19 scalar types plus struct, list and map columns.
+  copying. It handles numbers, decimals, text, bytes, dates, times, timestamps
+  and booleans, and struct, list and map columns of them
+  ([all types](https://quixote.sh/semantics/#values-and-reductions)).
 - **Read and write Parquet directly.** The reader and writer don't need
   Arrow C++. Scans skip row groups and pages that a filter rules out.
 - **Query with SQL or ADBC.** Call `qe.sql()` or `qe.execute()` for
@@ -44,12 +46,14 @@ driver.
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
   planner runs cost-based join ordering, column pruning, and subquery scoping;
   see [SQL optimizer and known limits](https://quixote.sh/sql/#query-optimizer).
-- **Run the usual query operations.** Filters, computed columns, every join
-  type, grouped aggregates, window functions, set operations, sorting and
-  top-K, with AVX2 and NEON versions of the inner loops.
-- **Stay inside a memory limit.** Each query gets a memory budget. Sorts, hash
-  joins, grouped aggregates and set operations that outgrow it can spill to
-  disk. A query profile reports time, rows and memory per operator.
+- **Run the usual query operations.** Filters, computed columns, inner, outer,
+  semi, anti and cross joins, grouped aggregates, window functions, set
+  operations, sorting and top-K, with AVX2 and NEON versions of the inner loops.
+- **Give each query a memory budget.** If you set a spill directory, sorts, hash
+  joins, grouped aggregates and set operations that outgrow the budget go to
+  disk. It does not limit the whole process:
+  [some memory is not counted](https://quixote.sh/semantics/#memory-budgets). A
+  query profile reports time, rows and memory per operator.
 
 ## Built by coding agents
 
@@ -77,16 +81,22 @@ memory. The DuckDB times were too high, so we removed them with their charts. We
 are measuring all engines again and checking the other scripts. The
 [benchmarks page](https://quixote.sh/benchmarks/) has the details.
 
-**Plan vs. SQL note.** Quixote has two columns below. **Quixote (SQL)**,
-DataFusion, and chDB (embedded ClickHouse) take unmodified SQL and plan every
-query themselves from scratch. **Quixote (plans)** runs hand-written physical
-plans, and Polars runs hand-written `LazyFrame` queries through its lazy
-optimizer. Both Quixote columns pass all 22 queries inside the same 8 GiB
-per-query memory budget (peaking at 1.8 GiB for SQL and 1.4 GiB for plans).
+The times below are from December 2026, for Quixote 0.5.0 (`faa130c`). They stay
+here until the new ones are ready.
 
-Total median time for all 22 TPC-H queries at SF 100 (23 GiB of Zstd Parquet),
-pinned to 1 through 64 physical cores on one AMD EPYC 7763 socket, with every
-answer checked against reference results (`other_cpu <= 0.25%`).
+**Plan vs. SQL note.** Quixote has two columns below. **Quixote (SQL)**,
+DataFusion, and chDB (embedded ClickHouse) take SQL and plan every query
+themselves from scratch. The SQL is the same for all of them, except that chDB
+needs [one cast in Q08](https://quixote.sh/benchmarks/#how-we-measure).
+**Quixote (plans)** runs hand-written physical plans, and Polars runs
+hand-written `LazyFrame` queries through its lazy optimizer. Both Quixote
+columns pass all 22 queries inside the same 8 GiB per-query memory budget
+(peaking at 1.8 GiB for SQL and 1.4 GiB for plans).
+
+Sum of the median times of all 22 TPC-H queries at SF 100 (23 GiB of Zstd
+Parquet, already in the page cache), pinned to 1 through 64 physical cores on
+one AMD EPYC 7763 socket, with every answer checked against reference results
+(`other_cpu <= 0.25%`).
 
 | Cores | Quixote (plans) | Quixote (SQL) | Polars 2.2.0 (plans) | DataFusion 55.0 (SQL) | chDB 4.5.1 (SQL) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -114,6 +124,8 @@ uv venv .venv --python 3.14
 uv pip install --python .venv/bin/python quixote-engine pyarrow
 ```
 
+Save this as `sales.py`:
+
 ```python
 import pyarrow as pa
 import quixote as qe
@@ -121,13 +133,24 @@ import quixote as qe
 sales = pa.record_batch({"shop": ["east", "west", "east"], "units": [4, 2, 7]})
 query = qe.from_arrow(sales).filter(qe.col("shop") == "east")
 table = query.select(qe.col("units").sum().alias("sold")).to_arrow()
-assert table.to_pydict() == {"sold": [11]}
+print(table.to_pydict())
 ```
 
-Prebuilt wheels cover CPython 3.11 through 3.15 on Linux x86-64
-(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. See
-the [installation guide](https://quixote.sh/installation/) for source builds
-and the C++20 SDK.
+Run it. It prints `{'sold': [11]}`:
+
+```sh
+uv run --no-project --python .venv/bin/python sales.py
+```
+
+On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
+
+Release 0.5.1 has wheels for CPython 3.11 through 3.14 on Linux x86-64
+(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. The
+next release adds CPython 3.15. See the
+[installation guide](https://quixote.sh/installation/) for source builds and the
+C++20 SDK. The documentation describes the `main` branch, which can do more than
+the release. The release has
+[its own guide](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
 
 ## Links
 

@@ -29,6 +29,12 @@ the Quixote logo and favicon across 5 merged pull requests since 0.5.0.
   Apple M5 Max, and AMD Ryzen AI 9 HX 370 for `0.5.0` (#347), and added the
   slatted-windmill logo and favicon to the documentation site (#350, #351).
 
+!!! warning "Correction, 2026-12-26"
+
+    On 2026-12-22 we withdrew the DuckDB times and every chart that showed one
+    (#404). Our script made DuckDB plan each query twice, and we did not mention its
+    option to keep footers in memory. [What went wrong](benchmarks.md#benchmarks)
+
 ## 0.5.0
 
 <small>2026-12-14</small>
@@ -77,6 +83,11 @@ unreleased `v0.4.0` tag.
 ## 0.4.0
 
 <small>2026-12-13</small>
+
+!!! note "Not published"
+
+    0.4.0 is only a tag. Its packages were never on PyPI. Install 0.4.1 or later,
+    which has all of these changes.
 
 Broad SQL dialect expansion, opt-in direct querying of local Polars and Arrow
 tables, ClickBench 43-query support, parallel radix sorting and window
