@@ -627,10 +627,8 @@ specification under `QUALIFY`.
   not supported inside correlated subqueries.
 
 Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
-`GROUPING(...)` on the left of `IN (SELECT ...)`, where `= ANY (SELECT ...)` works;
-`GROUPING(...)` of the outer query's groups inside a subquery; and subqueries in
-grouping-set keys.
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
+subqueries in grouping-set keys.
 
 ### Subqueries
 

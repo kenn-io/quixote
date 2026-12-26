@@ -489,6 +489,8 @@ ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos)
 
 // AST structural inspection helpers:
 bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
+bool IsGroupingCall(const ExprAst& ast);
+[[noreturn]] void FailGrouping(const ExprAst& call);  // for one without groups
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
 // Whether an expression calls unnest, outside of its subqueries. A SELECT with such an item does not
@@ -670,7 +672,7 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
-// Fails if an aggregate reads only columns of queries around this one. SQL evaluates it there.
+// Fails if an aggregate, or GROUPING(), reads only columns of queries around this one. SQL evaluates it there.
 void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
 // The same for each aggregate in an expression of a subquery with the tables `own`, once FindOuterReads has settled its
 // names: an outer column has a physical name.

@@ -531,6 +531,10 @@ static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& arou
   Fail(ast.pos, "column '" + WrittenName(ast) + "' must appear in the GROUP BY clause or be used in an aggregate function");
 }
 
+void FailGrouping(const ExprAst& call) {
+  Fail(call.pos, "GROUPING() can only be used in SELECT, HAVING, or ORDER BY with a GROUP BY clause");
+}
+
 // `column` is one that the aggregate reads.
 [[noreturn]] static void FailOuterAggregate(PlannerState& st, const ExprAst& call, const ExprAst& column) {
   // The nearest query that has it. The derived tables in a subquery have scopes of their own, without a SELECT.
@@ -541,6 +545,7 @@ static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& arou
     PlanAgain(st, st.reads.aggregates, scope.select->sel.pos, &scope.select->sel);
     break;
   }
+  if (IsGroupingCall(call)) FailGrouping(call);
   Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + column.text +
                      "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
 }
@@ -564,7 +569,7 @@ void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vect
 
 void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
   detail::CheckStack(ast.nesting);
-  if (IsAggregateCall(ast)) {
+  if (IsAggregateCall(ast) || IsGroupingCall(ast)) {
     bool other = false;
     const ExprAst* outer = nullptr;
     ForEachColumn(ast, [&](const ExprAst& c) {
@@ -903,6 +908,10 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns) {
 
 bool IsAggregateCall(const ExprAst& ast) {
   return ast.kind == ExprKind::Call && !ast.window && (ast.host_aggregate || IsAggregateName(detail::FoldAscii(ast.text)));
+}
+
+bool IsGroupingCall(const ExprAst& ast) {
+  return ast.kind == ExprKind::Call && !ast.window && detail::FoldAscii(ast.text) == "grouping";
 }
 
 bool ContainsAggregate(const ExprAst& ast) {
@@ -4561,7 +4570,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
 
       if (fn == "grouping") {
-        Fail(ast.pos, "GROUPING() can only be used in SELECT, HAVING, or ORDER BY with a GROUP BY clause");
+        if (!st.outer_scopes.empty()) RefuseOuterAggregate(st, ast, cols);
+        FailGrouping(ast);
       }
 
       // The clauses of a SELECT that is planned on its own never get here with one.
