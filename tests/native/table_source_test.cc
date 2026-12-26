@@ -1296,7 +1296,8 @@ void AChainOfJoinsThatEndsEarlyOpensNothing() {
       } catch (const std::runtime_error& error) {
         ended = !cancel && error.what() == std::string("no keys");
       }
-      CHECK(ended && events.opens == 0);
+      CHECK(ended);
+      CHECK(events.opens == 0);
       Idle(runtime, *log);
     }
   }

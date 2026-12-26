@@ -122,7 +122,7 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
       const auto& kind = kinds[n];
       const auto reads = std::exchange(readers[n], 0);
       if (IsLeaf(*kind.node)) continue;
-      const bool keep = reads > 1 && kind.work >= kWorthKeeping && !kind.node->type.is_nested();
+      const bool keep = reads > 1 && kind.work >= kWorthKeeping && !kind.node->type.is_nested() && !MakesSeries(*kind.node);
       if (keep)
         found.emplace_back(kept.try_emplace(n, static_cast<uint32_t>(kept.size())).first->second,
                            static_cast<uint32_t>(std::min<uint64_t>(reads, kNone)));

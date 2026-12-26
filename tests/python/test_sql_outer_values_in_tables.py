@@ -209,7 +209,6 @@ def test_changed_rows():
     ("SELECT (SELECT count(*) FROM x NATURAL LEFT JOIN (SELECT u.k FROM u WHERE u.w > t.v) q) FROM t", "USING or NATURAL .* use ON"),
     ("SELECT (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY u.w) AS r FROM u WHERE u.k = t.k) q) FROM t", "a window function"),
     ("SELECT (SELECT count(*) FROM (SELECT u.k FROM u WHERE u.k = t.k GROUP BY ROLLUP (u.k)) q) FROM t", "GROUPING SETS"),
-    ("SELECT (SELECT count(*) FROM (SELECT u.k FROM u WHERE u.w > (SELECT max(m) FROM x WHERE x.k = t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM (VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM (SELECT 1 UNION ALL VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM u JOIN x ON x.m > t.v) FROM t", "'t.v' in FROM"),

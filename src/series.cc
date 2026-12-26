@@ -7,17 +7,24 @@
 #include "temporal.h"
 
 namespace quixote::detail {
-namespace {
-constexpr uint64_t kPartRows = 1U << 17;
-
-constexpr int64_t kDay = 86'400'000'000;
-
-// Nothing where the type ends.
-std::optional<int64_t> After(int64_t value, CalendarStep step) {
+std::optional<int64_t> NextInCalendar(int64_t value, CalendarStep step) {
+  constexpr int64_t kDay = 86'400'000'000;
   const auto next = AddMonths(value, step.months, kDay) + step.micros;
   if (next < INT64_MIN || next > INT64_MAX) return std::nullopt;
   return static_cast<int64_t>(next);
 }
+
+uint64_t SeriesLength(int64_t start, int64_t stop, int64_t step, bool with_stop) {
+  if (!step) return 0;
+  const auto distance = step > 0 ? Int128{stop} - start : Int128{start} - stop;
+  // The last value lies at `distance`, or before it.
+  const auto reach = with_stop ? distance : distance - 1;
+  if (reach < 0) return 0;
+  return static_cast<uint64_t>(std::min<Int128>(reach / (step > 0 ? Int128{step} : -Int128{step}) + 1, UINT64_MAX));
+}
+
+namespace {
+constexpr uint64_t kPartRows = 1U << 17;
 
 struct Bounds {
   int64_t first, step, last;
@@ -60,7 +67,7 @@ class State final : public ScanState {
       } else {
         for (uint64_t i = 0; i < rows; ++i) {
           out[i] = c.value;
-          c.value = After(c.value, bounds_.calendar).value_or(0);  // Nothing only after the last one.
+          c.value = NextInCalendar(c.value, bounds_.calendar).value_or(0);  // Nothing only after the last one.
         }
       }
       c.columns.assign(count, Column{std::move(values).Freeze()});
@@ -139,7 +146,7 @@ std::shared_ptr<ScanPlan> MakeCalendarSeries(std::string name, Type type, int64_
   const bool up = step.months > 0;
   // The longest one has 7 million months, so counting them takes no time worth saving.
   for (std::optional<int64_t> value = first;
-       value && (up ? *value < stop : *value > stop) | (with_stop && *value == stop); value = After(*value, step)) {
+       value && (up ? *value < stop : *value > stop) | (with_stop && *value == stop); value = NextInCalendar(*value, step)) {
     if (bounds.rows++ % kPartRows == 0) bounds.parts.push_back(*value);
     bounds.last = *value;
   }

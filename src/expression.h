@@ -188,7 +188,9 @@ enum class Op {
   StructPack,
   ListPack,
   Split,
+  Series,  // the list of the values between two ends, see ExprAccess::Series
   ListConcat,  // the elements of both lists; `value` is 1 if a NULL is as good as no elements
+  MapPack,  // of a list of keys and a list of values
   StructField,
   ListLength,
   ListElement,
@@ -199,6 +201,8 @@ enum class Op {
   // whole value of a column in a projection, never a part of another expression.
   EncodeKey,
   DecodeKey,
+  // Of a Series that only an unnest reads: no list, but what it takes to count. Also a whole column, see PackSeriesParts.
+  SeriesParts,
   MapKeys,
   MapValues,
   MapGet,
@@ -296,6 +300,15 @@ enum class MathFunction {
 };
 enum class DateUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second };
 enum class IntervalUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond };
+// How to find the bucket of a date or timestamp of a type.
+struct BucketSteps {
+  Type from;                     // First cast the value to this type.
+  std::optional<DateUnit> unit;  // Then DateTrunc to this unit,
+  int64_t width = 0;             // or Op::TimeBucket with this width. Without either it is the value.
+  Type type;                     // Then cast it to this type.
+};
+// Fails if the width is not positive or too large. It is one of months or one of microseconds, and the other is zero.
+BucketSteps StepsToBucket(const Type& type, Int128 months, Int128 micros);
 struct InList {
   std::optional<Type> element_type;
   std::vector<Int128> integers;
@@ -344,9 +357,20 @@ struct ExprAccess {
   static Expr WithType(const Expr& expr, Type type);
   // The list of the parts between the separators. An empty separator gives the characters, and a null one the whole string.
   static Expr Split(Expr text, Expr separator);
+  // The list of the values from `start` to `stop`, both integers or both timestamps, or without `stop` itself. Each is
+  // `step` more than the one before it, or for timestamps that many months and then `step` microseconds. A step of zero
+  // gives no values. `months` and `step` may not point in different directions.
+  static Expr Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop);
+  // The same series, where a step of zero is an error, as it is for the table functions. In the value of the node this is
+  // kStrictStep, beside 1 for `with_stop`.
+  static Expr WithStrictStep(const Expr& series);
+  static constexpr int64_t kStrictStep = 2;
   // The elements of the first list and then those of the second. If one is NULL, so is the result, or else a NULL list
   // has no elements.
   static Expr ListConcat(Expr first, Expr second, bool skips_nulls);
+  // A map of the keys in one list and the values in the other. It is NULL if a list is. A key that is NULL or there twice
+  // fails, as do lists of different lengths.
+  static Expr MapPack(Expr keys, Expr values) { return Make({.op = Op::MapPack, .left = keys.node_, .right = values.node_}); }
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);
@@ -356,7 +380,7 @@ struct ExprAccess {
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
-  static Expr TimeBucket(Expr value, int64_t width);
+  static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.
   static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
@@ -528,6 +552,10 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&);
+// Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
+// computed only for the rows that take it.
+bool MakesSeries(const BoundExpr&);
+bool MakesSeries(const ExprNode&);
 // Whether a Concat or Replace in the expression could make a text too long for the offsets of its type. Who computes it
 // for more rows has to ask this as well.
 bool CanMakeLongText(const BoundExpr&);
@@ -560,6 +588,9 @@ struct ScanProjection {
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
+  // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
+  // scan may deliver any other values for them.
+  std::vector<size_t> counted;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
@@ -580,5 +611,7 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = 
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection);
+// List the columns that nothing but COUNT reads in `counted`.
+void ProjectCounts(const BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail

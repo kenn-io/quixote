@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <deque>
 #include <future>
 #include <latch>
 #include <limits>
 #include <numeric>
 #include <semaphore>
+#include <thread>
 #include "test_platform.h"
 #include <utility>
 #include "array_fixture.h"
 #include "join.h"
+#include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "runtime_factory.h"
 #include "runtime_filter.h"
+#include "shared_subplan.h"
 #include "sink.h"
 #include "quixote/query.h"
 #include "string_ops.h"
@@ -324,6 +328,72 @@ void RepeatedSubplanEvaluatedOnce(size_t threads) {
   auto both = session.FromSource(std::make_shared<Once>(batch)).Limit(5);
   CHECK(both.UnionAll(both).Distinct().Collect().num_rows() == 5);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// If the scan has already dropped all rows without a partner, the join only passes on what is left. The scan's contexts also
+// take the lock of the channel between them, only to see if there is room, and wake nobody after that. If a context of the
+// join leaves a batch there because of that, all of them can sleep, and the batch stays there for ever.
+void ABatchIsPassedOnWhileTheScanLooksForRoom() {
+  struct SettlingScan final : ScanPlan {
+    const Schema fields{{{"k", Type::Int64, false, {}}}, {}};
+    const Schema& schema() const override { return fields; }
+    std::optional<uint64_t> EstimatedRows() const override { return 1 << 20; }
+    bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const override { return true; }
+    std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                    std::span<const ScanKeyFilter>) const override {
+      throw std::logic_error("this test is the scan");
+    }
+  };
+  const auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  const auto scan = std::make_shared<SettlingScan>();
+  const auto rows = [&](std::vector<Cell> keys) { return FixtureBatch(scan->fields, {std::move(keys)}); };
+  const auto probe = QueryAccess::Make(session, std::make_shared<Input>(scan));
+  const auto keys = session.FromTable(Table::FromBatches(scan->fields, {rows({1, 2, 3})}));
+  const auto plan = QueryAccess::Data(probe.Join(keys, {"k"}, {"k"}, JoinType::LeftSemi)).input->join;
+  const auto filters = std::make_shared<JoinFilters>();
+  filters->scan = scan;
+  filters->keys.push_back({0, 0, {}});
+  const auto channel = [] {
+    auto made = std::make_shared<OutputState>();
+    made->internal_sink = true;
+    return made;
+  };
+  const auto left = channel(), right = channel(), output = channel();
+  const auto put = [](OutputState& to, Batch batch) {
+    std::lock_guard lock(to.mutex);
+    to.PushBatch(std::move(batch));
+    to.Notify();
+  };
+  put(*right, rows({1, 2, 3}));
+  right->finished = true;
+  const auto built = std::make_shared<std::atomic<bool>>(false);
+  auto result = InvokeResult::Cancelled;
+  const auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(plan, left, right, output, built, 1, filters)](
+                                                       QueryState& state, size_t) {
+    if (!*built) return join(state, 0);
+    put(*left, rows({3, 1}));
+    std::binary_semaphore locked{0};
+    std::atomic<bool> asks = false, answered = false;
+    std::thread looks([&] {
+      std::lock_guard lock(left->mutex);
+      locked.release();
+      asks.wait(false);
+      // The join cannot answer before this thread gives the lock back. One that does not wait for it has time to do so.
+      for (int i = 0; i < 2000 && !answered; ++i) std::this_thread::yield();
+    });
+    locked.acquire();
+    asks = true;
+    asks.notify_one();
+    result = join(state, 0);
+    answered = true;
+    looks.join();
+    return InvokeResult::Finished;
+  }, 8 << 20, [output] { output->Fail(); }, 1);
+  query->Wait();
+  CHECK(filters->keys.front().filter);
+  CHECK(result == InvokeResult::Ready);
+  CHECK(output->batch && (Values(Table::FromBatches(scan->fields, {*output->batch})) == std::vector<Cell>{3, 1}));
 }
 
 void SparseBuildRejectsBloomCollision() {
@@ -1334,6 +1404,7 @@ int main() {
   RepeatedStringOffsets();
   CancelDuringBuild();
   ConcurrentNestedBuilds();
+  ABatchIsPassedOnWhileTheScanLooksForRoom();
   SparseBuildRejectsBloomCollision();
   SharedLeafKeepsProbeFilters();
   SharedInput(1);

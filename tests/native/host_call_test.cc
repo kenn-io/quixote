@@ -40,6 +40,7 @@
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "stack_guard.h"
 
 using namespace quixote;
 using detail::Executor;
@@ -47,6 +48,9 @@ using detail::MakeWaitingThreads;
 
 namespace {
 constexpr uint64_t MiB = 1 << 20;
+// A sanitizer makes a new thread, an exception and most of all a fork far slower. Some tests here do the same many times,
+// and then do so less often.
+constexpr int Rounds(int usual, int sanitized) { return detail::kFrameScale > 1 ? sanitized : usual; }
 using Cells = std::vector<Cell>;
 const Schema kX{{{"x", Type::Int64, false, {}}}, {}};
 
@@ -300,7 +304,7 @@ void WithoutAThreadTheQueryFails() {
   const int needed = Observed::calls;
   CHECK(needed >= 24);
   for (const auto& sql : {join, std::string("SELECT acme_same(x) FROM s0")}) {
-    for (int allowed = 0; allowed < (sql == join ? 24 : 3); ++allowed) {
+    for (int allowed = 0; allowed < (sql == join ? 24 : 3); allowed += sql == join ? Rounds(1, 5) : 1) {
       Observed::allowed = allowed;
       const auto error = Fails([&] { (void)session.Sql(sql).Collect(); });
       CHECK(error.code() == ErrorCode::ResourceLimit);
@@ -684,7 +688,7 @@ void ALimitAsksForNoMoreRows() {
 }
 
 void ALongUnionOfSources() {
-  constexpr int kSources = 2'000;
+  constexpr int kSources = Rounds(2'000, 400);
   auto runtime = Observed::Make({4, 1, 256 * MiB});
   Session session(runtime, 128 * MiB);
   std::atomic<int> ended{0};
@@ -883,7 +887,7 @@ void AForkedChildEnds() {
     }
     begun.wait();
     bool ended = true;
-    for (int i = 0; i < 40 && ended; ++i) {
+    for (int i = 0; i < Rounds(40, 8) && ended; ++i) {
       const auto child = fork();
       if (child == 0) {
         alarm(10);
@@ -1092,6 +1096,31 @@ void ASourceReusesItsMemory() {
   }
 }
 
+// Until the query knows that a call has failed, its contexts still come by: the other sources wake them all the time. None
+// may call the source again. It has ended, and that would pass for the end of its rows. Without that rule, about every
+// fifth run makes such a call.
+void NobodyCallsASourceThatHasFailed() {
+  auto runtime = Observed::Make({4, 1, 64 * MiB});
+  for (int run = 0; run < 200; ++run) {
+    Session session(runtime, 32 * MiB);
+    std::atomic<int> calls{0};
+    // Not opened by the query, so that each call gets here.
+    session.RegisterQuery("a", session.FromSource(std::make_shared<Endless>(calls, 1, [](int call) {
+      if (call) throw std::out_of_range("the server is gone");
+    })));
+    std::string sql = "SELECT a.x FROM range(10) AS r JOIN a ON a.x = r.range";
+    for (const std::string name : {"b", "c", "d", "e", "f", "g"}) {
+      session.RegisterQuery(name, session.FromSource(std::make_shared<Source>(Cells(50, Cell(2)), [] {})));
+      sql += " JOIN " + name + " ON " + name + ".x = r.range";
+    }
+    bool failed = false;
+    try { (void)session.Sql(sql).Collect(); }
+    catch (const std::out_of_range&) { failed = true; }
+    CHECK(failed);
+    CHECK(calls == 2);
+  }
+}
+
 // The same within one call, which can be one of a function too.
 void ACallWaitsForItsOwnMemory() {
   const auto lets_go_and_waits = [] {
@@ -1231,6 +1260,7 @@ int main(int count, char** names) {
       {"changed", [] { AnErrorIsToldFirst(false); }},
       {"throws", [] { AnErrorIsToldFirst(true); }},
       {"reuses", ASourceReusesItsMemory},
+      {"failed", NobodyCallsASourceThatHasFailed},
       {"waits for itself", ACallWaitsForItsOwnMemory},
       {"result first", AResultComesBeforeTheMemoryOfItsSource},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},

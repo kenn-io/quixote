@@ -711,7 +711,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         dataset = json.loads((slot_dir / "dataset.json").read_text(encoding="utf-8"))
         _verify_scale_corpus(slot_dir, dataset)
         tables_dir = slot_dir / "tables"
-        memory_limit, query_memory_limit = _memory_limits_for(slot, str(dataset["scale"]))
+        default_limits = _memory_limits_for(slot, str(dataset["scale"]))
+        memory_limit = args.memory_limit or default_limits[0]
+        query_memory_limit = args.query_memory_limit or default_limits[1]
 
         goldens = {}
         allowed_by_query: dict[int, set[Path]] = {}
@@ -834,6 +836,8 @@ def main(argv: list[str] | None = None) -> None:
     run_parser.add_argument("--iterations", type=int, default=3)
     run_parser.add_argument("--threads", type=int, default=0)
     run_parser.add_argument("--io-threads", type=int, default=2)
+    run_parser.add_argument("--memory-limit", default="", help="Runtime limit for every scale (default: by scale)")
+    run_parser.add_argument("--query-memory-limit", default="", help="Query limit for every scale (default: by scale)")
     run_parser.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)

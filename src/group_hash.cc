@@ -24,7 +24,9 @@ void HashGroupKeys(const int64_t* values, size_t count, uint32_t* hashes) {
     const auto cross = vmlaq_n_u32(vmulq_n_u32(lo, prime >> 32), hi, uint32_t(prime));
     const auto carry = vcombine_u32(vshrn_n_u64(vmull_n_u32(vget_low_u32(lo), uint32_t(prime)), 32),
                                     vshrn_n_u64(vmull_n_u32(vget_high_u32(lo), uint32_t(prime)), 32));
-    vst1q_u32(hashes + i, vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(cross, carry)))));
+    const auto high = vaddq_u32(cross, carry);
+    const auto mixed = vmulq_n_u32(veorq_u32(high, vshrq_n_u32(high, 15)), 0x85ebca6bU);
+    vst1q_u32(hashes + i, veorq_u32(mixed, vshrq_n_u32(mixed, 16)));
   }
 #endif
   for (; i < count; ++i) hashes[i] = HashNumericGroupKey(values[i], true);

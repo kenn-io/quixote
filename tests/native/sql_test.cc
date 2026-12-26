@@ -481,6 +481,25 @@ void ExpressionsAndTypedNullTests() {
   ExpectThrows([&] { (void)s.Sql("SELECT a FROM col_t"); }, ErrorCode::Invalid, "ambiguous");
 }
 
+// Maps of vectors that stand beside each other, of two lists, and as the arms of a CASE.
+void MapLiteralTests() {
+  Session s(MakeTestRuntime({2, 1, 64 << 20}), 48 << 20);
+  const auto rows = [&](const std::string& sql) { return s.Sql(sql).Collect().num_rows(); };
+  const std::string t = " FROM range(300) t(r)";
+  CHECK(rows("SELECT 1 FROM (SELECT r, MAP {'a': r, 'b' || r: NULL, 'c': 7} AS m" + t +
+             ") q WHERE m['a'] = r AND m['b' || r] IS NULL AND m['c'] = 7 AND cardinality(m) = 3") == 300);
+  CHECK(rows("SELECT 1 FROM (SELECT r, MAP([r, r + 1, -1], ['x', NULL, 'long enough for the heap ' || r]) AS m" + t +
+             " WHERE r % 3 = 1) q WHERE m[r] = 'x' AND m[r + 1] IS NULL AND m[-1] LIKE '%' || r") == 100);
+  CHECK(rows("SELECT 1 FROM (SELECT r, CASE WHEN r % 2 = 0 THEN MAP {r: 'even'} ELSE MAP {} END AS m" + t + ") q WHERE map_keys(m) = [r]") == 150);
+  CHECK(rows("SELECT 1" + t + " WHERE MAP {1: 'one', 299: 'last'}[r] IS NOT NULL") == 2);
+  // Many keys are sorted to find equal ones.
+  std::string keys = "[r";
+  for (int i = 1; i < 40; ++i) keys += ", r + " + std::to_string(i * 7 % 40);
+  CHECK(rows("SELECT 1 FROM (SELECT r, MAP(" + keys + "], " + keys + "]) AS m" + t + ") q WHERE m[r + 39] = r + 39") == 300);
+  ExpectThrows([&] { rows("SELECT MAP(" + keys + ", r], " + keys + ", 0]) AS m" + t); }, ErrorCode::Invalid, "the keys of a map must be different");
+  ExpectThrows([&] { rows("SELECT MAP {CASE WHEN r <> 7 THEN r END: 1} AS m" + t); }, ErrorCode::Invalid, "a key of a map cannot be NULL");
+}
+
 void DecorrelationEdgeCaseTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   Session s(rt, 4 << 20);
@@ -781,6 +800,11 @@ void SeriesTests() {
   CHECK(rows("SELECT 1 FROM (SELECT count(*) AS c, count(DISTINCT CAST(d AS DATE)) AS k, min(d) AS a, max(d) AS b FROM "
              "generate_series(DATE '0001-01-31', DATE '29999-12-31', INTERVAL 1 MONTH) t(d)) q WHERE c = 359988 AND k = c "
              "AND a = DATE '0001-01-31' AND b = DATE '29999-12-28'") == 1);
+  // As lists: of a column with nulls, beside others, after a filter, and in steps of months.
+  CHECK(rows("SELECT 1 FROM (SELECT count(x) AS c, sum(x) AS s FROM (SELECT unnest(range(CASE WHEN r % 5 > 0 THEN r END)) AS x "
+             "FROM range(200) t(r) WHERE r % 3 = 1)) q WHERE c = 5400 AND s = 359586") == 1);
+  CHECK(rows("SELECT 1 FROM (SELECT r, [generate_series(r, -r, -2), range(3)] AS l FROM range(100) t(r)) q "
+             "WHERE len(l[1]) = r + 1 AND l[1][-1] = -r AND l[2] = [0, 1, 2]") == 100);
 
   // 160 MB of numbers pass through 8 MiB, because no more than a batch per thread exists.
   Session small(MakeTestRuntime({4, 1, 16 << 20}), 8 << 20);
@@ -2397,7 +2421,8 @@ void EstimatesAskForTheColumnsTheyUseTests() {
   // One table under two names, each compared by another column.
   check("WITH c AS (SELECT * FROM a WHERE d < 5) SELECT x.v FROM c x JOIN c y ON x.k = y.j JOIN b ON y.k = b.w",
         {"k", "j", "d"}, {"w"});
-  check("SELECT q.v FROM (SELECT k, v FROM a UNION ALL SELECT j, w FROM a) q JOIN b ON q.k = b.k", {}, {"k"});
+  // Each side of a UNION ALL has its own name for the key.
+  check("SELECT q.v FROM (SELECT k, v FROM a UNION ALL SELECT j, w FROM a) q JOIN b ON q.k = b.k", {"k", "j"}, {"k"});
   CHECK(wrong == 0);
 }
 
@@ -3462,6 +3487,7 @@ int main() {
   ParserAndDepthTests();
   GroupingLimitTests();
   ExpressionsAndTypedNullTests();
+  MapLiteralTests();
   DecorrelationEdgeCaseTests();
   JoinsPushdownAndCteTests();
   SeriesTests();

@@ -84,12 +84,48 @@ struct RadixGroupLayout {
 // query runs.
 std::atomic<size_t>& PartitionedGroupingActivationGroups();
 
+// Counts the groups that all contexts of a grouping have met so far, while each
+// still has a table of its own. If there are many, the partitions can start long
+// before one context holds kActivateGroups of them.
+//
+// One context alone cannot tell. If the keys come in turn, such as one row for each
+// of 40,000 devices every minute, its first rows look as if no key ever repeats. The
+// contexts together have read many times as many rows, and find the same keys.
+//
+// Of one in kSampled hashes, each group sets a bit. The share of bits that no group has
+// set tells how many groups there are, to about 1 percent near kActivateGroups.
+class GroupCensus {
+ public:
+  // Fewer rows for each context do not repay the partitions, which take memory and
+  // time to set up.
+  static constexpr uint64_t kFewestContextRows = 81920;
+
+  explicit GroupCensus(std::pmr::memory_resource* resource) : bits_(kWords, resource) {}
+
+  // Adds the groups that the context has started since its last call. It grouped
+  // `rows` rows since then, and read context.read_rows before the filter.
+  void Add(GroupContext& context, uint64_t rows);
+  // Whether the contexts have met more than `limit` groups, by more than the count can
+  // be wrong, and `contexts` contexts will group enough of the `input_rows` rows if the
+  // filter goes on as it began. It does not guess from the first rows how many groups
+  // will come: that depends on their order.
+  bool ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const;
+  // Whether the rows are so many that the count will hardly change the answer. It
+  // costs each batch a few microseconds, so it ends then.
+  bool Done(size_t limit) const { return rows_.load(std::memory_order_relaxed) >= 8 * uint64_t{limit}; }
+
+ private:
+  static constexpr size_t kSampled = 8, kWords = 256, kBits = 64 * kWords;
+  std::pmr::vector<std::atomic<uint64_t>> bits_;
+  std::atomic<uint64_t> rows_{0}, read_rows_{0};
+};
+
 // High-cardinality hash-partitioned grouping state.
 //
 // Contexts start in ordinary local GroupStates; once any context exceeds
 // kActivateGroups (131,072, or kTightActivateGroups = 16,384 under tight
-// budgets) without hitting a dense/ordered fast path, Pipeline activates
-// RadixGroupState. Each context flushes its initial local groups once,
+// budgets) without hitting a dense/ordered fast path, or a GroupCensus finds
+// more groups than that in all contexts, Pipeline activates RadixGroupState. Each context flushes its initial local groups once,
 // then scatters incoming rows into P hash-disjoint partitions using compact
 // fixed-stride staged chunks. A row whose key is still in the context's chunks
 // joins the row that is there. Partitions drain incrementally via non-blocking try_claim into
@@ -121,8 +157,10 @@ class RadixGroupState {
   // Where a context looks for the staged row of a key. They fill half of the
   // first-level cache.
   static constexpr size_t kRecentSlots = 4096;
-  static constexpr size_t kDrainThresholdRows = 4096;
-  static constexpr size_t kMaxQueuedRows = 65536;
+  // What a partition collects before a context groups it in one pass: at least so many rows, and then so many bytes if
+  // the memory allows it. See EnoughForAPass.
+  static constexpr size_t kFewestPassRows = 4096, kPassBytes = 768 << 10;
+  static constexpr size_t kMaxQueuedRows = 131072;
   // Each worker keeps a chunk per partition. Oversized rows travel alone.
   static constexpr size_t kChunkTextBytes = 32 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
@@ -148,7 +186,7 @@ class RadixGroupState {
   // `targets_resource` allocates the vector that targets() returns, and only
   // that: the pipeline swaps it with its own vector of groups, which standard
   // containers allow only between equal resources. The tables in it, and all
-  // else, use `table_resource`.
+  // else, use `table_resource`. A new group takes at most about `group_bytes`.
   RadixGroupState(std::pmr::memory_resource* table_resource,
                   std::pmr::memory_resource* targets_resource,
                   std::shared_ptr<QueryBudget> budget,
@@ -156,7 +194,8 @@ class RadixGroupState {
                   size_t contexts,
                   size_t partitions,
                   size_t chunk_rows,
-                  size_t max_queued_bytes);
+                  size_t max_queued_bytes,
+                  size_t group_bytes = 128);
   ~RadixGroupState() = default;
 
   RadixGroupState(const RadixGroupState&) = delete;
@@ -350,6 +389,7 @@ class RadixGroupState {
     std::pmr::vector<Batch> partial_batches;
     std::pmr::vector<StagedChunk> free_chunks;
     std::atomic<size_t> queued_rows{0};
+    size_t waiting_bytes = 0;  // DataBytes of the queue while input arrives. Guarded by mu.
     // The rows queued since the last pass over this partition began, without
     // those that were deferred. Guarded by mu.
     size_t arrived_rows = 0;
@@ -379,6 +419,9 @@ class RadixGroupState {
   };
 
   uint64_t FreeBytes() const;
+  bool EnoughForAPass(size_t rows, size_t bytes) const;
+  // The rows of a chunk with their text, without the room that is left in it.
+  size_t DataBytes(const StagedChunk& chunk) const { return chunk.count * layout_.row_stride + chunk.text.size(); }
   void FlushChunkToPartition(WorkerState& w, size_t p);
   // Adds the tile row `src` to row `place` of a chunk if that has the same key
   // and the same columns are null.
@@ -420,6 +463,8 @@ class RadixGroupState {
   size_t chunk_rows_;
   size_t max_queued_bytes_;
   size_t max_queued_rows_;
+  size_t group_bytes_;
+  size_t pass_bytes_;
   size_t max_recycled_chunks_;
   std::atomic<size_t> queued_bytes_{0};  // of the staged rows in the queues
   std::atomic<size_t> partial_bytes_{0};

@@ -45,13 +45,14 @@ nulls included, into a list. Without `order_by` the values can come in any
 order, and it can change between runs. Rows that tie come in any order too.
 
 `first(order_by=...)` returns the value in the first row of a group, which can
-be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
+be null. Without `order_by` it is any row. `last(order_by=...)` takes the last row
+and needs the order. As in a sort, a null key comes last, so it wins unless you use
+`SortKey("ts", nulls_first=True)`. `arg_max(by)` and `arg_min(by)` return
 the value in the row where `by` is greatest or least, leaving out rows where
 either is null.
 
 Where rows tie, these take the one that stands first in the source: files in
-their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
-stands last. So the closing price of a bar is the same in every run, also if
+their order, and rows in theirs. `last` takes the one that stands last. So the closing price of a bar is the same in every run, also if
 several trades have its last time. `first()` in descending order gives the first
 of those trades, and not the last one. This holds for a scan, a table or a stream,
 with or without filters, computed columns and a limit. The rows that `unnest` makes
@@ -250,6 +251,14 @@ on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
 unrepresentable start raises an overflow error.
+
+`ts.time_bucket(timedelta(minutes=15))` returns the start of the bucket that a date or
+timestamp lies in. The width can also be a pair such as `(3, "month")`, with the units of
+`date_add_interval`. As in SQL and DuckDB, buckets of months count from January 2000 and all
+others from Monday, 3 January 2000, in UTC. A day is always 24 hours. The result has the
+type of the input. Only if a column of whole seconds or milliseconds cannot hold the starts, as with
+a width of 1.5 seconds, they come in microseconds. On a date, a width that divides a day gives the date.
+
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.
@@ -346,13 +355,15 @@ inserts at character boundaries. Global replacement skips an empty match at the 
 of the previous match. Extraction and replacement preserve Utf8 or LargeUtf8.
 
 Patterns support `.`, `^`, `$`, bracket classes, ASCII `\d`, `\w`, `\s` and their
-uppercase complements, groups, alternation and greedy or lazy repetition. `.` matches
-one Unicode code point except newline. Use `(?s)` to include newlines, `(?m)` for
-line anchors, and `(?i)` for Unicode simple case folding. Scope flags with `(?i:...)`.
+uppercase complements, groups, alternation and greedy or lazy repetition. `\b` matches
+where a word of ASCII letters, digits and `_` begins or ends, so `é` is not part of a
+word. `.` matches one Unicode code point except newline. Use `(?s)` to include
+newlines, `(?m)` for line anchors, and `(?i)` for Unicode simple case folding. Scope
+flags with `(?i:...)`.
 The binder rejects lookarounds, pattern backreferences, repeat counts above 1,000
 and patterns exceeding its size or nesting limits.
 
-These forms, which DuckDB accepts, also raise an error: `\b`, `\B`, `\A`, `\z`, `\C`,
+These forms, which DuckDB accepts, also raise an error: `\B`, `\A`, `\z`, `\C`,
 Unicode classes such as `\pL`, `\x` and octal escapes, `\Q...\E`, classes such as
 `[[:alpha:]]`, named groups, the flag `U`, flags that are turned off as in `(?-i)`,
 and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
@@ -428,6 +439,10 @@ only a floating-point key takes a float. Dates, timestamps and times take a `tim
 order key is at a distance only from other null keys. An empty frame counts
 zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
 `"ties"` to leave out the current row, its peers and itself, or only its peers.
+`"following"` leaves out every row after the current one, and `"preceding"` the
+current row and every one before it. So `range_between(-10, 0, exclude="following")`
+does not take later rows with the same key. Peers stand in input order. SQL has no
+words for these two.
 
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs
@@ -587,6 +602,33 @@ types: a sum of integers is a decimal, and null without rows. A count is then ze
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
+### Missing rows of a series
+
+`bars.fill_gaps("minute", by="sym", every=timedelta(minutes=1), carry="close", zero="volume")`
+adds a row for each minute that is missing between two bars of a symbol. It adds none
+before the first or after the last bar. All rows of the input stay as they are, with
+their nulls.
+
+An added row has the keys and its own time. For the other columns, say what it gets:
+
+- `carry`: the last value of the series that is not null.
+  `within=timedelta(minutes=5)` carries no value for longer than that.
+- `zero`: 0. The column must hold numbers.
+- Any column that you do not name is null.
+
+The times of a series must lie whole steps apart. A time in between is an error that
+names the series, so round times first, as with `date_trunc`. Several rows can have the same
+time. All of them stay, and the last one in the order of the input is carried on. Rows without
+a time stay too and count for nothing. Null in a key is a series of its own.
+
+A step is a fixed length of time: one day is always 24 hours, also in a time zone with
+daylight saving time. For local days, fill a column of dates. Months are not supported.
+The time can be a timestamp, date, time of day or integer, and for an integer the step
+is an integer. As after a window, sort the result if its order matters.
+
+The input is sorted and can [spill to disk](#disk-spilling) like that of a window. The rows that
+are added take no memory of their own until something keeps them.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans
@@ -697,6 +739,6 @@ release all exported objects.
 
 ## Disk spilling
 
-Sorts, hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

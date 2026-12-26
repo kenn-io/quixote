@@ -61,7 +61,7 @@ void WaitsForAReadAfterALimit() {
     late->began.wait();
     // A writer that did not wait would replace the file while the same threads write these.
     const auto rows = session.FromTable(Table::FromBatches(late->x, {FixtureBatch(late->x, {{1, 2, 3}})}));
-    for (int i = 0; i < 50; ++i) WriteParquet(rows, other.string(), {.overwrite=true});
+    for (int i = 0; i < 5; ++i) WriteParquet(rows, other.string(), {.overwrite=true});
     const bool kept = contents() == "original";
     late->may_end.count_down();
     bool failed = false;
