@@ -1013,6 +1013,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Literal:
     case Op::TypedNull:
       return true;
+    case Op::ListPack:
+    case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
     case Op::Multiply:
@@ -1157,6 +1159,11 @@ BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   if (node.op == detail::Op::Literal || node.op == detail::Op::TypedNull || !IsFoldableScalar(node)) return val;
   if (auto folded = TryFoldConstant(st.session, val.expr, val.type)) val.expr = std::move(*folded);
   return val;
+}
+
+std::optional<Expr> FoldNestedVal(PlannerState& st, const BoundVal& val) {
+  if ((st.inferred_params && st.params.empty() && val.has_param) || !IsFoldableScalar(detail::ExprAccess::Get(val.expr))) return std::nullopt;
+  return TryFoldNested(st.session, val.expr, val.type);
 }
 
 bool IsSqlIntegerLiteral(const ExprAst* ast) {
@@ -2627,7 +2634,8 @@ WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::
 }
 
 namespace {
-BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type) {
+BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type, Position pos = {}) {
+  RequireReadable(c, pos);
   if (c.untyped_null && st.inferred_params && st.params.empty()) {
     ++st.param_refs_seen;
     if (expected_type) {
@@ -2745,7 +2753,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Column: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       if (!ast.physical.empty()) {
         for (const auto& c : cols) {
-          if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type);
+          if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type, ast.pos);
         }
         Fail(ast.pos, "internal error: missing physical column " + ast.physical, ErrorCode::Internal);
       }
@@ -2772,6 +2780,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // Fallback: struct_col.field when qualifier matches an unqualified struct column.
         if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true)) {
           if (sc->type.id() == TypeId::kStruct) {
+            RequireReadable(*sc, ast.pos);
             const auto target_f = detail::FoldAscii(ast.text);
             for (const auto& f : sc->type.fields()) {
               if (detail::FoldAscii(f.name) == target_f) {
@@ -2790,12 +2799,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);
       }
-      return BindColumnRef(st, *c, expected_type);
+      return BindColumnRef(st, *c, expected_type, ast.pos);
     }();
 
     case ExprKind::Outer:
       for (const auto& c : cols) {
-        if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type);
+        if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type, ast.pos);
       }
       Fail(ast.pos, "internal error: missing outer column " + ast.text, ErrorCode::Internal);
 

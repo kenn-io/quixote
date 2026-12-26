@@ -618,12 +618,12 @@ namespace {
 thread_local ReleaseScope* release_scope = nullptr;
 }
 
-ReleaseScope::ReleaseScope() noexcept : outer_(std::exchange(release_scope, this)) {}
+ReleaseScope::ReleaseScope(std::vector<std::shared_ptr<void>>& kept) noexcept : outer_(std::exchange(release_scope, this)), kept_(kept) {}
 // The memory goes after this. So what a release function itself lets go of is not kept here any more.
 ReleaseScope::~ReleaseScope() { release_scope = outer_; }
 void ReleaseScope::Keep(std::shared_ptr<void>& owner) noexcept {
   if (!release_scope) return;
-  try { release_scope->owners_.push_back(std::move(owner)); }
+  try { release_scope->kept_.push_back(std::move(owner)); }
   catch (const std::bad_alloc&) {}  // Then it goes at once.
 }
 
