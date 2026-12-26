@@ -1495,7 +1495,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
                                      std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                     groups_.size(), input_rows_ / groups_.size())) {
+                                     groups_.size(), input_rows_ / groups_.size(),
+                                     input_rows_known_ && !input_->estimated_rows)) {  // a host only guesses
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {

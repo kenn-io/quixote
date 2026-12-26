@@ -1012,6 +1012,46 @@ void DenseCountPartials() {
         (Rows{{0, 2}, {1, 65538}, {65535, 4}, {65536, 4}, {65537, 2}, {120000, 2}}));
 }
 
+// A context clears its arrays and looks through them in the end. The rows that it gets must pay for that, also if every
+// one of them is a group.
+void DenseCountsNeedEnoughRows() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  for (const bool count : {true, false}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 30);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    const auto add = [&](GroupState& groups, int64_t from, size_t rows, uint64_t input_rows, bool known, size_t contexts) {
+      std::vector<Cell> keys{0};
+      for (size_t i = 1; i + 1 < rows; ++i) keys.push_back(from + static_cast<int64_t>(i) * 100);
+      keys.push_back(1'280'000);
+      const auto batch = FixtureBatch(schema, {keys});
+      auto column = Columns(batch)[0];
+      column.validity = {};
+      if (groups.AccumulateDense({&column, 1}, 0, rows, {}, 512 << 20, contexts, input_rows, known)) return true;
+      AccumulateGroups(scratch, plan, {&column, 1}, 0, rows, {}, groups);
+      return false;
+    };
+    const auto arrays = [&](uint64_t input_rows, bool known, size_t contexts) {
+      GroupState groups(&resource, plan, &resource);
+      return add(groups, 0, 300, input_rows, known, contexts);
+    };
+    // One row for 128 keys of the range, and for 64 if there are counters. A quarter is enough with 32 contexts.
+    const uint64_t enough = 1'280'000 / (count ? 64 : 128);
+    CHECK(arrays(enough, true, 1) && !arrays(enough - 300, true, 1));
+    CHECK(arrays(enough, true, 8) && !arrays(enough - 300, true, 8));
+    CHECK(arrays(enough / 4, true, 32) && !arrays(enough / 4 - 300, true, 32));
+    // A guess does not refuse them.
+    CHECK(arrays(3000, false, 1) && !arrays(3000, true, 1));
+    // The guess of a planner can be too low. So many groups show it.
+    GroupState groups(&resource, plan, &resource);
+    int64_t from = 0;
+    while (groups.size() <= enough) CHECK(!add(groups, from++, 300, 1, true, 1));
+    CHECK(add(groups, 0, 300, 1, true, 1) && groups.DistinctWords());
+  }
+}
+
 // A batch with few rows can have too few groups for its range. They move into arrays with the next large batch.
 void DenseCountsAfterASmallBatch() {
   using namespace quixote::detail;
@@ -4819,6 +4859,7 @@ int main(int argc, char** argv) {
     DenseCountPartials();
     DenseCountsAfterASmallBatch();
     DenseCountsNeedEnoughGroups();
+    DenseCountsNeedEnoughRows();
     DenseCountsNeverTakeANullKey();
     DenseCountsNeverTakeALargeCount();
     DenseCountsTakeAHashTable();
