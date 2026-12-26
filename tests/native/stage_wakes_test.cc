@@ -138,10 +138,14 @@ void LongTextsWaitForRoom() {
     const auto& data = QueryAccess::Data(sql);
     const auto output = std::make_shared<OutputState>();
     auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit, {}, true).invoke;
+    const auto ended = [&] {
+      std::lock_guard lock(output->mutex);
+      return output->table.has_value();
+    };
     const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-      if (output->table) return InvokeResult::Finished;
+      if (ended()) return InvokeResult::Finished;
       const auto result = in_order(state, index, [&] { return invoke(state, index); });
-      if (!output->table) return result;
+      if (!ended()) return result;
       state.Wake();  // Usually whoever takes the result ends the query.
       return InvokeResult::Finished;
     }, kLimit, [output] { output->Fail(); }, 2);
