@@ -383,7 +383,7 @@ PLACES = {
             "x = count(u as o where o.id < {x})", "x = decayed_mean(history of {x}, span: 3)", "x = first(last 2 s of {x})", "x = median({x} within k)"],
     "where": ["where {x} > 1", "where b and {x} > 1", "where b\n  where {x} > 1", "where {x} > 1 and b", "where {x} > 1\n  where b", "where w and {x} > 1", "where b or {x} > 1", "where w or {x} > 1", "where exists(u as o where o.id == {x})",
               "where b and exists(u as o where o.id < {x})"],
-    "other": ["x = count(e as o where o.k == k and {x} > 1)", "x = count(e as o where {x} > 1 and o.k == k)", "x = count(e as o where o.w and {x} > 1)", "x = first(e as o where o.b and {x} > 1).i", 
+    "other": ["x = count(e as o where o.k == k and {x} > 1)", "x = count(e as o where {x} > 1 and o.k == k)", "x = count(e as o where o.w and {x} > 1)", "x = first(e as o where o.b and {x} > 1).i",
               "let r = e of k as o through s\n  x = sum(r.j where {x} > 1)", "let r = e of k as o before s last 2 rows\n  x = max({x})", "let r = e as o where o.k == k\n  x = max({x})",
               "let r = e as o where o.k == k\n  x = max({x} where r.b)", "let r = e of k as o from s - 1 s through s\n  x = max({x})", "x = single(e as o where o.j == i).i", "x = single(e as o where o.j == i and o.b).i if b else 0",
               "x = 1 if exists(e as o where o.k != k and {x} > 1) else 0", "x = 1 if b and not exists(e as o where {x} > 1) else 0"],
