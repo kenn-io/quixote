@@ -54,6 +54,8 @@ class Explorer {
     std::function<void()> look;                  // After every step. It throws if something is wrong.
     std::function<uint64_t()> state;             // What the test itself remembers, and what the mutexes protect.
     std::function<void()> finish;                // Runs alone when all threads are done.
+    // Only orders in which a thread that could go on has to stop at most so many times. Most faults need one or two.
+    size_t most_stops = SIZE_MAX;
   };
 
   // Returns how many different states there were.
@@ -173,7 +175,8 @@ class Explorer {
 
   void Once() {
     ++orders;
-    depth_ = 0;
+    depth_ = stops_ = 0;
+    last_ = kNone;
     memory_ = 0;
     error_.clear();
     case_->prepare();
@@ -211,16 +214,23 @@ class Explorer {
       if (left) error_ = "the threads wait for each other";
       return kNone;
     }
-    const auto first = static_cast<uint32_t>(__builtin_ctz(can));
-    if (!(can & (can - 1))) return first;
-    if (again) return path_[depth_++].taken;
-    uint64_t state = Mix(memory_, case_->state());
-    for (const auto& thread : threads_)
-      state = Mix(state, Mix(Knows(thread), thread.waits + 2 * thread.nothing_new + 4 * thread.done + 8 * thread.gone));
-    if (!known_.insert(state).second) return kKnown;
-    path_.push_back({can & ~(1u << first), first});
-    ++depth_;
-    return first;
+    const bool could = last_ != kNone && (can >> last_ & 1);
+    if (could && stops_ == case_->most_stops) can = 1u << last_;
+    auto next = static_cast<uint32_t>(__builtin_ctz(can));
+    if (can & (can - 1)) {
+      if (again) next = path_[depth_].taken;
+      else {
+        uint64_t state = Mix(memory_, case_->state());
+        for (const auto& thread : threads_)
+          state = Mix(state, Mix(Knows(thread), thread.waits + 2 * thread.nothing_new + 4 * thread.done + 8 * thread.gone));
+        if (case_->most_stops != SIZE_MAX) state = Mix(state, Mix(last_, stops_));
+        if (!known_.insert(state).second) return kKnown;
+        path_.push_back({can & ~(1u << next), next});
+      }
+      ++depth_;
+    }
+    if (could && next != last_) ++stops_;
+    return last_ = next;
   }
 
   bool NextOrder() {
@@ -236,7 +246,7 @@ class Explorer {
   std::vector<Thread> threads_;
   ucontext_t context_;
   jmp_buf main_;
-  size_t current_ = kNone, depth_ = 0;
+  size_t current_ = kNone, last_ = kNone, depth_ = 0, stops_ = 0;
   uint64_t memory_ = 0;  // Of all changes since the start.
   std::string error_;
   std::vector<Choice> path_;

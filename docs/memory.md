@@ -85,6 +85,10 @@ safeguard is taken out, the case fails. In three rows there is none to take out:
 the first look of a claim, what is in use before an announcement, and `stats`.
 The cases that begin with 3 take minutes and only run if they are named.
 
+`combinations` is for what nobody has thought of: it runs any three of ten actions
+at the same time, in every order in which a thread is interrupted at most once.
+`memory_orders_test combinations 2` allows two interruptions and takes a minute.
+
 | Read | Can change meanwhile | Why the decision is right | Case |
 | --- | --- | --- | --- |
 | What is left and the grant, in `Used` and in a release | The grant shrinks | `grant_changes_` is odd meanwhile and another number afterwards. Then they are read again. | release, shrink |
@@ -102,6 +106,7 @@ The cases that begin with 3 take minutes and only run if they are named.
 | Kept pages, when a block is freed | Other threads make room | The pages count as kept before the bytes are taken off, and room is made after both. | claim, release of another query, with kept pages; releases with much held |
 | Whether the query is open, in a claim | `Close` | The claim looks again after the subtraction. `Close` closes first and then looks at what is in use. | close, claim |
 | Whether a closed query uses nothing any more | The last release | As above. | close, release; close, small release |
+| The same | A claim that succeeded just before `Close` | The announcement looks first whether the query is closed, and then at what is in use. The claim took its bytes before it looked, so they are in it. | combinations |
 | `BudgetResource`: `closing_` and what is under way | `Export` | Each marks itself before it looks at the other. | resource: export, free; resource: export, allocate |
 | The queries one after the other, in `stats` | Claims | Each number was right when it was read, so with claims under way the sum is one that could have been. Memory that becomes held can count twice, but is never missing. | stats, claim; stats, export |
 | Any of these, in a forked child | The thread that would end the wait does not exist | `WaitForOthers` ends each wait, and `Announce` does nothing. | fork, claim |

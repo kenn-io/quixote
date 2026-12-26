@@ -169,6 +169,7 @@ struct World {
     try {
       if (const auto working = states[q]->Reserve(bytes, true)) {
         ledger->MakeRoom(*working);
+        ledger->pages->taken += bytes;
         NowUsed(q, bytes);
       } else ++refused;
     } catch (const EngineError&) { ++refused; }  // The query is closed.
@@ -180,16 +181,19 @@ struct World {
   // `to_held` bytes of it are held from now on.
   void NoLonger(int q, uint64_t bytes, uint64_t to_held = 0) {
     used[q] -= bytes, held += to_held;
-    least[q] = std::min(least[q], used[q]);
-    least_with_held = std::min(least_with_held, used[0] + used[1] + held);
+    NoteLeast();
+  }
+  void NoteLeast() {
+    for (auto& x : least) x = {std::min(x.working, used[0] + used[1]), std::min(x.with_held, used[0] + used[1] + held)};
   }
   void Give(Block block) {
-    if (block.held) held -= block.bytes, least_with_held = std::min(least_with_held, used[0] + used[1] + held);
+    if (block.held) held -= block.bytes, NoteLeast();
     else NoLonger(block.query, block.bytes);
     delete block.memory;
   }
   void Release(int q, uint64_t bytes) {
     NoLonger(q, bytes);
+    ledger->pages->taken -= bytes;
     states[q]->ReleaseWorking(bytes);
   }
   void Export(Block& block) {
@@ -199,12 +203,11 @@ struct World {
   }
   void Shrink(int q, uint64_t left) { budgets[q]->RestrictRemaining(left); }
   // The numbers of the runtime say at least what was in use all the time while they were read.
-  void Stats() {
-    for (int q = 0; q < 2; ++q) least[q] = used[q];
-    least_with_held = used[0] + used[1] + held;
+  void Stats(int thread) {
+    auto& mine = least[thread] = {used[0] + used[1], used[0] + used[1] + held};
     const auto stats = ledger->stats();
-    CHECK(stats.working_live_bytes + stats.held_bytes >= least_with_held);
-    CHECK(stats.working_live_bytes >= least[0] + least[1] && stats.peak_working_bytes >= stats.working_live_bytes);
+    CHECK(stats.working_live_bytes >= mine.working && stats.working_live_bytes + stats.held_bytes >= mine.with_held);
+    CHECK(stats.peak_working_bytes >= stats.working_live_bytes);
   }
   // From here on only this thread exists.
   void Fork() {
@@ -231,9 +234,10 @@ struct World {
   }
   uint64_t State() const {
     uint64_t state = refused;
-    for (const auto x : {used[0], used[1], least[0], least[1], peak, held, least_with_held, ledger->pages->stored,
+    for (const auto x : {used[0], used[1], peak, held, ledger->pages->stored,
                          ledger->pages->taken, uint64_t(allocated), uint64_t(exported), uint64_t(forked),
                          ledger->counters.active_reserved_bytes, ledger->counters.peak_held_bytes}) state = orders::Mix(state, x);
+    for (const auto& x : least) state = orders::Mix(orders::Mix(state, x.working), x.with_held);
     return state;
   }
   // When all threads are done, the numbers are exact again, and what is announced is not much more than what is used.
@@ -260,8 +264,9 @@ struct World {
   std::shared_ptr<MemoryLedger> ledger;
   std::unique_ptr<QueryBudget> budgets[2];
   BudgetState* states[2];
-  uint64_t used[2] = {}, least[2] = {}, peak = 0;  // What claims have got, once they have returned.
-  uint64_t held = 0, least_with_held = 0;  // By the application, which has no limit.
+  uint64_t used[2] = {}, peak = 0;  // What claims have got, once they have returned.
+  uint64_t held = 0;                // By the application, which has no limit.
+  struct Least { uint64_t working, with_held; } least[3] = {};  // Since a thread has called Stats.
   bool much_held = false;
   std::unique_ptr<BudgetResource> resource;
   bool allocated = false, exported = false;  // The resource.
@@ -276,10 +281,12 @@ struct Options {
   uint64_t limit = 1024 * M;
   std::array<uint64_t, 2> grants{512 * M, 512 * M};
   int may_fail = 0;  // How many claims can be refused. The others always fit.
+  size_t most_stops = SIZE_MAX;
+  bool quiet = false;
 };
 
 // `start` runs before the threads. Blocks that it takes are for the threads to give back.
-void AllOrders(const char* name, const Options& options, const std::function<void(World&)>& start, const std::vector<Thread>& threads) {
+size_t AllOrders(const char* name, const Options& options, const std::function<void(World&)>& start, const std::vector<Thread>& threads) {
   std::unique_ptr<World> world;
   orders::Explorer::Case c;
   c.prepare = [&] {
@@ -295,12 +302,59 @@ void AllOrders(const char* name, const Options& options, const std::function<voi
   c.look = [&] { world->Look(); };
   c.state = [&] { return world->State(); };
   c.finish = [&] { world->Finish(options.may_fail); };
+  c.most_stops = options.most_stops;
   const auto begin = std::chrono::steady_clock::now();
   auto& e = orders::Explorer::Get();
   size_t states;
   try { states = e.Run(c); }
   catch (const std::exception& error) { throw std::runtime_error(std::string(name) + ": " + error.what()); }
-  std::cout << name << ": " << states << " states, " << e.orders << " orders, " << e.steps << " steps, "
+  if (!options.quiet) std::cout << name << ": " << states << " states, " << e.orders << " orders, " << e.steps << " steps, "
+            << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count() << " ms" << std::endl;
+  return states;
+}
+
+// Every combination of three of these at the same time, with few stops: nobody has to think of the case that fails.
+void AllCombinations(size_t most_stops) {
+  constexpr uint64_t kGrant = 64 * M;
+  // `block` is what the thread has at the beginning. If nobody has one, or it goes, the query uses nothing.
+  struct Action { const char* name; uint64_t block, claims; std::function<void(World&, int)> run; };
+  const std::vector<Action> actions{
+      {"free", 9 * M, 0, [](World& w, int t) { w.Give(w.blocks[t]); }},
+      {"export", 9 * M, 0, [](World& w, int t) { Block block = w.blocks[t]; w.Export(block); w.Give(block); }},
+      {"free most, claim again", 9 * M, 8 * M, [](World& w, int) { w.Release(0, 8 * M); w.Claim(0, 8 * M); }},
+      {"small claim", 0, 1000, [](World& w, int) { w.Claim(0, 1000); }},
+      {"claim", 0, 20 * M, [](World& w, int) { w.Claim(0, 20 * M); }},
+      {"claim of another query", 0, 0, [](World& w, int) { w.Claim(1, 20 * M); }},
+      {"shrink", 0, 0, [](World& w, int) { w.Shrink(0, 2 * M); }},
+      {"close", 0, 0, [](World& w, int) { w.budgets[0]->Close(); }},
+      {"stats", 0, 0, [](World& w, int t) { w.Stats(t); }},
+      {"fork", 9 * M, 0, [](World& w, int t) { w.Fork(); w.Child(w.blocks[t]); }}};
+  const auto begin = std::chrono::steady_clock::now();
+  size_t combinations = 0, states = 0;
+  for (const auto& a : actions) for (const auto& b : actions) for (const auto& c : actions) {
+    if (&a > &b || &b > &c) continue;
+    const std::array<const Action*, 3> all{&a, &b, &c};
+    std::string name;
+    uint64_t claims = 0;
+    bool can_fail = false;
+    std::vector<Thread> threads;
+    for (int t = 0; t < 3; ++t) {
+      const auto& action = *all[t];
+      name += (t ? " | " : "") + std::string(action.name);
+      claims += action.block + action.claims;
+      can_fail |= std::string_view(action.name) == "shrink" || std::string_view(action.name) == "close";
+      threads.push_back([&action, t](World& w) { action.run(w, t); });
+    }
+    can_fail |= claims > kGrant;
+    const auto start = [&](World& w) {
+      const auto a = w.Take(0, 50 * M), b = w.Take(1, 50 * M);
+      w.Give(a), w.Give(b);
+      for (const auto* action : all) w.blocks.push_back(action->block ? w.Take(0, action->block) : Block{});
+    };
+    ++combinations;
+    states += AllOrders(name.c_str(), {.limit = 2 * kGrant, .grants = {kGrant, kGrant}, .may_fail = can_fail ? 3 : 0, .most_stops = most_stops, .quiet = true}, start, threads);
+  }
+  std::cout << combinations << " combinations of three with " << most_stops << " stops at most: " << states << " states, "
             << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count() << " ms" << std::endl;
 }
 }  // namespace
@@ -407,13 +461,13 @@ int main(int argc, char** argv) {
          }, {[](W& w) { try { (void)w.resource->allocate(9 * M, 64); w.allocated = true; } catch (const EngineError&) {} },
              [](W& w) { w.NoLonger(0, 4 * M); try { w.resource->Export(); w.exported = true; } catch (const EngineError&) {} }}); }},
       {"stats, claim", [&](auto name) {
-         AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(); }, [](W& w) { w.Take(0, 20 * M); }}); }},
+         AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(0); }, [](W& w) { w.Take(0, 20 * M); }}); }},
       {"stats, release", [&](auto name) {
-         AllOrders(name, tight, taken({{0, 9 * M}, {1, 3 * M}}), {[](W& w) { w.Stats(); }, [&](W& w) { w.Give(w.blocks[0]); }}); }},
+         AllOrders(name, tight, taken({{0, 9 * M}, {1, 3 * M}}), {[](W& w) { w.Stats(0); }, [&](W& w) { w.Give(w.blocks[0]); }}); }},
       {"stats, export", [&](auto name) {
-         AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(); }, [](W& w) { Block block = w.blocks[0]; w.Export(block); }}); }},
+         AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(0); }, [](W& w) { Block block = w.blocks[0]; w.Export(block); }}); }},
       {"stats, shrink", [&](auto name) {
-         AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(); }, [](W& w) { w.Shrink(0, 10 * M); }}); }},
+         AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(0); }, [](W& w) { w.Shrink(0, 10 * M); }}); }},
       {"fork, claim", [&](auto name) {
          AllOrders(name, tight, taken({{0, 9 * M}}), {[&](W& w) { w.Fork(); w.Child(w.blocks[0]); }, [](W& w) { w.Take(0, 20 * M); }}); }},
       {"fork, release", [&](auto name) {
@@ -441,11 +495,14 @@ int main(int argc, char** argv) {
       {"3: close, claim, release", [&](auto name) {
          AllOrders(name, maybe(tight, 1), taken({{0, 9 * M}}), {[](W& w) { w.budgets[0]->Close(); }, [](W& w) { w.Claim(0, 20 * M); }, [](W& w) { w.Give(w.blocks[0]); }}); }},
       {"3: two claims of which one fits, stats", [&](auto name) {
-         AllOrders(name, maybe(tight, 1), taken({{0, 30 * M}}), {[](W& w) { w.Claim(0, 20 * M); }, [](W& w) { w.Claim(0, 21 * M); }, [](W& w) { w.Stats(); }}); }},
+         AllOrders(name, maybe(tight, 1), taken({{0, 30 * M}}), {[](W& w) { w.Claim(0, 20 * M); }, [](W& w) { w.Claim(0, 21 * M); }, [](W& w) { w.Stats(0); }}); }},
   };
+  // With 2 stops it takes half a minute, with 3 many minutes.
+  if (argc > 2 && std::string_view(argv[1]) == "combinations") return AllCombinations(std::strtoull(argv[2], nullptr, 10)), 0;
   int failed = 0;
   for (const auto& [name, run] : long_cases)
     if (argc > 1 && std::string_view(argv[1]) == name) return run(name), 0;
+  if (argc == 1) try { AllCombinations(1); } catch (const std::exception& error) { std::cerr << error.what() << '\n'; ++failed; }
   for (const auto& [name, run] : cases) {
     if (argc > 1 && std::string_view(argv[1]) != name) continue;
     try { run(name); }

@@ -265,8 +265,9 @@ uint64_t BudgetState::Used() const noexcept {
 // Not less than what is in use, and nothing any more when the query is closed and has given all back. In between it can be
 // about twice as much. With many threads the memory in use goes up and down all the time, and this must not follow.
 bool BudgetState::AnnouncedFits() const noexcept {
+  const bool closed = !active.load(std::memory_order_seq_cst);  // Before `used`, see Announce.
   const auto told = ReadAnnounced().own, used = Used();
-  if (!active.load(std::memory_order_seq_cst)) return told == used && (used || !registered.load(std::memory_order_relaxed));
+  if (closed) return told == used && (used || !registered.load(std::memory_order_relaxed));
   return told >= used && told - used <= used + kSpareSteps * Step(used);
 }
 
@@ -282,8 +283,9 @@ void BudgetState::Announce() noexcept {
       continue;
     }
     // The others wait until `announcements` is even again. So this must do nothing that can take long.
-    const auto used = Used();
+    // In this order: a claim that succeeds has looked whether the query is open after it took its bytes. So `used` has them.
     const bool closed = !active.load(std::memory_order_seq_cst);
+    const auto used = Used();
     const auto target = closed ? used : std::max(used, std::min(reservation.load(std::memory_order_relaxed), used + Step(used)));
     ledger->working_announced.fetch_add(target - announced.load(std::memory_order_relaxed), std::memory_order_seq_cst);
     announced.store(target, std::memory_order_seq_cst);
