@@ -119,6 +119,8 @@ void NameRunningAtTheEnd() {
     action.sa_sigaction = Handle;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigaction(signal, &action, &before[signal]);
+    // Such as the interrupt of a program that a shell runs in the background. It does not end the program.
+    if (before[signal].sa_handler == SIG_IGN) sigaction(signal, &before[signal], nullptr);
 #endif
   }
 }
