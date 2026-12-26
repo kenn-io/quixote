@@ -313,10 +313,16 @@ class GroupState {
                        size_t contexts, uint64_t input_rows = 0);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
-  Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
+  // The keys of so many words of the bitmap, with their counts. `rows` is how many there are, if the caller has counted.
+  Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words, std::optional<size_t> rows = {}) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
+  size_t DistinctRows(size_t begin, size_t words) const;
   // A merge claim covers one block of 16-bit key offsets.
   static constexpr size_t kDenseBlockWords = (size_t{1} << 16) / 64;
+  // A batch from the arrays costs far more than the words that it covers if only a few keys come from a wide range. So it
+  // goes on until it has enough keys. But it ends after so many words, so that others can help and a cancelled query stops
+  // soon.
+  static constexpr size_t kDenseStepWords = 64 * kDenseBlockWords;
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;

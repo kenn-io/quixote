@@ -1286,6 +1286,60 @@ void DenseDistinctAcrossWideBatches() {
   CHECK(actual == expected);
 }
 
+// The arrays hand on their keys in order, in batches of 32,768 at most. A wide range with few keys gives no more batches
+// than its keys need.
+void DenseBatchesFollowTheKeys() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  // 40,000 keys in a row, and then one in 100 up to two million.
+  std::vector<int64_t> expected;
+  for (int64_t k = 0; k < 40'000; ++k) expected.push_back(k);
+  for (int64_t k = 40'000; k < 2'000'000; k += 100) expected.push_back(k);
+  std::vector<Batch> batches;
+  for (size_t first = 0; first < 4; ++first) {
+    std::vector<Cell> keys;
+    for (size_t i = first; i < expected.size(); i += 4) keys.push_back(expected[expected.size() - 1 - i]);
+    const auto fixture = FixtureBatch(schema, {keys});
+    auto column = Columns(fixture)[0];
+    column.validity = {};
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    batches.push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
+  }
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto input = session.FromTable(Table::FromBatches(schema, batches));
+  for (const size_t contexts : {1, 2, 4}) {
+    for (const bool count : {false, true}) {
+      auto stream = input.GroupBy({Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{})
+                        .Stream({.max_contexts = contexts});
+      std::vector<size_t> sizes;
+      std::vector<int64_t> keys;
+      while (const auto batch = stream.Next()) {
+        sizes.push_back(batch->num_rows());
+        const auto table = Table::FromBatches(batch->schema(), {*batch});
+        for (const auto& key : Values(table)) keys.push_back(key.value());
+        CHECK(!count || Values(table, 1) == std::vector<Cell>(batch->num_rows(), 1));
+      }
+      CHECK(keys == expected);
+      // 32,768 numbers always make a batch. After that it goes on up to 16,384 keys, in steps of so many numbers with one
+      // context, and of twice as many with several.
+      CHECK(sizes == (contexts == 1 ? std::vector<size_t>{32'768, 16'335, 10'497} : std::vector<size_t>{32'768, 7'488, 16'384, 2'960}));
+    }
+  }
+  // With little memory a batch takes fewer keys. This is enough for 8,192 of them, but not for 16,384.
+  std::vector<Cell> sparse;
+  for (int64_t k = 0; k < 20'000; ++k) sparse.push_back(4 * k);
+  const auto fixture = FixtureBatch(schema, {sparse});
+  auto column = Columns(fixture)[0];
+  column.validity = {};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  auto stream = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, sparse.size(), {&column, 1})}))
+                    .GroupBy({Col("k")}, {}).Stream({.memory_limit = 130 << 10, .max_contexts = 1});
+  size_t rows = 0;
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == 20'000);
+}
+
 void GrowthStreamingAndBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   std::vector<Batch> input;
@@ -4959,6 +5013,7 @@ int main(int argc, char** argv) {
     DenseCountsTakeAHashTable();
     DenseCountsListTheRowsOfAHashTable();
     DenseDistinctAcrossWideBatches();
+    DenseBatchesFollowTheKeys();
     LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();

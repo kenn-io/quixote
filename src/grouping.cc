@@ -1180,10 +1180,16 @@ void GroupState::MaterializeDistinct() {
   distinct_count_ = 0;
 }
 
-Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_t begin, size_t count) const {
-  const auto words = std::span(distinct_bits_).subspan(begin, count);
+size_t GroupState::DistinctRows(size_t begin, size_t words) const {
   size_t rows = 0;
-  for (auto word : words) rows += std::popcount(word);
+  for (auto word : std::span(distinct_bits_).subspan(begin, words)) rows += std::popcount(word);
+  return rows;
+}
+
+Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_t begin, size_t count,
+                               std::optional<size_t> counted) const {
+  const auto words = std::span(distinct_bits_).subspan(begin, count);
+  const size_t rows = counted ? *counted : DistinctRows(begin, count);
   const size_t width = plan.keys.front()->type == Type::Int64 ? 8 : 4;
   auto values = MutableBuffer::Allocate(budget, rows * width);
   MutableBuffer counts;
