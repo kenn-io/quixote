@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
 #include <unordered_map>
@@ -279,6 +280,8 @@ struct StatementState {
   std::optional<std::vector<sql::StatementAst>> prepared;
   std::unique_ptr<BoundData> bound;
   std::optional<std::string> target_table, target_catalog, target_schema;
+  // The query that the statement had when it got the target of an ingest that has not been executed yet.
+  std::optional<std::string> sql_before_ingest;
   bool temporary = false;
   IngestMode mode = IngestMode::Create;
   // Written by execute calls and read by StatementCancel from another thread.
@@ -289,6 +292,17 @@ struct StatementState {
   std::atomic<bool> ddl_running{false};       // cancelled through the session
   std::atomic<bool> binding{false};           // BindStream or ingest in progress
   std::atomic<bool> cancel_requested{false};  // checked by binding, ingest, and script execution
+
+  // Goes back from an ingest that cannot run to the query before it. The cursor of the Python driver manager takes the
+  // statement to have that query until it executes the ingest, and does not send the same text again. The parameters
+  // of its next call would then be the data of the ingest. Without a query before it, the ingest can be tried again.
+  void LeaveIngest() noexcept {
+    if (!target_table || !sql_before_ingest) return;
+    sql.swap(sql_before_ingest);
+    sql_before_ingest.reset();
+    target_table.reset();
+    bound.reset();
+  }
 
   std::shared_ptr<Execution> LoadActive() const noexcept {
     std::lock_guard lock(active_mutex);
@@ -309,6 +323,15 @@ struct StatementState {
       previous = std::move(active);
     }
     if (previous) previous->Invalidate();
+  }
+};
+
+// Leaves the ingest if its data cannot be bound.
+struct BindingGuard {
+  StatementState& st;
+  int before = std::uncaught_exceptions();
+  ~BindingGuard() {
+    if (std::uncaught_exceptions() > before) st.LeaveIngest();
   }
 };
 
@@ -1114,8 +1137,10 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
   st.InvalidateActive();
   if (rows_affected) *rows_affected = -1;
+  if (out && !st.bound) st.LeaveIngest();  // An ingest has data and no result, so this call means the query.
   if (st.target_table) {
     if (out) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bulk ingest does not return a result set");
+    st.sql_before_ingest.reset();
     Operation operation(st, st.binding);
     const auto rows = Ingest(st, operation);
     if (rows_affected) *rows_affected = rows;
@@ -1636,6 +1661,7 @@ AdbcStatusCode QxStatementSetSqlQuery(AdbcStatement* statement, const char* quer
     auto* st = LiveStatement(statement);
     st->sql = std::string(Required(query, "query"));
     st->prepared.reset();
+    st->sql_before_ingest.reset();
     st->target_table.reset();
     st->bound.reset();  // bindings belong to the previous query
   });
@@ -1710,6 +1736,7 @@ bool IsStruct(const ArrowSchema& schema) { return schema.format && std::string_v
 AdbcStatusCode QxStatementBind(AdbcStatement* statement, ArrowArray* values, ArrowSchema* schema, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
+    const BindingGuard guard{*st};
     if (!values || !schema || !values->release || !schema->release)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound array and schema must be valid");
     if (!IsStruct(*schema)) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound values must be a struct (record batch) array");
@@ -1742,6 +1769,7 @@ AdbcStatusCode QxStatementBind(AdbcStatement* statement, ArrowArray* values, Arr
 AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream* stream, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
+    const BindingGuard guard{*st};
     if (!stream || !stream->release) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound stream must be valid");
     // The driver owns the stream from here on, and drains it on this thread: a stream
     // from another connection to the same database cannot be pulled inside the runtime.
@@ -1822,6 +1850,7 @@ AdbcStatusCode QxStatementSetOption(AdbcStatement* statement, const char* key, c
     const auto k = Required(key, "option key");
     if (k == ADBC_INGEST_OPTION_TARGET_TABLE) {
       st->target_table = std::string(Required(value, "target table"));
+      if (st->sql) st->sql_before_ingest = std::move(st->sql);
       st->sql.reset();
       st->prepared.reset();
     } else if (k == ADBC_INGEST_OPTION_TARGET_CATALOG) {

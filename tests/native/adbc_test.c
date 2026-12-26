@@ -479,6 +479,80 @@ static void BindingAndIngestRules(struct AdbcConnection* conn) {
   OK(driver.StatementRelease(&stmt, &ok_error));
 }
 
+static int BrokenNext(struct ArrowArrayStream* s, struct ArrowArray* out) { (void)s; (void)out; return EIO; }
+
+/* If the data of an ingest cannot be bound, the statement has the query again that it had before. The cursor of the
+   Python driver manager relies on that: it sends the text of a query only if it is not the last one. */
+static void FailedBindingGivesBackTheQuery(struct AdbcConnection* conn) {
+  struct AdbcStatement stmt = {0};
+  struct AdbcError error = ADBC_ERROR_INIT;
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  struct ArrowArrayStream stream;
+  const int64_t kept[2] = {1, 2}, rows[2] = {30, 40};
+  int64_t affected = -1, sum = 0;
+  CHECK(Update(conn, "CREATE TABLE kept_log (v BIGINT)", NULL) == ADBC_STATUS_OK);
+  MakeInt64Batch("v", kept, 2, &schema, &array);
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  for (int whole = 0; whole < 2; ++whole) {
+    OK(driver.StatementSetSqlQuery(&stmt, "INSERT INTO kept_log VALUES (?)", &ok_error));
+    OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+    OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_REPLACE, &ok_error));
+    if (whole) {
+      /* A column alone is no batch. The caller keeps it. */
+      MakeInt64Batch("v", rows, 2, &schema, &array);
+      CHECK(driver.StatementBind(&stmt, array.children[0], schema.children[0], &error) == ADBC_STATUS_INVALID_ARGUMENT);
+      array.release(&array);
+      schema.release(&schema);
+    } else {
+      struct ArrowArrayStream broken = {CancellingSchema, BrokenNext, CancellingError, CancellingRelease, NULL};
+      CHECK(driver.StatementBindStream(&stmt, &broken, &error) == ADBC_STATUS_IO);
+    }
+    error.release(&error);
+    MakeInt64Batch("p", rows, 2, &schema, &array);
+    OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+    OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+    CHECK(affected == 2);
+  }
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM kept", &sum) == 2 && sum == 3);
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM kept_log", &sum) == 4 && sum == 140);
+
+  /* The same for a query. It does not get the data that was bound for the ingest. */
+  OK(driver.StatementSetSqlQuery(&stmt, "SELECT v FROM kept", &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  MakeInt64Batch("v", rows, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  struct ArrowArrayStream again = {CancellingSchema, BrokenNext, CancellingError, CancellingRelease, NULL};
+  CHECK(driver.StatementBindStream(&stmt, &again, &error) == ADBC_STATUS_IO);
+  error.release(&error);
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  CHECK(ReadInt64Sum(&stream, &sum) == 2 && sum == 3);
+
+  /* An ingest that has no data and is asked for rows. */
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  CHECK(ReadInt64Sum(&stream, &sum) == 2 && sum == 3);
+
+  /* Once an ingest was executed, the statement is an ingest, whether it failed or not. */
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_CREATE, &ok_error));
+  MakeInt64Batch("v", rows, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  CHECK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &error) == ADBC_STATUS_ALREADY_EXISTS);
+  error.release(&error);
+  struct ArrowArrayStream third = {CancellingSchema, BrokenNext, CancellingError, CancellingRelease, NULL};
+  CHECK(driver.StatementBindStream(&stmt, &third, &error) == ADBC_STATUS_IO);
+  error.release(&error);
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_APPEND, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  CHECK(affected == 2);
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM kept", &sum) == 4 && sum == 73);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+}
+
 /* Runs `sql` with one bound row taken from a struct batch over values[0..length). */
 static int64_t BoundQuery(struct AdbcConnection* conn, const char* sql, const int64_t* values, int64_t length,
                           int64_t offset, const uint8_t* struct_validity) {
@@ -1180,6 +1254,7 @@ int main(void) {
   ReExecuteInvalidatesOnlyTheOldStream(&conn);
   CancelIsOwnedByOneStatement(&conn);
   BindingAndIngestRules(&conn);
+  FailedBindingGivesBackTheQuery(&conn);
   SlicedParameters(&conn);
   FinishedWorkIsNotCancellable(&conn);
   ExplainAnalyzeIsOwnedByItsStatement(&conn);
