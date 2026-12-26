@@ -1575,6 +1575,58 @@ class Parser {
     return false;
   }
 
+  // [a, b] with constants alone, which can take the faster way of IN (a, b). The two differ if a value is not found and
+  // the list has a NULL: IN and = ANY do not know then, but a list does not contain it.
+  static bool IsConstantList(const ExprAst& list, bool with_nulls) {
+    if (list.kind != ExprKind::Call || list.text != "__list_literal" || list.args.empty()) return false;
+    return std::ranges::all_of(list.args, [&](const ExprAst& value) {
+      const auto& a = value.kind == ExprKind::Unary && value.text == "-" ? value.args[0] : value;
+      return a.kind == ExprKind::Number || a.kind == ExprKind::String || a.kind == ExprKind::Boolean || a.kind == ExprKind::Date ||
+             a.kind == ExprKind::Timestamp || a.kind == ExprKind::Decimal ||
+             (with_nulls && (a.kind == ExprKind::Null || a.kind == ExprKind::Param));
+    });
+  }
+  ExprAst InConstants(ExprAst value, ExprAst list, bool negated, Position p) {
+    ExprAst in;
+    in.kind = ExprKind::InList;
+    in.pos = p;
+    in.flag = negated;
+    in.args.push_back(std::move(value));
+    for (auto& constant : list.args) in.args.push_back(std::move(constant));
+    FinalizeExpr(in);
+    return in;
+  }
+  // value IN list, where the list does not stand in parentheses.
+  QUIXOTE_OWN_FRAME ExprAst InListValue(ExprAst value, ExprAst list, bool negated, Position p) {
+    if (IsConstantList(list, false)) return InConstants(std::move(value), std::move(list), negated, p);
+    ExprAst in;
+    in.kind = ExprKind::Call;
+    in.pos = p;
+    in.text = "__in_list";
+    SetArgs(in, std::move(list), std::move(value));
+    FinalizeExpr(in);
+    if (!negated) return in;
+    ExprAst out;
+    out.kind = ExprKind::Unary;
+    out.pos = p;
+    out.text = "not";
+    SetArgs(out, std::move(in));
+    FinalizeExpr(out);
+    return out;
+  }
+  // value op ANY(list) or value op ALL(list).
+  QUIXOTE_OWN_FRAME ExprAst CompareWithList(ExprAst value, std::string op, bool all, ExprAst list, Position p) {
+    if (op == (all ? "!=" : "=") && IsConstantList(list, true)) return InConstants(std::move(value), std::move(list), all, p);
+    ExprAst compare;
+    compare.kind = ExprKind::Call;
+    compare.pos = p;
+    compare.text = all ? "__compare_all" : "__compare_any";
+    compare.extra = std::move(op);
+    SetArgs(compare, std::move(list), std::move(value));
+    FinalizeExpr(compare);
+    return compare;
+  }
+
   ExprAst ExpandTupleEquality(ExprAst lhs, ExprAst rhs, Position p) {
     if (lhs.kind == ExprKind::Tuple && rhs.kind == ExprKind::Tuple &&
         lhs.args.size() == rhs.args.size() && !lhs.args.empty()) {
@@ -1757,6 +1809,10 @@ class Parser {
         continue;
       }
       if (MatchKw("in")) {
+        if (!AtSym("(")) {
+          left = InListValue(std::move(left), ParsePattern(), negated, p);
+          continue;
+        }
         ExpectSym("(");
         if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
           auto sub = std::make_shared<QueryAst>(ParseQuery());
@@ -1805,7 +1861,11 @@ class Parser {
             left = std::move(e);
             continue;
           }
-          Fail(Peek().pos, "ANY/SOME/ALL requires a subquery", ErrorCode::NotImplemented);
+          auto list = ParseExpr();
+          if (AtSym(",")) Fail(Peek().pos, "ANY, SOME and ALL take a subquery or one list, as in ANY([1, 2])");
+          ExpectSym(")");
+          left = CompareWithList(std::move(left), std::move(op), is_all, std::move(list), p);
+          continue;
         }
         auto rhs = ParsePattern();
         if ((op == "=" || op == "!=") &&

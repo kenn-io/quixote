@@ -8,6 +8,7 @@
 #include "collected.h"
 #include "kernels_ext.h"
 #include "nested_key.h"
+#include "query.h"
 #include "sort.h"
 #include "string_search_block.h"
 
@@ -155,6 +156,12 @@ Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
 Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
+Expr detail::ExprAccess::ListPosition(Expr list, Expr value) {
+  return Make({Op::ListPosition, {}, 0, {}, list.node_, value.node_});
+}
+Expr detail::ExprAccess::ListAny(Expr list, Expr value, int64_t orders) {
+  return Make({Op::ListAny, {}, orders, {}, list.node_, value.node_});
+}
 Expr detail::ExprAccess::PartsOfMinute(Expr value, int64_t parts) {
   return Make({Op::Second, {}, parts, Type::Int64, value.node_});
 }
@@ -1144,7 +1151,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.otherwise) result->otherwise = position(node.otherwise);
     return {result, {name + ")", result->type, result->nullable}};
   }();
-  if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
+  if (node.op == Op::ListLength || node.op == Op::ListElement || (node.op >= Op::ListContains && node.op <= Op::ListAny))
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
     result->left = left.expr;
@@ -1153,16 +1160,16 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto& item = left.field.type.fields().front().type;
     const char* name = "list_length";
     if (node.op == Op::ListElement) { result->type = item; name = "list_element"; }
-    if (node.op == Op::ListContains) {
-      name = "list_contains";
-      result->type = Type::Boolean;
-      if (item.is_nested()) throw EngineError(ErrorCode::Type, "list_contains requires scalar elements");
+    if (node.op >= Op::ListContains) {
+      name = node.op == Op::ListContains ? "list_contains" : node.op == Op::ListPosition ? "list_position" : "list_any";
+      result->type = node.op == Op::ListPosition ? Type::Int32 : Type::Boolean;
       if (node.right) {
         result->right = Bind(*node.right, input, false, extract).expr;
         const auto& needle = result->right->type;
-        if (needle != item && !(node.value && CanBeEqual(item, needle)) && !(item.integer_bits() && needle.integer_bits()) &&
-            !(item.is_text() && needle.is_text()) && !(item.is_binary() && needle.is_binary()))
-          throw EngineError(ErrorCode::Type, "list_contains requires a compatible scalar needle");
+        const bool texts = (item.is_text() && needle.is_text()) || (item.is_binary() && needle.is_binary());
+        const bool numbers = node.op == Op::ListContains && ((node.value && CanBeEqual(item, needle)) || (item.integer_bits() && needle.integer_bits()));
+        if (item.is_nested() ? !SameValues(item, needle) : needle != item && !texts && !numbers)
+          throw EngineError(ErrorCode::Type, std::string(name) + " requires a compatible " + (item.is_nested() ? "" : "scalar ") + "needle");
       }
     }
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
