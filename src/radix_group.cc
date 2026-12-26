@@ -62,8 +62,8 @@ inline uint8_t SlotBytes(const Type& type, int bits) noexcept {
   return own && own <= bits ? 4 : 8;
 }
 
-// A partition with so many groups does not fit the nearest cache. What a later row adds to is then loaded ahead of time.
-constexpr size_t kLargePartition = 4096, kGroupAhead = 24;
+// Arrays of so many bytes do not fit the nearest cache. What a later row adds to is then loaded ahead of time.
+constexpr size_t kLargeArrays = 128 << 10, kGroupAhead = 24;
 
 // A staged row stands for at most 256 rows, which adds eight bits to a sum.
 constexpr int kSummedBits = 32 - 8;
@@ -1332,7 +1332,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
   auto* accs = state.accumulators().data();
   // A group's part of each array is a load that misses the cache once there are many groups. Started for a later row, these
   // loads overlap. New groups were just written, so they are there already.
-  const bool ahead = known >= kLargePartition && 2 * (state.size() - known) < n;
+  const bool ahead = state.AccumulatorBytes() >= kLargeArrays && 2 * (state.size() - known) < n;
   const auto each_row = [&](size_t a, bool decimals, auto add) {
     if (!ahead) {
       for (size_t r = 0; r < n; ++r) add(r);

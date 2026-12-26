@@ -422,6 +422,8 @@ class GroupState {
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
   std::span<Accumulator> accumulators() { return accumulators_; }
   std::span<const Accumulator> accumulators() const { return accumulators_; }
+  // Of all groups, with the wide parts of decimal sums.
+  size_t AccumulatorBytes() const { return accumulators_.size() * sizeof(Accumulator) + decimal_sums_.size() * sizeof(DecimalSum); }
   DecimalSum& Decimal(std::size_t id, std::size_t aggregate) {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
