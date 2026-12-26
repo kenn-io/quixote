@@ -212,29 +212,31 @@ void NobodyGoesOnWithAHalfBuiltTable() {
   CHECK(failed > 0);
 }
 
-// The next stage leaves what the join holds out of account when it asks whether memory is short. So the join must not say
-// this before its build side is complete, nor when it has freed it.
-void SaysWhatItHoldsUntilThatIsFree() {
-  constexpr size_t kRows = 20'000;
-  std::vector<int64_t> numbers(kRows);
+// The most that a join with these rows says it holds while it has output. The next stage leaves that out of account when
+// it asks whether memory is short. So the join must not say it before its build side is complete, nor when it has freed it.
+constexpr size_t kHeldRows = 20'000;
+uint64_t MostHeld(JoinType type, bool shared) {
+  std::vector<int64_t> numbers(kHeldRows);
   std::iota(numbers.begin(), numbers.end(), 0);
-  std::vector<Cell> probe(kRows);
-  for (size_t i = 0; i < kRows; ++i) probe[i] = i;
+  std::vector<Cell> probe(kHeldRows);
+  for (size_t i = 0; i < kHeldRows; ++i) probe[i] = i;
   const auto runtime = MakeTestRuntime({1, 1, 4 * kLimit});
   Session session(runtime, kLimit);
   const auto table = [&](const Schema& schema) {
     return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, std::vector<std::vector<Cell>>(schema.fields.size()))}));
   };
-  const auto plan = QueryAccess::Data(table(kLeft).Join(table(kRight), {"k"}, {"id"})).input->join;
+  // With three keys, a semi join keeps them and not the rows.
+  const auto plan = QueryAccess::Data(table(kLeft).Join(table(kRight), {"k", "k", "k"}, {"id", "v", "id"}, type)).input->join;
   const auto right = Channel(), output = Channel();
   const auto built = std::make_shared<std::atomic<bool>>(false);
   uint64_t most = 0, last = UINT64_MAX;
   const auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(plan, Channel(FixtureBatch(kLeft, {probe})), right, output, built, 1, nullptr)](
                                                        QueryState& state, size_t index) {
     if (!right->finished) {
-      const Column column(Buffer::Copy(state.budget(), std::as_bytes(std::span(numbers))));
+      const auto copy = [&] { return Column(Buffer::Copy(state.budget(), std::as_bytes(std::span(numbers)))); };
+      const auto column = copy();
       std::lock_guard lock(right->mutex);
-      right->PushBatch(MakeBatch(state.budget(), kRight, kRows, std::array{column, column}));
+      right->PushBatch(MakeBatch(state.budget(), kRight, kHeldRows, std::array{column, shared ? column : copy()}));
       right->finished = true;
       right->Notify();
     }
@@ -248,12 +250,22 @@ void SaysWhatItHoldsUntilThatIsFree() {
     return InvokeResult::Finished;
   }, {}, [&] { output->Fail(); }, 1);
   query->Wait();
-  CHECK(most >= kRows * 2 * sizeof(int64_t) && last < most / 10);
+  CHECK(last < most / 10);
+  return most;
+}
+
+// Two columns can share their memory. Said twice, it would hide from the next stage that memory is short.
+void SaysOnceWhatItHoldsOnce() {
+  constexpr auto kColumn = kHeldRows * sizeof(int64_t);
+  for (const auto type : {JoinType::Inner, JoinType::LeftSemi}) {
+    const auto shared = MostHeld(type, true);
+    CHECK(shared >= kColumn && MostHeld(type, false) == shared + kColumn);
+  }
 }
 }
 
 int main() {
-  SaysWhatItHoldsUntilThatIsFree();
+  SaysOnceWhatItHoldsOnce();
   NobodyGoesOnWithAHalfBuiltTable();
   TheNextStageBeginsIfThereIsMemoryForBoth();
   NobodyWaitsForTheLock();

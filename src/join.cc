@@ -1743,13 +1743,27 @@ class BuildStore {
 
   size_t row_count() const { return rows_.size(); }
 
-  // The bytes of the build rows that count against the query, as far as they are not in the resource of the join.
-  uint64_t ChargedBytes(const QueryBudget& budget) const {
-    uint64_t bytes = 0;
+  // How much of the query's memory the build rows keep alive, without what is in the resource of the join. Columns and
+  // batches can share an allocation, and it counts once. 0 if there is no memory to find that out.
+  uint64_t ChargedBytes(const QueryBudget& budget) const try {
+    std::pmr::vector<Buffer::Storage> parts(batches_.get_allocator().resource());
+    const auto add = [&](const auto& self, const Column& column) -> void {
+      for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
+        if (buffer->capacity() && buffer->ChargedTo(budget)) parts.push_back(buffer->storage());
+      if (column.children)
+        for (const auto& child : column.children->columns) self(self, child);
+    };
     for (const auto& batch : batches_)
-      for (uint32_t c = 0; c < Columns(batch).size(); ++c)
-        if (Columns(batch)[c].ChargedTo(budget)) bytes += BatchBytes(batch, std::span(&c, 1), 0, batch.num_rows());
+      for (const auto& column : Columns(batch)) add(add, column);
+    for (const auto& column : key_columns_) add(add, column);
+    std::ranges::sort(parts, {}, &Buffer::Storage::origin);
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < parts.size(); ++i)
+      if (!i || parts[i].origin != parts[i - 1].origin) bytes += parts[i].bytes;
     return bytes;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return 0;
   }
 
   // The bytes of these columns in all build rows.
