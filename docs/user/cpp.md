@@ -369,6 +369,34 @@ The program prints `copied=2` and `refused, orders=4`.
 - **What is missing.** `RETURNING`, `UPDATE`, `DELETE`, `MERGE` and `CREATE TABLE` do not work with
   your tables yet.
 
+### Keep a transaction open over several statements
+
+Quixote has no `BEGIN` and `COMMIT` in SQL. If several statements belong together, such as new
+orders and the number of the import that brought them, keep the transaction in your catalog.
+The object that `Begin` returns for each statement then works on top of it: its `Commit` only
+stages the rows, and `ResolveTable` answers with what is staged.
+
+```cpp
+--8<-- "examples/cpp/catalog_transaction.cc"
+```
+
+The program prints the number of orders and the last import, as each session sees them:
+
+```text
+open: mine=2/42 other=0/0
+rolled back: mine=0/0 other=0/0
+committed: mine=2/42 other=2/42
+```
+
+- **One catalog object for each session.** So the statements of one session see its open
+  transaction, and those of another do not.
+- **One statement after another.** While a transaction is open, do not run two statements of
+  its session at the same time. Quixote does not put them in an order.
+- **A statement that fails** has staged nothing. Your application decides whether to go on or
+  to roll back all of it.
+- **The end.** Quixote does not know about your transaction. If your application ends or
+  closes the session, roll back what is still open.
+
 ### Cancel a lookup that waits
 
 `Session::Cancel()` cancels all statements and queries of the session, and so does

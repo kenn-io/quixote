@@ -571,6 +571,64 @@ void EachRunIsAStatement() {
   CHECK(f.Column(0) == (Cells{1, 3, 7, 7}) && f.Column(1) == (Cells{2, 4, 8, 8}));
 }
 
+// An application that keeps a transaction open over several statements (#622). While it does, the objects that its
+// catalog gives to the statements of its session work on a copy of the tables that nobody else sees.
+class KeepsOpen : public Catalog {
+ public:
+  explicit KeepsOpen(std::shared_ptr<Store> all) : all_(std::move(all)) {}
+  void Open() {
+    open_ = std::make_shared<Store>();
+    open_->tables = all_->tables;
+  }
+  void Publish() { all_->tables = std::exchange(open_, nullptr)->tables; }
+  void Drop() { open_ = nullptr; }
+  std::shared_ptr<CatalogTransaction> Begin(const BindContext& context) override { return (open_ ? open_ : all_)->Begin(context); }
+
+ private:
+  const std::shared_ptr<Store> all_;
+  std::shared_ptr<Store> open_;
+};
+
+// New orders and the number of the last import become visible together, or not at all.
+void AnApplicationKeepsATransactionOpen() {
+  Fixture f;
+  const auto mine = std::make_shared<KeepsOpen>(f.store);
+  Session session(f.runtime, 16 << 20);
+  session.RegisterCatalog("store", mine);
+  session.Execute("CREATE TABLE incoming AS SELECT * FROM (VALUES (1, 10), (2, 20)) AS r(id, v)");
+  // The orders and the last import.
+  const auto sees = [](Session& reader) {
+    const auto rows = reader.Sql("SELECT count(*) AS orders, (SELECT max(n) FROM store.s.log) AS import FROM store.s.t").Collect();
+    return Cells{Values(rows, 0).at(0), Values(rows, 1).at(0)};
+  };
+  const auto import = [&] {
+    CHECK(session.Execute("INSERT INTO store.s.t SELECT * FROM incoming").rows_affected == 2);
+    CHECK(session.Execute("INSERT INTO store.s.log VALUES (42)").rows_affected == 1);
+  };
+  const Cells nothing{0, {}}, imported{2, 42};
+
+  mine->Open();
+  import();
+  CHECK(sees(session) == imported && sees(f.session) == nothing);
+  // The next statement writes from what is staged. One that fails takes only its own rows with it.
+  CHECK(session.Execute("INSERT INTO store.s.t SELECT id + 10, v FROM store.s.t").rows_affected == 2);
+  Fails([&] { session.Execute("INSERT INTO store.s.t VALUES (5, 50), (NULL, 60)"); });
+  CHECK(sees(session) == (Cells{4, 42}) && sees(f.session) == nothing);
+  mine->Drop();
+  CHECK(sees(session) == nothing && sees(f.session) == nothing);
+
+  mine->Open();
+  import();
+  // A plan reads what it found when it was made.
+  const auto before = f.session.Sql("SELECT count(*) FROM store.s.t");
+  mine->Publish();
+  CHECK(sees(session) == imported && sees(f.session) == imported);
+  CHECK(Values(before.Collect(), 0) == Cells{0});
+  // Without an open transaction, each statement is one of its own again.
+  session.Execute("INSERT INTO store.s.log VALUES (43)");
+  CHECK(sees(f.session) == (Cells{2, 43}));
+}
+
 void StatementsInsideOfCalls() {
   Fixture f;
   const Calls log{"begin", "target s.log", "open 0", "insert 1", "finish", "commit"};
@@ -710,6 +768,7 @@ int main() {
       {"commit", ACommitDecides},
       {"one moment", ItReadsWhatWasThere},
       {"each run", EachRunIsAStatement},
+      {"a transaction of the application", AnApplicationKeepsATransactionOpen},
       {"statements inside", StatementsInsideOfCalls},
       {"no query inside", NoQueryWhileItTakesRows},
       {"unregistered", TheCatalogStaysUntilTheEnd},
