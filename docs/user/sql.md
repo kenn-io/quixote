@@ -213,8 +213,11 @@ SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
   and `LIMIT`. As a key of `GROUP BY` it runs before the groups.
 - It cannot stand in `WHERE`, in an aggregate, in a window function or before `IN` and
   `ANY` with a subquery. Call it in a subquery in `FROM` and use the column there.
-- Not supported yet: `unnest` of a struct or of an outer query's list, more than one
-  level at a time, and `LEFT JOIN unnest(...)` with another condition than `true`.
+- A subquery can take apart a list of the outer query, as in
+  `(SELECT max(x) FROM unnest(t.scores) AS u(x))`. Its list cannot read a table before it
+  as well. Take what it reads of the outer query into a table then:
+  `FROM (SELECT t.scores AS l) s, other, unnest(s.l[other.n:])`.
+- Not supported yet: `unnest` of a struct, and more than one level at a time.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
