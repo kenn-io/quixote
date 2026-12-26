@@ -770,7 +770,7 @@ struct RuntimeState : MemoryObserver {
       task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (index << 1) | 1);)
     if (can_handoff) next = ClaimCpuDirectLocked();
     QueuePublishLocked(*query);
-    Pump(lock, cpu_task ? &cpu_inflight : &io_inflight);
+    Pump(lock, cpu_task ? &cpu_inflight : &io_inflight, &next);
     return next;
   }
 
@@ -914,9 +914,22 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  // Before this thread runs a hook or a cleanup. Threads in Release() can have counted on it to look for contexts.
-  [[gnu::noinline]] void GoAwayLocked(std::unique_lock<std::mutex>& lock, bool cpu_task) noexcept {
+  // Before this thread runs a hook or a cleanup. Threads in Release() can have counted on it to look for contexts. If it
+  // has claimed one already, it gives that back.
+  [[gnu::noinline]] void GoAwayLocked(std::unique_lock<std::mutex>& lock, bool cpu_task, NextCpuTask* claimed) noexcept {
     cpu_away += cpu_task;
+    if (claimed && claimed->query) {
+      auto& query = *claimed->query;
+      if (query.phase_ == QueryState::Phase::Active) {
+        (*query.contexts_)[claimed->index].phase = ExecutionContext::Phase::Ready;
+        ++query.cpu_ready_;
+      }
+      --query.pending_;
+      --cpu_inflight;
+      DropRunning(query);
+      RefreshCpu(query);
+      *claimed = {};
+    }
     bool call_hook = false;
     (void)PumpLocked(lock, false, call_hook);
     if (CleanupDueLocked()) HandOverLocked();
@@ -929,17 +942,18 @@ struct RuntimeState : MemoryObserver {
     Pump(lock, nullptr);
   }
   // Also for the end of a task. Then `slots` counts the tasks of its pool, and this worker stays counted while
-  // it runs a hook or a cleanup, so that nobody queues work behind it. Releases the lock.
+  // it runs a hook or a cleanup, so that nobody queues work behind it. `claimed` is what it would do next. Releases the
+  // lock.
   // Each task ends in here with the lock held. As a function of its own, it cost queries of 0.1 ms with 8 users
   // 2 to 3 % more time, and GCC decides that by the size of the rare parts.
   [[gnu::always_inline]]
-  void Pump(std::unique_lock<std::mutex>& lock, std::size_t* slots) noexcept {
+  void Pump(std::unique_lock<std::mutex>& lock, std::size_t* slots, NextCpuTask* claimed = nullptr) noexcept {
     for (;;) {
       bool call_hook = false;
       auto cleanup = PumpLocked(lock, true, call_hook);
       if (cleanup && slots) ++*slots;
       // A hook or a destructor of the host can go on for long, and a hook can even wait for another query.
-      if (cleanup) GoAwayLocked(lock, slots == &cpu_inflight);
+      if (cleanup) GoAwayLocked(lock, slots == &cpu_inflight, claimed);
       assert(EachDueIsToldLocked());
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
