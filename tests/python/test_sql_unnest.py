@@ -228,7 +228,7 @@ def test_first_and_last_go_by_the_place_of_the_element(threads):
         flat = [(r["t"], x) for r in rows if r["g"] == g for x in r["l"]]
         ends.append({"g": g, "a": min(flat, key=lambda row: row[0])[1], "b": max(reversed(flat), key=lambda row: row[0])[1]})
     with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
-        for _ in range(8):
+        for _ in range(20):
             session.register("s", session.from_arrow(table.to_reader()))
             query = "SELECT g, first(x ORDER BY t) AS a, last(x ORDER BY t) AS b FROM s, unnest(l) AS u(x) GROUP BY g ORDER BY g"
             assert session.sql(query).collect().to_arrow().to_pylist() == ends
