@@ -183,17 +183,19 @@ std::vector<SortKey> SortKeys(nb::handle order_by) {
   else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
   return keys;
 }
+// The count and unit of a timedelta or a pair such as (1, "month"). Nothing for any other value.
+std::optional<std::pair<int64_t, std::string>> Interval(nb::handle value) {
+  if (PyTuple_Check(value.ptr()) && nb::len(value) == 2)
+    return std::pair{nb::cast<int64_t>(value[0]), nb::cast<std::string>(value[1])};
+  const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
+  if (!nb::isinstance(value, timedelta)) return {};
+  // Python's division of two timedeltas is exact.
+  return std::pair{nb::cast<int64_t>(value.attr("__floordiv__")(timedelta(0, 0, 1))), std::string("microsecond")};
+}
 FrameBound FrameEdge(nb::handle offset) {
   if (offset.is_none()) return {};
-  if (PyTuple_Check(offset.ptr())) {
-    if (nb::len(offset) != 2) throw nb::type_error("an interval frame offset is a (count, unit) pair");
-    return {nb::cast<int64_t>(offset[0]), nb::cast<std::string>(offset[1])};
-  }
-  if (nb::isinstance(offset, nb::module_::import_("datetime").attr("timedelta"))) {
-    // Python's division of two timedeltas is exact.
-    auto micros = offset.attr("__floordiv__")(nb::module_::import_("datetime").attr("timedelta")(0, 0, 1));
-    return {nb::cast<int64_t>(micros), "microsecond"};
-  }
+  if (auto interval = Interval(offset)) return {interval->first, std::move(interval->second)};
+  if (PyTuple_Check(offset.ptr())) throw nb::type_error("an interval frame offset is a (count, unit) pair");
   return Literal(offset);
 }
 // The time columns and the keys of a join that matches rows by time.
@@ -931,6 +933,11 @@ void Bind(nb::module_& module) {
     .def("minute", &Expr::Minute)
     .def("second", &Expr::Second)
     .def("date_trunc", &Expr::DateTrunc, "unit"_a)
+    .def("time_bucket", [](const Expr& e, nb::handle width) {
+      auto interval = Interval(width);
+      if (!interval) throw nb::type_error("the width of a time bucket must be a timedelta or a (count, unit) pair");
+      return e.TimeBucket(interval->first, std::move(interval->second));
+    }, "width"_a, "The start of the bucket that a date or timestamp lies in. width is a timedelta or a pair such as (3, 'month').")
     .def("day_of_week", &Expr::DayOfWeek)
     .def("iso_day_of_week", &Expr::IsoDayOfWeek)
     .def("day_of_year", &Expr::DayOfYear)
@@ -1127,12 +1134,9 @@ void Bind(nb::module_& module) {
         return e.EwmMean(-std::expm1(-std::log(2.) / rows), adjust);
       }
       if (!adjust) throw nb::value_error("a half_life in time works only with adjust=True");
-      if (PyTuple_Check(half_life.ptr()) && nb::len(half_life) == 2)
-        return e.EwmMeanByTime(nb::cast<int64_t>(half_life[0]), nb::cast<std::string>(half_life[1]));
-      const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
-      if (!nb::isinstance(half_life, timedelta))
-        throw nb::type_error("half_life must be a number of rows, a timedelta or a (count, unit) pair");
-      return e.EwmMeanByTime(nb::cast<int64_t>(half_life.attr("__floordiv__")(timedelta(0, 0, 1))), "microsecond");
+      auto interval = Interval(half_life);
+      if (!interval) throw nb::type_error("half_life must be a number of rows, a timedelta or a (count, unit) pair");
+      return e.EwmMeanByTime(interval->first, std::move(interval->second));
     }, nb::kw_only(), "span"_a = nb::none(), "half_life"_a = nb::none(), "alpha"_a = nb::none(), "adjust"_a = true,
        "Average the rows of the partition up to this one with weights that fall with their age, for use in\n"
        "window(). Give the age in rows as a span, half-life or alpha, or as a half-life in time.")

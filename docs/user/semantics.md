@@ -250,6 +250,14 @@ on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
 unrepresentable start raises an overflow error.
+
+`ts.time_bucket(timedelta(minutes=15))` returns the start of the bucket that a date or
+timestamp lies in. The width can also be a pair such as `(3, "month")`, with the units of
+`date_add_interval`. As in SQL and DuckDB, buckets of months count from January 2000 and all
+others from Monday, 3 January 2000, in UTC. A day is always 24 hours. The result has the
+type of the input. Only if a column of whole seconds or milliseconds cannot hold the starts, as with
+a width of 1.5 seconds, they come in microseconds. On a date, a width that divides a day gives the date.
+
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.
