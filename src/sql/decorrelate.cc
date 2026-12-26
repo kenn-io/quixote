@@ -498,6 +498,10 @@ static void FailToResolve(const std::vector<ColumnRef>& cols, const ExprAst& ast
 
 static std::string WrittenName(const ExprAst& ast) { return ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text; }
 
+static bool ScopeHasColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast) {
+  return ast.physical.empty() ? ScopeHas(columns, ast) : std::ranges::find(columns, ast.physical, &ColumnRef::physical) != columns.end();
+}
+
 // Fails for a name that the grouped query around a subquery has, but not its groups.
 static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
   if (!ScopeHas(around.from, ast)) return;
@@ -518,9 +522,14 @@ static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& arou
 
 // `column` is one that the aggregate reads.
 [[noreturn]] static void FailOuterAggregate(PlannerState& st, const ExprAst& call, const ExprAst& column) {
-  // Of the subquery that is planned now. The derived tables in it have scopes of their own, without a SELECT.
-  const auto scope = std::ranges::find_if(st.outer_scopes.rbegin(), st.outer_scopes.rend(), [](const auto& s) { return s.select; });
-  if (scope != st.outer_scopes.rend()) st.grouped_read = &scope->select->sel;
+  // The nearest query that has it. The derived tables in a subquery have scopes of their own, without a SELECT.
+  bool found = false;
+  for (const auto& scope : std::views::reverse(st.outer_scopes)) {
+    found = found || ScopeHasColumn(*scope.columns, column) || (scope.select && ScopeHas(scope.select->from, column));
+    if (!found || !scope.select) continue;
+    st.grouped_read = &scope.select->sel;
+    break;
+  }
   Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + column.text +
                      "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
 }
@@ -543,26 +552,23 @@ void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vect
     bool other = false;
     const ExprAst* outer = nullptr;
     ForEachColumn(ast, [&](const ExprAst& c) {
-      const bool is_own = c.physical.empty() ? ScopeHas(own, c)  // current_date without parentheses is neither
-                                             : std::ranges::find(own, c.physical, &ColumnRef::physical) != own.end();
+      const bool is_own = ScopeHasColumn(own, c);  // current_date without parentheses is neither
       other = other || is_own;
       if (!c.physical.empty() && !is_own) outer = &c;
     });
     if (outer && !other) FailOuterAggregate(st, ast, *outer);
+    if (!outer) RefuseOuterAggregate(st, ast, own);  // its columns are gone after the grouping, and have their names
   }
   for (const auto& a : ast.args) RefuseOuterAggregates(st, a, own);
   if (ast.filter) RefuseOuterAggregates(st, *ast.filter, own);
 }
 
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
-  const auto has = [&](const std::vector<ColumnRef>& columns) {
-    return ast.physical.empty() ? ScopeHas(columns, ast) : std::ranges::find(columns, ast.physical, &ColumnRef::physical) != columns.end();
-  };
-  if (ast.kind != ExprKind::Column || has(own)) return;
+  if (ast.kind != ExprKind::Column || ScopeHasColumn(own, ast)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
     const auto& columns = st.outer_scopes[i].columns;
     const auto& reader = st.outer_scopes[i].reader;
-    if (!has(*columns)) {
+    if (!ScopeHasColumn(*columns, ast)) {
       if (st.outer_scopes[i].select && ast.physical.empty()) RefuseUngroupedOuterRead(st, *st.outer_scopes[i].select, ast);
       continue;
     }

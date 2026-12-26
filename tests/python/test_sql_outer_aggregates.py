@@ -92,6 +92,10 @@ def test_computed_keys(connections, key, condition):
     "SELECT t.g FROM t GROUP BY t.g HAVING NOT EXISTS (SELECT count(t.g) FROM u WHERE u.g = t.g AND u.v > 9)",
     "SELECT t.g, EXISTS (SELECT 1 FROM u WHERE u.g = t.g AND u.v > 9 ORDER BY max(t.g)) AS e FROM t GROUP BY t.g",
     "SELECT t.g, EXISTS (SELECT max(t.g) + max(u.v) FROM u WHERE u.g = t.g AND u.v > 9) AS e FROM t GROUP BY t.g",
+    "SELECT t.g, EXISTS (SELECT u.v + 1 AS z, count(DISTINCT t.v) FROM u WHERE u.g = t.g ORDER BY z) AS e FROM t GROUP BY t.g",
+    # Beside a column of the subquery that is compared with an aggregate.
+    "SELECT t.g FROM t GROUP BY t.g HAVING sum(t.v) + 5 IN (SELECT u.v + count(t.v) FROM u WHERE u.g = t.g)",
+    "SELECT t.g, sum(t.v) NOT IN (SELECT v + sum(id) FILTER (WHERE id > 3) FROM u WHERE u.g = t.g) AS n FROM t GROUP BY t.g",
     # An alias of the subquery with the name of an outer column.
     "SELECT t.id + 1 AS k FROM t GROUP BY t.id + 1 HAVING EXISTS (SELECT u.v AS id FROM u WHERE u.v < sum(t.v) + 5 GROUP BY u.v HAVING id + 1 = 4)",
     "SELECT t.g FROM t GROUP BY t.g HAVING (SELECT u.g AS id FROM u WHERE u.v < sum(t.v) + 5 GROUP BY u.g ORDER BY sum(id) DESC NULLS LAST, u.g LIMIT 1) > 1",
