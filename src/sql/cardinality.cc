@@ -15,6 +15,7 @@
 #include "host_aggregate.h"
 #include "iterate.h"
 #include "join.h"
+#include "list_unnest.h"
 #include "query.h"
 #include "scan.h"
 #include "shared_subplan.h"
@@ -31,6 +32,7 @@ using detail::Op;
 using detail::ScanColumnStats;
 
 constexpr double kDefaultUnknownRows = 10000.0;
+constexpr double kGuessedListLength = 10.0;
 constexpr double kMaxEstimate = 1e300;
 constexpr double kDefaultEqSel = 0.1;
 constexpr double kDefaultRangeSel = 0.33;
@@ -620,6 +622,12 @@ Columns NeededFromInput(const BoundPlan& stage, const Columns& wanted) {
   // These pass their input's columns on.
   if (stage.single_row || stage.row_limit || stage.window || !stage.order.empty()) return wanted;
   Columns needed;
+  if (stage.unnest) {
+    const auto& outputs = stage.unnest->outputs;
+    for (size_t i = 0; i < outputs.size(); ++i)
+      if (Has(wanted, i) && !outputs[i].elements) Mark(needed, outputs[i].column);
+    return needed;
+  }
   const auto need = [&](const std::shared_ptr<const BoundExpr>& value) {
     if (const auto* column = UnwrapLosslessCol(value.get())) Mark(needed, column->column);
   };
@@ -630,6 +638,19 @@ Columns NeededFromInput(const BoundPlan& stage, const Columns& wanted) {
       if (Has(wanted, i)) need(stage.values[i]);
   }
   return needed;
+}
+
+// How many distinct values to expect of a column in the rows of two inputs together. For a grouping it is their sum at
+// most. For a join it is how many rows each value has, which adds up: an input with one row for each of many values
+// says nothing about the ten rows that each of a few has in the other. This is the geometric mean of both.
+std::optional<double> NdvOfBoth(const QueryStats& left, const QueryStats& right, size_t c) {
+  const auto of = [&](const QueryStats& side) { return c < side.col_ndv.size() ? side.col_ndv[c] : std::nullopt; };
+  const auto a = of(left), b = of(right);
+  if (left.rows <= 0.0) return b;
+  if (right.rows <= 0.0) return a;
+  if (!a || !b) return {};
+  const double rows_per_value = left.base_rows / std::max(1.0, *a) + right.base_rows / std::max(1.0, *b);
+  return std::sqrt((left.base_rows + right.base_rows) / std::max(1.0, rows_per_value) * (*a + *b));
 }
 
 QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
@@ -776,12 +797,14 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
 
   if (input.set_op) {
     const auto& s = *input.set_op;
-    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, {}, memo);
-    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, {}, memo);
+    const bool union_all = s.kind == detail::SetKind::UnionAll;
+    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, union_all ? wanted : Columns{}, memo);
+    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, union_all ? wanted : Columns{}, memo);
     switch (s.kind) {
       case detail::SetKind::UnionAll:
         stats.rows = left.rows + right.rows;
         stats.base_rows = left.base_rows + right.base_rows;
+        for (size_t c = 0; c < stats.col_ndv.size(); ++c) stats.col_ndv[c] = NdvOfBoth(left, right, c);
         break;
       case detail::SetKind::Intersect:
       case detail::SetKind::IntersectAll:
@@ -902,6 +925,20 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       const double after_off = std::max(0.0, stats.rows - static_cast<double>(stage.row_offset));
       stats.rows = std::min(after_off, static_cast<double>(*stage.row_limit));
       stats.base_rows = std::min(stats.base_rows, stats.rows);
+      stats.has_parquet_probe = false;
+      continue;
+    }
+
+    if (stage.unnest) {
+      // Nothing says how long the lists are.
+      stats.rows *= kGuessedListLength;
+      stats.base_rows *= kGuessedListLength;
+      std::vector<std::optional<double>> ndv(stage.schema.fields.size());
+      for (size_t i = 0; i < stage.unnest->outputs.size(); ++i)
+        if (const auto& o = stage.unnest->outputs[i]; !o.elements && o.column < stats.col_ndv.size())
+          ndv[i] = stats.col_ndv[o.column];
+      stats.col_ndv = std::move(ndv);
+      stats.unique.clear();
       stats.has_parquet_probe = false;
       continue;
     }

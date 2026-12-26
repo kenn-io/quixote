@@ -4,6 +4,7 @@
 #include "range_selection.h"
 #include "check.h"
 #include "kernels_ext.h"
+#include "date_lanes.h"
 #include "decimal_lanes.h"
 #include "string_ops.h"
 #include "group_hash.h"
@@ -14,10 +15,12 @@
 #include "parquet/rle_avx2.h"
 #endif
 #endif
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <vector>
 #include "test_platform.h"
 
 using namespace quixote::detail;
@@ -329,6 +332,53 @@ void CheckProducts() {
   }
 }
 
+// Every day of the range, with the vectors of this processor and with single numbers.
+void CheckDateParts() {
+  struct Single { using U = uint32_t; };
+  const auto compare = [](DatePart part, const Days& days, uint64_t count, const auto& expected) {
+    Days chosen, single;
+    DateParts(part, days, count, chosen);
+    DateSteps<Single>::Parts(part, days, count, single);
+    for (uint64_t i = 0; i < count; ++i) CHECK(chosen[i] == expected(days[i]) && single[i] == chosen[i]);
+  };
+  const auto date = [](uint32_t day) { return GregorianDate(day + kLaneDay); };
+  const auto number = [](int64_t year, int64_t month) { return static_cast<uint32_t>(DaysFromCivil(year, static_cast<int>(month), 1) - kLaneDay); };
+  const auto day_of_year = [&](uint32_t day) { return day - number(date(day).year, 1) + 1; };
+  for (uint32_t first = 0; first < kLaneDays; first += kLaneBlock) {
+    Days days;
+    const auto count = std::min<uint64_t>(kLaneBlock, kLaneDays - first);
+    for (uint32_t i = 0; i < count; ++i) days[i] = first + i;
+    compare(DatePart::Year, days, count, [&](uint32_t day) { return date(day).year; });
+    compare(DatePart::Quarter, days, count, [&](uint32_t day) { return (date(day).month + 2) / 3; });
+    compare(DatePart::Month, days, count, [&](uint32_t day) { return date(day).month; });
+    // The first day was a Monday.
+    compare(DatePart::Week, days, count, [&](uint32_t day) { return (day_of_year(day - day % 7 + 3) + 6) / 7; });
+    compare(DatePart::Day, days, count, [&](uint32_t day) { return date(day).day; });
+    compare(DatePart::DayOfYear, days, count, day_of_year);
+    compare(DatePart::DayOfWeek, days, count, [&](uint32_t day) { return (day + 1) % 7; });
+    compare(DatePart::IsoDayOfWeek, days, count, [&](uint32_t day) { return day % 7 + 1; });
+    compare(DatePart::MonthNumber, days, count, [&](uint32_t day) { return (date(day).year - kLaneYear) * 12 + date(day).month - 1; });
+    compare(DatePart::YearStart, days, count, [&](uint32_t day) { return number(date(day).year, 1); });
+    compare(DatePart::QuarterStart, days, count, [&](uint32_t day) { return number(date(day).year, (date(day).month - 1) / 3 * 3 + 1); });
+    compare(DatePart::MonthStart, days, count, [&](uint32_t day) { return number(date(day).year, date(day).month); });
+    compare(DatePart::MonthEnd, days, count, [&](uint32_t day) {
+      return number(date(day).year, date(day).month) + static_cast<uint32_t>(DaysInMonth(date(day).year, static_cast<int>(date(day).month))) - 1;
+    });
+  }
+  for (uint32_t month = 0; month < kLaneMonths; ++month) {
+    Days months, numbers, chosen, single;
+    months.fill(month);
+    for (uint32_t i = 0; i < 31; ++i) numbers[i] = i + 1;
+    DaysInMonths(months, numbers, 31, chosen);
+    DateSteps<Single>::InMonths(months, numbers, 31, single);
+    const auto year = kLaneYear + month / 12, of_year = month % 12 + 1;
+    for (uint32_t i = 0; i < 31; ++i) {
+      const auto day = std::min<uint32_t>(i + 1, static_cast<uint32_t>(DaysInMonth(int64_t{year}, static_cast<int>(of_year))));
+      CHECK(chosen[i] == number(year, of_year) + day - 1 && single[i] == chosen[i]);
+    }
+  }
+}
+
 void CheckGroupHashes() {
   GuardPage data, output;
   for (unsigned n = 0; n <= 257; ++n) {
@@ -345,6 +395,44 @@ void CheckGroupHashes() {
     for (unsigned i = 0; i < n; ++i)
       CHECK(hashes[i] == slots[HashNumericGroupKey(keys[i], true) & 31]);
   }
+}
+
+// Multiples of a number, and keys that differ only in some of their bits, wherever these are. Tables find the place of a
+// key by the first or by the last bits of its hash, so the keys must spread in both.
+void CheckGroupHashSpread() {
+  constexpr size_t kKeys = 4096, kPlaces = 1024;
+  std::vector<int64_t> keys;
+  std::vector<uint32_t> hashes(kKeys);
+  const auto check = [&] {
+    HashGroupKeys(keys.data(), keys.size(), hashes.data());
+    std::array<unsigned, kPlaces> first{}, last{};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      CHECK(hashes[i] == HashNumericGroupKey(keys[i], true));
+      ++first[hashes[i] / (UINT32_MAX / kPlaces + 1)];
+      ++last[hashes[i] % kPlaces];
+    }
+    // At most four keys for each place on average.
+    CHECK(*std::ranges::max_element(first) <= 24 && *std::ranges::max_element(last) <= 24);
+  };
+  keys.resize(kKeys);
+  for (int64_t step = 1; step <= 5000; ++step) {
+    for (size_t i = 0; i < kKeys; ++i) keys[i] = static_cast<int64_t>(i) * step;
+    check();
+  }
+  for (int shift = 0; shift < 64; ++shift) {
+    for (const uint64_t step : {1, 3, 10, 1000}) {
+      if (step > 1 && shift > 40) continue;  // The largest key has 64 bits.
+      for (const uint64_t start : {uint64_t{0}, uint64_t{1}, uint64_t{INT64_MAX}, 0 - uint64_t{1000}}) {
+        keys.resize(shift < 52 ? kKeys : size_t{1} << (64 - shift));
+        for (size_t i = 0; i < keys.size(); ++i) keys[i] = std::bit_cast<int64_t>(start + (i * step << shift));
+        check();
+      }
+    }
+  }
+  // Whole numbers as DOUBLE differ mostly in their first bits too.
+  keys.resize(kKeys);
+  for (size_t i = 0; i < keys.size(); ++i) keys[i] = std::bit_cast<int64_t>(static_cast<double>(i));
+  check();
 }
 
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
@@ -503,7 +591,9 @@ int main() {
 #if defined(QUIXOTE_TEST_DICTIONARY_AVX2)
   CheckDictionaryGathers();
 #endif
+  CheckDateParts();
   CheckGroupHashes();
+  CheckGroupHashSpread();
   CheckFilters<int32_t>();
   CheckFilters<int64_t>();
   CheckCompoundMask();

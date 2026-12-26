@@ -63,6 +63,8 @@ class QUIXOTE_EXPORT Expr {
   Expr ListAgg(std::vector<SortKey> order_by = {}) const;
   // The value in the first row of a group, which can be null. Without an order it is any row.
   Expr First(std::vector<SortKey> order_by = {}) const;
+  // The value in the last row of a group in an order, which it needs. It can be null.
+  Expr Last(std::vector<SortKey> order_by) const;
   // The value in the row where `by` is least or greatest. Rows where either is null do not count.
   Expr ArgMin(Expr by) const;
   Expr ArgMax(Expr by) const;
@@ -132,6 +134,9 @@ class QUIXOTE_EXPORT Expr {
   Expr Minute() const;
   Expr Second() const;
   Expr DateTrunc(std::string unit) const;
+  // The start of the bucket that a date or timestamp lies in, such as {15, "minute"}. Buckets of months count from
+  // January 2000 and all others from Monday, 3 January 2000.
+  Expr TimeBucket(int64_t count, std::string unit) const;
   Expr DayOfWeek() const;
   Expr IsoDayOfWeek() const;
   Expr DayOfYear() const;
@@ -182,7 +187,8 @@ class QUIXOTE_EXPORT Expr {
   // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;
-  // Characters `first` to `last`, both included. Negative positions count from the end.
+  // Characters `first` to `last` of a string, or these elements of a list, both included. Positions
+  // start at one, and negative ones count from the end.
   Expr Slice(Expr first, std::optional<Expr> last = {}) const;
   Expr Left(Expr count) const;
   Expr Right(Expr count) const;
@@ -232,6 +238,8 @@ class QUIXOTE_EXPORT Expr {
   std::shared_ptr<const detail::ExprNode> node_;
 };
 QUIXOTE_EXPORT Expr StructPack(std::vector<std::pair<std::string, Expr>> fields);
+// A list of these values in each row. No values give an empty list of Int32, which a cast makes any other.
+QUIXOTE_EXPORT Expr ListPack(std::vector<Expr> values);
 QUIXOTE_EXPORT Expr Col(std::string name);
 QUIXOTE_EXPORT Expr Lit(int64_t value);
 QUIXOTE_EXPORT Expr Lit(double value);

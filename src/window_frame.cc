@@ -28,12 +28,6 @@ Int128 DivideRounding(Int128 value, Int128 divisor, bool up) {
   return quotient + (up ? 1 : -1);
 }
 
-int64_t TicksPerDay(const Type& type) {
-  if (type == Type::Date32) return 1;
-  if (type == Type::Date64()) return 86400000;
-  return 86400 * TicksPerSecond(type.unit());
-}
-
 // Far past any date a key can hold, and small enough for the calendar arithmetic.
 constexpr int64_t kMonthLimit = 10'000'000'000'000;
 
@@ -303,7 +297,8 @@ class FrameBounds {
               const WindowPlan& window)
       : source_(std::move(frame)), rows_(resource) {
     if (source_) frame_ = *source_;
-    if (frame_.exclude != WindowFrame::Exclude::None) rows_.parts = 3;
+    one_side_ = frame_.exclude == WindowFrame::Exclude::Following || frame_.exclude == WindowFrame::Exclude::Preceding;
+    if (frame_.exclude != WindowFrame::Exclude::None && !one_side_) rows_.parts = 3;
     if (frame_.unit == WindowFrame::Unit::Range &&
         (frame_.start.kind == FrameEdge::Offset || frame_.end.kind == FrameEdge::Offset)) {
       key_ = window.keys[window.partition_keys];
@@ -370,6 +365,10 @@ class FrameBounds {
       frame.end = end.kind == FrameEdge::Unbounded ? all.end
                 : end.kind == FrameEdge::CurrentRow ? row + 1 : ShiftPast(row, end.distance, all);
     }
+    if (one_side_) {
+      if (frame_.exclude == WindowFrame::Exclude::Following) frame.end = std::min(frame.end, row + 1);
+      else frame.begin = std::max(frame.begin, row + 1);
+    }
     frame.end = std::max(frame.begin, frame.end);
     if (rows_.parts == 1) {
       rows_.ranges[0][output] = frame;
@@ -434,6 +433,7 @@ class FrameBounds {
 
   std::shared_ptr<const BoundFrame> source_;
   BoundFrame frame_;
+  bool one_side_ = false;  // Whether it leaves out all rows before or after the current one.
   FrameRows rows_;
   // Only for a range frame with a distance.
   std::optional<BoundPlan::OrderKey> key_;

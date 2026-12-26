@@ -37,6 +37,9 @@ struct TimeSlices {
   TimeSlices();
 };
 TimeSlices& TimeSliceSettings();
+// How many nanoseconds a context that has found nothing looks for a wake before it sleeps. A thread takes longer to get
+// up than many steps of a query last. It gives way at once to anybody who has work. A test can change this.
+std::atomic<int64_t>& LookTime();
 
 struct ExecutionContext {
   explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}
@@ -58,6 +61,9 @@ class QueryState {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
   bool IsTerminal() const noexcept;
+  // A different query has a CPU task, or is ready for one. A thread that idles now will soon be needed then. Any thread
+  // can ask, also one that has no CPU task.
+  bool OthersWork() const noexcept;
   // A different query has runnable CPU work without an I/O dependency, and the time slice of the
   // context on this thread is over.
   bool ShouldYield() const;
@@ -133,6 +139,9 @@ class QueryState {
   bool io_queued_ = false, has_runnable_cpu_ = false;
   // True while at least one context of this query is Ready and waiting for a CPU slot.
   std::atomic<bool> has_cpu_ready_{false};
+  // Whether any CPU task runs, for a look without the lock. It fills a gap here. Further up, it would push `wake_state_`
+  // off the cache line of the fields above, and each wake would touch one line more.
+  std::atomic<bool> works_{false};
   // Low bit records parked contexts. Each broadcast advances the generation by two.
   std::atomic<uint64_t> wake_state_{0};
   // Keep frequently updated context I/O bits off the scheduler bookkeeping line.

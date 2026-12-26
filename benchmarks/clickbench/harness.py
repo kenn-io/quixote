@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 from pathlib import Path
+import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -12,9 +13,10 @@ from benchmarks import first_run as first_runs
 from benchmarks.clickbench.compare import compare_tables
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION
+from benchmarks.failures import failure, in_seconds, say_failures, total_ms
 from benchmarks.kept_queries import KeptQueries
 from benchmarks.tpch.cpus import Turns
-from benchmarks.tpch.harness import host_info, naming_failure, time_runs, warm_times
+from benchmarks.tpch.harness import host_info, time_runs, warm_times
 
 Normalizer = Callable[[pa.Table, pa.Table], pa.Table]
 
@@ -135,9 +137,8 @@ def time_queries(
     normalize: Normalizer | None = None,
     rel_tol: float = 1e-5,
     abs_tol: float = 1e-5,
-    require_all: bool = True,
 ) -> list[dict]:
-    """Verify then time each query; raise on mismatch when require_all is True.
+    """Verify then time each query. One that fails or has a wrong answer gets a record with the error, and the next one runs.
 
     `register`, `first_run` and the two `measure` are as in the TPC-H harness.
     """
@@ -157,9 +158,9 @@ def time_queries(
         if qname in kept.records:
             records.append(kept.records[qname])
             continue
-        failure = ""
-        # A machine that is never quiet ends the run. Only a query's own failure may be recorded.
-        with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
+        failed: dict = {}
+        # A machine that is never quiet ends the run. Only a query's own failure is recorded.
+        with turns.query(last=qid == selected[-1]) as turn:
             try:
                 if not first_run:
                     answer, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
@@ -180,24 +181,13 @@ def time_queries(
                     samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
                     times = warm_times(samples_ms)
             except Exception as exc:
-                if require_all:
-                    raise
-                failure = f"{type(exc).__name__}: {exc}"
-        if not failure:
-            records.append({"query": qname, "status": "pass", "rows": answer.num_rows, **times,
-                            **({"turn": turn} if turn else {})})
-            kept.add(records[-1])
-            print(f"{qname}: median={times['median_ms']:9.1f} ms  rows={answer.num_rows}", flush=True)
-        else:
-            records.append(
-                {
-                    "query": qname,
-                    "status": "fail",
-                    "error": failure,
-                    **({"turn": turn} if turn else {}),
-                }
-            )
-            print(f"{qname}: FAIL ({failure})", flush=True)
+                failed = failure(qname, exc)
+        if failed:
+            records.append({**failed, **({"turn": turn} if turn else {})})
+            continue
+        records.append({"query": qname, "status": "pass", "rows": answer.num_rows, **times, **({"turn": turn} if turn else {})})
+        kept.add(records[-1])
+        print(f"{qname}: median={times['median_ms']:9.1f} ms  rows={answer.num_rows}", flush=True)
     return records
 
 
@@ -215,7 +205,6 @@ def build_report(
     manifest = load_manifest(data_dir)
     passed = sum(1 for r in records if r["status"] == "pass")
     failed = len(records) - passed
-    total_ms = round(sum(r["median_ms"] for r in records if r["status"] == "pass"), 3)
     return {
         "benchmark": "clickbench",
         "condition": FIRST_RUN if first_run else WARM_SESSION,
@@ -228,18 +217,19 @@ def build_report(
         "runs": runs,
         "settings": settings or {},
         "host": host_info(),
-        "total_median_ms": total_ms,
+        "total_median_ms": total_ms(records),
         "summary": {"passed": passed, "failed": failed, "total": len(records)},
         "queries": records,
     }
 
 
-def write_report(report: dict, out: Path | None) -> None:
+def write_report(report: dict, out: Path | None, *, allow_failures: bool = False) -> None:
+    """Write the report, and then end with an error if a query failed, unless the caller allows that."""
     print(
         f"{report['engine']} {report['version']} ClickBench ({report['dataset']}, "
         f"{report['rows']} rows) {report['threads']}t: "
         f"{report['summary']['passed']}/{report['summary']['total']} passed, "
-        f"total={report['total_median_ms'] / 1000:.2f} s",
+        f"total={in_seconds(report['total_median_ms'])}",
         flush=True,
     )
     if out:
@@ -247,3 +237,5 @@ def write_report(report: dict, out: Path | None) -> None:
         tmp = out.with_suffix(out.suffix + ".tmp")
         tmp.write_text(json.dumps(report, indent=2) + "\n")
         tmp.replace(out)
+    if say_failures(report["queries"]) and not allow_failures:
+        sys.exit(1)

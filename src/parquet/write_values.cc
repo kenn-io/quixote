@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "write_values.h"
 #include "write_delta.h"
+#include "temporal.h"
 #include <array>
 #include <bit>
 
@@ -41,6 +42,15 @@ std::pair<Int128, Int128> PackIntegers(Type type, std::span<const std::string_vi
     }
     return {low, high};
   };
+  if (type.is_time()) {
+    const auto range = type.unit() == TimeUnit::Second ? pack.template operator()<int32_t, false, true>()
+                       : type.id() == TypeId::kTime32  ? pack.template operator()<int32_t>()
+                                                       : pack.template operator()<int64_t>();
+    const auto ticks = TicksPerSecond(type.unit() == TimeUnit::Second ? TimeUnit::Milli : type.unit());
+    if (!values.empty() && (range.first < 0 || range.second >= 86'400 * Int128(ticks)))
+      throw EngineError(ErrorCode::Invalid, "Parquet TIME requires values from 00:00:00 to before 24:00:00");
+    return range;
+  }
   switch (type.id()) {
     case TypeId::kDate64: return pack.template operator()<int64_t, true>();
     case TypeId::Timestamp:
@@ -150,7 +160,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
   if (!type.has_byte_offsets()) {
     Bytes delta(resource), ids(resource);
     if constexpr (std::endian::native == std::endian::little) {
-      if ((type == Type::Int32 || type == Type::Date64()) && TryEncodeDelta(output, 32, delta))
+      if ((type == Type::Int32 || type == Type::Date64() || type.id() == TypeId::kTime32) && TryEncodeDelta(output, 32, delta))
         best = Delta;
     }
     const auto limit = best == Delta ? delta.size() : output.size();

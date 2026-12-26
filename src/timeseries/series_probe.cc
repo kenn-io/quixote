@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "series_probe.h"
+#include <algorithm>
 
 namespace quixote::detail {
 SeriesProbe::SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
                          const JoinPlan& plan, SeriesColumns right, size_t contexts, SeriesStepRows steps)
     : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-      probe_rows_(std::max<size_t>(1, steps.probe)), locals_(contexts, resource_.get()),
+      probe_rows_(std::max<size_t>(1, steps.probe)), arrived_(resource_.get()), locals_(contexts, resource_.get()),
       window_(contexts * 2, resource_.get()) {
   index_.emplace(resource_, plan.right.plan->schema, std::move(right), std::max<size_t>(1, steps.build));
 }
@@ -31,7 +32,7 @@ InvokeResult SeriesProbe::Build(QueryState& query, OutputState& right, OutputSta
   return Advance(query, output, built);
 }
 
-// One context at a time takes rows, so that the index gets them in their order.
+// One context at a time takes rows. The index gets them in their order, at the end if they do not come in it.
 InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
   // Whoever clears the flag has the index to itself. After an error it stays cleared, because the index
   // may then be incomplete, and other contexts can still come here before the query ends.
@@ -41,15 +42,25 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
     ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
     for (;;) {
       std::optional<Batch> batch;
+      uint64_t place = 0;
       {
         std::lock_guard in(right.mutex);
-        batch = right.TakeBatch(&wake);
+        batch = right.TakeBatch(&wake, &place);
         finished = !batch && right.finished;
       }
       if (!batch) break;
       any = true;
       if (output.op) output.op->BuildInput(batch->num_rows());
-      index_->Append(budget_, std::move(*batch));
+      if (right.ordered_output) index_->Append(budget_, std::move(*batch));
+      else arrived_.emplace_back(place, std::move(*batch));
+    }
+    if (finished && !arrived_.empty()) {
+      std::ranges::sort(arrived_, {}, [](const auto& batch) { return batch.first; });
+      for (auto& [place, batch] : arrived_) {
+        index_->Append(budget_, *batch);
+        batch.reset();  // The index may have made a wider copy.
+      }
+      arrived_.clear();
     }
   }
   if (finished) return Advance(query, output, built);

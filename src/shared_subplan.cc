@@ -5,6 +5,7 @@
 #include "host_function.h"
 #include "iterate.h"
 #include "scan_predicate.h"
+#include "semi_joins.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
@@ -79,17 +80,28 @@ void SharedReader::Release() noexcept {
   const auto part = std::exchange(part_, nullptr);
   if (!part) return;
   std::optional<Table> last;  // freed after the lock
+  std::shared_ptr<const StoredRows> last_stored;
   std::lock_guard lock(part->output->mutex);
   part->readers.erase(std::ranges::find(part->readers, output_));
-  if (part->readers.empty()) last.swap(part->output->table);
+  if (!part->readers.empty()) return;
+  last.swap(part->output->table);
+  last_stored.swap(part->stored);
 }
 
 InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
-  // Both are freed after the lock. `rows` keeps what this call reads: the last reader can take the
+  // Freed after the lock. `rows` keeps what this call reads: the last reader can take the
   // table away while the rows are copied without the lock.
   std::optional<Table> rows, unread;
+  std::shared_ptr<const StoredRows> unread_stored;
   std::unique_lock lock(output->mutex);
-  if (!output->table || output->finished || query.IsTerminal()) return result;
+  if (output->finished || query.IsTerminal()) return result;
+  if (stored) {
+    if (readers.empty()) unread_stored.swap(stored);
+    output->finished = true;
+    output->Notify();
+    return result;
+  }
+  if (!output->table) return result;
   rows = output->table;
   const auto& table = *rows;
   const auto batches = table.batches();
@@ -339,7 +351,7 @@ size_t OrderDependentStages(const BoundPlan& plan) {
   };
   size_t count = 0;
   for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-    count += stage->row_limit.has_value() + stage->ExtendsRows() +
+    count += stage->row_limit.has_value() + stage->CanAnswerDifferently() +
              (stage->aggregate && !std::ranges::all_of(stage->values, order_free));
   }
   return count;
@@ -505,6 +517,7 @@ class SharedPlanner {
           if (part_use.share || kept_.contains(part.get())) {
             // Another part of the query, or the recursion around this one, has these rows already.
             rows = input.input->shared;
+            rows->in_memory = true;
             recursion->borrowed.push_back(rows);
           } else {
             rows = std::make_shared<SharedResult>();
@@ -541,7 +554,7 @@ class SharedPlanner {
  private:
   // Do not lower this to share more. Several readers side by side cost a fixed number of evaluations,
   // and only nodes inside each other make it grow with each level. A shared node has to hold its rows,
-  // which cannot go to disk, while evaluating it again may need next to no memory. With 8 in a row the
+  // which need a spill directory to go to disk, while evaluating it again may need next to no memory. With 8 in a row the
   // query would evaluate the node 256 times, so it only holds many rows where it would take long
   // without that. With 4, a query of 2 s failed with ten times the memory that it needs.
   static constexpr size_t kRepeated = 8;
@@ -614,6 +627,7 @@ class PlanCopy {
       auto result = std::make_shared<SharedResult>();
       result->output->internal_sink = true;
       result->coalesce = producer.result->coalesce;
+      result->in_memory = producer.result->in_memory;
       results_.emplace(producer.result.get(), result);
       copies.push_back({std::move(input), producer.plan, std::move(result)});
     }
@@ -696,6 +710,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   auto [root, producers] = BuildPlan(data, collect, contexts);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
+  UseSemiJoins(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);
 }

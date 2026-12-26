@@ -25,6 +25,7 @@
 #include <limits>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/optional.h>
@@ -182,17 +183,19 @@ std::vector<SortKey> SortKeys(nb::handle order_by) {
   else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
   return keys;
 }
+// The count and unit of a timedelta or a pair such as (1, "month"). Nothing for any other value.
+std::optional<std::pair<int64_t, std::string>> Interval(nb::handle value) {
+  if (PyTuple_Check(value.ptr()) && nb::len(value) == 2)
+    return std::pair{nb::cast<int64_t>(value[0]), nb::cast<std::string>(value[1])};
+  const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
+  if (!nb::isinstance(value, timedelta)) return {};
+  // Python's division of two timedeltas is exact.
+  return std::pair{nb::cast<int64_t>(value.attr("__floordiv__")(timedelta(0, 0, 1))), std::string("microsecond")};
+}
 FrameBound FrameEdge(nb::handle offset) {
   if (offset.is_none()) return {};
-  if (PyTuple_Check(offset.ptr())) {
-    if (nb::len(offset) != 2) throw nb::type_error("an interval frame offset is a (count, unit) pair");
-    return {nb::cast<int64_t>(offset[0]), nb::cast<std::string>(offset[1])};
-  }
-  if (nb::isinstance(offset, nb::module_::import_("datetime").attr("timedelta"))) {
-    // Python's division of two timedeltas is exact.
-    auto micros = offset.attr("__floordiv__")(nb::module_::import_("datetime").attr("timedelta")(0, 0, 1));
-    return {nb::cast<int64_t>(micros), "microsecond"};
-  }
+  if (auto interval = Interval(offset)) return {interval->first, std::move(interval->second)};
+  if (PyTuple_Check(offset.ptr())) throw nb::type_error("an interval frame offset is a (count, unit) pair");
   return Literal(offset);
 }
 // The time columns and the keys of a join that matches rows by time.
@@ -219,7 +222,9 @@ WindowFrame::Exclude FrameExclusion(nb::handle exclude) {
   if (name == "current_row") return WindowFrame::Exclude::CurrentRow;
   if (name == "group") return WindowFrame::Exclude::Group;
   if (name == "ties") return WindowFrame::Exclude::Ties;
-  throw nb::value_error("exclude must be 'current_row', 'group', 'ties' or None");
+  if (name == "following") return WindowFrame::Exclude::Following;
+  if (name == "preceding") return WindowFrame::Exclude::Preceding;
+  throw nb::value_error("exclude must be 'current_row', 'group', 'ties', 'following', 'preceding' or None");
 }
 ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   ExecutionOptions options;
@@ -930,6 +935,11 @@ void Bind(nb::module_& module) {
     .def("minute", &Expr::Minute)
     .def("second", &Expr::Second)
     .def("date_trunc", &Expr::DateTrunc, "unit"_a)
+    .def("time_bucket", [](const Expr& e, nb::handle width) {
+      auto interval = Interval(width);
+      if (!interval) throw nb::type_error("the width of a time bucket must be a timedelta or a (count, unit) pair");
+      return e.TimeBucket(interval->first, std::move(interval->second));
+    }, "width"_a, "The start of the bucket that a date or timestamp lies in. width is a timedelta or a pair such as (3, 'month').")
     .def("day_of_week", &Expr::DayOfWeek)
     .def("iso_day_of_week", &Expr::IsoDayOfWeek)
     .def("day_of_year", &Expr::DayOfYear)
@@ -1065,6 +1075,9 @@ void Bind(nb::module_& module) {
     .def("first", [](const Expr& e, nb::handle order_by) { return e.First(SortKeys(order_by)); },
          nb::kw_only(), "order_by"_a = nb::none(),
          "The value in the first row of a group, which can be null. Without order_by it is any row.")
+    .def("last", [](const Expr& e, nb::handle order_by) { return e.Last(SortKeys(order_by)); },
+         nb::kw_only(), "order_by"_a,
+         "The value in the last row of a group in an order, which can be null.")
     .def("arg_min", [](const Expr& e, nb::handle by) { return e.ArgMin(Named(by)); }, "by"_a,
          "The value in the row where by is least. Rows where either is null do not count.")
     .def("arg_max", [](const Expr& e, nb::handle by) { return e.ArgMax(Named(by)); }, "by"_a,
@@ -1126,12 +1139,9 @@ void Bind(nb::module_& module) {
         return e.EwmMean(-std::expm1(-std::log(2.) / rows), adjust);
       }
       if (!adjust) throw nb::value_error("a half_life in time works only with adjust=True");
-      if (PyTuple_Check(half_life.ptr()) && nb::len(half_life) == 2)
-        return e.EwmMeanByTime(nb::cast<int64_t>(half_life[0]), nb::cast<std::string>(half_life[1]));
-      const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
-      if (!nb::isinstance(half_life, timedelta))
-        throw nb::type_error("half_life must be a number of rows, a timedelta or a (count, unit) pair");
-      return e.EwmMeanByTime(nb::cast<int64_t>(half_life.attr("__floordiv__")(timedelta(0, 0, 1))), "microsecond");
+      auto interval = Interval(half_life);
+      if (!interval) throw nb::type_error("half_life must be a number of rows, a timedelta or a (count, unit) pair");
+      return e.EwmMeanByTime(interval->first, std::move(interval->second));
     }, nb::kw_only(), "span"_a = nb::none(), "half_life"_a = nb::none(), "alpha"_a = nb::none(), "adjust"_a = true,
        "Average the rows of the partition up to this one with weights that fall with their age, for use in\n"
        "window(). Give the age in rows as a span, half-life or alpha, or as a half-life in time.")
@@ -1165,6 +1175,12 @@ void Bind(nb::module_& module) {
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
     return StructPack(std::move(values));
   });
+  module.def("list_", [](nb::args args) {
+    std::vector<Expr> values;
+    values.reserve(args.size());
+    for (auto arg : args) values.push_back(Expression(arg));
+    return ListPack(std::move(values));
+  }, "Return a list of these values in each row. No values give an empty list of int32; cast it to another type.");
   module.def("make_date", [](nb::handle year, nb::handle month, nb::handle day) {
     return MakeDate(Expression(year), Expression(month), Expression(day));
   }, "year"_a, "month"_a, "day"_a, "Build a Date32 from integers; a row out of range is an error.");
@@ -1209,7 +1225,7 @@ void Bind(nb::module_& module) {
   };
   define_frame("rows_between", WindowFrame::Unit::Rows,
       "A frame between two row offsets from the current row. Negative offsets come before it.\n"
-      "None reaches the end of the partition. exclude is 'current_row', 'group' or 'ties'.");
+      "None reaches the end of the partition. exclude is 'current_row', 'group', 'ties', 'following' or 'preceding'.");
   define_frame("range_between", WindowFrame::Unit::Range,
       "A frame between two distances from the current row's order key. Pass numbers, or a\n"
       "timedelta or (count, unit) pair such as (-1, 'month') for dates and times. Zero includes\n"
@@ -1310,6 +1326,16 @@ void Bind(nb::module_& module) {
        "Add to each row named aggregates over the rows of the other query with equal keys whose time lies between\n"
        "start and end, counted from the row's own time. None leaves a side open. closed says which end points count.\n"
        "Neither input needs an order. All rows stay, in their order.")
+    .def("fill_gaps", [](const PyQuery& self, std::string on, nb::object by, nb::object every, nb::object carry,
+                         nb::object zero, nb::object within) {
+      GapOptions options{ColumnNames(carry), ColumnNames(zero), FrameEdge(within)};
+      return std::make_unique<PyQuery>(self.value->FillGaps(std::move(on), ColumnNames(by), FrameEdge(every),
+          std::move(options)), self.session);
+    }, "on"_a, "by"_a = nb::none(), nb::kw_only(), "every"_a, "carry"_a = nb::none(), "zero"_a = nb::none(),
+       "within"_a = nb::none(),
+       "Add the rows that are missing in time series: between two times of a series, one for each step of every.\n"
+       "In an added row the columns in carry take the last value of the series that is not null, those in zero\n"
+       "are 0 and all others are null. within limits how long a value is carried. All rows stay as they are.")
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
@@ -1347,7 +1373,8 @@ void Bind(nb::module_& module) {
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
-                            const std::string& compression, nb::typed<nb::handle, int> row_group_rows,
+                            const std::string& compression, nb::handle compression_level,
+                            nb::typed<nb::handle, int> row_group_rows,
                             nb::typed<nb::handle, int> page_rows, bool overwrite, nb::handle memory, nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_PARQUET
       const auto native_path = FilePath(path);
@@ -1359,6 +1386,14 @@ void Bind(nb::module_& module) {
       else if (compression == "gzip") options.compression = ParquetCompression::Gzip;
       else if (compression == "lz4") options.compression = ParquetCompression::Lz4Raw;
       else if (compression != "zstd") throw nb::value_error("compression must be zstd, snappy, lz4, gzip or uncompressed");
+      if (!compression_level.is_none()) {
+        if (!PyLong_Check(compression_level.ptr()) || PyBool_Check(compression_level.ptr()))
+          throw nb::type_error("compression_level must be an integer or None");
+        int overflow = 0;
+        const auto level = PyLong_AsLongAndOverflow(compression_level.ptr(), &overflow);
+        // The writer rejects zero with the levels that it takes.
+        options.compression_level = overflow || !std::in_range<int>(level) ? 0 : static_cast<int>(level);
+      }
       return Run([&] {
         using namespace detail::parquet_write;
         return StartWrite(*self.value, OpenWriteFile(native_path, overwrite), options, execution);
@@ -1366,9 +1401,9 @@ void Bind(nb::module_& module) {
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
-    }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "row_group_rows"_a = 131072,
+    }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "compression_level"_a = nb::none(), "row_group_rows"_a = 131072,
        "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
-       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
+       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\ncompression_level is for zstd only, from 1 (the default) to 22.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
     .def("sink_vortex", [](const PyQuery& self, nb::handle path, bool overwrite, nb::handle memory,
                            nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_VORTEX

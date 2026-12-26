@@ -3,6 +3,7 @@
 #include "write_file.h"
 #include "write_metadata.h"
 #include "quixote/error.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -216,6 +217,23 @@ void WriteFile::WriteMany(std::span<const ByteBuffer> parts) {
   for (const auto& part : parts) Write(part.view());
 }
 void IndexSpool::Append(std::span<const std::byte> bytes) {
+  if (const auto size = memory_.size() + bytes.size(); !file_ && size <= most_) {
+    try {
+      if (size > memory_.capacity()) memory_.reserve(std::min(most_, std::max<std::size_t>(2 * size, 1024)));
+      memory_.insert(memory_.end(), bytes.begin(), bytes.end());
+      return;
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+  }
+  if (!memory_.empty()) {
+    WriteToFile(memory_);
+    std::pmr::vector<std::byte>(memory_.get_allocator()).swap(memory_);
+  }
+  WriteToFile(bytes);
+}
+
+void IndexSpool::WriteToFile(std::span<const std::byte> bytes) {
   if (!file_) {
     file_.reset(std::tmpfile());
     if (!file_) IOError("create Parquet index spool");
@@ -226,6 +244,7 @@ void IndexSpool::Append(std::span<const std::byte> bytes) {
 }
 
 void IndexSpool::CopyTo(WriteFile& out) {
+  if (!memory_.empty()) out.Write(memory_);
   if (!file_) return;
   if (std::fseek(file_.get(), 0, SEEK_SET)) IOError("rewind Parquet index spool");
   std::array<std::byte, 8192> buffer;

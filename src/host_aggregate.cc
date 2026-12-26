@@ -270,10 +270,12 @@ class HostGroupStep {
   InvokeResult Read(QueryState& query, Context& context) {
     auto& channel = *input_->channel;
     std::optional<Batch> batch;
+    uint64_t place = 0;  // Of the first row, see KernelScratch.
     bool wake = false, all_read = false;
     {
       std::lock_guard lock(channel.mutex);
-      batch = channel.TakeBatch(&wake);
+      batch = channel.TakeBatch(&wake, &place);
+      if (batch && !channel.has_places) place = std::exchange(taken_rows_, taken_rows_ + batch->num_rows());
       if (batch) ++reading_;
       else if (channel.finished && !reading_ && !planned_) all_read = planned_ = true;
     }
@@ -288,7 +290,7 @@ class HostGroupStep {
     }
     if (!batch) return InvokeResult::Waiting;
     if (output_->op) output_->op->Input(batch->num_rows());
-    if (batch->num_rows()) Update(query, context, *batch);
+    if (batch->num_rows()) Update(query, context, *batch, place);
     batch.reset();
     std::lock_guard lock(channel.mutex);
     --reading_;  // If that was the last batch, this context finds out when it comes back.
@@ -309,7 +311,7 @@ class HostGroupStep {
       (*context.places)[c].Make(query, found.size() - found.states[c].size(), found.states[c]);
   }
 
-  void Update(QueryState& query, Context& context, const Batch& batch) {
+  void Update(QueryState& query, Context& context, const Batch& batch, uint64_t place) {
     const auto budget = query.budget();
     if (!context.groups) {
       context.reader = std::make_unique<Reader>(budget);
@@ -317,6 +319,7 @@ class HostGroupStep {
     }
     auto& found = *context.groups;
     auto& reader = *context.reader;
+    reader.scratch.place = place;
     const auto columns = Columns(batch);
     const uint64_t most = settings_.batch_rows ? settings_.batch_rows : 32768;
     for (uint64_t begin = 0; begin < batch.num_rows(); begin += most) {
@@ -629,8 +632,10 @@ class HostGroupStep {
   std::optional<StateMemory> memory_;  // Outlives all states and groups.
   // The places of all states are in here, so this outlives what follows.
   std::vector<Context> contexts_;
-  // Under the lock of the input channel: how many contexts work on a batch, and whether one plans the merge.
+  // Under the lock of the input channel: how many contexts work on a batch, how many rows they have taken, and
+  // whether one plans the merge.
   size_t reading_ = 0;
+  uint64_t taken_rows_ = 0;
   bool planned_ = false;
   enum class Phase : uint8_t { Read, Divide, Merge };
   std::atomic<Phase> phase_{Phase::Read};

@@ -29,6 +29,24 @@ inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint
   AddRun(runs, {column, column ? column->offset + row : 0, 1});
 }
 
+// Stops a loop over long values soon after its query is cancelled.
+class StopCheck {
+ public:
+  StopCheck(const QueryState* query, const char* message) : query_(query), message_(message) {}
+  // Call it before the work on so many bytes.
+  void Add(uint64_t bytes) {
+    if (bytes < kEvery - bytes_) bytes_ += bytes;
+    else Look(bytes);
+  }
+
+ private:
+  static constexpr uint64_t kEvery = 8 << 20;
+  void Look(uint64_t bytes);
+  const QueryState* query_;
+  const char* message_;
+  uint64_t bytes_ = kEvery;  // The first call checks.
+};
+
 // A field of a struct, or the elements of a list, as stored. A field that may not be null has nulls only where
 // the whole struct is null. It gets no bitmap for them, because a reader of the field alone takes such a bitmap
 // for an error.

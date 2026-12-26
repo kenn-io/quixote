@@ -199,8 +199,8 @@ void PrepareMerge(const MergeAst& merge, PreparedChanges& out) {
                            std::to_string(all->pos.line) + " before it has no condition and takes every row");
     if (!clause.condition) all = &clause;
     const auto check = [&](const ExprAst& expr) {
-      if (ContainsAggregate(expr) || ContainsWindow(expr))
-        Fail(expr.pos, "MERGE cannot use aggregate or window functions in its clauses; use a scalar subquery");
+      if (ContainsAggregate(expr) || ContainsWindow(expr) || ContainsUnnest(expr))
+        Fail(expr.pos, "MERGE cannot use aggregate or window functions or unnest in its clauses; use a scalar subquery");
     };
     if (clause.condition) check(*clause.condition);
     for (const auto& a : clause.assignments) check(a.second);

@@ -88,8 +88,8 @@ class PartitionedKeys {
         uint32_t absent = 0;
         for (uint32_t i = 0; i < n; ++i)
           if (!swiss_util::GetBit(s.matches.data(), i)) s.absent[absent++] = i;
-        part.table.map_new_keys(absent, s.absent.data(), s.hashes.data(), s.groups.data(), &s.workspace, equal,
-                                append, &rows);
+        part.table.map_new_keys(absent, s.absent.data(), s.hashes.data(), s.slots.data(), s.groups.data(), &s.workspace,
+                                equal, append, &rows);
         for (uint32_t i = 0; next && i < n; ++i) {
           auto& chain = part.chains[s.groups[i]];
           const auto row = rows.entries[i].row;

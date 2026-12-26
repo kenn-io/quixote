@@ -54,10 +54,10 @@ ConstantColumn::ConstantColumn(const Value& value, const std::shared_ptr<MemoryL
       value_ = type_.precision() > 9 ? BytesOf(static_cast<int64_t>(number)) : BytesOf(static_cast<int32_t>(number));
       encoding_ = {static_cast<uint8_t>(value_.size()), false};
     }
-  } else if (type_.integer_bits() == 64 || type_ == Type::Float64 || id == TypeId::Timestamp) {
+  } else if (type_.integer_bits() == 64 || type_ == Type::Float64 || id == TypeId::Timestamp || id == TypeId::kTime64) {
     value_ = BytesOf(bits);
     encoding_ = {8, false};
-  } else if (type_.integer_bits() || type_ == Type::Float32 || type_ == Type::Date32) {
+  } else if (type_.integer_bits() || type_ == Type::Float32 || type_ == Type::Date32 || id == TypeId::kTime32) {
     value_ = BytesOf(static_cast<int32_t>(bits));
     encoding_ = {4, false};
   } else {
@@ -65,6 +65,10 @@ ConstantColumn::ConstantColumn(const Value& value, const std::shared_ptr<MemoryL
   }
   if (null_) value_.clear();
   if (ledger) charge_.emplace(ledger, sizeof(*this) + value_.capacity());
+}
+
+Value ConstantColumn::Zero(const Type& type) {
+  return type.id() == TypeId::Decimal128 ? ValueAccess::Decimal(type, 0) : ValueAccess::Make(type, 0);
 }
 
 int64_t ConstantColumn::PageRows() const {

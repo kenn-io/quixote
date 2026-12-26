@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "nested.h"
+#include <memory>
+#include <memory_resource>
 
 namespace quixote::detail {
 // Bytes that compare like a list, struct or map, so that it can be a key wherever bytes can. They compare
@@ -23,4 +25,22 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
 // The values of `rows` such keys, where get(i) returns nothing for a null.
 Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t rows,
                   const std::function<StringValue(size_t)>& get, const QueryState* query = nullptr);
+
+// Compares lists, structs or maps of two columns in the order of their keys, without making any. It stops within
+// long values when the query, if there is one, is cancelled.
+class NestedOrder {
+ public:
+  NestedOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource,
+              const QueryState* query = nullptr);
+  NestedOrder(NestedOrder&&) noexcept;
+  ~NestedOrder();
+  // Which row goes first, as a negative or positive number or zero. Neither is null. Rows count from the start of
+  // the buffers.
+  int Compare(uint64_t a, uint64_t b) const;
+  bool Equal(uint64_t a, uint64_t b) const;
+
+ private:
+  struct Levels;
+  std::unique_ptr<Levels> levels_;
+};
 }  // namespace quixote::detail

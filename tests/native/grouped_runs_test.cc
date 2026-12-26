@@ -326,6 +326,45 @@ void ShortestRunsInEveryBatch() {
   }
 }
 
+// A staged row has only four bytes for a number if they are enough, for a sum too. So every integer type is grouped, added
+// up and compared with its least and greatest value, in runs and in rows that join others with their keys.
+void EndsOfEveryIntegerType() {
+  const Schema schema{{{"i8", Type::Int8, true}, {"u8", Type::UInt8, true}, {"i16", Type::Int16, true}, {"u16", Type::UInt16, true},
+                       {"i32", Type::Int32, true}, {"u32", Type::UInt32, true}, {"date", Type::Date32, true}, {"i64", Type::Int64, true}, {"three", Type::Int64, false}}};
+  const std::vector<std::vector<Cell>> groups{{INT8_MIN, 0, INT16_MIN, 0, INT32_MIN, 0, INT32_MIN, INT64_MIN},
+      {INT8_MAX, UINT8_MAX, INT16_MAX, UINT16_MAX, INT32_MAX, UINT32_MAX, INT32_MAX, INT64_MAX}, std::vector<Cell>(8), std::vector<Cell>(8, 1)};
+  const size_t types = groups[0].size();
+  for (const size_t run : {1, 16}) {
+    std::vector<std::vector<Cell>> columns(types + 1);
+    for (size_t r = 0; r < 4096; ++r) {
+      for (size_t c = 0; c < types; ++c) columns[c].push_back(groups[r / run % 4][c]);
+      columns[types].push_back(r / run % 3);
+    }
+    for (size_t c = 0; c < types; ++c) for (const size_t keys : {1, 2, 3}) {
+      std::vector<Expr> by;
+      std::map<std::vector<Cell>, std::vector<Cell>> sums, extremes;
+      for (size_t k = 0; k < keys; ++k) by.push_back(Col(schema.fields[(c + 3 * k) % types].name));
+      for (const auto& group : groups) {
+        std::vector<Cell> key;
+        for (size_t k = 0; k < keys; ++k) key.push_back(group[(c + 3 * k) % types]);
+        const auto value = group[c];
+        extremes[key] = {1024, value, value};
+        sums[key] = {1024, value ? Cell{int64_t(uint64_t(*value) * 1024)} : Cell{}, value ? Cell{Bits(double(*value))} : Cell{}};
+      }
+      const auto value = Col(schema.fields[c].name);
+      // Each of these three groups has all four values.
+      const auto mixed = Partition(BindGroupBy(BindInput(schema), {Col("three")}, {value.Min(), value.Max()}), schema, columns);
+      CHECK(mixed.groups.size() == 3);
+      for (const auto& [_, ends] : mixed.groups) CHECK(ends == (std::vector<Cell>{groups[0][c], groups[1][c]}));
+      const auto found = Partition(BindGroupBy(BindInput(schema), by, {CountRows(), value.Min(), value.Max()}), schema, columns);
+      CHECK(found.groups == extremes && found.staged == (run == 1 ? 4096 : 256));
+      if (schema.fields[c].type == Type::Date32 || schema.fields[c].type == Type::Int64) continue;
+      const auto added = Partition(BindGroupBy(BindInput(schema), by, {CountRows(), value.Sum(), value.Avg()}), schema, columns);
+      CHECK(added.groups == sums && added.staged == 16);  // Each stands for at most 256 rows.
+    }
+  }
+}
+
 // The digits of a float sum depend on the order of the additions, so its rows stay single.
 void FloatSumsStaySingle() {
   const Schema schema{{{"k", Type::Int64, false}, {"x", Type::Float64, false}}};
@@ -373,6 +412,7 @@ int main() {
   try {
     ARunIsOneStagedRow();
     RunsAndNulls();
+    EndsOfEveryIntegerType();
     FloatSumsStaySingle();
     DecimalRunsBeyond64Bits();
     RowsOfARunStillJoin();

@@ -2,6 +2,10 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "expression_reuse.h"
+#include "list_join.h"
+#include "list_search.h"
+#include "list_series.h"
+#include "map_pack.h"
 #include "nested.h"
 #include "runtime.h"
 
@@ -125,8 +129,8 @@ void StringPool::Grow() {
 
 char* BuiltText::Allocate(size_t size) {
   if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < size) {
-    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
-    blocks_.emplace_back().reserve(std::max(doubled, size));
+    const auto next = NextRoom();
+    blocks_.emplace_back().reserve(std::max(next, size));
   }
   // The block has room, so growing it does not move it.
   auto& block = blocks_.back();
@@ -189,6 +193,8 @@ std::string FailureMessage(const BoundExpr& expr) {
       return FailureMessage(**std::ranges::find_if(expr.part_casts, converts));
     return "invalid cast: a value cannot be converted to " + expr.type.ToString();
   }
+  if (expr.op == Op::Concat) return "concatenated text exceeds the output offset limit";
+  if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -239,13 +245,17 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
       // An operator can discard an operand's failure, as CASE does for a branch
       // it does not take. The operand is the cause if the operator succeeds
       // with a constant in its place.
-      if (candidate->type.is_nested()) continue;
+      const bool nested = candidate->type.is_nested();  // Its constant can only be NULL.
       auto without = *failed;
-      *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, candidate->type, false});
+      *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{nested ? Op::TypedNull : Op::Literal, candidate->type, nested});
       if (!fails(without)) cause = candidate.get();
     }
     // Without a single cause, as when two operands that are both used fail, name the first.
-    if (!first) throw EngineError(ErrorCode::Invalid, FailureMessage(*failed));
+    if (!first) {
+      if (failed->op == Op::MapPack) throw EngineError(ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
+      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace;
+      throw EngineError(too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
+    }
     failed = cause ? cause : first;
   }
 }
@@ -282,6 +292,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   if (scratch.slots[slot].keeps) scratch.slots[slot].keeps.reset();
+  if (expr.op == Op::Unreadable) throw EngineError(ErrorCode::NotImplemented, expr.text);
   if (expr.op == Op::TypedNull) {
     auto& out = scratch.slots[slot];
     out.validity.assign((count + 7) / 8, 0);
@@ -534,8 +545,14 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     if (!string) scratch.next = slot + 1;
     return result;
   }
+  if (expr.op == Op::Series) return MakeSeriesLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.type.is_nested() && (expr.op == Op::IfElse || expr.op == Op::Coalesce) && MakesSeries(expr))
+    return ChooseSeriesLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::MapPack) return MakeMaps(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
-      ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
+      ComparesNested(expr))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
   if (Vector chosen; EvaluateArms(scratch, slot, expr, batch, begin, count, selection, narrow_decimals, chosen)) return chosen;
   const bool connects = expr.op == Op::And || expr.op == Op::Or;

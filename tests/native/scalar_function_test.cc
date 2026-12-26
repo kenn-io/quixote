@@ -188,6 +188,10 @@ const std::vector<Accepted> kAccepted{
     // Inside expressions, aggregates and window functions.
     {"SELECT id, @(x) + 1 > 3 OR id = 1 FROM t", kEveryX},
     {"SELECT sum(@(x)), count(@(x)) FROM t", kEveryX},
+    // A column that is a bare NULL is a column all the same, and not a constant.
+    {"SELECT sum(@(h)), count(*) FROM (SELECT NULL AS h UNION ALL SELECT NULL) q", {{}, {}}},
+    {"SELECT sum(@(coalesce(h, id))), count(*) FROM (SELECT id, NULL AS h FROM t WHERE id < 3) q", {1, 2}},
+    {"SELECT sum(@(CASE WHEN h IS NULL THEN CAST(-4 AS BIGINT) END)), count(*) FROM (SELECT NULL AS h) q", {-4}},
     {"SELECT g, avg(@(x)) FROM t GROUP BY g", kEveryX},
     {"SELECT sum(@(x)) + sum(x) FILTER (WHERE id > 3) FROM t", kEveryX},
     {"SELECT id, sum(@(x)) OVER (ORDER BY id) FROM t", kEveryX},
@@ -261,6 +265,9 @@ void APlainLimitSendsOnlyItsRows() {
   // DISTINCT needs more input than it returns, so the LIMIT must stay above it.
   CHECK(f.Run("SELECT DISTINCT acme_abs(x) FROM t LIMIT 5").size() == 5);
   CHECK(f.Run("SELECT DISTINCT ON (g) g, acme_abs(x) FROM t LIMIT 2").size() == 2);
+  // So does unnest, or it returns more than its input.
+  CHECK(f.Run("SELECT acme_abs(x), unnest([1, 2, 3]) FROM t LIMIT 4").size() == 4);
+  CHECK(f.Run("SELECT acme_abs(x), unnest(CASE WHEN id > 3 THEN [id] ELSE [] END) FROM t LIMIT 1").size() == 1);
   CHECK(f.Run("SELECT count(acme_abs(x)) FROM t LIMIT 1") == Rows{{5}});
 }
 
@@ -443,6 +450,8 @@ void ListsOfAGroupReachTheHost() {
 
   const auto error = Fails([&] { f.session.Sql("SELECT acme_sum(list(x)) FROM t"); });
   CHECK(Has(error.what(), "compute it in a subquery in FROM"));
+  const auto rows = Fails([&] { f.session.Sql("SELECT acme_sum([unnest([x])]) FROM t"); });
+  CHECK(Has(rows.what(), "cannot contain unnest; compute it in a subquery in FROM"));
 }
 
 void BatchesStaySmall() {

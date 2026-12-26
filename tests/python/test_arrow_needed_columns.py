@@ -118,16 +118,26 @@ def test_a_reader_runs_once_and_the_table_is_let_go():
     assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
 
 
-def test_errors_of_a_producer_keep_their_type():
+@pytest.mark.parametrize("columns", [["a"], ["a", "b"]])
+def test_the_error_of_a_producer_arrives_as_it_is(columns):
+    import _quixote_test as support
+
     class Broken(Exception):
         pass
 
-    def batches():
-        yield pa.record_batch({"a": [1], "b": ["x"]})
-        raise Broken("no more")
+    error, batches = Broken("no more"), [pa.record_batch({"a": [1], "b": ["x"]})]
 
-    schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+    def pull():
+        if batches:
+            return batches.pop()
+        raise error
+
+    class Producer:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return support.stream(pa.schema([("a", pa.int64()), ("b", pa.string())]), pull, lambda: None)
+
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        with pytest.raises(Exception, match="no more"):
-            session.from_arrow(pa.RecordBatchReader.from_batches(schema, batches())).select("a").collect()
+        with pytest.raises(Broken) as failure:
+            session.from_arrow(Producer()).select(*columns).collect()
+        assert failure.value is error and not batches
     assert runtime.stats()["working_live_bytes"] == 0

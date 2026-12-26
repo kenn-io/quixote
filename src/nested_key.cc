@@ -224,6 +224,87 @@ struct Level {
   std::pmr::vector<Level> children;
 };
 
+int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, uint64_t count, StopCheck& stop);
+
+// The elements of a list, by the first row and how many there are.
+std::pair<uint64_t, uint64_t> Elements(const Level& list, uint64_t row) {
+  const auto begin = static_cast<uint64_t>(StringOffset(list.offsets, row, list.offset_width));
+  return {begin, static_cast<uint64_t>(StringOffset(list.offsets, row + 1, list.offset_width)) - begin};
+}
+
+int CompareValues(const Level& a, uint64_t row, const Level& b, uint64_t other, StopCheck& stop) {
+  if (a.kind == Level::Kind::Struct) {
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      const auto &x = a.children[i], &y = b.children[i];
+      if (const int order = CompareRows(x, x.origin + row, y, y.origin + other, 1, stop)) return order;
+    }
+    return 0;
+  }
+  const auto [begin, size] = Elements(a, row);
+  const auto [start, length] = Elements(b, other);
+  const auto &x = a.children.front(), &y = b.children.front();
+  if (const int order = CompareRows(x, x.origin + begin, y, y.origin + start, std::min(size, length), stop)) return order;
+  return (size > length) - (size < length);
+}
+
+// Compares `count` rows, which are elements or fields, up to the first difference.
+int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, uint64_t count, StopCheck& stop) {
+  constexpr uint64_t kPiece = 1 << 16;
+  for (; count > kPiece; row += kPiece, other += kPiece, count -= kPiece)
+    if (const int order = CompareRows(a, row, b, other, kPiece, stop)) return order;
+  stop.Add(count * 16);  // as much work as 16 bytes for each
+  // Whether both have a value. If not, `order` says which one goes first.
+  const auto both = [&](uint64_t i, int& order) {
+    const bool x = !a.valid || bits::GetBit(a.valid, row + i), y = !b.valid || bits::GetBit(b.valid, other + i);
+    order = int(y) - int(x);
+    return x && y;
+  };
+  const auto fixed = [&]<class T>(T) {
+    for (uint64_t i = 0; i < count; ++i) {
+      int order;
+      if (!both(i, order)) {
+        if (order) return order;
+        continue;
+      }
+      T x, y;
+      std::memcpy(&x, a.values + (row + i) * sizeof(T), sizeof(T));
+      std::memcpy(&y, b.values + (other + i) * sizeof(T), sizeof(T));
+      if (x == y) continue;
+      x = Ordered(x, a.order), y = Ordered(y, a.order);
+      if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+  };
+  if (a.kind == Level::Kind::Fixed) {
+    switch (a.width) {
+      case 1: return fixed(uint8_t{});
+      case 2: return fixed(uint16_t{});
+      case 4: return fixed(uint32_t{});
+      case 8: return fixed(uint64_t{});
+      default: return fixed(UInt128{});
+    }
+  }
+  const auto text = [](const Level& level, uint64_t at) {
+    const auto start = StringOffset(level.offsets, at, level.offset_width);
+    return std::string_view(reinterpret_cast<const char*>(level.values) + start,
+                            static_cast<size_t>(StringOffset(level.offsets, at + 1, level.offset_width) - start));
+  };
+  const auto bit = [](const Level& level, uint64_t at) { return int(bits::GetBit(reinterpret_cast<const uint8_t*>(level.values), at)); };
+  const auto compare_text = [&](std::string_view x, std::string_view y) {
+    stop.Add(std::min(x.size(), y.size()));
+    return x.compare(y);
+  };
+  for (uint64_t i = 0; i < count; ++i) {
+    int order;
+    if (both(i, order))
+      order = a.kind == Level::Kind::Text ? compare_text(text(a, row + i), text(b, other + i))
+            : a.kind == Level::Kind::Bit ? bit(a, row + i) - bit(b, other + i)
+                                         : CompareValues(a, row + i, b, other + i, stop);
+    if (order) return order;
+  }
+  return 0;
+}
+
 // One level of a column in the making.
 struct Built {
   Built(const Type& type, std::pmr::memory_resource* resource)
@@ -443,5 +524,21 @@ Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
     reader.Finish();
   }
   return Finish(budget, level, query);
+}
+
+struct NestedOrder::Levels {
+  Levels(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource, const QueryState* query)
+      : a(type, a, resource), b(type, b, resource), stop(query, "comparison of nested values cancelled") {}
+  Level a, b;
+  StopCheck stop;
+};
+NestedOrder::NestedOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource, const QueryState* query)
+    : levels_(std::make_unique<Levels>(type, a, b, resource, query)) {}
+NestedOrder::NestedOrder(NestedOrder&&) noexcept = default;
+NestedOrder::~NestedOrder() = default;
+int NestedOrder::Compare(uint64_t a, uint64_t b) const { return CompareValues(levels_->a, a, levels_->b, b, levels_->stop); }
+bool NestedOrder::Equal(uint64_t a, uint64_t b) const {
+  if (levels_->a.kind == Level::Kind::List && Elements(levels_->a, a).second != Elements(levels_->b, b).second) return false;
+  return !Compare(a, b);
 }
 }  // namespace quixote::detail

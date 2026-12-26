@@ -53,7 +53,7 @@ the query uses them.
 - **Dates and text.** Use `Col("shipped").DateDiffDays(Col("ordered"))` for
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
-  to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
+  or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
   `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
@@ -76,6 +76,8 @@ the query uses them.
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
   `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
+  `bars.FillGaps("minute", {"sym"}, {1, "minute"}, {.carry = {"close"}, .zero = {"volume"}})` adds the
+  [missing rows of a series](semantics.md#missing-rows-of-a-series).
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
@@ -163,6 +165,10 @@ you already have an Arrow C Stream of the requested columns, return
   `RuntimeOptions::io_threads` limits only local files. If a server allows a certain number of
   requests, count them in your code, for example with a semaphore. The wait for it must
   end when the query is cancelled.
+- **Reading ahead.** While other queries are at work and `Next()` answers within 50 µs,
+  Quixote calls it again at once, for up to 32,768 rows more than the query needs at the
+  moment. So small batches cost less then. If a `LIMIT` can end the query early, it asks
+  for one batch at a time.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
   of a pool. Quixote calls the other source again only when its query needs more rows,
@@ -607,11 +613,12 @@ to read the preceding Int64 sale, with zero for the first sale in each region.
 Pass a frame last to choose the rows that aggregates read:
 `{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
 and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+Add `WindowFrame::Exclude::Following` to leave out later rows with the same key.
 See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates and set operations write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
 
 ## Nested Arrow columns
 
@@ -620,7 +627,8 @@ describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
 Pass a `Field` to either list constructor to preserve the item name, nullability
 and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
 on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
-constructs a non-null struct in the given order.
+constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
+makes a list of these values in each row. They need a common type.
 
 Build a map with `Type::Map(key_type, item_type)`. The overload taking two
 fields preserves their names, nullability and metadata. The key field must

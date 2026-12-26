@@ -101,8 +101,10 @@ bool PageInput::Prepare(uint64_t skip_rows, bool skip_indices) {
   const auto& loc = locations_.front();
   if (first_data_ && offset_ == first_data_) offset_ = loc.offset;
   const bool data = offset_ == loc.offset;
-  // Bound every read (including lookahead) to the current indexed page.
-  remaining_ = data ? loc.size : (first_data_ ? first_data_ : loc.offset) - offset_;
+  // Bound every read (including lookahead) to the current indexed page. The pages of a range follow each other,
+  // so small ones are read together, as in a scan of the whole chunk.
+  const auto& last = first_data_ ? locations_.back() : loc;
+  remaining_ = data ? last.offset + last.size - offset_ : (first_data_ ? first_data_ : loc.offset) - offset_;
   if (remaining_ <= 0) Invalid("Parquet page index disagrees with data offset");
   if (data && skip_rows >= uint64_t(loc.rows)) {
     page_ = {};
@@ -112,12 +114,13 @@ bool PageInput::Prepare(uint64_t skip_rows, bool skip_indices) {
     return true;
   }
   if (data && !window_.size()) {
-    Request(skip_indices ? std::min<size_t>(loc.size, kLookahead) : loc.size);
+    Request(skip_indices ? std::min<size_t>(loc.size, kLookahead) :
+            first_data_ ? std::max<size_t>(loc.size, kLookahead) : loc.size);
     return false;
   }
   if (!PreparePage(skip_rows, skip_indices)) return false;
   if (data) {
-    if (page_bytes_ != remaining_ || page_.num_values != loc.rows ||
+    if (page_bytes_ != size_t(loc.size) || page_.num_values != loc.rows ||
         (page_.type != parquet_format::PageType::DATA_PAGE && page_.type != parquet_format::PageType::DATA_PAGE_V2))
       Invalid("Parquet page disagrees with offset index");
   } else if (page_.type != parquet_format::PageType::DICTIONARY_PAGE && page_.type != parquet_format::PageType::INDEX_PAGE) {

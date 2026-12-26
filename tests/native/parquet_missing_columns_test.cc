@@ -219,6 +219,8 @@ void EveryTypeCanHaveAValue() {
       Value::Utf8(""), Value::Utf8(text), Value::LargeUtf8(text), Value::Binary("\xff\xfe"), Value::LargeBinary(""),
       Value::Temporal(Type::Date32, -1), Value::Temporal(Type::Timestamp(TimeUnit::Micro), 1766664000123456),
       Value::Temporal(Type::Timestamp(TimeUnit::Nano, "UTC"), -1), Value::Temporal(Type::Timestamp(TimeUnit::Milli, "Europe/Berlin"), 7),
+      Value::Temporal(Type::Time(TimeUnit::Second), 86399), Value::Temporal(Type::Time(TimeUnit::Milli), 0),
+      Value::Temporal(Type::Time(TimeUnit::Micro), 86399999999), Value::Temporal(Type::Time(TimeUnit::Nano), 86399999999999),
       Value::Decimal(Type::Decimal128(9, 9), -1, ~uint64_t{0}), Value::Decimal(Type::Decimal128(18, 0), 0, 999999999999999999),
       Value::Decimal(Type::Decimal128(38, 5), -(int64_t{1} << 60), 12345)};
   for (const auto& value : values) {
@@ -244,7 +246,8 @@ void EveryTypeCanHaveAValue() {
       // The file that comes out of it has the column.
       const auto written = (folder.dir / "written.parquet").string();
       WriteParquet(given, written, {.overwrite = true});
-      CHECK(count(ScanParquet(session, written).Filter(Col("v").Equal(literal))) == 1500);
+      const auto stored = ScanParquet(session, written);  // Parquet has milliseconds in place of seconds.
+      CHECK(count(stored.Filter(Col("v").Equal(literal.Cast(stored.schema().fields[1].type)))) == 1500);
     } catch (const std::exception& error) { throw std::runtime_error(name + ": " + error.what()); }
   }
 }

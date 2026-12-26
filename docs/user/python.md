@@ -192,6 +192,14 @@ To aggregate all rows around a time instead of taking one, use `window_join`:
 --8<-- "examples/window_join.py"
 ```
 
+`fill_gaps` adds the rows that are missing between the times of a series:
+
+```python
+--8<-- "examples/fill_gaps.py"
+```
+
+See [missing rows of a series](semantics.md#missing-rows-of-a-series) for the rules.
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.
@@ -207,9 +215,17 @@ before it, or `frame=qe.range_between(-timedelta(days=7), 0)` to total the last
 week of a date key. See [window functions](semantics.md#window-functions) for
 all frames. Chain another `window()` to change the partition, ordering or frame.
 
+A frame by distance also takes later rows with the same key. In a backtest, a trade
+would then see others of the same moment that come after it. Pass
+`exclude="following"` to stop at the current row:
+
+```python
+--8<-- "examples/trailing_price.py"
+```
+
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates and set operations write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
+Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 
@@ -238,8 +254,10 @@ otherwise fails with the memory limit error.
 
 Use `qe.col("order").struct_field("items")` to select a struct field.
 List expressions support `list_length()`, `list_element(index)` and
-`list_contains(value)`. Build a struct with ordered keyword arguments, such as
-`qe.struct_(id=qe.col("id"), items=qe.col("items"))`.
+`list_contains(value)`, and `slice(first, last)` returns some of the elements. Build a struct with ordered keyword arguments, such as
+`qe.struct_(id=qe.col("id"), items=qe.col("items"))`, and a list of values in each
+row with `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
+int32; cast it to another list type.
 
 Inspect child descriptors through `type.fields`, `list_type.value_field` and
 `list_type.value_type`. Construct them with `qe.Type.struct([qe.Field("id", qe.Type.int64)])`,

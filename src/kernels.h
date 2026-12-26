@@ -174,6 +174,11 @@ class BuiltText {
     std::memcpy(bytes, text.data(), text.size());
     return {bytes, text.size()};
   }
+  // What Allocate can give without a new block, and with the next one.
+  size_t Room() const { return blocks_.empty() ? 0 : blocks_.back().capacity() - blocks_.back().size(); }
+  size_t NextRoom() const { return blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity()); }
+  // Gives back the last bytes of the room that Allocate gave last.
+  void Return(size_t size) { blocks_.back().resize(blocks_.back().size() - size); }
   // Forgets the strings and keeps one block for the next batch, if it has no more than `keep` bytes.
   void Clear(size_t keep = kLastBlock);
   // The length of all strings that were forgotten since the last call.
@@ -233,6 +238,9 @@ struct KernelScratch {
   std::unique_ptr<KeptResults, DeleteKeptResults> reuse;
   // What CastPart reads while a nested value is cast.
   const Vector* parts = nullptr;
+  // The place of the first row of the batch at hand among all rows of the input. The places of later rows follow, and
+  // those of later batches are all greater. Below 2^48. Only aggregates that keep one of several equal rows read it.
+  uint64_t place = 0;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;

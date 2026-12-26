@@ -46,4 +46,8 @@ std::optional<std::size_t> ParseCgroupV2CpuMax(std::string_view content);
 std::optional<std::size_t> ParseCgroupV1CpuQuota(std::string_view quota_text, std::string_view period_text);
 std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t host_bytes);
 
+// What a thread has of the fastest cache that is large enough for data: the L2 cache of its core, or its part of one that
+// several cores share. 1 MiB if the system does not say.
+std::size_t ThreadCacheBytes();
+
 }  // namespace quixote::detail

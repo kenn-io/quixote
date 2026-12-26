@@ -389,8 +389,8 @@ def test_quantified_any_all_subqueries_match_duckdb():
             s.sql("SELECT id FROM sales WHERE row_number() OVER (ORDER BY id) = ANY (SELECT 1)").collect()
         with pytest.raises(ValueError, match="window function"):
             s.sql("SELECT count(*) FROM sales GROUP BY row_number() OVER (ORDER BY id) > ALL (SELECT 0)").collect()
-        # Non-subquery ANY/ALL raises NotImplementedError cleanly.
-        with pytest.raises(NotImplementedError):
+        # Values without the brackets of a list.
+        with pytest.raises(ValueError, match=r"take a subquery or one list, as in ANY\(\[1, 2\]\)"):
             s.sql("SELECT amount = ANY (1, 2) FROM sales").collect()
         # Multi-column subquery in ANY/ALL raises ValueError (uncorrelated and correlated).
         with pytest.raises(ValueError, match="1 column"):
