@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "grouping.h"
+#include "host_defaults.h"
 #include "swiss_table.h"
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -176,7 +179,20 @@ struct DistinctReducer {
 class DistinctState {
  public:
   static constexpr size_t kPartitionThreshold = 8192;
-  static constexpr size_t kDrainThresholdRows = 4096;
+  // A context adds the rows of a partition to its table once so many wait there. With more partitions than usual, that is
+  // as many as the table has values, up to the most. The smaller the tables, the more often one is loaded again, and a
+  // pass has to be worth that. But if a table stays small because values repeat, more waiting rows only fill the cache.
+  static constexpr size_t kFewestPassRows = 4096, kMostPassRows = 16384;
+  static constexpr size_t kSharedTaskRows = 8192;
+  // How many partitions it takes until the table of each fits into the cache of a thread, if all these numbers are
+  // different. It is about the nearest power of two. They are counted up to 128 MiB of tables: often there are fewer, and
+  // partitions that are not needed cost time, on an Apple M2 much of it. For the same reason each one gets a fair number of
+  // values, and more than 128 are worth it only for more numbers.
+  static constexpr uint64_t kTableBytes = 24, kMostTableBytes = 128 << 20, kFewestValues = 20'000, kManyValues = 1 << 23;
+  static size_t PartitionsThatFit(uint64_t values, size_t cache_bytes) {
+    const uint64_t fit = std::min(values, kMostTableBytes / kTableBytes) * kTableBytes * 3 / 2 / cache_bytes;
+    return std::bit_floor(static_cast<size_t>(std::min({fit, values / kFewestValues, uint64_t{values < kManyValues ? 128u : 256u}})));
+  }
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
@@ -192,12 +208,13 @@ class DistinctState {
     explicit StagedChunk(std::pmr::memory_resource* r) : rows(r), text(r) {}
   };
 
-  // `operands` are the plan's, from DistinctOperands, and outlive this state.
+  // `operands` are the plan's, from DistinctOperands, and outlive this state. `input_rows` is an estimate of all rows
+  // that CountInput gets.
   DistinctState(std::pmr::memory_resource* table_resource,
                 std::shared_ptr<QueryBudget> budget,
                 const BoundPlan& plan,
                 std::span<const DistinctOperand> operands,
-                size_t contexts);
+                size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes());
   ~DistinctState() = default;
 
   DistinctState(const DistinctState&) = delete;
@@ -208,6 +225,13 @@ class DistinctState {
   size_t num_operands() const noexcept { return operands_.size(); }
   std::span<const Type> tuple_types(size_t d) const noexcept { return operands_[d].layout.tuple_types; }
   size_t group_key_count() const noexcept { return key_count_; }
+
+  // So many rows of the input are behind this context, before any filter and also if nothing of them is left. Comes before
+  // the IngestBatch that gets the rest. A scan can hand that on without the rows between, so nobody else knows.
+  void CountInput(size_t worker, uint64_t rows) {
+    workers_[worker].rows_read += rows;
+    workers_[worker].last_read = rows;
+  }
 
   // Evaluates group keys (once per tile) and each distinct operand, ingesting
   // non-null rows into either the operand's local table or partitioned chunks.
@@ -227,7 +251,9 @@ class DistinctState {
     return eof_workers_flushed_.load(std::memory_order_acquire) == workers_.size();
   }
 
-  // Total finalization tasks across all operands (P per partitioned operand, 1 per local operand).
+  size_t NumPartitions(size_t d) const noexcept { return operands_[d].num_partitions; }
+  // Total finalization tasks across all operands: 1 per local operand, and up to P per partitioned operand. Partitions
+  // next to each other share one if they have no table yet and only a few rows. A table for each would take longer.
   size_t TotalFinalTasks() const noexcept { return total_final_tasks_.load(std::memory_order_acquire); }
   void PrepareFinalTasks();
   // A context can ask between the last worker's flush and PrepareFinalTasks.
@@ -284,6 +310,7 @@ class DistinctState {
     std::pmr::vector<StagedChunk> queue;
     std::pmr::vector<StagedChunk> free_chunks;
     std::atomic<size_t> queued_rows{0};
+    std::atomic<size_t> pass_rows{kFewestPassRows};  // So many start the next pass.
     std::atomic<bool> draining{false};
     std::optional<DistinctTable> table;
     // Reusable drain scratch (exclusively owned while draining == true or at EOF/spill).
@@ -316,7 +343,9 @@ class DistinctState {
     size_t num_partitions = 0;
     unsigned part_shift = 0;
     size_t chunk_rows = 0;
+    bool more_partitions = false;  // Than usual, for a table each that fits into a cache.
     size_t max_queued_bytes = 0;
+    size_t most_pass_rows = 0;  // If all partitions wait for so many, the queues are full.
     size_t max_recycled_chunks = 0;
     std::atomic<size_t> queued_bytes{0};
     std::pmr::deque<Partition> partitions;
@@ -332,6 +361,7 @@ class DistinctState {
     std::optional<DistinctTable> local;
     std::pmr::vector<StagedChunk> staging;
     std::pmr::vector<SeenSlot> seen_filter;
+    uint64_t local_rows = 0;  // That went into `local`.
     size_t batches_seen = 0;
     size_t next_filter_probe = 0;
     size_t filter_probe_interval = 16;
@@ -351,6 +381,7 @@ class DistinctState {
 
   struct alignas(64) WorkerState {
     std::pmr::deque<WorkerOperandState> ops;
+    uint64_t rows_read = 0, last_read = 0;  // See CountInput.
     // Shared per-tile key evaluation buffers (evaluated once across all D operands).
     std::pmr::vector<int64_t> tile_keys;       // n * K
     std::pmr::vector<uint8_t> tile_key_valid;  // n * K
@@ -383,12 +414,11 @@ class DistinctState {
 
   struct FinalTask {
     size_t operand = 0;
-    size_t partition = 0;
-    bool partitioned = false;
+    size_t partition = 0, partitions = 0;  // None if the operand is not partitioned.
   };
 
   DistinctTable* NextSpillTable(size_t d, size_t& drain_rows);
-  void TryActivatePartitioned(size_t d);
+  void TryActivatePartitioned(size_t d, uint64_t expected_rows);
   template <bool Filter>
   bool StageFixed(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
   std::optional<size_t> StageIntegerRuns(WorkerOperandState& wo, std::span<const Column> input,
@@ -408,6 +438,8 @@ class DistinctState {
   std::shared_ptr<QueryBudget> budget_;
   const BoundPlan& plan_;
   size_t contexts_;
+  uint64_t input_rows_;
+  size_t cache_bytes_;
   size_t key_count_;
   std::vector<LaneKind> key_kinds_;
   size_t key_text_count_ = 0;

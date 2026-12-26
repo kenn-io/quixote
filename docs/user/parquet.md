@@ -240,7 +240,8 @@ The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` an
 - **Field IDs.** `field_ids` numbers the columns, so that a lake finds them after a rename. Give one list for each
   column: its own ID, then those of the fields inside it. A list of numbers has two IDs: its own and that of its element.
   A map has its own and those of its key and its value.
-- **Disk.** The writer keeps page indexes in a temporary file on the local disk until the end.
+- **Disk.** The writer keeps page indexes of more than 64 KiB in a temporary file on the local disk until the end. With
+  a memory limit below 64 MiB, it does so with all of them.
 
 ## Supported files
 
