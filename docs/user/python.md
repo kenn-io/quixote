@@ -192,6 +192,14 @@ To aggregate all rows around a time instead of taking one, use `window_join`:
 --8<-- "examples/window_join.py"
 ```
 
+`fill_gaps` adds the rows that are missing between the times of a series:
+
+```python
+--8<-- "examples/fill_gaps.py"
+```
+
+See [missing rows of a series](semantics.md#missing-rows-of-a-series) for the rules.
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.

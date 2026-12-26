@@ -576,6 +576,12 @@ Query Query::Limit(uint64_t rows, uint64_t offset) const {
     return detail::BindLimit(plan, rows, offset);
   }));
 }
+Query Query::FillGaps(std::string time, std::vector<std::string> series, FrameBound every, GapOptions options) const {
+  return Query(detail::QueryData::Derive(data_, [time = std::move(time), series = std::move(series), every = std::move(every),
+                                                 options = std::move(options)](const auto& plan) {
+    return detail::BindFillGaps(plan, time, series, every, options);
+  }));
+}
 Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                     std::vector<Expr> expressions, WindowFrame frame) const {
   return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
@@ -706,7 +712,8 @@ void PlanText::Write(const Part& part) {
     if (stage.unnest) {
       std::string names;
       for (const auto list : stage.unnest->lists) names += (names.empty() ? "" : ", ") + stage.upstream->schema.fields[list].name;
-      text_ += " -> unnest " + names;
+      if (stage.unnest->gap) text_ += " -> fill gaps of " + stage.upstream->schema.fields[stage.unnest->gap->time].name;
+      else text_ += " -> unnest " + names;
       continue;
     }
     if (stage.host_groups) {

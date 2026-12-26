@@ -1326,6 +1326,16 @@ void Bind(nb::module_& module) {
        "Add to each row named aggregates over the rows of the other query with equal keys whose time lies between\n"
        "start and end, counted from the row's own time. None leaves a side open. closed says which end points count.\n"
        "Neither input needs an order. All rows stay, in their order.")
+    .def("fill_gaps", [](const PyQuery& self, std::string on, nb::object by, nb::object every, nb::object carry,
+                         nb::object zero, nb::object within) {
+      GapOptions options{ColumnNames(carry), ColumnNames(zero), FrameEdge(within)};
+      return std::make_unique<PyQuery>(self.value->FillGaps(std::move(on), ColumnNames(by), FrameEdge(every),
+          std::move(options)), self.session);
+    }, "on"_a, "by"_a = nb::none(), nb::kw_only(), "every"_a, "carry"_a = nb::none(), "zero"_a = nb::none(),
+       "within"_a = nb::none(),
+       "Add the rows that are missing in time series: between two times of a series, one for each step of every.\n"
+       "In an added row the columns in carry take the last value of the series that is not null, those in zero\n"
+       "are 0 and all others are null. within limits how long a value is carried. All rows stay as they are.")
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)

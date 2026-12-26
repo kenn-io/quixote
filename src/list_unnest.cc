@@ -170,6 +170,7 @@ class UnnestStep {
       local.rows = shared_;
       local.row = shared_row_;
       local.element = 0;
+      local.counts.reset();
       local.end = shared_row_ = EndOfPart(*shared_, shared_row_);
       local.wide = ListedBytes(*local.rows, local.row, local.end) > bytes_;
       if (shared_row_ == shared_->num_rows()) shared_.reset();
@@ -178,18 +179,16 @@ class UnnestStep {
     lock.unlock();
     if (wake || consumed) query.Wake();
     used.reset();
-    local.pending = Expand(local);
+    local.pending = plan_->unnest->gap ? ExpandGap(*plan_, input_->schema, *local.rows, local, rows_, bytes_, budget_, resource_.get())
+                                       : Expand(local);
     return InvokeResult::Ready;
   }
 
  private:
   // What one context works on. It belongs to that context without the lock.
-  struct Local {
+  struct Local : UnnestPart {
     std::optional<Batch> rows, pending;
     uint64_t ordinal = 0;
-    // Where the next batch of output starts: an input row, and a place in its lists. The part ends before row `end`.
-    uint64_t row = 0, element = 0, end = 0;
-    uint64_t bytes = 0;  // of `pending`, if it has wide rows
     // Whether the elements of `rows` have more bytes than a batch of output. If not, nobody has to count them.
     bool wide = false;
   };
@@ -209,6 +208,7 @@ class UnnestStep {
   uint64_t EndOfPart(const Batch& batch, uint64_t begin) const {
     const auto most = uint64_t{rows_} * 4;
     const auto columns = Columns(batch);
+    if (plan_->unnest->gap) return EndOfGapPart(*plan_->unnest->gap, input_->schema, batch, begin, most, budget_, resource_.get());
     if (begin == batch.num_rows() || Elements(columns, begin, batch.num_rows()) <= most) return batch.num_rows();
     auto end = begin + 1;
     for (auto beyond = batch.num_rows(); end + 1 < beyond;) {
@@ -570,6 +570,7 @@ std::optional<uint64_t> MostRows(const BoundPlan& plan, const Table& table) {
   uint64_t rows = table.num_rows(), most = rows;
   for (const auto* step : std::views::reverse(steps)) {
     if (!step->unnest) continue;
+    if (step->unnest->gap) return {};
     uint64_t made = step->unnest->keep_empty ? rows : 0;
     for (const auto list : step->unnest->lists) {
       const auto elements = MostElements(step->upstream.get(), list, most, table);
