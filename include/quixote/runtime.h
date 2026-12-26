@@ -21,6 +21,7 @@ class BatchSource;
 class AggregateFunction;
 class BindContext;
 class Catalog;
+struct TableName;
 class Type;
 struct ScalarFunction;
 struct ScanRequest;
@@ -132,8 +133,7 @@ class QUIXOTE_EXPORT Session {
   void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);
   // The same with a function in the place of Catalog::ResolveTable.
   void RegisterCatalog(std::string name,
-                       std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
-                                                          std::string_view table)> resolve);
+                       std::function<std::optional<Query>(const BindContext& context, const TableName& name)> resolve);
   // Returns whether there was such a catalog. Queries already planned keep working, and
   // a statement that runs meanwhile can still call the function.
   bool UnregisterCatalog(std::string_view name);

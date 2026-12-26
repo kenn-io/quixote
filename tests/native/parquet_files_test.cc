@@ -168,8 +168,14 @@ void APathIsTakenAsItIs() {
   const auto first = [&](const Query& scan) { return Rows(scan.Limit(1).Collect()).front(); };
   const std::vector<std::string> id{"id"};
   CHECK(first(ScanParquet(session, {{.path = odd.string()}}, id)) == "14000");
-  Fails(ErrorCode::IO, [&] { (void)ScanParquet(session, {{.path = (files.dir / "*.parquet").string()}}); });
-  Fails(ErrorCode::IO, [&] { (void)ScanParquet(session, {{.path = files.dir.string()}}); });
+  // The error names the file, alone and as one of several.
+  for (const auto& path : {(files.dir / "*.parquet").string(), files.dir.string()}) {
+    CHECK(Fails(ErrorCode::IO, [&] { (void)ScanParquet(session, {{.path = path}}); }).ends_with(": '" + path + "'"));
+    CHECK(Fails(ErrorCode::IO, [&] { (void)ScanParquet(session, {{.path = files.paths[0]}, {.path = path}}); })
+              .ends_with(": '" + path + "'"));
+  }
+  const auto output = (files.dir / "missing" / "x.parquet").string();
+  CHECK(Fails(ErrorCode::IO, [&] { WriteParquet(session.Sql("SELECT 1 AS a"), output); }).ends_with(": '" + output + "'"));
 }
 }  // namespace
 

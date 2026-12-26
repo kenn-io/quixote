@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "file_error.h"
 #include "path_text.h"
 #include "profile.h"
 #include "quixote/error.h"
@@ -164,6 +165,23 @@ Expr Literal(nb::handle input) {
   }
   throw nb::type_error("literal must be int, float, str, bytes, bool, date, datetime or Decimal");
 }
+// A value that has to be of one type. Without this, nanobind raises a RuntimeError with the text "std::bad_cast".
+template <typename T>
+T As(nb::handle value, const char* message) {
+  T result;
+  if (!nb::try_cast(value, result)) throw nb::type_error(message);
+  return result;
+}
+// Named expressions, such as aggregates or window functions, each an argument of its own.
+std::vector<Expr> Functions(nb::args values, const char* message) {
+  std::vector<Expr> functions;
+  functions.reserve(values.size());
+  for (nb::handle value : values) {
+    if (!nb::isinstance<Expr>(value)) throw nb::type_error(message);
+    functions.push_back(nb::cast<Expr>(value));
+  }
+  return functions;
+}
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
@@ -186,10 +204,11 @@ std::vector<SortKey> SortKeys(nb::handle order_by) {
   else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
   return keys;
 }
+constexpr const char* kInterval = "an interval is a (count, unit) pair such as (1, 'month')";
 // The count and unit of a timedelta or a pair such as (1, "month"). Nothing for any other value.
 std::optional<std::pair<int64_t, std::string>> Interval(nb::handle value) {
   if (PyTuple_Check(value.ptr()) && nb::len(value) == 2)
-    return std::pair{nb::cast<int64_t>(value[0]), nb::cast<std::string>(value[1])};
+    return std::pair{As<int64_t>(value[0], kInterval), As<std::string>(value[1], kInterval)};
   const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
   if (!nb::isinstance(value, timedelta)) return {};
   // Python's division of two timedeltas is exact.
@@ -198,7 +217,7 @@ std::optional<std::pair<int64_t, std::string>> Interval(nb::handle value) {
 FrameBound FrameEdge(nb::handle offset) {
   if (offset.is_none()) return {};
   if (auto interval = Interval(offset)) return {interval->first, std::move(interval->second)};
-  if (PyTuple_Check(offset.ptr())) throw nb::type_error("an interval frame offset is a (count, unit) pair");
+  if (PyTuple_Check(offset.ptr())) throw nb::type_error(kInterval);
   return Literal(offset);
 }
 // The time columns and the keys of a join that matches rows by time.
@@ -221,13 +240,14 @@ SeriesColumnNames SeriesNames(nb::handle on, nb::handle by, nb::handle left_on, 
 }
 WindowFrame::Exclude FrameExclusion(nb::handle exclude) {
   if (exclude.is_none()) return WindowFrame::Exclude::None;
-  const auto name = nb::cast<std::string>(exclude);
+  constexpr const char* choices = "exclude must be 'current_row', 'group', 'ties', 'following', 'preceding' or None";
+  const auto name = As<std::string>(exclude, choices);
   if (name == "current_row") return WindowFrame::Exclude::CurrentRow;
   if (name == "group") return WindowFrame::Exclude::Group;
   if (name == "ties") return WindowFrame::Exclude::Ties;
   if (name == "following") return WindowFrame::Exclude::Following;
   if (name == "preceding") return WindowFrame::Exclude::Preceding;
-  throw nb::value_error("exclude must be 'current_row', 'group', 'ties', 'following', 'preceding' or None");
+  throw nb::value_error(choices);
 }
 ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   ExecutionOptions options;
@@ -604,6 +624,23 @@ nb::list ProfileSpans(const QueryProfile& profile) {
 }
 // Keep translator payloads in interpreter-owned state, so deleting a module
 // reference cannot invalidate a translator registered with nanobind.
+// Sets the OSError that Python's own `open` raises. The number picks the class, such as FileNotFoundError.
+void Raise(const detail::FileError& e) {
+  const auto text = nb::steal(PyUnicode_DecodeLocale(e.text().c_str(), "surrogateescape"));
+  const auto path = nb::steal(PyUnicode_DecodeFSDefaultAndSize(e.path().data(), std::ssize(e.path())));
+  if (!text.is_valid() || !path.is_valid()) return;
+  const int number = e.error().value();
+  nb::object error;
+#if defined(_WIN32)
+  // Python finds the number that belongs to an error of Windows.
+  if (e.error().category() == std::system_category())
+    error = nb::steal(PyObject_CallFunction(PyExc_OSError, "iOOi", 0, text.ptr(), path.ptr(), number));
+  else
+#endif
+  error = nb::steal(PyObject_CallFunction(PyExc_OSError, "iOO", number, text.ptr(), path.ptr()));
+  if (error.is_valid()) PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(error.ptr())), error.ptr());
+}
+
 void RegisterErrors(nb::module_& module) {
   nb::object resource = nb::steal(PyErr_NewException("quixote.ResourceLimitError", PyExc_MemoryError, nullptr));
   if (!resource.is_valid()) throw nb::python_error();
@@ -620,6 +657,7 @@ void RegisterErrors(nb::module_& module) {
     if (!error) StopThread();
     try { std::rethrow_exception(error); }
     catch (const PythonProducerError& e) { e.Restore(); }
+    catch (const detail::FileError& e) { Raise(e); }
     catch (const EngineError& e) {
       auto* types = static_cast<PyObject*>(payload);
       PyObject* type = PyExc_RuntimeError;
@@ -1146,9 +1184,9 @@ void Bind(nb::module_& module) {
     .def("ewm_mean", [](const Expr& e, nb::handle span, nb::handle half_life, nb::handle alpha, bool adjust) {
       if ((!span.is_none()) + (!half_life.is_none()) + (!alpha.is_none()) != 1)
         throw nb::value_error("give one of span, half_life and alpha");
-      if (!alpha.is_none()) return e.EwmMean(nb::cast<double>(alpha), adjust);
+      if (!alpha.is_none()) return e.EwmMean(As<double>(alpha, "alpha must be a number"), adjust);
       if (!span.is_none()) {
-        const auto rows = nb::cast<double>(span);
+        const auto rows = As<double>(span, "span must be a number of rows");
         if (!(rows >= 1)) throw nb::value_error("span must be at least 1");
         return e.EwmMean(2 / (rows + 1), adjust);
       }
@@ -1334,8 +1372,7 @@ void Bind(nb::module_& module) {
       auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
       if (closed != "both" && closed != "left" && closed != "right" && closed != "none")
         throw nb::value_error("closed must be 'both', 'left', 'right' or 'none'");
-      std::vector<Expr> functions;
-      for (auto expr : aggregates) functions.push_back(nb::cast<Expr>(expr));
+      auto functions = Functions(aggregates, "window_join() takes each aggregate as an argument of its own, not as a list or a name");
       TimeRange range{FrameEdge(start), FrameEdge(end), closed == "both" || closed == "left", closed == "both" || closed == "right"};
       return std::make_unique<PyQuery>(self.value->WindowJoin(*other.value, std::move(left_keys), std::move(right_keys),
           std::move(left_time), std::move(right_time), std::move(functions), std::move(range)), self.session);
@@ -1360,8 +1397,7 @@ void Bind(nb::module_& module) {
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
     .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by,
                       const WindowFrame* frame) {
-      std::vector<Expr> functions;
-      for (auto expr : expressions) functions.push_back(nb::cast<Expr>(expr));
+      auto functions = Functions(expressions, "window() takes each window function as an argument of its own, not as a list or a name");
       return std::make_unique<PyQuery>(self.value->Window(ColumnNames(partition_by),
           SortKeys(order_by), std::move(functions), frame ? *frame : WindowFrame{}), self.session);
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),

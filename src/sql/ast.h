@@ -20,7 +20,6 @@ namespace quixote::sql {
 struct Position {
   size_t line = 1;
   size_t column = 1;
-  bool operator==(const Position&) const = default;
 };
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
@@ -204,6 +203,9 @@ struct TableRefAst {
     Position pos{};
   };
   std::vector<ArgNameAst> arg_names;
+  // AT (VERSION => value) or AT (TIMESTAMP => value) behind the name of a table: the value, or nothing.
+  std::vector<ExprAst> at;
+  bool at_time = false;
   // For Join:
   detail::TreePtr<TableRefAst> left;
   detail::TreePtr<TableRefAst> right;

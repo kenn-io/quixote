@@ -7,6 +7,7 @@
 #include "batch.h"
 #include "cancel_token.h"
 #include "file.h"
+#include "file_error.h"
 #include "path_text.h"
 #include "column.h"
 #include "compression.h"
@@ -49,11 +50,16 @@
 
 namespace quixote::detail::parquet_scan {
 namespace {
-[[noreturn]] void FileChanged() { throw EngineError(ErrorCode::IO, "Parquet file changed since planning"); }
+[[noreturn]] void FileChanged(std::string_view path) {
+  throw FileError(std::errc::io_error, "Parquet file changed since planning", std::string(path));
+}
+[[noreturn]] void FileTruncated(const std::string& path) {
+  throw FileError(std::errc::io_error, "Parquet file truncated during read", path);
+}
 
 #if defined(_WIN32)
-[[noreturn]] void IOError(DWORD error = GetLastError()) {
-  throw EngineError(ErrorCode::IO, win32::ErrorText(error));
+[[noreturn]] void IOError(const std::string& path, DWORD error = GetLastError()) {
+  throw FileError({static_cast<int>(error), std::system_category()}, path);
 }
 
 class LocalFile final : public VectoredFile {
@@ -72,9 +78,9 @@ class LocalFile final : public VectoredFile {
     file_ = CreateFileW(win32::Widen(path).c_str(), GENERIC_READ,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE) IOError();
+    if (file_ == INVALID_HANDLE_VALUE) IOError(path);
     if (!Describe(version_)) {
-      const auto error = GetLastError(); CloseHandle(file_); IOError(error);
+      const auto error = GetLastError(); CloseHandle(file_); IOError(path, error);
     }
     size_ = version_.size;
   }
@@ -109,8 +115,8 @@ class LocalFile final : public VectoredFile {
     while (!bytes.empty()) {
       ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
       DWORD got;
-      if (!win32::TransferAt(false, file_, offset, bytes.data(), win32::Chunk(bytes.size()), &got)) IOError();
-      if (got == 0) throw EngineError(ErrorCode::IO, "Parquet file truncated during read");
+      if (!win32::TransferAt(false, file_, offset, bytes.data(), win32::Chunk(bytes.size()), &got)) IOError(path_);
+      if (got == 0) FileTruncated(path_);
       io.bytes = got;
       offset += got;
       bytes = bytes.subspan(got);
@@ -138,7 +144,7 @@ class LocalFile final : public VectoredFile {
   int64_t size_;
 };
 #else
-[[noreturn]] void IOError() { throw EngineError(ErrorCode::IO, std::strerror(errno)); }
+[[noreturn]] void IOError(const std::string& path, int error = errno) { throw FileError({error, std::generic_category()}, path); }
 
 class LocalFile final : public VectoredFile {
  public:
@@ -154,10 +160,10 @@ class LocalFile final : public VectoredFile {
   // Without `wait`, it fails or goes on where opening would wait, such as for the writer of a named pipe.
   explicit LocalFile(const std::string& path, bool wait = true) : path_(path) {
     fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK));
-    if (fd_ < 0) IOError();
+    if (fd_ < 0) IOError(path);
     struct stat stat;
     if (::fstat(fd_, &stat) < 0) {
-      const auto error = errno; ::close(fd_); errno = error; IOError();
+      const auto error = errno; ::close(fd_); IOError(path, error);
     }
     size_ = stat.st_size;
     version_ = Describe(stat);
@@ -178,7 +184,7 @@ class LocalFile final : public VectoredFile {
   }
   static Version VersionAt(const std::string& path) {
     struct stat stat;
-    if (::stat(path.c_str(), &stat) < 0) IOError();
+    if (::stat(path.c_str(), &stat) < 0) IOError(path);
     return Describe(stat);
   }
   bool SameContent() const override {
@@ -224,9 +230,9 @@ class LocalFile final : public VectoredFile {
     const auto got = ::preadv2(fd_, &range, 1, offset, RWF_NOWAIT);
     if (got < 0) {
       if (errno == EAGAIN || errno == EINTR || errno == EOPNOTSUPP) return 0;
-      IOError();
+      IOError(path_);
     }
-    if (got == 0) throw EngineError(ErrorCode::IO, "Parquet file truncated during read");
+    if (got == 0) FileTruncated(path_);
     io.bytes = got;
     return static_cast<std::size_t>(got);
 #else
@@ -237,8 +243,8 @@ class LocalFile final : public VectoredFile {
     while (!bytes.empty()) {
       ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
       const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
-      if (got < 0) { if (errno == EINTR) continue; IOError(); }
-      if (got == 0) throw EngineError(ErrorCode::IO, "Parquet file truncated during read");
+      if (got < 0) { if (errno == EINTR) continue; IOError(path_); }
+      if (got == 0) FileTruncated(path_);
       io.bytes = got;
       offset += got;
       bytes = bytes.subspan(got);
@@ -256,7 +262,7 @@ class LocalFile final : public VectoredFile {
       if (got > 0) io.bytes = got;
       return got;
     }();
-    if (got < 0 && errno != EINTR) IOError();
+    if (got < 0 && errno != EINTR) IOError(path_);
     const size_t read = got < 0 ? 0 : static_cast<size_t>(got);
     if (read < first.size()) Read(offset + read, first.subspan(read));
     const size_t start = first.size() + gap;
@@ -281,10 +287,10 @@ class LocalFile final : public VectoredFile {
 #endif
 
 // Whether nothing at all is different. Fails if it is more than the time of change.
-bool Untouched(LocalFile::Version now, const LocalFile::Version& planned) {
+bool Untouched(LocalFile::Version now, const LocalFile::Version& planned, std::string_view path) {
   if (now == planned) return true;
   now.changed = planned.changed;
-  if (now != planned) FileChanged();
+  if (now != planned) FileChanged(path);
   return false;
 }
 
@@ -292,13 +298,13 @@ bool Untouched(LocalFile::Version now, const LocalFile::Version& planned) {
 // or another owner. If nothing else is different, the footer decides: with the same one, a new plan would be the same.
 // New data in place goes unnoticed only if somebody has also set the old time of writing back and the footer is the same.
 void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
-  if (!Untouched(file.version(), planned) && !footer.IsFooterOf(file)) FileChanged();
+  if (!Untouched(file.version(), planned, file.path()) && !footer.IsFooterOf(file)) FileChanged(file.path());
 }
 
 // Whether the path still leads to that file. Anything else there is not opened, and opening does not wait: a named pipe
 // would do so for its writer.
 void CheckPath(const std::string& path, const LocalFile::Version& planned, const FooterColumns& footer) {
-  if (!Untouched(LocalFile::VersionAt(path), planned)) CheckFile(LocalFile(path, false), planned, footer);
+  if (!Untouched(LocalFile::VersionAt(path), planned, path)) CheckFile(LocalFile(path, false), planned, footer);
 }
 
 class BytesInMemory final : public File {
@@ -861,7 +867,12 @@ class FileQueue {
   // Counts the file only when it has its place. One that was counted but not kept would be left out.
   const LocalFile& Open(bool wait) {
     auto& place = open_[opened_ % open_.size()];
-    place = std::make_unique<LocalFile>(PathText(std::filesystem::absolute(PathFromText(*paths_[opened_]))), wait);
+    const auto& path = *paths_[opened_];
+    try {
+      place = std::make_unique<LocalFile>(PathText(std::filesystem::absolute(PathFromText(path))), wait);
+    } catch (const FileError& error) {
+      throw FileError(error.error(), path);  // By the name that the caller knows.
+    }
     ++opened_;
     return *place;
   }
@@ -929,7 +940,8 @@ struct BoundMetadata {
       files.emplace_back(input->path(), input->version());
     }
     std::vector<TableFile> table_files;
-    if (table) for (size_t f = 0; f < files.size(); ++f) table_files.push_back({files[f].first, &inputs[f].values, inputs[f].field_ids.get()});
+    for (size_t f = 0; f < files.size(); ++f)
+      table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get()} : TableFile{files[f].first});
     auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, table_files);
     parts.reserve(inputs.size());
     if (table) data.schema = table->schema();
@@ -944,7 +956,7 @@ struct BoundMetadata {
           auto& field = data.schema.fields[c];
           const auto& other = part.schema.fields[c];
           if (field.type != other.type)
-            throw EngineError(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name);
+            RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
           field.nullable |= other.nullable;
         }
       }
@@ -1765,7 +1777,8 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   if (!plan.positions && !no_rows) {
     // This file is still open. So its footer can be read there, also if nobody may open the path any more.
     if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
-      if (!Untouched(LocalFile::VersionAt(plan.path), local->version()) && !plan.metadata.columns->IsFooterOf(*local)) FileChanged();
+      if (!Untouched(LocalFile::VersionAt(plan.path), local->version(), plan.path) && !plan.metadata.columns->IsFooterOf(*local))
+        FileChanged(plan.path);
     checked_.resize(plan.bound->parts.size());
   }
   if (no_rows)
@@ -2567,7 +2580,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (context.starting) starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
   // Somebody else in the query may have given memory back.
   if (resting_.load(std::memory_order_relaxed)) NoteRoom(query);
-  if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
+  if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged(context.file->path());
   if (result.status != ScanStatus::Finished) CheckUnopened(context);
   if (plan_.hidden && work.count_hidden) result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
   return result;
@@ -2730,7 +2743,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     if (!nested_selected_ && !replay_ && !group.indexed && eager_columns_) {
       const auto& state = *budget_->state();
       std::lock_guard lock(state.ledger->mutex);
-      const auto share = (state.reservation - state.used) / threads_;
+      const auto share = (state.reservation - state.Used()) / threads_;
       if (share >= (8U << 20))
         chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
     }
@@ -3725,7 +3738,7 @@ int64_t State::WindowBytes(const Context& context) const {
   std::lock_guard lock(state.ledger->mutex);
   // Fewer can be allowed now than still read what they have begun.
   const auto readers = std::max<size_t>(allowed_.load(std::memory_order_relaxed), readers_.load(std::memory_order_relaxed));
-  const int64_t share = (state.reservation - state.used) / readers / 4;
+  const int64_t share = (state.reservation - state.Used()) / readers / 4;
   const auto bytes = std::min(share, HostReadAhead().window.load()) - static_cast<int64_t>(context.windows->bytes());
   return bytes < kLeast ? 0 : bytes;
 }
@@ -3863,7 +3876,7 @@ void State::ReadPending(Context& context) {
   if (context.allow_chunk_read && context.blocking_io.preferred()) {
     const auto& state = *budget_->state();
     std::lock_guard lock(state.ledger->mutex);
-    const auto share = (state.reservation - state.used) / threads_;
+    const auto share = (state.reservation - state.Used()) / threads_;
     // Leave room for decoding, held filter pages and downstream operators.
     // Divide one eighth of the remaining grant across contexts and columns.
     if (share >= (8U << 20))

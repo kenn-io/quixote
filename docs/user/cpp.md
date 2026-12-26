@@ -242,7 +242,8 @@ for it there.
 
 If your application has many tables, you do not have to register each of them.
 Register a catalog name and a function. When SQL reads `name.schema.table`,
-Quixote calls the function and reads the query that it returns.
+Quixote calls the function with a `TableName`, which is the schema and the table,
+and reads the query that it returns.
 
 ```cpp
 --8<-- "examples/cpp/catalog.cc"
@@ -281,6 +282,44 @@ The program prints `lookup: eu.orders` and `total=55`.
 
 Instead of a function you can register a `std::shared_ptr` to your own class that
 derives from `Catalog` and overrides `ResolveTable`. It gets the same arguments.
+
+### One moment for all tables of a statement
+
+This feature is experimental and can still change.
+
+If somebody commits while a statement is planned, two of its tables could be from different
+moments. To prevent that, override `BeginStatement` in your class. Quixote calls it before the
+first table of your catalog that a statement names. All tables of the statement then come from
+the object that it returns, and none from `ResolveTable` of your class. The same object can give
+a table as it was before:
+
+```cpp
+--8<-- "examples/cpp/catalog_versions.cc"
+```
+
+The program prints `now=140` and `change=20`.
+
+- **What shares the object.** All tables of one statement, also those in SQL that you run with
+  `context.session()` on the thread of a lookup to answer it, such as a view. That SQL also has
+  the same `now()`, and it keeps your catalog even if you register another one by its name
+  meanwhile. A table that both name is looked up once if you return it. If a lookup fails and
+  such a view goes on without it, Quixote can ask again. Otherwise each statement has its own
+  object, also in a script and on other threads.
+- **Calls inside calls.** While you plan such a view, Quixote asks the same object for its
+  tables. So do not hold a lock that your lookup takes.
+- **How long it lives.** Until the statement is planned, or fails, and before it runs.
+  So the queries that you return must keep what they need, for example a pin of the snapshot.
+  A plan can run several times or never.
+- **SQL that you run.** Return the query of a view without running it, if you can. If you call
+  `Collect()` in a lookup, rows are read while your object still lives, and the statement can
+  read the same tables again. So they need a source that can be opened several times, as in
+  `FromSource(schema, open)`.
+- **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
+  **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression.
+  They can stand before the alias or, as in DuckDB, after it.
+- **No such version.** Throw an exception that says why. Quixote never reads the current table
+  instead. If your class does not override `ResolveTableAt`, `AT` is an error, and so it is
+  for a table that is not in your catalog.
 
 ### Cancel a lookup that waits
 

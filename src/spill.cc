@@ -3,6 +3,7 @@
 #include "profile.h"
 #include "text_hash.h"
 #include "utf8.h"
+#include "file_error.h"
 #include "path_text.h"
 
 #include <algorithm>
@@ -29,9 +30,17 @@ namespace {
 [[noreturn]] void WinError(const char* action, DWORD error = GetLastError()) {
   throw EngineError(ErrorCode::IO, std::string("spill ") + action + ": " + win32::ErrorText(error));
 }
+[[noreturn]] void DirectoryError(const char* action, const std::filesystem::path& directory, DWORD error) {
+  const std::error_code code(static_cast<int>(error), std::system_category());
+  throw FileError(code, std::string("spill ") + action + ": " + code.message(), PathText(directory));
+}
 HANDLE Native(SpillHandle file) { return reinterpret_cast<HANDLE>(file); }
 bool IsFull(DWORD error) { return error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL; }
 #else
+[[noreturn]] void DirectoryError(const char* action, const std::filesystem::path& directory, int error = errno) {
+  const std::error_code code(error, std::generic_category());
+  throw FileError(code, std::string("spill ") + action + ": " + code.message(), PathText(directory));
+}
 bool IsFull(int error) { return error == ENOSPC || error == EDQUOT; }
 #endif
 
@@ -72,7 +81,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
     throw EngineError(ErrorCode::Invalid, "spill directory contains a null character");
   std::error_code error;
   path_ = std::filesystem::absolute(path, error);
-  if (error) throw EngineError(ErrorCode::IO, "spill create directory: " + error.message());
+  if (error) DirectoryError("create directory", path, error.value());
   std::filesystem::path prefix = path_.root_path();
   for (const auto& part : path_.relative_path()) {
     prefix /= part;
@@ -81,7 +90,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
     if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) LinkError(prefix, path_);
   }
   std::filesystem::create_directories(path_, error);
-  if (error) throw EngineError(ErrorCode::IO, "spill create directory: " + error.message());
+  if (error) DirectoryError("create directory", path_, error.value());
   CloseHandle(Native(Create()));  // Check the same create operation used by queries.
 }
 SpillDirectory::~SpillDirectory() = default;
@@ -98,7 +107,7 @@ SpillHandle SpillDirectory::Create(bool* full) const {
     if (file == INVALID_HANDLE_VALUE) {
       const auto error = GetLastError();
       if (full) *full = IsFull(error);
-      if (error != ERROR_FILE_EXISTS) WinError("create", error);
+      if (error != ERROR_FILE_EXISTS) DirectoryError("create", path_, error);
       continue;
     }
     // A POSIX-style delete removes the name when the handle that requests it closes,
@@ -114,12 +123,12 @@ SpillHandle SpillDirectory::Create(bool* full) const {
   }
 }
 #else
-SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
+SpillDirectory::SpillDirectory(const std::filesystem::path& path) : path_(path) {
   if (path.native().find(char(0)) != std::string::npos)
     throw EngineError(ErrorCode::Invalid, "spill directory contains a null character");
   constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
   fd_ = open(path.is_absolute() ? "/" : ".", flags);
-  if (fd_ < 0) IoError("open directory");
+  if (fd_ < 0) DirectoryError("open directory", path);
   try {
     auto prefix = path.root_path();
     for (const auto& part : path.relative_path()) {
@@ -127,14 +136,14 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
       prefix /= part;
       int child = openat(fd_, part.c_str(), flags);
       if (child < 0 && errno == ENOENT) {
-        if (mkdirat(fd_, part.c_str(), 0700) < 0 && errno != EEXIST) IoError("create directory");
+        if (mkdirat(fd_, part.c_str(), 0700) < 0 && errno != EEXIST) DirectoryError("create directory", prefix);
         child = openat(fd_, part.c_str(), flags);
       }
       if (child < 0) {
-        const auto error = std::error_code(errno, std::generic_category());
+        const int error = errno;
         struct stat status;
         if (!fstatat(fd_, part.c_str(), &status, AT_SYMLINK_NOFOLLOW) && S_ISLNK(status.st_mode)) LinkError(prefix, path);
-        throw EngineError(ErrorCode::IO, "spill open directory: " + PathText(prefix) + ": " + error.message());
+        DirectoryError("open directory", prefix, error);
       }
       close(fd_);
       fd_ = child;
@@ -157,7 +166,7 @@ int SpillDirectory::Create(bool* full) const {
     if (fd < 0) {
       if (errno == EEXIST || errno == EINTR) continue;
       if (full) *full = IsFull(errno);
-      IoError("create");
+      DirectoryError("create", path_);
     }
     while (unlinkat(fd_, name, 0) < 0) {
       if (errno == EINTR) continue;

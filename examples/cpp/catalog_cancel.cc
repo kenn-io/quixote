@@ -40,7 +40,7 @@ class Request {
 
 class RemoteCatalog : public Catalog {
  public:
-  std::optional<Query> ResolveTable(const BindContext& context, std::string_view, std::string_view) override {
+  std::optional<Query> ResolveTable(const BindContext& context, const TableName&) override {
     Request request;
     // Ends the wait below if the statement is cancelled. After this line the callback cannot outlive the
     // request, because `on_cancel` is destroyed first.

@@ -24,6 +24,7 @@
 #include <ranges>
 #include <sstream>
 #include <typeinfo>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -161,14 +162,28 @@ std::vector<std::string> NamesOfReference(std::vector<std::string> names, const 
 }
 }  // namespace
 
+namespace {
+int64_t TimeFor(const detail::ActiveStatement& active) {
+  if (const auto* outer = active.Reads()) return outer->time_us;
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
 StatementState::StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us)
     : StatementState(active, detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
 
 StatementState::StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
-    : active(active), catalog(std::move(catalog)),
-      time_us(time_us.value_or(std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count())) {}
+    : active(active), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
+      reads(active.Reads() ? *active.Reads() : own_reads_), own_reads_{this->time_us} {
+  reads.hosts.push_back(this->catalog.hosts);
+  previous_reads_ = active.SetReads(&reads);
+}
+
+StatementState::~StatementState() {
+  active.SetReads(previous_reads_);
+  reads.hosts.pop_back();
+}
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
@@ -629,24 +644,25 @@ struct ActiveLookup {
   const Session* session;
   const detail::HostName* name;
   const detail::TableFunctionArguments* arguments;
-  const TableFunction* function;
+  const void* host;  // The function, or the catalog if it has a transaction. Any other catalog goes by its name.
   const ActiveLookup* outer;
 };
 thread_local const ActiveLookup* active_lookup = nullptr;
 
-// Asks the host for a table by its case-folded name, once per statement and for each list of `arguments`.
+// Asks the host for a table by its case-folded name, once per statement and for each list of `arguments`. For a
+// table of a catalog, that is its version. `answers` are those of the function or the catalog. See ActiveLookup for `host`.
 // `shown` is the name for errors. An error of the host reaches the caller as it is, unless the statement was
 // cancelled. To answer, the host may register another `function` by the same name and call that: this is no
 // cycle.
 template <class Ask>
-const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::HostName& name,
-                                              const detail::TableFunctionArguments& arguments, const TableFunction* function,
+const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, detail::HostTables& answers, const detail::HostName& name,
+                                              const detail::TableFunctionArguments& arguments, const void* host, bool function,
                                               const std::string& shown, Position pos, const Ask& ask) {
-  if (const auto known = st.statement.host_tables.find(name); known != st.statement.host_tables.end())
+  if (const auto known = answers.find(name); known != answers.end())
     for (const auto& answer : known->second)
       if (answer.arguments == arguments) return answer.table;
   for (auto* lookup = active_lookup; lookup; lookup = lookup->outer)
-    if (lookup->session == &st.session && *lookup->name == name && lookup->function == function &&
+    if (lookup->session == &st.session && *lookup->name == name && lookup->host == host &&
         *lookup->arguments == arguments)
       Fail(pos, (function ? "cyclic call of table function: " : "cyclic catalog lookup: ") + shown);
   struct Scope {
@@ -654,22 +670,80 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::
     ~Scope() { active_lookup = active_lookup->outer; }
   };
   const auto query = st.statement.active.AskHost([&](const BindContext& context) {
-    const ActiveLookup lookup{&st.session, &name, &arguments, function, active_lookup};
+    const ActiveLookup lookup{&st.session, &name, &arguments, host, active_lookup};
     const Scope scope(lookup);
-    return ask(context);
+    auto answer = ask(context);
+    // These count as errors of the host. So the planner does not try something else and asks again.
+    if (!answer) Fail(pos, "unknown table or view: " + shown);
+    if (!detail::QueryAccess::BelongsTo(st.session, *answer))
+      Fail(pos, (function ? "the query from table function '" : "table '") + shown + "' does not belong to this session");
+    return answer;
   });
-  if (!query) Fail(pos, "unknown table or view: " + shown);
-  if (!detail::QueryAccess::BelongsTo(st.session, *query))
-    Fail(pos, (function ? "the query from table function '" : "table '") + shown + "' does not belong to this session");
-  auto& answers = st.statement.host_tables[name];
-  answers.push_back({arguments, {name[0], name[1], shown, detail::QueryCatalogEntry{*query}}});
-  return answers.back().table;
+  auto& of_name = answers[name];
+  of_name.push_back({arguments, {name[0], name[1], shown, detail::QueryCatalogEntry{*query}}});
+  return of_name.back().table;
 }
 
-const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, Catalog& catalog) {
-  return AnswerOfHost(st, {detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, {}, nullptr,
-                      ref.catalog + "." + ref.schema + "." + ref.name, ref.pos,
-                      [&](const BindContext& context) { return catalog.ResolveTable(context, ref.schema, ref.name); });
+// The catalog among those that the statement reads. Its BeginStatement() is called when it comes there.
+detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const TableRefAst& ref) {
+  auto& catalogs = st.statement.reads.catalogs;
+  if (const auto known = std::ranges::find(catalogs, catalog, &detail::CatalogRead::catalog); known != catalogs.end()) {
+    // The host reads the catalog to begin with it.
+    if (known->beginning) Fail(ref.pos, "cyclic catalog lookup: " + ref.catalog + "." + ref.schema + "." + ref.name);
+    return *known;
+  }
+  const auto read = catalogs.insert(catalogs.end(), {catalog});
+  detail::WithCleanup([&] {
+    read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->BeginStatement(context); });
+  }, [&] { catalogs.erase(read); });
+  read->beginning = false;
+  return *read;
+}
+
+// The registered catalog of this name, or null. If the host plans this statement to find an answer for another one, it
+// can have registered catalogs meanwhile. One that gives transactions stays the same for a statement that knew it and for
+// all inside of it, because their tables are from one moment. For any other, the host's change counts at once.
+std::shared_ptr<Catalog> HostOf(PlannerState& st, const TableRefAst& ref) {
+  auto now = st.catalog.FindHost(ref.catalog);
+  const auto& around = st.statement.reads.hosts;
+  const auto known = [&](const auto& hosts) { return detail::FindHost(hosts, ref.catalog); };
+  if (std::ranges::all_of(around, [&](const auto& hosts) { return !known(hosts) || known(hosts) == now; })) return now;
+  for (const auto& hosts : around)
+    if (auto before = known(hosts); before && ReadOf(st, before, ref).transaction) return before;
+  return now;
+}
+
+const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref) {
+  // Statements that are wrong in any case fail before the first call of the host.
+  const auto unknown = [&] { Fail(ref.pos, "unknown catalog: " + ref.catalog); };
+  if (st.catalog.only_listed ||
+      std::ranges::none_of(st.statement.reads.hosts, [&](const auto& hosts) { return detail::FindHost(hosts, ref.catalog) != nullptr; }))
+    unknown();
+  if (!st.allow_temp_in_view)
+    Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
+  const auto version = VersionOf(st, ref);
+  const auto catalog = HostOf(st, ref);
+  if (!catalog) unknown();
+  auto& read = ReadOf(st, catalog, ref);
+  auto* const transaction = read.transaction.get();
+  if (version && !transaction)
+    Fail(ref.at.front().pos, "catalog '" + ref.catalog + "' has no versions of its tables", ErrorCode::NotImplemented);
+  detail::TableFunctionArguments key;
+  auto shown = ref.catalog + "." + ref.schema + "." + ref.name;
+  if (version) {
+    key = {version->value()};  // Its type tells a number, a name and a time apart.
+    shown += " at " + version->value().ToString();
+  }
+  // Without a transaction, a statement that the host plans to find an answer asks for its tables itself. It can run, and
+  // a table that can be read only once would then be used up for the statement around it.
+  auto& answers = transaction ? read.tables : st.statement.host_tables;
+  const auto in = transaction ? std::string() : detail::FoldAscii(ref.catalog);
+  return AnswerOfHost(st, answers, {in, detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, transaction ? catalog.get() : nullptr, false,
+                      shown, ref.pos, [&](const BindContext& context) {
+    const TableName name{ref.schema, ref.name};
+    if (version) return transaction->ResolveTableAt(context, name, *version);
+    return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, name);
+  });
 }
 
 // The table that a call of a host's function in FROM stands for.
@@ -681,8 +755,8 @@ Relation CallTableFunction(PlannerState& st, const std::string& name, const Tabl
     if (st.ends_at_unknown) throw UnboundTableParam{};
     Fail(ref.pos, "table function '" + name + "' needs a value for each parameter of the statement in its arguments");
   }
-  const auto& table = AnswerOfHost(st, {"", "", detail::FoldAscii(name)}, *arguments, &function, name, ref.pos,
-                                 [&](const BindContext& context) {
+  const auto& table = AnswerOfHost(st, st.statement.host_tables, {"", "", detail::FoldAscii(name)}, *arguments, &function, true,
+                                 name, ref.pos, [&](const BindContext& context) {
     return std::optional(detail::TableFunctionAccess::Bind(context, function, *arguments));
   });
   return ExpandStoredObject(st, table, true, ref.alias.empty() ? name : ref.alias,
@@ -696,6 +770,8 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   const std::string folded_schema = detail::FoldAscii(ref.schema);
   const std::string folded_catalog = detail::FoldAscii(ref.catalog);
   const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+  if (!ref.at.empty() && (folded_catalog.empty() || folded_catalog == detail::FoldAscii(st.catalog.main_catalog->default_catalog())))
+    Fail(ref.at.front().pos, "only a table of a registered catalog has versions, and not '" + ref.name + "'");
 
   // 1. Unqualified name: check CTEs -> per-call tables -> session_queries -> temp -> database
   if (ref.schema.empty() && ref.catalog.empty()) {
@@ -774,11 +850,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     Fail(ref.pos, "unknown temporary table or view: " + ref.name);
   }
   if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
-    const auto host = st.catalog.FindHost(ref.catalog);
-    if (!host) Fail(ref.pos, "unknown catalog: " + ref.catalog);
-    if (!st.allow_temp_in_view)
-      Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
-    return ExpandStoredObject(st, LookUpHostTable(st, ref, *host), true, disp_qual, aliases, ref.pos);
+    return ExpandStoredObject(st, LookUpHostTable(st, ref), true, disp_qual, aliases, ref.pos);
   }
   if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
     return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
@@ -2785,17 +2857,6 @@ void ForEachSubquery(const ExprAst& ast, const F& f) {
   ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
 }
 
-// Whether an alias made both from the same item: they are equal in everything, their places in the text too. Two others
-// can pass AstStructurallyEqual and still differ, for example in the quotes of "current_date".
-bool IsCopy(const ExprAst& a, const ExprAst& b) {
-  detail::CheckStack(a.nesting);
-  return a.kind == b.kind && a.pos == b.pos && a.text == b.text && a.qualifier == b.qualifier && a.extra == b.extra &&
-         a.flag == b.flag && a.flag2 == b.flag2 && a.param_index == b.param_index && a.order_flags == b.order_flags &&
-         a.arg_names == b.arg_names && a.physical == b.physical && a.resolved_type == b.resolved_type &&
-         a.window == b.window && a.subquery == b.subquery && std::ranges::equal(a.args, b.args, IsCopy) &&
-         (a.filter && b.filter ? IsCopy(*a.filter, *b.filter) : a.filter == b.filter);
-}
-
 // With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.
 Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows,
@@ -3127,18 +3188,18 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
       RefuseHostCalls(st, *having_ast, "HAVING");
     }
-    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to, bool only_copies = false) -> void {
-      if (only_copies ? IsCopy(ast, from) : AstStructurallyEqual(ast, from)) {
+    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
+      if (AstStructurallyEqual(ast, from)) {
         ast = to;
         return;
       }
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
-      for (auto& a : ast.args) self(self, a, from, to, only_copies);
-      if (ast.filter) self(self, *ast.filter, from, to, only_copies);
+      for (auto& a : ast.args) self(self, a, from, to);
+      if (ast.filter) self(self, *ast.filter, from, to);
       if (ast.window && ContainsSubquery(ast)) {
         ast.window = std::make_shared<WindowAst>(*ast.window);
-        for (auto& p : ast.window->partition_by) self(self, p, from, to, true);
-        for (auto& o : ast.window->order_by) self(self, o.expr, from, to, true);
+        for (auto& p : ast.window->partition_by) self(self, p, from, to);
+        for (auto& o : ast.window->order_by) self(self, o.expr, from, to);
       }
     };
     for (auto& g : resolved_group_by) {
@@ -3207,15 +3268,16 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
     }
 
-    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias of a call of the
-    // host brings copies of it into other clauses. They stay equal, so that the call runs once for each group.
-    const bool share = HostCalls(st, rel, true).In(items);
-    std::vector<std::pair<ExprAst, ExprAst>> decorrelated;  // before and after
+    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias brings copies of an
+    // item into other clauses. They stay equal, so that the aggregate and the calls above it are computed once.
+    struct Decorrelated { ExprAst before, after; };
+    std::unordered_multimap<std::string, Decorrelated> decorrelated;  // by the signature before
     const auto decorrelate = [&](const ExprAst& ast) {
-      if (!share) return DecorrelateScalarSubqueries(st, rel, ast);
-      for (const auto& [before, after] : decorrelated)
-        if (IsCopy(before, ast)) return after;
-      return decorrelated.emplace_back(ast, DecorrelateScalarSubqueries(st, rel, ast)).second;
+      auto signature = AstSignature(ast);
+      const auto [first, last] = decorrelated.equal_range(signature);
+      for (auto known = first; known != last; ++known)
+        if (AstStructurallyEqual(known->second.before, ast)) return known->second.after;
+      return decorrelated.emplace(std::move(signature), Decorrelated{ast, DecorrelateScalarSubqueries(st, rel, ast)})->second.after;
     };
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
       detail::CheckStack(ast.nesting);
@@ -4446,10 +4508,12 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     };
     std::optional<std::vector<Type>> types;
     std::optional<EngineError> error;
+    std::exception_ptr as_thrown;
     try {
       types = TypesOfNulls(st, nulls.size(), plan);
     } catch (const EngineError& e) {
       error = e;
+      as_thrown = std::current_exception();
     }
     st.statement.active.CheckHost();
     // Not in the handler, because one recursion can stand inside another. On Windows a handler runs on top of the
@@ -4462,7 +4526,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
         return folded.find("unknown column: " + detail::FoldAscii(names[i]) + ".") != std::string::npos;
       });
       const bool said = message.find(" as a NULL without a type") != std::string::npos;  // by a recursion inside this one
-      if (said || (field == nulls.end() && error->code() != ErrorCode::Type)) throw EngineError(*error);
+      if (said || (field == nulls.end() && error->code() != ErrorCode::Type)) std::rethrow_exception(as_thrown);
       std::string columns;
       for (const auto i : nulls)
         if (field == nulls.end() || i == *field) columns += (columns.empty() ? "'" : ", '") + names[i] + "'";
@@ -4668,7 +4732,7 @@ Query PlanAs(const detail::ActiveStatement& active, const Session& session, cons
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
     if (ex->analyze) {
-      Fail(ex->pos, "EXPLAIN ANALYZE executes the query; use Session::Execute()", ErrorCode::Invalid);
+      Fail(ex->pos, "sql() plans a query and does not run it. Pass EXPLAIN ANALYZE to execute()", ErrorCode::Invalid);
     }
     Query planned = PlanQuery(st, *ex->query).query;
     Table t = MakeUtf8Table({"plan"}, {{planned.Explain()}});
@@ -4692,7 +4756,7 @@ Query PlanAs(const detail::ActiveStatement& active, const Session& session, cons
       return session.FromTable(BuildDescribe(table, table.keys.empty() ? std::vector<std::string>{} : table.keys[0].key));
     }
   }
-  throw EngineError(ErrorCode::Invalid, "DDL/COPY statements must be run through Session::Execute()");
+  throw EngineError(ErrorCode::Invalid, "sql() plans a query and does not run it. Pass statements such as CREATE, INSERT and COPY to execute()");
 }
 }  // namespace
 
@@ -5676,16 +5740,8 @@ void ValidateStatement(const Session& session, const StatementAst& stmt, const s
   });
 }
 
-Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
-                           const detail::StoredCatalogObject& obj, bool is_temp) {
-  snapshot.hosts = nullptr;
-  snapshot.table_functions = nullptr;
-  return ResolveCatalogObjectSchema(session, detail::ActiveStatement(session), snapshot, obj, is_temp);
-}
-
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& active,
-                                  const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
-                                  bool is_temp) {
+static Schema SchemaOfObject(const Session& session, const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
+                             const detail::StoredCatalogObject& obj, bool is_temp) {
   if (!std::holds_alternative<detail::ViewCatalogEntry>(obj.payload)) return obj.table_schema();
   const std::map<std::string, Query> empty_tables;
   const std::vector<BoundParam> empty_params;
@@ -5704,6 +5760,19 @@ Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveSt
     out.fields.push_back({c.name, c.type, nullable, {}});
   }
   return out;
+}
+
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& active, detail::CatalogSnapshot snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp) {
+  return SchemaOfObject(session, active, snapshot, obj, is_temp);
+}
+
+Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
+                           const detail::StoredCatalogObject& obj, bool is_temp) {
+  snapshot.hosts = nullptr;
+  snapshot.only_listed = true;
+  snapshot.table_functions = nullptr;
+  return SchemaOfObject(session, detail::ActiveStatement(session), snapshot, obj, is_temp);
 }
 
 }  // namespace quixote::sql

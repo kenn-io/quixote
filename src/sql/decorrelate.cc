@@ -126,42 +126,6 @@ void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target) {
 
 namespace {
 
-// The text of an expression as it counts when two are compared. Case matters in a string and in the names of the fields
-// of a cast to a nested type.
-std::string ComparedText(const ExprAst& a) {
-  return a.kind == ExprKind::String || a.resolved_type ? a.text : detail::FoldAscii(a.text);
-}
-
-std::string AstSignature(const ExprAst& a) {
-  std::ostringstream out;
-  out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
-      << ComparedText(a) << ":"
-      << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << ":"
-      << a.order_flags << "(";
-  for (const auto& name : a.arg_names) out << name.size() << ":" << name << ",";
-  for (size_t i = 0; i < a.args.size(); ++i) {
-    if (i) out << ",";
-    out << AstSignature(a.args[i]);
-  }
-  if (a.filter) out << "|F:" << AstSignature(*a.filter);
-  if (a.subquery) out << "|Q:" << a.subquery.get();
-  if (a.window) {
-    out << "|W:" << detail::FoldAscii(a.window->ref_name) << ":";
-    for (const auto& p : a.window->partition_by) out << AstSignature(p) << ",";
-    out << ";";
-    for (const auto& o : a.window->order_by) out << AstSignature(o.expr) << o.descending << o.nulls_first << ",";
-    if (const auto& frame = a.window->frame) {
-      out << ";" << int(frame->unit) << int(frame->exclude);
-      for (const auto* bound : {&frame->start, &frame->end}) {
-        out << "," << int(bound->kind);
-        if (bound->offset) out << AstSignature(*bound->offset);
-      }
-    }
-  }
-  out << ")";
-  return out.str();
-}
-
 // Evaluate constant integer argument (e.g. ROUND digits, SPLIT_PART index).
 int64_t RequireConstInt(const ExprAst& ast, std::string_view what) {
   if (ast.kind == ExprKind::Number && !ast.flag) return ParseSqlInt64(ast.text, ast.pos);
@@ -1030,6 +994,13 @@ bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<C
          same_bound(a.frame->start, b.frame->start) && same_bound(a.frame->end, b.frame->end);
 }
 
+namespace {
+// The text of an expression as it counts in a comparison. The text of a string has a case, also after DATE.
+std::string ComparedText(const ExprAst& a) {
+  return a.kind == ExprKind::String || a.kind == ExprKind::Date || a.kind == ExprKind::Timestamp ? a.text : detail::FoldAscii(a.text);
+}
+}  // namespace
+
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
   if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
     if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
@@ -1038,14 +1009,17 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   // in case are different: a struct would take them for the same, a map not.
   if (IsFieldAccess(a) && IsFieldAccess(b))
     return a.args[1].text == b.args[1].text && AstStructurallyEqual(a.args[0], b.args[0], cols);
-  const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
+  // The type decides, and not how it is written: INT is INTEGER, but STRUCT(a INT) is not STRUCT(A INT).
+  if (a.kind == ExprKind::Cast && b.kind == ExprKind::Cast)
+    return a.flag == b.flag && AstStructurallyEqual(a.args[0], b.args[0], cols) && ParseSqlType(a) == ParseSqlType(b);
+  // Quotes do not matter for a name, except that "current_date" is always a column.
+  const bool same_flag = a.kind == ExprKind::Column ? IsCurrentDateOrTimestamp(a) == IsCurrentDateOrTimestamp(b) : a.flag == b.flag;
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
       a.order_flags != b.order_flags || a.arg_names != b.arg_names) {
     return false;
   }
-  if (ComparedText(a) != ComparedText(b)) return false;
-  if (a.kind != ExprKind::String && detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
+  if (ComparedText(a) != ComparedText(b) || detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
   if (static_cast<bool>(a.filter) != static_cast<bool>(b.filter)) return false;
   if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter, cols)) return false;
   // Subqueries are not compared structurally; only the same node is equal.
@@ -1059,6 +1033,46 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
     if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
   }
   return true;
+}
+
+namespace {
+void WriteSignature(std::ostream& out, const ExprAst& a) {
+  detail::CheckStack(a.nesting);
+  // l[1].a is the same as l[1]['a'].
+  if (IsFieldAccess(a)) return WriteSignature(out << "." << a.args[1].text << ":", a.args[0]);
+  const bool cast = a.kind == ExprKind::Cast;
+  out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
+      << (cast ? ParseSqlType(a).ToString() : ComparedText(a)) << ":" << a.physical << ":"
+      << (a.kind == ExprKind::Column ? IsCurrentDateOrTimestamp(a) : a.flag) << ":" << a.flag2 << ":" << a.param_index << ":"
+      << a.extra << ":" << a.order_flags << "(";
+  for (const auto& name : a.arg_names) out << name << ",";
+  for (size_t i = 0; i < (cast ? 1 : a.args.size()); ++i) WriteSignature(out, a.args[i]);
+  if (a.filter) WriteSignature(out << "|F:", *a.filter);
+  if (a.subquery) out << "|Q:" << a.subquery.get();
+  if (a.window) {
+    out << "|W:" << detail::FoldAscii(a.window->ref_name) << ":";
+    for (const auto& p : a.window->partition_by) WriteSignature(out, p);
+    out << ";";
+    for (const auto& o : a.window->order_by) {
+      WriteSignature(out, o.expr);
+      out << o.descending << o.nulls_first;
+    }
+    if (const auto& frame = a.window->frame) {
+      out << ";" << int(frame->unit) << int(frame->exclude);
+      for (const auto* bound : {&frame->start, &frame->end}) {
+        out << int(bound->kind);
+        if (bound->offset) WriteSignature(out, *bound->offset);
+      }
+    }
+  }
+  out << ")";
+}
+}  // namespace
+
+std::string AstSignature(const ExprAst& a) {
+  std::ostringstream out;
+  WriteSignature(out, a);
+  return std::move(out).str().substr(0, signature_length.load(std::memory_order_relaxed));
 }
 
 void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out) {
@@ -2292,7 +2306,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   const std::string fn = detail::FoldAscii(ast.text);
   const std::string sig = AstSignature(ast);
   for (const auto& existing : group_env.aggs) {
-    if (existing.key_sig == sig) {
+    if (existing.signature == sig && AstStructurallyEqual(existing.ast, ast)) {
       if (existing.untyped_null && st.inferred_params && st.params.empty()) {
         ++st.param_refs_seen;
         if (expected_type) {
@@ -2335,7 +2349,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   if (ast.host_aggregate) {
     auto [call, type] = BindHostAggregate(st, ast, std::move(filter_cond), bind_arg);
     const std::string physical = st.FreshCol("__agg");
-    group_env.aggs.push_back({sig, physical, call.Alias(physical), type, false, false, {}, true});
+    group_env.aggs.push_back({sig, ast, physical, call.Alias(physical), type, false, false, {}, true});
     return {Col(physical), type, false, nullptr};
   }
 
@@ -2526,7 +2540,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   }
 
   std::string phys = st.FreshCol("__agg");
-  group_env.aggs.push_back({sig, phys, raw_agg.Alias(phys), result_type, is_count, defer_type, untyped_params});
+  group_env.aggs.push_back({sig, ast, phys, raw_agg.Alias(phys), result_type, is_count, defer_type, untyped_params});
   if (defer_type && expected_type) {
     RecordParamTypeIndices(st, untyped_params, *expected_type);
     return {LitNull(*expected_type), *expected_type, false, nullptr};
@@ -5238,7 +5252,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.query = rel.query.Select(std::move(count_fixups));
 
     // Bind post-agg expression where each aggregate resolves to its physical column in post_cols!
-    // Reuse genv (its aggs vector already has matching key_sig -> physical!).
+    // Reuse genv (its aggs vector already has the same aggregates).
     auto val_bv = BindExpr(st, post_expr_ast, post_cols, &genv);
     const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
     std::vector<size_t> val_untyped_params;

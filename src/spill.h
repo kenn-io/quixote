@@ -22,9 +22,8 @@ class SpillDirectory {
   // Sets `full` if it fails because the disk or a quota is full.
   SpillHandle Create(bool* full = nullptr) const;
  private:
-#if defined(_WIN32)
   std::filesystem::path path_;
-#else
+#if !defined(_WIN32)
   int fd_ = -1;
 #endif
 };

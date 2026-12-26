@@ -265,7 +265,7 @@ void PathsAreLiteral(const Session& s, const TempDir& dir) {
   CHECK(Int64s(ScanVortex(s, std::vector<std::string>{path, dir.File("parts/b*"), dir.File("parts")}).Collect(), 0) ==
         (std::vector<Cell>{0, 1, 2, 20, 21, 10, 11, 20, 21}));
   ExpectThrows([&] { (void)ScanVortex(s, dir.File("none*.vortex")); }, ErrorCode::IO, "no files matched");
-  ExpectThrows([&] { (void)ScanVortex(s, dir.File("sub")); }, ErrorCode::Invalid, "contains no .vortex files");
+  ExpectThrows([&] { (void)ScanVortex(s, dir.File("sub")); }, ErrorCode::IO, "contains no .vortex files");
 
   // ".." after a symlink resolves from the link's target, as the OS does.
   std::filesystem::create_directories(dir.path() / "target" / "inner");

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -181,7 +182,8 @@ struct CteEntry {
 };
 
 struct AggBinding {
-  std::string key_sig;     // structural key for deduplicating identical aggregates
+  std::string signature;   // of `ast`, to find it
+  ExprAst ast;             // to compute equal aggregates once
   std::string physical;    // "__aggN"
   Expr agg_expr;           // pure Quixote aggregate expression (already aliased to physical)
   Type result_type = Type::Int64;
@@ -253,6 +255,7 @@ struct StatementState {
       : StatementState(active, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
+  ~StatementState();
   void Check() const { active.Check(); }
 
   const detail::ActiveStatement& active;  // for calls to the host
@@ -260,14 +263,19 @@ struct StatementState {
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
   const detail::CatalogSnapshot catalog;
-  // The wall clock in UTC, for current_date, now() and so on.
+  // The wall clock in UTC, for current_date, now() and so on. That of the statement around this one, if any.
   const int64_t time_us;
+  // Calls of table functions, and tables of catalogs that do not promise one moment for a statement.
   detail::HostTables host_tables;
+  // Shared with a statement around this one. See ActiveStatement::Reads.
+  detail::StatementReads& reads;
   // What registering files has left for the first statement that reads any.
   std::unique_ptr<detail::OpenedFilesMap> left_open;
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
+  detail::StatementReads own_reads_;
+  detail::StatementReads* previous_reads_;
 };
 
 struct PlannerState {
@@ -448,6 +456,8 @@ std::shared_ptr<const detail::HostTableFunction> FindTableFunction(const Planner
 // whose type is then recorded.
 std::optional<detail::TableFunctionArguments> ArgumentsOfCall(PlannerState& st, const std::string& name,
                                                               const TableFunction& function, const TableRefAst& ref);
+// What stands in AT (...) behind the name of a table, if anything.
+std::optional<TableVersion> VersionOf(PlannerState& st, const TableRefAst& ref);
 
 // A SELECT while it is planned, for the subqueries in it.
 struct PlannedSelect {
@@ -517,6 +527,11 @@ bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
+// A text to find an expression among many. Equal ones have the same. Others can have it too, so AstStructurallyEqual has
+// to decide on each hit.
+std::string AstSignature(const ExprAst& a);
+// How much of a signature counts. A test sets it to zero, so that all are the same.
+inline std::atomic<size_t> signature_length{SIZE_MAX};
 // Whether two windows have the same PARTITION BY and ORDER BY, and the same frame.
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);

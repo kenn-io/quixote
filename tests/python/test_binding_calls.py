@@ -94,3 +94,20 @@ def test_python_frames():
             window(v.sum(), frame(), order_by)
     with pytest.raises(ValueError):
         window(v.nth_value(0), None)
+
+
+def test_a_value_of_a_wrong_type_is_named():
+    x, by_time = qe.col("x"), qe.col("t").time_bucket
+    total = x.sum().alias("s")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(pa.table({"t": [1, 2], "x": [1.0, 2.0]}))
+        for call, message in [
+            (lambda: q.window([total]), "argument of its own"), (lambda: q.window(total, "x"), "argument of its own"),
+            (lambda: q.window_join(q, [total], start=None, end=None, on="t"), "argument of its own"),
+            (lambda: x.ewm_mean(span="3"), "span must be"), (lambda: x.ewm_mean(alpha=[1]), "alpha must be"),
+            (lambda: x.ewm_mean(half_life=("1", "day")), "count, unit"), (lambda: by_time((1, 2)), "count, unit"),
+            (lambda: q.fill_gaps("t", every=("day", 1)), "count, unit"), (lambda: qe.range_between((1, None), 0), "count, unit"),
+            (lambda: qe.rows_between(-1, 0, exclude=1), "exclude must be"),
+        ]:  # fmt: skip
+            with pytest.raises(TypeError, match=message):
+                call()

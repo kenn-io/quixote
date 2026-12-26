@@ -330,9 +330,8 @@ struct RuntimeState : MemoryObserver {
     std::lock_guard lock(mutex);
     if (closed || std::ranges::any_of(queries, [](const auto& query) { return query->phase_ == QueryState::Phase::Admission; }))
       return {};
-    const auto stats = ledger->stats();
-    if (stats.held_bytes >= options.memory_limit || stats.active_reserved_bytes >= options.memory_limit - stats.held_bytes ||
-        bytes > options.memory_limit - stats.held_bytes - stats.active_reserved_bytes) return {};
+    const auto [held, reserved] = ledger->commitments();
+    if (held >= options.memory_limit || reserved >= options.memory_limit - held || bytes > options.memory_limit - held - reserved) return {};
     return std::make_shared<QueryBudget>(ledger, bytes);
   }
 
@@ -340,20 +339,18 @@ struct RuntimeState : MemoryObserver {
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission) continue;
       try {
-        const auto stats = ledger->stats();
-        const auto held_free = stats.held_bytes >= options.memory_limit ? 0 :
-                               options.memory_limit - stats.held_bytes;
+        const auto [held, reserved] = ledger->commitments();
+        const auto held_free = held >= options.memory_limit ? 0 : options.memory_limit - held;
         if (query->limit_ > options.memory_limit) {
           throw EngineError(ErrorCode::ResourceLimit, "query budget exceeds runtime admission limit");
         }
         if (query->limit_ > held_free) {
           throw EngineError(ErrorCode::ResourceLimit,
               "caller-held results block admission: Q=" + std::to_string(query->limit_) +
-              ", H=" + std::to_string(stats.held_bytes) + ", R=" +
+              ", H=" + std::to_string(held) + ", R=" +
               std::to_string(options.memory_limit) + "; release results and retry");
         }
-        const auto free = stats.active_reserved_bytes >= held_free ? 0 :
-                          held_free - stats.active_reserved_bytes;
+        const auto free = reserved >= held_free ? 0 : held_free - reserved;
         if (query->reservation_ > free) continue;
         if (CheckedSize(query->context_count_, sizeof(ExecutionContext)) > query->limit_) {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
@@ -1721,18 +1718,34 @@ void Session::RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog
   state_->catalog->RegisterHost(name, std::move(catalog));
 }
 
-std::optional<Query> Catalog::ResolveTable(const BindContext&, std::string_view, std::string_view) { return {}; }
+std::optional<Query> Catalog::ResolveTable(const BindContext&, const TableName&) { return {}; }
+
+std::shared_ptr<CatalogTransaction> Catalog::BeginStatement(const BindContext&) { return {}; }
+
+TableVersion::TableVersion(Value value) : value_(std::move(value)) {
+  const auto id = value_.type().id();
+  if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
+    throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
+                                           (value_.is_null() ? "NULL" : value_.type().ToString()));
+}
+
+TableVersion::Kind TableVersion::kind() const noexcept {
+  const auto id = value_.type().id();
+  return id == TypeId::Int64 ? Kind::Number : id == TypeId::Utf8 ? Kind::Name : Kind::Time;
+}
+
+std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, const TableName& name, const TableVersion&) {
+  throw EngineError(ErrorCode::NotImplemented, "the catalog of table " + std::string(name.schema) + "." + std::string(name.table) +
+                                                   " has no versions of its tables");
+}
 
 void Session::RegisterCatalog(std::string name,
-                              std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
-                                                                 std::string_view table)> resolve) {
+                              std::function<std::optional<Query>(const BindContext& context, const TableName& name)> resolve) {
   using Resolve = decltype(resolve);
   class Function final : public Catalog {
    public:
     explicit Function(Resolve resolve) : resolve_(std::move(resolve)) {}
-    std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema, std::string_view table) override {
-      return resolve_(context, schema, table);
-    }
+    std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) override { return resolve_(context, name); }
 
    private:
     const Resolve resolve_;

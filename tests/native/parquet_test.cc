@@ -1723,7 +1723,7 @@ void NullableReadPayloadBudget() {
       // An all-present RLE run can borrow the PLAIN input for a full read.
       // Legacy packed levels and a sparse selection both materialize values.
       const bool borrowed = std::endian::native == std::endian::little && !selected && !has_null && mode != 1;
-      CHECK(budget->state()->used == (borrowed ? 0 : count * 8 + (has_null ? (count + 7) / 8 : 0)));
+      CHECK(budget->state()->Used() == (borrowed ? 0 : count * 8 + (has_null ? (count + 7) / 8 : 0)));
       for (uint32_t i = 0; i < count; ++i) {
         const auto row = selected ? selection[i] : i;
         int64_t actual; std::memcpy(&actual, column.values.data() + i * 8, 8);

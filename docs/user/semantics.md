@@ -782,6 +782,13 @@ to ordinary Python exceptions. C++ uses exported `EngineError` with an `ErrorCod
 Arrow C callbacks never propagate C++ exceptions: check status/error text and
 release all exported objects.
 
+An error about a file is the one that Python's own `open` raises, such as
+`FileNotFoundError`, `PermissionError` or `FileExistsError`. All of them are an `OSError`.
+`errno` says what is wrong, and `filename` is the path that you passed. If a file goes away
+after you built the query, `filename` is its whole path, because the working directory can
+have changed. A pattern without a match and a directory without `.parquet` files also raise
+`FileNotFoundError`. In C++ the message has the path.
+
 ## Common problems
 
 | Problem | Next step |

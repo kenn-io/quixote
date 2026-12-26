@@ -181,6 +181,8 @@ struct Footer {
   uint32_t length;
   int64_t start;
 };
+// Throws an error about a file, with its name if it has one.
+[[noreturn]] void RefuseFile(ErrorCode code, std::string_view why, std::string_view file);
 // Reads the footers of a data set into shared blocks of memory. With a buffer for each
 // file, the kernel took longer to provide their pages than to copy the bytes.
 class FooterReader {
@@ -197,8 +199,8 @@ class FooterReader {
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
 // With the columns of a `table`, every file must have those instead or a value for them.
 struct TableFile {
-  std::string_view name;  // for errors
-  const std::map<std::string, Value>* values;  // see ParquetFile
+  std::string_view name;  // for errors, also without a `table`
+  const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
   const ParquetFieldIds* field_ids = nullptr;  // there too
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
