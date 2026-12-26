@@ -105,10 +105,10 @@ MemoryStats MemoryLedger::stats() const {
   return result;
 }
 
-void MemoryLedger::ReserveSpill(uint64_t bytes) {
+void MemoryLedger::ReserveSpill(uint64_t bytes, bool optional) {
   std::lock_guard lock(mutex);
   const auto pending = Add(reserved_spill_bytes, bytes);
-  if (max_spill_bytes && Add(counters.spilled_bytes, pending) > max_spill_bytes)
+  if (max_spill_bytes && Add(counters.spilled_bytes, pending) > (optional ? max_spill_bytes / 2 : max_spill_bytes))
     throw EngineError(ErrorCode::ResourceLimit, "runtime spill byte limit exceeded");
   Add(counters.total_spilled_bytes, pending);
   reserved_spill_bytes = pending;

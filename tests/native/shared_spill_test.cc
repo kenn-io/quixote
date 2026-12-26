@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: MIT
+#include "array_fixture.h"
+#include "batches_source.h"
+#include "query.h"
+#include "runtime_factory.h"
+#include "runtime.h"
+#include "spill.h"
+#include "stored_rows.h"
+#include "test_platform.h"
+#include "utf8.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <filesystem>
+#include <iterator>
+#include <mutex>
+#include <numeric>
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+constexpr int64_t kRows = 40'000;
+const Schema schema{{{"x", Type::Int64, false}}};
+
+struct Directory {
+  Directory() : path(MakeTestDirectory("quixote-shared")) {}
+  ~Directory() { std::filesystem::remove(path); }
+  const std::filesystem::path path;
+};
+
+Query Numbers(const Session& session) {
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < kRows; first += 1000) {
+    std::vector<Cell> values(1000);
+    std::iota(values.begin(), values.end(), first);
+    batches.push_back(FixtureBatch(schema, {values}));
+  }
+  return session.FromTable(Table::FromBatches(schema, batches));
+}
+// Its rows have to be the same for all readers, so it is evaluated once. They take 640 kB.
+Query Part(const Query& numbers) {
+  return numbers.Window({}, {{"x", true}}, {RowNumber().Alias("n")});
+}
+std::vector<Cell> Range(int64_t first, int64_t end) {
+  std::vector<Cell> values(end - first);
+  std::iota(values.begin(), values.end(), first);
+  return values;
+}
+
+// One reader takes all rows and the other one a few.
+Query TwoReaders(const Query& part) {
+  const auto few = part.Filter(Col("n").Less(Lit(int64_t{100}))).Select({Col("n").Alias("n"), Col("x").Alias("y")});
+  // The join makes a table of the few.
+  return part.Select({Col("x"), Col("n").Alias("m")}).Join(few, {"m"}, {"n"}).Select({Col("x"), Col("y")}).Sort({{"x"}});
+}
+
+void RowsGoToDisk() {
+  const Directory directory;
+  for (const size_t workers : {1, 4}) {
+    // Without a directory the rows do not fit.
+    for (const bool spill : {false, true}) {
+      auto runtime = MakeTestRuntime({workers, 2, 64 << 20, spill ? directory.path : std::filesystem::path{}});
+      Session session(runtime, 900 << 10);
+      bool failed = false;
+      try {
+        const auto rows = TwoReaders(Part(Numbers(session))).Collect();
+        CHECK(Values(rows, 0) == Range(kRows - 99, kRows) && Values(rows, 1) == Range(kRows - 99, kRows));
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        failed = true;
+      }
+      CHECK(failed == !spill);
+      const auto stats = runtime->stats();
+      CHECK(!stats.working_live_bytes && !stats.spilled_bytes && (stats.total_spilled_bytes > 0) == spill);
+    }
+    CHECK(std::filesystem::is_empty(directory.path));
+  }
+}
+
+// The same rows without a sort, which would need the disk as well. A limit has to be shared too.
+Query Computed(const Session& session) {
+  return Numbers(session).Select({Lit(kRows - 1).Subtract(Col("x")).Alias("x"), Col("x").Add(Lit(int64_t{1})).Alias("n")}).Limit(kRows);
+}
+
+// There is room for some of the rows, or for none. The others stay in memory, which has enough for them here.
+void AFullDiskIsNoError() {
+  const Directory directory;
+  auto expected = Range(0, kRows);
+  std::ranges::reverse(expected);
+  std::ranges::copy(Range(1, kRows + 1), std::back_inserter(expected));
+  bool nothing = false, everything = false;
+  for (uint64_t limit = 20 << 10; limit <= 3 << 20; limit += limit / 2) {
+    auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path, limit});
+    Session session(runtime, 2 << 20);
+    const auto part = Computed(session);
+    auto stream = part.Select({Col("x")}).UnionAll(part.Select({Col("n").Alias("x")})).Stream();
+    std::vector<Cell> values;
+    while (const auto batch = stream.Next())
+      std::ranges::copy(Values(Table::FromBatches(batch->schema(), {*batch})), std::back_inserter(values));
+    CHECK(values == expected);
+    const auto stats = runtime->stats();
+    CHECK(!stats.working_live_bytes && !stats.spilled_bytes);
+    CHECK(stats.peak_spilled_bytes <= limit / 2);  // It leaves half of the room to others.
+    nothing = nothing || !stats.total_spilled_bytes;
+    everything = everything || stats.total_spilled_bytes > kRows * 16;
+  }
+  CHECK(nothing && everything);
+}
+
+// A write that fails leaves the frames before it, and the file goes on after them.
+void AFailedWriteKeepsTheFile() {
+  const Directory directory;
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->spill = std::make_shared<SpillDirectory>(directory.path);
+  // With so little memory, a frame goes to the file in steps of 2 KiB.
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 10);
+  const auto small = FixtureBatch(schema, {Range(0, 10)}), large = FixtureBatch(schema, {Range(0, 300)});
+  {
+    SpillFile file(ledger);
+    CHECK(SpillWriter::TryWrite(file, small, budget));
+    const auto size = file.size();
+    ledger->max_spill_bytes = 6 * size;  // three small frames in the half that is for such rows
+    CHECK(!SpillWriter::TryWrite(file, large, budget));
+    CHECK(file.size() == size && file.rows() == 10 && ledger->stats().spilled_bytes == size);
+    CHECK(SpillWriter::TryWrite(file, small, budget));
+    SpillReader reader;
+    for (int i = 0; i < 2; ++i) {
+      const auto batch = reader.Next(file, schema, budget);
+      CHECK(batch && Values(Table::FromBatches(schema, {*batch})) == Range(0, 10));
+    }
+    CHECK(!reader.Next(file, schema, budget));
+    // From the second frame on.
+    SpillReader second(size);
+    CHECK(second.Next(file, schema, budget) && !second.Next(file, schema, budget));
+  }
+  CHECK(!ledger->stats().spilled_bytes);
+}
+
+// Frames of one row are mostly headers, and these count as well.
+void HalfOfTheRoomIsForOthers() {
+  const Directory directory;
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->spill = std::make_shared<SpillDirectory>(directory.path);
+  ledger->max_spill_bytes = 10'000;
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto row = FixtureBatch(schema, {Range(0, 1)});
+  SpillFile first(ledger), second(ledger), other(ledger);
+  while (SpillWriter::TryWrite(first, row, budget) && SpillWriter::TryWrite(second, row, budget)) {}
+  CHECK(first.size() && second.size() && first.size() + second.size() <= 5000);
+  CHECK(!SpillWriter::TryWrite(second, row, budget));
+  // What has to go to disk can use all of it.
+  while (ledger->stats().spilled_bytes < 9000) SpillWriter::Write(other, row, budget);
+}
+
+// A function of the host sees the rows of the part, so they are on disk by then. The file is gone once the stream
+// has reported the cancel, not only with the stream.
+void CancelledWhileTheRowsAreOnDisk() {
+  struct Canceller final : FunctionEvaluator {
+    Canceller(Session& s, const Runtime& r, std::atomic<uint64_t>& bytes) : session(s), runtime(r), on_disk(bytes) {}
+    Batch Evaluate(const Batch& arguments) override {
+      on_disk = runtime.stats().spilled_bytes;
+      session.Cancel();
+      return arguments;
+    }
+    void RequestCancel() noexcept override {}
+    Session& session;
+    const Runtime& runtime;
+    std::atomic<uint64_t>& on_disk;
+  };
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 900 << 10);
+  std::atomic<uint64_t> on_disk{0};
+  session.RegisterTable("t", Numbers(Session(runtime, 8 << 20)).Collect());
+  session.RegisterFunction("acme_cancel", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
+    return std::make_shared<Canceller>(session, *runtime, on_disk);
+  }});
+  const auto query = session.Sql("WITH p AS (SELECT x, row_number() OVER (ORDER BY x DESC) AS n FROM t) "
+                                 "SELECT (SELECT sum(acme_cancel(n)) FROM p) AS a, (SELECT max(x) FROM p) AS b");
+  auto stream = query.Stream();
+  bool cancelled = false;
+  try {
+    while (stream.Next()) {}
+  } catch (const EngineError& error) {
+    cancelled = error.code() == ErrorCode::Cancelled;
+  }
+  CHECK(cancelled && on_disk);
+  CHECK(!runtime->stats().spilled_bytes);
+}
+
+// The first reader ends after a few rows. The other one still gets all of them.
+void AReaderCanStopEarly() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 900 << 10);
+  const auto part = Part(Numbers(session));
+  const auto rows = part.Limit(3).Select({Col("x")}).UnionAll(part.Select({Col("n").Sum().Alias("x")})).Collect();
+  CHECK(Values(rows) == (std::vector<Cell>{kRows - 1, kRows - 2, kRows - 3, kRows * (kRows + 1) / 2}));
+  CHECK(runtime->stats().total_spilled_bytes);
+}
+
+// Nobody but the query holds what a function of the host returns. So the rows of a shared part take memory, and
+// have to go to disk like those that the engine computes.
+void RowsOfAHostFunctionCount() {
+  struct Twice final : FunctionEvaluator {
+    Batch Evaluate(const Batch& arguments) override {
+      auto values = Values(Table::FromBatches(arguments.schema(), {arguments}));
+      for (auto& value : values) value = *value * 2;
+      return FixtureBatch(schema, {values});
+    }
+    void RequestCancel() noexcept override {}
+  };
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 900 << 10);
+  session.RegisterTable("t", Numbers(Session(runtime, 8 << 20)).Collect());
+  session.RegisterFunction("acme_twice", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Twice>(); }});
+  const auto rows = session.Sql("WITH p AS (SELECT acme_twice(x) AS y FROM t LIMIT 40000) "
+                                "SELECT (SELECT max(y) FROM p) AS a, (SELECT sum(y) FROM p) AS b").Collect();
+  CHECK(Values(rows, 0) == std::vector<Cell>{2 * (kRows - 1)} && Values(rows, 1) == std::vector<Cell>{kRows * (kRows - 1)});
+  CHECK(runtime->stats().total_spilled_bytes > kRows * 8 / 2);
+}
+
+// A batch takes some memory for itself, however few rows it has. Here that is more than the limit, while the values
+// take 4 kB, or nothing if the readers only count the rows.
+void ManySmallBatches() {
+  constexpr int64_t kBatches = 2'000;
+  const Schema flags{{{"flag", Type::Boolean, false}}};
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i < kBatches; ++i) batches.push_back(FixtureBatch(flags, {{i % 4 == 0}}));
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 300 << 10);
+  const auto rows = Table::FromBatches(flags, batches);
+  const auto part = [&] { return session.FromSource(std::make_shared<BatchesSource>(rows)).Limit(kBatches); };
+  const auto counts = [](const Query& a, const Query& b) {
+    const auto both = a.Select({CountRows().Alias("a")}).Join(b.Select({CountRows().Alias("b")}), {}, {}, JoinType::Cross).Collect();
+    return std::pair{Values(both, 0), Values(both, 1)};
+  };
+  using Counts = std::pair<std::vector<Cell>, std::vector<Cell>>;
+  const auto whole = part();  // no reader needs its column
+  CHECK(counts(whole, whole) == Counts({kBatches}, {kBatches}));
+  const auto flag = part();
+  CHECK(counts(flag.Filter(Col("flag")), flag.Filter(Col("flag").Not())) == Counts({kBatches / 4}, {kBatches - kBatches / 4}));
+  CHECK(runtime->stats().total_spilled_bytes > 0);
+}
+
+// The rows take half of the limit, and what is left is enough for a thread. Disk would only cost time.
+void RowsThatFitStayInMemory() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 8 << 20);
+  const auto rows = session.Sql("WITH p AS (SELECT x, lpad(CAST(x AS VARCHAR), 100, '-') AS t FROM n LIMIT 40000) "
+                                "SELECT sum(length(t)) AS s FROM p UNION ALL SELECT sum(x) FROM p", {{"n", Numbers(session)}}).Collect();
+  CHECK(Values(rows) == (std::vector<Cell>{kRows * 100, kRows * (kRows - 1) / 2}));
+  CHECK(!runtime->stats().total_spilled_bytes);
+}
+
+// There is no room to copy this batch of the host as a whole, so it does not count yet. If it stayed in the channel until
+// memory is short, any number of them could pile up. So there is one at most, and the store copies it at once, by parts.
+void ALargeBatchDoesNotWait() {
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session host(runtime, 48 << 20);
+  const auto texts = [&](const char* length) {
+    return host.Sql(std::string("SELECT lpad('', ") + length + ", 'x') AS t FROM n LIMIT 5", {{"n", Numbers(host)}}).Collect();
+  };
+  const Table small = texts("1000"), large = texts("1000000");
+  const auto bytes = large.batches().front().num_rows() * 1'000'000;
+  Session session(runtime, bytes / 4 * 7);
+  const auto rows = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  rows->keeps_rows = true;
+  rows->max_buffered = 64;
+  const auto store = StoreRows(rows, part, large.schema(), 1);
+  bool counted = false, full = false, waits = false, stops = false, taken = false;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto& budget = state.budget();
+    BudgetResource resource(budget);
+    const auto add = [&](const Table& table) {
+      auto batch = OwnIfRoom(budget, &resource, table.batches().front(), *rows);
+      counted = Columns(batch).front().ChargedTo(*budget);
+      std::lock_guard lock(rows->mutex);
+      rows->PushBatch(std::move(batch));
+      full = rows->Full();
+    };
+    add(small);
+    waits = counted && !full && store(state, index) == InvokeResult::Waiting && rows->Count() == 1;
+    add(large);
+    stops = !counted && full;
+    while (rows->Count() && store(state, index) == InvokeResult::Ready) {}
+    taken = !rows->Count() && budget->state()->used >= bytes;
+    return InvokeResult::Finished;
+  }, {}, {}, 1);
+  query->Wait();
+  CHECK(waits && stops && taken);
+}
+
+// A thread adds rows and then asks the store to take them. If another one is in there, which may have looked before, the
+// first one goes on. So the other one has to look again, or nobody takes these rows.
+void AMissedContextIsMadeUpFor() {
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 1 << 20);  // too little to leave the rows in the channel
+  const auto rows = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  const auto store = StoreRows(rows, part, schema, 2);
+  std::atomic<int> returned{0};
+  std::array<InvokeResult, 2> results{};
+  std::unique_lock channel(rows->mutex);
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto result = store(state, index);  // the first one waits for the lock of the channel in there
+    results[returned.fetch_add(1)] = result;
+    returned.notify_all();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  returned.wait(0);
+  channel.unlock();
+  query->Wait();
+  CHECK(returned == 2 && results[0] == InvokeResult::Waiting && results[1] == InvokeResult::Ready);
+}
+
+// Four threads of two readers have each read frames of 128 KiB. They must not keep the last one for the rest of the query.
+void AReaderLetsGoOfItsLastRows() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session unlimited(runtime, 48 << 20);
+  const auto texts = unlimited.Sql("SELECT x, lpad(CAST(x AS VARCHAR), 100, '-') AS t FROM n", {{"n", Numbers(unlimited)}}).Collect();
+  Session session(runtime, 4 << 20);
+  auto stream = session.Sql("WITH p AS (SELECT t FROM texts LIMIT 40000) "
+                            "SELECT n.x, a.m, b.m FROM n, (SELECT count(t) AS m FROM p) AS a, (SELECT max(length(t)) AS m FROM p) AS b",
+                            {{"n", Numbers(session)}, {"texts", session.FromTable(texts)}}).Stream();
+  CHECK(stream.Next());
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes > 0 && stats.working_live_bytes < 1200 << 10);
+}
+
+// The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.
+void TheLastReaderFreesTheRows() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 2 << 20);
+  const auto part = Part(Numbers(session));
+  const auto sum = [&](const char* name) { return part.Select({Col("n").Sum().Alias(name)}); };
+  auto stream = Numbers(session).Join(sum("a"), {}, {}, JoinType::Cross).Join(sum("b"), {}, {}, JoinType::Cross).Stream();
+  CHECK(stream.Next());
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes && !stats.spilled_bytes);
+}
+}  // namespace
+
+int main() {
+  AFailedWriteKeepsTheFile();
+  RowsGoToDisk();
+  AFullDiskIsNoError();
+  HalfOfTheRoomIsForOthers();
+  RowsOfAHostFunctionCount();
+  RowsThatFitStayInMemory();
+  ALargeBatchDoesNotWait();
+  AMissedContextIsMadeUpFor();
+  AReaderLetsGoOfItsLastRows();
+  TheLastReaderFreesTheRows();
+  ManySmallBatches();
+  CancelledWhileTheRowsAreOnDisk();
+  AReaderCanStopEarly();
+}
