@@ -140,6 +140,7 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       // The length of every list counts, even if nobody reads its elements.
       const auto& unnest = *stage.unnest;
       for (const auto list : unnest.lists) in[list] = 1;
+      if (unnest.times) in[*unnest.times] = 1;
       for (size_t i = 0; i < unnest.outputs.size(); ++i)
         if (kept[i]) in[unnest.outputs[i].column] = 1;
       break;
@@ -541,6 +542,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     for (size_t i = 0; i < stage.unnest->outputs.size(); ++i)
       if (const auto& o = stage.unnest->outputs[i]; actual_out[i]) unnest->outputs.push_back({up_map.slots[o.column], o.elements});
     for (auto& list : unnest->lists) list = up_map.slots[list];
+    if (unnest->times) unnest->times = up_map.slots[*unnest->times];
     unnest->position = unnest->position && actual_out.back();
     out->unnest = std::move(unnest);
     return out;

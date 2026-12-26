@@ -16,6 +16,17 @@ namespace quixote::detail {
 namespace {
 constexpr uint32_t kMissing = UINT32_MAX;
 
+uint64_t Plus(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
+// How often a row goes out if a number says so.
+uint64_t TimesAt(const Column& times, uint64_t row) {
+  const auto at = times.offset + row;
+  if (times.validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(times.validity.data()), at)) return 0;
+  int64_t value;
+  std::memcpy(&value, times.values.data() + at * sizeof(value), sizeof(value));
+  return value < 0 ? 0 : static_cast<uint64_t>(value);
+}
+
 // The elements of the list in `row`, as positions in the child column.
 struct Elements { uint64_t begin = 0, count = 0; };
 Elements ElementsAt(const Column& list, uint64_t row) {
@@ -158,6 +169,15 @@ class UnnestStep {
   uint64_t EndOfPart(const Batch& batch, uint64_t begin) const {
     const auto most = uint64_t{rows_} * 4;
     const auto columns = Columns(batch);
+    if (const auto times = plan_->unnest->times) {
+      // Without offsets nothing tells the sum of the rest. So this reads no more rows than the part has, and one.
+      auto end = begin;
+      for (uint64_t rows = 0; end < batch.num_rows(); ++end) {
+        rows = Plus(rows, TimesAt(columns[*times], end));
+        if (rows > most && end > begin) break;
+      }
+      return end;
+    }
     if (begin == batch.num_rows() || Elements(columns, begin, batch.num_rows()) <= most) return batch.num_rows();
     auto end = begin + 1;
     for (auto beyond = batch.num_rows(); end + 1 < beyond;) {
@@ -167,8 +187,9 @@ class UnnestStep {
     return end;
   }
 
-  // The number of elements in the longest list of an input row.
+  // The number of elements in the longest list of an input row, or how often it goes out.
   uint64_t Longest(std::span<const Column> columns, uint64_t row) const {
+    if (const auto times = plan_->unnest->times) return TimesAt(columns[*times], row);
     uint64_t longest = 0;
     for (const auto list : plan_->unnest->lists) longest = std::max(longest, ElementsAt(columns[list], row).count);
     return longest;
@@ -350,6 +371,21 @@ class UnnestStep {
 };
 }  // namespace
 
+namespace {
+BoundPlan FinishUnnest(const BoundPlan& input, BoundPlan plan, std::shared_ptr<UnnestPlan> unnest, bool keep_empty,
+                       const std::string& position) {
+  unnest->keep_empty = keep_empty;
+  unnest->position = !position.empty();
+  if (unnest->position) plan.schema.fields.push_back({position, Type::Int64, keep_empty, {}});
+  plan.unnest = std::move(unnest);
+  plan.upstream = std::make_shared<BoundPlan>(input);
+  // The projection after it hands the output over, and finds a name that is there twice.
+  auto out = BindInput(plan.schema);
+  out.upstream = std::make_shared<BoundPlan>(std::move(plan));
+  return out;
+}
+}  // namespace
+
 BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& columns, bool keep_empty, const std::string& position) {
   if (columns.empty()) throw EngineError(ErrorCode::Invalid, "unnest needs at least one list column");
   BoundPlan plan;
@@ -368,20 +404,24 @@ BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& col
     const auto item = found->type.value_field();
     plan.schema.fields[c] = {name, item.type, item.nullable || columns.size() > 1 || keep_empty, {}};
   }
-  unnest->keep_empty = keep_empty;
-  unnest->position = !position.empty();
-  if (unnest->position) plan.schema.fields.push_back({position, Type::Int64, keep_empty, {}});
-  plan.unnest = std::move(unnest);
-  plan.upstream = std::make_shared<BoundPlan>(input);
-  // The projection after it hands the output over, and finds a name that is there twice.
-  auto out = BindInput(plan.schema);
-  out.upstream = std::make_shared<BoundPlan>(std::move(plan));
-  return out;
+  return FinishUnnest(input, std::move(plan), std::move(unnest), keep_empty, position);
+}
+
+BoundPlan BindRepeat(const BoundPlan& input, const std::string& times, bool keep_empty, const std::string& position) {
+  const auto& fields = input.schema.fields;
+  const auto found = std::ranges::find(fields, times, &Field::name);
+  if (found == fields.end()) throw EngineError(ErrorCode::Invalid, "unknown column: " + times);
+  if (found->type != Type::Int64)
+    throw EngineError(ErrorCode::Type, "rows are repeated by an Int64, but column '" + times + "' is " + found->type.ToString());
+  BoundPlan plan;
+  plan.schema = input.schema;
+  auto unnest = std::make_shared<UnnestPlan>();
+  for (size_t i = 0; i < fields.size(); ++i) unnest->outputs.push_back({i, false});
+  unnest->times = static_cast<size_t>(found - fields.begin());
+  return FinishUnnest(input, std::move(plan), std::move(unnest), keep_empty, position);
 }
 
 namespace {
-uint64_t Plus(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
-
 // The number of elements in column `column` of the output of `plan`, at most. `rows` is that of its steps so far.
 std::optional<uint64_t> MostElements(const BoundPlan* plan, size_t column, uint64_t rows, const Table& table) {
   for (; plan; plan = plan->upstream.get()) {
@@ -413,6 +453,7 @@ std::optional<uint64_t> MostRows(const BoundPlan& plan, const Table& table) {
   uint64_t rows = table.num_rows(), most = rows;
   for (const auto* step : std::views::reverse(steps)) {
     if (!step->unnest) continue;
+    if (step->unnest->times) return {};
     uint64_t made = step->unnest->keep_empty ? rows : 0;
     for (const auto list : step->unnest->lists) {
       const auto elements = MostElements(step->upstream.get(), list, most, table);

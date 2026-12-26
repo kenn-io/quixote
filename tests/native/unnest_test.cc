@@ -10,6 +10,7 @@
 #include "utf8.h"
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -310,6 +311,99 @@ void LongListsAreWorkForManyThreads() {
   CHECK(Unnest(query, {"l"}).Collect().num_rows() == 200'000);
 }
 
+// Rows that go out as often as a number in them says.
+const Schema kTimes{{{"id", Type::Int64, false}, {"n", Type::Int64}}};
+Table Times(int64_t rows, int64_t batch, const std::function<Cell(int64_t)>& times) {
+  std::vector<Batch> batches;
+  for (int64_t begin = 0; begin < rows; begin += batch) {
+    std::vector<std::vector<Cell>> columns(2);
+    for (int64_t id = begin; id < std::min(rows, begin + batch); ++id) {
+      columns[0].push_back(id);
+      columns[1].push_back(times(id));
+    }
+    batches.push_back(FixtureBatch(kTimes, columns, 3, true));
+  }
+  return Table::FromBatches(kTimes, std::move(batches));
+}
+
+void RepeatedRowsKeepTheirOrder() {
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto times = [](int64_t id) { return std::array<Cell, 6>{Cell{}, 0, -3, 1, 2, id == 41 ? 500 : 9}[id % 6]; };
+  const auto table = Times(120, 13, times);
+  for (const bool keep_empty : {false, true}) {
+    std::vector<Cell> ids, numbers, positions;
+    for (int64_t id = 0; id < 120; ++id) {
+      const auto n = std::max<int64_t>(times(id).value_or(0), 0);
+      for (int64_t i = 0; i < std::max<int64_t>(n, keep_empty); ++i) {
+        ids.push_back(id);
+        numbers.push_back(times(id));
+        positions.push_back(n ? Cell{i + 1} : Cell{});
+      }
+    }
+    for (const uint32_t batch_rows : {1U, 7U, 32768U}) {
+      const auto before = std::exchange(detail::unnest_rows, batch_rows);
+      for (const size_t contexts : {1, 8}) {
+        const ExecutionOptions options{.max_contexts = contexts};
+        const auto repeated = [&] {
+          return QueryAccess::Repeat(session.FromSource(std::make_shared<BatchesSource>(table)), "n", keep_empty, "place");
+        };
+        const auto all = repeated().Collect(options);
+        CHECK(Values(all, 0) == ids && Values(all, 1) == numbers && Values(all, 2) == positions);
+        for (const auto& batch : all.batches()) CHECK(batch.num_rows() <= batch_rows);
+        // The number counts even if nobody reads it.
+        CHECK(Values(repeated().Select({Col("place")}).Collect(options)) == positions);
+        CHECK(Values(repeated().Select({CountRows()}).Collect(options)) == (std::vector<Cell>{int64_t(ids.size())}));
+        // Where all rows are equal in the order, the first and the last are those of the repeated rows.
+        const auto same = Col("id").Multiply(Lit(int64_t{0}));
+        const auto ends = repeated().Filter(Col("place").IsNotNull()).GroupBy({Col("id").Modulo(Lit(int64_t{2})).Alias("k")},
+            {ExprAccess::OrderedAggregate(Op::FirstKept, Col("place"), {{same}}, "first").Alias("first"),
+             ExprAccess::OrderedAggregate(Op::FirstKept, Col("place"), {{same, true, true}}, "last", 0, {}, true).Alias("last"),
+             ExprAccess::OrderedAggregate(Op::FirstKept, Col("id"), {{same, true, true}}, "last", 0, {}, true).Alias("id")})
+            .Sort({{"k"}}).Collect(options);
+        CHECK(Values(ends, 1) == (std::vector<Cell>{1, 1}) && Values(ends, 2) == (std::vector<Cell>{2, 9}));
+        CHECK(Values(ends, 3) == (std::vector<Cell>{118, 119}));
+      }
+      detail::unnest_rows = before;
+    }
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// Numbers whose sum is beyond 64 bits. A limit above needs only a few of the rows.
+void HugeNumbersOfRows() {
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto table = Times(6, 2, [](int64_t id) { return id ? Cell{INT64_MAX} : Cell{2}; });
+  for (const size_t contexts : {1, 8}) {
+    const auto rows = QueryAccess::Repeat(session.FromTable(table), "n", false, "place").Limit(5).Collect({.max_contexts = contexts});
+    CHECK(Values(rows, 0) == (std::vector<Cell>{0, 0, 1, 1, 1}) && Values(rows, 2) == (std::vector<Cell>{1, 2, 1, 2, 3}));
+    auto stream = QueryAccess::Repeat(session.FromTable(table), "n").Stream({.max_contexts = contexts});
+    for (int batch = 0; batch < 3; ++batch) CHECK(stream.Next()->num_rows() > 0);
+    stream.Close();
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// All repeated texts together are far larger than the limit, so the batches have to be small.
+void RepeatedTextsEndABatch() {
+  constexpr int64_t kTimesEach = 400;
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  const Schema schema{{{"name", Type::Utf8}, {"n", Type::Int64}}};
+  const std::string name(30'000, 'x');
+  const auto numbers = FixtureBatch({{schema.fields[1]}, {}}, {{kTimesEach, kTimesEach, kTimesEach}});
+  const auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, 3, std::vector{
+      MakeStrings(budget, 3, 4, [&](size_t) -> StringValue { return name; }), Columns(numbers)[0]})});
+  for (const size_t contexts : {1, 4}) {
+    uint64_t rows = 0;
+    auto stream = QueryAccess::Repeat(session.FromTable(table), "n").Stream({.memory_limit = 4 << 20, .max_contexts = contexts});
+    while (const auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == 3 * kTimesEach);
+  }
+}
+
 void Refusals() {
   auto runtime = MakeTestRuntime({1, 1, 8ULL << 20});
   Session session(runtime, 4ULL << 20);
@@ -325,6 +419,17 @@ void Refusals() {
   CHECK(!code({"a"}) && !code({"a", "b"}, "n"));
   CHECK(code({}) == ErrorCode::Invalid && code({"x"}) == ErrorCode::Invalid && code({"a", "a"}) == ErrorCode::Invalid);
   CHECK(code({"id"}) == ErrorCode::Type && code({"a"}, "id") == ErrorCode::Invalid);
+  const auto repeat = [&](const Query& rows, const std::string& times, std::string position = {}) {
+    try {
+      (void)QueryAccess::Repeat(rows, times, false, std::move(position));
+    } catch (const EngineError& error) {
+      return std::optional(error.code());
+    }
+    return std::optional<ErrorCode>{};
+  };
+  CHECK(!repeat(query, "id") && !repeat(query, "id", "n"));
+  CHECK(repeat(query, "x") == ErrorCode::Invalid && repeat(query, "id", "id") == ErrorCode::Invalid && repeat(query, "a") == ErrorCode::Type);
+  CHECK(repeat(query.Select({Col("id").Cast(Type::Int32).Alias("id")}), "id") == ErrorCode::Type);
 }
 }  // namespace
 
@@ -335,5 +440,8 @@ int main() {
   WideValuesEndABatch();
   OneLongList();
   LongListsAreWorkForManyThreads();
+  RepeatedRowsKeepTheirOrder();
+  HugeNumbersOfRows();
+  RepeatedTextsEndABatch();
   Refusals();
 }

@@ -602,6 +602,11 @@ Query detail::QueryAccess::Unnest(const Query& query, std::vector<std::string> c
     return BindUnnest(plan, columns, keep_empty, position);
   }));
 }
+Query detail::QueryAccess::Repeat(const Query& query, std::string times, bool keep_empty, std::string position) {
+  return Query(QueryData::Derive(query.data_, [times = std::move(times), keep_empty, position = std::move(position)](const auto& plan) {
+    return BindRepeat(plan, times, keep_empty, position);
+  }));
+}
 Query Query::Sort(std::vector<SortKey> keys) const {
   return Query(detail::QueryData::Derive(data_, [keys = std::move(keys)](const auto& plan) {
     return detail::BindSort(plan, keys);
@@ -706,7 +711,8 @@ void PlanText::Write(const Part& part) {
     if (stage.unnest) {
       std::string names;
       for (const auto list : stage.unnest->lists) names += (names.empty() ? "" : ", ") + stage.upstream->schema.fields[list].name;
-      text_ += " -> unnest " + names;
+      if (stage.unnest->times) text_ += " -> repeat by " + stage.upstream->schema.fields[*stage.unnest->times].name;
+      else text_ += " -> unnest " + names;
       continue;
     }
     if (stage.host_groups) {
