@@ -753,8 +753,9 @@ KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAs
         }
         values.query = rows.Select(std::move(proj));
         auto table = PlannedTable(std::move(values), ref->pos);
-        // An unnest() that stands first can read the tables before a comma, and only there.
-        const bool behind = IsUnnest(FirstTable(*kept.ref));
+        // What stands first can read the tables before a comma, and only there.
+        const auto& leading = FirstTable(*kept.ref);
+        const bool behind = leading.lateral || IsUnnest(leading);
         kept.ref = behind ? CrossJoin(kept.ref, std::move(table)) : CrossJoin(std::move(table), kept.ref);
         kept.keys.emplace_back(domain, names);
         same = std::prev(kept.keys.end());

@@ -226,6 +226,7 @@ def test_in_from(session, duck, query):
         "SELECT id, (SELECT sum(x * 100 + y) FROM s2 v, unnest(v.l) AS a(x) CROSS JOIN unnest(t.l) AS b(y)) FROM t",
         "SELECT id, (SELECT count(y) FROM s2 v, unnest(v.l) AS a(x) LEFT JOIN unnest(t.l) AS b(y) ON y < x CROSS JOIN unnest(t.m) AS c(z)) FROM t",
         "SELECT id, (SELECT count(y) FROM s2 v CROSS JOIN unnest(l) AS a(x) CROSS JOIN unnest(t.l) AS b(y) CROSS JOIN unnest([x, y]) AS c(z)) FROM t",
+        "SELECT id, (SELECT count(y) FROM s2 v, LATERAL (SELECT v.id + 1 AS n) q LEFT JOIN unnest(t.l) AS b(y) ON y < q.n) FROM t",
         # The names of its columns, of which one is that of a column in the plan.
         "SELECT id, (SELECT max(__list) FROM unnest(t.l) AS __list), (SELECT max(__LIST.x) FROM unnest(t.l) AS __LIST(x)) FROM t",
         "SELECT id, (SELECT max(u) FROM unnest(t.l) AS u), (SELECT max(u.unnest) FROM unnest(t.l) AS u) FROM t",
