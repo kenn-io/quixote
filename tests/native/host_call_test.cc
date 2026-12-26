@@ -25,9 +25,11 @@
 #endif
 
 #include "array_fixture.h"
+#include "c_producer.h"
 #include "controlled_source.h"
 #include "executor.h"
 #include "failing_new.h"
+#include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/interchange.h"
@@ -307,6 +309,185 @@ void WithoutAThreadTheQueryFails() {
       Observed::allowed = 1'000'000;
       CHECK(Values(session.Sql("SELECT sum(acme_same(x)) FROM s0").Collect()) == Cells{3});
     }
+  }
+}
+
+// A source that never ends. It notes how often it was asked, and does what the test says at each call.
+class Endless final : public BatchSource {
+ public:
+  Endless(std::atomic<int>& calls, int rows, std::function<void(int)> at = [](int) {})
+      : calls_(calls), batch_(FixtureBatch(kX, {Cells(rows, Cell(1))})), at_(std::move(at)) {}
+  const Schema& schema() const override { return kX; }
+  std::optional<Batch> Next() override { at_(calls_++); return batch_; }
+  void RequestCancel() noexcept override { ++cancels; }
+  std::atomic<int> cancels{0};
+
+ private:
+  std::atomic<int>& calls_;
+  const Batch batch_;
+  const std::function<void(int)> at_;
+};
+Query From(const Session& session, std::shared_ptr<BatchSource> source) {
+  return session.FromSource(kX, [source = std::move(source)](const ScanRequest&) { return source; });
+}
+
+// Whatever the clock says, each call of a source counts as quick, or none does.
+struct Quick {
+  explicit Quick(bool all) { limit = all ? INT64_MAX : 0; }
+  ~Quick() { limit = before; }
+  std::atomic<int64_t>& limit = detail::ReadAheadSettings().quick_call;
+  const int64_t before = limit;
+};
+
+// While the calls are quick, a thread makes as many of them as the query has already taken. Otherwise each may wait, and
+// has a hand-over of its own.
+void QuickCallsStayOnOneThread() {
+  for (const bool all : {true, false}) {
+    const Quick quick(all);
+    auto runtime = Observed::Make({2, 1, 64 * MiB});
+    Session session(runtime, 32 * MiB);
+    const auto query = From(session, std::make_shared<Source>(Cells(100, Cell(1)), [] {})).Select({Col("x").Sum()});
+    CHECK(Values(query.Collect()) == Cells{100});
+    if (all) CHECK(Observed::calls <= 9);  // One, one, two, four and so on.
+    else CHECK(Observed::calls == 101);
+  }
+}
+
+// The caller gets the rows of all calls before, although the next one waits and nobody knew that it would.
+void RowsDoNotWaitForTheNextCall() {
+  const Quick quick(true);
+  for (const std::size_t threads : {1, 4}) {
+    auto runtime = Observed::Make({threads, 1, 64 * MiB});
+    Session session(runtime, 32 * MiB);
+    std::latch taken(1);
+    auto stream = From(session, std::make_shared<Source>(Cells{1, 2, 3, 4, 5}, [&] { taken.wait(); })).Select({Col("x").Add(Lit(int64_t{1}))}).Stream();
+    uint64_t rows = 0;
+    while (rows < 5) rows += stream.Next()->num_rows();
+    taken.count_down();
+    CHECK(!stream.Next());
+  }
+}
+
+// The caller stops taking rows. The source is asked for as many more as one step can take, and at first only for as many
+// as were taken before.
+void ASourceIsAskedOnlySoFarAhead() {
+  const Quick quick(true);
+  auto runtime = Observed::Make({4, 1, 256 * MiB});
+  for (const int taken : {1, 5, 100}) {
+    Session session(runtime, 128 * MiB);
+    std::atomic<int> calls{0};
+    auto stream = From(session, std::make_shared<Endless>(calls, 1000)).Select({Col("x").Add(Lit(int64_t{1}))}).Stream();
+    for (int i = 0; i < taken; ++i) CHECK(stream.Next()->num_rows() == 1000);
+    // Four contexts have a batch each, and so many wait in the queue of the stream.
+    const int used = taken + 4 + 4;
+    for (int i = 0; i < 1000; ++i) std::this_thread::yield();
+    Observed::last->Drain();
+    CHECK(calls <= used + std::min(used, 33));
+  }
+  // With one context, a reader that stops after its first batch has asked for one more.
+  Session session(runtime, 128 * MiB);
+  std::atomic<int> calls{0};
+  auto stream = From(session, std::make_shared<Endless>(calls, 1000)).Stream({.max_contexts = 1});
+  CHECK(stream.Next()->num_rows() == 1000);
+  for (int i = 0; i < 1000; ++i) std::this_thread::yield();
+  Observed::last->Drain();
+  CHECK(calls <= 2);
+}
+
+// The error of a call that was made ahead comes after the rows of the calls before it, and reaches the caller as it is.
+void AnErrorComesAfterTheRowsBeforeIt() {
+  for (const bool all : {false, true}) {
+    const Quick quick(all);
+    auto runtime = Observed::Make({2, 1, 64 * MiB});
+    for (const int fails : {0, 1, 2, 3, 7, 12, 40}) {
+      Session session(runtime, 32 * MiB);
+      std::atomic<int> calls{0};
+      std::atomic<bool> failed{false};
+      const auto source = std::make_shared<Endless>(calls, 1, [&](int call) {
+        if (call == fails) { failed = true; throw std::out_of_range("the server is gone"); }
+      });
+      auto stream = From(session, source).Select({Col("x").Add(Lit(int64_t{1}))}).Stream({.max_contexts = 1});
+      int rows = 0;
+      try {
+        for (;; ++rows) {
+          // Often time enough for the source to get ahead of the caller, and to fail.
+          for (int i = 0; i < 200 && !failed; ++i) std::this_thread::yield();
+          CHECK(stream.Next()->num_rows() == 1);
+        }
+      } catch (const std::out_of_range& error) {
+        CHECK(std::string(error.what()) == "the server is gone");
+      }
+      CHECK(rows == fails && calls == fails + 1);
+    }
+  }
+}
+
+// Between two calls that one thread makes, the query is cancelled. The source is told once and not asked again.
+void ACancelEndsTheCalls() {
+  const Quick quick(true);
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  for (const int at : {0, 1, 5, 50}) {
+    Session session(runtime, 32 * MiB);
+    std::atomic<int> calls{0};
+    const auto source = std::make_shared<Endless>(calls, 1, [&](int call) { if (call == at) session.Cancel(); });
+    const auto query = From(session, source).Select({Col("x").Sum()});
+    CHECK(Fails([&] { (void)query.Collect(); }).code() == ErrorCode::Cancelled);
+    CHECK(calls == at + 1 && source->cancels == 1);
+    CheckIdle(*runtime);
+  }
+}
+
+// Of a C stream, everything is released once, also batches that nobody has taken.
+void AStreamIsReleasedOnce() {
+  const Quick quick(true);
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  for (const int taken : {0, 1, 20}) {
+    const auto counts = std::make_shared<CCounts>();
+    {
+      Session session(runtime, 32 * MiB);
+      ArrowArrayStream input{
+          [](ArrowArrayStream* s, ArrowSchema* out) { ProduceSchema(out, *static_cast<std::shared_ptr<CCounts>*>(s->private_data)); return 0; },
+          [](ArrowArrayStream* s, ArrowArray* out) {
+            const auto& counts = *static_cast<std::shared_ptr<CCounts>*>(s->private_data);
+            ++counts->pulls;
+            ProduceArray(out, counts);
+            return 0;
+          },
+          [](ArrowArrayStream*) -> const char* { return nullptr; },
+          [](ArrowArrayStream* s) {
+            const std::unique_ptr<std::shared_ptr<CCounts>> counts(static_cast<std::shared_ptr<CCounts>*>(s->private_data));
+            ++(*counts)->streams;
+            s->release = nullptr;
+          },
+          new std::shared_ptr<CCounts>(counts)};
+      const auto query = session.FromSource(ImportStream(&input));
+      auto stream = query.Stream();
+      for (int i = 0; i < taken; ++i) CHECK(stream.Next()->num_rows() > 0);
+      for (int i = 0; i < 200; ++i) std::this_thread::yield();
+      stream.Close();
+    }
+    CHECK(counts->streams == 1 && counts->arrays == counts->pulls);
+    CheckIdle(*runtime);
+  }
+}
+
+// A query that can end early asks as if each call took long.
+void ALimitAsksForNoMoreRows() {
+  for (const std::string sql : {"SELECT x FROM s LIMIT 5", "SELECT x + 1 AS x FROM s WHERE x = 1 LIMIT 5",
+                                "SELECT sum(x) FROM (SELECT x FROM s LIMIT 5)", "SELECT DISTINCT x FROM s LIMIT 1"}) {
+    int most[2]{};
+    for (const bool all : {false, true}) {
+      const Quick quick(all);
+      auto runtime = Observed::Make({1, 1, 64 * MiB});
+      for (int i = 0; i < 20; ++i) {
+        Session session(runtime, 32 * MiB);
+        std::atomic<int> calls{0};
+        session.RegisterQuery("s", From(session, std::make_shared<Endless>(calls, 1)));
+        (void)session.Sql(sql).Collect({.max_contexts = 1});
+        most[all] = std::max<int>(most[all], calls);
+      }
+    }
+    CHECK(most[true] == most[false] && most[true] <= 6);
   }
 }
 
@@ -703,6 +884,13 @@ int main(int count, char** names) {
       {"starting", AQueryEndsWhileTheThreadStarts},
       {"publish", AResultWaitsForTheCall},
       {"refused", WithoutAThreadTheQueryFails},
+      {"quick", QuickCallsStayOnOneThread},
+      {"rows first", RowsDoNotWaitForTheNextCall},
+      {"ahead", ASourceIsAskedOnlySoFarAhead},
+      {"limit", ALimitAsksForNoMoreRows},
+      {"errors", AnErrorComesAfterTheRowsBeforeIt},
+      {"calls end", ACancelEndsTheCalls},
+      {"released", AStreamIsReleasedOnce},
       {"union", ALongUnionOfSources},
       {"cleanup", ACleanupThatWaitsKeepsOnlyItsThread},
       {"order", ACleanupComesBeforeThoseOfOthers},

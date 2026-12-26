@@ -156,11 +156,20 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
 - **Cleanup.** If a cancelled query waited only for its call, that thread destroys the
   sources and functions of the query. Their destructors can wait as well.
 
-A source or a call step makes one call at a time. It mostly needs one thread, and for
-moments two, because the next call can begin before the thread of the last one sleeps. On
-a busy machine it can be more, up to about 15 in a test. So a `UNION ALL` of 300 sources,
-which are read one after the other, takes two threads, a scan of 1,000 files 16, and 32
-queries with a source each about 35.
+A source or a call step makes one call at a time. To hand rows from one thread to
+another costs more than many sources need to give them. So while the calls of a source
+take less than 50 µs, the thread makes the next one itself (`ReadOne` in
+`src/pipeline.cc`). It stops when about as many rows wait as one step takes, 32,768, or
+a sixteenth of the memory limit. Every batch can be taken as soon as it is there,
+whatever the next call does, but only a context that has come in vain is woken for it.
+Steps, and the release functions of the application after them, stay on the CPU workers.
+If a `LIMIT` can end the query early, the source is asked for one batch at a time.
+
+A source or a call step mostly needs one thread, and for moments two, because the next
+call can begin before the thread of the last one sleeps. On a busy machine it can be
+more, up to about 15 in a test. So a `UNION ALL` of 300 sources, which are read one
+after the other, takes two threads, a scan of 1,000 files 16, and 32 queries with a
+source each about 35.
 
 ## Optional TBB backend
 

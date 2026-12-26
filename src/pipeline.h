@@ -159,7 +159,7 @@ struct OutputState {
   std::atomic<bool> stopped{false}, limit_reached{false};
 };
 
-// When and how far an ordered scan reads ahead. A test can lower the numbers.
+// When and how far an ordered scan reads ahead, and a source of the application. A test can change the numbers.
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
@@ -168,6 +168,10 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> ahead_bytes{16 << 20};
   // A query with less memory for each context does not read ahead. It needs all of it to get by.
   std::atomic<uint64_t> query_bytes{64 << 20};
+  // How many rows of a source may wait for the steps, about as many as one step takes.
+  std::atomic<uint64_t> source_rows{32768};
+  // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
+  std::atomic<int64_t> quick_call{50'000};
 };
 ReadAheadLimits& ReadAheadSettings();
 // What an ordered scan may read ahead, in bytes.
