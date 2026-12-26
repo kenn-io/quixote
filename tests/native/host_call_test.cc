@@ -461,6 +461,46 @@ void LargeArraysDoNotPileUp() {
   }
 }
 
+// Each C++ allocation after a batch was given can fail. If its rows go on the thread of the call, their release function
+// waits until the source is cancelled. So the query has to know of the error by then, or there must be none.
+void ABatchNeedsNoMemoryToWait() {
+  const Quick quick(true);
+  struct Failing final : BatchSource {
+    Failing(int a, int n) : at(a), allocations(n) {}
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override {
+      FailNewAfter(-1);
+      if (calls == 40) return {};
+      const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(1, 1), [this, caller = std::this_thread::get_id()](auto* data) {
+        if (std::this_thread::get_id() == caller) { FailNewAfter(-1); cancelled.wait(); }
+        delete data;
+      });
+      std::vector<detail::Column> columns;
+      columns.emplace_back(detail::Buffer::Import(ledger, values, std::as_bytes(std::span(*values))));
+      auto batch = detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), kX, 1, columns);
+      if (calls++ == at) FailOneNewAfter(allocations);
+      return batch;
+    }
+    void RequestCancel() noexcept override { cancelled.count_down(); }
+    const int at, allocations;
+    int calls = 0;
+    std::latch cancelled{1};
+    std::shared_ptr<detail::MemoryLedger> ledger = std::make_shared<detail::MemoryLedger>();
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  int failed = 0;
+  for (const int at : {0, 1, 20}) {
+    for (int allocations = 0; allocations < 6; ++allocations) {
+      Session session(runtime, 32 * MiB);
+      const auto source = std::make_shared<Failing>(at, allocations);
+      try { CHECK(Values(From(session, source).Select({Col("x").Sum()}).Collect()) == Cells{40}); }
+      catch (const std::bad_alloc&) { ++failed; }
+      catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); ++failed; }
+    }
+  }
+  CHECK(failed > 0);
+}
+
 // The error of a call that was made ahead comes after the rows of the calls before it, and reaches the caller as it is.
 void AnErrorComesAfterTheRowsBeforeIt() {
   for (const bool all : {false, true}) {
@@ -957,6 +997,7 @@ int main(int count, char** names) {
       {"limit", ALimitAsksForNoMoreRows},
       {"empty", EmptyBatchesCountToo},
       {"large", LargeArraysDoNotPileUp},
+      {"no memory", ABatchNeedsNoMemoryToWait},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
       {"calls end", ACancelEndsTheCalls},
       {"released", AStreamIsReleasedOnce},

@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -2164,7 +2165,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t BatchBytes(const Batch& batch) {
     uint64_t bytes = 256;
     const auto columns = Columns(batch);
-    last_buffers_.resize(columns.size());
     for (size_t c = 0; c < columns.size(); ++c) {
       const void* const buffer = columns[c].offsets.size() ? columns[c].offsets.data() : columns[c].values.data();
       if (std::exchange(last_buffers_[c], buffer) != buffer || !buffer) bytes += BackingBytes(columns[c]);
@@ -2175,9 +2175,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // only a context that has come in vain is woken for them. Returns whether to make another call right away.
   bool ReadOne(QueryState& query) {
     const auto began = std::chrono::steady_clock::now();
-    std::optional<Batch> batch;
+    // Has its place in the queue before there are any rows. If there is no memory for it, no release function runs here,
+    // which could wait for a query that does not know of the error yet.
+    std::list<Received> next;
     std::exception_ptr error;
     try {
+      last_buffers_.resize(input_->schema.fields.size());
+      auto& batch = next.emplace_back().batch;
       batch = ReadSource(*input_->source, query);
       if (batch && batch->schema() != input_->schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
     } catch (const EngineError& e) {
@@ -2193,16 +2197,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (error) {
         // Somebody has to need this call first. Until then, rows of the calls before it are on their way to the caller.
         if (!came_in_vain_ || !received_.empty()) source_error_ = std::exchange(error, nullptr);
-      } else if (!batch) {
+      } else if (auto& [batch, bytes] = next.front(); !batch) {
         source_ended_ = wake = true;
       } else {
-        const auto bytes = BatchBytes(*batch);
+        bytes = BatchBytes(*batch);
         received_rows_ += std::max<uint64_t>(batch->num_rows(), 1);  // A source can give empty ones for ever.
         received_bytes_ += bytes;
-        // Moving copies the reference. The last one must not go on this thread: with rows of the application that
-        // calls a release function, which can wait for the next call.
-        received_.emplace_back(std::move(*batch), bytes);
-        batch.reset();
+        received_.splice(received_.end(), next);
         // Never further ahead than the query has got, which may want only the first rows.
         more = quick && ReadsAhead() && !eof_ && !query.IsTerminal() && !output_->stopped &&
                received_rows_ < std::min(limits.source_rows.load(), taken_rows_) && received_bytes_ < budget_->state()->limit / 16;
@@ -2248,11 +2249,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         } else if (!eof_) return {};
       } else {
         if (!received_.empty()) {
-          current_ = std::move(received_.front().first);
+          current_.swap(received_.front().batch);
           const auto rows = std::max<uint64_t>(current_->num_rows(), 1);
           received_rows_ -= rows;
           taken_rows_ += rows;
-          received_bytes_ -= received_.front().second;
+          received_bytes_ -= received_.front().bytes;
           received_.pop_front();
         } else if (source_ended_) {
           eof_ = true;
@@ -4589,7 +4590,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::optional<Table> replay_;
   std::atomic<size_t> replay_index_{0};
   std::optional<Batch> current_;
-  std::deque<std::pair<Batch, uint64_t>> received_;  // Of the source, for the next steps, and about how many bytes.
+  struct Received {
+    std::optional<Batch> batch;
+    uint64_t bytes = 0;
+  };
+  std::list<Received> received_;  // Of the source, for the next steps.
   std::exception_ptr source_error_;  // Comes after them.
   std::vector<const void*> last_buffers_;  // Of the last batch, only to compare.
   uint64_t received_rows_ = 0, received_bytes_ = 0, taken_rows_ = 0;
