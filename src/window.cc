@@ -266,16 +266,11 @@ void AccumulateFloatSum(const Vector& view, size_t local, size_t count, Aggregat
 template <class T, bool IsMax>
 void AccumulateIntExtremum(const Vector& view, size_t local, size_t count, AggregateState& state) {
   const auto* src = view.values + (view.offset + local) * sizeof(T);
-  bool has = state.extremum.valid;
-  T best = has ? static_cast<T>(state.extremum.value) : T{};
+  T best{};
+  uint64_t valid = 0;
   if (!view.validity) {
-    size_t i = 0;
-    if (!has) {
-      std::memcpy(&best, src, sizeof(T));
-      has = true;
-      i = 1;
-    }
-    for (; i < count; ++i) {
+    std::memcpy(&best, src, sizeof(T));
+    for (size_t i = 1; i < count; ++i) {
       T v;
       std::memcpy(&v, src + i * sizeof(T), sizeof(T));
       if constexpr (IsMax) {
@@ -284,27 +279,23 @@ void AccumulateIntExtremum(const Vector& view, size_t local, size_t count, Aggre
         if (v < best) best = v;
       }
     }
-    state.extremum.value = static_cast<Int128>(best);
-    state.extremum.valid = true;
-    state.acc.count += count;
-    return;
-  }
-  uint64_t valid = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
-    T v;
-    std::memcpy(&v, src + i * sizeof(T), sizeof(T));
-    if (!has || (IsMax ? (v > best) : (v < best))) {
-      best = v;
-      has = true;
+    valid = count;
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
+      T v;
+      std::memcpy(&v, src + i * sizeof(T), sizeof(T));
+      if (!valid || (IsMax ? (v > best) : (v < best))) best = v;
+      ++valid;
     }
-    ++valid;
   }
-  if (has) {
-    state.extremum.value = static_cast<Int128>(best);
-    state.extremum.valid = true;
-  }
+  if (!valid) return;
   state.acc.count += valid;
+  // The batches of a decimal can differ in width, and what an earlier one had may not fit a T.
+  const auto found = static_cast<Int128>(best);
+  if (state.extremum.valid && (IsMax ? found <= state.extremum.value : found >= state.extremum.value)) return;
+  state.extremum.value = found;
+  state.extremum.valid = true;
 }
 
 template <class Float, bool IsMax>

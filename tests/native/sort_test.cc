@@ -3458,6 +3458,58 @@ void WindowStreamingPartitionsBoundedMemory() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+// A scan can give the decimals of one row group in 4 bytes and those of the next one in 8. The least and
+// the largest value so far must not lose digits when a batch with narrower ones follows.
+void WindowExtremesAcrossDecimalWidths(size_t contexts, WindowFrame frame, std::vector<Cell> least, std::vector<Cell> most) {
+  using namespace quixote::detail;
+  const Schema schema{{{"d", Type::Decimal128(12, 3), true, {}}}, {}};
+  constexpr int64_t large = 999'999'999'999;
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->internal_sink = true;
+  input->max_buffered = 5;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  const auto push = [&]<class T>(std::vector<std::optional<T>> cells) {
+    auto values = MutableBuffer::Allocate(budget, cells.size() * sizeof(T));
+    auto valid = MutableBuffer::Allocate(budget, 1);
+    valid.data()[0] = {};
+    for (size_t i = 0; i < cells.size(); ++i) {
+      const T value = cells[i].value_or(0);
+      std::memcpy(values.data() + i * sizeof(T), &value, sizeof(T));
+      if (cells[i]) valid.data()[0] |= std::byte(1u << i);
+    }
+    const std::array columns{Column{std::move(values).Freeze(), std::move(valid).Freeze(), 0, sizeof(T)}};
+    input->PushBatch(MakeSinkBatch(budget, schema, cells.size(), columns));
+  };
+  push(std::vector<std::optional<int32_t>>{7, {}});
+  push(std::vector<std::optional<int64_t>>{large});
+  push(std::vector<std::optional<int32_t>>{{}, 1000, -2500});
+  push(std::vector<std::optional<int64_t>>{-large});
+  push(std::vector<std::optional<int32_t>>{3});
+  input->finished = true;
+  input->Notify();
+  auto plan = BindWindow(BindInput(schema), {}, {}, {Col("d").Min().Alias("least"), Col("d").Max().Alias("most")}, frame).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, contexts);
+  std::array<std::vector<Cell>, 2> results;
+  RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    for (size_t i = 0; i < contexts; ++i) invoke(state, i);
+    while (auto batch = output->TakeBatch())
+      for (size_t c = 0; c < 2; ++c) {
+        const auto& column = Columns(*batch)[c + 1];
+        for (size_t row = 0; row < batch->num_rows(); ++row) {
+          Int128 value;
+          std::memcpy(&value, column.values.data() + (column.offset + row) * sizeof(value), sizeof(value));
+          results[c].push_back(static_cast<int64_t>(value));
+        }
+      }
+    return output->finished ? InvokeResult::Finished : InvokeResult::Ready;
+  })->Wait();
+  CHECK(results[0] == least);
+  CHECK(results[1] == most);
+}
+
 void WindowTypedNarrowDecimalsAndEdgeValues() {
   using namespace quixote::detail;
   // Feed narrow 4-byte and 8-byte Decimal128 columns with non-zero offsets and nulls
@@ -4525,6 +4577,12 @@ void Windows() {
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
   WindowTypedNarrowDecimalsAndEdgeValues();
+  constexpr int64_t large = 999'999'999'999;
+  for (const size_t contexts : {1, 2}) {
+    WindowExtremesAcrossDecimalWidths(contexts, {}, std::vector<Cell>(8, -large), std::vector<Cell>(8, large));
+    WindowExtremesAcrossDecimalWidths(contexts, {WindowFrame::Unit::Rows, {}, 0},
+                                      {7, 7, 7, 7, 7, -2500, -large, -large}, {7, 7, large, large, large, large, large, large});
+  }
 }
 
 void Sorts() {
