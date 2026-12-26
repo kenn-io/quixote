@@ -53,7 +53,8 @@ bool ParseFloat(std::string_view text, std::pmr::string& scratch, Float& value, 
   return end == scratch.data() + scratch.size() && (sql_mode || !(errno == ERANGE && std::isinf(value)));
 }
 
-void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
+// EvaluateExprOp is so large that any change to it could make this loop a call for each row.
+[[gnu::always_inline]] inline void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
   const unsigned char first = lower ? 'A' : 'a';
   auto change = [first](unsigned char c) {
     return static_cast<unsigned char>(c ^ (static_cast<unsigned char>(c - first) < 26 ? 32 : 0));
