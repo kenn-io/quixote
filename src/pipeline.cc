@@ -948,7 +948,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // So many rows of the input are behind this context, before any filter and also if nothing of them is left. An estimate of
-  // what the filter leaves over needs this number: a scan can hand on what passed without the rows between.
+  // what the filter leaves over needs this number: a scan can hand on what passed without the rows between. Rows that the
+  // scan hides do not belong to the input, and input_rows_ does not count them either. See ScanWork::count_hidden.
   void CountInput(std::size_t index, uint64_t rows) {
     if (distinct_) distinct_->CountInput(index, rows);
   }
@@ -962,6 +963,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ScanWork scan_work;
     scan_work.filter_profile = output_->filter_op;
     scan_work.scan_profile = output_->scan_op;
+    scan_work.count_hidden = output_->scan_op || distinct_;
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
@@ -1243,7 +1245,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
-      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows);
+      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows - next.hidden);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
