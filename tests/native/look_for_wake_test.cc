@@ -83,19 +83,38 @@ void AnotherQueryGetsTheThread() {
   query->Wait();
 }
 
-// A query that sleeps is cancelled. Its cleanup needs a thread, and another query looks on the only one.
+// A query that sleeps is dropped by a thread that must not clean up itself. The only I/O worker is busy, and another
+// query looks on the only CPU worker. So that one has to stop looking and clean up.
 void ACleanupGetsTheThread() {
   Fixture f(1);
+  std::latch reads{1}, release{1};
+  bool started = false;
+  const auto busy = RuntimeAccess::Start(f.session, [&](QueryState& state, std::size_t index) {
+    if (started) return InvokeResult::Finished;
+    started = true;
+    state.StartIO(index, [&] {
+      reads.count_down();
+      release.wait();
+    });
+    return InvokeResult::Waiting;
+  });
+  reads.wait();
   Looker first, second;
   const auto asleep = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return first(); });
   first.waits.wait();
   const auto looks = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return second(); });
   second.waits.wait();
-  for (const auto& query : {asleep, looks}) {
-    query->Cancel();
-    try { query->Wait(); }
-    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
-  }
+  const auto cancelled = [](QueryState& query) {
+    try { query.Wait(); }
+    catch (const EngineError& error) { return error.code() == ErrorCode::Cancelled; }
+    return false;
+  };
+  asleep->Drop();
+  CHECK(cancelled(*asleep));
+  looks->Cancel();
+  CHECK(cancelled(*looks));
+  release.count_down();
+  busy->Wait();
 }
 
 // Work that belongs to no query, such as the planning of another one. Both threads look.
