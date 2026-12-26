@@ -134,6 +134,9 @@ class QUIXOTE_EXPORT Expr {
   Expr Minute() const;
   Expr Second() const;
   Expr DateTrunc(std::string unit) const;
+  // The start of the bucket that a date or timestamp lies in, such as {15, "minute"}. Buckets of months count from
+  // January 2000 and all others from Monday, 3 January 2000.
+  Expr TimeBucket(int64_t count, std::string unit) const;
   Expr DayOfWeek() const;
   Expr IsoDayOfWeek() const;
   Expr DayOfYear() const;

@@ -203,36 +203,19 @@ class DateFunctionBinder {
     const auto interval = ReadInterval(width, fn_);
     const __int128 months = interval.months, micros = interval.days * kDay + interval.micros;
     if (months && micros) Fail(width.pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
-    if (months < 0 || micros < 0 || months + micros == 0) Fail(width.pos, "time_bucket requires a positive interval");
-    if (months > INT32_MAX || micros > INT64_MAX / 3) Fail(width.pos, "time_bucket interval is out of range");
-
-    const Type source = v.type.is_date() ? Type::Date32 : v.type;
-    Type type = source;
-    const Expr value = v.type.is_date() ? AsDate(std::move(v)) : std::move(v.expr);
-    // Midnight starts a bucket if the width divides a day.
-    if (type.is_date() && micros && kDay % micros == 0) return Value(value, type);
-    if (months) {
-      // One of these units is what date_trunc computes, faster.
-      if (const char* unit = months == 12 ? "year" : months == 3 ? "quarter" : months == 1 ? "month" : nullptr)
-        return Value(value.DateTrunc(unit), type);
-      return Value(detail::ExprAccess::TimeBucket(value, -static_cast<int64_t>(months)), type);
-    }
-    // Whole seconds or milliseconds cannot hold the start of a bucket that is no multiple of them.
-    if (const auto unit = type.is_date() ? TimeUnit::Micro : type.unit();
-        (unit == TimeUnit::Second && micros % 1'000'000) || (unit == TimeUnit::Milli && micros % 1000))
-      type = Type::Timestamp(TimeUnit::Micro, type.timezone());
-    if (type.is_date() && micros % kDay == 0)
-      return Value(detail::ExprAccess::TimeBucket(value, static_cast<int64_t>(micros / kDay)), type);
-    // Seconds and milliseconds reach every date. A width that nanoseconds cannot hold is whole microseconds.
-    const Type stamp = type.is_date() ? micros % 1000      ? Type::TimestampUs()
-                                      : micros % 1'000'000 ? Type::Timestamp(TimeUnit::Milli)
-                                                           : Type::Timestamp(TimeUnit::Second)
-                       : type.unit() == TimeUnit::Nano && micros > INT64_MAX / 1000
-                           ? Type::Timestamp(TimeUnit::Micro, type.timezone())
-                           : type;
-    const auto ticks = static_cast<int64_t>(micros * detail::TicksPerSecond(stamp.unit()) / 1'000'000);
-    auto start = detail::ExprAccess::TimeBucket(source == stamp ? value : value.Cast(stamp), ticks);
-    return Value(stamp == type ? std::move(start) : SqlCast(std::move(start), stamp, type, ast_.pos), type);
+    const auto steps = [&] {
+      try {
+        return detail::StepsToBucket(v.type, months, micros);
+      } catch (const EngineError& e) {
+        Fail(width.pos, e.what(), e.code());
+      }
+    }();
+    Expr start = v.type.is_date() ? AsDate(v) : v.expr;
+    if (steps.from != (v.type.is_date() ? Type(Type::Date32) : v.type)) start = start.Cast(steps.from);
+    constexpr const char* units[]{"year", "quarter", "month"};
+    if (steps.unit) start = start.DateTrunc(units[static_cast<int>(*steps.unit)]);
+    else if (steps.width) start = detail::ExprAccess::TimeBucket(std::move(start), steps.width);
+    return Value(steps.from == steps.type ? std::move(start) : SqlCast(std::move(start), steps.from, steps.type, ast_.pos), steps.type);
   }
 
   static constexpr int64_t kDay = 86'400'000'000;
