@@ -23,8 +23,9 @@ struct ValueEncoding {
   // footer each bound, so that whatever comes after them only sees numbers of `bytes`.
   uint8_t stored = 0;
 };
-// Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
-void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
+// Turns INT32 into INT64, FLOAT into DOUBLE, or FLOAT16 into either of FLOAT and DOUBLE, for a column of the wide type.
+// `stored` is the width of the numbers in the file.
+void WidenNumbers(Type wide, uint8_t stored, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;

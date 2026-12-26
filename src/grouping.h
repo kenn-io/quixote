@@ -96,6 +96,9 @@ struct GroupScratch {
 // A context can defer grouping high-cardinality integer rows until replay.
 // Its partitions hold ordinary spill frames, so the groups already accumulated
 // and the rows that follow them share the same merge and disk fallback.
+// That is for queries with a spill directory which keep all groups, or whose
+// rows may not all fit in memory. Where a query keeps few groups and there is
+// room for all rows, RadixGroupState::Defer is faster and takes less memory.
 class NumericPartitions {
  public:
   static bool Supports(const BoundPlan&);

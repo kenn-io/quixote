@@ -33,9 +33,10 @@ every report. A directory holds one condition. The chart code refuses a report w
 and a chart that would mix the two. `suite.json` also records what each engine read from the
 disk.
 
-If an engine cannot run a query, `suite.json` records the query and the error, and
-the suite goes on with the next engine. It ends with an error, and running it again
-tries only what is missing. A result that the suite would measure differently today is
+If an engine cannot run a query, it goes on with the next one, and `suite.json` records the
+error and names each query that failed. Such a run is not a result and has no total. The times of
+its other queries are in the `*.failed.json` that `suite.json` names. Then the suite goes on with the
+next engine. It ends with an error, and running it again tries only what is missing. A result that the suite would measure differently today is
 set aside as `*.failed.json`, at every thread count. So is a result during which other
 programs kept more than `--max-background-cpus` of the socket busy over any 20 seconds.
 Only `--lock` makes a suite record that for every query.

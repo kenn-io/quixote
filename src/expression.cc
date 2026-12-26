@@ -8,6 +8,7 @@
 #include "collected.h"
 #include "kernels_ext.h"
 #include "nested_key.h"
+#include "query.h"
 #include "sort.h"
 #include "string_search_block.h"
 
@@ -33,6 +34,9 @@ Expr ListPack(std::vector<Expr> values) {
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
+Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
+  return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
+}
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -155,6 +159,12 @@ Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
 Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
+Expr detail::ExprAccess::ListPosition(Expr list, Expr value) {
+  return Make({Op::ListPosition, {}, 0, {}, list.node_, value.node_});
+}
+Expr detail::ExprAccess::ListAny(Expr list, Expr value, int64_t orders) {
+  return Make({Op::ListAny, {}, orders, {}, list.node_, value.node_});
+}
 Expr detail::ExprAccess::PartsOfMinute(Expr value, int64_t parts) {
   return Make({Op::Second, {}, parts, Type::Int64, value.node_});
 }
@@ -1079,6 +1089,29 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::List(item);
     return {result, {name + ")", result->type, false}};
   }();
+  if (node.op == Op::ListConcat) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    // a || b || c is one step, so that it copies each element once.
+    std::vector<const ExprNode*> terms;
+    const auto* first = &node;
+    for (; first->op == node.op && first->value == node.value; first = first->left.get()) terms.push_back(first->right.get());
+    terms.push_back(first);
+    std::vector<Binding> values;
+    values.reserve(terms.size());
+    for (const auto* term : std::views::reverse(terms)) {
+      values.push_back(Bind(*term, input, false, extract));
+      if (!values.back().field.type.is_list()) throw EngineError(ErrorCode::Type, "list_concat requires lists");
+    }
+    result->type = UnifyTerms(values, node.op);
+    result->value = node.value;
+    result->nullable = !node.value && std::ranges::any_of(values, [](const Binding& value) { return value.field.nullable; });
+    std::string name = "list_concat(";
+    for (auto& value : values) {
+      if (!result->fields.empty()) name += ", ";
+      name += value.field.name;
+      result->fields.push_back(std::move(value.expr));
+    }
+    return {result, {name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
   if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct) ||
@@ -1144,7 +1177,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.otherwise) result->otherwise = position(node.otherwise);
     return {result, {name + ")", result->type, result->nullable}};
   }();
-  if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
+  if (node.op == Op::ListLength || node.op == Op::ListElement || (node.op >= Op::ListContains && node.op <= Op::ListAny))
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
     result->left = left.expr;
@@ -1153,16 +1186,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto& item = left.field.type.fields().front().type;
     const char* name = "list_length";
     if (node.op == Op::ListElement) { result->type = item; name = "list_element"; }
-    if (node.op == Op::ListContains) {
-      name = "list_contains";
-      result->type = Type::Boolean;
-      if (item.is_nested()) throw EngineError(ErrorCode::Type, "list_contains requires scalar elements");
+    if (node.op >= Op::ListContains) {
+      name = node.op == Op::ListContains ? "list_contains" : node.op == Op::ListPosition ? "list_position" : "list_any";
+      result->type = node.op == Op::ListPosition ? Type::Int64 : Type::Boolean;
       if (node.right) {
         result->right = Bind(*node.right, input, false, extract).expr;
         const auto& needle = result->right->type;
-        if (needle != item && !(node.value && CanBeEqual(item, needle)) && !(item.integer_bits() && needle.integer_bits()) &&
-            !(item.is_text() && needle.is_text()) && !(item.is_binary() && needle.is_binary()))
-          throw EngineError(ErrorCode::Type, "list_contains requires a compatible scalar needle");
+        const bool texts = (item.is_text() && needle.is_text()) || (item.is_binary() && needle.is_binary());
+        const bool numbers = node.op == Op::ListContains ? (node.value && CanBeEqual(item, needle)) || (item.integer_bits() && needle.integer_bits())
+                                                         : item.id() == TypeId::Decimal128 && needle.id() == TypeId::Decimal128;
+        if (item.is_nested() ? !SameValues(item, needle) : needle != item && !texts && !numbers)
+          throw EngineError(ErrorCode::Type, std::string(name) + " requires a compatible " + (item.is_nested() ? "" : "scalar ") + "needle");
       }
     }
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
@@ -1988,7 +2022,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 }
 
 const char* TermsName(Op op) {
-  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : "a list";
+  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : op == Op::ListConcat ? "list_concat" : "a list";
 }
 
 // Gives all terms the one type that they have in common, but for what is nullable in a nested one.
@@ -2814,6 +2848,73 @@ bool GroupingCanFail(const BoundPlan& plan) {
   return false;
 }
 
+// A struct that the query makes of simple values does not need a key of its own as other nested values do: their encoding
+// takes each value of each row one by one. The grouping has the fields as keys, and a stage above it makes the struct again.
+static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std::vector<Expr>& keys,
+                                              const std::vector<Expr>& aggregates) {
+  struct Key {
+    Field field;
+    std::vector<size_t> columns;  // of the grouping
+    bool packed;
+  };
+  std::vector<Key> results;
+  std::vector<Expr> columns;
+  auto plan = input;
+  const auto taken = [&](const std::string& name) {
+    const auto has = [&](const Expr& e) { return ExprAccess::Get(e).name == name; };
+    return std::ranges::any_of(keys, has) || std::ranges::any_of(aggregates, has) ||
+           std::ranges::find(plan.schema.fields, name, &Field::name) != plan.schema.fields.end();
+  };
+  std::unordered_map<size_t, size_t> places;  // of the plan's columns among those of the grouping
+  bool any = false;
+  for (const auto& key : keys) {
+    auto binding = Bind(ExprAccess::Get(key), input, false);
+    const auto& parts = binding.expr->fields;
+    const bool packed = binding.expr->op == Op::StructPack && !parts.empty() &&
+                        std::ranges::none_of(parts, [](const auto& part) { return part->type.is_nested(); });
+    auto& result = results.emplace_back(Key{std::move(binding.field), {}, packed});
+    if (!packed) {
+      result.columns.push_back(columns.size());
+      columns.push_back(key);
+      continue;
+    }
+    any = true;
+    for (const auto& part : parts) {
+      size_t at = 0;
+      while (at < plan.values.size() && !BoundExprEqual(plan.values[at], part)) ++at;
+      const auto [place, added] = places.emplace(at, columns.size());
+      result.columns.push_back(place->second);
+      if (!added) continue;
+      std::string name = "_field_" + std::to_string(columns.size());
+      while (taken(name)) name += "_";
+      columns.push_back(ExprAccess::ColumnAt(at).Alias(name));
+      if (at < plan.values.size()) continue;
+      plan.values.push_back(part);
+      plan.schema.fields.push_back({std::move(name), part->type, part->nullable, {}});
+      ++plan.hidden;
+    }
+  }
+  if (!any) return {};
+  const auto grouped = StageInput(BindGroupBy(plan, columns, aggregates));
+  auto above = grouped;
+  above.values.clear();
+  above.schema.fields.clear();
+  for (auto& [field, from, packed] : results) {
+    auto value = grouped.values[from.front()];
+    if (packed) {
+      auto pack = std::make_shared<BoundExpr>(BoundExpr{Op::StructPack, field.type, false});
+      for (const auto at : from) pack->fields.push_back(grouped.values[at]);
+      value = std::move(pack);
+    }
+    above.values.push_back(std::move(value));
+    above.schema.fields.push_back(std::move(field));
+  }
+  above.values.insert(above.values.end(), grouped.values.begin() + columns.size(), grouped.values.end());
+  above.schema.fields.insert(above.schema.fields.end(), grouped.schema.fields.begin() + columns.size(), grouped.schema.fields.end());
+  CheckNames(above.schema);
+  return above;
+}
+
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
@@ -2824,7 +2925,10 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
     auto columns = keys;
     NestedKeys types;
     const auto keyed = AddNestedKeys(input, columns, types);
-    if (!types.empty()) return BindNestedValues(BindGroupBy(keyed, columns, aggregates), types);
+    if (!types.empty()) {
+      if (auto grouped = GroupByFields(input, keys, aggregates)) return std::move(*grouped);
+      return BindNestedValues(BindGroupBy(keyed, columns, aggregates), types);
+    }
   }
   if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))
     return BindDistinctAggregates(input, keys, aggregates);
