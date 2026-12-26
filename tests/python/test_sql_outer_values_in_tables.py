@@ -64,6 +64,13 @@ TABLES = [
     "x LEFT JOIN (SELECT u.w AS y FROM u WHERE u.k = t.k) q ON true LEFT JOIN (SELECT u.w AS z FROM u WHERE u.k = t.k) p ON p.z = q.y",
     "(SELECT u.w AS y, u.s FROM u WHERE u.k = t.k) q JOIN (SELECT u.s, u.k FROM u WHERE u.s = t.s) p ON p.s = q.s",
     "(SELECT u.w AS y, u.s FROM u WHERE u.k = t.k) q NATURAL JOIN (SELECT DISTINCT u.s FROM u WHERE u.w > t.v) p",
+    # Rows from lists.
+    "(SELECT unnest([u.w, t.v]) AS y FROM u WHERE u.k = t.k) q",
+    "(SELECT unnest([t.v, 9, NULL]) AS y) q",
+    "(SELECT e + 1 AS y, count(*) FROM (SELECT unnest([u.k, u.w]) AS e FROM u WHERE u.k >= t.k) r GROUP BY e) q",
+    "(SELECT unnest([u.k, u.w]) AS y, count(*) FROM u WHERE u.w > t.v GROUP BY unnest([u.k, u.w])) q",
+    "(SELECT e AS y FROM u, unnest([u.k, u.w]) AS l(e) WHERE u.k = t.k) q",
+    "(SELECT unnest([u.w, u.k]) AS y FROM u WHERE u.k = t.k UNION SELECT unnest([15, t.v])) q",
     # Set operations. A part that does not read t has its rows for each row of t.
     "(SELECT u.w AS y FROM u WHERE u.k = t.k UNION ALL SELECT 1) q",
     "(SELECT 1 AS y UNION ALL SELECT u.w FROM u WHERE u.k = t.k UNION ALL SELECT m FROM x) q",
@@ -205,6 +212,8 @@ def test_changed_rows():
     ("SELECT (SELECT count(*) FROM (VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM (SELECT 1 UNION ALL VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM u JOIN x ON x.m > t.v) FROM t", "'t.v' in FROM"),
+    ("SELECT (SELECT count(*) FROM (SELECT e FROM u, unnest([t.v]) AS l(e)) q) FROM t", "'t.v' in FROM"),
+    ("SELECT (SELECT count(*) FROM (SELECT unnest([t.v]) AS e, count(*) FROM u GROUP BY unnest([t.v])) q) FROM t", "in GROUP BY"),
     # Neither side reads t, although both have a column k as t does.
     ("SELECT (SELECT count(*) FROM (SELECT k FROM u UNION ALL SELECT k FROM x ORDER BY t.v) q) FROM t", "'t.v' in"),
     ("SELECT (SELECT count(*) FROM (SELECT k FROM u WHERE u.k = t.k UNION ALL SELECT k FROM x ORDER BY t.v) q) FROM t", "'t.v' in"),

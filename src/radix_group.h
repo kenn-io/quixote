@@ -35,14 +35,18 @@ struct RadixGroupLayout {
     // What Op::KeepNumber keeps after this row alone: the value, whether it is valid, and its rank.
     KeptNumber,
   };
+  // An integer takes four bytes if every value of its type fits, and so does the sum of all rows that a staged row can
+  // stand for. Any other number has eight or more.
   struct KeySlot {
     KeyKind kind;
-    size_t offset;
+    uint8_t bytes;
+    size_t offset = 0;
   };
   struct AggSlot {
     AggKind kind;
-    size_t offset;
+    uint8_t bytes;
     bool input_wide128 = false;
+    size_t offset = 0;
   };
   struct StrRef {
     uint32_t offset;
@@ -65,7 +69,9 @@ struct RadixGroupLayout {
   // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
   struct ExtremeText { size_t text, bit; bool largest; };
   std::vector<ExtremeText> extreme_texts;
+  // The keys start with so many words, and may end with half of one.
   size_t key_words = 0;
+  bool key_half = false;
 
   static bool Supports(const BoundPlan& plan);
   static RadixGroupLayout Build(const BoundPlan& plan);
@@ -305,6 +311,7 @@ class RadixGroupState {
     uint32_t tiles_without_look = 0, look_backoff = 0;
     std::pmr::vector<std::byte> tile_rows;
     std::pmr::vector<uint64_t> tile_h64;
+    std::array<int64_t, 1024> tile_lanes;  // One column of the tile.
     std::pmr::vector<uint8_t> tile_part;
     std::pmr::vector<TileStr> tile_strs;
     std::pmr::string tile_text_copy;

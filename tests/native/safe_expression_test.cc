@@ -157,4 +157,18 @@ int main() {
                                  "CAST(a_m AS DECIMAL(12, 2))", "CAST(a_d AS BIGINT)", "CAST(a_s AS INTEGER)", "1 + CAST(a_s AS INTEGER)",
                                  "left(a_s, a_l // b_l)"})
     CHECK(!Try(session, expression).safe);
+
+  // A grouping by a struct computes its keys and what it adds up in a stage of their own, for all rows. But not the length
+  // of two texts that could be too long together, since the CASE may leave out just the row where they are.
+  const auto staged = [&](const std::string& value) {
+    const auto query = session.Sql("SELECT k, sum(CASE WHEN fits THEN x END) FROM (SELECT struct_pack(i := a_i) AS k, a_i > 0 AS fits, " + value + " AS x FROM t) GROUP BY k");
+    size_t stages = 0;
+    for (auto plan = QueryAccess::Data(query).plan; plan; plan = plan->upstream)
+      stages += std::ranges::count(plan->values, Op::ByteLength, [](const auto& e) { return e->op; });
+    return stages > 0;
+  };
+  for (const char* text : {"a_s || b_s", "',' || a_s", "upper(a_s || a_s)", "replace(a_s, 'a', 'bc')", "CAST(a_i AS VARCHAR) || a_s"})
+    CHECK(!staged("byte_length(" + std::string(text) + ")"));
+  for (const char* text : {"upper(a_s)", "replace(a_s, 'ab', 'c')", "replace(a_s, 'a', '')", "CAST(a_i AS VARCHAR) || '-' || CAST(a_p AS VARCHAR)"})
+    CHECK(staged("byte_length(" + std::string(text) + ")"));
 }
