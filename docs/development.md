@@ -76,8 +76,12 @@ cmake --preset dev
 cmake --build --preset dev
 ctest --preset dev --output-on-failure
 uv pip install --no-build-isolation --no-deps -e .
-QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile --max-worker-restart 0
 ```
+
+`-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
+of them. Without `--max-worker-restart 0`, a file that crashes is started again up to 16
+times. Leave all three out to stop in a debugger.
 
 The `check` stops you before a build that the disk has no room for. See
 [workspace upkeep](#workspace-upkeep) for the limits and how to make room.

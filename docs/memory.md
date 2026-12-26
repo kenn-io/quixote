@@ -48,7 +48,9 @@ descriptors must never share the same resource.
 
 - `active_reserved_bytes`: capacity reserved for active executions.
 - `working_live_bytes`: requested payload and PMR storage bytes still charged to
-  those executions, including undelivered batches.
+  those executions, including undelivered batches. While several queries claim
+  and free memory, it can be too low or too high for an instant, because they
+  are read one after the other.
   Its peak is exact with one query, except at the limit: a claim that fails
   there can count for the peak of another thread in the same moment, but never
   for more than the grant. With several queries, the peak can be too high,
@@ -108,7 +110,7 @@ at the same time, in every order in which a thread is interrupted at most once.
 | Whether a closed query uses nothing any more | The last release | As above. | close, release; close, small release |
 | The same | A claim that succeeded just before `Close` | The announcement looks first whether the query is closed, and then at what is in use. The claim took its bytes before it looked, so they are in it. | combinations |
 | `BudgetResource`: `closing_` and what is under way | `Export` | Each marks itself before it looks at the other. | resource: export, free; resource: export, allocate |
-| The queries one after the other, in `stats` | Claims | Each number was right when it was read, so with claims under way the sum is one that could have been. Memory that becomes held can count twice, but is never missing. | stats, claim; stats, export |
+| The queries one after the other, in `stats` | Claims | Each number was right when it was read, but the sum need not have been right at any moment: if a query claims after it was read, and another one frees before it is read, both are missing. The engine decides nothing with this sum. Memory that becomes held can count twice, but is never missing. | stats, claim; stats, export; stats, claim and then release of another query |
 | Any of these, in a forked child | The thread that would end the wait does not exist | `WaitForOthers` ends each wait, and `Announce` does nothing. | fork, claim |
 
 Outside of `memory.cc`, the engine subtracts `Used` from the limit or from the

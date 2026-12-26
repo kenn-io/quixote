@@ -39,6 +39,7 @@
 #include <unordered_set>
 #include <numeric>
 #include <ranges>
+#include <shared_mutex>
 #include <variant>
 #include "batch.h"
 #include "iterate.h"
@@ -259,7 +260,8 @@ struct GroupSpill {
         partitions(fanout, resource),
         runs(resource), numeric(resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
-        deferred_bitmaps(contexts, resource), nested_values(resource), input_bytes(limit / contexts / 16),
+        deferred_bitmaps(contexts, resource), expanding(contexts, resource), nested_values(resource),
+        input_bytes(limit / contexts / 16),
         read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
     for (size_t i = 0; i < contexts; ++i) context_memory.emplace_back(&memory);
     distinct_files.reserve(distinct_operands);
@@ -480,6 +482,10 @@ struct GroupSpill {
   // Set by BoundRows for the only context, which clears it before it goes on.
   bool flush_first = false;
   std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
+  // For each context that turns its arrays into a hash table now, the most that it takes. If there is no memory for all of
+  // them, one goes after the other: it holds `expansions` alone.
+  std::pmr::vector<std::atomic<uint64_t>> expanding;
+  std::shared_mutex expansions;
   std::pmr::vector<const BoundExpr*> nested_values;
   const uint64_t input_bytes;
   // A replay read fetches consecutive frames up to this many file bytes, so
@@ -637,6 +643,19 @@ bool KeepsRowByPlace(const BoundPlan& plan) {
   });
 }
 
+// Whether the output is the input, with each column as it is. Then Project() checks all of its rows, on all threads, and
+// nothing reads them before.
+bool PassesAllOn(const BoundPlan& plan, const Schema& input) {
+  if (plan.aggregate || plan.ExtendsRows() || plan.single_row || !plan.predicates.empty() || !plan.keys.empty() ||
+      !plan.order.empty() || plan.distinct != BoundPlan::Distinct::None) return false;
+  std::vector<bool> passed(input.fields.size());
+  for (const auto& value : plan.values) {
+    if (value->op != Op::Column) return false;
+    passed[value->column] = true;
+  }
+  return std::ranges::all_of(passed, std::identity());
+}
+
 bool AllSampledGroupsOverlap(const ScanPlan& scan, size_t column, const RuntimeFilter& filter) {
   std::array<int64_t, 32> bounds;
   const auto n = scan.SampleKeyBounds(column, bounds);
@@ -713,6 +732,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto rows = input_->table ? std::optional<uint64_t>(input_->table->num_rows())
         : input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows;
     input_rows_known_ = rows.has_value();
+    passes_on_ = PassesAllOn(*plan_, input_->schema);
     if (rows) input_rows_ = *rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
@@ -1545,18 +1565,31 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                      groups_.size(), input_rows_ / groups_.size())) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
-            if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
-              auto& bitmap = spill_->deferred_bitmaps[index];
-              auto* mem = &spill_->context_memory[index];
-              bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_),
-                                                         mem, *plan_, mem);
-              group.MoveBitmapTo(*bitmap);
+            // Other contexts can be at the same point, and each sees the same
+            // free memory. So they only go on together if it is enough for all.
+            std::shared_lock<std::shared_mutex> together;
+            std::unique_lock<std::shared_mutex> alone;
+            if (spillable && group.DistinctWords()) {
+              together = std::shared_lock(spill_->expansions);
+              spill_->expanding[index] = group.MaterializePeak();
+              if (!ExpansionsFit()) {
+                spill_->expanding[index] = 0;
+                together.unlock();
+                alone = std::unique_lock(spill_->expansions);
+              }
+              if (MergeWouldExceedShare(group.size())) {
+                auto& bitmap = spill_->deferred_bitmaps[index];
+                auto* mem = &spill_->context_memory[index];
+                bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_), mem, *plan_, mem);
+                group.MoveBitmapTo(*bitmap);
+              }
             }
             if (has_distinct_ ||
                 (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
                      budget_->state()->limit / groups_.size() / 32)) &&
                  (selection || !group.AccumulateNarrowSum(columns, begin, count, SumPredicate() != nullptr))))
               AccumulateGroups(local.scratch, InputPlan(), columns, begin, count, selection, group);
+            if (together) spill_->expanding[index] = 0;
           }
           if (end_of_range && groups_[index].range_begin) {
             group.PruneOrderedRange(*groups_[index].range_begin, *SumPredicate());
@@ -2282,7 +2315,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     try {
       source.last_buffers.resize(ahead ? 3 * input_->schema.fields.size() : 0);
       auto& batch = next.emplace_back().batch;
-      batch = ReadSource(*input_->source, query);
+      batch = ReadSource(*input_->source, query, passes_on_);
       if (batch && batch->schema() != input_->schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::Cancelled || !output_->stopped) error = std::current_exception();
@@ -2387,11 +2420,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        current_ = ImportBatch(budget_, resource_.get(), *current_, !input_->table);
+        current_ = ImportBatch(budget_, resource_.get(), *current_, !input_->table && !passes_on_);
       }
     }
     if (eof_) return {};
-    auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
+    auto count = std::min<uint64_t>(spillable ? remaining : ReadAheadSettings().step_rows.load(std::memory_order_relaxed),
+                                    current_->num_rows() - position_);
     if (count && KeepsRows()) {
       count = texts_->alone ? 0 : RowsWithRoom(index, *current_, position_, count, next_ordinal_);
       if (!count) return {};
@@ -3674,6 +3708,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return done;
   }
 
+  // Whether the contexts that turn their arrays into hash tables now can do so at the same time.
+  bool ExpansionsFit() const {
+    uint64_t missing = 0;
+    for (size_t c = 0; c < groups_.size(); ++c) {
+      const uint64_t most = spill_->expanding[c], has = spill_->context_memory[c].size();
+      missing += most > has ? most - has : 0;
+    }
+    return missing <= GroupHeadroom();
+  }
+
   bool GroupMemoryPressure([[maybe_unused]] const GroupState& group,
                            bool parallel_input = false,
                            bool parallel_replay = false,
@@ -4867,6 +4911,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   bool input_rows_known_ = false;
+  bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;

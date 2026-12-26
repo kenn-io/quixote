@@ -213,8 +213,8 @@ struct OutputState {
   std::atomic<bool> holds{false};
 };
 
-// When and how far an ordered scan reads ahead, how far a scan divides row groups, and how it takes the rows of a source
-// of the application. A test can change the numbers.
+// When and how far an ordered scan reads ahead, how far a scan divides row groups, how it takes the rows of a source
+// of the application, and how far steps divide a batch in memory. A test can change the numbers.
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
@@ -227,6 +227,8 @@ struct ReadAheadLimits {
   // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
   // up to a quarter more CPU time.
   std::atomic<uint64_t> part_bytes{4 << 20};
+  // How many rows of a batch in memory a step takes at most, unless the query can go to disk.
+  std::atomic<uint64_t> step_rows{32768};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.

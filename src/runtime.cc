@@ -194,7 +194,8 @@ struct RuntimeState : MemoryObserver {
                                             "another query of the same runtime or close it");
     }
     if (!MayWait()) {
-      throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");
+      throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread, and this one runs a query of "
+                                                "the same runtime; collect what that query reads before it starts");
     }
   }
 

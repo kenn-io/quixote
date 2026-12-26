@@ -1710,6 +1710,76 @@ void SmallBatchesAtGroupMerge() {
   }
   CHECK(std::filesystem::remove(path));
 }
+
+// Each context scans keys that fit arrays. Then all get a key at the same time that does not.
+struct LateKeys : BatchPerContext {
+  mutable std::latch late;
+  explicit LateKeys(std::vector<Batch> value) : BatchPerContext(std::move(value)), late(static_cast<ptrdiff_t>(batches.size())) {}
+  struct State : BatchPerContext::State {
+    std::latch& late;
+    State(const BatchPerContext& input, std::latch& late) : BatchPerContext::State(input), late(late) {}
+    quixote::detail::ScanResult Next(quixote::detail::QueryState&, std::size_t index, uint64_t max_rows,
+                                     quixote::detail::ScanWork&) override {
+      using namespace quixote::detail;
+      const auto& batch = input.batches[index];
+      auto& position = positions[index];
+      if (position == batch.num_rows()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
+      const auto before = batch.num_rows() - 1;
+      if (position == before) late.arrive_and_wait();
+      const auto rows = position == before ? 1 : std::min(max_rows, before - position);
+      columns[index] = Columns(batch)[0];
+      columns[index].offset += position;
+      return {ScanStatus::Ready, {&columns[index], 1}, rows, (index << 32) + std::exchange(position, position + rows)};
+    }
+  };
+  std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
+      const quixote::detail::ScanProjection&, std::size_t contexts,
+      std::span<const quixote::detail::ScanKeyFilter>) const override {
+    CHECK(contexts == batches.size());
+    return std::make_unique<State>(*this, late);
+  }
+};
+
+// Arrays that meet a key outside of their range become a hash table many times their size, or they go to disk. If all
+// contexts decide at the same time, each sees the same free memory, and it is not enough for all of them.
+void LateKeysShareTheMemory() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const auto path = MakeTestDirectory("quixote-late-keys");
+  constexpr size_t contexts = 4;
+  constexpr int64_t groups = 40'000;
+  std::vector<Batch> batches;
+  for (size_t context = 0; context < contexts; ++context) {
+    std::vector<Cell> keys;
+    for (int64_t i = 0; i < groups; ++i) keys.push_back(i * 7919 % groups * 4);
+    keys.push_back(int64_t{1} << 40);
+    const auto fixture = FixtureBatch(schema, {keys});
+    auto column = Columns(fixture)[0];
+    column.validity = {};
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    batches.push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
+  }
+  struct Case { bool count; size_t mib; };
+  // With less memory there would be no arrays, and the groups would go to disk before all contexts have their late key.
+  for (const auto [count, mib] : {Case{false, 4}, {false, 5}, {false, 6}, {false, 8}, {false, 64}, {true, 8}, {true, 10}, {true, 12}, {true, 64}}) {
+    auto runtime = MakeTestRuntime({contexts, 1, 128 << 20, path});
+    Session session(runtime, mib << 20);
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(std::make_shared<LateKeys>(batches)),
+        std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{})), output, true, contexts, mib << 20).invoke;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      std::lock_guard lock(output->mutex);
+      return output->table ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, contexts);
+    query->Wait();
+    CHECK(output->table && output->table->num_rows() == groups + 1);
+    if (count) CHECK(Values(*output->table, 1) == std::vector<Cell>(groups + 1, contexts));
+    if (mib == 64) CHECK(runtime->stats().total_spilled_bytes == 0);
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+  }
+  CHECK(std::filesystem::remove(path));
+}
 #endif
 
 void MergeYieldsAndCancels(bool cancel) {
@@ -4987,6 +5057,7 @@ int main(int argc, char** argv) {
       SpillAtGroupMerge();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       SmallBatchesAtGroupMerge();
+      LateKeysShareTheMemory();
 #endif
       DistinctPrefixStreamClosedEarly();
       MergeInputsFreedBeforeOutput();

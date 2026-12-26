@@ -3,6 +3,8 @@
 #include "quixote/error.h"
 #include "array_fixture.h"
 #include "interchange/internal.h"
+#include "pipeline.h"
+#include "runtime_factory.h"
 #include "c_producer.h"
 #include "failing_new.h"
 #include <array>
@@ -261,6 +263,103 @@ void Streams() {
   CHECK((static_cast<const unsigned char*>(first.children[0]->buffers[0])[0] & 2) == 0);
   schema.release(&schema); first.release(&first); second.release(&second);
   CHECK(counts->arrays == 2);
+}
+
+// A stream of batches that the caller keeps, for one read at a time.
+struct LentStream {
+  ArrowSchema* schema;
+  std::vector<ArrowArray*> arrays;
+  size_t next = 0;
+  ArrowArrayStream Open() {
+    next = 0;
+    return {[](ArrowArrayStream* s, ArrowSchema* out) { *out = *static_cast<LentStream*>(s->private_data)->schema; return 0; },
+            [](ArrowArrayStream* s, ArrowArray* out) {
+              auto& self = *static_cast<LentStream*>(s->private_data);
+              *out = {};
+              if (self.next < self.arrays.size()) *out = *self.arrays[self.next++];
+              return 0;
+            },
+            [](ArrowArrayStream*) -> const char* { return nullptr; }, [](ArrowArrayStream* s) { s->release = nullptr; }, this};
+  }
+};
+
+// A query that hands all columns on leaves the check of a stream to its threads, each for the rows that it takes. Every
+// wrong offset has to be found, also where the rows of two threads meet, and every null where there must be none.
+void ThreadsCheckTheRowsThatTheyHandOn() {
+  constexpr int32_t rows = 11, skipped = 1;
+  constexpr uint64_t step = 4;
+  const auto usual = detail::ReadAheadSettings().step_rows.exchange(step);
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  const char bytes[rows + skipped + 1] = "abcdefghijkl";
+  const auto collect = [&](const char* format, const std::array<int32_t, rows + skipped + 1>& ends, uint16_t valid, bool nullable) {
+    // Texts, lists of bytes, or a struct with a text. The first row of the column is not part of the batch.
+    const bool list = !std::strcmp(format, "+l"), pair = !std::strcmp(format, "+s");
+    ArrowSchema inner{pair ? "u" : "C", "item", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, free_schema, nullptr};
+    ArrowSchema* inner_schema[] = {&inner};
+    ArrowSchema column{format, "t", nullptr, nullable ? ARROW_FLAG_NULLABLE : 0, list || pair, inner_schema, nullptr, free_schema, nullptr};
+    ArrowSchema* columns[] = {&column};
+    ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, free_schema, nullptr};
+
+    std::array<int32_t, rows + skipped + 1> good_ends;
+    for (int32_t i = 0; i <= rows + skipped; ++i) good_ends[i] = i;
+    const uint16_t all = UINT16_MAX;
+    struct Rows {
+      const void *texts[3], *bitmap[1], *values[2];
+      ArrowArray item, column, root;
+      ArrowArray *items[1], *columns[1];
+    } batches[2];
+    LentStream stream{&schema, {}};
+    for (const bool damaged : {false, true}) {
+      auto& b = batches[damaged];
+      const void* offsets = damaged ? ends.data() : good_ends.data();
+      const void* bitmap = damaged ? &valid : &all;
+      b.texts[0] = pair ? nullptr : bitmap; b.texts[1] = offsets; b.texts[2] = bytes;
+      b.bitmap[0] = bitmap;
+      b.values[0] = nullptr; b.values[1] = bytes;
+      constexpr int64_t length = rows + skipped;
+      b.item = pair ? ArrowArray{length, 0, 0, 3, 0, b.texts, nullptr, nullptr, free_array, nullptr}
+                    : ArrowArray{length, 0, 0, 2, 0, b.values, nullptr, nullptr, free_array, nullptr};
+      b.items[0] = &b.item;
+      b.column = {rows, -1, skipped, pair ? 1 : list ? 2 : 3, list || pair, pair ? b.bitmap : b.texts, b.items, nullptr, free_array, nullptr};
+      b.columns[0] = &b.column;
+      static const void* const no_bitmap[] = {nullptr};
+      b.root = {rows, 0, 0, 1, 1, const_cast<const void**>(no_bitmap), b.columns, nullptr, free_array, nullptr};
+      stream.arrays.push_back(&b.root);
+    }
+    auto opened = stream.Open();
+    const auto runtime = MakeTestRuntime({4, 1, 1 << 24});
+    Session session(runtime, 1 << 22);
+    try {
+      const auto table = session.FromSource(ImportStream(&opened)).Collect();
+      CHECK(table.num_rows() == 2 * rows);
+      // Otherwise this test says nothing about where the rows of two threads meet.
+      for (const auto& batch : table.batches()) CHECK(batch.num_rows() <= step);
+      return true;
+    } catch (const EngineError& e) {
+      CHECK(e.code() == ErrorCode::Invalid);
+      return false;
+    }
+  };
+  std::array<int32_t, rows + skipped + 1> ends;
+  for (int32_t i = 0; i <= rows + skipped; ++i) ends[i] = i;
+  for (const char* format : {"u", "+l", "+s"}) {
+    CHECK(collect(format, ends, UINT16_MAX, true));
+    for (int32_t at = skipped; at <= rows + skipped; ++at) {
+      for (const int32_t wrong : {-1, at - 2, at + 2}) {
+        // One text can be longer if the one behind it is shorter, and nobody can see that the last one is too long. The
+        // first one has only the skipped row before it.
+        if ((wrong > at && at == rows + skipped) || (wrong >= 0 && wrong < at && at == skipped)) continue;
+        auto damaged = ends;
+        damaged[at] = wrong;
+        CHECK(!collect(format, damaged, UINT16_MAX, true));
+      }
+      if (at == rows + skipped) continue;
+      const auto valid = static_cast<uint16_t>(~(1u << at));
+      CHECK(collect(format, ends, valid, true) && !collect(format, ends, valid, false));
+    }
+  }
+  detail::ReadAheadSettings().step_rows = usual;
 }
 
 // Only the chosen columns of a stream are imported. Each batch is given back once and as a whole.
@@ -1538,7 +1637,7 @@ int main() {
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
   converted::MapDictionaryKeyNullability();
-  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); EachPartOfAStreamIsReleasedOnce(); ReleaseOfABatchReadsTheStream(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
+  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); ThreadsCheckTheRowsThatTheyHandOn(); EachPartOfAStreamIsReleasedOnce(); ReleaseOfABatchReadsTheStream(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); LimitReleasesForeignInputOutsidePublication(); }

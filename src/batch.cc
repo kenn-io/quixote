@@ -495,6 +495,10 @@ Batch WithSchema(const std::shared_ptr<QueryBudget>& budget, const Batch& batch,
   const auto both = std::make_shared<const Both>(Both{batch, MakeBatch(budget, schema, batch.num_rows(), Columns(batch))});
   return BatchAccess::Make(std::shared_ptr<const BatchData>(both, &BatchAccess::Get(both->after)));
 }
+Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
+                         uint64_t rows, std::span<const Column> columns) {
+  return BatchAccess::Make(std::make_shared<BatchData>(budget, schema, rows, columns));
+}
 Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                     uint64_t rows, std::span<const Column> columns) {
   return MakeBatchImpl(budget, schema, rows, columns, true);

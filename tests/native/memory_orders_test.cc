@@ -184,7 +184,10 @@ struct World {
     NoteLeast();
   }
   void NoteLeast() {
-    for (auto& x : least) x = {std::min(x.working, used[0] + used[1]), std::min(x.with_held, used[0] + used[1] + held)};
+    for (auto& x : least) {
+      for (int q = 0; q < 2; ++q) x.working[q] = std::min(x.working[q], used[q]);
+      x.with_held = std::min(x.with_held, used[0] + used[1] + held);
+    }
   }
   void Give(Block block) {
     if (block.held) held -= block.bytes, NoteLeast();
@@ -202,11 +205,14 @@ struct World {
     block.held = true;
   }
   void Shrink(int q, uint64_t left) { budgets[q]->RestrictRemaining(left); }
-  // The numbers of the runtime say at least what was in use all the time while they were read.
+  // The queries are read one after the other. So for each this is at least what it used all the time meanwhile, but not for
+  // both together: one can claim after it was read, and the other can free before.
   void Stats(int thread) {
-    auto& mine = least[thread] = {used[0] + used[1], used[0] + used[1] + held};
+    auto& mine = least[thread] = {{used[0], used[1]}, used[0] + used[1] + held};
     const auto stats = ledger->stats();
-    CHECK(stats.working_live_bytes >= mine.working && stats.working_live_bytes + stats.held_bytes >= mine.with_held);
+    CHECK(stats.working_live_bytes >= mine.working[0] + mine.working[1]);
+    // Memory that becomes held is never missing.
+    CHECK(two_queries || stats.working_live_bytes + stats.held_bytes >= mine.with_held);
     CHECK(stats.peak_working_bytes >= stats.working_live_bytes);
   }
   // From here on only this thread exists.
@@ -237,7 +243,7 @@ struct World {
     for (const auto x : {used[0], used[1], peak, held, ledger->pages->stored,
                          ledger->pages->taken, uint64_t(allocated), uint64_t(exported), uint64_t(forked),
                          ledger->counters.active_reserved_bytes, ledger->counters.peak_held_bytes}) state = orders::Mix(state, x);
-    for (const auto& x : least) state = orders::Mix(orders::Mix(state, x.working), x.with_held);
+    for (const auto& x : least) for (const auto y : {x.working[0], x.working[1], x.with_held}) state = orders::Mix(state, y);
     return state;
   }
   // When all threads are done, the numbers are exact again, and what is announced is not much more than what is used.
@@ -266,7 +272,8 @@ struct World {
   BudgetState* states[2];
   uint64_t used[2] = {}, peak = 0;  // What claims have got, once they have returned.
   uint64_t held = 0;                // By the application, which has no limit.
-  struct Least { uint64_t working, with_held; } least[3] = {};  // Since a thread has called Stats.
+  struct Least { uint64_t working[2], with_held; } least[3] = {};  // Since a thread has called Stats.
+  bool two_queries = false;  // Both change while Stats runs.
   bool much_held = false;
   std::unique_ptr<BudgetResource> resource;
   bool allocated = false, exported = false;  // The resource.
@@ -464,6 +471,9 @@ int main(int argc, char** argv) {
          AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(0); }, [](W& w) { w.Take(0, 20 * M); }}); }},
       {"stats, release", [&](auto name) {
          AllOrders(name, tight, taken({{0, 9 * M}, {1, 3 * M}}), {[](W& w) { w.Stats(0); }, [&](W& w) { w.Give(w.blocks[0]); }}); }},
+      {"stats, claim and then release of another query", [&](auto name) {
+         AllOrders(name, tight, [&](W& w) { w.two_queries = true; taken({{1, 60 * M}})(w); },
+                   {[](W& w) { w.Stats(0); }, [](W& w) { w.Take(0, 60 * M); w.Give(w.blocks[0]); }}); }},
       {"stats, export", [&](auto name) {
          AllOrders(name, tight, taken({{0, 9 * M}}), {[](W& w) { w.Stats(0); }, [](W& w) { Block block = w.blocks[0]; w.Export(block); }}); }},
       {"stats, shrink", [&](auto name) {
