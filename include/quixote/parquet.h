@@ -97,6 +97,8 @@ struct ParquetWriteOptions {
   uint32_t row_group_rows = 131072;
   uint32_t page_rows = 8192;
   bool overwrite = false;  // Only for a path.
+  // For Zstd only: from 1, the fastest and the default, to 22, the smallest files.
+  std::optional<int> compression_level = {};
   // Numbers that lakes know the columns by, whatever their names are. Empty: none. Otherwise a list for each column:
   // its own ID and then those of the fields inside it, depth first. A list or a map has the IDs of its element, or of
   // its key and its value, after its own. No ID is negative, and none occurs twice.

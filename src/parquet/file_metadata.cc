@@ -1944,6 +1944,10 @@ ColumnRange MakeRange(const Chunk& chunk) {
       ReadCodec(static_cast<format::CompressionCodec::type>(chunk.codec)),
       chunk.external, chunk.encrypted, chunk.supported_encodings};
   range.wire_codec = chunk.codec;
+  range.data_pages = chunk.data_pages;
+  // Nobody has checked these numbers yet.
+  if (const auto from = chunk.dictionary_page_offset.value_or(-1); from >= 0 && chunk.data_page_offset > from)
+    range.dictionary_bytes = std::max<int64_t>(std::min(chunk.data_page_offset - from, chunk.compressed_bytes), 0);
   return range;
 }
 

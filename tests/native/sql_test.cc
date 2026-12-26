@@ -1413,7 +1413,7 @@ void ReviewRegressionTests() {
       };
       Session copy_s(rt, 4 << 20);
       detail::FileFormatSqlHooks hooks;
-      hooks.write = [](const Query& query, const std::string&, std::string_view, bool, ExecutionOptions opts,
+      hooks.write = [](const Query& query, const std::string&, std::string_view, std::optional<int>, bool, ExecutionOptions opts,
                        const std::function<bool()>&) {
         return detail::QueryAccess::StartSink(
             query, [](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) {
@@ -1511,7 +1511,7 @@ void ReviewRegressionTests() {
       auto sink = std::make_shared<PublishedThenHoldSink>();
       Session pub_s(rt, 4 << 20);
       detail::FileFormatSqlHooks hooks;
-      hooks.write = [sink](const Query& query, const std::string&, std::string_view, bool, ExecutionOptions opts,
+      hooks.write = [sink](const Query& query, const std::string&, std::string_view, std::optional<int>, bool, ExecutionOptions opts,
                            const std::function<bool()>&) {
         return detail::QueryAccess::StartSink(
             query, [sink](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) { return sink; }, 1, opts);
