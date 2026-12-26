@@ -269,9 +269,9 @@ The program prints `lookup: eu.orders` and `total=55`.
   lookup".
 - **Views.** A temporary view looks its tables up again each time it is read. A
   persistent view cannot use the catalog.
-- **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
-  copy from it into tables of the session. A class of your own can also
-  [take rows](#let-insert-write-to-your-catalog).
+- **Writes.** Such a catalog is read-only, but a class of your own can
+  [let `INSERT` write to it](#let-insert-write-to-your-catalog). `CREATE TABLE ... AS SELECT`
+  and `INSERT` can copy from a catalog into tables of the session.
 - **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
   session drop the function. Queries that are already planned keep working.
   `Session::Close()` drops it too. It also cancels the statements and queries of the

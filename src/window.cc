@@ -641,7 +641,7 @@ uint64_t LongestText(const Column& column, size_t rows) {
 // The working memory that the query has left.
 uint64_t MemoryLeft(const QueryBudget& budget) {
   const auto& state = *budget.state();
-  return state.limit - std::min(state.limit, state.used.load(std::memory_order_relaxed));
+  return state.limit - std::min(state.limit, state.Used());
 }
 
 class WindowState {

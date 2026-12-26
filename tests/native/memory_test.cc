@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <exception>
 #include <latch>
 #include <thread>
@@ -118,9 +119,10 @@ void ConcurrentWorkingCeilings() {
   }
 }
 
-// A claim that cannot fit lowers the balance for an instant before it puts the
-// bytes back. Claims that do fit must not see that dip: two that fill the
-// budget exactly always succeed, however many oversized claims fail beside them.
+// A claim that finds too little left lowers the balance for an instant before it
+// puts the bytes back. Claims that do fit must not see that dip. Threads that
+// want `large` get in each other's way, because it fits only once. `small`
+// always fits beside it.
 void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
   constexpr uint64_t limit = 4096, large = 3072, small = limit - large;
   auto ledger = std::make_shared<MemoryLedger>();
@@ -129,21 +131,21 @@ void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
   std::atomic<bool> stop{false};
   std::atomic<int> refused{0}, oversized{0};
   std::vector<std::thread> workers;
-  for (int i = 0; i < 6; ++i) workers.emplace_back([&, i] {
-    while (!stop.load(std::memory_order_relaxed)) {
+  for (int i = 0; i < 2; ++i) workers.emplace_back([&, i] {
+    do {
       if (state->Reserve(limit + 1 + i, true)) refused.fetch_add(1);  // Must never be granted.
       oversized.fetch_add(1, std::memory_order_relaxed);
+    } while (!stop.load(std::memory_order_relaxed));
+  });
+  for (int i = 0; i < 6; ++i) workers.emplace_back([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (state->Reserve(large, true)) state->ReleaseWorking(large);
     }
   });
-  auto fits = [&](uint64_t bytes) {
-    for (int i = 0; i < 20000; ++i) {
-      if (state->Reserve(bytes, true)) state->ReleaseWorking(bytes);
-      else refused.fetch_add(1);
-    }
-  };
-  std::thread first(fits, large), second(fits, small);
-  first.join();
-  second.join();
+  for (int i = 0; i < 20000; ++i) {
+    if (state->Reserve(small, true)) state->ReleaseWorking(small);
+    else refused.fetch_add(1);
+  }
   stop = true;
   for (auto& worker : workers) worker.join();
   CHECK(oversized.load() > 0 && refused.load() == 0);
@@ -152,6 +154,200 @@ void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
   state->ReleaseWorking(limit);
   CHECK(ledger->stats().working_live_bytes == 0);
 }
+
+// Many threads claim more than there is, so claims fail all the time. What was granted never exceeds the limit, and
+// nobody reads less memory in use than there is. Meanwhile the grant becomes smaller, and a second query comes and goes.
+void ManyThreadsNearTheLimit() {
+  constexpr uint64_t kLimit = 64 << 20, kKept = 5 << 20, kLess = 48 << 20;
+  constexpr int kThreads = 32, kSteps = 3000;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, kLimit);
+  const auto state = budget->state();
+  CHECK(state->Reserve(kKept));  // All the time.
+  std::atomic<uint64_t> granted{kKept};
+  std::atomic<int> refused{0}, wrong{0};
+  std::barrier start(kThreads + 1), holding(kThreads);
+  std::vector<std::thread> workers;
+  for (int t = 0; t < kThreads; ++t) workers.emplace_back([&, t] {
+    std::mt19937 random(t);
+    start.arrive_and_wait();
+    // All of them at once want twice the limit, so some are refused, also if the threads take turns on one core.
+    const bool first = state->Reserve(4 << 20, true).has_value();
+    if (!first) ++refused;
+    holding.arrive_and_wait();
+    if (first) state->ReleaseWorking(4 << 20);
+    for (int i = 0; i < kSteps; ++i) {
+      const uint64_t bytes = 1 + random() % (i % 8 ? 4 << 20 : 40 << 20);
+      const auto announced = state->Reserve(bytes, true);
+      if (!announced) {
+        ++refused;
+        continue;
+      }
+      // Counted here after the claim and no longer before the release, so this is at most what is in use.
+      const auto now = granted.fetch_add(bytes) + bytes;
+      const auto used = state->Used();
+      if (now > kLimit || used < kKept + bytes || used > kLimit || *announced < kKept + bytes ||
+          ledger->stats().working_live_bytes < kKept + bytes) ++wrong;
+      granted.fetch_sub(bytes);
+      state->ReleaseWorking(bytes);
+      if (state->Used() < kKept || state->Available() > kLimit - kKept) ++wrong;
+    }
+  });
+  start.arrive_and_wait();
+  for (int i = 0; i < 200; ++i) {
+    QueryBudget other(ledger, 1 << 20);
+    auto buffer = MutableBuffer::Allocate(std::make_shared<QueryBudget>(ledger, 1 << 20), 1000);  // It outlives its query.
+    CHECK(other.state()->Reserve(1 << 19));
+    if (ledger->stats().working_live_bytes < kKept + (1 << 19) + 1000) ++wrong;
+    other.state()->ReleaseWorking(1 << 19);
+    if (i == 100) budget->RestrictRemaining(kLess);
+  }
+  for (auto& worker : workers) worker.join();
+  CHECK(refused > 0 && wrong == 0 && granted == kKept);
+  CHECK(state->Used() == kKept && state->Available() == state->reservation - kKept);
+  CHECK(ledger->stats().working_live_bytes == kKept && ledger->stats().peak_working_bytes <= ledger->stats().peak_reserved_bytes);
+  CHECK(ledger->working_announced >= kKept && ledger->working_announced <= 3 * kKept);
+  budget->Close();
+  CHECK(ledger->working_announced == kKept);
+  state->ReleaseWorking(kKept);
+  CHECK(ledger->working_announced == 0 && ledger->stats().working_live_bytes == 0);
+}
+
+// One thread gives a large block back, so what the query has announced goes down, while others claim. When all stand still,
+// the ledger still counts at least what is in use.
+void AnnouncementsKeepUpWithClaims() {
+  constexpr uint64_t kLimit = 1 << 30, kLarge = 16 << 20, kSmall = 3 << 20;
+  constexpr int kClaims = 3, kRounds = 4000;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, kLimit);
+  const auto state = budget->state();
+  std::atomic<int> wrong{0};
+  std::barrier step(kClaims + 1, [&]() noexcept {
+    const auto used = state->Used(), announced = ledger->working_announced.load();
+    if (announced < used || announced > 3 * used + (128 << 10) || announced != state->announced) ++wrong;
+  });
+  std::vector<std::thread> workers;
+  for (int t = 0; t <= kClaims; ++t) workers.emplace_back([&, t] {
+    for (int round = 0; round < kRounds; ++round) {
+      if (t == kClaims) state->Reserve(kLarge);
+      step.arrive_and_wait();
+      if (t == kClaims) state->ReleaseWorking(kLarge);
+      else state->Reserve(kSmall);
+      step.arrive_and_wait();
+      if (t != kClaims) state->ReleaseWorking(kSmall);
+      step.arrive_and_wait();
+    }
+  });
+  for (auto& worker : workers) worker.join();
+  budget->Close();
+  CHECK(wrong == 0 && ledger->working_announced == 0);
+  // With one query, the peak is exact, also if threads look at the numbers while they change.
+  const auto peak = ledger->stats().peak_working_bytes;
+  CHECK(peak >= kLarge && peak <= kLarge + kClaims * kSmall);
+}
+
+// One thread gives much back, so the query announces less. Another one claims in the middle of that. What it got must be
+// announced when the claim returns, or other queries count it too low. This does by hand what the first thread does.
+void AClaimIsAnnouncedWhenItReturns() {
+  constexpr uint64_t kBefore = 64 << 20, kClaimed = 60 << 20, kOther = 50 << 20;
+  for (int round = 0; round < 100; ++round) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    QueryBudget budget(ledger, uint64_t{1} << 30), other(ledger, uint64_t{1} << 30);
+    const auto state = budget.state();
+    state->Reserve(kBefore);
+    ++state->announcements;
+    state->remaining += kBefore;
+    std::thread claims([&] {
+      state->Reserve(kClaimed);
+      other.state()->Reserve(kOther);
+    });
+    while (state->Used() != kClaimed) std::this_thread::yield();
+    for (int i = 0; i < round; ++i) std::this_thread::yield();
+    // It has looked at what is in use before the claim.
+    ledger->working_announced -= state->announced;
+    state->announced = 0;
+    ++state->announcements;
+    claims.join();
+    CHECK(state->announced >= kClaimed && ledger->working_announced >= kClaimed + kOther);
+    state->ReleaseWorking(kClaimed);
+    other.state()->ReleaseWorking(kOther);
+    CHECK(ledger->stats().peak_working_bytes >= kClaimed + kOther);
+  }
+}
+
+// With one query, the peak is exact, although the ledger hears only of large changes.
+void PeakOfOneQueryIsExact() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  {
+    auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 30);
+    std::vector<MutableBuffer> buffers;
+    for (int i = 0; i < 100; ++i) buffers.push_back(MutableBuffer::Allocate(budget, 300'001));
+    buffers.erase(buffers.begin(), buffers.begin() + 90);
+    for (int i = 0; i < 50; ++i) buffers.push_back(MutableBuffer::Allocate(budget, 7));
+    CHECK(ledger->stats().working_live_bytes == 10 * 300'001 + 50 * 7);
+    CHECK(ledger->stats().peak_working_bytes == 100 * 300'001);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0 && ledger->stats().peak_working_bytes == 100 * 300'001);
+}
+
+// What claims and releases return decides how many pages are kept. It stays exact while the grant becomes smaller.
+void ClaimsAndReleasesSeeAGrantThatShrinks() {
+  constexpr uint64_t kKept = 5000, kSmall = 300, kLess = 1 << 20;
+  constexpr int kTimes = 100000;
+  auto ledger = std::make_shared<MemoryLedger>();
+  QueryBudget budget(ledger, (kTimes + 1) * kLess);
+  const auto state = budget.state();
+  CHECK(state->Reserve(kKept));
+  std::atomic<bool> stop{false};
+  int wrong = 0;
+  std::thread worker([&] {
+    do {
+      if (state->Reserve(kSmall) != kKept + kSmall) ++wrong;
+      if (state->ReleaseWorking(kSmall) != kKept) ++wrong;
+    } while (!stop.load(std::memory_order_relaxed));
+  });
+  for (int i = 0; i < kTimes; ++i) budget.RestrictRemaining(state->Available() - kLess / 2);
+  stop = true;
+  worker.join();
+  state->ReleaseWorking(kKept);
+  CHECK(wrong == 0);
+}
+
+#ifndef _WIN32
+// Threads change the numbers all the time, so one of them is often in the middle of it when the process forks. The child has
+// none of these threads. It must not wait for them when it lets go of its memory.
+void AForkedChildLetsGoOfItsMemory() {
+  constexpr uint64_t kLarge = 8 << 20;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 * kLarge + 1000);
+  const auto state = budget->state();
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> busy;
+  for (int i = 0; i < 6; ++i) busy.emplace_back([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (state->Reserve(kLarge, true)) state->ReleaseWorking(kLarge);
+    }
+  });
+  bool ended = true;
+  for (int i = 0; i < 300 && ended; ++i) {
+    state->Reserve(1000);
+    const auto child = fork();
+    if (child == 0) {
+      alarm(10);
+      state->ReleaseWorking(1000);
+      budget->Close();
+      budget.reset();
+      _exit(0);
+    }
+    state->ReleaseWorking(1000);
+    int status = 0;
+    ended = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }
+  stop = true;
+  for (auto& thread : busy) thread.join();
+  CHECK(ended);
+}
+#endif
 
 void AvailableNeverExposesWrappedOverdraw() {
   constexpr uint64_t limit = 4096, chunk = 512;
@@ -168,10 +364,10 @@ void AvailableNeverExposesWrappedOverdraw() {
   std::atomic<int> overflowed{0}, oversized{0};
   std::vector<std::thread> workers;
   for (int i = 0; i < 6; ++i) workers.emplace_back([&, i] {
-    while (!stop.load(std::memory_order_relaxed)) {
+    do {  // At least once, also if the readers are done before this thread gets a core.
       if (state->Reserve(limit + 1024 + i, true)) overflowed.fetch_add(1);
       oversized.fetch_add(1, std::memory_order_relaxed);
-    }
+    } while (!stop.load(std::memory_order_relaxed));
   });
   for (int i = 0; i < 2; ++i) workers.emplace_back([&] {
     while (!stop.load(std::memory_order_relaxed)) {
@@ -901,6 +1097,14 @@ int main() {
     ContextsShareOneResource();
     ExportWhileOtherThreadsFree();
     ClaimsThatFitSucceedBesideClaimsThatDoNot();
+  ManyThreadsNearTheLimit();
+  AnnouncementsKeepUpWithClaims();
+  AClaimIsAnnouncedWhenItReturns();
+  PeakOfOneQueryIsExact();
+  ClaimsAndReleasesSeeAGrantThatShrinks();
+#ifndef _WIN32
+  AForkedChildLetsGoOfItsMemory();
+#endif
     AvailableNeverExposesWrappedOverdraw();
     CloseDuringAllocation();
     return 0;

@@ -54,7 +54,7 @@ class FilteredCollect {
     if (masked_ && each > kRowsPerInvocation) {
       const auto& state = *budget_->state();
       std::lock_guard lock(state.ledger->mutex);
-      const auto available = state.used < state.limit ? state.limit - state.used : 0;
+      const auto available = state.Used() < state.limit ? state.limit - state.Used() : 0;
       WorkingBound chunks(available);
       chunks.Add(input_.table().num_rows() / kOutputRows);
       chunks.Add(contexts);

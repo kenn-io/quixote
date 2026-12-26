@@ -775,6 +775,37 @@ void MoreRowsThanMemory() {
   CHECK(rows == 1000000);
   CHECK(f.runtime->stats().held_bytes == 0);
 }
+
+// What a writer keeps counts as held by the application. It does not stop the statement, but another query needs room.
+void BatchesThatAWriterKeeps() {
+  constexpr int64_t kRows = 1'000'000, kBytes = 2 * 8 * kRows;
+  Fixture f(8 << 20);
+  class Keeps : public TableWriter {
+   public:
+    void Insert(const Batch& rows) override { kept.push_back(rows); }
+    void Finish() override {}
+    void Abandon() noexcept override {}
+    std::vector<Batch> kept;
+  };
+  const auto writer = std::make_shared<Keeps>();
+  f.store->instead = writer;
+  std::optional<ErrorCode> refused;
+  f.store->on_call = [&](const std::string& call, const CancelToken&) {
+    if (call != "commit") return;
+    try { f.session.Execute("SELECT 1"); }
+    catch (const EngineError& error) { refused = error.code(); }
+  };
+  CHECK(f.Run("INSERT INTO store.s.t SELECT i, i + 1 FROM generate_series(1, " + std::to_string(kRows) + ") AS g(i)") == kRows);
+  const auto stats = f.runtime->stats();
+  CHECK(stats.held_bytes >= kBytes && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+  CHECK(refused == ErrorCode::ResourceLimit);
+  // Half of them give their memory back, and then all.
+  writer->kept.erase(writer->kept.begin() + writer->kept.size() / 2, writer->kept.end());
+  CHECK(f.runtime->stats().held_bytes < stats.held_bytes);
+  writer->kept.clear();
+  CHECK(f.runtime->stats().held_bytes == 0);
+  CHECK(f.session.Execute("SELECT 1").table->num_rows() == 1);
+}
 }  // namespace
 
 int main() {
@@ -795,6 +826,7 @@ int main() {
       {"unregistered", TheCatalogStaysUntilTheEnd},
       {"failed allocations", WithoutMemory},
       {"more rows than memory", MoreRowsThanMemory},
+      {"kept batches", BatchesThatAWriterKeeps},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

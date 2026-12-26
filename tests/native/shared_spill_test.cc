@@ -291,7 +291,7 @@ void ALargeBatchDoesNotWait() {
     add(large);
     stops = !counted && full;
     while (rows->Count() && store(state, index) == InvokeResult::Ready) {}
-    taken = !rows->Count() && budget->state()->used >= bytes;
+    taken = !rows->Count() && budget->state()->Used() >= bytes;
     return InvokeResult::Finished;
   }, {}, {}, 1);
   query->Wait();
