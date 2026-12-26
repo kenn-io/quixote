@@ -6,6 +6,7 @@
 #include "batches_source.h"
 #include "utf8.h"
 #include "give_way.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
 #include "quixote/error.h"
@@ -4954,149 +4955,149 @@ int main(int argc, char** argv) {
     // Registered separately so the sanitizer run keeps each test within its timeout.
     if (argc > 1 && std::string_view(argv[1]) == "distinct-failures") {
       const auto path = MakeTestDirectory("quixote-distinct-failures");
-      DistinctFailureAndCancellation(path);
-      ScalarAggregatesKeepTheirStorageWhenDistinctSetsSpill(path);
-      DistinctSpillWithMostlyUniqueGroups(path);
-      DistinctSetsReadBackBesideManyAggregates(path);
+      RUN(DistinctFailureAndCancellation(path));
+      RUN(ScalarAggregatesKeepTheirStorageWhenDistinctSetsSpill(path));
+      RUN(DistinctSpillWithMostlyUniqueGroups(path));
+      RUN(DistinctSetsReadBackBesideManyAggregates(path));
       std::filesystem::remove_all(path);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "distinct-sets") {
-      NativePartitionedCountDistinct();
-      DistinctFinalTaskClaimAndResume();
+      RUN(NativePartitionedCountDistinct());
+      RUN(DistinctFinalTaskClaimAndResume());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "distinct-counts") {
-      DistinctCountsOfSkewedKeys();
+      RUN(DistinctCountsOfSkewedKeys());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "distinct-sums") {
-      DistinctSumsAndAveragesSplitAndSpilled();
+      RUN(DistinctSumsAndAveragesSplitAndSpilled());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "decimal") {
       const auto path = MakeTestDirectory("quixote-grouping");
-      Decimal128GroupingKeysAndAggregates(path);
+      RUN(Decimal128GroupingKeysAndAggregates(path));
       std::filesystem::remove_all(path);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
-      PartitionsCollectRowsForAPass();
-      PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
-      RowsDoNotWaitForALateSample();
-      RowsOfNewGroupsWaitInAnyOrder();
+      RUN(PartitionsCollectRowsForAPass());
+      RUN(PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext());
+      RUN(RowsDoNotWaitForALateSample());
+      RUN(RowsOfNewGroupsWaitInAnyOrder());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      GrowthBytesCoverTheNextBatch();
+      RUN(GrowthBytesCoverTheNextBatch());
 #endif
-      RepeatedKeysShareAStagedRow();
+      RUN(RepeatedKeysShareAStagedRow());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      PartitionCountsItsTuplesInSteps();
+      RUN(PartitionCountsItsTuplesInSteps());
 #endif
-      StagedRowsCompareWholeKeys();
-      RowsWithTwoValidityBytesAreNotMerged();
-      StagedRowsSplitBeforeTheyOverflow();
-      StagedSumsAreExact();
-      RepeatedTextKeysShareAStagedRow();
-      RowsJoinIfTheStagedTextsStay();
-      RowsLookAgainAfterACallWithoutJoins();
-      MixedNumericPartials();
-      WorkerHalfHandedOverSpillsTheRest();
-      HandoverStepsAreBoundedByBytes();
-      PartialsThatWaitMergeIntoTheirPartitions();
-      DirectTextKeyHandoverMergesNullAndExtendedAggregates();
+      RUN(StagedRowsCompareWholeKeys());
+      RUN(RowsWithTwoValidityBytesAreNotMerged());
+      RUN(StagedRowsSplitBeforeTheyOverflow());
+      RUN(StagedSumsAreExact());
+      RUN(RepeatedTextKeysShareAStagedRow());
+      RUN(RowsJoinIfTheStagedTextsStay());
+      RUN(RowsLookAgainAfterACallWithoutJoins());
+      RUN(MixedNumericPartials());
+      RUN(WorkerHalfHandedOverSpillsTheRest());
+      RUN(HandoverStepsAreBoundedByBytes());
+      RUN(PartialsThatWaitMergeIntoTheirPartitions());
+      RUN(DirectTextKeyHandoverMergesNullAndExtendedAggregates());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {
-      PartitionLeftHalfGroupedIsNotUsedAgain();
-      PartitionedGroupingReportsTheMemoryLimit();
+      RUN(PartitionLeftHalfGroupedIsNotUsedAgain());
+      RUN(PartitionedGroupingReportsTheMemoryLimit());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-keys") {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      PartitionedNullableKeysAcrossActivation();
-      DistinctAggregatesStayOffThePartitions();
-      PartitionedGroupsThatShareLongStrings();
+      RUN(PartitionedNullableKeysAcrossActivation());
+      RUN(DistinctAggregatesStayOffThePartitions());
+      RUN(PartitionedGroupsThatShareLongStrings());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]).starts_with("partition-top")) {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling(std::string_view(argv[1]) == "partition-top-skewed");
+      if (kPartitionedGrouping) RUN(GroupingThatKeepsFewGroupsFitsWithoutSpilling(std::string_view(argv[1]) == "partition-top-skewed"));
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      PartitionedFilteredAndComputedInputs();
+      RUN(PartitionedFilteredAndComputedInputs());
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
-      PartitionedBitAggregates();
-      PartitionedStoredRows();
-      PartitionedKeptNumbers();
-      PartitionedRowsOfOnePlaceInTheOrder();
-      PartitionedDecimalsBeyond64Bits();
-      PartitionedTextKeysAcrossHandover();
-      PartitionedTextExtremesOfRepeatedKeys();
-      TextPartitionReleasesStorage();
-      PartitionedSingleTextKeyHandoverAndSpill();
+      RUN(PartitionedBitAggregates());
+      RUN(PartitionedStoredRows());
+      RUN(PartitionedKeptNumbers());
+      RUN(PartitionedRowsOfOnePlaceInTheOrder());
+      RUN(PartitionedDecimalsBeyond64Bits());
+      RUN(PartitionedTextKeysAcrossHandover());
+      RUN(PartitionedTextExtremesOfRepeatedKeys());
+      RUN(TextPartitionReleasesStorage());
+      RUN(PartitionedSingleTextKeyHandoverAndSpill());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      PartitionedHotKeyCache();
-      PartitionedWideDecimalAndFloatKeys();
+      RUN(PartitionedHotKeyCache());
+      RUN(PartitionedWideDecimalAndFloatKeys());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill") {
-      PartitionedGroupsHandedToSpill(false);
+      RUN(PartitionedGroupsHandedToSpill(false));
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill-serial") {
-      PartitionedGroupsHandedToSpill(true);
+      RUN(PartitionedGroupsHandedToSpill(true));
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
-      MergeAcrossManyContexts();
-      SpillAtGroupMerge();
+      RUN(MergeAcrossManyContexts());
+      RUN(SpillAtGroupMerge());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      SmallBatchesAtGroupMerge();
-      LateKeysShareTheMemory();
+      RUN(SmallBatchesAtGroupMerge());
+      RUN(LateKeysShareTheMemory());
 #endif
-      DistinctPrefixStreamClosedEarly();
-      MergeInputsFreedBeforeOutput();
+      RUN(DistinctPrefixStreamClosedEarly());
+      RUN(MergeInputsFreedBeforeOutput());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      AppendedGroupsMergeToOnePerKey();
+      RUN(AppendedGroupsMergeToOnePerKey());
 #endif
       return 0;
     }
-    SpilledCountsAndCancellation();
-    NarrowDecimalBoundaries();
-    DecimalGroupPartials<int32_t>();
-    DecimalGroupPartials<int64_t>();
-    NullableTuplesAndExpressions(); GroupTopKTiesAcrossSteps(); NullEmptyOverflowAndBinding();
-    GroupJoinedLabelsAndDecimalPartials();
-    FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
+    RUN(SpilledCountsAndCancellation());
+    RUN(NarrowDecimalBoundaries());
+    RUN(DecimalGroupPartials<int32_t>());
+    RUN(DecimalGroupPartials<int64_t>());
+    RUN(NullableTuplesAndExpressions()); RUN(GroupTopKTiesAcrossSteps()); RUN(NullEmptyOverflowAndBinding());
+    RUN(GroupJoinedLabelsAndDecimalPartials());
+    RUN(FilteredMinibatchTail()); RUN(SingleKeyGroupingFitsSmallBudget());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    DenseCountsUnderBudget();
-    CountsStayWithoutMemoryForATable();
-    DenseCountPartials();
-    DenseCountsAfterASmallBatch();
-    DenseCountsNeedEnoughGroups();
-    DenseCountsNeverTakeANullKey();
-    DenseCountsNeverTakeALargeCount();
-    DenseCountsTakeAHashTable();
-    DenseCountsListTheRowsOfAHashTable();
-    DenseDistinctAcrossWideBatches();
-    DenseBatchesFollowTheKeys();
-    LargeIntegerGroupsWithNulls();
+    RUN(DenseCountsUnderBudget());
+    RUN(CountsStayWithoutMemoryForATable());
+    RUN(DenseCountPartials());
+    RUN(DenseCountsAfterASmallBatch());
+    RUN(DenseCountsNeedEnoughGroups());
+    RUN(DenseCountsNeverTakeANullKey());
+    RUN(DenseCountsNeverTakeALargeCount());
+    RUN(DenseCountsTakeAHashTable());
+    RUN(DenseCountsListTheRowsOfAHashTable());
+    RUN(DenseDistinctAcrossWideBatches());
+    RUN(DenseBatchesFollowTheKeys());
+    RUN(LargeIntegerGroupsWithNulls());
 #endif
-    GrowthStreamingAndBudget(); FailureAndCancellation();
-    DistinctCountBesideSumFitsTightMemoryInOneRun();
-    AnyValueStringsAreShared();
-    StringPoolKeepsStringsInPlace();
-    StringPoolWidensIdsAcrossTagBoundary();
-    HashTextUsesEveryByte();
-    HashTextSpreadsSimilarTexts();
-    MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
-    for (const size_t contexts : {1, 4}) SaysWhatItsGroupsHold(contexts);
-    IdleMergeContextSleeps();
-    FinalGroupWakeCanFailTheQuery();
+    RUN(GrowthStreamingAndBudget()); RUN(FailureAndCancellation());
+    RUN(DistinctCountBesideSumFitsTightMemoryInOneRun());
+    RUN(AnyValueStringsAreShared());
+    RUN(StringPoolKeepsStringsInPlace());
+    RUN(StringPoolWidensIdsAcrossTagBoundary());
+    RUN(HashTextUsesEveryByte());
+    RUN(HashTextSpreadsSimilarTexts());
+    RUN(MergeYieldsAndCancels(false)); RUN(MergeYieldsAndCancels(true));
+    for (const size_t contexts : {1, 4}) RUN(SaysWhatItsGroupsHold(contexts));
+    RUN(IdleMergeContextSleeps());
+    RUN(FinalGroupWakeCanFailTheQuery());
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

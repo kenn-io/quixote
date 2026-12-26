@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "array_fixture.h"
 #include "kernels_ext.h"
@@ -3477,31 +3478,31 @@ void LiteralRowsFillBatches() {
 }  // namespace
 
 int main() {
-  Utf8ResultColumnFitsInt32Offsets();
-  LiteralRowsFillBatches();
-  IntervalsAndDateDiffSqlTests();
-  DeclaredPrimaryKeyTests();
-  TemporalCastAndComparisonTests();
-  CurrentDateAndTimestampTests();
-  ExtractAndDateTruncTests();
-  ParserAndDepthTests();
-  GroupingLimitTests();
-  ExpressionsAndTypedNullTests();
-  MapLiteralTests();
-  DecorrelationEdgeCaseTests();
-  JoinsPushdownAndCteTests();
-  SeriesTests();
-  SharedCatalogAndDdlTests();
-  CatalogConsistencyTests();
-  FailedRegistrationTests();
-  ReviewRegressionTests();
-  ConstantFoldingAndDecimalLiteralTests();
-  TopKUnselectedSortKeyTests();
-  EstimatesAskForTheColumnsTheyUseTests();
-  JoinOrderingAndBuildFlipTests();
-  CorrelatedAggregateDemandTests();
+  RUN(Utf8ResultColumnFitsInt32Offsets());
+  RUN(LiteralRowsFillBatches());
+  RUN(IntervalsAndDateDiffSqlTests());
+  RUN(DeclaredPrimaryKeyTests());
+  RUN(TemporalCastAndComparisonTests());
+  RUN(CurrentDateAndTimestampTests());
+  RUN(ExtractAndDateTruncTests());
+  RUN(ParserAndDepthTests());
+  RUN(GroupingLimitTests());
+  RUN(ExpressionsAndTypedNullTests());
+  RUN(MapLiteralTests());
+  RUN(DecorrelationEdgeCaseTests());
+  RUN(JoinsPushdownAndCteTests());
+  RUN(SeriesTests());
+  RUN(SharedCatalogAndDdlTests());
+  RUN(CatalogConsistencyTests());
+  RUN(FailedRegistrationTests());
+  RUN(ReviewRegressionTests());
+  RUN(ConstantFoldingAndDecimalLiteralTests());
+  RUN(TopKUnselectedSortKeyTests());
+  RUN(EstimatesAskForTheColumnsTheyUseTests());
+  RUN(JoinOrderingAndBuildFlipTests());
+  RUN(CorrelatedAggregateDemandTests());
 #ifdef QUIXOTE_TEST_PARQUET
-  ParquetSqlTests();
+  RUN(ParquetSqlTests());
 #endif
   std::cout << "sql_test passed\n";
   return 0;

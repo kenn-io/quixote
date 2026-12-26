@@ -5,6 +5,7 @@
 #include "vortex/file_sink.h"
 #include "vortex/source.h"
 #include "quixote/vortex.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
 #include <fstream>
@@ -332,16 +333,16 @@ int main(int argc, char** argv) {
   const std::filesystem::path fixtures = argv[1];
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   Session session(runtime, 128 << 20);
-  RoundTripAllTypes(session);
-  LargeTypesBecomeOrdinary(session);
-  RangeReadsExactRows(session);
-  ColumnSubsetAndZeroColumns(session);
-  ImportNormalizesDictionaryAndViews(session);
-  ArrowDictionaryFilters();
-  SearchViewReferences();
-  SearchViewsIgnoringCase();
-  CorruptFileFailsCleanly(session);
-  ReadsUpstreamFixture(fixtures);
-  UnsupportedDtypeNamesColumn(session, fixtures);
+  RUN(RoundTripAllTypes(session));
+  RUN(LargeTypesBecomeOrdinary(session));
+  RUN(RangeReadsExactRows(session));
+  RUN(ColumnSubsetAndZeroColumns(session));
+  RUN(ImportNormalizesDictionaryAndViews(session));
+  RUN(ArrowDictionaryFilters());
+  RUN(SearchViewReferences());
+  RUN(SearchViewsIgnoringCase());
+  RUN(CorruptFileFailsCleanly(session));
+  RUN(ReadsUpstreamFixture(fixtures));
+  RUN(UnsupportedDtypeNamesColumn(session, fixtures));
   std::cout << "vortex wrapper tests passed\n";
 }

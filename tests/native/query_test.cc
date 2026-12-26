@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "run_test.h"
 #include "runtime_factory.h"
 #include <algorithm>
 #include <atomic>
@@ -1609,18 +1610,31 @@ void LongTextsTakeThreadsForFewRows() {
 }
 
 void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
+  // Gives the rows back once a read of the stream waits.
+  struct OnceRead final : FunctionEvaluator {
+    explicit OnceRead(std::shared_ptr<WaitingSource> source) : source(std::move(source)) {}
+    Batch Evaluate(const Batch& rows) override { source->entered.wait(); return rows; }
+    void RequestCancel() noexcept override {}
+    const std::shared_ptr<WaitingSource> source;
+  };
   SharedStream s(workers);
-  int entered = 0;
-  // Often the limit is met before a worker gets to the stream, so this goes on until one was there. A single
-  // worker may never be.
-  for (int run = 0; run < 40 || (workers > 1 && entered == 0); ++run) {
+  // A single worker cannot hold the rows and open the stream.
+  for (int run = 0; run < (workers > 1 ? 80 : 40); ++run) {
     auto source = std::make_shared<WaitingSource>(s.batch);
+    // In the first half, the limit can be met before anyone reads the stream. With few cores it nearly always is.
+    const bool once_read = run >= 40;
     // The stream itself, or a second part that is shared as well and reads it: which row it keeps is open.
     const auto stream = s.session.FromSource(source);
     const auto part = run % 8 < 4 ? stream : stream.GroupBy({Col("x")}, {Col("x").AnyValue().Alias("y")}).Select({Col("x")});
-    const auto limited = s.FirstRowsThen(part).Limit(2);
-    // The limit ends the query, or only a part of it.
-    const auto query = run % 4 < 2 ? limited : limited.Select({CountRows().Alias("x")});
+    auto rows = s.FirstRowsThen(part);
+    if (once_read) {
+      s.session.RegisterQuery("rows", rows);
+      s.session.RegisterFunction("once_read", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<OnceRead>(source); }});
+      rows = s.session.Sql("SELECT once_read(x) AS x FROM rows");
+    }
+    const auto limited = rows.Limit(2);
+    // The limit ends the query, or only a part of it. The sum needs the column, so the function above is called.
+    const auto query = run % 4 < 2 ? limited : limited.Select({Col("x").Sum().Alias("x")});
     std::vector<Cell> values;
     if (run % 2) {
       values = Values(query.Collect());
@@ -1628,11 +1642,9 @@ void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
       auto result = query.Stream();
       values = Drain(result);
     }
-    CHECK(values == (run % 4 < 2 ? std::vector<Cell>{2, 3} : std::vector<Cell>{2}));
-    if (source->entered.try_wait()) {
-      ++entered;
-      CHECK(source->cancels > 0);
-    }
+    CHECK(values == (run % 4 < 2 ? std::vector<Cell>{2, 3} : std::vector<Cell>{5}));
+    if (once_read || source->entered.try_wait()) CHECK(source->cancels > 0);
+    s.session.UnregisterFunction("once_read");
   }
   s.CheckIdle();
 }
@@ -3822,38 +3834,38 @@ void BuiltTextKeepsStringsUntilCleared() {
 
 int main() {
   try {
-    ChoicesInBlocks();
-    BuiltTextKeepsStringsUntilCleared();
-    TraceIdIgnoresHostLocale();
-    FusedIntegerProfile();
-    MaskedProjectionProfile();
-    ProfileStorageLifetime();
-    BoundedProfileSpans();
-    ProfileSnapshotUnderPressure();
-    QueryProfiling();
-    SetOperations();
-    SetCountGroupOffsetLimits();
-    SetOperationOffsetLimits();
-    SetOperationSpill();
-    NonfiniteStatisticalPartials();
-    RemappedColumnsKeepSharedParts();
-    CancelEndsALongExpression();
-  CancelEndsTheSplitOfAText();
-    ConditionalStringScratchAcrossBatches();
-    ConditionalProjection();
-    DateAndStringExpressions();
-    DatesAtTheEndsOfTheirTypes();
-    StringSearchParity();
-    CompletedCollectionDoesNotNeedAnotherWorker();
-    FiniteScalarReductionFitsWideBudget();
-    FiniteScalarPublishesInDataInvocation();
-    CancelledInitializationDoesNotStartADataBatch();
-    BoundedMemoryWorkBeforeFault(false, false);
-    BoundedMemoryWorkBeforeFault(true, false);
-    BoundedMemoryWorkBeforeFault(true, true);
-    TypedBitmapBoundaries();
-    TypedProjectionBudgetAndCheckedNulls();
-    LiteralQueries();
+    RUN(ChoicesInBlocks());
+    RUN(BuiltTextKeepsStringsUntilCleared());
+    RUN(TraceIdIgnoresHostLocale());
+    RUN(FusedIntegerProfile());
+    RUN(MaskedProjectionProfile());
+    RUN(ProfileStorageLifetime());
+    RUN(BoundedProfileSpans());
+    RUN(ProfileSnapshotUnderPressure());
+    RUN(QueryProfiling());
+    RUN(SetOperations());
+    RUN(SetCountGroupOffsetLimits());
+    RUN(SetOperationOffsetLimits());
+    RUN(SetOperationSpill());
+    RUN(NonfiniteStatisticalPartials());
+    RUN(RemappedColumnsKeepSharedParts());
+    RUN(CancelEndsALongExpression());
+  RUN(CancelEndsTheSplitOfAText());
+    RUN(ConditionalStringScratchAcrossBatches());
+    RUN(ConditionalProjection());
+    RUN(DateAndStringExpressions());
+    RUN(DatesAtTheEndsOfTheirTypes());
+    RUN(StringSearchParity());
+    RUN(CompletedCollectionDoesNotNeedAnotherWorker());
+    RUN(FiniteScalarReductionFitsWideBudget());
+    RUN(FiniteScalarPublishesInDataInvocation());
+    RUN(CancelledInitializationDoesNotStartADataBatch());
+    RUN(BoundedMemoryWorkBeforeFault(false, false));
+    RUN(BoundedMemoryWorkBeforeFault(true, false));
+    RUN(BoundedMemoryWorkBeforeFault(true, true));
+    RUN(TypedBitmapBoundaries());
+    RUN(TypedProjectionBudgetAndCheckedNulls());
+    RUN(LiteralQueries());
     {
       auto runtime = MakeTestRuntime({1, 1, 4 << 20});
       Session session(runtime, 1 << 20);
@@ -3963,73 +3975,73 @@ int main() {
       expect_type_err(Lit(int64_t{1}).Ascii());
       expect_type_err(Lit(int64_t{1}).Translate(LitUtf8("a"), LitUtf8("b")));
     }
-    FixedWidthIntegers();
-    FloatToDecimalSizes();
-    DecimalFloat32Limits();
-    DecimalFloat64Limits();
-    DecimalQueries();
-    MathKernelTests();
-    MathFunctionAndBitTests();
-    GreatestLeastTests();
-    DateFunctionTests();
-    TryCastTests();
-    CastsBetweenTextAndBytes();
-    CastsOfNestedValues();
-    ListsOfValues();
-  ComputedListsAreColumns();
-  ComputedStructsAreColumns();
-    LengthsOfAForeignListColumn();
-    SubtractionAndInequality();
-    BooleanLogicAndCheckedErrors();
-    AggregateStages();
-    QuantilesOfGroups();
-    KeptRowsAndPairStatistics();
-    MergedPairTotalsKeepLargeNumbers();
-    CancelledAggregateStops();
-    StringFlushWriters();
-    ParallelSpillPublishRetryPreservesSource();
-    SpillOutputWaitsForMemory(true, false);
-    SpillOutputWaitsForMemory(true, true);
-    SpillOutputWaitsForMemory(false, true);
-    OrderedLimits();
-    LimitDrainsAcceptedSourceIO(0);
-    LimitDrainsAcceptedSourceIO(1);
-    StagedSourceOwnershipAndCancellation();
-    Dates();
-    IntervalsAndDateDiff();
-    Multiplication();
-    NullsOverflowAndBoundaries();
-    NestedBatchExpressions();
-    RequiredFilterProjection();
-    IntegerSelectionMasks();
-    NullableSelectionTails();
-    SelectionAcrossBatches();
-    SelectionGrowthBudget();
-    ExpressionScratchBudget();
-    JoinsAndUnionsInTestsRunOnAllThreads();
-    QueriesOverFewRowsTakeFewThreads();
-    LongTextsTakeThreadsForFewRows();
-    UnionSourceLifetime();
-    SelfJoinOfAStreamUnderAUnion();
-    for (const std::size_t workers : {1, 2, 4}) RowsArriveWhileASharedPartReads(workers);
+    RUN(FixedWidthIntegers());
+    RUN(FloatToDecimalSizes());
+    RUN(DecimalFloat32Limits());
+    RUN(DecimalFloat64Limits());
+    RUN(DecimalQueries());
+    RUN(MathKernelTests());
+    RUN(MathFunctionAndBitTests());
+    RUN(GreatestLeastTests());
+    RUN(DateFunctionTests());
+    RUN(TryCastTests());
+    RUN(CastsBetweenTextAndBytes());
+    RUN(CastsOfNestedValues());
+    RUN(ListsOfValues());
+  RUN(ComputedListsAreColumns());
+  RUN(ComputedStructsAreColumns());
+    RUN(LengthsOfAForeignListColumn());
+    RUN(SubtractionAndInequality());
+    RUN(BooleanLogicAndCheckedErrors());
+    RUN(AggregateStages());
+    RUN(QuantilesOfGroups());
+    RUN(KeptRowsAndPairStatistics());
+    RUN(MergedPairTotalsKeepLargeNumbers());
+    RUN(CancelledAggregateStops());
+    RUN(StringFlushWriters());
+    RUN(ParallelSpillPublishRetryPreservesSource());
+    RUN(SpillOutputWaitsForMemory(true, false));
+    RUN(SpillOutputWaitsForMemory(true, true));
+    RUN(SpillOutputWaitsForMemory(false, true));
+    RUN(OrderedLimits());
+    RUN(LimitDrainsAcceptedSourceIO(0));
+    RUN(LimitDrainsAcceptedSourceIO(1));
+    RUN(StagedSourceOwnershipAndCancellation());
+    RUN(Dates());
+    RUN(IntervalsAndDateDiff());
+    RUN(Multiplication());
+    RUN(NullsOverflowAndBoundaries());
+    RUN(NestedBatchExpressions());
+    RUN(RequiredFilterProjection());
+    RUN(IntegerSelectionMasks());
+    RUN(NullableSelectionTails());
+    RUN(SelectionAcrossBatches());
+    RUN(SelectionGrowthBudget());
+    RUN(ExpressionScratchBudget());
+    RUN(JoinsAndUnionsInTestsRunOnAllThreads());
+    RUN(QueriesOverFewRowsTakeFewThreads());
+    RUN(LongTextsTakeThreadsForFewRows());
+    RUN(UnionSourceLifetime());
+    RUN(SelfJoinOfAStreamUnderAUnion());
+    for (const std::size_t workers : {1, 2, 4}) RUN(RowsArriveWhileASharedPartReads(workers));
     for (const std::size_t workers : {1, 4}) {
-      LimitEndsTheReadsOfASharedPart(workers);
-      LimitLeavesWhatOthersRead(workers);
-      LimitCancelAndErrorAtOnce(workers);
+      RUN(LimitEndsTheReadsOfASharedPart(workers));
+      RUN(LimitLeavesWhatOthersRead(workers));
+      RUN(LimitCancelAndErrorAtOnce(workers));
     }
     for (bool nested : {false, true})
       for (bool async_tail : {false, true})
-        for (bool cancel : {false, true}) UnionDrainsBranchBeforeOpeningSuccessor(async_tail, cancel, nested);
-    UnionRejectsPreviouslyExecutedSource();
-    SchemaInspectionDoesNotConsumeSource();
-    SourcesBackpressureAndFailure();
-    FailedCollectionIsConsumed();
-    CollectBudgetAndRetainedStream();
-    RetainedSourceOwner();
-    BindingErrors();
-    SourceAdmissionRetryAndCompetingExecution();
-    TypedNullBetweenInExprsSingleRowAndAssert();
-    BetweenRangeSelectionTests();
+        for (bool cancel : {false, true}) RUN(UnionDrainsBranchBeforeOpeningSuccessor(async_tail, cancel, nested));
+    RUN(UnionRejectsPreviouslyExecutedSource());
+    RUN(SchemaInspectionDoesNotConsumeSource());
+    RUN(SourcesBackpressureAndFailure());
+    RUN(FailedCollectionIsConsumed());
+    RUN(CollectBudgetAndRetainedStream());
+    RUN(RetainedSourceOwner());
+    RUN(BindingErrors());
+    RUN(SourceAdmissionRetryAndCompetingExecution());
+    RUN(TypedNullBetweenInExprsSingleRowAndAssert());
+    RUN(BetweenRangeSelectionTests());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

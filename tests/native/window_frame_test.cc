@@ -3,6 +3,7 @@
 #include "batches_source.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "sort.h"
 #include "test_platform.h"
@@ -953,20 +954,20 @@ void CancelledFrameStops() {
 }
 
 int main() {
-  CancelledFrameStops();
-  FramesFromCpp();
-  DecayedMeansFromCpp();
-  DecayedMeansAcrossRanges();
-  FramesAcrossPartitionRanges();
-  FramesAcrossRowRanges();
-  RunningTotalsAcrossRowRanges();
-  FirstAndLastValuesAcrossRowRanges();
-  PartitionsAcrossRowRanges();
-  for (const int64_t offset : {1, 50}) for (const bool lead : {false, true}) WideRowsInShortMemory(offset, lead);
-  TotalsOfAllRowsAcrossRowRanges();
-  TotalsOfAllRowsBehindASpillingSort();
-  TotalsOnlyForWindowsThatReadThem();
-  TextAcrossRanges();
-  RowRangesKeepFloatingPointBits();
-  DistinctFrameExceedsBudget();
+  RUN(CancelledFrameStops());
+  RUN(FramesFromCpp());
+  RUN(DecayedMeansFromCpp());
+  RUN(DecayedMeansAcrossRanges());
+  RUN(FramesAcrossPartitionRanges());
+  RUN(FramesAcrossRowRanges());
+  RUN(RunningTotalsAcrossRowRanges());
+  RUN(FirstAndLastValuesAcrossRowRanges());
+  RUN(PartitionsAcrossRowRanges());
+  for (const int64_t offset : {1, 50}) for (const bool lead : {false, true}) RUN(WideRowsInShortMemory(offset, lead));
+  RUN(TotalsOfAllRowsAcrossRowRanges());
+  RUN(TotalsOfAllRowsBehindASpillingSort());
+  RUN(TotalsOnlyForWindowsThatReadThem());
+  RUN(TextAcrossRanges());
+  RUN(RowRangesKeepFloatingPointBits());
+  RUN(DistinctFrameExceedsBudget());
 }

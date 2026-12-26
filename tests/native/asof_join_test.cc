@@ -5,6 +5,7 @@
 #include "batches_source.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "timeseries/series_probe.h"
 
@@ -280,15 +281,15 @@ void Rejects() {
 }  // namespace
 
 int main() {
-  PicksOneRow();
-  NullsMatchNothing();
-  ExtremeTimes();
-  NoKeysAndEmptyInputs();
-  AgreesWithAllPairs();
-  PrunedColumnsAndLimit();
-  SourcesHearNoRange();
-  ReaderStopsEarly();
-  ErrorWhileCollecting();
-  MemoryLimit();
-  Rejects();
+  RUN(PicksOneRow());
+  RUN(NullsMatchNothing());
+  RUN(ExtremeTimes());
+  RUN(NoKeysAndEmptyInputs());
+  RUN(AgreesWithAllPairs());
+  RUN(PrunedColumnsAndLimit());
+  RUN(SourcesHearNoRange());
+  RUN(ReaderStopsEarly());
+  RUN(ErrorWhileCollecting());
+  RUN(MemoryLimit());
+  RUN(Rejects());
 }

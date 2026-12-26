@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 #include "check.h"
+#include "run_test.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
@@ -914,19 +915,19 @@ void ZeroSizePageDoesNotReuseDictionaryIndices() {
 }
 
 int main() {
-  SharedTypesCannotGrowASchemaWithoutLimit();
-  BooleanPages();
-  BlockCodecs();
-  EncodedBlocks();
-  SnappyTagsAtOnceAndOneByOne();
-  Lz4SequencesAtOnceAndOneByOne();
-  NamesInAnArrowSchemaAreLimited();
-  GzipPages();
-  AttachOffsetsAfterReadingAPage();
-  PageReuseChecksTheSecondRead();
-  SparseDictionaryRead();
-  ZeroSizePageDoesNotReuseDictionaryIndices();
-  DeltaInputs();
+  RUN(SharedTypesCannotGrowASchemaWithoutLimit());
+  RUN(BooleanPages());
+  RUN(BlockCodecs());
+  RUN(EncodedBlocks());
+  RUN(SnappyTagsAtOnceAndOneByOne());
+  RUN(Lz4SequencesAtOnceAndOneByOne());
+  RUN(NamesInAnArrowSchemaAreLimited());
+  RUN(GzipPages());
+  RUN(AttachOffsetsAfterReadingAPage());
+  RUN(PageReuseChecksTheSecondRead());
+  RUN(SparseDictionaryRead());
+  RUN(ZeroSizePageDoesNotReuseDictionaryIndices());
+  RUN(DeltaInputs());
   // Published Parquet example: 0..7 at width 3, then three repeated fives.
   const uint8_t wire[] = {3, 0x88, 0xc6, 0xfa, 6, 5};
   RleDecoder decoder;

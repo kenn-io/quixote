@@ -4,6 +4,7 @@
 #include <iostream>
 #include <latch>
 #include "check.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "runtime.h"
 #include "quixote/error.h"
@@ -275,16 +276,16 @@ void SharedWorkingBudget() {
 
 int main() {
   try {
-    CpuParallelismWithinQuery();
-    OrderedWindow();
-    OrderedRunAhead();
-  OrderedSlotsGrow();
-    IndependentReadiness(1);
-    IndependentReadiness(2);
-    FailureDrainsSiblings();
-    SharedWorkingBudget();
-    ParallelQueries(1, 1);
-    ParallelQueries(1, 4);
-    ParallelQueries(3, 4);
+    RUN(CpuParallelismWithinQuery());
+    RUN(OrderedWindow());
+    RUN(OrderedRunAhead());
+  RUN(OrderedSlotsGrow());
+    RUN(IndependentReadiness(1));
+    RUN(IndependentReadiness(2));
+    RUN(FailureDrainsSiblings());
+    RUN(SharedWorkingBudget());
+    RUN(ParallelQueries(1, 1));
+    RUN(ParallelQueries(1, 4));
+    RUN(ParallelQueries(3, 4));
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

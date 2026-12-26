@@ -17,6 +17,7 @@
 #include <iostream>
 #include <string_view>
 #include <vector>
+#include "run_test.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -1275,40 +1276,40 @@ int main(int argc, char** argv) {
     ledger->spill = std::make_shared<SpillDirectory>(name);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (argc == 3 && argv[1] == std::string_view("large-table")) {
-      CheckLargeTable(name, argv[2] == std::string_view("1"));
+      RUN(CheckLargeTable(name, argv[2] == std::string_view("1")));
       CHECK(std::filesystem::remove(name));
       return 0;
     }
 #endif
     CHECK(argc == 1);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
-    CheckFixedWidths(ledger, budget);
-    CheckMoveAssignment(ledger, budget);
-    CheckNarrowOperands(ledger);
-    CheckLargeAveragePartials(ledger);
-    CheckNumericPartitions(ledger);
+    RUN(CheckFixedWidths(ledger, budget));
+    RUN(CheckMoveAssignment(ledger, budget));
+    RUN(CheckNarrowOperands(ledger));
+    RUN(CheckLargeAveragePartials(ledger));
+    RUN(CheckNumericPartitions(ledger));
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    CheckBufferedReplay(name);
-    CheckPartitionTopK(name);
-    CheckMemoryOfLargeLimit(name);
-    CheckBoundWithoutOtherColumns();
-    CheckLargeLimitWithLittleMemory(name);
-    CheckLargeLimitChoosesHeapFirst();
-    CheckLargeLimitWithoutDisk();
-    CheckLargeLimitOfRowsInOrder();
-    CheckLargeLimitLeavesRoomForOutput();
-    CheckLargeKeyOfTheBound();
-    CheckLargeLimitWithUnevenTexts();
-    CheckLargeLimitOfManyBatches();
-    CheckLargeLimitOfSmallBatches();
-    CheckNumericPartitionDiskTransitions(name);
-    CheckRowsThatWait(name);
-    CheckGroupsThatStay(name);
-    CheckPrepareMergeHeadroomSpill(name);
+    RUN(CheckBufferedReplay(name));
+    RUN(CheckPartitionTopK(name));
+    RUN(CheckMemoryOfLargeLimit(name));
+    RUN(CheckBoundWithoutOtherColumns());
+    RUN(CheckLargeLimitWithLittleMemory(name));
+    RUN(CheckLargeLimitChoosesHeapFirst());
+    RUN(CheckLargeLimitWithoutDisk());
+    RUN(CheckLargeLimitOfRowsInOrder());
+    RUN(CheckLargeLimitLeavesRoomForOutput());
+    RUN(CheckLargeKeyOfTheBound());
+    RUN(CheckLargeLimitWithUnevenTexts());
+    RUN(CheckLargeLimitOfManyBatches());
+    RUN(CheckLargeLimitOfSmallBatches());
+    RUN(CheckNumericPartitionDiskTransitions(name));
+    RUN(CheckRowsThatWait(name));
+    RUN(CheckGroupsThatStay(name));
+    RUN(CheckPrepareMergeHeadroomSpill(name));
 #endif
-    CheckGroupReplay(ledger);
+    RUN(CheckGroupReplay(ledger));
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
-    CheckFrameBatches(ledger);
+    RUN(CheckFrameBatches(ledger));
     Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary()}}};
     const std::array bits{std::byte{0xa6}, std::byte{0x01}};
     auto flags = Buffer::Copy(budget, bits);

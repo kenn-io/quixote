@@ -13,6 +13,7 @@
 #include "array_fixture.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "sql/rewrite.h"
 
@@ -896,24 +897,24 @@ void ASourceCannotRunOne() {
 }  // namespace
 
 int main() {
-  RandomChanges();
-  PiecesShareColumns();
-  NearlyEmptyBatchesAreJoined();
-  SmallBatchesAreJoinedOrLeftAlone();
-  FewRowsAreCopied();
-  OldStorageIsReleased();
-  OldValuesCountAgain();
-  StorageIsBounded();
-  EmptyListsLetGoOfTheElements();
-  AnImportIsReleasedAsAWhole();
-  ImportsThatShareABuffer();
-  ACopyNeedsNoLargerLimit();
-  ChangesThatDoNotFit();
-  StatementsShareStorage();
-  FewStatementsCopyTheTable();
-  AMergeWaitsToAddUp();
-  AnInsertCountsWhatItJoins();
-  AnEarlyEndChangesNothing();
-  NoProfileIsMade();
-  ASourceCannotRunOne();
+  RUN(RandomChanges());
+  RUN(PiecesShareColumns());
+  RUN(NearlyEmptyBatchesAreJoined());
+  RUN(SmallBatchesAreJoinedOrLeftAlone());
+  RUN(FewRowsAreCopied());
+  RUN(OldStorageIsReleased());
+  RUN(OldValuesCountAgain());
+  RUN(StorageIsBounded());
+  RUN(EmptyListsLetGoOfTheElements());
+  RUN(AnImportIsReleasedAsAWhole());
+  RUN(ImportsThatShareABuffer());
+  RUN(ACopyNeedsNoLargerLimit());
+  RUN(ChangesThatDoNotFit());
+  RUN(StatementsShareStorage());
+  RUN(FewStatementsCopyTheTable());
+  RUN(AMergeWaitsToAddUp());
+  RUN(AnInsertCountsWhatItJoins());
+  RUN(AnEarlyEndChangesNothing());
+  RUN(NoProfileIsMade());
+  RUN(ASourceCannotRunOne());
 }

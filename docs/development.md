@@ -89,6 +89,10 @@ The `check` stops you before a build that the disk has no room for. See
 Test what a SQL statement answers in [tests/sql](../tests/sql/README.md), which needs neither
 Python nor C++. `build/dev/sqltest FILE` runs one file, and `FILE:LINE` one query.
 
+In a native program with several tests, call each as `RUN(Test())` from
+`tests/support/run_test.h`. It writes the name first, so the output of a program that crashes or
+runs out of time ends with the test that did.
+
 After a change to how the SQL planner looks up names, also run
 `uv run --no-sync python scripts/compare_name_lookup.py`. It compares about 260,000
 statements with DuckDB in one or two minutes, and fails if Quixote gives an answer that

@@ -10,6 +10,7 @@
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
 #endif
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
 #include <algorithm>
@@ -465,20 +466,20 @@ void StagingUsesOwnerOnlyDirectoryAndFile() {
 int main() {
   auto runtime = MakeTestRuntime({4, 2, 512 << 20});
   Session session(runtime, 256 << 20);
-  RoundTripThroughQuery(session);
-  ExistingTargetWithoutOverwriteFails(session);
-  OverwriteThenRescanSeesNewFile(session);
-  InPlaceRewriteWithRestoredMtime(session);
-  NestedColumns(session);
-  FailureLeavesNoFile(session);
-  AbortFreesTheBatches();
-  CancelLeavesNoFile();
-  WaitsForAReadAfterALimit();
-  SmallBudget();
-  CancelledOverwriteKeepsOriginal();
-  StagingUsesOwnerOnlyDirectoryAndFile();
+  RUN(RoundTripThroughQuery(session));
+  RUN(ExistingTargetWithoutOverwriteFails(session));
+  RUN(OverwriteThenRescanSeesNewFile(session));
+  RUN(InPlaceRewriteWithRestoredMtime(session));
+  RUN(NestedColumns(session));
+  RUN(FailureLeavesNoFile(session));
+  RUN(AbortFreesTheBatches());
+  RUN(CancelLeavesNoFile());
+  RUN(WaitsForAReadAfterALimit());
+  RUN(SmallBudget());
+  RUN(CancelledOverwriteKeepsOriginal());
+  RUN(StagingUsesOwnerOnlyDirectoryAndFile());
 #ifdef QUIXOTE_TEST_PARQUET
-  ParquetDecimalsToVortex(session);
+  RUN(ParquetDecimalsToVortex(session));
 #endif
   std::cout << "vortex write tests passed\n";
 }

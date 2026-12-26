@@ -14,6 +14,7 @@
 
 #include "check.h"
 #include "give_way.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "controlled_source.h"
 #include "host_defaults.h"
@@ -1977,65 +1978,65 @@ void HostDefaultsAndCgroupParsing() {
 
 int main() {
   try {
-    HostDefaultsAndCgroupParsing();
-    InitialGrantSafety();
-    SharedWork();
-    SharedWorkRunsNoCancelHook();
+    RUN(HostDefaultsAndCgroupParsing());
+    RUN(InitialGrantSafety());
+    RUN(SharedWork());
+    RUN(SharedWorkRunsNoCancelHook());
 #ifdef QUIXOTE_TEST_TBB
-    SharedWorkWithoutAWorker();
-    ReadyQueryReturnsTheSharedTbbWorker();
-    ExternalWorkerLimitPreservesQueryFairness();
-    ReleasedWorkerLimitAllowsIndependentProgress();
-    SubmittedOwnContextsAndCancellationDoNotStarve();
+    RUN(SharedWorkWithoutAWorker());
+    RUN(ReadyQueryReturnsTheSharedTbbWorker());
+    RUN(ExternalWorkerLimitPreservesQueryFairness());
+    RUN(ReleasedWorkerLimitAllowsIndependentProgress());
+    RUN(SubmittedOwnContextsAndCancellationDoNotStarve());
 #endif
     // From here on with the own pool too, where time_slice_test looks at when a context gives way.
     const GiveWayAtOnce at_once;
-    CompetingCPUReadiness();
-    OwnReadyContextsDoNotCompete();
-    AnotherQueryWorksWhileItHoldsAThread();
-    AHostCallSeesOneOtherQuery();
-    AQueryAloneSeesNoOthers();
-    AssignedQueryWithReadyContextCompetes();
-    HeldResultsAndRetry();
-    OldestFittingAdmission();
-    QueuedAdmissionSurvivesFailuresAndCancellation();
-    CancellationHookAllowsUnrelatedCompletion();
-    TaskBodyRunsNoHook();
-    OutsideFreeRunsNoHook();
-    RefusedQueryIsCleanedUpByAFreeWorker();
-    RefusedQueryDoesNotWaitForALongTask();
-    ASlowHookDoesNotHideTheNextOne();
-    ASlowHookDoesNotKeepTheHandOver();
-    HandoffRechecksQueuedAdmission();
-    HeldReleaseWakesAdmission();
-    IdleWorkerStealsOldestLocalTask();
-    YieldingQueryCannotStarveAnOlderLocalQuery();
-    BlockedPeerGetsService(64, 0);
-    BlockedPeerGetsService(0, 64);
-    BlockedPeerGetsService(64, 64);
-    ThiefRotatesAcrossBackloggedPeers(false);
-    ThiefRotatesAcrossBackloggedPeers(true);
-    ReadyContinuationYieldsToExecutorWork(false);
-    ReadyContinuationYieldsToExecutorWork(true);
-    UncontendedReadyTurnsShareOneDispatch();
-    WakeBeforeSuspensionAndRotation();
-    ConcurrentWakeAndDirectHandoffStress();
-    OutstandingIOAcrossWordBoundary();
-    BlockedIOAndFirstFailure();
-    HostCallLeavesItsContextFree();
-    ReleaseLeavesTheContextFree();
-    ABusyWorkerTakesTheContextOfARelease();
-    PendingIOCancellationAndSessionClose();
-    ContextFailureAndRuntimeDestruction();
-    AcceptedQueuedTaskStillSettles();
-    LastPublicOwnersDrainExternally();
-    InvalidLimitsAndContextBudget();
-    AdmittedOutputCanExceedRuntimeLimit();
-    IOFailureAndRuntimeClose();
-    ParallelQueriesNeverOverlapTheirOwnContext();
-    CompletedOutputDrainsAndPreservesFailure();
-    WorkerGivesUpOnACompletedQuery();
-    CompletedQueryReleasesMetadataBeforeWaitReturns();
+    RUN(CompetingCPUReadiness());
+    RUN(OwnReadyContextsDoNotCompete());
+    RUN(AnotherQueryWorksWhileItHoldsAThread());
+    RUN(AHostCallSeesOneOtherQuery());
+    RUN(AQueryAloneSeesNoOthers());
+    RUN(AssignedQueryWithReadyContextCompetes());
+    RUN(HeldResultsAndRetry());
+    RUN(OldestFittingAdmission());
+    RUN(QueuedAdmissionSurvivesFailuresAndCancellation());
+    RUN(CancellationHookAllowsUnrelatedCompletion());
+    RUN(TaskBodyRunsNoHook());
+    RUN(OutsideFreeRunsNoHook());
+    RUN(RefusedQueryIsCleanedUpByAFreeWorker());
+    RUN(RefusedQueryDoesNotWaitForALongTask());
+    RUN(ASlowHookDoesNotHideTheNextOne());
+    RUN(ASlowHookDoesNotKeepTheHandOver());
+    RUN(HandoffRechecksQueuedAdmission());
+    RUN(HeldReleaseWakesAdmission());
+    RUN(IdleWorkerStealsOldestLocalTask());
+    RUN(YieldingQueryCannotStarveAnOlderLocalQuery());
+    RUN(BlockedPeerGetsService(64, 0));
+    RUN(BlockedPeerGetsService(0, 64));
+    RUN(BlockedPeerGetsService(64, 64));
+    RUN(ThiefRotatesAcrossBackloggedPeers(false));
+    RUN(ThiefRotatesAcrossBackloggedPeers(true));
+    RUN(ReadyContinuationYieldsToExecutorWork(false));
+    RUN(ReadyContinuationYieldsToExecutorWork(true));
+    RUN(UncontendedReadyTurnsShareOneDispatch());
+    RUN(WakeBeforeSuspensionAndRotation());
+    RUN(ConcurrentWakeAndDirectHandoffStress());
+    RUN(OutstandingIOAcrossWordBoundary());
+    RUN(BlockedIOAndFirstFailure());
+    RUN(HostCallLeavesItsContextFree());
+    RUN(ReleaseLeavesTheContextFree());
+    RUN(ABusyWorkerTakesTheContextOfARelease());
+    RUN(PendingIOCancellationAndSessionClose());
+    RUN(ContextFailureAndRuntimeDestruction());
+    RUN(AcceptedQueuedTaskStillSettles());
+    RUN(LastPublicOwnersDrainExternally());
+    RUN(InvalidLimitsAndContextBudget());
+    RUN(AdmittedOutputCanExceedRuntimeLimit());
+    RUN(IOFailureAndRuntimeClose());
+    RUN(ParallelQueriesNeverOverlapTheirOwnContext());
+    RUN(CompletedOutputDrainsAndPreservesFailure());
+    RUN(WorkerGivesUpOnACompletedQuery());
+    RUN(CompletedQueryReleasesMetadataBeforeWaitReturns());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

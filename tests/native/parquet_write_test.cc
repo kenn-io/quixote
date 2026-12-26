@@ -3,6 +3,7 @@
 #include "quixote/error.h"
 #include "quixote/interchange.h"
 #include "array_fixture.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "parquet/write.h"
 #include "parquet/write_metadata.h"
@@ -1024,31 +1025,31 @@ void RowGroupOrder(const std::filesystem::path& dir) {
   }
 }
 int main() {
-  EncodedByteOwnership();
-  DeltaEncoding();
+  RUN(EncodedByteOwnership());
+  RUN(DeltaEncoding());
   char pattern[] = "quixote-parquet-write-XXXXXX"; CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern);
   struct Cleanup { std::filesystem::path p; ~Cleanup() { std::filesystem::remove_all(p); } } cleanup{dir};
-  WriteSegments(dir);
-  DictionaryFallback(dir);
-  ByteArraySizeStatistics(dir);
-  FilteredSourceBackpressure(dir);
-  EncodeAcrossBlockedWrite(dir);
-  CompactDecimalTranscode(dir);
-  SelectedDecimalTranscode(dir);
-  FloatPageEncoding(dir);
-  AdaptiveEncoding(dir);
-  RequiredPagesWithinBudget(dir);
-  NullablePagesWithinBudget(dir);
-  StreamedLateFallback(dir);
-  SlowAndFailedWrites(dir, 1);
-  SlowAndFailedWrites(dir, 4);
-  WideColumns(dir);
-  BudgetedCodecAndFooter(dir);
-  ValidityGroups(dir);
-  CompactDecimalRejection(dir);
-  CompactDecimalPages(dir);
-  RowGroupOrder(dir);
+  RUN(WriteSegments(dir));
+  RUN(DictionaryFallback(dir));
+  RUN(ByteArraySizeStatistics(dir));
+  RUN(FilteredSourceBackpressure(dir));
+  RUN(EncodeAcrossBlockedWrite(dir));
+  RUN(CompactDecimalTranscode(dir));
+  RUN(SelectedDecimalTranscode(dir));
+  RUN(FloatPageEncoding(dir));
+  RUN(AdaptiveEncoding(dir));
+  RUN(RequiredPagesWithinBudget(dir));
+  RUN(NullablePagesWithinBudget(dir));
+  RUN(StreamedLateFallback(dir));
+  RUN(SlowAndFailedWrites(dir, 1));
+  RUN(SlowAndFailedWrites(dir, 4));
+  RUN(WideColumns(dir));
+  RUN(BudgetedCodecAndFooter(dir));
+  RUN(ValidityGroups(dir));
+  RUN(CompactDecimalRejection(dir));
+  RUN(CompactDecimalPages(dir));
+  RUN(RowGroupOrder(dir));
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}},
                         {"nulls", Type::Int64, true, {}}}, {}};
   std::vector<Cell> k, v, nulls;

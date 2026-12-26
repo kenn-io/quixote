@@ -5,6 +5,7 @@
 #include "parquet/file.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "sql/catalog.h"
 #include "test_platform.h"
@@ -401,19 +402,19 @@ void KeepsToTheLimit() {
 
 int main() {
   for (const size_t count : {1, 3}) {
-    ReadsFootersOnce(count);
-    SeesNewFiles(count);
-    LeavesNewFilesAlone(count);
-    FollowsTheWorkingDirectory(count);
+    RUN(ReadsFootersOnce(count));
+    RUN(SeesNewFiles(count));
+    RUN(LeavesNewFilesAlone(count));
+    RUN(FollowsTheWorkingDirectory(count));
 #if !defined(_WIN32)
-    FollowsAFolderThatMoves(count);
+    RUN(FollowsAFolderThatMoves(count));
 #endif
   }
-  NothingStays();
-  LongStatementsDropTheRest();
-  PlansTwiceReadsOnce();
-  CountsItsFooters();
-  FailsBeforeTheNameChanges();
-  NoFileIsLeftOut();
-  KeepsToTheLimit();
+  RUN(NothingStays());
+  RUN(LongStatementsDropTheRest());
+  RUN(PlansTwiceReadsOnce());
+  RUN(CountsItsFooters());
+  RUN(FailsBeforeTheNameChanges());
+  RUN(NoFileIsLeftOut());
+  RUN(KeepsToTheLimit());
 }

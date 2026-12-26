@@ -20,6 +20,7 @@
 #include "quixote/error.h"
 #include "quixote/profile.h"
 #include "quixote/query.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -954,43 +955,43 @@ int main() {
          {Setup{1, rows, 0}, Setup{4, rows, 0}, Setup{4, 1, 0}, Setup{4, 7, 0}, Setup{1, rows, keep}, Setup{4, 7, keep}}) {
       detail::RoundRowsPerContext() = rows_per_context;
       kept_memory = kept;
-      TestHierarchy(workers);
-      TestUnionEndsOnCycles(workers);
-      TestUnionComparesWholeRows(workers);
-      TestStringKeys(workers);
-      TestTypes(workers);
-      TestEmptySeedRunsTheStepOnce(workers);
-      TestStepsThatReadTheRoundTwice(workers);
-      TestPartOfAStepThatIsReadTwice(workers);
-      TestLargeRounds(workers);
-      TestLimitEndsAnEndlessRecursion(workers);
-      TestCancellation(workers);
-      TestCancellationInsideAStep(workers, false);
-      TestCancellationInsideAStep(workers, true);
-      TestStopReachesTheSeedsSource(workers);
-      TestMemory(workers);
-      TestEndlessRecursionReadTwice(workers);
-      TestReadTwice(workers);
-      TestSeveralRecursions(workers);
-      TestNestedRecursion(workers);
-      TestStepsWithOwnState(workers);
-      TestStepsThatReadStreams(workers);
-      TestNestedRecursionsThatReadStreams(workers);
-      TestTwoRecursionsInARound(workers);
-      TestPartsThatDependOnTheOrderOfTheirRows(workers);
-      TestErrorsInKeptParts(workers);
-      TestKeptStreamsAreClosed(workers);
-      TestKeptPartFailsBesideTheSeed(workers);
-      TestLimitWhileTheStepWaitsForAStream(workers);
-      TestRecursionWithKeptPartsReadTwice(workers);
-      TestKeptRowsAreReleased(workers);
-      TestPartsThatARoundDoesNotReach(workers);
-      TestLimitWhileASharedStreamBlocks(workers);
-      TestRoundsThatNeedNoKeptPart(workers);
-      TestRowsThatRoundsDidNotReadAreReleased(workers);
-      TestExplainAndProfile(workers);
+      RUN(TestHierarchy(workers));
+      RUN(TestUnionEndsOnCycles(workers));
+      RUN(TestUnionComparesWholeRows(workers));
+      RUN(TestStringKeys(workers));
+      RUN(TestTypes(workers));
+      RUN(TestEmptySeedRunsTheStepOnce(workers));
+      RUN(TestStepsThatReadTheRoundTwice(workers));
+      RUN(TestPartOfAStepThatIsReadTwice(workers));
+      RUN(TestLargeRounds(workers));
+      RUN(TestLimitEndsAnEndlessRecursion(workers));
+      RUN(TestCancellation(workers));
+      RUN(TestCancellationInsideAStep(workers, false));
+      RUN(TestCancellationInsideAStep(workers, true));
+      RUN(TestStopReachesTheSeedsSource(workers));
+      RUN(TestMemory(workers));
+      RUN(TestEndlessRecursionReadTwice(workers));
+      RUN(TestReadTwice(workers));
+      RUN(TestSeveralRecursions(workers));
+      RUN(TestNestedRecursion(workers));
+      RUN(TestStepsWithOwnState(workers));
+      RUN(TestStepsThatReadStreams(workers));
+      RUN(TestNestedRecursionsThatReadStreams(workers));
+      RUN(TestTwoRecursionsInARound(workers));
+      RUN(TestPartsThatDependOnTheOrderOfTheirRows(workers));
+      RUN(TestErrorsInKeptParts(workers));
+      RUN(TestKeptStreamsAreClosed(workers));
+      RUN(TestKeptPartFailsBesideTheSeed(workers));
+      RUN(TestLimitWhileTheStepWaitsForAStream(workers));
+      RUN(TestRecursionWithKeptPartsReadTwice(workers));
+      RUN(TestKeptRowsAreReleased(workers));
+      RUN(TestPartsThatARoundDoesNotReach(workers));
+      RUN(TestLimitWhileASharedStreamBlocks(workers));
+      RUN(TestRoundsThatNeedNoKeptPart(workers));
+      RUN(TestRowsThatRoundsDidNotReadAreReleased(workers));
+      RUN(TestExplainAndProfile(workers));
     }
-    TestErrors();
+    RUN(TestErrors());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

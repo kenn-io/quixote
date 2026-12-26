@@ -2,6 +2,7 @@
 // Groupings of rows whose equal keys stand together: a run is hashed, looked up and handed to a partition once.
 #include "array_fixture.h"
 #include "check.h"
+#include "run_test.h"
 #include "grouping.h"
 #include "kernels_ext.h"
 #include "query.h"
@@ -410,19 +411,19 @@ void DecimalRunsBeyond64Bits() {
 
 int main() {
   try {
-    ARunIsOneStagedRow();
-    RunsAndNulls();
-    EndsOfEveryIntegerType();
-    FloatSumsStaySingle();
-    DecimalRunsBeyond64Bits();
-    RowsOfARunStillJoin();
-    LongRunsAtTheStartOfEachBatch();
-    RunsAreFoundAgain();
-    EqualRanksKeepTheFirstOfARun();
-    RowsOfARunAreHandedBack();
-    ErrorsAreThoseOfSingleRows();
-    ASearchTakesNoMemory();
-    ShortestRunsInEveryBatch();
+    RUN(ARunIsOneStagedRow());
+    RUN(RunsAndNulls());
+    RUN(EndsOfEveryIntegerType());
+    RUN(FloatSumsStaySingle());
+    RUN(DecimalRunsBeyond64Bits());
+    RUN(RowsOfARunStillJoin());
+    RUN(LongRunsAtTheStartOfEachBatch());
+    RUN(RunsAreFoundAgain());
+    RUN(EqualRanksKeepTheFirstOfARun());
+    RUN(RowsOfARunAreHandedBack());
+    RUN(ErrorsAreThoseOfSingleRows());
+    RUN(ASearchTakesNoMemory());
+    RUN(ShortestRunsInEveryBatch());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
