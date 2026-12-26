@@ -143,7 +143,7 @@ SeriesIndex::SeriesIndex(std::shared_ptr<BudgetResource> resource, const Schema&
                          size_t task_rows, size_t lookup_rows)
     : resource_(std::move(resource)), schema_(schema), columns_(std::move(columns)), task_rows_(task_rows),
       lookup_rows_(lookup_rows), text_keys_(resource_.get()), batches_(resource_.get()), starts_(resource_.get()),
-      views_(resource_.get()), chunks_(resource_.get()), groups_(resource_.get()), tasks_(resource_.get()),
+      views_(resource_.get()), chunks_(resource_.get()), tasks_(resource_.get()), groups_(resource_.get()),
       times_(resource_.get()), rows_(resource_.get()), ranges_(resource_.get()) {
   for (const auto key : columns_.keys) text_keys_.push_back(schema.fields[key].type.has_byte_offsets());
 }
@@ -175,7 +175,7 @@ size_t SeriesIndex::NextPhase(const std::function<bool()>& stopped) {
   switch (phase_) {
     case Phase::Append:
       if (!size_) break;
-      times_.resize(size_);
+      times_.resize_uninitialized(size_);
       for (uint32_t b = 0; b < batches_.size(); ++b) {
         const auto rows = static_cast<uint32_t>(batches_[b].num_rows());
         for (uint32_t row = 0; row < rows;) {
@@ -190,7 +190,7 @@ size_t SeriesIndex::NextPhase(const std::function<bool()>& stopped) {
       if (in_order_ && NumberStretches(stopped)) break;
       if (stopped()) return 0;
       for (auto& chunk : chunks_) std::pmr::vector<uint32_t>(resource_.get()).swap(chunk.stretches);
-      groups_.resize(size_);
+      groups_.resize_uninitialized(size_);
       phase_ = Phase::Group;
       return chunks_.size();
     case Phase::Group:
@@ -198,7 +198,7 @@ size_t SeriesIndex::NextPhase(const std::function<bool()>& stopped) {
       phase_ = Phase::Distribute;
       return chunks_.size();
     case Phase::Distribute:
-      std::pmr::vector<uint32_t>(resource_.get()).swap(groups_);
+      groups_.Release();
       std::pmr::vector<Chunk>(resource_.get()).swap(chunks_);
       // Short series share a task. A series has no rows if all of its times are null.
       tasks_.push_back(0);
@@ -368,7 +368,7 @@ void SeriesIndex::PlaceGroups(const std::function<bool()>& stopped) {
     rows = position;
     position = ranges_.back().end;
   }
-  rows_.resize(position);
+  rows_.resize_uninitialized(position);
   size_t key = 0;
   for (auto& chunk : chunks_)
     for (auto& place : chunk.places) {

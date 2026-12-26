@@ -2879,6 +2879,67 @@ void DateAndStringExpressions() {
   CHECK(Values(out, 6) == (std::vector<Cell>{5, 5, 5, 5}));
 }
 
+// A sanitizer build finds overflow here that a result does not show.
+void DatesAtTheEndsOfTheirTypes() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 2 << 20);
+  const auto x = Col("x");
+  {
+    // What a failed row leaves in storage goes through the next function, too.
+    const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, false}}};
+    const auto years = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{30'000'000'000'000'000}, {-30'000'000'000'000'000}})}));
+    const auto one = Lit(int64_t{1});
+    const auto days = MakeDate(x, one, one).DateDiff("day", MakeDate(Col("y"), one, one));
+    bool failed = false;
+    try { (void)years.Select({days}).Collect(); }
+    catch (const EngineError& error) { failed = std::string_view(error.what()).find("make_date") != std::string_view::npos; }
+    CHECK(failed);
+  }
+  {
+    // Constants have no storage, also not for the rows after the first block.
+    const Schema schema{{{"x", Type::Int64, false}}};
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(600, 1)})}));
+    const auto constant = LitTicks(86400'000'000 + 3723'000'000, Type::TimestampUs()), null = LitNull(Type::TimestampUs());
+    for (const auto& [part, expected] : std::vector<std::pair<Expr, Cell>>{
+             {constant.Hour(), 1}, {constant.Minute(), 2}, {constant.Second(), 3}, {constant.Day(), 2}, {null.Hour(), {}}, {null.Day(), {}}})
+      CHECK(Values(rows.Select({part.Cast(Type::Int64)}).Collect()) == std::vector<Cell>(600, expected));
+  }
+  struct Case { Type type; int64_t least, greatest; std::vector<Cell> month, day, hour, minute, second; };
+  for (const auto& test : std::vector<Case>{
+           {Type::Date32, INT32_MIN, INT32_MAX, {6, 1, 7}, {23, 1, 11}, {}, {}, {}},
+           {Type::Timestamp(TimeUnit::Second), INT64_MIN, INT64_MAX, {1, 1, 12}, {27, 1, 4}, {8, 0, 15}, {29, 0, 30}, {52, 0, 7}},
+           {Type::Timestamp(TimeUnit::Milli), INT64_MIN, INT64_MAX, {5, 1, 8}, {16, 1, 17}, {16, 0, 7}, {47, 0, 12}, {4, 0, 55}},
+           {Type::Timestamp(TimeUnit::Micro), INT64_MIN, INT64_MAX, {12, 1, 1}, {21, 1, 10}, {19, 0, 4}, {59, 0, 0}, {5, 0, 54}},
+           {Type::Timestamp(TimeUnit::Nano), INT64_MIN, INT64_MAX, {9, 1, 4}, {21, 1, 11}, {0, 0, 23}, {12, 0, 47}, {43, 0, 16}}}) {
+    const Schema schema{{{"x", test.type, false}}};
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{test.least, 0, test.greatest}})}));
+    const auto values = [&](const Expr& expression) { return Values(rows.Select({expression.Cast(Type::Int64)}).Collect()); };
+    const auto fails = [&](const Expr& expression) {
+      try { rows.Select({expression}).Collect(); }
+      catch (const EngineError& error) { return std::string_view(error.what()) == "expression overflow"; }
+      return false;
+    };
+    CHECK(values(x.Month()) == test.month);
+    CHECK(values(x.Day()) == test.day);
+    if (!test.hour.empty()) {
+      CHECK(values(x.Hour()) == test.hour);
+      CHECK(values(x.Minute()) == test.minute);
+      CHECK(values(x.Second()) == test.second);
+    }
+    // The other parts exist for every value, too.
+    rows.Select({x.Year(), x.Quarter(), x.Week(), x.DayOfWeek(), x.IsoDayOfWeek(), x.DayOfYear(), x.Epoch(), x.Cast(Type::Utf8)}).Collect();
+    const auto year = x.Year().Cast(Type::Utf8), week = x.Week().Cast(Type::Utf8), day = x.DayOfYear().Cast(Type::Utf8);
+    CHECK(values(x.Strftime("%-j").Equal(day)) == (std::vector<Cell>{1, 1, 1}));
+    CHECK(values(x.Strftime("%Y %V").Equal(year.Concat(LitUtf8(" ")).Concat(week.LPad(Lit(int64_t{2}), LitUtf8("0"))))) == (std::vector<Cell>{1, 1, 1}));
+    for (const auto* unit : {"year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"}) {
+      CHECK(values(x.DateDiff(unit, x)) == (std::vector<Cell>{0, 0, 0}));
+      CHECK(fails(x.DateAddInterval(unit, Lit(INT64_MAX))) && fails(x.DateAddInterval(unit, Lit(INT64_MIN))));
+    }
+    // The first of these months began before the range of the type.
+    for (const auto* unit : {"year", "quarter", "month"}) CHECK(fails(x.DateTrunc(unit)));
+  }
+}
+
 void FixedWidthIntegers() {
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
   Session session(runtime, 1 << 20);
@@ -3646,6 +3707,7 @@ int main() {
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();
+    DatesAtTheEndsOfTheirTypes();
     StringSearchParity();
     CompletedCollectionDoesNotNeedAnotherWorker();
     FiniteScalarReductionFitsWideBudget();

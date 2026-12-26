@@ -141,6 +141,7 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   for (auto& e : when_then) AddField(node, {}, std::move(e));
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::LastDay(Expr date) { return Make({Op::LastDay, {}, 0, Type::Date32, date.node_}); }
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
@@ -1481,6 +1482,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (type.is_date() && static_cast<DateUnit>(node.value) > DateUnit::Day)
           throw EngineError(ErrorCode::Invalid, "invalid date truncation unit: " + node.name);
         result->type = type;
+        break;
+      case Op::LastDay:
+        name = "last_day";
+        if (type != Type::Date32) throw EngineError(ErrorCode::Internal, "last_day requires Date32");
         break;
       case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear: case Op::Week: case Op::Quarter:
         name = node.op == Op::DayOfWeek ? "day_of_week" : node.op == Op::IsoDayOfWeek ? "iso_day_of_week" :

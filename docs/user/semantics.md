@@ -597,6 +597,10 @@ their stream, session or runtime. Keep borrowed input storage immutable until
 released. A `Result` has repeatable batch cursors/exports; a `Stream` is one
 single-consumer cursor, so choose iteration or an Arrow consumer for that cursor.
 
+A query over an Arrow stream, such as a table that it gets with `tables=`, imports
+and checks only the columns that it reads. Damaged data in another column, like
+offsets that descend, is not an error then. Registering a table checks all of it.
+
 The first execution failure is preserved; unpublished output is discarded and
 accepted work drains. Already delivered batches remain valid. `Session.cancel()`
 affects active queries in that session; closing the session rejects new work.

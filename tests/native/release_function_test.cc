@@ -79,6 +79,8 @@ const std::vector<std::string> kStatements{
     "SELECT t.i, u.i AS j FROM u JOIN t USING (k) WHERE u.i < 10",
     "SELECT t.i, u.i AS j FROM t LEFT JOIN (SELECT i, k FROM u WHERE i < 5) AS u USING (k)",
     "SELECT t.i, u.i AS j FROM t FULL JOIN (SELECT i, k + 5 AS k FROM u WHERE i < 10) AS u USING (k)",
+    "SELECT i, j FROM latest",
+    "SELECT i, n FROM around",
     "SELECT i FROM t WHERE k IN (SELECT k FROM u)",
     "SELECT count(*) AS n FROM t WHERE k IN (SELECT k FROM u)",
     "SELECT i FROM t WHERE k NOT IN (SELECT k FROM u WHERE k > 5)",
@@ -102,6 +104,17 @@ const std::vector<std::string> kShortStatements{
     "WITH c AS (SELECT i, k FROM t) SELECT i FROM c LIMIT 5",
 };
 
+// Joins that SQL has no words for.
+void RegisterSeriesJoins(Session& session) {
+  const auto left = session.Sql("SELECT i, k FROM t"), right = session.Sql("SELECT i AS j, k FROM u");
+  session.RegisterQuery("latest", left.AsofJoin(right, {"k"}, {"k"}, "i", "j"));
+  session.RegisterQuery("around", left.WindowJoin(right, {"k"}, {"k"}, "i", "j", {Col("j").Count().Alias("n")}, {-20, 20}));
+}
+
+bool ReadsU(const std::string& statement) {
+  return statement.find(" u") != std::string::npos || statement.ends_with(" latest") || statement.ends_with(" around");
+}
+
 uint64_t Rows(Session& session, const std::string& statement) {
   uint64_t rows = 0;
   auto stream = session.Sql(statement).Stream({.max_contexts = 4});
@@ -122,6 +135,7 @@ void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement
       [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) asked.wait(); },
       [&](int batch) { if (batch >= 12 && !done.exchange(true)) asked.count_down(); });
   for (const std::string name : {"t", "u"}) session.RegisterQuery(name, session.FromSource(name == waiting ? source : std::make_shared<ForeignRows>()));
+  RegisterSeriesJoins(session);
   Rows(session, statement);
 }
 
@@ -130,6 +144,7 @@ void Cancels(const std::shared_ptr<Runtime>& runtime, const std::string& stateme
   Session session(runtime, 32 << 20);
   for (const std::string name : {"t", "u"})
     session.RegisterQuery(name, session.FromSource(std::make_shared<ForeignRows>([&](int batch) { if (batch == at) session.Cancel(); })));
+  RegisterSeriesJoins(session);
   try { Rows(session, statement); }
   catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
 }
@@ -142,7 +157,7 @@ int main(int argc, char** argv) {
     if (!only.empty() && only != statement) continue;
     if (argc > 2) std::cerr << statement << "\n";
     Waits(runtime, statement, "t");
-    if (statement.find(" u") != std::string::npos) Waits(runtime, statement, "u");
+    if (ReadsU(statement)) Waits(runtime, statement, "u");
   }
   // With one thread for all calls of the application. If a call held rows for longer than it has to, their release
   // function would wait on that thread for the next call.
@@ -152,7 +167,7 @@ int main(int argc, char** argv) {
     if (!only.empty() && only != statement) continue;
     if (argc > 2) std::cerr << "one thread: " << statement << "\n";
     Waits(narrow, statement, "t");
-    if (statement.find(" u") != std::string::npos) Waits(narrow, statement, "u");
+    if (ReadsU(statement)) Waits(narrow, statement, "u");
   }
   for (const auto* statements : {&kStatements, &kShortStatements})
     for (const auto& statement : *statements)
