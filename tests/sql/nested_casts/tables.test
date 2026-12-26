@@ -1,0 +1,51 @@
+# Values that INSERT and UPDATE convert to the nested types of a table.
+
+statement ok
+CREATE TABLE n AS SELECT * FROM (VALUES
+  (1, [1, 200], MAP {'1': 1}), (2, NULL, NULL), (3, [], MAP {}), (4, [NULL, 3], MAP {'2': 500, '3': NULL})) AS v(i, l, m)
+
+statement ok
+CREATE TABLE t (i INTEGER, tags VARCHAR[], p STRUCT(x DOUBLE, y DATE), m MAP(VARCHAR, INTEGER))
+
+statement count 4
+INSERT INTO t SELECT i, l, struct_pack(y := DATE '2024-02-29', x := i), m FROM n
+
+statement count 1
+INSERT INTO t (i, tags) VALUES (5, NULL)
+
+statement count 2
+INSERT INTO t (i, p) VALUES (6, struct_pack(y := NULL, x := 1)), (7, NULL)
+
+statement count 2
+UPDATE t SET tags = tags::INTEGER[] WHERE i < 3
+
+query
+SELECT * FROM t ORDER BY i
+----
+i int32  tags list<item: utf8>  p struct<x: float64, y: date32>  m map<utf8, int32>
+1        ["1", "200"]           {x: 1.0, y: 2024-02-29}          {"1" = 1}
+2        NULL                   {x: 2.0, y: 2024-02-29}          NULL
+3        []                     {x: 3.0, y: 2024-02-29}          {}
+4        [NULL, "3"]            {x: 4.0, y: 2024-02-29}          {"2" = 500, "3" = NULL}
+5        NULL                   NULL                             NULL
+6        NULL                   {x: 1.0, y: NULL}                NULL
+7        NULL                   NULL                             NULL
+
+# The same types in the same order as in the table: nothing to convert.
+statement ok
+CREATE TABLE same (s STRUCT(x BIGINT, y VARCHAR))
+
+statement count 3
+INSERT INTO same VALUES (struct_pack(x := 1::BIGINT, y := NULL)), (struct_pack(x := NULL, y := 'a')), (struct_pack(x := 2::BIGINT, y := 'b'))
+
+statement count 1
+UPDATE same SET s = struct_pack(x := 3::BIGINT, y := 'c') WHERE s.x = 2
+
+query
+SELECT s FROM (SELECT s FROM same UNION ALL SELECT struct_pack(x := 4::BIGINT, y := 'd')) u ORDER BY s.x NULLS FIRST
+----
+s struct<x: int64, y: utf8>
+{x: NULL, y: "a"}
+{x: 1, y: NULL}
+{x: 3, y: "c"}
+{x: 4, y: "d"}
