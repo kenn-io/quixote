@@ -1775,6 +1775,14 @@ class BuildStore {
   Row RowOf(uint32_t id) const { return rows_[id]; }
   const Batch& BatchAt(uint32_t batch) const { return batches_[batch]; }
 
+  // How much memory the query gets back with the build rows, without what is in the resource of the join.
+  uint64_t OwnedBytes(const QueryBudget& budget) const {
+    uint64_t bytes = 0;
+    for (const auto& batch : batches_) bytes += detail::OwnedBytes(batch, budget);
+    for (const auto& column : key_columns_) bytes += detail::OwnedBytes(column, budget);
+    return bytes;
+  }
+
   // The bytes of these columns in all build rows.
   uint64_t AllBytes(std::span<const uint32_t> columns) const {
     uint64_t bytes = 0;
@@ -1937,6 +1945,67 @@ class BuildStore {
     return GatherColumn(budget, field, col, offsets, true);
   }
 
+  // The texts of build column `c`, or a column without offsets if they have more than `room` bytes. The rows of a large build
+  // side lie far apart in memory, and so do the offsets and the bytes of a text. So this looks each text up once, and asks for
+  // the memory of some rows before it reads any of them.
+  template <class Offset>
+  Column GatherBuildTexts(const std::shared_ptr<QueryBudget>& budget, std::span<const Pair> pairs, size_t nright, size_t c,
+                          uint64_t room) const {
+    constexpr uint64_t most = std::numeric_limits<Offset>::max();
+    BudgetResource resource(budget);
+    std::pmr::vector<const std::byte*> texts(pairs.size(), &resource);
+    auto offsets = MutableBuffer::Allocate(budget, (pairs.size() + 1) * sizeof(Offset));
+    auto* const ends = reinterpret_cast<Offset*>(offsets.data());
+    MutableBuffer validity;
+    const auto mark_null = [&](size_t i) {
+      if (!validity.size()) {
+        validity = MutableBuffer::Allocate(budget, (pairs.size() + 7) / 8);
+        std::memset(validity.data(), 0xff, validity.size());
+      }
+      swiss_util::ClearBit(reinterpret_cast<uint8_t*>(validity.data()), i);
+    };
+    uint64_t end = 0;
+    ends[0] = 0;
+    struct Place { const PayloadView* view; uint64_t row; };
+    std::array<Place, 32> places{};
+    for (size_t start = 0; start < pairs.size(); start += places.size()) {
+      const auto count = std::min(places.size(), pairs.size() - start);
+      for (size_t i = 0; i < count; ++i) {
+        const auto id = pairs[start + i].right;
+        places[i].view = nullptr;
+        if (id == missing) continue;
+        const auto ref = rows_[id];
+        const auto& view = views_[size_t(ref.batch) * nright + c];
+        const auto row = view.offset + ref.offset;
+        if (view.valid && !bits::GetBit(view.valid, row)) continue;
+        places[i] = {&view, row};
+        __builtin_prefetch(view.offsets + row * sizeof(Offset), 0, 1);
+      }
+      for (size_t i = 0; i < count; ++i) {
+        const auto [view, row] = places[i];
+        if (!view) {
+          mark_null(start + i);
+        } else {
+          Offset bounds[2];
+          std::memcpy(bounds, view->offsets + row * sizeof(Offset), sizeof(bounds));
+          texts[start + i] = view->data + bounds[0];
+          __builtin_prefetch(view->data + bounds[0], 0, 1);
+          end += static_cast<uint64_t>(bounds[1] - bounds[0]);
+        }
+        ends[start + i + 1] = static_cast<Offset>(end);
+      }
+    }
+    if (end > std::min(room, most)) {
+      if (room <= most) return {};
+      throw EngineError(ErrorCode::ResourceLimit, "byte data exceeds 32-bit offsets");
+    }
+    auto values = MutableBuffer::Allocate(budget, end);
+    auto* const to = values.data();
+    for (size_t i = 0; i < pairs.size(); ++i)
+      if (const auto size = static_cast<size_t>(ends[i + 1] - ends[i])) std::memcpy(to + ends[i], texts[i], size);
+    return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze(), sizeof(Offset)};
+  }
+
   // Appends output columns schema.fields[out...], which all read the build
   // side: `build_column(out)` is the build column of output column `out`.
   // `offsets` is scratch with one entry for each pair. Returns false if the
@@ -1991,19 +2060,8 @@ class BuildStore {
         continue;
       }
       if (field.type.has_byte_offsets()) {
-        columns.push_back(MakeStrings(budget, pairs.size(), field.type.offset_width(), [&](size_t i) -> StringValue {
-          StringValue value;
-          visit(i, [&](const PayloadView& col, uint64_t row) {
-            const auto start = StringOffset(col.offsets, row, field.type.offset_width());
-            const auto end = StringOffset(col.offsets, row + 1, field.type.offset_width());
-            // The sizing pass can fetch the bytes ahead of the copy pass.
-            if (rows_.size() >= kPrefetchRows && end > start)
-              __builtin_prefetch(col.data + start, 0, 1);
-            value = end == start ? std::string_view{} :
-                std::string_view(reinterpret_cast<const char*>(col.data + start), end - start);
-          });
-          return value;
-        }, room));
+        columns.push_back(field.type.offset_width() == 8 ? GatherBuildTexts<int64_t>(budget, pairs, nright, c, room)
+                                                         : GatherBuildTexts<int32_t>(budget, pairs, nright, c, room));
         if (!TakeRoom(field.type, columns.back(), room)) return false;
         continue;
       }
@@ -3446,6 +3504,7 @@ class JoinState {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
           store_->FinishBuild();
+          output.Hold(resource_, store_->OwnedBytes(*budget_));
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
         }
@@ -3980,6 +4039,7 @@ class JoinState {
       announce();
       query.Wake();
     }
+    output.ReleaseBatches();
     store_.reset();
     matched_build_.Clear();
     locals_.clear();

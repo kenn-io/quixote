@@ -1660,6 +1660,45 @@ void MergeYieldsAndCancels(bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// The next stage leaves what the grouping holds out of account when it asks whether memory is short. So the grouping says
+// this from its first group on, and less when it has freed them.
+void SaysWhatItsGroupsHold(size_t contexts) {
+  using namespace quixote::detail;
+  constexpr size_t kGroups = 50'000;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys(kGroups);
+  for (size_t i = 0; i < kGroups; ++i) keys[i] = i;
+  auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+  auto output = std::make_shared<OutputState>();
+  output->internal_sink = true;
+  auto body = MakePipeline(std::make_shared<Input>(Table::FromBatches(schema, {FixtureBatch(schema, {keys})})), plan, output,
+                           false, contexts, 32 << 20).invoke;
+  uint64_t first = 0, last = UINT64_MAX;
+  size_t rows = 0;
+  auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, size_t index) {
+    const auto result = body(state, index);
+    std::lock_guard lock(output->mutex);
+    if (output->batch) {
+      if (!rows) first = output->Held();
+      rows += output->batch->num_rows();
+      output->batch.reset();
+      output->producer_blocked = false;
+      output->Notify();
+      state.Wake();
+      return InvokeResult::Ready;
+    }
+    CHECK(rows || !output->Held());
+    if (!output->finished && result != InvokeResult::Finished) return result == InvokeResult::OutputBlocked ? InvokeResult::Ready : result;
+    last = std::min(last, output->Held());
+    state.Wake();
+    return InvokeResult::Finished;
+  }, {}, [output] { output->Fail(); }, contexts);
+  query->Wait();
+  CHECK(rows == kGroups && first >= kGroups * sizeof(int64_t) && last < first / 10);
+}
+
 // Park the destination owners after they partition their input. Use more
 // contexts than the eight possible destinations to exercise an idle context.
 void IdleMergeContextSleeps() {
@@ -4833,6 +4872,7 @@ int main(int argc, char** argv) {
     HashTextUsesEveryByte();
     HashTextSpreadsSimilarTexts();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
+    for (const size_t contexts : {1, 4}) SaysWhatItsGroupsHold(contexts);
     IdleMergeContextSleeps();
     FinalGroupWakeCanFailTheQuery();
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

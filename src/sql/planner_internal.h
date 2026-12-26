@@ -920,8 +920,11 @@ Relation PlanUnnestJoin(PlannerState& st, const TableRefAst& join, const TableRe
 std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
 std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table);
 
-// range and generate_series, or nullopt for another table function (series.cc).
+// range and generate_series in FROM, or nullopt for another table function (series.cc).
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
+// The same two as functions that make a list, or nullopt for another one.
+std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                                       GroupEnv* group_env, std::vector<WindowBinding>* windows);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);

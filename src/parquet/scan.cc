@@ -757,6 +757,13 @@ class State final : public ScanState {
   // Null if the column has to be read.
   const Buffer* SettledValues(const FileLayout&, const RowGroup&, size_t slot, GroupStats&);
   std::deque<SettledColumn> settled_;
+  // For each slot that only COUNT reads, what it gets in a row group without a NULL there. The scan does not read the
+  // column then, so damage to it stays unnoticed.
+  std::vector<std::unique_ptr<const ConstantColumn>> counted_;
+  const ConstantColumn* Constant(const RowGroup& group, size_t slot, const ColumnRange& column) const {
+    if (const auto* constant = group.Constant(selected_[slot])) return constant;
+    return !counted_.empty() && column.null_count == 0 ? counted_[slot].get() : nullptr;
+  }
   uint32_t settled_rows_ = 0;  // The largest batch.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
   // For each context, whether the application reads for it now. The thread of that call then owns the context, and
@@ -1560,6 +1567,15 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       if (std::ranges::find(projection.byte_lengths, projection.outputs[i]) != projection.byte_lengths.end())
         lengths_[output_columns_[i]] = true;
   }
+  if (!projection.counted.empty() && !plan.positions && !plan.coverage && !plan.reuse) {
+    counted_.resize(selected_.size());
+    // A column that a filter reads as well is read anyway.
+    for (size_t slot = projection.filtering ? projection.filters.size() : 0; slot < selected_.size(); ++slot) {
+      const auto& type = plan.schema().fields[selected_[slot]].type;
+      if (!type.is_nested() && std::ranges::find(projection.counted, selected_[slot]) != projection.counted.end())
+        counted_[slot] = std::make_unique<const ConstantColumn>(ConstantColumn::Zero(type));
+    }
+  }
   if (!projection.coded_text.empty()) {
     coded_.resize(selected_.size());
     for (size_t i = 0; i < projection.outputs.size(); ++i)
@@ -1900,7 +1916,7 @@ void State::UsePages(Context& context) {
   for (size_t i = 0; i < selected_.size(); ++i) {
     auto& cursor = context.columns[i];
     const auto& pages = context.selection->locations[i];
-    if (pages.empty() || cursor.reader.constant()) continue;
+    if (pages.empty() || cursor.reader.constant() || cursor.reader.made_up()) continue;
     if (context.split) cursor.reader.StartAt(context.begin, cursor.input.UseRange(pages, context.begin, context.end));
     else cursor.input.UseLocations(pages);
   }
@@ -2123,6 +2139,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
     bool indexed = false;
     for (size_t i = 0; i < payload.size(); ++i) {
       auto& column = payload[i];
+      if (column.reader.made_up()) continue;
       column.input.UseRemainingLocations(selection.locations[i], context.payload_row + column.reader.PageRowsLeft());
       indexed |= column.input.indexed_pages_left() != 0;
     }
@@ -2490,7 +2507,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     for (auto c : selected_) {
       // Without a column to read, a scan of several files opens none of them.
       const auto path = plan_.file ? plan_.file->path() : std::string_view(context.partition->path);
-      const auto& column = context.chunks.emplace_back(stats.Column(c));
+      auto& column = context.chunks.emplace_back(stats.Column(c));
       const auto& field = layout.schema.fields[c];
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
@@ -2500,9 +2517,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
-      const auto* constant = group.Constant(c);
-      if (!constant) column.Validate(group.rows, layout.footer_start);
-      auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
+      const bool in_file = !group.Constant(c);
+      if (in_file) column.Validate(group.rows, layout.footer_start);
+      const auto* constant = Constant(group, context.columns.size(), column);
+      const bool counted = constant && in_file;
+      if (counted) column = constant->Range(group.rows);
+      auto* cache = counted || (plan_.save_pages && !plan_.cached_columns[c]) ? nullptr : pages_;
       if (const auto* values = SettledValues(layout, group, context.columns.size(), stats)) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, column.codec, layout.encodings[c]);
         reader.SetConstant(*values);  // The same for each row, so it does not matter where a range begins.
@@ -2519,8 +2539,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.columns.push_back({constant ? PageInput(budget_, 0, constant->Pages(budget_, rows))
                                           : PageInput(budget_, column.offset, column.length, probe),
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
-              layout.schema.fields[c].nullable,
-              rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
+              layout.schema.fields[c].nullable && !counted,
+              rows, column.codec, counted ? constant->encoding() : layout.encodings[c], cache, cache && plan_.save_pages)});
       context.columns.back().reader.SetSource(plan_.schema().fields[c].name, path);
       if (constant) {
         context.columns.back().reader.SetMadeUp();
@@ -3448,8 +3468,9 @@ bool State::SkipsIndex(const Context& context) const {
   if (!context.host || context.split || !window || WindowBytes(context) < window) return false;
   const auto& group = plan_.metadata.groups[context.group];
   int64_t bytes = limits.cheap, memory = window;  // What is left of both.
-  for (const auto c : selected_) {
-    if (group.Constant(c)) continue;
+  for (size_t slot = 0; slot < selected_.size(); ++slot) {
+    const auto c = selected_[slot];
+    if (context.columns[slot].reader.made_up()) continue;
     const auto& column = group.Column(c);
     if (column.uncompressed_bytes < 0 || group.rows > memory / kRowBytes) return false;
     if (context.layout->schema.fields[c].type.has_byte_offsets() && column.logical_string_bytes < 0) return false;
@@ -3539,7 +3560,7 @@ void State::ReadHostPages(Context& context) {
   const auto pending = std::ranges::count_if(context.columns, [](const auto& column) { return column.input.pending(); });
   const auto each = room / std::max<int64_t>(pending, 1);
   for (size_t i = 0; room && i < context.columns.size(); ++i) {
-    if (group.Constant(selected_[i])) continue;  // In memory.
+    if (context.columns[i].reader.made_up()) continue;  // In memory.
     const auto& input = context.columns[i].input;
     const auto& chunk = context.chunks[i];
     // A nested column is put together for the whole row group, one leaf after the other.
@@ -3585,7 +3606,7 @@ void State::ReadHostPages(Context& context) {
       const auto& chunk = context.chunks[i];
       const FileRange late{chunk.offset, chunk.offset + chunk.length};
       const auto beside = [&](const FileRange& range) { return late.begin - range.end <= cheap && range.begin - late.end <= cheap; };
-      if (context.columns[i].input.pending() || group.Constant(selected_[i]) || late.size() > spare || std::ranges::none_of(wanted, beside)) continue;
+      if (context.columns[i].input.pending() || context.columns[i].reader.made_up() || late.size() > spare || std::ranges::none_of(wanted, beside)) continue;
       wanted.push_back(late);
       spare -= late.size();
     }

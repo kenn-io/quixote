@@ -107,6 +107,17 @@ FROM generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) t(d);
 A step of months is added to the value before it, as in DuckDB and PostgreSQL. After
 31 January and 29 February comes 29 March.
 
+Both functions also make a list where an expression can stand. The start, the stop and an
+integer step can then be columns:
+
+```sql
+SELECT range(3), generate_series(10, 1, -4);    -- [0, 1, 2], [10, 6, 2]
+SELECT id, unnest(generate_series(first_day, last_day, INTERVAL 1 DAY)) AS day FROM trips;
+```
+
+If an argument is NULL, so is the list. A step of zero gives an empty list, as in DuckDB, while it
+is an error in `FROM`. All lists of a batch of rows are in memory at the same time, also below `unnest`.
+
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
 `FROM main.sales AS s(day, amount)`.
