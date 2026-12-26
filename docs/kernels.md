@@ -69,7 +69,7 @@ only when needed, preserving cancellation before checking the final 38-digit
 result. Existing integer payloads stay unchanged. Decimal grouping keys remain
 unsupported; integer, Boolean and Date32 keys can group decimal aggregates.
 
-After input settles, context zero merges into the largest local table, at most
+After input settles, the first context that comes merges into the largest local table, at most
 32,768 source groups per invocation. Consumed local tables are released. Output
 uses independently owned batches of at most 32,768 groups and the existing
 one-batch queue. A full queue sleeps until the next pull; caller-held output does

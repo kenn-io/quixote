@@ -118,7 +118,9 @@ struct OutputState {
       --extra_count;
     }
     has_batch.store(batch.has_value(), std::memory_order_release);
-    if (wake_producer && first) *wake_producer |= std::exchange(producer_blocked, false);
+    // A wake-up readies every context that waits for a place, so let there be places for many of them.
+    if (wake_producer && first && 2 * Count() <= max_buffered && (!max_buffered_rows || 2 * buffered_rows <= max_buffered_rows))
+      *wake_producer |= std::exchange(producer_blocked, false);
     return first;
   }
   // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the

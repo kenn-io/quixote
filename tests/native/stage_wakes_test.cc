@@ -13,8 +13,10 @@
 #include "check.h"
 #include "chosen_order.h"
 #include "pipeline.h"
+#include "query.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "shared_subplan.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -38,11 +40,8 @@ struct SpillDirectory {
   const std::filesystem::path path = MakeTestDirectory("quixote-stage-wakes");
 };
 
-// Each query has a step for which a sleeping thread is needed: only the first context merges small groups, and it can
-// sleep while the others take the last input or end the stage before.
-void NothingStandsStill(size_t contexts) {
-  Fixture f(contexts);
-  // Over a single table of this size, a query would have only one context.
+// The table `t` with 42 rows. Over a single table of this size, a query would have only one context, so it is a union.
+void RegisterRows(Session& session) {
   std::vector<Query> halves;
   for (int64_t half = 0; half < 2; ++half) {
     std::vector<Batch> batches;
@@ -54,9 +53,16 @@ void NothingStandsStill(size_t contexts) {
       }
       batches.push_back(FixtureBatch(kPairs, {a, b}));
     }
-    halves.push_back(f.session.FromTable(Table::FromBatches(kPairs, std::move(batches))));
+    halves.push_back(session.FromTable(Table::FromBatches(kPairs, std::move(batches))));
   }
-  f.session.RegisterQuery("t", halves[0].UnionAll(halves[1]));
+  session.RegisterQuery("t", halves[0].UnionAll(halves[1]));
+}
+
+// Each query has a step for which others wait: one context merges small groups, and all others can sleep meanwhile or take
+// the last input and end the stage before.
+void NothingStandsStill(size_t contexts) {
+  Fixture f(contexts);
+  RegisterRows(f.session);
   const std::pair<const char*, uint64_t> queries[]{
       {"SELECT n, count(*) FROM (SELECT a, count(*) AS n FROM t GROUP BY a) GROUP BY n", 2},
       {"SELECT a, b, count(*) FROM t GROUP BY CUBE (a, b)", 4 + 42 + 42 + 1},
@@ -79,6 +85,34 @@ void NothingStandsStill(size_t contexts) {
         }
         CHECK(rows == expected);
       }
+    }
+  }
+}
+
+// If only one certain context could do a step, all others would wait until its thread has got up, in every small join and
+// grouping. So these end without any work of the first context.
+void TheOthersDoNotWaitForTheFirst() {
+  for (const std::string sql : {"SELECT a, count(*) FROM t GROUP BY a", "SELECT a, count(*) FROM t GROUP BY a LIMIT 2",
+                                "SELECT x.a, sum(y.b) FROM t x JOIN t y ON x.b = y.b GROUP BY x.a", "SELECT count(*) FROM t x JOIN t y ON x.b = y.b",
+                                "SELECT a, count(*) FROM (SELECT a FROM t JOIN (SELECT a FROM t WHERE b < 0) AS none USING (a)) GROUP BY a",
+                                "SELECT a, b, count(*) FROM t GROUP BY CUBE (a, b)"}) {
+    for (uint64_t seed = 0; seed < 25; ++seed) {
+      Fixture f;
+      RegisterRows(f.session);
+      f.order->Seed(seed);
+      const auto output = std::make_shared<OutputState>();
+      const auto planned = f.session.Sql(sql);
+      auto pipeline = PrepareQuery(QueryAccess::Data(planned), output, true, kContexts, 64 << 20);
+      const auto query = RuntimeAccess::Start(f.session, [&, invoke = std::move(pipeline.invoke)](QueryState& state, size_t index) mutable {
+        if (output->table) return InvokeResult::Finished;
+        const auto result = index ? invoke(state, index) : InvokeResult::Waiting;
+        if (!output->table) return result;
+        state.Wake();  // With the table the query is over. A caller would end it here.
+        return InvokeResult::Finished;
+      }, {}, [output] { output->Fail(); }, kContexts);
+      try { f.order->RunToEnd(*query); }
+      catch (const std::exception& error) { throw std::runtime_error("seed " + std::to_string(seed) + ", " + sql + ": " + error.what()); }
+      CHECK(output->table);
     }
   }
 }
@@ -336,7 +370,7 @@ int main() {
       {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
-      {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
+      {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
       {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
   int failed = 0;
   for (const auto& [name, test] : tests) {

@@ -2189,6 +2189,137 @@ void LargeLimitWorksInSteps() {
   CHECK(cuts >= 12);
 }
 
+// Every wake-up readies all contexts of a query. So a sort that empties a full queue wakes the
+// producers that wait there once, when half of it is free, and nobody for the other batches.
+void SortWakesProducersOnceForHalfAQueue() {
+  using namespace quixote::detail;
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  // The queue is full at 8 batches, or at 20 rows, which are 4 batches. A top-K of 2 rows keeps a heap.
+  struct Case { size_t batches; uint64_t max_rows; std::optional<uint64_t> limit; std::vector<bool> blocked; };
+  for (const auto& c : {Case{8, 0, {}, {true, true, true, false, false, false, false, false}},
+                        Case{4, 20, {}, {true, false, false, false}},
+                        Case{8, 0, 2, {true, true, true, false, false, false, false, false}}}) {
+    auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+    Session session(runtime, 192 << 20);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    input->internal_sink = true;
+    input->max_buffered = 8;
+    input->max_buffered_rows = c.max_rows;
+    for (size_t i = 0; i < c.batches; ++i) input->PushBatch(FixtureBatch(schema, {{5, 1, 4, 2, 3}}));
+    CHECK(input->Full());
+    input->producer_blocked = true;
+    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
+    plan->row_limit = c.limit;
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, input), plan, output, true);
+    std::vector<bool> blocked;
+    size_t visits = 0;
+    bool done = false;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      if (done) return InvokeResult::Finished;
+      if (index == 1) {
+        ++visits;
+        return InvokeResult::Waiting;
+      }
+      const auto before = input->Count();
+      const auto result = invoke(state, 0);
+      if (input->Count() < before) blocked.push_back(input->producer_blocked);
+      if (input->Count()) return result;
+      done = true;
+      state.Wake();
+      return InvokeResult::Finished;
+    }, {}, {}, 2);
+    query->Wait();
+    CHECK(blocked == c.blocked);
+    CHECK(visits <= 2);  // when the query starts, and for the free half
+  }
+}
+
+// Producers that sleep before a full queue wake up again, wherever the consumer pauses: when it has
+// taken some batches, but not half of them, and when the input itself pauses before its last ones.
+// A lost wake-up leaves the query asleep, so this test would not end.
+void ProducersWakeAfterEachPause(std::optional<uint64_t> limit, bool cancel) {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  constexpr size_t kBatches = 40, kLast = 3, kQueue = 8, kProducers = 3;
+  input->internal_sink = true;
+  input->max_buffered = kQueue;
+  auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
+  plan->row_limit = limit;
+  auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, input), plan, output, true);
+  // The mutex of the input protects `made`. The test moves the two limits.
+  size_t made = 0;
+  std::atomic<size_t> may_make{kBatches - kLast}, may_take{0};
+  std::atomic<unsigned> blocked{0};
+  std::atomic<size_t> paused{SIZE_MAX}, starved{0};
+  std::atomic<bool> done{false};
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (done) return InvokeResult::Finished;
+    if (index) {
+      {
+        std::lock_guard lock(input->mutex);
+        if (input->Full()) {
+          blocked |= 1U << index;
+          blocked.notify_all();
+          return input->BlockProducer();
+        }
+        if (made == may_make) return InvokeResult::Waiting;
+        input->PushBatch(FixtureBatch(schema, {{int64_t(kBatches - made), int64_t(made)}}));
+        if (++made == kBatches) input->finished = true;
+        input->Notify();
+      }
+      state.Wake();
+      return InvokeResult::Ready;
+    }
+    may_take.wait(0);  // Holds its thread, so that it can go on without a wake-up for the producers.
+    const auto taken = [&] {
+      std::lock_guard lock(input->mutex);
+      return made - input->Count();
+    };
+    if (const auto now = taken(); now == may_take) {
+      paused = now;
+      paused.notify_all();
+      return InvokeResult::Waiting;
+    }
+    const auto result = invoke(state, 0);
+    if (output->table) {
+      done = true;
+      state.Wake();
+      return InvokeResult::Finished;
+    }
+    if (result == InvokeResult::Waiting && taken() == kBatches - kLast) {
+      starved = 1;
+      starved.notify_all();
+    }
+    return result;
+  }, {}, {}, 1 + kProducers);
+  for (unsigned seen = 0; (seen = blocked.load()) != ((1U << kProducers) - 1) << 1;) blocked.wait(seen);
+  may_take = 3;
+  may_take.notify_all();
+  paused.wait(SIZE_MAX);
+  if (cancel) {
+    session.Cancel();
+    bool cancelled = false;
+    try { query->Wait(); }
+    catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+    CHECK(cancelled);
+  } else {
+    may_take = SIZE_MAX;
+    query->Wake();
+    starved.wait(0);
+    may_make = kBatches;
+    query->Wake();
+    query->Wait();
+    std::vector<Cell> expected;
+    for (size_t i = 0; i < kBatches; ++i) expected.insert(expected.end(), {int64_t(i), int64_t(kBatches - i)});
+    std::ranges::sort(expected);
+    if (limit) expected.resize(*limit);
+    CHECK(Values(*output->table) == expected);
+  }
+}
+
 void UnorderedOrdinalSortPreservesTies() {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({2, 1, 32 << 20});
@@ -4341,6 +4472,12 @@ void SortsWithParallelOutput() {
   for (const bool nulls : {false, true}) WinnersFarIntoABatch(nulls);
   LargeLimitWorksInSteps();
   SampleDoesNotFollowRepeatingKeys();
+
+  SortWakesProducersOnceForHalfAQueue();
+  for (const bool cancel : {false, true}) {
+    ProducersWakeAfterEachPause({}, cancel);
+    ProducersWakeAfterEachPause(5, cancel);
+  }
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
 }
