@@ -1308,11 +1308,12 @@ void DenseBatchesFollowTheKeys() {
         CHECK(!count || Values(table, 1) == std::vector<Cell>(batch->num_rows(), 1));
       }
       CHECK(keys == expected);
-      // One context fills up its second batch. Several share whole blocks of 65,536 numbers, and half a block if it is full.
-      CHECK(sizes == (contexts == 1 ? std::vector<size_t>{32'768, 26'832} : std::vector<size_t>{32'768, 7'488, 19'344}));
+      // 32,768 numbers always make a batch. After that it goes on up to 16,384 keys, in steps of so many numbers with one
+      // context, and of twice as many with several.
+      CHECK(sizes == (contexts == 1 ? std::vector<size_t>{32'768, 16'335, 10'497} : std::vector<size_t>{32'768, 7'488, 16'384, 2'960}));
     }
   }
-  // With little memory a batch takes fewer keys: 90 KiB are enough here, where all 20,000 at once would need 180.
+  // With little memory a batch takes fewer keys. This is enough for 8,192 of them, but not for 16,384.
   std::vector<Cell> sparse;
   for (int64_t k = 0; k < 20'000; ++k) sparse.push_back(4 * k);
   const auto fixture = FixtureBatch(schema, {sparse});

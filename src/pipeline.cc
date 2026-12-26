@@ -3498,11 +3498,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  // How many keys a batch from the arrays may have. All contexts together take an eighth of the free memory for it, but
-  // a step of 512 words is always allowed.
+  // How many keys a batch from the arrays may get, except that a step of 512 words is always allowed. With more, a small
+  // result would give fewer batches than there are threads. All contexts together take an eighth of the free memory for it.
   size_t DenseBatchRows(size_t publishers) const {
     constexpr size_t kRowBytes = sizeof(int64_t) + sizeof(uint64_t);  // a key and its count
-    return std::min<uint64_t>(32768, GroupHeadroom() / (publishers * 8 * kRowBytes));
+    return std::min<uint64_t>(16384, GroupHeadroom() / (publishers * 8 * kRowBytes));
   }
 
   // The words of the next batch from `begin` on, once MergeDenseRange has counted the keys of each block.
