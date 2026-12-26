@@ -1408,8 +1408,8 @@ class Parser {
   std::shared_ptr<TableRefAst> ParseTablePrimary() {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
-    // LATERAL makes no difference to unnest.
-    const bool lateral = AtKw("lateral") && (AtSym("(", 1) || (AtKw("unnest", 1) && AtSym("(", 2)));
+    // LATERAL makes no difference to unnest, range and generate_series.
+    const bool lateral = AtKw("lateral") && (AtSym("(", 1) || ((AtKw("unnest", 1) || AtKw("range", 1) || AtKw("generate_series", 1)) && AtSym("(", 2)));
     if (lateral) Advance();
     if (MatchSym("(")) {
       if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
@@ -1484,9 +1484,24 @@ class Parser {
         SetNesting(*ref);
       }
       ExpectSym(")");
+      const auto reads = [](const ExprAst& arg) { return CanReadColumns(arg) && !IsStandaloneExpr(arg, true); };
+      const bool numbered = AtKw("with") && AtKw("ordinality", 1);
+      if ((ref->name == "range" || ref->name == "generate_series") && ref->arg_names.empty() && (numbered || std::ranges::any_of(ref->func_args, reads))) {
+        // FROM t, range(t.n) is FROM t, unnest(range(t.n)). Without columns it is a table of its own, except to number it.
+        ExprAst list;
+        list.kind = ExprKind::Call;
+        list.pos = p;
+        list.text = "__" + ref->name;  // Here a step of zero is an error, see BindSeriesList.
+        list.args = std::move(ref->func_args);
+        FinalizeExpr(list);
+        ref->func_args.clear();
+        ref->func_args.push_back(std::move(list));
+        ref->series = std::exchange(ref->name, "unnest");
+        SetNesting(*ref);
+      }
       ref->lateral = ref->name == "unnest" && std::ranges::any_of(ref->func_args, CanReadColumns);
-      if (AtKw("with") && AtKw("ordinality", 1)) {
-        if (ref->name != "unnest") Fail(Peek().pos, "WITH ORDINALITY is supported only after unnest(...)", ErrorCode::NotImplemented);
+      if (numbered) {
+        if (ref->name != "unnest") Fail(Peek().pos, "WITH ORDINALITY is supported only after unnest(...), range(...) and generate_series(...)", ErrorCode::NotImplemented);
         Advance();
         Advance();
         ref->with_ordinality = true;

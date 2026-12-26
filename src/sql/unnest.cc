@@ -406,7 +406,7 @@ std::shared_ptr<TableRefAst> CrossJoin(detail::TreePtr<TableRefAst> left, detail
 // unnest(list) in FROM as a derived table, (SELECT names FROM (SELECT list AS l) s, unnest(s.l) AS u). As one, it can read
 // the outer query. The list cannot read the tables to its left there.
 std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
-  const std::string name = unnest.alias.empty() ? "unnest" : unnest.alias;
+  const std::string function = UnnestName(unnest), name = unnest.alias.empty() ? function : unnest.alias;
   const std::string list = detail::FoldAscii(name) == "__list" ? "__list_" : "__list";
   const auto column = [&](const std::string& qualifier, const std::string& text) {
     ExprAst out;
@@ -435,7 +435,7 @@ std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
   if (names.empty()) names.push_back(name);
   if (unnest.with_ordinality && names.size() < 2) names.push_back("ordinality");
   // The name of the function is a second name for the elements then, see PlanUnnest.
-  if (unnest.column_aliases.empty() && detail::FoldAscii(name) != "unnest") names.push_back("unnest");
+  if (unnest.column_aliases.empty() && detail::FoldAscii(name) != function) names.push_back(function);
   for (const auto& n : names) all.items.push_back({column(name, n), n, {}, {}});
   all.from = CrossJoin(derived(std::move(one), list), std::move(taken));
   return derived(std::move(all), name);
@@ -716,8 +716,8 @@ KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAs
     const auto hidden = before ? PlanFromClause(st, before.get()).columns : std::vector<ColumnRef>();
     if (!ListReadsOuter(*ref, hidden, outer.columns)) return {ref, {}};
     auto table = PlanKeyedTable(st, *UnnestAsTable(*ref), outer, domains, true);
-    if (ref->column_aliases.empty() && !ref->alias.empty() && detail::FoldAscii(ref->alias) != "unnest")
-      for (auto& c : table.rel.columns) c.second_name = c.second_name || c.folded_name == "unnest";
+    if (const auto function = UnnestName(*ref); ref->column_aliases.empty() && !ref->alias.empty() && detail::FoldAscii(ref->alias) != function)
+      for (auto& c : table.rel.columns) c.second_name = c.second_name || c.folded_name == function;
     return {PlannedTable(std::move(table.rel), ref->pos), {{std::move(table.domain), std::move(table.keys)}}};
   }
   if (ref->kind != TableRefKind::Join) {
@@ -969,9 +969,9 @@ bool AddNames(PlannerState& st, const TableRefAst& ref, std::vector<ColumnRef>& 
   std::vector<ColumnRef> columns;
   if (IsUnnest(ref)) {
     std::vector<std::string> names = ref.column_aliases;
-    names.insert(names.end(), {"unnest", "ordinality"});
+    names.insert(names.end(), {UnnestName(ref), "ordinality"});
     if (!ref.alias.empty()) names.push_back(ref.alias);
-    for (const auto& name : names) columns.push_back(NamedColumnOf(ref.alias.empty() ? "unnest" : ref.alias, name));
+    for (const auto& name : names) columns.push_back(NamedColumnOf(ref.alias.empty() ? UnnestName(ref) : ref.alias, name));
   } else if (ref.kind != TableRefKind::Subquery || ref.planned) {
     columns = PlanFromClause(st, &ref).columns;
   } else {

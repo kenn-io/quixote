@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "list_unnest.h"
+#include "list_series.h"
 #include "kernels.h"
 #include "kernels_output.h"
 #include "nested.h"
@@ -26,7 +27,8 @@ class Lists {
   explicit Lists(const Column& column, uint64_t first = 0)
       : offsets_(column.offsets.data()), validity_(column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr),
         first_(column.offset + first), width_(column.offset_width) {}
-  Elements At(uint64_t row) const {
+  // GCC decides anew about this one whenever something is added to the file. A call for each row costs up to 13 % more.
+  [[gnu::always_inline]] Elements At(uint64_t row) const {
     const auto at = first_ + row;
     // A null list can have elements in storage.
     if (validity_ && !bits::GetBit(validity_, at)) return {};
@@ -224,6 +226,8 @@ class UnnestStep {
   }
 
   static bool IsWide(const Type& type) { return type.has_byte_offsets() || type.is_nested(); }
+  // The type of the elements. Those of a series are numbers, which their column says of its parts.
+  static const Type& ElementsOf(const Type& lists) { return lists.fields().front().type; }
 
   // The bytes that an input row takes in each of its output rows, apart from values of a fixed width.
   uint64_t RepeatedBytes(std::span<const Column> columns, uint64_t row) const {
@@ -240,7 +244,7 @@ class UnnestStep {
   uint64_t ListedBytes(const Batch& rows, uint64_t begin, uint64_t end) const {
     uint64_t bytes = 0;
     for (const auto list : plan_->unnest->lists) {
-      const auto& type = input_->schema.fields[list].type.value_field().type;
+      const auto& type = ElementsOf(input_->schema.fields[list].type);
       const auto& column = Columns(rows)[list];
       if (!IsWide(type) || begin == end) continue;
       const auto first = static_cast<uint64_t>(StringOffset(column, column.offset + begin));
@@ -254,7 +258,7 @@ class UnnestStep {
   uint64_t ElementBytes(std::span<const Column> columns, uint64_t row, uint64_t place, uint64_t count) const {
     uint64_t bytes = 0;
     for (const auto list : plan_->unnest->lists) {
-      const auto& type = input_->schema.fields[list].type.value_field().type;
+      const auto& type = ElementsOf(input_->schema.fields[list].type);
       if (!IsWide(type)) continue;
       const auto elements = ElementsAt(columns[list], row);
       if (place < elements.count)
@@ -338,7 +342,9 @@ class UnnestStep {
       out.push_back(once ? values : GatherColumn(budget_, fields[i], values, index, true));
     }
     for (size_t i = 0; i < unnest.outputs.size(); ++i)
-      if (unnest.outputs[i].elements)
+      if (unnest.outputs[i].series)
+        out[i] = CountElements(budget_, columns[unnest.outputs[i].column], begin, heights, place, count);
+      else if (unnest.outputs[i].elements)
         out[i] = GatherElements(fields[i], Slice(columns[unnest.outputs[i].column], begin), count, index, runs);
     if (unnest.position)
       out.push_back(Positions(count, [&](uint64_t at) { return Longest(lists, begin + at) == 0; }, runs));
@@ -508,8 +514,22 @@ BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& col
   unnest->keep_empty = keep_empty;
   unnest->position = !position.empty();
   if (unnest->position) plan.schema.fields.push_back({position, Type::Int64, keep_empty, {}});
+  auto below = std::make_shared<BoundPlan>(input);
+  // The list of a series that a projection makes only for this step is not made. In steps of months each value depends on
+  // the one before it, so those stay lists.
+  const bool projects = !input.AddsColumns() && !input.ExtendsRows() && !input.aggregate && !input.row_limit && !input.single_row &&
+                        input.order.empty() && input.distinct == BoundPlan::Distinct::None;
+  for (const auto c : unnest->lists) {
+    if (!projects || input.values[c]->op != Op::Series || input.values[c]->length) continue;
+    auto parts = std::make_shared<BoundExpr>(*input.values[c]);
+    parts->op = Op::SeriesParts;
+    parts->type = below->schema.fields[c].type = SeriesPartsType();
+    parts->nullable = below->schema.fields[c].nullable = false;
+    below->values[c] = std::move(parts);
+    unnest->outputs[c].series = true;
+  }
   plan.unnest = std::move(unnest);
-  plan.upstream = std::make_shared<BoundPlan>(input);
+  plan.upstream = std::move(below);
   // The projection after it hands the output over, and finds a name that is there twice.
   auto out = BindInput(plan.schema);
   out.upstream = std::make_shared<BoundPlan>(std::move(plan));

@@ -916,6 +916,8 @@ BoundVal BindUnnestCall(PlannerState& st, const ExprAst& ast, const std::vector<
 void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls, DomainRows* rows);
 // Whether this is unnest(...) in FROM.
 bool IsUnnest(const TableRefAst& ref);
+// The name of the function that the statement has for such a table: unnest, range or generate_series.
+std::string UnnestName(const TableRefAst& ref);
 // The rows of `left` with the columns of unnest(...) beside them. `keep_empty` is for a LEFT JOIN.
 Relation PlanUnnest(PlannerState& st, const TableRefAst& ref, Relation left, bool keep_empty);
 // Plans a join whose right side is, or starts with, `unnest`. Conditions for the result go to `above`.
@@ -927,8 +929,9 @@ std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_
 
 // range and generate_series in FROM, or nullopt for another table function (series.cc).
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
-// The same two as functions that make a list, or nullopt for another one.
-std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+// The same two as functions that make a list, or nullopt for another one. As __range and __generate_series they come from
+// FROM with columns, where a step of zero is an error.
+std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& name, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                                        GroupEnv* group_env, std::vector<WindowBinding>* windows);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
