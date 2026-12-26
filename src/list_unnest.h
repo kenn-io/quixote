@@ -9,6 +9,7 @@ struct UnnestPlan {
   struct Output {
     size_t column;  // of the input
     bool elements;  // the elements of that list, or else its value once for each of them
+    bool series = false;  // The column has Op::SeriesParts, and the elements are counted.
   };
   std::vector<size_t> lists;     // all of them, as each can be the longest one
   std::vector<Output> outputs;   // in the order of the output columns
