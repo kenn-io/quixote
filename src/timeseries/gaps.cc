@@ -41,7 +41,9 @@ uint64_t BindEvery(const FrameBound& every, const Type& type) {
   if (edges->start.distance != edges->end.distance)
     throw EngineError(ErrorCode::Invalid, "the time between two rows of fill_gaps is not a whole number of units of " + type.ToString());
   if (edges->end.distance <= 0) throw EngineError(ErrorCode::Invalid, "the time between two rows of fill_gaps must be positive");
-  return static_cast<uint64_t>(std::min(edges->end.distance, Int128{UINT64_MAX}));
+  if (edges->end.distance > Int128{UINT64_MAX})
+    throw EngineError(ErrorCode::Invalid, "the time between two rows of fill_gaps is longer than any distance of two values of " + type.ToString());
+  return static_cast<uint64_t>(edges->end.distance);
 }
 
 // Whether two times are at most so far apart.
@@ -51,16 +53,18 @@ Expr IsWithin(const Expr& time, const Expr& since, const FrameBound& within, con
   const auto edge = BindFrame(both, {&type, 1})->end;
   if (edge.months) throw EngineError(ErrorCode::Invalid, "the longest time to carry a value must have a fixed length, not months");
   if (edge.distance < 0) throw EngineError(ErrorCode::Invalid, "the longest time to carry a value cannot be negative");
-  const auto most = [&](Int128 distance) { return Lit(static_cast<int64_t>(std::min(distance, Int128{INT64_MAX}))); };
   if (type.integer_bits()) {
     const auto wide = Type::Decimal128(38, 0);  // Two integers can lie further apart than an integer holds.
-    return time.Cast(wide).Subtract(since.Cast(wide)).LessEqual(most(edge.distance).Cast(wide));
+    const auto most = LitUInt64(static_cast<uint64_t>(std::min(edge.distance, Int128{UINT64_MAX})));
+    return time.Cast(wide).Subtract(since.Cast(wide)).LessEqual(most.Cast(wide));
   }
-  // An interval is a whole number of microseconds, and so is the distance of two times on one grid.
-  const auto per_day = type.is_time() ? 86'400 * TicksPerSecond(type.unit()) : TicksPerDay(type);
-  constexpr Int128 kMicros = 86'400'000'000;
-  const auto micros = kMicros >= per_day ? std::min(edge.distance, Int128{INT64_MAX}) * (kMicros / per_day) : edge.distance / (per_day / kMicros);
-  return time.DateDiff("microsecond", since).LessEqual(most(micros));
+  // The distance in the unit of the type, because another one can overflow. Only nanoseconds need microseconds. An
+  // interval is a whole number of them, and so is the distance of two times on one grid.
+  const bool nanos = !type.is_date() && type.unit() == TimeUnit::Nano;
+  const char* unit = type == Type::Date32 ? "day" : type.is_date() || type.unit() == TimeUnit::Milli ? "millisecond"
+                   : type.unit() == TimeUnit::Second ? "second" : "microsecond";
+  const auto most = std::min(nanos ? edge.distance / 1000 : edge.distance, Int128{INT64_MAX});
+  return time.DateDiff(unit, since).LessEqual(Lit(static_cast<int64_t>(most)));
 }
 
 [[noreturn]] void ThrowGap(const Gap& gap, const Schema& schema, std::span<const Column> columns, uint64_t row,

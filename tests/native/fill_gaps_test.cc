@@ -127,6 +127,12 @@ void EveryTypeOfTime() {
   const int64_t third = INT64_C(6148914691236517205);
   CHECK(times(Type::Int64, {INT64_MIN, INT64_MAX}, third, INT64_MAX) ==
         std::pair(V{INT64_MIN, INT64_MIN + third, INT64_MIN + third + third, INT64_MAX}, V{5, 5, kNull, 6}));
+  CHECK(times(Type::Int64, {INT64_MIN, INT64_MAX}, third, LitUInt64(UINT64_MAX)).second == (V{5, 5, 5, 6}));
+  // A million years, which are more microseconds than an Int64 holds.
+  CHECK(times(Type::Date32, {-200'000'000, 200'000'000}, {200'000'000, "day"}, {1, "day"}).second == (V{5, kNull, 6}));
+  CHECK(times(Type::Date32, {-200'000'000, 200'000'000}, {200'000'000, "day"}, {200'000'000, "day"}).second == (V{5, 5, 6}));
+  const int64_t era = INT64_C(20'000'000'000'000);  // in seconds
+  CHECK(times(Type::Timestamp(TimeUnit::Second), {-era, era}, {era, "second"}, {1, "minute"}).second == (V{5, kNull, 6}));
   CHECK(times(Type::UInt64, {INT64_MAX - 1, INT64_MIN + 1}, 1).first == (V{INT64_MAX - 1, INT64_MAX, INT64_MIN, INT64_MIN + 1}));
 }
 
@@ -187,6 +193,7 @@ void Refusals() {
   CHECK(has(error({0, 1}, {}, {}), "needs the time between two rows") && has(error({0, 1}, {}, {1, "month"}), "fixed length"));
   CHECK(has(error({0, 1}, {}, {0, "second"}), "positive") && has(error({0, 1}, {}, {-1, "second"}), "positive"));
   CHECK(has(error({0, 1}, {}, {1500, "millisecond"}), "whole number of units"));
+  CHECK(has(error({0, 1}, {}, {INT64_MAX, "week"}), "longer than any distance"));
   CHECK(has(error({0, 1}, {}, minute, {{"close"}, {}, {-1, "second"}}), "cannot be negative"));
   CHECK(has(error({0, 1}, {}, minute, {{"close"}, {}, {1, "month"}}), "fixed length"));
   CHECK(has(error({0, 1}, {"none"}, minute), "unknown column: none") && has(error({0, 1}, {}, minute, {}, "none"), "unknown column: none"));
