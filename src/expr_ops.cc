@@ -372,37 +372,41 @@ void GreatestByRow(const BoundExpr& expr, const Vector& left, const Vector& righ
 }
 
 // (value >= low) AND (value <= high) under the rules for errors and nulls: a null, but not an error, hides the error of the
-// other side in its comparison. An error in a comparison that is left fails the row.
+// other side in its comparison. An error in a comparison that is left fails the row. compare(upper, row) has the sign of the
+// value against a bound. Not inline, so that the loop of one type is the same whatever else is around it.
+template <class Compare>
+[[gnu::noinline]] void BetweenByRow(const BoundExpr& expr, const Vector& value, const Vector& low, const Vector& high, uint64_t count,
+                                    const Selection& selection, KernelScratch::Slot& out, Vector& result, const Compare& compare) {
+  struct Truth { bool valid, value, failed; };
+  ComputeRows(expr, count, selection, out, result, [&](size_t row, bool& valid, bool& failed) {
+    const bool value_failed = Failed(value, row), value_null = !value_failed && !Valid(value, row);
+    const auto test = [&](const Vector& bound, bool at_least) -> Truth {
+      const bool bound_failed = Failed(bound, row);
+      if (value_null || (!bound_failed && !Valid(bound, row))) return {false, false, false};
+      if (value_failed || bound_failed) return {false, false, true};
+      const int cmp = compare(&bound == &high, row);
+      return {true, at_least ? cmp >= 0 : cmp <= 0, false};
+    };
+    const auto within = [&](const Vector& from, const Vector& to) -> Truth {
+      const auto a = test(from, true), b = test(to, false);
+      if (a.failed || b.failed) return {false, false, true};
+      return {(a.valid && b.valid) || (a.valid && !a.value) || (b.valid && !b.value), a.value && b.value, false};
+    };
+    auto truth = within(low, high);
+    if (expr.value) {  // SYMMETRIC
+      const auto other = within(high, low);
+      if (truth.failed || other.failed) truth = {false, false, true};
+      else truth = {(truth.valid && other.valid) || (truth.valid && truth.value) || (other.valid && other.value), truth.value || other.value, false};
+    }
+    failed = truth.failed;
+    valid = truth.valid;
+    out.values[row] = truth.value;
+  });
+}
+
 void BetweenByRow(const BoundExpr& expr, const Vector& value, const Vector& low, const Vector& high, uint64_t count,
                   const Selection& selection, KernelScratch::Slot& out, Vector& result) {
-  struct Truth { bool valid, value, failed; };
-  // The value and a bound, compared by compare(bound, row).
-  const auto run = [&](const auto& compare) {
-    ComputeRows(expr, count, selection, out, result, [&](size_t row, bool& valid, bool& failed) {
-      const bool value_failed = Failed(value, row), value_null = !value_failed && !Valid(value, row);
-      const auto test = [&](const Vector& bound, bool at_least) -> Truth {
-        const bool bound_failed = Failed(bound, row);
-        if (value_null || (!bound_failed && !Valid(bound, row))) return {false, false, false};
-        if (value_failed || bound_failed) return {false, false, true};
-        const int cmp = compare(&bound == &high, row);
-        return {true, at_least ? cmp >= 0 : cmp <= 0, false};
-      };
-      const auto within = [&](const Vector& from, const Vector& to) -> Truth {
-        const auto a = test(from, true), b = test(to, false);
-        if (a.failed || b.failed) return {false, false, true};
-        return {(a.valid && b.valid) || (a.valid && !a.value) || (b.valid && !b.value), a.value && b.value, false};
-      };
-      auto truth = within(low, high);
-      if (expr.value) {  // SYMMETRIC
-        const auto other = within(high, low);
-        if (truth.failed || other.failed) truth = {false, false, true};
-        else truth = {(truth.valid && other.valid) || (truth.valid && truth.value) || (other.valid && other.value), truth.value || other.value, false};
-      }
-      failed = truth.failed;
-      valid = truth.valid;
-      out.values[row] = truth.value;
-    });
-  };
+  const auto run = [&](const auto& compare) { BetweenByRow(expr, value, low, high, count, selection, out, result, compare); };
   const auto &type = expr.left->type, &low_type = expr.right->type, &high_type = expr.otherwise->type;
   const auto sign = [](const auto& a, const auto& b) { return (a > b) - (a < b); };
   const auto lane = [&](bool upper, size_t row) { return ReadLane(upper ? high : low, row); };
