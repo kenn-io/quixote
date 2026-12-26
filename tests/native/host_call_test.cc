@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <set>
 #include <span>
 #include <string>
@@ -1052,6 +1053,34 @@ void ATaskWithoutMemoryLeavesTheRestAlone() {
     CHECK(call < 20);
   }
 }
+// A source fills the same memory for each batch, and gives the query a new one made from it. It waits until the memory is
+// free again. That is so when the call that let go of it is over.
+void ASourceReusesItsMemory() {
+  struct Reuses final : BatchSource {
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override {
+      if (calls++ == 100) return {};
+      released.acquire();
+      const std::shared_ptr<int64_t> value(&memory, [this](auto*) { released.release(); });
+      std::vector<detail::Column> columns;
+      columns.emplace_back(detail::Buffer::Import(ledger, value, std::as_bytes(std::span(value.get(), 1))));
+      (void)detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), kX, 1, columns);
+      return Row(1);
+    }
+    void RequestCancel() noexcept override {}
+    int64_t memory = 1;
+    int calls = 0;
+    std::counting_semaphore<> released{1};
+    std::shared_ptr<detail::MemoryLedger> ledger = std::make_shared<detail::MemoryLedger>();
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  for (const bool all : {false, true}) {
+    const Quick quick(all);
+    Session session(runtime, 32 * MiB);
+    CHECK(Values(From(session, std::make_shared<Reuses>()).Select({Col("x").Sum()}).Collect()) == Cells{100});
+  }
+}
+
 // A batch does not have the schema that the source had. Its release function waits until the source is cancelled.
 void AChangedSchemaIsToldFirst() {
   struct Changing final : BatchSource {
@@ -1101,6 +1130,7 @@ int main(int count, char** names) {
       {"large", LargeArraysDoNotPileUp},
       {"no memory", ABatchNeedsNoMemoryToWait},
       {"changed", AChangedSchemaIsToldFirst},
+      {"reuses", ASourceReusesItsMemory},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
       {"calls end", ACancelEndsTheCalls},
       {"released", AStreamIsReleasedOnce},
