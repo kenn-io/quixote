@@ -171,6 +171,11 @@ class RadixGroupState {
   // partition is grouped, and the limit does not free the text of the groups
   // it drops.
   void Defer();
+  bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
+  // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
+  static std::optional<uint64_t> DeferredBytes(const BoundPlan& plan, uint64_t rows);
+  // The most rows that wait in one partition.
+  size_t LongestQueue() const;
 
   // Whether the worker has handed over all the groups it held when the
   // partitions were made, and how many groups of its current state it has
