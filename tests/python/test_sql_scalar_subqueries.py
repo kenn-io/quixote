@@ -151,6 +151,19 @@ def test_a_window_reads_a_group_key_that_is_a_subquery(session, db):
     assert [(row["k"], row["r"]) for row in rows(ranks)] == [(True, 1), (True, 1)]
 
 
+def test_a_group_key_with_a_subquery_can_name_its_column_in_another_way(session):
+    # The table has a column current_date, so with quotes and without, the name means that one.
+    t = "(VALUES (2000, 1), (2001, 2)) t(\"current_date\", i)"
+    for names, first in ((("current_date", '"current_date"', 't."current_date"'), 2001), (("i", "t.i", "T.I"), 2)):
+        for key in names:
+            for name in names:
+                sql = f"SELECT (SELECT 1) AS n, {key} + n AS a, {name} + n AS b FROM {t} GROUP BY a, n ORDER BY a"
+                assert rows(session.execute(sql)) == [{"n": 1, "a": first + i, "b": first + i} for i in range(2)], sql
+    # Without such a column, the name in quotes is unknown.
+    with pytest.raises(ValueError, match="unknown column: current_date"):
+        session.sql('SELECT (SELECT 1) AS n, year(current_date) + n AS a, year("current_date") + n AS b GROUP BY a, n')
+
+
 def test_deeply_nested_and_or_over_scalar_subqueries(session, db):
     condition = "id = 0"
     for level in range(40):
