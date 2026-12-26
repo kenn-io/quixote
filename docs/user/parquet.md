@@ -208,6 +208,9 @@ fits without a decision:
 This holds for the fields of a struct, list or map too. Any other type is an error, such as a
 date where the table has a timestamp. Scan such files on their own and cast the column.
 
+Old files can have timestamps as INT96, which says neither a unit nor a time zone. They fit any
+`Timestamp` of the table. Digits that it has no place for are cut off.
+
 This part of the interface is experimental.
 
 ### Write to your own storage
@@ -255,8 +258,8 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as INT96 or
-UUID. SQL reads the other columns, and a query that needs such a column fails and names
+A file can also have columns of a type that is not in this table, such as UUID.
+SQL reads the other columns, and a query that needs such a column fails and names
 it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
 name the columns that you want. In Python and C++, pass the columns to read to the scan.
 
@@ -266,7 +269,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as nanoseconds without a time zone. That reaches from 1677 to 2262, and any other value is an error. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |

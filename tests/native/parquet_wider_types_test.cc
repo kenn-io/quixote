@@ -254,6 +254,92 @@ void DamageDoesNotPass(const std::filesystem::path& fixtures) {
   }
 }
 
+// The same file with these INT96 in place of the values of its last column, which our writer cannot make. Each has the
+// nanoseconds of a day and the number of that day.
+std::shared_ptr<const Bytes> WithInt96(const Bytes& file, const std::vector<std::pair<int64_t, int32_t>>& values) {
+  namespace format = quixote::detail::parquet_format;
+  std::string body;
+  for (const auto& [nanos, day] : values)
+    body.append(reinterpret_cast<const char*>(&nanos), 8).append(reinterpret_cast<const char*>(&day), 4);
+  format::PageHeader header;
+  header.__set_type(format::PageType::DATA_PAGE);
+  header.__set_uncompressed_page_size(static_cast<int32_t>(body.size()));
+  header.__set_compressed_page_size(static_cast<int32_t>(body.size()));
+  format::DataPageHeader page;
+  page.__set_num_values(static_cast<int32_t>(values.size()));
+  page.__set_encoding(format::Encoding::PLAIN);
+  page.__set_definition_level_encoding(format::Encoding::RLE);
+  page.__set_repetition_level_encoding(format::Encoding::RLE);
+  header.__set_data_page_header(page);
+  using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
+  const auto out = std::make_shared<Transport>();
+  quixote_thrift::thrift::protocol::TCompactProtocolT<Transport> protocol(out);
+  header.write(&protocol);
+  const auto bytes = out->getBufferAsString() + body;
+  uint32_t length;
+  std::memcpy(&length, file.data() + file.size() - 8, 4);
+  const auto start = file.size() - 8 - length;
+  // The page goes between the others and the footer.
+  auto longer = file;
+  const auto* from = reinterpret_cast<const std::byte*>(bytes.data());
+  longer.insert(longer.begin() + static_cast<std::ptrdiff_t>(start), from, from + bytes.size());
+  return WithFooter(longer, [&](auto& footer) {
+    auto& field = footer.schema.back();
+    const auto name = field.name;
+    field = {};
+    field.__set_name(name);
+    field.__set_type(format::Type::INT96);
+    field.__set_repetition_type(format::FieldRepetitionType::REQUIRED);
+    auto& chunk = footer.row_groups.at(0).columns.back();
+    CHECK(footer.row_groups.size() == 1 && chunk.meta_data.num_values == static_cast<int64_t>(values.size()) && !footer.column_orders.empty());
+    format::ColumnMetaData column;
+    column.__set_type(format::Type::INT96);
+    column.__set_encodings({format::Encoding::PLAIN});
+    column.__set_path_in_schema({name});
+    column.__set_codec(format::CompressionCodec::UNCOMPRESSED);
+    column.__set_num_values(chunk.meta_data.num_values);
+    column.__set_total_uncompressed_size(static_cast<int64_t>(bytes.size()));
+    column.__set_total_compressed_size(static_cast<int64_t>(bytes.size()));
+    column.__set_data_page_offset(static_cast<int64_t>(start));
+    // Nobody may use bounds of this type. These are wrong.
+    format::Statistics stats;
+    stats.__set_min_value(body.substr(0, 12));
+    stats.__set_max_value(body.substr(0, 12));
+    column.__set_statistics(stats);
+    chunk = {};
+    chunk.__set_file_offset(0);
+    chunk.__set_meta_data(column);
+  });
+}
+
+// INT96 says neither the unit nor the zone of its timestamps. The table does.
+void TheTableDecidesAboutInt96() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  constexpr int32_t k1970 = 2'440'588, kFirst = 1'721'426, kLast = 5'373'484;  // The others are 0001-01-01 and 9999-12-31.
+  const auto file = InMemory(WithInt96(*Load(folder.Write(session, "SELECT range AS id, 0 AS t FROM range(1, 5)")),
+      {{1'999, k1970}, {1'000'000, kFirst}, {86'399'999'999'999, kLast}, {1'000, k1970}}), "old.parquet");
+  const auto table = [&](const Type& type) {
+    session.RegisterQuery("t", ScanParquet(session, {file}, {.columns = {{.name = "id", .type = Type::Int64}, {.name = "t", .type = type}}}));
+  };
+  using Lines = std::vector<std::string>;
+  const std::string texts = "SELECT id, CAST(t AS VARCHAR) FROM t ORDER BY id";
+  table(Type::Timestamp(TimeUnit::Micro));
+  CHECK(Ask(session, texts) == (Lines{"1|1970-01-01 00:00:00.000001", "2|0001-01-01 00:00:00.001", "3|9999-12-31 23:59:59.999999", "4|1970-01-01 00:00:00.000001"}));
+  CHECK(Ask(session, "SELECT count(*), sum(id) FROM t WHERE t < TIMESTAMP '1960-01-01' OR t > TIMESTAMP '2500-01-01'") == Lines{"2|5"});
+  CHECK(Ask(session, "SELECT count(*), sum(id) FROM t WHERE t = TIMESTAMP '1970-01-01 00:00:00.000001'") == Lines{"2|5"});
+  CHECK(Ask(session, "SELECT CAST(min(t) AS VARCHAR), CAST(max(t) AS VARCHAR) FROM t") == Lines{"0001-01-01 00:00:00.001|9999-12-31 23:59:59.999999"});
+  table(Type::Timestamp(TimeUnit::Micro, "UTC"));
+  CHECK(Ask(session, texts + " LIMIT 1") == Lines{"1|1970-01-01 00:00:00.000001+00"});
+  table(Type::Timestamp(TimeUnit::Milli));
+  CHECK(Ask(session, texts + " LIMIT 2") == (Lines{"1|1970-01-01 00:00:00", "2|0001-01-01 00:00:00.001"}));
+  table(Type::Timestamp(TimeUnit::Nano));
+  CHECK(Ask(session, "SELECT sum(id) FROM t") == Lines{"10"});
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)session.Sql(texts).Collect(); }), "\"t\" has an INT96 timestamp outside of the range of its type timestamp(ns)"));
+  for (const auto& type : {Type(Type::Int64), Type(Type::Date32), Type::Time(TimeUnit::Nano)})
+    CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(type); }), "is timestamp(ns)"));
+}
+
 void OtherTypesAreErrors() {
   Folder folder;
   Session session(MakeTestRuntime());
@@ -279,6 +365,7 @@ int main(int argc, char** argv) {
       {"every way", AColumnCanChangeInEveryWay},
       {"large page", ALargePageIsWidenedInPlace},
       {"damage", [&] { DamageDoesNotPass(fixtures); }},
+      {"int96", TheTableDecidesAboutInt96},
       {"other types", OtherTypesAreErrors},
   };
   int failed = 0;

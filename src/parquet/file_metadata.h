@@ -19,12 +19,15 @@ enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported
 struct ValueEncoding {
   uint8_t bytes;
   bool big_endian;
-  // Not 0 if the file has narrower numbers than the column: their width. The reader widens each page and the
-  // footer each bound, so that whatever comes after them only sees numbers of `bytes`.
+  // Not 0 if the numbers in the file have another width than those of the column: that width. The reader converts each
+  // page and the footer each bound, so that whatever comes after them only sees numbers of `bytes`.
   uint8_t stored = 0;
 };
-// Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
-void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
+// The width of an INT96, which only holds timestamps, of files from before there was a type for them.
+constexpr uint8_t kInt96Bytes = 12;
+// Turns INT32 into INT64, FLOAT into DOUBLE, or INT96 into a timestamp, for a column of type `to_type`. False if a
+// timestamp does not fit.
+bool ConvertNumbers(Type to_type, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;

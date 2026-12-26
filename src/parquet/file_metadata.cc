@@ -10,6 +10,7 @@
 #include "file.h"
 #include "scan_predicate.h"
 #include "table_columns.h"
+#include "temporal.h"
 #include "runtime_filter.h"
 #include "utf8_check.h"
 #include "quixote/error.h"
@@ -147,6 +148,10 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
       (!field.__isset.converted_type || field.converted_type == format::ConvertedType::UTF8)) {
     encoding = {0, false};
     return Type::Utf8;
+  }
+  if (field.type == format::Type::INT96 && !field.__isset.logicalType && !field.__isset.converted_type) {
+    encoding = {8, false, kInt96Bytes};
+    return Type::Timestamp(TimeUnit::Nano);
   }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
     Unsupported(TypeInFile(field));
@@ -522,7 +527,29 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
 }
 }
 
-void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to) {
+namespace {
+// Each INT96 has the nanoseconds of a day, and then the number of that day, counted from the year 4714 BC. What a column
+// has no digits for is cut off towards the past, as in DuckDB.
+bool ConvertInt96(TimeUnit unit, std::span<const std::byte> from, std::byte* to) {
+  constexpr int64_t kDayOf1970 = 2'440'588;
+  const int64_t ticks = TicksPerSecond(unit), nanos_per_tick = 1'000'000'000 / ticks;
+  bool fit = true;
+  for (size_t i = 0; i < from.size() / kInt96Bytes; ++i) {
+    int64_t nanos;
+    int32_t day;
+    std::memcpy(&nanos, from.data() + i * kInt96Bytes, sizeof(nanos));
+    std::memcpy(&day, from.data() + i * kInt96Bytes + sizeof(nanos), sizeof(day));
+    const Int128 time = Int128(day - kDayOf1970) * (86'400 * ticks) + nanos / nanos_per_tick - (nanos % nanos_per_tick < 0);
+    const auto value = static_cast<int64_t>(time);
+    fit &= value == time;
+    std::memcpy(to + i * sizeof(value), &value, sizeof(value));
+  }
+  return fit;
+}
+}  // namespace
+
+bool ConvertNumbers(Type to_type, std::span<const std::byte> from, std::byte* to) {
+  if (to_type.id() == TypeId::Timestamp) return ConvertInt96(to_type.unit(), from, to);
   const auto widen = [&]<class Narrow, class Wide>(Narrow, Wide) {
     const auto* in = from.data();
     const auto count = from.size() / sizeof(Narrow);
@@ -533,9 +560,10 @@ void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to) {
       std::memcpy(to + i * sizeof(Wide), &number, sizeof(Wide));
     }
   };
-  if (wide.is_floating()) widen(float{}, double{});
-  else if (wide.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
+  if (to_type.is_floating()) widen(float{}, double{});
+  else if (to_type.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
   else widen(int32_t{}, int64_t{});
+  return true;
 }
 
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding) {
@@ -689,7 +717,7 @@ struct FilterIndex {
 };
 
 std::string_view WideBound(Type type, std::string_view bound, int64_t& to) {
-  WidenNumbers(type, std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
+  ConvertNumbers(type, std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
   return {reinterpret_cast<const char*>(&to), sizeof(to)};
 }
 
@@ -1770,8 +1798,10 @@ struct FooterSchema {
 
 // Whether each value of a file is one of the wider type of the table, without a decision about it. A date has no time
 // of day, and an integer has no scale, so these are no timestamps and decimals. For numbers that take four bytes in
-// the file and eight in the table, `encoding` says so then.
+// the file and eight in the table, `encoding` says so then. INT96 says neither the unit nor the zone of its timestamps,
+// so there the table decides.
 bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
+  if (encoding.stored == kInt96Bytes) return want.id() == TypeId::Timestamp;
   if (type.id() == TypeId::Decimal128) return want.id() == type.id() && want.scale() == type.scale() && want.precision() > type.precision();
   const bool integers = type.integer_bits() && want.integer_bits() > type.integer_bits() &&
                         type.is_unsigned_integer() == want.is_unsigned_integer();
@@ -1978,7 +2008,8 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
       const auto leaf = roots[index].first_leaf + l;
       if (leaf >= leaves.size() || plan->slots[leaf] == SIZE_MAX)
         throw EngineError(ErrorCode::Internal, "Parquet field does not match its schema");
-      const bool type_order = parsed.column_orders.size() == leaves.size() &&
+      // The bounds of INT96 are not used, because writers did not agree on their order.
+      const bool type_order = parsed.column_orders.size() == leaves.size() && encodings[l].stored != kInt96Bytes &&
           parsed.column_orders[leaf].__isset.TYPE_ORDER &&
           !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;

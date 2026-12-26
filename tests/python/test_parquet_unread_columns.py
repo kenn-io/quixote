@@ -1,5 +1,4 @@
 """A Parquet file can have columns of a type that Quixote cannot read. That is an error only for a query that needs one."""
-import datetime
 import decimal
 import os
 import uuid
@@ -13,10 +12,8 @@ import quixote as qe
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
-TIMES = pa.array([datetime.datetime(2020, 1, 1), None, datetime.datetime(1900, 5, 5)], pa.timestamp("ns"))
 # The column, and what the error says about its type.
 UNREAD = {
-    "int96": (TIMES, "INT96"),
     "fixed bytes": (pa.array([b"abcde", None, b"fghij"], pa.binary(5)), r"FIXED_LEN_BYTE_ARRAY\(5\)"),
     "uuid": (pa.array([uuid.UUID(int=i).bytes for i in range(3)], pa.uuid()), r"FIXED_LEN_BYTE_ARRAY\(16\) with the annotation UUID"),
     "half": (pa.array([1.5, None, 2.5], pa.float16()), r"FIXED_LEN_BYTE_ARRAY\(2\) with the annotation FLOAT16"),
@@ -27,7 +24,7 @@ UNREAD = {
 
 def write(path, column, **others):
     table = pa.table({"i": pa.array([1, 2, 3], pa.int64()), "x": column, "s": ["a", "b", None], **others})
-    pq.write_table(table, path, use_deprecated_int96_timestamps=column is TIMES)
+    pq.write_table(table, path)
     return str(path)
 
 
@@ -46,9 +43,8 @@ def sql(session, text, **paths):
     return rows(session.sql(text))
 
 
-# PyArrow writes INT96 for this file only as a column.
-@pytest.mark.parametrize("name, nested", [(name, nested) for name in UNREAD for nested in ("no", "list", "struct", "map")
-                                          if name != "int96" or nested == "no"])
+@pytest.mark.parametrize("nested", ["no", "list", "struct", "map"])
+@pytest.mark.parametrize("name", UNREAD)
 def test_other_columns_can_be_read(tmp_path, name, nested):
     column, kind = UNREAD[name]
     if nested == "list":
