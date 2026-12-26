@@ -58,6 +58,9 @@ the files have not changed, and drops the rest.
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
+Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level up to 22,
+for smaller files that take more time and memory to write. In SQL, write
+`COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. A dictionary takes at most as much space as two pages without
 one, so larger pages allow dictionaries with more values. With little memory left, the
@@ -238,6 +241,7 @@ The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` an
   column: its own ID, then those of the fields inside it. A list of numbers has two IDs: its own and that of its element.
   A map has its own and those of its key and its value.
 - **Disk.** The writer keeps page indexes in a temporary file on the local disk until the end.
+
 ## Supported files
 
 Struct, List, LargeList and Map can contain any supported scalar or nested

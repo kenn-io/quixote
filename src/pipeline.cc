@@ -808,8 +808,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         bytes && scan_ahead_ && !input_->scan->IsPositionFetch()) {
       ahead_ = std::make_unique<ReadAhead>();
       ahead_->max_bytes = std::min(bytes, output_->ahead_bytes);
-      // Without a filter, the rows that a limit takes are the first ones of the file.
-      if (!filtered_ && plan_->distinct == BoundPlan::Distinct::None) ahead_->end = output_->wanted_rows;
+      ahead_->end = RowsEnd();
       ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
       // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
       if (output_->may_stop && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;
@@ -839,8 +838,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (input_->scan && !eof_) {
       ProfileScope open(output_->scan_op);
       scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
-      scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
-      if (input_->scan->ReadsHostFiles()) scan_->SetOwner(*this);
+      auto parts = projection;
+      const bool host = input_->scan->ReadsHostFiles();
+      // The application would have to read the dictionaries again for each part.
+      if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
+      parts.end_row = RowsEnd();
+      scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
+      if (host) scan_->SetOwner(*this);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
         const auto key = projection.outputs[plan_->keys.front()->column];
@@ -933,30 +937,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
-      FreeSpent(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
-  }
-
-  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
-  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
-  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
-  void Spend(std::optional<Batch>& batch) {
-    if (batch && IsForeign(*batch, *budget_)) {
-      spent_.push_back(*batch);
-      has_spent_.store(true, std::memory_order_relaxed);
-    }
-    batch.reset();
-  }
-  void FreeSpent(QueryState& query) {
-    if (!has_spent_.load(std::memory_order_relaxed)) return;
-    std::vector<Batch> spent;
-    {
-      std::lock_guard lock(mutex_);
-      spent.swap(spent_);
-      has_spent_.store(false, std::memory_order_relaxed);
-    }
-    query.Wake();
   }
 
   // Holds mutex_. After an error, some group tables can be ready for the merge and others not.
@@ -2148,9 +2130,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::optional<Work> Acquire(QueryState& query, size_t index, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
-      // A table keeps its batches, so nothing of the application can run here.
-      if (input_->table) current_.reset();
-      else Spend(current_);
+      current_.reset();
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2210,10 +2190,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        // Spent before the import, which can fail.
-        const auto received = *current_;
-        if (!input_->table) Spend(current_);
-        current_ = ImportBatch(budget_, resource_.get(), received, !input_->table);
+        current_ = ImportBatch(budget_, resource_.get(), *current_, !input_->table);
       }
     }
     if (eof_) return {};
@@ -2421,6 +2398,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t seen_rows = 0, seen_bytes = 0;
   };
 
+  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
+  // ones of the file.
+  uint64_t RowsEnd() const {
+    const bool plain = input_->scan && !filtered_ && !plan_->aggregate && !plan_->row_limit &&
+        plan_->distinct == BoundPlan::Distinct::None;
+    return plain && output_->ordered_output ? output_->wanted_rows : UINT64_MAX;
+  }
+
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
   bool HasRoom() const {
     const auto& state = budget_->state();
@@ -2512,13 +2497,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       uint64_t ordinal = 0;
       batch = ordered_.Take(&ordinal);
       drained = true;
-      if (quota_met) Spend(batch);
+      if (quota_met) batch.reset();
       if (!batch) continue;
       if (plan_->row_limit) {
         const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
         skipped_rows_ += skip;
         if (skip == batch->num_rows()) {
-          Spend(batch);
+          batch.reset();
           continue;
         }
         const auto rows = std::min(batch->num_rows() - skip, *plan_->row_limit - emitted_rows_);
@@ -2536,8 +2521,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          Spend(current_);
-          Spend(received_);
+          current_.reset();
+          received_.reset();
           enough_ = output_->limit_reached = true;
         }
       }
@@ -2557,8 +2542,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // enough. Called with mutex_ held.
   void StopInput() {
     eof_ = true;
-    Spend(current_);
-    Spend(received_);
+    current_.reset();
+    received_.reset();
     enough_ = output_->limit_reached = true;
   }
 
@@ -4479,8 +4464,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
-  std::vector<Batch> spent_;  // See Spend.
-  std::atomic<bool> has_spent_{false};
 };
 struct LazyPipeline {
   std::mutex mutex;
@@ -5886,9 +5869,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     joined->may_stop = stops;
     // These need all probe rows before their first result.
     left->may_stop = stops && join->type != JoinType::RightSemi && join->type != JoinType::RightAnti;
-    // Among rows with the same time, the order decides which one an as-of join takes.
-    right->ordered_output = ordered || join->asof || KeepsBuildOrder(*join);
-    right->accepts_gathered = !right->ordered_output;
+    // Among rows with the same time, the order decides which one an as-of join takes. It keeps all of them until
+    // it has the last, so a scan can hand over its batches as they come: they carry their place in the source.
+    const auto& rows = *join->right.plan;
+    const bool placed = join->asof && join->right.input->scan && !rows.upstream && !rows.aggregate && !rows.ExtendsRows() &&
+                        !rows.single_row && !rows.row_limit && rows.order.empty() && rows.distinct == BoundPlan::Distinct::None;
+    right->ordered_output = !placed && (ordered || join->asof || KeepsBuildOrder(*join));
+    right->accepts_gathered = !right->ordered_output && !placed;
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full

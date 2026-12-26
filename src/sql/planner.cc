@@ -388,30 +388,36 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   std::vector<std::vector<BoundVal>> bound_rows;
   bound_rows.reserve(rows.size());
   std::vector<std::optional<Type>> unified(ncols);
+  const bool given = column_types && column_types->size() == ncols;
   for (const auto& r : rows) {
     std::vector<BoundVal> br;
     br.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-      if (column_types && column_types->size() == ncols) {
+      if (given) {
         const Type& target = (*column_types)[c];
         auto bv = BindExpr(st, r[c], empty_cols, nullptr, nullptr, target);
-        Expr cast = bv.is_untyped_null
-                        ? CoerceTo(st, std::move(bv), target, r[c].pos).expr
-                        : SqlCast(std::move(bv.expr), bv.type, target, r[c].pos, bv.literal_ast);
+        Expr cast = CastTo(st, std::move(bv), target, r[c].pos, false).expr;
         unified[c] = target;
         br.push_back({std::move(cast), target, false, nullptr});
         continue;
       }
-      auto bv = BindExpr(st, r[c], empty_cols);
-      if (!bv.is_untyped_null && !IsQuotedStringLiteral(bv))
-        unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
-      br.push_back(std::move(bv));
+      br.push_back(BindExpr(st, r[c], empty_cols));
     }
     bound_rows.push_back(std::move(br));
   }
-  for (size_t r = 0; !column_types && r < rows.size(); ++r)
-    for (size_t c = 0; c < ncols; ++c)
-      if (IsQuotedStringLiteral(bound_rows[r][c])) unified[c] = WithQuotedLiteral(unified[c], bound_rows[r][c], rows[r][c].pos);
+  for (size_t c = 0; !given && c < ncols; ++c) {
+    std::vector<std::pair<const BoundVal*, Position>> values;
+    for (size_t r = 0; r < rows.size(); ++r) values.emplace_back(&bound_rows[r][c], rows[r][c].pos);
+    const auto nested = [](const auto& v) { return !v.first->is_untyped_null && v.first->type.is_nested(); };
+    if (std::ranges::any_of(values, nested)) {
+      unified[c] = CommonResultType(values);
+      continue;
+    }
+    for (const auto& [v, vpos] : values)
+      if (!v->is_untyped_null && !IsQuotedStringLiteral(*v)) unified[c] = unified[c] ? CommonSqlType(*unified[c], v->type, vpos) : v->type;
+    for (const auto& [v, vpos] : values)
+      if (IsQuotedStringLiteral(*v)) unified[c] = WithQuotedLiteral(unified[c], *v, vpos);
+  }
 
   std::vector<std::string> phys_names;
   phys_names.reserve(ncols);
@@ -1449,7 +1455,7 @@ Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string
     case Op::Negate: case Op::Abs: case Op::Cast: case Op::IsIn: case Op::InExprs:
     case Op::Like: case Op::StartsWith: case Op::EndsWith: case Op::Contains:
     case Op::Lower: case Op::Upper: case Op::Length: case Op::Substr: case Op::Trim:
-    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::DateAddDays: case Op::DateDiffDays:
+    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::LastDay: case Op::DateAddDays: case Op::DateDiffDays:
       return is_null(left) || is_null(right) ? kNull : Outcomes{};
     default: return {};
   }
@@ -5075,7 +5081,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });
     check_cancelled();
-    auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
+    auto running = hooks.write(planned, cp->path, cp->compression, cp->compression_level, cp->overwrite, options, cancelled);
     query_runs = true;
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();

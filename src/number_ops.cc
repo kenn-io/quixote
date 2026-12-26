@@ -56,6 +56,37 @@ Range RangeOf(const Type& type) {
   return {-greatest - 1, greatest};
 }
 
+// Whether each lane is one of the numbers of a list. The branches of a search would be hard to predict, so all lanes
+// take the same steps.
+void FindInList(const InList& list, const LaneBlock& lanes, uint64_t count, int64_t* found) {
+  const auto& numbers = list.integers;
+  // Numbers beyond a BIGINT are in no lane.
+  const Int128 least = INT64_MIN, greatest = INT64_MAX;
+  if (!list.bits.empty() && numbers.front() >= least && numbers.back() <= greatest) {
+    const auto first = static_cast<uint64_t>(numbers.front()), bits = uint64_t{list.bits.size()} * 64;
+    const auto* words = list.bits.data();
+    for (uint64_t i = 0; i < count; ++i) {
+      const auto at = static_cast<uint64_t>(lanes[i]) - first;
+      const auto known = at < bits ? at : 0;
+      found[i] = (at < bits) & (words[known / 64] >> (known % 64) & 1);
+    }
+    return;
+  }
+  const auto begin = std::ranges::lower_bound(numbers, least), end = std::ranges::upper_bound(numbers, greatest);
+  if (begin == end) {
+    std::fill_n(found, count, 0);
+    return;
+  }
+  const auto* sorted = &*begin;
+  std::array<uint64_t, kLaneBlock> at{};
+  for (uint64_t left = end - begin; left > 1;) {
+    const auto half = left / 2;
+    for (uint64_t i = 0; i < count; ++i) at[i] += static_cast<int64_t>(sorted[at[i] + half - 1]) < lanes[i] ? half : 0;
+    left -= half;
+  }
+  for (uint64_t i = 0; i < count; ++i) found[i] = static_cast<int64_t>(sorted[at[i]]) == lanes[i];
+}
+
 // Both are defined for all operands, as a lane under a null can have any value: a processor stops the process
 // for a division by zero and for the smallest value divided by -1. Processors also take several times longer
 // for 64-bit divisors than for 32-bit ones, and most numbers are small.
@@ -222,8 +253,10 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   if (!CanLoad(left) || (expr.right && !CanLoad(right))) return false;
   const auto& type = expr.left->type;
   const auto& other = expr.right ? expr.right->type : type;
+  // If a list has a NULL, a row without a match is NULL. The loop for single rows tells that.
+  const bool in_list = expr.op == Op::IsIn && !expr.membership->integers.empty() && !expr.membership->has_null && type != Type::UInt64;
   const bool days = type == Type::Date32 && (expr.op == Op::DateDiffDays ? other == Type::Date32 : expr.op == Op::DateAddDays);
-  if (!days && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
+  if (!in_list && !days && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
@@ -258,6 +291,8 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
     }
     return true;
   };
+  if (in_list)
+    return each([&](const LaneRows& rows, const LaneBlock& a, const LaneBlock&, int64_t* to) { FindInList(*expr.membership, a, rows.count, to); });
   const bool null_instead = expr.op == Op::Cast && (expr.value & 2);  // TRY_CAST
   const auto run = [&](const auto& value, const auto&... fails) {
     return each([&](const LaneRows& rows, const LaneBlock& a, const LaneBlock& b, int64_t* to) {
