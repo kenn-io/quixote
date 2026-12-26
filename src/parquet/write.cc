@@ -891,14 +891,16 @@ class ColumnEncoder {
     const bool grew = std::exchange(grows_, before ? entries > first_entries_ : entries > known + 2);
     if (scale <= 1 || clear_) return true;
     // Compare this page after compression as well. That saves the work for the others if the dictionary will lose. And
-    // compare it again if the first new value on a later page makes it harder to win.
+    // compare it again if the first new value on a later page makes it harder to win. The estimate gets a fifth more room,
+    // but not where all sizes are known: numbers that no codec makes smaller, and the words that they stand for.
     if (!other_cost_) {
       first_compared_ = before;
       compared_ = values.size();
       other_cost_ = OtherCost(type, values, compression);
     } else if (!copied_ || lane != 4 || grew || !grows_) return true;
+    const double room = copied_ && lane == 4 ? 1 : 1.2;
     return NumbersCost(compression) * now * scale / compared_ + EntriesCost(lane, compression) * at_the_end / entries <
-           1.2 * *other_cost_ * OtherWeight(lane) * now * scale / compared_;
+           room * *other_cost_ * OtherWeight(lane) * now * scale / compared_;
   }
 
   // What a page costs with the best other encoding. Values that are words have to be in raw_, which changes.
