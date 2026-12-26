@@ -1959,7 +1959,7 @@ class BuildStore {
     uint64_t end = 0;
     ends[0] = 0;
     struct Place { const PayloadView* view; uint64_t row; };
-    std::array<Place, 32> places;
+    std::array<Place, 32> places{};
     for (size_t start = 0; start < pairs.size(); start += places.size()) {
       const auto count = std::min(places.size(), pairs.size() - start);
       for (size_t i = 0; i < count; ++i) {
