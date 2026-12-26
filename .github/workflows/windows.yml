@@ -27,6 +27,11 @@ jobs:
       github.event_name != 'pull_request' ||
       ((github.event.action == 'synchronize' || github.event.action == 'reopened') && (contains(github.event.pull_request.labels.*.name, 'run-windows') || contains(github.event.pull_request.labels.*.name, 'run-wheels'))) ||
       (github.event.action == 'labeled' && (github.event.label.name == 'run-windows' || github.event.label.name == 'run-wheels'))
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6]
+        engine: [main, fixed]
     runs-on: windows-2025
     env:
       CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
@@ -81,53 +86,23 @@ jobs:
           for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
           # The restored cache carries earlier runs' counts; report this run's.
           prefix/ccache/ccache --zero-stats
-      - name: Build and run native tests
+      - name: Take the fix
+        if: matrix.engine == 'fixed'
         run: |
-          clang-cl --version
-          uv run --no-sync python scripts/workspace.py check
-          # The preset embeds debug information in every configuration. The cache need not
-          # hold it. The install below reuses this build, so it has the same settings.
+          git fetch --depth 1 origin fix/release-after-a-host-call
+          git checkout FETCH_HEAD -- src/runtime.cc
+      - name: Build the test
+        run: |
           cmake --preset windows -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=
-          cmake --build --preset windows
-          ctest --preset windows --no-tests=error -j 4
-      - name: Run Python tests
-        env:
-          QUIXOTE_TEST_PARQUET: "1"
+          cmake --build --preset windows --target release_function_test
+      - name: Run it many times, four at once
         run: |
-          uv pip install --no-build-isolation --no-deps \
-            -C build-dir=build/windows \
-            -C cmake.build-type=Release \
-            -C cmake.define.CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= \
-            -C cmake.define.QUIXOTE_DEVELOPER_MODE=true \
-            -C cmake.define.BUILD_TESTING=true \
-            -e .
-          QUIXOTE_TEST_EXTENSION_DIR="$(cygpath -w "$PWD/build/windows")" \
-            uv run --no-sync pytest tests/python -q -rfEs --junitxml=build/windows/python-checks.xml
-          uv run --no-sync python scripts/wheel_manifest.py \
-            --validate-checks build/windows/python-checks.xml --platform windows
-      - name: Run the ADBC validation suite
-        env:
-          # The suite reads its query files with the locale encoding otherwise.
-          PYTHONUTF8: "1"
-        run: |
-          driver=$(cygpath -w "$PWD/build/windows/quixote_adbc.dll")
-          uv sync --project validation --locked --python 3.14.4
-          cd validation
-          QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
-      - name: Compiler cache statistics
-        id: ccache-stats
-        if: always()
-        run: |
-          prefix/ccache/ccache --show-stats --verbose || true
-          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
-          if [ "${writes:-0}" -gt 0 ]; then
-            echo "save=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "save=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Save compiler cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache-stats.outputs.save == 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: prefix/ccache-store
-          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+          mkdir -p out
+          one() { timeout -k 5 45 build/windows/release_function_test.exe > out/$1.txt 2>&1; echo "$1 $?" >> out/codes-$1; }
+          for i in $(seq 1 160); do
+            one $i &
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 0.2; done
+          done
+          wait
+          cat out/codes-* | awk '{n[$2]++} END {for (c in n) print "exit code", c, "times", n[c]}'
+          for f in $(cat out/codes-* | awk '$2 != 0 {print $1}'); do echo "run $f:"; tail -n 2 out/$f.txt; done
