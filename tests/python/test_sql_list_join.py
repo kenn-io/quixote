@@ -108,6 +108,25 @@ def test_many_lists(session, duck):
     expect_duckdb(session, duck, f"SELECT id, {many} AS x FROM t ORDER BY id")
 
 
+@pytest.mark.parametrize("kind", [pa.int16(), pa.string(), pa.list_(pa.int8())])
+def test_long_lists(kind):
+    """The elements of one list are copied in blocks of 65,536."""
+    block = 1 << 16
+    sizes = [0, 5, block - 1, block, block + 1, 2 * block + 3]
+    value = {pa.int16(): lambda i: i % 30011, pa.string(): str, pa.list_(pa.int8()): lambda i: [i % 100]}[kind]
+    lists = [[None if i % 7 == 3 else value(i + row) for i in range(size)] for row, size in enumerate(sizes)]
+    data = pa.table({"id": range(len(sizes)), "l": pa.array(lists, pa.list_(kind))}).slice(1)
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as opened:
+        opened.register("long", data)
+        # A stored list, a slice of it, and one that a CASE makes.
+        query = "SELECT l || l[3:] AS a, list_append(CASE WHEN id > 1 THEN l END, l[2]) AS b FROM long ORDER BY id"
+        result = pa.table(opened.sql(query).collect())
+    result.validate(full=True)
+    rows = list(enumerate(lists))[1:]
+    assert result.column("a").to_pylist() == [items + items[2:] for _, items in rows]
+    assert result.column("b").to_pylist() == [(items if row > 1 else []) + [items[1]] for row, items in rows]
+
+
 def test_in_other_clauses(session, duck):
     expect_duckdb(session, duck, "SELECT id FROM t WHERE 2 IN l || m OR l || m = [4] ORDER BY l || m, id")
     expect_duckdb(session, duck, "SELECT l || m AS x, count(*) AS n FROM t GROUP BY l || m ORDER BY n DESC, x")
