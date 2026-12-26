@@ -46,7 +46,7 @@ QUERIES = {
     "two keys": ("SELECT * FROM p JOIN b ON p.k = b.id AND p.k = b.c0", PROBE),
     "text key": ("SELECT * FROM p JOIN (SELECT *, 'k' || id AS name FROM b) AS b ON 'k' || p.k = b.name", PROBE),
     "left": ("SELECT * FROM p LEFT JOIN b ON p.k = b.id AND b.c0 % 2 = 0", PROBE),
-    "condition": ("SELECT * FROM p JOIN b ON p.k = b.id AND p.u + b.c1 > 12500", None),
+    "condition": ("SELECT * FROM p JOIN b ON p.k = b.id AND p.u + b.c1 > 12500", 4_999),
     "full": ("SELECT * FROM p FULL JOIN b ON p.k = b.id + 2500", PROBE + BUILD // 2),
     "semi": ("SELECT * FROM p WHERE k IN (SELECT id FROM b WHERE c0 % 2 = 0)", PROBE // 2),
     "right semi": ("SELECT * FROM b WHERE EXISTS (SELECT 1 FROM p WHERE p.k = b.id)", BUILD),
@@ -60,8 +60,7 @@ QUERIES = {
     # Most rows of `w` pass the join without a candidate for the condition. Every hundredth has two matches, so
     # the join has to copy the rows and cannot hand on a part of the table.
     "wide rows without a match": (
-        "SELECT * FROM w LEFT JOIN (SELECT id % 2500 * 100 AS j, c0 FROM b) AS b ON w.k = b.j AND w.k + b.c0 >= 0",
-        None),
+        "SELECT * FROM w LEFT JOIN (SELECT id % 2500 * 100 AS j, c0 FROM b) AS b ON w.k = b.j AND w.k + b.c0 >= 0", 379),
     "nulls for the build side": ("SELECT p.u, z.st FROM p LEFT JOIN z ON p.k = z.id + 25000 AND p.k < z.id", PROBE),
     "no build rows": ("SELECT * FROM p LEFT JOIN none ON p.k = none.id", PROBE),
     "nulls for the probe side": ("SELECT z.st, b.id FROM z RIGHT JOIN b ON z.id + 25000 = b.id", BUILD),
@@ -89,7 +88,6 @@ def attempt(runtime, query, limit):
 def check(directory, name, limits):
     query, expected = QUERIES[name]
     with make_runtime(cpu_threads=16, spill_directory=directory.resolve()) as runtime:
-        expected = expected or rows_of(runtime, query, 2**30)
         counts = {limit: rows_of(runtime, query, int(limit * 2**20)) for limit in limits}
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["spilled_bytes"] == 0
     assert counts == dict.fromkeys(limits, expected)
@@ -120,18 +118,20 @@ def test_a_batch_that_is_cut_keeps_its_rows(name):
     assert [row for batch in batches for row in zip(*(column.to_pylist() for column in batch.columns))] == expected
 
 
-@pytest.mark.parametrize("text", ["t", "CASE WHEN k = '9' THEN k ELSE t END"], ids=["of the caller", "computed"])
-@pytest.mark.parametrize("others", [["1", "2"], ["3"]], ids=["semi", "anti"])
-def test_two_long_rows_that_stay(others, text):
-    """There is room for the batch with both, but not for a copy of each. So the join has to hand on the batch."""
+@pytest.mark.parametrize("is_sorted", [False, True], ids=["of the caller", "sorted"])
+@pytest.mark.parametrize("how, others", [("semi", ["1", "2"]), ("anti", ["3"])], ids=["semi", "anti"])
+def test_two_long_rows_that_stay(how, others, is_sorted):
+    """There is little room for copies beside the batch with both. So the join has to hand on this batch as it is."""
     table = pa.table({"k": ["1", "2"], "t": ["a" * 300_000, "b" * 300_000]})
-    exists = "EXISTS" if "1" in others else "NOT EXISTS"
-    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime, query_memory_limit=(1000 if text == "t" else 1500) << 10) as session:
-        session.register("p", table)
-        session.register("others", pa.table({"k": others}))
-        query = session.sql(f"SELECT * FROM (SELECT k, {text} AS t FROM p) AS p WHERE {exists} (SELECT 1 FROM others AS o WHERE o.k = p.k)")
-        for _ in range(20):  # by chance, one thread can make both copies one after the other
-            assert pa.table(pa.RecordBatchReader.from_stream(query.stream()).read_all()).equals(table)
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime, query_memory_limit=(1500 if is_sorted else 1000) << 10) as session:
+        rows = session.from_arrow(table)
+        rows = rows.sort("k") if is_sorted else rows  # The query pays for what a sort makes.
+        # With EXISTS in SQL, a filter after the join would copy the rows again.
+        joined = rows.join(session.from_arrow(pa.table({"k": others})), on="k", how=how)
+        batches = list(pa.RecordBatchReader.from_stream(joined.stream()))
+        assert len(batches) == 1 and pa.Table.from_batches(batches).equals(table)
+        if not is_sorted:
+            assert batches[0]["t"].buffers()[2].address == table["t"].chunk(0).buffers()[2].address
 
 
 if hasattr(os, "sched_setaffinity"):
