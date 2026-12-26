@@ -237,8 +237,8 @@ in `actual`.
 ## Count distinct values
 
 Use `distinct()` to keep one copy of each row. Use `count_distinct()` to count
-different non-null values in a group. Omit the keys in `group_by().agg(...)`
-to count across the whole input.
+different non-null values in a group. To count across the whole input, use it
+in `select(...)`, or omit the keys in `group_by().agg(...)`.
 
 ```python
 --8<-- "examples/distinct_suppliers.py"

@@ -396,6 +396,8 @@ return null for a null input.
 
 Group keys may be of any type, also lists, structs and maps. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
+Without keys, `group_by().agg(...)` and C++ `GroupBy({}, aggregates)` make one group of all rows
+and return one row, also for an empty input, as `select(...)` with the same aggregates does.
 Use `distinct()` or C++ `Distinct()` to compare all columns, including decimals.
 Rows with nulls in the same positions compare equal when their other values match.
 In a group, `count_distinct()` (C++ `CountDistinct()`) ignores nulls and

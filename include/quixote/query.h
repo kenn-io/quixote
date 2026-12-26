@@ -194,6 +194,7 @@ class QUIXOTE_EXPORT Query {
   Query Filter(Expr predicate) const;
   Query Select(std::vector<Expr> expressions) const;
   Query Distinct() const;
+  // Without keys all rows are one group, and the result has one row, also for an empty input.
   Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
   Query UnionAll(Query other) const;
   Query Intersect(Query other, bool all = false) const;
