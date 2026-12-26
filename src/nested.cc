@@ -2,6 +2,7 @@
 #include "nested.h"
 #include "collected.h"
 #include "kernels_visit.h"
+#include "string_ops.h"
 #include "nested_copy.h"
 #include "kernels_ext.h"
 #include "nested_key.h"
@@ -74,7 +75,7 @@ bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<co
   } else if (expr.op == Op::Literal || expr.op == Op::TypedNull) {
     bytes.Add(rows);
     if (expr.op == Op::Literal) bytes.Add(rows, expr.text.size());
-  } else if (expr.op == Op::StructField || expr.op == Op::ListElement || expr.op == Op::MapKeys ||
+  } else if (expr.op == Op::StructField || expr.op == Op::ListElement || expr.op == Op::Slice || expr.op == Op::MapKeys ||
              expr.op == Op::MapValues || expr.op == Op::MapGet || expr.op == Op::NullIf) {
     return BoundEncodedWinner(bytes, *expr.left, columns, begin, rows);
   } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
@@ -131,8 +132,8 @@ CellValue DecodeCell(const Type& type, std::string_view bytes) {
   return v;
 }
 uint64_t ListSize(NestedRow v) {
+  if (v.packed_fields || v.across || v.slice) return v.size;
   if (!v.encoded.empty()) return Word(v.encoded, 0) / 8 - 1;
-  if (v.packed_fields || v.across) return v.size;
   const auto i = v.column->offset + v.row;
   return StringOffset(*v.column, i+1) - StringOffset(*v.column, i);
 }
@@ -144,6 +145,7 @@ CellValue ChildAt(const Type& type, NestedRow v, uint64_t i) {
     return ChildAt(map.fields().front().type, pair.nested, projection->op == Op::MapValues);
   }
   if (!v.encoded.empty()) {
+    if (v.slice) i += v.row;
     auto first = Word(v.encoded, i), last = Word(v.encoded, i+1);
     if (last < first || last > v.encoded.size()) throw EngineError(ErrorCode::IO, "invalid nested aggregate offset");
     return DecodeCell(type.fields()[type.has_list_offsets() ? 0 : i].type, v.encoded.substr(first, last-first));
@@ -154,7 +156,7 @@ CellValue ChildAt(const Type& type, NestedRow v, uint64_t i) {
                                    : CellAt(type.fields()[i].type, v.packed_fields[i], v.row);
   const auto row = v.column->offset + v.row;
   if (type.has_list_offsets())
-    return CellAt(type.fields().front().type, v.column->children->columns[0], StringOffset(*v.column, row) + i);
+    return CellAt(type.fields().front().type, v.column->children->columns[0], (v.slice ? v.row : StringOffset(*v.column, row)) + i);
   return CellAt(type.fields()[i].type, v.column->children->columns[i], row);
 }
 bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b, StopCheck* stop) {
@@ -224,7 +226,7 @@ static std::optional<Column> CopyCells(const std::shared_ptr<QueryBudget>& budge
   for (size_t i = 0; i < count; ++i) {
     const auto cell = get(i);
     const auto& v = cell.nested;
-    if (cell.valid && (!v.column || v.packed_fields || v.map_projection || !v.encoded.empty())) return {};
+    if (cell.valid && (!v.column || v.packed_fields || v.map_projection || v.slice || !v.encoded.empty())) return {};
     AddRow(runs, cell.valid ? v.column : nullptr, v.row);
   }
   return CopyRuns(budget, type, runs, count, query);
@@ -553,6 +555,25 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 }
 }  // namespace
 
+// Leaves the elements `first` to `last` of a list. Positions count from one, or from the end if negative.
+static void Narrow(NestedRow& list, Int128 first, Int128 last) {
+  const Int128 size = ListSize(list);
+  if (first < 0) first += size + 1;
+  if (last < 0) last += size + 1;
+  first = std::max<Int128>(first, 1);
+  last = std::min(last, size);
+  const auto skip = first <= last ? static_cast<uint64_t>(first - 1) : 0;
+  list.size = first <= last ? static_cast<uint64_t>(last - first + 1) : 0;
+  if (list.across) {
+    list.packed_fields += skip;
+    return;
+  }
+  if (!list.packed_fields && !list.slice && list.encoded.empty())
+    list.row = static_cast<uint64_t>(StringOffset(*list.column, list.column->offset + list.row));
+  list.slice = !list.packed_fields;
+  list.row += skip;
+}
+
 // Compares the rows of two columns, which cannot fail. `out` has room for the validity.
 template <class Slot>
 static void CompareStored(const BoundExpr& expr, const Vector& a, const Vector& b, uint64_t count, Selection selection,
@@ -847,6 +868,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     nested.fields.clear();
     for (const auto& field : expr.fields) nested.fields.push_back(operand(*field));
     result.packed_fields = nested.fields.data();
+    if (expr.op == Op::StructPack) result.scalar = static_cast<int64_t>(scratch.place + begin);  // See Vector::place.
     auto& errors = scratch.slots[slot].errors;
     errors.assign((count + 7) / 8, 0);
     for (const auto& v : nested.fields) if (v.errors) {
@@ -861,6 +883,39 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       result.packed_fields = nullptr;
       result.nested_rows = nested.rows.data();
     }
+    return result;
+  }
+  if (expr.op == Op::Split) {
+    const auto text = operand(*expr.left), separator = operand(*expr.right);
+    StopCheck stop(scratch.query, "split of a string cancelled");
+    // The parts of all rows, one after the other. They point into the text.
+    nested.fields.assign(1, {});
+    auto& out = scratch.slots[slot];
+    out.strings.clear();
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    nested.rows.resize(count);
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const auto failed = [&](const Vector& value) { return value.errors && bits::GetBit(value.errors, row); };
+      // A text that is NULL hides an error in the separator, as in split_part().
+      if (failed(text) || (IsValid(text, row) && failed(separator))) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        bits::SetBitTo(out.validity.data(), row, true);
+        result.errors = out.errors.data();
+        continue;
+      }
+      if (!IsValid(text, row)) continue;
+      const auto whole = *ReadString(text, row);
+      const auto first = out.strings.size();
+      if (IsValid(separator, row)) SplitText(whole, *ReadString(separator, row), out.strings, stop);
+      else out.strings.push_back(whole);
+      bits::SetBitTo(out.validity.data(), row, true);
+      nested.rows[row] = {.row = first, .packed_fields = nested.fields.data(), .size = out.strings.size() - first};
+    }
+    nested.fields.front().strings = out.strings.data();
+    result.validity = out.validity.data();
+    result.nested_rows = nested.rows.data();
     return result;
   }
   if (expr.op == Op::SimpleCase) {
@@ -1023,6 +1078,14 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
               break;
             }
           }
+        }
+      } else if (expr.op == Op::Slice) {
+        // As for a string, a position that is NULL hides an error in the other one.
+        const bool positions = IsValid(b, row) && IsValid(c, row);
+        failed = positions && (error(b) || error(c));
+        if (positions && !failed) {
+          value = left;
+          Narrow(value.nested, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
         }
       } else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
       else if (expr.op == Op::ListElement) {

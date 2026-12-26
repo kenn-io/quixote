@@ -32,6 +32,7 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -116,6 +117,14 @@ Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, 
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
   return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
 }
+Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
+  auto node = Get(expr);
+  node.type = std::move(type);
+  return Make(std::move(node));
+}
+Expr detail::ExprAccess::SliceAt(Expr value, Expr position) {
+  return Make({Op::Slice, {}, 0, Type::Utf8, value.node_, position.node_});
+}
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -166,7 +175,7 @@ Expr detail::ExprAccess::PairAggregate(Op op, Expr y, Expr x, std::optional<Expr
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator,
-                                          int64_t option, std::optional<Expr> condition) {
+                                          int64_t option, std::optional<Expr> condition, bool latest) {
   if (order.size() > 32) throw EngineError(ErrorCode::Invalid, "an aggregate takes at most 32 ordering keys");
   ExprNode node{op, std::move(separator), option, Type::Int64, value.node_};
   if (condition) node.otherwise = condition->node_;
@@ -174,6 +183,7 @@ Expr detail::ExprAccess::OrderedAggregate(Op op, Expr value, std::vector<OrderKe
     node.decimal |= Int128((order[k].descending ? 1 : 0) + (order[k].nulls_first ? 2 : 0)) << (2 * k);
     AddField(node, "key", std::move(order[k].value));
   }
+  if (latest) node.decimal |= kLatestPlace;
   return Make(std::move(node));
 }
 namespace {
@@ -1102,6 +1112,32 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto name = lookup ? "map_get" : node.op == Op::MapKeys ? "map_keys" : "map_values";
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::Split) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto separator = Bind(*node.right, input, false, extract);
+    if (!left.field.type.is_text() || !separator.field.type.is_text())
+      throw EngineError(ErrorCode::Type, "split requires UTF-8 text and separator");
+    result->left = left.expr;
+    result->right = separator.expr;
+    result->type = Type::List(left.field.type);
+    result->nullable = left.field.nullable;
+    return {result, {"split(" + left.field.name + ", " + separator.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    result->left = left.expr;
+    result->type = left.field.type;
+    result->nullable = left.field.nullable;
+    auto name = "slice(" + left.field.name;
+    const auto position = [&](const TreePtr<const ExprNode>& at) {
+      auto bound = Bind(*at, input, false, extract);
+      if (!bound.field.type.integer_bits()) throw EngineError(ErrorCode::Type, "slice requires integer positions");
+      result->nullable |= bound.field.nullable;
+      name += ", " + bound.field.name;
+      return std::move(bound.expr);
+    };
+    result->right = position(node.right);
+    if (node.otherwise) result->otherwise = position(node.otherwise);
+    return {result, {name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
@@ -1497,7 +1533,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         break;
       case Op::TimeBucket:
         name = "time_bucket";
-        if ((type != Type::Date32 && type.id() != TypeId::Timestamp) || node.value <= 0)
+        if ((type != Type::Date32 && type.id() != TypeId::Timestamp) || !node.value)
           throw EngineError(ErrorCode::Internal, "time_bucket requires Date32 or Timestamp and a width");
         result->type = type;
         break;
@@ -1580,7 +1616,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         const auto& list = *node.membership;
         const Type expected = type.integer_bits() ? Type::Int64 : type.is_text() ? Type::Utf8 :
             type.is_binary() ? Type::Binary() : type.is_date() ? Type::Date64() : type;
-        if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && expected.id() != TypeId::Timestamp) ||
+        if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && expected.id() != TypeId::Timestamp &&
+             !expected.is_time()) ||
             (list.element_type && *list.element_type != expected))
           throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
         if (type == Type::Date32 && list.element_type) {
@@ -2521,7 +2558,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });

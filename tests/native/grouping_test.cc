@@ -3750,6 +3750,38 @@ void PartitionedKeptNumbers() {
       {"S:c", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "I:12"}}));
 }
 
+// Rows with the same place in the order go by their place in the input, also if one is still in a context and the
+// other in a partition. All batches have the same order keys, and each value tells its row.
+void PartitionedRowsOfOnePlaceInTheOrder() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Int64, false, {}}, {"o", Type::Int64, true, {}}}, {}};
+  const std::array<StringValue, 6> keys{"a", "a", "b", "b", "a", {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i < 12; ++i) {
+    const auto numbers = FixtureBatch({{schema.fields[1], schema.fields[2]}, {}},
+        {{6 * i, 6 * i + 1, 6 * i + 2, 6 * i + 3, 6 * i + 4, 6 * i + 5}, {7, 7, 1, 2, 7, {}}});
+    batches.push_back(MakeBatch(budget, schema, keys.size(), std::array{key, Columns(numbers)[0], Columns(numbers)[1]}));
+  }
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto v = Col("v"), o = Col("o");
+  const auto last = [&](const Expr& value) {  // As SQL has it: the first row of the opposite order.
+    return ExprAccess::OrderedAggregate(Op::FirstKept, value, {{o, true, true}}, "last", 0, {}, true);
+  };
+  for (int round = 0; round < 5; ++round) {
+    const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches)))
+        .GroupBy({Col("k")}, {v.First({{"o"}}).Alias("first"), last(v).Alias("last"), v.ArgMax(o).Alias("greatest"),
+                              v.Cast(Type::Utf8).First({{"o"}}).Alias("first_text"), last(v.Cast(Type::Utf8)).Alias("last_text")})
+        .Collect({.max_contexts = 2, .profile = true});
+    CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
+        {"<NULL>", "I:5", "I:71", "<NULL>", "S:5", "S:71"}, {"S:a", "I:0", "I:70", "I:0", "S:0", "S:70"},
+        {"S:b", "I:2", "I:69", "I:3", "S:2", "S:69"}}));
+  }
+}
+
 // The same text keys reach a partition first as groups and then as rows.
 // The column, computed key and aggregate each have their own text in a row.
 void PartitionedTextKeysAcrossHandover() {
@@ -4718,6 +4750,7 @@ int main(int argc, char** argv) {
       PartitionedBitAggregates();
       PartitionedStoredRows();
       PartitionedKeptNumbers();
+      PartitionedRowsOfOnePlaceInTheOrder();
       PartitionedDecimalsBeyond64Bits();
       PartitionedTextKeysAcrossHandover();
       PartitionedTextExtremesOfRepeatedKeys();

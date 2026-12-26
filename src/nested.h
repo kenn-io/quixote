@@ -14,8 +14,10 @@ struct NestedRow {
   const BoundExpr* map_projection = nullptr;
   // Of a list whose elements are packed_fields[0], from `row` on, or if they are `across`,
   // each packed_fields[i] at `row`.
-  uint64_t size : 63 = 0;
+  uint64_t size : 62 = 0;
   uint64_t across : 1 = 0;  // In one word with the size, as every element of a list of structs is one of these.
+  // Of a part of a list: `row` is the place of its first element in the values of the column, or in `encoded`.
+  uint64_t slice : 1 = 0;
 };
 struct NestedScratch {
   explicit NestedScratch(std::pmr::memory_resource* r) : rows(r), fields(r) {}
