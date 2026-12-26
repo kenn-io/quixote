@@ -1731,7 +1731,7 @@ void State::BindSettledColumns(std::span<const ScanKeyFilter> keys) {
     const auto type = plan_.schema().fields[selected_[slot]].type;
     // The reader widens smaller integers in a step of its own. A bound of a floating-point column can be NaN.
     const bool plain = type.integer_bits() >= 32 || type == Type::Date32 || type == Type::Date64() ||
-        type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || type.id() == TypeId::Decimal128;
+        type.id() == TypeId::Timestamp || type.is_time() || type.id() == TypeId::Decimal128;
     if (!plain || std::ranges::find(output_columns_, slot) != output_columns_.end() ||
         std::ranges::any_of(keys, [&](const auto& key) { return key.column == slot; })) continue;
     std::vector<std::shared_ptr<const BoundExpr>> negations;
