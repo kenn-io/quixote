@@ -4504,6 +4504,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
         return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int64, false, nullptr};
       }();
+      if (auto series = BindSeriesList(st, fn, ast, cols, group_env, windows)) return std::move(*series);
       if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");
         std::vector<BoundVal> lists;

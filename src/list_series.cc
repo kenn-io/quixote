@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+#include "list_series.h"
+
+#include "kernels_ext.h"
+#include "kernels_visit.h"
+#include "nested.h"
+#include "nested_copy.h"
+#include "series.h"
+
+namespace quixote::detail {
+namespace {
+struct Series {
+  int64_t start, stop, step;
+  bool operator==(const Series&) const = default;
+};
+
+// Calls fn(value) for each value of a series with steps of months.
+template <class Fn>
+void EachInCalendar(const Series& series, int64_t months, bool with_stop, const Fn& fn) {
+  const bool up = months > 0;
+  for (std::optional<int64_t> value = series.start;
+       value && ((up ? *value < series.stop : *value > series.stop) || (with_stop && *value == series.stop));
+       value = NextInCalendar(*value, {months, series.step})) fn(*value);
+}
+}  // namespace
+
+Vector MakeSeriesLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, std::span<const Column> batch,
+                       uint64_t begin, uint64_t count, Selection selection) {
+  const Vector parts[] = {Evaluate(scratch, *expr.left, batch, begin, count, selection), Evaluate(scratch, *expr.right, batch, begin, count, selection),
+                          Evaluate(scratch, *expr.otherwise, batch, begin, count, selection)};
+  const bool with_stop = expr.value;
+  const auto months = expr.length;
+  // The lists lie in `nested`, and their elements in `out`.
+  auto& out = scratch.slots[slot];
+  if (!out.nested) {
+    auto* resource = scratch.slots.get_allocator().resource();
+    out.nested = std::allocate_shared<NestedScratch>(std::pmr::polymorphic_allocator<NestedScratch>(resource), resource);
+  }
+  auto& nested = *out.nested;
+  StopCheck stop(scratch.query, "list of a series cancelled");
+  const auto each_row = [&](const auto& fn) {
+    if (selection) for (const uint64_t row : *selection) fn(row);
+    else for (uint64_t row = 0; row < count; ++row) fn(row);
+  };
+  const auto series_of = [&](uint64_t row) {
+    return Series{static_cast<int64_t>(ReadLane(parts[0], row)), static_cast<int64_t>(ReadLane(parts[1], row)), static_cast<int64_t>(ReadLane(parts[2], row))};
+  };
+  nested.fields.assign(1, {});
+  nested.rows.assign(count, {});
+  out.validity.assign((count + 7) / 8, 0);
+  out.errors.assign((count + 7) / 8, 0);
+  bool errors = false;
+
+  // First the length of each list. Rows with the same series as the one before share its list, as all do for constants.
+  std::optional<Series> last;
+  NestedRow list{.packed_fields = nested.fields.data()};
+  uint64_t total = 0;
+  each_row([&](uint64_t row) {
+    const bool failed = std::ranges::any_of(parts, [&](const Vector& part) { return part.errors && bits::GetBit(part.errors, row); });
+    if (!failed && !std::ranges::all_of(parts, [&](const Vector& part) { return IsValid(part, row); })) return;
+    bits::SetBitTo(out.validity.data(), static_cast<int64_t>(row), true);
+    if (failed) return bits::SetBitTo(out.errors.data(), static_cast<int64_t>(row), errors = true);
+    if (const auto series = series_of(row); last != series) {
+      last = series;
+      uint64_t size = 0;
+      if (months) EachInCalendar(series, months, with_stop, [&](int64_t) { stop.Add(sizeof(int64_t)); ++size; });
+      else size = SeriesLength(series.start, series.stop, series.step, with_stop);
+      if (size > INT32_MAX)
+        throw EngineError(ErrorCode::ResourceLimit, std::string(with_stop ? "generate_series" : "range") + " makes a list of " + std::to_string(size) +
+                                                        " elements, but a list can have at most " + std::to_string(INT32_MAX));
+      list.row = total;
+      list.size = size;
+      total += size;
+    }
+    nested.rows[row] = list;
+  });
+
+  // This fails if there is no memory for them, before anything is written.
+  out.values.resize(total);
+  uint64_t filled = 0;
+  each_row([&](uint64_t row) {
+    const auto& made = nested.rows[row];
+    if (!made.size || made.row != filled) return;
+    const auto series = series_of(row);
+    auto* to = out.values.data() + filled;
+    if (months) {
+      EachInCalendar(series, months, with_stop, [&](int64_t value) { stop.Add(sizeof(int64_t)); *to++ = value; });
+    } else {
+      constexpr uint64_t kBlock = 1 << 16;
+      for (uint64_t i = 0; i < made.size; i += kBlock) {
+        const auto n = std::min(kBlock, made.size - i);
+        stop.Add(n * sizeof(int64_t));
+        // Wraps on the way to a value that fits.
+        for (uint64_t k = i; k < i + n; ++k) to[k] = static_cast<int64_t>(static_cast<uint64_t>(series.start) + k * static_cast<uint64_t>(series.step));
+      }
+    }
+    filled += made.size;
+  });
+  nested.fields.front() = {.kind = Vector::Integers, .values = reinterpret_cast<const std::byte*>(out.values.data())};
+  return {.validity = out.validity.data(), .errors = errors ? out.errors.data() : nullptr, .nested_rows = nested.rows.data()};
+}
+}  // namespace quixote::detail
