@@ -193,9 +193,9 @@ class Checker:
     def with_names(self, part):
         if isinstance(part, Node):
             node = Node(part.kind, part, **{k: self.with_names(v) for k, v in part.__dict__.items() if k not in ("kind", "line", "column")})
-            if node.kind == "name":
-                node.fallback = self.constants.get(node.name, getattr(part, "fallback", None))
-                node.info = self.tables.get(node.name, getattr(part, "info", None))
+            if node.kind == "name" and "fallback" not in part.__dict__:  # The first file that binds a name decides what it means.
+                node.fallback = self.constants.get(node.name)
+                node.info = self.tables.get(node.name)
             if node.kind == "call" and node.function in self.templates:
                 return Node("apply", part, name=part.function, arguments=part.arguments, named=part.options, text=f"{part.function}(…)")
             if node.kind in ("rows", "lookup") and isinstance(node.table, str):
@@ -296,8 +296,18 @@ class Checker:
             elif isinstance(part, dict):
                 names(list(part.values()))
 
+        def constants(part):
+            """The body with its constants in place, so that no name at a use can change them."""
+            if isinstance(part, Node):
+                if part.kind == "name" and part.name not in node.parameters:
+                    return Node("bound", part, value=self.constants[part.name])
+                return Node(part.kind, part, **{k: constants(v) for k, v in part.__dict__.items() if k not in ("kind", "line", "column")})
+            if isinstance(part, (list, tuple)):
+                return type(part)(constants(value) for value in part)
+            return {key: constants(value) for key, value in part.items()} if isinstance(part, dict) else part
+
         names(node.body)
-        self.functions[node.name] = Node("function", node, parameters=node.parameters, body=self.with_names(self.expand(node.body)))
+        self.functions[node.name] = Node("function", node, parameters=node.parameters, body=self.with_names(constants(self.expand(node.body))))
 
     def expand(self, part):
         """The tree with every use of a function of the program written out."""
@@ -412,6 +422,8 @@ class TableMaker:
         self.lines: dict = {}
         self.looks_along: list[tuple[Node, Own | Shift]] = []
         self.used: list[TableInfo] = []
+        self.expanding: set[tuple[int, str]] = set()  # The measures that are being written out.
+        self.leaned: dict[str, Node] = {}  # The first use of each column that the table has only from its source.
 
     # The table
 
@@ -720,6 +732,10 @@ class TableMaker:
             stated[role].append((name, value, down))
         table.stated_key = bool(stated["key"])
         inherited = self.inherited()
+        for name, node in self.leaned.items():
+            if name not in inherited and name not in self.names:
+                self.fail(f"{name} is no column of this table, because a line below gives it another {self.role_of(name)}", node,
+                          "put that line above this one; then the name means the column of the source")
         for name in inherited:  # They are columns of this table like the stated ones.
             if name in self.names:
                 value = self.names[name].expr
@@ -857,9 +873,9 @@ class TableMaker:
             self.fail("a column stands here twice", self.only)
         table.result = names
         if table.key and not set(table.key) <= set(names):
-            table.key = None
+            table.key, table.hidden_key = None, table.key
         if not {*table.series, *(name for name, _ in table.order)} <= set(names):
-            table.kept_series, table.kept_order = table.series, table.order
+            table.walked = table.series, table.order, table.clock
             if table.status == "timed":
                 table.status = "open"
             table.series, table.order, table.clock = [], [], None
@@ -886,7 +902,7 @@ class TableMaker:
         """What a bare name stands for."""
         name, above = node.name, scope.names.get(node.name)
         table = self.table
-        constant = self.checker.constants.get(name) or getattr(node, "fallback", None)
+        constant = node.fallback if "fallback" in node.__dict__ else self.checker.constants.get(name)
         if scope.place == "constant":
             return constant or self.fail(f"there is no constant {name!r} above", node)
         if scope.place in ("definition", "measure"):
@@ -908,6 +924,7 @@ class TableMaker:
             return self.present(value) if value.type.optional and f"source0.{name}" in scope.facts else value
         if scope.place in ("source", "line", "split") and of_source:
             if scope.place == "line" and name in self.inherited():
+                self.leaned.setdefault(name, node)
                 return Column(OWN, name, self.typed(self.source.columns[name].type, f"source0.{name}", scope.facts))
             return self.source_column(name, scope)
         if constant is not None:
@@ -1062,13 +1079,30 @@ class TableMaker:
 
     def size(self, node: Node, *kinds: str):
         """The value of a number or a length that stands in the text, or behind the name of a constant."""
-        value = self.value(node, Scope("constant", {}, frozenset()))
+        value = self.fold(self.value(node, Scope("constant", {}, frozenset())))
+        if any(isinstance(part, Parameter) for part in walk(value)):
+            self.fail("the value of a program's parameter is known only when it runs, and this is needed to check it", node,
+                      "write a constant, or make this a table or a function with a parameter")
         if not isinstance(value, Literal) or value.type.name not in kinds:
             wanted = "a whole number" if kinds == ("int",) else "a length of time"
             self.fail(f"expected {wanted} that is known when the program is checked", node, "write it out, or name it with a `let` in the first column")
         if value.type.name == "int" and value.value < 1:
             self.fail("a number of rows is at least 1", node)
+        if value.type.name == "duration" and value.value < 0:
+            self.fail("this length of time is less than nothing", node)
         return value.value
+
+    @staticmethod
+    def fold(value: Expr) -> Expr:
+        """The value of an expression of constants, such as 2 * 20."""
+        if isinstance(value, Literal) or any(not isinstance(part, (Literal, Call)) for part in walk(value)):
+            return value
+        from .data import RunError
+        from .reference import Current, Reference
+        try:
+            return Literal(Reference(Checked({}, {}, {}), {}).value(value, Current([]), {}), value.type)
+        except RunError:
+            return value
 
     def own_line(self, node: Node, scope: Scope) -> Own:
         """A window over the table that is being made, from a call or from `… of this`."""
@@ -1197,7 +1231,7 @@ class TableMaker:
                 return self.defined(scope.ref, name, node)
         else:
             if found is not None and found.kind == "measure":
-                return self.value(found.node.value, scope)
+                return self.written_out(table, name, node, scope)
             if name in table.columns or found is not None:
                 self.fail(f"{name} has a value for each row, and a measure is for many rows", node, f"use an aggregate, for example `sum({name})` or `last({name})`")
         if constant is not None:
@@ -1205,8 +1239,16 @@ class TableMaker:
         self.fail(f"there is no {name!r} in {table.name}", node, self.similar(name, {**table.columns, **table.definitions}))
 
     def measured(self, measured: Measured, name: str, node: Node) -> Expr:
-        definition = measured.table.definitions[name]
-        return self.value(definition.node.value, Scope("measure", {}, frozenset(), measure=measured))
+        return self.written_out(measured.table, name, node, Scope("measure", {}, frozenset(), measure=measured))
+
+    def written_out(self, table: TableInfo, name: str, node: Node, scope: Scope) -> Expr:
+        if (id(table), name) in self.expanding:
+            self.fail(f"{name} is made from itself", node, "a measure can use the measures above it")
+        self.expanding.add((id(table), name))
+        try:
+            return self.value(table.definitions[name].node.value, scope)
+        finally:
+            self.expanding.discard((id(table), name))
 
     def members_measure(self, name: str, node: Node, scope: Scope, condition: Node | None) -> Expr:
         """A measure of the members of a group."""
@@ -1363,6 +1405,9 @@ class TableMaker:
                 self.fail(f"{node.name} is a row", node, f"name one of its columns: `{node.name}.…`")
             self.fail(f"{node.name} stands for many rows", node, f"use an aggregate, for example `mean({node.name}.…)` or `count({node.name})`")
         return found
+
+    def value_bound(self, node: Node, scope: Scope) -> Expr:
+        return node.value
 
     def value_constant(self, node: Node, scope: Scope) -> Expr:
         return self.find(node, scope)
@@ -1532,7 +1577,8 @@ class TableMaker:
         if not value.type.is_number and value.type.name != "duration":
             self.fail(f"{value.type} has no negative", node)
         if isinstance(value, Literal):
-            return Literal(-value.value, value.type)
+            # A Decimal of Python rounds a minus to 28 digits.
+            return Literal(value.value.copy_negate() if isinstance(value.value, Decimal) else -value.value, value.type)
         return Call("negate", [value], value.type)
 
     def value_arithmetic(self, node: Node, scope: Scope) -> Expr:

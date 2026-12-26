@@ -24,8 +24,6 @@ IN_ORDER = {"01_filter_sort_limit", "22_names_without_the_key"}
 
 
 def plain(value):
-    if isinstance(value, Decimal):
-        return float(value)
     return value.astimezone(dt.timezone.utc) if isinstance(value, dt.datetime) else value
 
 
@@ -42,6 +40,7 @@ def rows_of(table: pa.Table, names: list[str]) -> list[tuple]:
 
 def order(row: tuple) -> tuple:
     """Floats last, so that rounding cannot reorder the rows."""
+    row = [float(value) if isinstance(value, Decimal) else value for value in row]
     parts = [(value is None, isinstance(value, float), str(value) if not isinstance(value, float) else "", value if isinstance(value, float) else 0) for value in row]
     return tuple(sorted(enumerate(parts), key=lambda p: p[1][1]))
 
@@ -51,7 +50,10 @@ def close(a, b) -> bool:
         return True  # Sancho has no value for a division by zero.
     if isinstance(a, dt.timedelta) and isinstance(b, dt.timedelta):
         return a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+    if isinstance(a, (int, Decimal)) and isinstance(b, (int, Decimal)):
+        return a == b
+    if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
+        a, b = float(a), float(b)
         return a == b or math.isnan(a) and math.isnan(b) or math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
     return a == b
 

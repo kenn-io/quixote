@@ -104,7 +104,11 @@ known before.
 
 ## Not yet
 
-- Whole numbers that grow beyond 64 bits wrap around on Quixote. The interpreter reports them as an error.
+- Quixote divides, and computes `mean`, `std`, `corr` and the like, after it has turned whole numbers and decimals into
+  floats. Whole numbers beyond 2^53 and decimals with more than 15 digits lose their last digits there. A comparison of
+  a decimal with a float goes by floats too. The interpreter does all of this exactly.
+- An instant after the year 2262 wraps around on Quixote.
+- Quixote does not compute a column that nobody reads, so it does not report an error in it. The interpreter does.
 - The last digits of a sum of floats can differ from run to run on Quixote, because it adds in parallel. The interpreter
   adds exactly.
 - `upper` and `lower` change only the letters A to Z on Quixote.

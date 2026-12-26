@@ -11,6 +11,12 @@ from .core import Checked, TableInfo
 from .known import show_duration
 
 
+def when_known(table: TableInfo, its: str = "") -> str:
+    """When a row is known. A day is over only at its end."""
+    moment = f"the end of {its}{table.time} in {table.clock.zone}" if table.clock.name == "date" else its + table.time
+    return f"{show_duration(table.delay)} after {moment}" if table.delay else f"at {moment}"
+
+
 def describe(table: TableInfo) -> list[str]:
     """What a table is: what one row stands for, when it is known, and its columns."""
     kinds = {"input": "an input", "row": "a row for each row of {0}", "grid": "rows at equal distances for each row of {0}", "one": "one row for all of {0}",
@@ -24,7 +30,7 @@ def describe(table: TableInfo) -> list[str]:
     if table.order:
         facts.append(f"{'time' if table.clock else 'order'} {', '.join(name + (' down' if down else '') for name, down in table.order)}")
     if table.status == "timed":
-        facts.append(f"known {show_duration(table.delay)} after {table.time}" if table.delay else f"known at {table.time}")
+        facts.append(f"known {when_known(table)}")
     elif table.clock or table.status == "open":
         facts.append("complete only at the end of the data")
     if facts:
@@ -44,7 +50,7 @@ def assumptions(program: Checked) -> list[str]:
         if table.status == "constant":
             lines.append(f"{table.name} has no time, so it counts as known from the beginning")
         else:
-            lines.append(f"a row of {table.name} is known {show_duration(table.delay) + ' after' if table.delay else 'at'} its {table.time}")
+            lines.append(f"a row of {table.name} is known {when_known(table, 'its ')}")
     return lines
 
 

@@ -11,12 +11,14 @@ from decimal import Decimal
 
 import quixote as qe
 
-from .core import Call, Expr, Literal, Type
+from .core import Call, Expr, IsThere, Literal, Pick, Type, fingerprint, walk
 from .zones import DAY, EPOCH, FIRST, LAST, SECOND, date_of, zone
 
 INT64, FLOAT64, UTF8, DATE32, BOOLEAN = qe.Type.int64, qe.Type.float64, qe.Type.utf8, qe.Type.date32, qe.Type.boolean
 STAMP = qe.Type.timestamp("ns")
+WIDE = qe.Type.decimal128(19, 0)  # Holds every int.
 EVER = (FIRST * SECOND, LAST * SECOND - 1)  # The instants for which zones are defined.
+FIRST_DAY, LAST_DAY = datetime.date.min.toordinal() - EPOCH, datetime.date.max.toordinal() - EPOCH
 SPACE = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
@@ -73,8 +75,45 @@ def require(x: qe.Expr, good: qe.Expr) -> qe.Expr:
     return x.int_divide(qe.if_else(good | x.is_null(), 1, 0))
 
 
-def compare(op: str, a: qe.Expr, b: qe.Expr) -> qe.Expr:
+def insist(value: qe.Expr, good: qe.Expr, kind: qe.Type) -> qe.Expr:
+    """The value, and an error for a row where the condition is false. Without an answer it counts as true."""
+    one = qe.lit(1).int_divide(qe.if_else(qe.coalesce(good, True), 1, 0))
+    return qe.if_else(one == 1, value, qe.lit_null(kind))
+
+
+# What can fail for a row. Behind `and` and `or` it must not run where the answer is already known.
+RISKY = {"add", "subtract", "multiply", "negate", "abs", "to_int", "to_decimal", "floor", "ceil", "round", "add_period", "date_in", "time_of_day", "floor_zoned", "midnight", "instant_at"}
+
+
+def risks(e: Expr) -> set[str]:
+    """The parts of an expression that can fail."""
+    return {fingerprint(part) for part in walk(e) if isinstance(part, Call) and part.name in RISKY and part.type.name != "float"
+            or isinstance(part, (Pick, IsThere)) and part.picked.way == "single"}
+
+
+MIRRORED = {"==": "==", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+
+
+def compare(op: str, a: qe.Expr, b: qe.Expr, one: Expr, other: Expr) -> qe.Expr:
+    """Compares two values by what they are, also if their types differ."""
+    left, right = one.type, other.type
+    # A constant below 2^53 is the same number as a float, and no int that is rounded comes near it.
+    small = any(isinstance(e, Literal) and e.type.is_number and e.value is not None and abs(e.value) < 2**53 for e in (one, other))
+    if {left.name, right.name} == {"int", "float"} and not small:
+        return compare_exactly(op, a, b, left) if left.name == "int" else compare_exactly(MIRRORED[op], b, a, right)
+    a, b = alike(a, b, left, right)
     return {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
+
+
+def compare_exactly(op: str, whole: qe.Expr, x: qe.Expr, kind: Type) -> qe.Expr:
+    """An int and a float. As floats, two different numbers beyond 2^53 can be the same."""
+    low, high = x.floor(), x.ceil()
+    near = {"==": (low == x) & (whole == low.cast(INT64)), "!=": (low != x) | (whole != low.cast(INT64)), "<": whole < high.cast(INT64),
+            "<=": whole <= low.cast(INT64), ">": whole > low.cast(INT64), ">=": whole >= high.cast(INT64)}[op]
+    # Beyond all ints, where NaN is as well, and below them.
+    result = qe.if_else(x < 2.0**63, qe.if_else(x < -2.0**63, qe.lit(op in ("!=", ">", ">=")), near), qe.lit(op in ("!=", "<", "<=")))
+    unknown = x.is_null() | whole.is_null() if kind.optional else x.is_null()
+    return qe.if_else(unknown, qe.lit_null(BOOLEAN), result)
 
 
 def alike(a: qe.Expr, b: qe.Expr, left: Type, right: Type) -> tuple[qe.Expr, qe.Expr]:
@@ -95,10 +134,14 @@ def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
     name, kinds = e.name, [arg.type for arg in e.args]
     a, b = args[0], args[1] if len(args) > 1 else None
     kind = e.type
-    if name == "and":
-        return all_of(*args)
-    if name == "or":
-        return either(*args)
+    if name in ("and", "or"):
+        result, met = a, risks(e.args[0])
+        for part, value in zip(e.args[1:], args[1:]):
+            both = result & value if name == "and" else result | value
+            if not risks(part) <= met:  # What the left side has needed as well cannot fail only now.
+                both = qe.if_else(qe.coalesce(result, True), both, False) if name == "and" else qe.if_else(qe.coalesce(result, False), True, both)
+            result = both
+        return result
     if name == "not":
         return ~a
     if name == "if":
@@ -110,17 +153,17 @@ def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
     if name in ("present_value", "strip_zone"):
         return a
     if name in ("==", "!=", "<", "<=", ">", ">="):
-        return compare(name, *alike(a, b, *kinds))
+        return compare(name, a, b, *e.args)
     if name == "same":
         if "missing" in (kinds[0].name, kinds[1].name):
             return (b if kinds[0].name == "missing" else a).is_null()
-        equal = compare("==", *alike(a, b, *kinds))
+        equal = compare("==", a, b, *e.args)
         if not (kinds[0].optional or kinds[1].optional):
             return equal
         return qe.if_else(a.is_null() | b.is_null(), a.is_null() & b.is_null(), equal)
     if name == "in":
-        some = [(arg, kind) for arg, kind in zip(args[1:], kinds[1:]) if kind.name != "missing"]
-        parts = [compare("==", *alike(a, arg, kinds[0], kind)) for arg, kind in some]
+        some = [(value, arg) for value, arg in zip(args[1:], e.args[1:]) if arg.type.name != "missing"]
+        parts = [compare("==", a, value, e.args[0], arg) for value, arg in some]
         if len(some) < len(args) - 1:
             parts.append(qe.lit_null(BOOLEAN))
         return either(*parts)
@@ -138,10 +181,11 @@ def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
         x, y = as_float(a, kinds[0]), as_float(b, kinds[1])
         none = (x == 0.0) & (y < 0.0) | (x < 0.0) & y.is_finite() & (y != y.floor())
         return if_present(~none, x.power(y), kind)
-    if name == "negate":
-        return -a
-    if name == "abs":
-        return a.abs()
+    if name in ("negate", "abs"):
+        if kind.name in ("int", "duration"):  # The least int has no counterpart.
+            a = a.cast(WIDE)
+            return (-a if name == "negate" else a.abs()).cast(INT64)
+        return -a if name == "negate" else a.abs()
     if name == "sign":
         return a.sign().cast(INT64)
     if name == "mod":
@@ -184,6 +228,8 @@ def arithmetic(name: str, a: qe.Expr, b: qe.Expr, kinds: list[Type], kind: Type)
         return a.date_diff_days(b)
     if name == "multiply" and "float" in (kinds[0].name, kinds[1].name):
         return (as_float(a, kinds[0]) * as_float(b, kinds[1])).round().cast(INT64)
+    if kind.name in ("int", "duration") and "instant" not in (kinds[0].name, kinds[1].name):
+        return apply(a.cast(WIDE), b.cast(WIDE)).cast(INT64)  # The engine wraps around where a result does not fit an Int64.
     return apply(a, b)
 
 
@@ -203,8 +249,12 @@ def conversion(name: str, a: qe.Expr, have: Type, kind: Type) -> qe.Expr:
             return a
         return require(a.trunc().cast(INT64), a == a.trunc())
     if have.name == "float":
-        return a.round(kind.scale).cast(engine_type(kind))
-    return a.cast(engine_type(kind))
+        # The cast cuts off. One digit more is enough to round what the float really is.
+        wide = qe.Type.decimal128(min(38, kind.precision + 1), kind.scale + 1) if kind.scale < 38 else engine_type(kind)
+        return a.cast(wide).round(kind.scale).cast(engine_type(kind))
+    if have.name == "int" or have.scale <= kind.scale:
+        return a.cast(engine_type(kind))
+    return insist(a.round(kind.scale).cast(engine_type(kind)), a == a.round(kind.scale), engine_type(kind))
 
 
 def text(name: str, e: Call, args: list[qe.Expr]) -> qe.Expr:
@@ -256,6 +306,8 @@ def by_steps(x: qe.Expr, steps: list[tuple[object, qe.Expr | int]]) -> qe.Expr:
 
 
 def local(x: qe.Expr, name: str, reach: tuple[int, int]) -> qe.Expr:
+    if reach[0] < EVER[0] or reach[1] > EVER[1]:
+        x = require(x, (x >= EVER[0]) & (x <= EVER[1]))
     low, high = max(reach[0], EVER[0]), min(reach[1], EVER[1])
     return x + by_steps(x, zone(name).changes(low, max(low, high)))
 
@@ -276,6 +328,8 @@ def begin_of_day(x: qe.Expr, name: str, reach: tuple[int, int]) -> qe.Expr:
 def day_plus(x: qe.Expr, instant, reach: tuple[int, int]) -> qe.Expr:
     """An instant that lies in each date at the same distance from midnight, but for a few dates."""
     first, last = max(reach[0], FIRST // 86_400), min(reach[1], LAST // 86_400 - 1)
+    if first > reach[0] or last < reach[1]:
+        x = insist(x, (x >= date_of(FIRST // 86_400)) & (x <= date_of(LAST // 86_400 - 1)), DATE32)
     steps: list[tuple[object, int]] = []
     for day in range(first, max(first, last) + 1):
         shift = instant(day) - day * DAY
@@ -288,7 +342,11 @@ def time(name: str, e: Call, args: list[qe.Expr], reach) -> qe.Expr:
     a, detail = args[0], e.detail
     if name == "add_period":
         months, days = detail
-        return a.date_add_interval("month", months) if months else a.date_add_days(days)
+        moved = a.date_add_interval("month", months) if months else a.date_add_days(days)
+        low, high = reach(e.args[0])
+        if low + min(0, months * 31 + days) >= FIRST_DAY and high + max(0, months * 31 + days) <= LAST_DAY:
+            return moved
+        return insist(moved, (moved >= datetime.date.min) & (moved <= datetime.date.max), DATE32)
     if name == "floor_instant":
         return a - floor_mod(a, detail, reach(e.args[0])[0])
     if name == "floor_date":
@@ -356,4 +414,4 @@ def reach_of(e: Expr, column) -> tuple[int, int] | None:
     return None
 
 
-__all__ = ["EPOCH", "EVER", "Unsupported", "engine_type", "literal", "reach_of", "scalar"]
+__all__ = ["EPOCH", "EVER", "FIRST_DAY", "LAST_DAY", "Unsupported", "compare", "either", "insist", "engine_type", "literal", "reach_of", "scalar"]

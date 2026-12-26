@@ -129,7 +129,7 @@ class Reference:
             for row in rows:
                 row.own[name] = self.value(value, row, {})
         if table.stated_key:
-            self.check_key(table, [row.own for row in rows], table.key)
+            self.check_key(table, [row.own for row in rows], table.own_key)
         self.arrange(table, rows)
         for name, value in table.equations:
             values = [self.value(value, row, {}) for row in self.ordered]
@@ -200,14 +200,14 @@ class Reference:
 
     def arrange(self, table: TableInfo, rows: list[Current]) -> None:
         """Puts the rows into their order and into the lines of their series."""
-        order = [*((name, False) for name in table.series), *table.order]
+        order = [*((name, False) for name in table.own_series), *table.own_order]
         if not order and table.kind == "group":
-            order = [(name, False) for name in table.key or []]
+            order = [(name, False) for name in table.own_key or []]
         if order:
             rows = sort_rows(rows, [(lambda row, name=name: row.own[name], down) for name, down in order])
         lines: dict[tuple, list[Current]] = {}
         for row in rows:
-            line = lines.setdefault(tuple(identity(row.own[name]) for name in table.series), [])
+            line = lines.setdefault(tuple(identity(row.own[name]) for name in table.own_series), [])
             row.line, row.place, row.everything = line, len(line), rows
             line.append(row)
         self.table, self.ordered, self.peers = table, rows, {}
@@ -273,7 +273,7 @@ class Reference:
             return groups[keys[id(row)]]
         if line.rows is not None:
             return before[-line.rows:] if line.way == "last" else after[:line.rows]
-        time = self.table.time
+        time = self.table.own_time
 
         def shift(value: int, sign: int) -> int:
             return value + sign * line.span if isinstance(line.span, int) else add_period(value, sign * line.span[0], sign * line.span[1])
@@ -361,7 +361,7 @@ class Reference:
         if not steps:
             return None
         if e.options["by_time"]:
-            time = self.table.time
+            time = self.table.own_time
             if isinstance(e.line, Own):
                 times = [other.own[time] for other in rows]
             else:
@@ -429,7 +429,8 @@ class Reference:
             return math.nan
         mx, my = (sum(p[i] for p in pairs) / len(pairs) for i in (0, 1))
         sx, sy = sum((x - mx) ** 2 for x, _ in pairs), sum((y - my) ** 2 for _, y in pairs)
-        return float(sum((x - mx) * (y - my) for x, y in pairs)) / (root(sx) * root(sy)) if sx and sy else None
+        both = sum((x - mx) * (y - my) for x, y in pairs)
+        return math.copysign(root(both * both / (sx * sy)), both) if sx and sy else None
 
     @staticmethod
     def add_decimals(values: list, kind: Type) -> Decimal:
@@ -454,7 +455,7 @@ class Reference:
             raise RunError(f"a result does not fit {kind.base}")
         if kind.name == "decimal":
             value = EXACT.quantize(value, Decimal(1).scaleb(-kind.scale))
-            if abs(value).scaleb(kind.scale, EXACT) >= Decimal(10) ** kind.precision:
+            if value.copy_abs().scaleb(kind.scale, EXACT) >= Decimal(10) ** kind.precision:
                 raise RunError(f"a result does not fit {kind.base}")
         return value
 
@@ -538,6 +539,8 @@ class Reference:
             except OverflowError:
                 return -math.inf if a < 0 and b % 2 else math.inf
         if name in ("negate", "abs"):
+            if isinstance(a, Decimal):  # Python rounds these two to 28 digits.
+                return a.copy_negate() if name == "negate" else a.copy_abs()
             return -a if name == "negate" else abs(a)
         if name == "sign":
             return 0 if is_nan(a) else (a > 0) - (a < 0)
@@ -548,7 +551,7 @@ class Reference:
                 a, b = float(a), float(b)
                 return math.nan if not (math.isfinite(a) and math.isfinite(b)) else float(Fraction(a) - Fraction(b) * math.floor(Fraction(a) / Fraction(b)))
             result = Fraction(a) - Fraction(b) * math.floor(Fraction(a) / Fraction(b))
-            return int(result) if kind == "int" else Decimal(result.numerator) / Decimal(result.denominator)
+            return int(result) if kind == "int" else EXACT.divide(Decimal(result.numerator), Decimal(result.denominator))
         if name in ("floor", "ceil", "round"):
             if is_nan(a) or a in (math.inf, -math.inf):
                 raise ValueError(f"{name} of infinity or NaN")
@@ -558,11 +561,14 @@ class Reference:
                 return a
             if isinstance(a, float):
                 return a if not math.isfinite(a) else float(Fraction(round_away(Fraction(a) * 10 ** e.detail), 10 ** e.detail))
-            return a.quantize(Decimal(1).scaleb(-min(e.detail, e.type.scale)), ROUND_HALF_UP)
+            return a.quantize(Decimal(1).scaleb(-min(e.detail, e.type.scale)), ROUND_HALF_UP, EXACT)
         if name in ("sqrt", "ln", "log10", "exp"):
             a = float(a)
             if name == "exp":
-                return math.exp(a) if a < 709.8 else math.inf
+                try:
+                    return math.exp(a)
+                except OverflowError:
+                    return math.inf
             if is_nan(a) or a == math.inf:
                 return a
             if a < 0 or a == 0 and name != "sqrt":
@@ -589,8 +595,12 @@ class Reference:
             if a != a or a in (math.inf, -math.inf) or a != int(a):
                 raise ValueError("int(…) of a number that is not whole")
             return int(a)
+        if isinstance(a, float) and not math.isfinite(a):
+            raise ValueError("decimal(…) of infinity or NaN")
         exact = Decimal(a)
-        rounded = EXACT.quantize(exact, Decimal(1).scaleb(-e.type.scale), ROUND_HALF_UP)
+        if exact and exact.adjusted() >= 38:
+            raise ValueError(f"a result does not fit {e.type.base}")
+        rounded = exact.quantize(Decimal(1).scaleb(-e.type.scale), ROUND_HALF_UP, EXACT)
         if not isinstance(a, float) and rounded != exact:
             raise ValueError("decimal(…) would lose digits")
         return rounded
@@ -656,4 +666,9 @@ def round_away(value: Fraction) -> int:
 
 
 def root(value: Fraction) -> float:
-    return math.sqrt(value) if value else 0.0
+    """The square root of a number that can be too large or too small for a float itself."""
+    half = (value.numerator.bit_length() - value.denominator.bit_length()) // 2
+    try:
+        return math.ldexp(math.sqrt(value / Fraction(4) ** half), half) if value else 0.0
+    except OverflowError:
+        return math.inf

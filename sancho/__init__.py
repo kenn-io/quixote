@@ -49,7 +49,9 @@ def run(program, data: dict[str, object], table: str | None = None, *, parameter
         import pyarrow.parquet as pq
 
         from .reference import Reference
-        tables = {name: pq.read_table(source) if isinstance(source, list) else source for name, source in data.items()}
+        import quixote as qe
+        tables = {name: pq.read_table(source) if isinstance(source, list) else source.to_arrow() if isinstance(source, qe.Query) else source
+                  for name, source in data.items()}
         return Reference(checked, tables, parameters).run(table)
     from .compile import Compiler
     return Compiler(checked, data, parameters, session).run(table)

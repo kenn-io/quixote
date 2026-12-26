@@ -21,10 +21,10 @@ from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, 
                    Rows, Shift, TableInfo, Type, fingerprint, walk)
 from .data import RunError, check_schema, to_inside, to_outside
 from .known import conjuncts
-from .scalar import (DATE32, INT64, Unsupported, alike, all_of, as_float, engine_type, floor_mod, if_present, literal, reach_of, scalar)
+from .scalar import (BOOLEAN, DATE32, FIRST_DAY, INT64, LAST_DAY, Unsupported, alike, all_of, as_float, compare, either, engine_type, floor_mod, if_present,
+                     insist, literal, reach_of, scalar)
 from .zones import date_of, zone
 
-FOREVER = 2**63 - 1
 IN_ORDER = {"first", "last", "arg_min", "arg_max", "decayed_mean", "place"}  # Their result depends on the order of the rows.
 _numbers = itertools.count()
 
@@ -87,7 +87,9 @@ class Compiler:
         self.sources = sources
         self.parameters = parameters or {}
         self.done: dict[TableInfo, Compiled] = {}
-        self.checks: list[tuple[str, qe.Query]] = []  # A message, and a query that finds rows only if something is wrong.
+        # A message, or what makes one of a wrong row, and a query that finds rows only if something is wrong.
+        self.checks: list[tuple[str | Callable[[dict], str], qe.Query]] = []
+        self.reasons: list[tuple[str, qe.Query]] = []  # The same for what is wrong only if a row needs it. Asked after an error.
         self.once: dict[TableInfo, tuple[qe.Query, dict[str, str]]] = {}
         self.opened = 0  # Counts the tables that were opened for the table that is being made,
         self.numbered: set[int] = set()  # and says which of them need numbered rows.
@@ -104,11 +106,27 @@ class Compiler:
         return query.select(*table.result)
 
     def run(self, name: str, **options) -> pa.Table:
-        query = self.query(name)
-        for message, check in self.checks:
-            if check.limit(1).collect().num_rows:
-                raise RunError(message)
-        return to_outside(self.program.names[name], query.collect(**options).to_arrow())
+        try:
+            query = self.query(name)
+            for message, check in self.checks:
+                wrong = check.limit(1).collect()
+                if wrong.num_rows:
+                    raise RunError(message if isinstance(message, str) else message(wrong.to_arrow().to_pylist()[0]))
+            return to_outside(self.program.names[name], query.collect(**options).to_arrow())
+        except ValueError as error:
+            raise RunError(self.reason(error) or f"a value of {name} cannot be computed: {error}") from None
+
+    def reason(self, error: ValueError) -> str | None:
+        """What the program did to make the engine fail."""
+        for message, check in self.reasons:
+            try:
+                if check.limit(1).collect().num_rows:
+                    return message
+            except ValueError:
+                continue  # Something else fails before it.
+        if "integer division" in str(error):  # This is how `insist` and `require` fail.
+            return "a conversion would change a number, or a date is outside of the years that it can have here"
+        return None
 
     def table(self, table: TableInfo) -> Compiled:
         if table not in self.done:
@@ -152,7 +170,10 @@ class Compiler:
             query = self.session.sql(f'FROM "{name}"')
         else:
             query = source if isinstance(source, qe.Query) else self.session.scan_parquet(source)
-            query = self.converted(table, query)
+            given, query = query, self.converted(table, query)
+            empty = [f.name for f in query.schema.fields if f.nullable and not table.columns[f.name].type.optional]
+            if empty:  # Asked of the data as they are, where the statistics of a file can answer.
+                self.checks.append((functools.partial(self.missing, table), given.select(*empty).filter(either(*(qe.col(name).is_null() for name in empty)))))
         if table.key:
             twice = query.group_by(list(table.key), [qe.count_rows().alias("copies#")]).filter(qe.col("copies#") > 1)
             self.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.key)})", twice))
@@ -171,16 +192,19 @@ class Compiler:
         return Compiled(query, [*((name, False) for name in table.series), *table.order], reach=reach)
 
     @staticmethod
+    def missing(table: TableInfo, row: dict) -> str:
+        name = next(name for name in table.columns if name in row and row[name] is None)
+        kind = table.columns[name].type
+        return f"{table.name}.{name} has missing values, and its type {kind} allows none; write `{kind}?`"
+
+    @staticmethod
     def converted(table: TableInfo, query: qe.Query) -> qe.Query:
+        check_schema(table, query.limit(0).collect().to_arrow().schema)
         have = {f.name: f.type for f in query.schema.fields}
         columns = []
         for column in table.columns.values():
-            if column.name not in have:
-                raise RunError(f"the data for {table.name} have no column {column.name!r}; they have {', '.join(have)}")
             value, kind = qe.col(column.name), column.type
             if kind.name == "instant":
-                if have[column.name].tz is None:
-                    raise RunError(f"{table.name}.{column.name} is an instant, and the data have no time zone; it must be UTC")
                 value = value.cast(qe.Type.timestamp("ns", have[column.name].tz)).cast(INT64)
             elif kind.name == "time_of_day":
                 raise Unsupported(f"a time of day in the input {table.name}")
@@ -229,6 +253,8 @@ class Frame:
         self.equations: dict[str, Expr] = {}
         self.finished: dict[str, str] = {}  # Fingerprints of windows and aggregates, and their columns.
         self.rows: dict[str, tuple[dict[str, str], str | None]] = {}  # Picked rows: their columns, and whether they are there.
+        self.copies: dict[str, str] = {}  # How many rows `single` has found.
+        self.times: str | None = None  # The time of the rows, if it is not the first column of their order.
         self.reach: dict[str, Callable[[], tuple[int, int] | None]] = {}  # By column; asked only if a time zone needs it.
         self.series: list[str] = []
         self.order: list[tuple[str, bool]] = []
@@ -594,7 +620,7 @@ class Frame:
 
     def rank(self, e: Aggregate):
         line: Own = e.line
-        if line.way != "within" or e.distinct:
+        if line.way != "within":
             return None
         partition = [self.column(part) for part in line.within]
         args, takes, _ = self.masked(e, self)
@@ -643,6 +669,9 @@ class Frame:
             pairs = Frame(self.compiler, *self.join(query, left_on, right_on, near, [*self.columns, *right.values()]))
             pairs.inherit(self)
             pairs.group = [me]
+            if e.function in ("rank", "place"):
+                self.rank_by_pairs(e, pairs, me, walked[0], condition, place, right)
+                continue
             args = []
             if e.walks:
                 args = [Held(right[name], arg.type) for name, arg in zip(walked, e.args)]
@@ -656,6 +685,33 @@ class Frame:
             if e.options.get("by_time"):
                 pairs.times = right[self.order[0][0]]
             self.attach(pairs, [(e, again)], me, line.rows if line.full else None)
+
+    def rank_by_pairs(self, e: Aggregate, pairs: Frame, me: str, value: str, condition: str | None, place: str, right: dict[str, str]) -> None:
+        """How many of the rows that a row looks at come before it, and one more."""
+        def takes(value: str, condition: str | None) -> qe.Expr:
+            there = qe.col(value).is_not_null()
+            return there if condition is None else there & qe.coalesce(qe.col(condition), False)
+
+        mine, other = qe.col(value), qe.col(right[value])
+        theirs = right[condition] if condition is not None else None
+        before = other > mine if e.down else other < mine
+        if e.function == "place":
+            before = before | (other == mine) & (qe.col(right[place]) < qe.col(place))
+        tests = [takes(right[value], theirs) & before]
+        full = e.line.rows if e.line.full else None
+        if full:  # How many rows there are, and how many of them have no value.
+            asked = qe.coalesce(qe.col(theirs), False) if theirs is not None else qe.lit(True)
+            tests += [qe.lit(True), asked & other.is_null()]
+        counts = [Aggregate("count", e.line, [], Type("int"), Held(pairs.add(qe.coalesce(test, False)), Type("bool"))) for test in tests]
+        pairs.order = [(right[place], False)]
+        self.attach(pairs, [(count, count) for count in counts], me, None)
+        found = [qe.col(self.finished[fingerprint(count)]) for count in counts]
+        good = takes(value, condition)
+        if e.line.way == "next":
+            good = qe.lit(False)  # The row itself is not among them.
+        elif full:
+            good = good & (found[1] == full) & (found[2] == 0)
+        self.finished[fingerprint(e)] = self.add(if_present(good, found[0] + 1, e.type), "rank")
 
     @staticmethod
     def within_span(mine: qe.Expr, other: qe.Expr, line: Own) -> qe.Expr:
@@ -676,8 +732,9 @@ class Frame:
         return self.finished["number"]
 
     def inherit(self, other: Frame) -> None:
-        for name in ("sources", "own", "equations", "finished", "rows", "reach", "series"):
+        for name in ("sources", "own", "equations", "finished", "rows", "copies", "reach", "series"):
             setattr(self, name, getattr(other, name).copy())
+        self.times = other.times
         self.bound = dict(other.bound)
 
     # Joins
@@ -785,13 +842,16 @@ class Frame:
     def group_decayed_mean(self, e: Aggregate, value: qe.Expr, sequence: list[tuple[str, bool]]) -> Piece:
         value = as_float(value, e.args[0].type)
         if e.options["by_time"]:
-            stamp = self.add(qe.col(getattr(self, "times", None) or self.order[0][0]).cast(qe.Type.timestamp("ns")))
+            stamp = self.add(qe.col(self.times or self.order[0][0]).cast(qe.Type.timestamp("ns")))
             if e.options["half_life"] % 1000:
                 raise Unsupported("a half-life that is not a whole number of microseconds")
             along, option = [(stamp, False)], {"half_life": (e.options["half_life"] // 1000, "microsecond")}
         else:
             along, option = sequence, {key: size for key, size in e.options.items() if key != "by_time"}
         column = self.add_window([value.ewm_mean(**option)], self.group, along, None)[0]
+        if e.options["by_time"]:  # The mean at the latest time has all rows in it, wherever that row stands among the others.
+            latest = self.add_window([qe.col(column).last_value()], self.group, along, qe.rows_between(None, None))[0]
+            return Piece([qe.col(latest).max()], lambda c: c[0])
         last = qe.col(column).first(order_by=sort_keys(reverse(sequence)))
         return Piece([last], lambda c: c[0])
 
@@ -851,6 +911,8 @@ class Frame:
                 left, right = sides
                 a, b = self.get(left), other.get(right)
                 if left.type.base != right.type.base:
+                    if {left.type.name, right.type.name} == {"int", "float"}:
+                        found.rest.append(part)  # Two different ints can be the same float.
                     a, b = alike(a, b, left.type, right.type)
                     pair = self.add(a), other.add(b)
                 else:
@@ -884,11 +946,13 @@ class Frame:
         if key not in self.rows:
             self.rows[key] = self.find(picked)
         columns, there = self.rows[key]
+        once = qe.coalesce(qe.col(self.copies[key]), 1) == 1 if key in self.copies else None  # A second row is an error only where someone asks.
         if isinstance(e, IsThere):
-            return qe.col(there)
+            return qe.col(there) if once is None else insist(qe.col(there), once, BOOLEAN)
         self.bound[line.row.number] = columns
         value = self.get(e.value)
-        return value if isinstance(e.value, Column) and e.value.row is line.row else if_present(qe.col(there), value, e.type)
+        value = value if isinstance(e.value, Column) and e.value.row is line.row else if_present(qe.col(there), value, e.type)
+        return value if once is None else insist(value, once, engine_type(e.type))
 
     def find(self, picked: Picked) -> tuple[dict[str, str], str]:
         """Joins the row that is picked. Gives its columns, and a column that says whether there is one."""
@@ -939,8 +1003,7 @@ class Frame:
                 symbol = {"from": ">=", "after": ">", "before": "<", "through": "<=", "at": "=="}[op]
                 if down:
                     symbol = {">=": "<=", ">": "<", "<": ">", "<=": ">=", "==": "=="}[symbol]
-                a, b = alike(time, self.get(value), kind, value.type)
-                tests.append({">=": a >= b, ">": a > b, "<": a < b, "<=": a <= b, "==": a == b}[symbol])
+                tests.append(compare(symbol, time, self.get(value), Held(names[column], kind), value))
         for value in found.known:
             tests.append(self.known_at(table, names) <= self.get(value))
         return tests
@@ -961,6 +1024,8 @@ class Frame:
         if not table.order or table.order[0][1] or not plain:
             return False
         kind = table.columns[table.order[0][0]].type
+        if kind.optional and not found.cut:
+            return False  # Rows without a time come last, and only a cut leaves them out.
         same = all(value.type.base == kind.base for _, value in found.cut)
         return same and kind.name in ("instant", "date", "int", "duration", "time_of_day") and not (found.known and table.clock.name == "date")
 
@@ -1024,7 +1089,7 @@ class Frame:
 
     @staticmethod
     def extreme(kind: Type, sign: int) -> qe.Expr:
-        return literal(sign * 10**6 if kind.name == "date" else sign * FOREVER, kind.base)
+        return literal((LAST_DAY if kind.name == "date" else 2**63 - 1) if sign > 0 else FIRST_DAY if kind.name == "date" else -2**63, kind.base)
 
     def find_any(self, found: Lookup, names: dict[str, str], picked: Picked) -> tuple[dict[str, str], str]:
         """The first, last or only row of any rows: numbers them for each row of this frame."""
@@ -1038,11 +1103,14 @@ class Frame:
             pairs.filter(pairs.get(part))
         along = reverse(order) if picked.way == "last" else order
         number = pairs.add_window([qe.row_number()], [me], along, None)[0]
+        copies = []
         if picked.way == "single":
-            self.compiler.checks.append((f"line {table.line}: `single` found two rows of {table.name}", pairs.query.filter(qe.col(number) == 2)))
+            copies = pairs.add_window([qe.count_rows()], [me], [], None)
+            self.compiler.reasons.append((f"line {table.line}: `single` found two rows of {table.name}", pairs.query.filter(qe.col(number) == 2)))
+            self.copies[fingerprint(picked)] = copies[0]
         key, mark = new_name("key"), new_name("there")
-        chosen = pairs.query.filter(qe.col(number) == 1).select(qe.col(me).alias(key), *names.values(), qe.lit(True).alias(mark))
-        columns = [*self.columns, *names.values(), mark]
+        chosen = pairs.query.filter(qe.col(number) == 1).select(qe.col(me).alias(key), *names.values(), *copies, qe.lit(True).alias(mark))
+        columns = [*self.columns, *names.values(), *copies, mark]
         self.query = self.query.join(chosen, left_on=me, right_on=key, how="left").select(*columns)
         self.columns = columns
         self.reach |= found.other.reach
@@ -1404,13 +1472,13 @@ class Maker:
             frame.own[name] = frame.column(value)
             frame.remember_reach(frame.own[name], value)
         if table.stated_key and not self.follows(table):
-            twice = frame.query.group_by([frame.own[name] for name in table.key], [qe.count_rows().alias("copies#")]).filter(qe.col("copies#") > 1)
-            self.compiler.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.key)})", twice))
-        frame.series = [frame.own[name] for name in table.series]
-        frame.order = [(frame.own[name], down) for name, down in table.order]
+            twice = frame.query.group_by([frame.own[name] for name in table.own_key], [qe.count_rows().alias("copies#")]).filter(qe.col("copies#") > 1)
+            self.compiler.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.own_key)})", twice))
+        frame.series = [frame.own[name] for name in table.own_series]
+        frame.order = [(frame.own[name], down) for name, down in table.own_order]
         if table.kind == "row":
             source = table.sources[0]
-            same = (source.series, source.order) == (table.series, table.order)
+            same = (source.series, source.order) == (table.own_series, table.own_order)
             known = {*frame.series, *(name for name, _ in frame.order)} if same else set()
             further = [key for key in frame.before if key[0] not in known]
             frame.further, frame.mixed = further, bool(further)
@@ -1434,7 +1502,7 @@ class Maker:
         if table.kind not in ("row", "pair"):
             return False
         roles = {name: value for _, name, value, _ in table.roles}
-        known = {(value.row.index, value.name) for value in (roles.get(name) for name in table.key)
+        known = {(value.row.index, value.name) for value in (roles.get(name) for name in table.own_key)
                  if isinstance(value, Column) and value.row.kind == "source"}
         same = [{(side.row.index, side.name) for side in part.args} for where in table.where for part in conjuncts(where)
                 if isinstance(part, Call) and part.name == "==" and all(isinstance(side, Column) and side.row.kind == "source" for side in part.args)]
@@ -1445,7 +1513,7 @@ class Maker:
         for index, source in enumerate(table.sources):
             names = {name for i, name in known if i == index}
             keys = [set(source.key)] if source.key else []
-            if self.compiler.table(source).unique:
+            if self.compiler.table(source).unique and not source.walked:
                 keys.append({*source.series, *(name for name, _ in source.order)})
             if not any(key <= names for key in keys):
                 return False
@@ -1454,18 +1522,18 @@ class Maker:
     def unique(self) -> bool:
         """Whether series and order tell all rows apart."""
         table = self.table
-        names = {*table.series, *(name for name, _ in table.order)}
+        names = {*table.own_series, *(name for name, _ in table.own_order)}
         if table.kind == "group" and table.split is None:
             return names >= {name for name, _ in table.keys} and bool(names)
         if table.kind == "row":
             source = table.sources[0]
-            same = (source.series, source.order) == (table.series, table.order)
-            return same and self.compiler.table(source).unique
+            same = (source.series, source.order) == (table.own_series, table.own_order)
+            return same and not source.walked and self.compiler.table(source).unique
         return False
 
     def publish(self, frame: Frame) -> Compiled:
         table, unique = self.table, self.unique()
-        series, order = getattr(table, "kept_series", None) or table.series, getattr(table, "kept_order", None) or table.order
+        series, order = table.own_series, table.own_order
         sequence = [*((frame.own[name], False) for name in series), *((frame.own[name], down) for name, down in order)]
         if not unique and frame.mixed:
             sequence += frame.ties
@@ -1485,7 +1553,10 @@ class Maker:
             sequence = along[len(sort):]
         elif sort and not frame.mixed:
             sequence += frame.ties
-        keys = list({name: (name, down) for name, down in reversed([*sort, *sequence])}.values())[::-1]
+        first: dict[str, bool] = {}
+        for name, down in [*sort, *sequence]:  # A column that comes again decides nothing any more.
+            first.setdefault(name, down)
+        keys = list(first.items())
         names = {}
         for name in table.columns:
             names.setdefault(frame.own[name], name)
@@ -1565,6 +1636,8 @@ class Maker:
                 right.sources = left.sources
                 x, y = alike(left.get(a), right.get(b), a.type, b.type) if a.type.base != b.type.base else (left.get(a), right.get(b))
                 equal.append((left.add(x), right.add(y)))
+                if {a.type.name, b.type.name} == {"int", "float"}:
+                    rest.append(part)  # Two different ints can be the same float.
             else:
                 rest.append(part)
         del rows
@@ -1622,6 +1695,8 @@ class Maker:
             members.remember_reach(keys[name], value)
         members.own = dict(keys)
         members.group = list(dict.fromkeys(keys.values()))
+        if table.sources[0].time:
+            members.times = members.sources[0][table.sources[0].time]
         if table.split is not None:
             members.series, members.mixed = members.group, True
             begins = members.add(qe.if_else(qe.coalesce(members.get(table.split), False), 1, 0))

@@ -89,6 +89,9 @@ class TableInfo:
     keep_all: set[str] = field(default_factory=set)  # Columns that came by `hindsight keep all`.
     definitions: dict[str, Definition] = field(default_factory=dict)
     uses: list[TableInfo] = field(default_factory=list)  # All tables that it reads.
+    # What its own rows go along, if `keep only` hides the columns from the tables below.
+    walked: tuple[list[str], list[tuple[str, bool]], Type | None] | None = None
+    hidden_key: list[str] | None = None
 
     def __repr__(self) -> str:
         return f"<{self.name} {id(self):x}>"
@@ -96,6 +99,23 @@ class TableInfo:
     @property
     def time(self) -> str | None:
         return self.order[0][0] if self.clock else None
+
+    @property
+    def own_key(self) -> list[str] | None:
+        return self.hidden_key or self.key
+
+    @property
+    def own_series(self) -> list[str]:
+        """The series that the lines of this table see."""
+        return self.walked[0] if self.walked else self.series
+
+    @property
+    def own_order(self) -> list[tuple[str, bool]]:
+        return self.walked[1] if self.walked else self.order
+
+    @property
+    def own_time(self) -> str | None:
+        return self.own_order[0][0] if (self.walked[2] if self.walked else self.clock) else None
 
     @property
     def is_group(self) -> bool:

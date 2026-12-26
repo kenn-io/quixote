@@ -7,6 +7,7 @@ nanoseconds and dates are days, both since 1970-01-01.
 from __future__ import annotations
 
 import bisect
+import calendar
 import datetime
 import functools
 import zoneinfo
@@ -14,6 +15,7 @@ import zoneinfo
 SECOND = 10**9
 DAY = 86_400 * SECOND
 EPOCH = datetime.date(1970, 1, 1).toordinal()
+LAST_DATE = datetime.date.max.toordinal()
 FIRST = (datetime.date(1970, 1, 1).toordinal() - EPOCH) * 86_400
 LAST = (datetime.date(2200, 1, 1).toordinal() - EPOCH) * 86_400
 STEP = 6 * 3600  # No zone changes its offset twice within six hours.
@@ -142,9 +144,11 @@ def add_period(day: int, months: int, days: int) -> int:
     date = date_of(day)
     if months:
         year, month = divmod(date.year * 12 + date.month - 1 + months, 12)
-        following = datetime.date(year + month // 11, (month + 1) % 12 + 1, 1)
-        last = (following - datetime.timedelta(days=1)).day
-        date = datetime.date(year, month + 1, min(date.day, last))
+        if not 1 <= year <= 9999:
+            raise ValueError(f"the year {year} is not between 1 and 9999")
+        date = datetime.date(year, month + 1, min(date.day, calendar.monthrange(year, month + 1)[1]))
+    if not 1 <= date.toordinal() + days <= LAST_DATE:
+        raise ValueError("a date is not between the years 1 and 9999")
     return day_of(date) + days
 
 

@@ -347,7 +347,7 @@ They pick rows of the table being made as they are in step 5: those that passed 
 
 ### 6.5 Functions of the program
 
-`function f(a, b) = EXPR`: a use f(x, y) means the tree of EXPR with the trees x and y in the places of a and b, as if in brackets. The body can only name its parameters, constants, and functions above it. So `function change(x) = x - prior(x)` works on every x.
+`function f(a, b) = EXPR`: a use f(x, y) means the tree of EXPR with the trees x and y in the places of a and b, as if in brackets. The body can only name its parameters, constants, and functions above it. A constant in it keeps its value, whatever its name means where f is used. So `function change(x) = x - prior(x)` works on every x.
 
 ### 6.6 Errors when a program runs
 
@@ -693,7 +693,7 @@ A parameter stands for a table, a constant or an expression, and can have a defa
 
 ### 12.3 Sizes with a name
 
-Where a number of rows or a length stands, a constant or a parameter can stand too: `last n rows of x`, `last w of x`, `every w`, `first n rows`. Its value is known when the program is checked.
+Where a number of rows or a length stands, a constant or a parameter of a function or a table can stand too: `last n rows of x`, `last w of x`, `every w`, `first n rows`. The constant can be computed from others, such as `let n = 2 * 20`. Its value is known when the program is checked, so a `parameter` of the program is refused here: that gets its value only when it runs. A length less than nothing is refused as well.
 
 ### 12.4 Files
 
