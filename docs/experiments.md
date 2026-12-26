@@ -165,10 +165,10 @@ uv run --no-sync python scripts/experiment.py ctest \
 `[ctest]` declares `directory`, a `build` argv prefix to which each target is
 appended, and `reserve_bytes` for link headroom. `[ctest.targets]` maps each
 target to its registered test names and must cover the real CTest registry
-exactly once. A focused suite may set `ctest.include_regex`, in which case its
-map must cover exactly the tests selected by CTest's `-R` filter. As with other
-recipe strings, escape a literal dollar sign as `$$`. `[ctest.environment]`
-applies to test launches.
+exactly once. `sql/*` stands for all tests that begin with `sql/`. A focused
+suite may set `ctest.include_regex`, in which case its map must cover exactly
+the tests selected by CTest's `-R` filter. As with other recipe strings, escape
+a literal dollar sign as `$$`. `[ctest.environment]` applies to test launches.
 
 Before each target, the runner checks source pins and storage, then builds,
 checks, freezes, and prunes that executable before starting the next. The output

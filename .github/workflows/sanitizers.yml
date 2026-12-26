@@ -1,7 +1,7 @@
 name: Sanitizers
 
 # AddressSanitizer and UndefinedBehaviorSanitizer on the native tests. A pull request that
-# changes engine code runs the suites that read outside data. Pushes to main, manual runs and
+# changes engine code runs the suites that read outside data and the files of tests/sql. Pushes to main, manual runs and
 # pull requests labeled run-sanitizers run every native suite.
 on:
   workflow_dispatch:
@@ -22,6 +22,8 @@ on:
       - tests/fixtures/**
       - tests/native/**
       - tests/qualification/**
+      - tests/sql/**
+      - tests/sqltest/**
       - tests/support/**
       - third_party/**
   # Builds on main leave a compiler cache that new pull requests start from.

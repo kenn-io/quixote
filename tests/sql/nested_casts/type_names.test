@@ -1,0 +1,111 @@
+# The names of nested types in SQL.
+
+query
+SELECT NULL::INTEGER[] AS a, CAST(NULL AS INTEGER[]) AS b, TRY_CAST(NULL AS INTEGER[]) AS c, typeof(NULL::INTEGER[]) AS d
+----
+a list<item: int32>  b list<item: int32>  c list<item: int32>  d utf8
+NULL                 NULL                 NULL                 INTEGER[]
+
+query
+SELECT NULL::integer [ ] AS a, CAST(NULL AS integer [ ]) AS b, TRY_CAST(NULL AS integer [ ]) AS c, typeof(NULL::integer [ ]) AS d
+----
+a list<item: int32>  b list<item: int32>  c list<item: int32>  d utf8
+NULL                 NULL                 NULL                 INTEGER[]
+
+query
+SELECT NULL::DECIMAL(5,2)[][] AS a, CAST(NULL AS DECIMAL(5,2)[][]) AS b, TRY_CAST(NULL AS DECIMAL(5,2)[][]) AS c, typeof(NULL::DECIMAL(5,2)[][]) AS d
+----
+a list<item: list<item: decimal128(5, 2)>>  b list<item: list<item: decimal128(5, 2)>>  c list<item: list<item: decimal128(5, 2)>>  d utf8
+NULL                                        NULL                                        NULL                                        DECIMAL(5,2)[][]
+
+query
+SELECT NULL::DOUBLE PRECISION[] AS a, CAST(NULL AS DOUBLE PRECISION[]) AS b, TRY_CAST(NULL AS DOUBLE PRECISION[]) AS c, typeof(NULL::DOUBLE PRECISION[]) AS d
+----
+a list<item: float64>  b list<item: float64>  c list<item: float64>  d utf8
+NULL                   NULL                   NULL                   DOUBLE[]
+
+query
+SELECT NULL::TIMESTAMP(3)[] AS a, CAST(NULL AS TIMESTAMP(3)[]) AS b, TRY_CAST(NULL AS TIMESTAMP(3)[]) AS c, typeof(NULL::TIMESTAMP(3)[]) AS d
+----
+a list<item: timestamp(ms)>  b list<item: timestamp(ms)>  c list<item: timestamp(ms)>  d utf8
+NULL                         NULL                         NULL                         TIMESTAMP_MS[]
+
+query
+SELECT NULL::BLOB[] AS a, CAST(NULL AS BLOB[]) AS b, TRY_CAST(NULL AS BLOB[]) AS c, typeof(NULL::BLOB[]) AS d
+----
+a list<item: binary>  b list<item: binary>  c list<item: binary>  d utf8
+NULL                  NULL                  NULL                  BLOB[]
+
+query
+SELECT NULL::STRUCT(a INTEGER) AS a, CAST(NULL AS STRUCT(a INTEGER)) AS b, TRY_CAST(NULL AS STRUCT(a INTEGER)) AS c, typeof(NULL::STRUCT(a INTEGER)) AS d
+----
+a struct<a: int32>  b struct<a: int32>  c struct<a: int32>  d utf8
+NULL                NULL                NULL                STRUCT(a INTEGER)
+
+query
+SELECT NULL::struct("a b" INTEGER, "X" VARCHAR[]) AS a, CAST(NULL AS struct("a b" INTEGER, "X" VARCHAR[])) AS b, TRY_CAST(NULL AS struct("a b" INTEGER, "X" VARCHAR[])) AS c, typeof(NULL::struct("a b" INTEGER, "X" VARCHAR[])) AS d
+----
+a struct<a b: int32, X: list<item: utf8>>  b struct<a b: int32, X: list<item: utf8>>  c struct<a b: int32, X: list<item: utf8>>  d utf8
+NULL                                       NULL                                       NULL                                       "STRUCT(\"a b\" INTEGER, X VARCHAR[])"
+
+query
+SELECT NULL::ROW(a INTEGER, b DATE) AS a, CAST(NULL AS ROW(a INTEGER, b DATE)) AS b, TRY_CAST(NULL AS ROW(a INTEGER, b DATE)) AS c, typeof(NULL::ROW(a INTEGER, b DATE)) AS d
+----
+a struct<a: int32, b: date32>  b struct<a: int32, b: date32>  c struct<a: int32, b: date32>  d utf8
+NULL                           NULL                           NULL                           STRUCT(a INTEGER, b DATE)
+
+query
+SELECT NULL::MAP(VARCHAR, INTEGER) AS a, CAST(NULL AS MAP(VARCHAR, INTEGER)) AS b, TRY_CAST(NULL AS MAP(VARCHAR, INTEGER)) AS c, typeof(NULL::MAP(VARCHAR, INTEGER)) AS d
+----
+a map<utf8, int32>  b map<utf8, int32>  c map<utf8, int32>  d utf8
+NULL                NULL                NULL                MAP(VARCHAR, INTEGER)
+
+query
+SELECT NULL::MAP(INTEGER, STRUCT(a DOUBLE)[])[] AS a, CAST(NULL AS MAP(INTEGER, STRUCT(a DOUBLE)[])[]) AS b, TRY_CAST(NULL AS MAP(INTEGER, STRUCT(a DOUBLE)[])[]) AS c, typeof(NULL::MAP(INTEGER, STRUCT(a DOUBLE)[])[]) AS d
+----
+a list<item: map<int32, list<item: struct<a: float64>>>>  b list<item: map<int32, list<item: struct<a: float64>>>>  c list<item: map<int32, list<item: struct<a: float64>>>>  d utf8
+NULL                                                      NULL                                                      NULL                                                      MAP(INTEGER, STRUCT(a DOUBLE)[])[]
+
+# DuckDB has arrays of a fixed length.
+skipif duckdb
+statement error Invalid
+SELECT NULL::INTEGER[2]
+----
+only empty brackets
+
+statement error Invalid
+SELECT NULL::VARCHAR[1:2]
+----
+only empty brackets
+
+statement error Invalid
+SELECT NULL::MAP(INTEGER)
+----
+keys and values
+
+statement error Invalid
+SELECT NULL::MAP(INTEGER, INTEGER, INTEGER)
+----
+keys and values
+
+statement error Invalid
+SELECT NULL::STRUCT()
+----
+expected identifier
+
+statement error Invalid
+SELECT NULL::STRUCT(a INTEGER, A DATE)
+----
+two fields of the struct have the name 'A'
+
+statement error Invalid
+SELECT NULL::STRUCT(a WHAT)
+----
+unsupported SQL type: what
+
+# 33 levels. DuckDB has no such limit.
+skipif duckdb
+statement error Invalid
+SELECT NULL::INTEGER[][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]
+----
+exceeds 32

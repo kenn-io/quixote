@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+#include "program.h"
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <cstdio>
+#include <exception>
+#include <filesystem>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <thread>
+
+#include "run.h"
+#include "running.h"
+#include "show.h"
+
+namespace sqltest {
+namespace {
+namespace fs = std::filesystem;
+
+constexpr const char* kUsage = R"(usage: sqltest [options] FILE[:LINE] or FOLDER ...
+
+With a line, only the test on this line runs, after all statements before it.
+
+  --stress      divide even a few rows among all threads
+  --threads N   threads of the engine (4)
+  -j N          files at a time (one for each core)
+  --complete    write a patch with the answers that are still missing in a file
+  --list        write the tests as JSON, one in each line, and run none
+
+tests/sql/README.md says how to write a test.
+)";
+constexpr std::size_t kBlocks = 10;  // Failures of a file that are shown.
+
+struct Usage : std::runtime_error {
+  using runtime_error::runtime_error;
+};
+
+struct Target {
+  std::string path;
+  std::size_t line = 0;
+};
+
+std::size_t Number(const std::string& text) {
+  std::size_t number = 0;
+  const auto* const end = text.data() + text.size();
+  const auto [rest, error] = std::from_chars(text.data(), end, number);
+  return error == std::errc{} && rest == end ? number : 0;
+}
+
+std::string Count(std::size_t number, const std::string& what, const std::string& more) {
+  return std::to_string(number) + " " + (number == 1 ? what : more);
+}
+
+struct Command {
+  Settings settings{};
+  std::size_t jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, kMostRunning);
+  bool complete = false, list = false, help = false;
+  std::vector<Target> targets{};
+  std::string again{};  // The command without files.
+
+  Command(const std::string& name, const std::vector<std::string>& arguments) : again(name) {
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+      const auto& word = arguments[i];
+      const auto number = [&] {
+        const auto value = i + 1 < arguments.size() ? Number(arguments[++i]) : 0;
+        if (!value) throw Usage(word + " needs a number");
+        return value;
+      };
+      if (word == "--help" || word == "-h") help = true;
+      else if (word == "--complete") complete = true;
+      else if (word == "--list") list = true;
+      else if (word == "-j") jobs = std::min(number(), kMostRunning);
+      else if (word == "--stress") settings.stress = true, again += " --stress";
+      else if (word == "--threads") settings.threads = number(), again += " --threads " + arguments[i];
+      else if (word.starts_with("-")) throw Usage("no such option: " + word);
+      else Add(word);
+    }
+    if (help) return;
+    if (targets.empty()) throw Usage("which files?");
+    if (complete && targets.size() != 1) throw Usage("--complete needs one file");
+    if (list && (complete || std::ranges::any_of(targets, [](const Target& target) { return target.line; }))) throw Usage("--list needs whole files");
+  }
+
+ private:
+  void Add(const std::string& word) {
+    if (fs::is_directory(word)) {
+      const auto before = targets.size();
+      std::set<fs::path> files;
+      for (const auto& entry : fs::recursive_directory_iterator(word))
+        if (entry.is_regular_file() && entry.path().filename() != "README.md") files.insert(entry.path());
+      for (const auto& file : files) {
+        if (file.extension() != ".test") throw Usage(file.generic_string() + " would never run: the name of a test ends in .test");
+        targets.push_back({file.generic_string()});
+      }
+      if (targets.size() == before) throw Usage("no tests in " + word);
+      return;
+    }
+    const auto colon = word.rfind(':');
+    const auto line = colon == word.npos ? 0 : Number(word.substr(colon + 1));
+    targets.push_back({fs::path(line ? word.substr(0, colon) : word).generic_string(), line});
+    if (!fs::is_regular_file(targets.back().path)) throw Usage("no such file: " + targets.back().path);
+  }
+};
+
+std::string Json(const std::string& text) {
+  std::string out = "\"";
+  for (const unsigned char c : text) {
+    if (c == '"' || c == '\\') out += '\\';
+    if (c >= 32) out += static_cast<char>(c);
+    else {
+      char code[8];
+      std::snprintf(code, sizeof(code), "\\u%04x", static_cast<unsigned>(c));
+      out += code;
+    }
+  }
+  return out + '"';
+}
+
+// For programs that compare the same tests with another engine.
+std::string List(const std::string& path, const std::vector<Record>& records) {
+  std::string out;
+  for (const auto& record : records) {
+    out += "{\"file\": " + Json(path) + ", \"line\": " + std::to_string(record.line) + ", \"loop\": " + Json(record.loop) + ", \"sql\": " + Json(record.sql) +
+           ", \"duckdb_differs\": " + Json(record.duckdb_differs);
+    if (!record.error_kind.empty()) out += ", \"kind\": " + Json(record.error_kind) + ", \"error\": " + Json(record.error_text);
+    if (record.count) out += ", \"count\": " + std::to_string(*record.count);
+    if (record.query) {
+      out += std::string(", \"rowsort\": ") + (record.rowsort ? "true" : "false") + ", \"answer\": [";
+      for (const auto& row : record.expected) {
+        out += (&row == record.expected.data() ? "[" : ", [");
+        for (const auto& value : row) out += (&value == row.data() ? "" : ", ") + Json(value);
+        out += "]";
+      }
+      out += "]";
+    }
+    out += "}\n";
+  }
+  return out;
+}
+
+// A patch that adds the missing answers, or a failure if a loop has several for one place.
+std::string Patch(const std::string& path, const Lines& lines, const std::vector<Record>& unanswered, std::vector<Failure>& failures) {
+  std::map<std::size_t, const Record*> places;
+  for (const auto& record : unanswered)
+    if (const auto [place, added] = places.emplace(record.answer, &record); !added && place->second->expected != record.expected)
+      failures.push_back({.line = record.line, .message = "the values of the loop have different answers. Write a query for each of them",
+                          .sql = record.sql, .loop = record.loop, .expected = place->second->expected, .actual = record.expected});
+  auto patch = "--- a/" + path + "\n+++ b/" + path + "\n";
+  std::size_t added = 0;
+  for (const auto& [before, record] : places) {
+    const auto answer = AlignRows(record->expected);
+    const bool more = before < lines.size();
+    patch += "@@ -" + std::to_string(before) + "," + std::to_string(1 + more) + " +" + std::to_string(before + added) + "," +
+             std::to_string(1 + more + answer.size()) + " @@\n " + lines[before - 1] + "\n";
+    for (const auto& line : answer) patch += "+" + line + "\n";
+    if (more) patch += " " + lines[before] + "\n";
+    added += answer.size();
+  }
+  return patch;
+}
+
+class Run {
+ public:
+  Run(const Command& command, std::ostream& out, std::ostream& errors, bool terminal)
+      : command_(command), out_(out), errors_(errors), terminal_(terminal), alone_(command.targets.size() == 1) {}
+
+  int All() {
+    std::vector<std::thread> threads;
+    for (std::size_t i = 1; i < std::min(command_.jobs, command_.targets.size()); ++i) threads.emplace_back([&] { Files(); });
+    Files();
+    for (auto& thread : threads) thread.join();
+    Clear();
+    if (command_.complete && !failed_) return 0;
+    out_ << Count(queries_, "query", "queries") << " and " << Count(statements_, "statement", "statements") << " in "
+         << Count(command_.targets.size(), "file", "files");
+    if (failed_) out_ << ": " << failed_ << " failed in " << Count(failed_files_, "file", "files");
+    else out_ << " passed";
+    out_ << (command_.settings.stress ? ", with --stress" : "") << std::endl;
+    return failed_ ? 1 : 0;
+  }
+
+ private:
+  void Files() {
+    for (std::size_t i; (i = next_++) < command_.targets.size();) File(command_.targets[i]);
+  }
+
+  void File(const Target& target) {
+    Result result;
+    std::string patch;
+    std::optional<Running> running(std::in_place, target.path.c_str());
+    if (alone_ && !terminal_ && !command_.complete) out_ << target.path << ":" << std::flush;
+    try {
+      const auto lines = ReadLines(target.path);
+      result = RunLines(lines, target.line, command_.settings, [&](std::size_t line) {
+        running->At(line);
+        At(line);
+      });
+      if (command_.complete && result.failures.size() == result.unanswered.size()) {
+        if (result.unanswered.empty()) throw FormatError(1, "no answer is missing");
+        result.failures.clear();
+        patch = Patch(target.path, lines, result.unanswered, result.failures);
+      }
+    } catch (const FormatError& error) {
+      result.failures.push_back({.line = error.line, .message = error.what()});
+    } catch (const std::exception& error) {
+      result.failures.push_back({.line = target.line ? target.line : 1, .message = std::string("the test program failed: ") + error.what()});
+    }
+    running.reset();
+    const std::lock_guard lock(mutex_);
+    ++ended_;
+    Clear();
+    if (alone_ && !terminal_ && !command_.complete) out_ << "\n";
+    queries_ += result.queries, statements_ += result.statements, failed_ += result.failures.size(), failed_files_ += !result.failures.empty();
+    for (std::size_t i = 0; i < std::min(result.failures.size(), kBlocks); ++i) {
+      const auto place = target.path + ":" + std::to_string(result.failures[i].line);
+      if (command_.settings.stress) result.failures[i].message += " (with --stress)";
+      out_ << (i ? "" : "\n") << Show(place, result.failures[i], command_.again + " " + place, terminal_);
+    }
+    if (result.failures.size() > kBlocks) out_ << "... and " << result.failures.size() - kBlocks << " more in " << target.path << "\n\n";
+    if (!patch.empty() && result.failures.empty()) {
+      out_ << patch;
+      errors_ << "This is what the engine answers, right or wrong. Check each row before you apply the patch with `git apply`.\n";
+    }
+    if (terminal_ && !command_.complete) Status();
+    out_ << std::flush;
+  }
+
+  void At(std::size_t line) {
+    if (command_.complete || (!terminal_ && !alone_)) return;
+    const std::lock_guard lock(mutex_);
+    if (terminal_) Status();
+    else out_ << " " << line;
+    out_ << std::flush;
+  }
+  // The test that takes the longest is the one that hangs, if one does.
+  void Status() {
+    Clear();
+    if (!alone_) out_ << ended_ << " of " << command_.targets.size() << " files";
+    if (const auto longest = LongestRunning(); !longest.empty()) out_ << (alone_ ? "" : ", ") << longest;
+  }
+  void Clear() {
+    if (terminal_) out_ << "\r\x1b[K";
+  }
+
+  const Command& command_;
+  std::ostream &out_, &errors_;
+  const bool terminal_, alone_;
+  std::mutex mutex_;
+  std::atomic<std::size_t> next_ = 0;
+  std::size_t ended_ = 0, queries_ = 0, statements_ = 0, failed_ = 0, failed_files_ = 0;
+};
+}  // namespace
+
+int Program(const std::string& name, const std::vector<std::string>& arguments, std::ostream& out, std::ostream& errors, bool terminal) {
+  try {
+    const Command command(name, arguments);
+    if (command.help) {
+      out << kUsage;
+      return 0;
+    }
+    if (command.list) {
+      for (const auto& target : command.targets) {
+        try {
+          out << List(target.path, Parse(ReadLines(target.path)));
+        } catch (const FormatError& error) {
+          errors << target.path << ":" << error.line << "  " << error.what() << "\n";
+          return 1;
+        }
+      }
+      return 0;
+    }
+    return Run(command, out, errors, terminal).All();
+  } catch (const Usage& error) {
+    errors << "sqltest: " << error.what() << "\n\n" << kUsage;
+    return 2;
+  }
+}
+}  // namespace sqltest

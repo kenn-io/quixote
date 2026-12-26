@@ -106,6 +106,19 @@ def test_ctest_qualifies_only_the_declared_filtered_suite(batches):
     assert json.loads((output / 'complete.json').read_text()) == {'targets': 1, 'tests': 1}
 
 
+@pytest.mark.parametrize("names, complete", [(["first", "sec*"], True), (["first", "other/*", "second"], False), (["f*"], False), (["*", "first"], False)])
+def test_a_name_can_stand_for_several_tests(batches, names, complete):
+    work, recipe, paths = batches
+    (work / "build/CTestTestfile.cmake").write_text(f'add_test(first "{work}/build/one")\nadd_test(second "{work}/build/one")\n')
+    recipe.write_text(recipe.read_text().split("[ctest.targets]")[0] + f"[ctest.targets]\none={json.dumps(names)}\n")
+    result = invoke(recipe, paths, work / "output")
+    if complete:
+        assert result.returncode == 0, result.stderr
+        assert json.loads((work / "output/complete.json").read_text()) == {"targets": 1, "tests": 2}
+    else:
+        assert result.returncode != 0 and "registered tests differ from ctest.targets" in result.stderr
+
+
 def test_ctest_filter_does_not_hide_failure_in_the_selected_suite(batches):
     work, recipe, paths = batches
     text = recipe.read_text().split('[ctest.targets]')[0]

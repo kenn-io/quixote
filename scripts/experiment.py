@@ -3,6 +3,7 @@
 import argparse
 from compression import zstd
 import fcntl
+import fnmatch
 import hashlib
 import json
 import math
@@ -172,6 +173,14 @@ def run_steps(plan, phase, output):
         print(f"{name}: expected result", flush=True)
 
 
+def assign_tests(targets, registered):
+    """The registered tests of each target. A name such as sql/* stands for all tests that begin like it."""
+    found = {(target, name): sorted(fnmatch.filter(registered, name)) for target, names in targets.items() for name in names}
+    if not all(found.values()) or sorted(test for tests in found.values() for test in tests) != sorted(registered):
+        raise ValueError("registered tests differ from ctest.targets")
+    return {target: [test for name in names for test in found[target, name]] for target, names in targets.items()}
+
+
 def run_ctest(plan, output, lock_path, resume=False):
     """Qualify one executable at a time; retire passing images after completion."""
     for path, expected in plan.get("inputs", {}).items():
@@ -219,15 +228,14 @@ def run_ctest(plan, output, lock_path, resume=False):
         write_json(receipt, record)
         if record.get("error") or record["returncode"] != 0:
             raise RuntimeError(f"CTest registration failed; see {receipt}")
-        tests = json.loads(record["stdout"])["tests"]
-        if sorted(test["name"] for test in tests) != sorted(names):
-            raise ValueError("registered tests differ from ctest.targets")
-        return {test["name"]: test for test in tests}
+        tests = {test["name"]: test for test in json.loads(record["stdout"])["tests"]}
+        assign_tests(targets, tests)
+        return tests
 
     receipt = output / "registration.json"
     if resume:
         receipt = output / f"registration-resume-{attempt}.json"
-    registered = registration(receipt)
+    targets = assign_tests(targets, registration(receipt))
     for target, tests in targets.items():
         for path, expected in plan.get("inputs", {}).items():
             if digest(path) != expected:
@@ -309,7 +317,7 @@ def run_ctest(plan, output, lock_path, resume=False):
     for target in retired:
         (output / target / "image.tar.zst").unlink()
     write_json(output / "retired-images.json", retired)
-    write_json(output / "complete.json", dict(targets=len(targets), tests=len(names)))
+    write_json(output / "complete.json", dict(targets=len(targets), tests=sum(map(len, targets.values()))))
 
 
 def validate_result(record, case, variant):
