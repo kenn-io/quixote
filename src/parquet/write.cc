@@ -909,9 +909,10 @@ class ColumnEncoder {
     std::shared_ptr<WriteDictionary> none;
     int64_t ignored = 0;
     copied_ = false;
+    tried_size_.reset();
     const bool plain = EncodePageValues(type, values, false, none, page, raw_, ignored, false) == Plain &&
                        !TryDeltas(type, values.size(), compression);
-    const auto size = raw_.size(), compressed = CompressedSize(raw_, compression);
+    const auto size = raw_.size(), compressed = tried_size_ ? *tried_size_ : CompressedSize(raw_, compression);
     if (type.is_floating() && compression != ParquetCompression::Uncompressed) {
       SplitStreams(raw_, values.lane, page);
       const auto split = CompressedSize(page, compression);
@@ -1116,7 +1117,9 @@ class ColumnEncoder {
         if (!use_deltas_ || share > 1.1 * delta_share_ || sample < 0.9 * plain_sample_) {
           const auto coded = CompressedSize(deltas, compression, trial);
           Bytes(trial.get_allocator()).swap(trial);
-          use = worth(coded, CompressedSize(raw_, compression, encoded_));
+          const auto plain = CompressedSize(raw_, compression, encoded_);
+          use = worth(coded, plain);
+          tried_size_ = use ? coded : plain;
           use_deltas_ = use;
           delta_share_ = share;
           plain_sample_ = sample;
@@ -1128,6 +1131,7 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
+      tried_size_.reset();
       // What the codec keeps from a small sample is in the way of what it needs for the whole page now. But encoded_ stays,
       // also if it is from a larger column: a new one grows in steps, with the old one beside it, and can need more.
       compressor_.Release();
@@ -1220,6 +1224,7 @@ class ColumnEncoder {
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;
   std::optional<bool> use_deltas_;
+  std::optional<size_t> tried_size_;  // Of the page in raw_ after compression, if TryDeltas has compared it.
   double delta_share_ = 0, plain_sample_ = 0;  // Of the page that decided: what deltas took of it, and some plain values.
 };
 
