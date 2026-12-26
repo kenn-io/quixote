@@ -2131,7 +2131,7 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
   FooterColumns::Constants constants;
   if (table) {
     static const std::map<std::string, Value> none;
-    const auto& values = file ? *file->values : none;
+    const auto& values = file && file->values ? *file->values : none;
     for (size_t c = 0; c < schema.refused.size(); ++c)
       if (schema.refused[c] && !values.contains(table->columns()[c].name)) std::rethrow_exception(schema.refused[c]);
     // In a file without field IDs, the value of a partition comes before a field that has the right name.
@@ -2179,9 +2179,15 @@ uint8_t* FooterReader::Place(size_t bytes) {
   return block_.get() + used_ - bytes;
 }
 
+void RefuseFile(ErrorCode code, std::string_view why, std::string_view file) {
+  std::string message(why);
+  if (!file.empty()) message += " (Parquet file '" + std::string(file) + "')";
+  throw EngineError(code, std::move(message));
+}
+
 Footer FooterReader::Read(const File& file) {
   const auto size = file.size();
-  if (size < 12) Invalid("Parquet file is too short");
+  if (size < 12) RefuseFile(ErrorCode::Invalid, "Parquet file is too short", file.path());
   std::array<std::byte, 4> header;
   std::array<std::byte, 8> trailer;
   std::vector<std::byte> end;
@@ -2197,13 +2203,14 @@ Footer FooterReader::Read(const File& file) {
     file.Read(0, header);
     file.Read(size - 8, trailer);
   }
-  if (!std::memcmp(trailer.data() + 4, "PARE", 4)) Unsupported("encrypted Parquet is unsupported");
+  if (!std::memcmp(trailer.data() + 4, "PARE", 4))
+    RefuseFile(ErrorCode::NotImplemented, "encrypted Parquet is unsupported", file.path());
   if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
-    Invalid("invalid Parquet magic");
+    RefuseFile(ErrorCode::Invalid, "invalid Parquet magic", file.path());
   uint32_t length = 0;
   for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
   if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)
-    Invalid("invalid Parquet footer length");
+    RefuseFile(ErrorCode::Invalid, "invalid Parquet footer length", file.path());
   auto* const begin = Place(size_t{length} + CompactReader::kPadding);
   const auto start = size - 8 - length;
   const auto known = std::min<size_t>(length, end.size());
@@ -2224,8 +2231,9 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     try { return decode(); }
     catch (const EngineError& error) {
       const auto* file = file_of(f);
-      if (!file || file->name.empty()) throw;
-      throw EngineError(error.code(), std::string(error.what()) + " (Parquet file '" + std::string(file->name) + "')");
+      // A budget that is too small is not the fault of this file.
+      if (!file || error.code() == ErrorCode::ResourceLimit || error.code() == ErrorCode::Cancelled) throw;
+      RefuseFile(error.code(), error.what(), file->name);
     }
   };
   std::vector<FileMetadata> files;
@@ -2432,6 +2440,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
                           const std::shared_ptr<MemoryLedger>& ledger, const Share& share) {
   std::vector<Footer> footers;
   footers.push_back(FooterReader(1).Read(file));
-  return std::move(DecodeFooters(std::move(footers), columns, ledger, share).front());
+  const TableFile named{file.path()};
+  return std::move(DecodeFooters(std::move(footers), columns, ledger, share, nullptr, {&named, 1}).front());
 }
 }  // namespace quixote::detail::parquet_scan

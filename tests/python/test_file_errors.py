@@ -99,6 +99,36 @@ def test_a_file_changed_after_planning_is_named(session, folder):
     assert (error.errno, error.filename) == (errno.EIO, str(path)) and "changed since planning" in str(error)
 
 
+def no_magic(data):
+    return data[:-4] + b"none"
+
+
+def damaged_footer(data):
+    length = int.from_bytes(data[-8:-4], "little")
+    return data[:-8 - length] + bytes(length) + data[-8:]
+
+
+@pytest.mark.parametrize("damage, text", [
+    (no_magic, "invalid Parquet magic"), (lambda data: data[:8], "too short"), (lambda data: b"", "too short"),
+    (lambda data: data[:-4] + b"PARE", "encrypted"), (lambda data: data[:-8] + b"\xff" * 4 + b"PAR1", "footer length"), (damaged_footer, "metadata"),
+])  # fmt: skip
+def test_a_file_that_is_not_parquet_is_named(session, folder, damage, text):
+    path = folder / "damaged.parquet"
+    path.write_bytes(damage((folder / "ok.parquet").read_bytes()))
+    good = folder / "ok.parquet"
+    for read in (lambda: session.scan_parquet(path), lambda: session.scan_parquet([good, path, good]), lambda: session.sql(f"SELECT * FROM '{path}'")):
+        with pytest.raises((ValueError, NotImplementedError), match=text) as error:
+            read()
+        assert str(error.value).endswith(f"(Parquet file '{path}')")
+
+
+def test_a_file_with_another_type_is_named(session, folder):
+    pq.write_table(pa.table({"a": ["text"]}), folder / "other.parquet")
+    with pytest.raises(ValueError, match="incompatible Parquet type for column a") as error:
+        session.scan_parquet([folder / "ok.parquet", folder / "other.parquet"])
+    assert str(folder / "other.parquet") in str(error.value)
+
+
 @pytest.mark.parametrize("name, text", [("no*.parquet", "no files matched"), ("missing/*.parquet", "no files matched"),
                                         ("folder", "contains no .parquet files")])
 def test_a_pattern_or_folder_without_files_is_a_missing_file(session, folder, name, text):

@@ -928,7 +928,8 @@ struct BoundMetadata {
       files.emplace_back(input->path(), input->version());
     }
     std::vector<TableFile> table_files;
-    if (table) for (size_t f = 0; f < files.size(); ++f) table_files.push_back({files[f].first, &inputs[f].values, inputs[f].field_ids.get()});
+    for (size_t f = 0; f < files.size(); ++f)
+      table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get()} : TableFile{files[f].first});
     auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, table_files);
     parts.reserve(inputs.size());
     if (table) data.schema = table->schema();
@@ -943,7 +944,7 @@ struct BoundMetadata {
           auto& field = data.schema.fields[c];
           const auto& other = part.schema.fields[c];
           if (field.type != other.type)
-            throw EngineError(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name);
+            RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
           field.nullable |= other.nullable;
         }
       }
