@@ -98,14 +98,16 @@ class QueryState {
   // Twice as many as before, because the caller goes on taking rows. Only one thread at a time calls this.
   void WantMore() noexcept;
   // The caller of a stream has asked for rows and there were none, or it has got some. Only one thread at a time calls these.
-  void CallerAsks() noexcept;
+  // `waits` lives as long as the query, and is true until there are rows.
+  void CallerAsks(const std::atomic<bool>& waits) noexcept;
   void CallerGotRows() noexcept;
   // Whether a scan may begin with one more part of its files for a caller who may want only the first rows. A query that
-  // would have one context without the extra ones begins with few until the caller asks. From then on nothing holds it
-  // back, so the caller cannot wait for something that rests.
+  // would have one context without the extra ones begins with few. Nothing holds it back while the caller has asked and
+  // there are no rows, so the caller cannot wait for something that rests.
   bool MayBeginPart() const noexcept {
-    return usual_contexts_ != 1 || !HasExtraContexts() || asks_.load(std::memory_order_seq_cst) ||
-           begun_parts_.load(std::memory_order_seq_cst) < WantedContexts();
+    if (usual_contexts_ != 1 || !HasExtraContexts() || begun_parts_.load(std::memory_order_seq_cst) < WantedContexts()) return true;
+    const auto* waits = caller_waits_.load(std::memory_order_seq_cst);
+    return waits && waits->load(std::memory_order_seq_cst);
   }
   void BeginsPart() noexcept { begun_parts_.fetch_add(1, std::memory_order_seq_cst); }
   bool HasOutstandingIO(std::size_t context) const;
@@ -148,8 +150,8 @@ class QueryState {
   std::size_t context_count_, next_context_ = 0, finished_contexts_ = 0;
   std::size_t usual_contexts_ = context_count_;
   std::atomic<std::size_t> wanted_contexts_{context_count_};
-  std::atomic<bool> asks_{false};             // The caller has asked for rows and has none yet.
-  std::atomic<std::size_t> begun_parts_{0};   // Since the caller last got rows.
+  std::atomic<const std::atomic<bool>*> caller_waits_{nullptr};  // see CallerAsks()
+  std::atomic<std::size_t> begun_parts_{0};                      // since the caller last got rows
   std::exception_ptr error_;
   std::size_t pending_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;

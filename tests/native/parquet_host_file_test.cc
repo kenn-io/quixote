@@ -92,6 +92,24 @@ const char* const kQueries[] = {
     "WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT t.id FROM t JOIN r ON t.id = r.n + 1500) SELECT n FROM r ORDER BY n",
 };
 
+// Statistics do not tell that only the first one has odd numbers. The second one has 16 pages without any.
+const std::pair<std::shared_ptr<const Bytes>, std::shared_ptr<const Bytes>>& FilesForOddNumbers() {
+  static const auto files = [] {
+    const auto dir = MakeTestDirectory("quixote-parquet-host");
+    Session session(MakeTestRuntime({1, 1, 64 * MiB}), 32 * MiB);
+    const auto file = [&](const std::string& name, const std::string& sql) {
+      const auto path = (dir / name).string();
+      WriteParquet(session.Sql(sql), path, {.page_rows = 1024});
+      return Load(path);
+    };
+    const std::pair both{file("small", "SELECT range AS id FROM range(1024)"), file("even", "SELECT 2 * range AS id FROM range(16384)")};
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    return both;
+  }();
+  return files;
+}
+
 // Does something at one of the reads of all files that share it, counted from 0.
 struct AtRead {
   std::atomic<int> left{INT_MAX};
@@ -1203,17 +1221,32 @@ void AStreamOfOneContextReadsNothingAhead() {
     CHECK(one <= 2 && asked({}) == one);
     {
       // Also if only the first file has rows for the caller, who has them now. Then it asks for more, and there are none.
-      std::vector<ParquetFile> others(40, {.file = std::make_shared<Remote>(FilesOfOneGroup()[1], [&](const CancelToken&) { stops.Ask(0); })});
-      others[0].file = std::make_shared<Remote>(FilesOfOneGroup()[0], [&](const CancelToken&) { stops.Ask(0); });
+      std::vector<ParquetFile> others;
+      for (int i = 0; i < 40; ++i)
+        others.push_back({.file = std::make_shared<Remote>(i ? FilesForOddNumbers().second : FilesForOddNumbers().first,
+                                                           [&, i](const CancelToken&) { stops.Ask(i); })});
       stops.planned = false;
       session.RegisterQuery("t", ScanParquet(session, others));
       stops.planned = true;
       stops.asked = 0;
-      auto stream = session.Sql("SELECT id FROM t WHERE id % 100000 < 10").Stream();
+      const auto query = session.Sql("SELECT id FROM t WHERE id % 2 = 1");
+      auto stream = query.Stream();
       CHECK(stops.AtRest() == 0 && stops.asked <= 2);
-      CHECK(stream.Next()->num_rows() == 10);
+      CHECK(stream.Next()->num_rows() == 512);
       CHECK(stops.AtRest() == 0 && stops.asked <= 5);
       CHECK(!stream.Next() && stops.asked >= 40);
+      // A caller who has asked and got no answer yet wants no more than others once there is one.
+      stops.asked = 0;
+      stops.passes = 0;
+      auto polled = query.Stream();
+      const LetsGo at_the_end{stops};
+      CHECK(stops.AtRest() == 1 && !polled.WaitFor(std::chrono::milliseconds(0)));
+      stops.LetPass(1);
+      CHECK(stops.AtRest() <= 1 && polled.WaitFor(std::chrono::milliseconds(0)));
+      stops.LetPass(INT_MAX);
+      CHECK(stops.AtRest() == 0);
+      if (stops.asked > 4) throw std::runtime_error(std::to_string(stops.asked) + " requests although there is an answer");
+      CHECK(polled.Next()->num_rows() == 512 && !polled.Next());
     }
     // More of them read as soon as the caller has taken some batches and waits for the next.
     stops.passes = 8;
@@ -1228,34 +1261,39 @@ void AStreamOfOneContextReadsNothingAhead() {
   }
 }
 
-// The first file answers last. Until then, those behind it get as far as they may, and they wait for its rows. They go on
-// all the same, also if it has none that the query wants.
+// The first two files answer after the others, the second one before the first. Until then, those behind them get as far as
+// they may, and their rows wait. All go on in the end, also if the first file has no rows that the query wants. Then the
+// turn passes to the next file without a batch, and whoever has that one may be the only one that can go on.
 void TheFirstFileAnswersLast() {
   const Long all(true);
+  const auto& [small, even] = FilesForOddNumbers();
   for (const size_t threads : {1, 2, 3}) for (const auto limit : {512 * MiB, 2048 * MiB}) for (const bool has_rows : {true, false}) {
     const auto runtime = Watched::Make({threads, 1, 2 * limit});
     Session session(runtime, limit);
-    std::latch go(1);
+    std::latch go[2]{std::latch(1), std::latch(1)};
     std::atomic<bool> planned{false};
     std::atomic<int> waiting{0};
     std::vector<ParquetFile> files;
     for (int i = 0; i < 20; ++i)
-      files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[i == 0 && !has_rows], [&, i](const CancelToken&) {
-        if (i || !planned) return;
+      files.push_back({.file = std::make_shared<Remote>(i || has_rows ? small : even, [&, i](const CancelToken&) {
+        if (i > 1 || !planned || go[i].try_wait()) return;
         ++waiting;
-        go.wait();
+        go[i].wait();
         --waiting;
       })});
     session.RegisterQuery("t", ScanParquet(session, files));
     planned = true;
-    // Rows of the first kind of file only, which its statistics do not tell.
-    auto stream = session.Sql("SELECT id FROM t WHERE id % 100000 < 10").Stream();
-    Watched::Rest([&] { return waiting.load(); });
-    CHECK(waiting == 1);
-    go.count_down();
-    uint64_t rows = 0;
+    auto stream = session.Sql("SELECT id FROM t WHERE id % 2 = 1").Stream();
+    const auto rest = [&] { Watched::Rest([&] { return waiting.load(); }); };
+    rest();
+    CHECK(waiting == (threads > 1 ? 2 : 1));
+    go[1].count_down();
+    rest();
+    go[0].count_down();
+    rest();
+    int64_t rows = 0;
     while (const auto batch = stream.Next()) rows += batch->num_rows();
-    CHECK(rows == (has_rows ? 200 : 190));
+    CHECK(rows == (has_rows ? 20 : 19) * 512);
   }
 }
 

@@ -83,9 +83,9 @@ struct StreamData {
     if (!query->HasExtraContexts()) return;
     {
       std::lock_guard lock(output->mutex);
-      if (HasAnswer()) return;
+      if (HasAnswer() || output->caller_waits.exchange(true, std::memory_order_seq_cst)) return;
     }
-    query->CallerAsks();
+    query->CallerAsks(output->caller_waits);
   }
   std::function<void()> Canceller() const {
     return [query = std::weak_ptr(query)] {

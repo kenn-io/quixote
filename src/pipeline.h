@@ -71,6 +71,7 @@ struct OutputState {
   void Fail() noexcept;
   void Notify() noexcept {
     if (internal_sink) has_batch.store(batch.has_value(), std::memory_order_release);
+    else if (batch) caller_waits.store(false, std::memory_order_seq_cst);
     sink_wake = true;
     if (!internal_sink) changed.notify_all();
   }
@@ -156,6 +157,7 @@ struct OutputState {
   std::vector<uint64_t> extra_ordinals;
   size_t extra_head = 0, extra_count = 0;
   std::atomic<bool> has_batch{false};
+  std::atomic<bool> caller_waits{false};  // The caller of a stream has asked for rows, and there are none yet.
   size_t max_buffered = 1;
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
