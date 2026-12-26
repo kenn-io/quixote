@@ -442,7 +442,12 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
                         DecimalSum* wide, AggregateStorage& aggregate_storage, KeptStrings* kept) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
   if (e.op == Op::KeepNumber) {
-    if (RankedNumber next; RankedNumbers(e, v).Read(row, next)) KeepNumber(a, *wide, next);
+    const RankedNumbers numbers(e, v);
+    if (RankedNumbers::Key key; numbers.Read(row, key)) {
+      Int128 value;
+      const bool valid = numbers.Value(row, value);
+      KeepNumber(a, *wide, {numbers.Rank(row, key), value, valid});
+    }
     return;
   }
   if (StoresBytes(e.op)) {
