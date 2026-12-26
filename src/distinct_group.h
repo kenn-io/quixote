@@ -183,11 +183,11 @@ class DistinctState {
   // than usual. The smaller the tables, the more often one is loaded again, and a pass has to be worth that.
   static constexpr size_t kFewestPassRows = 4096, kPassRowsOfAll = 64;
   // How many partitions it takes until the table of each fits into the cache of a thread, if all these numbers are
-  // different. They are counted up to 128 MiB of tables. Often there are fewer, and partitions that are not needed cost
-  // time, on an Apple M2 much of it.
+  // different. It is about the nearest power of two. They are counted up to 128 MiB of tables: often there are fewer, and
+  // partitions that are not needed cost time, on an Apple M2 much of it.
   static constexpr uint64_t kTableBytes = 24, kMostValues = (128 << 20) / kTableBytes;
   static size_t PartitionsThatFit(uint64_t values, size_t cache_bytes) {
-    return std::bit_ceil(static_cast<size_t>(std::min(values, kMostValues) * kTableBytes / cache_bytes));
+    return std::bit_floor(static_cast<size_t>(std::min(values, kMostValues) * kTableBytes * 3 / 2 / cache_bytes));
   }
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;
