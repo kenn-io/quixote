@@ -23,6 +23,7 @@
 
 namespace quixote::detail {
 class ScanPlan;
+struct UnreadColumn;
 }
 
 namespace quixote::sql {
@@ -51,6 +52,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
+  // For a column of a file whose type Quixote does not have: the error for a query that needs it. A name stands for it
+  // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
+  std::shared_ptr<const std::string> unreadable;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
@@ -195,6 +199,14 @@ struct WindowBinding {
   bool untyped_null = false;
 };
 
+// A call of unnest in an expression. Until ApplyUnnestCalls() no relation has its column.
+struct UnnestCall {
+  ExprAst written;
+  std::string physical;  // the column with the elements
+  Expr list;             // under that name
+  Type element;
+};
+
 struct GroupEnv {
   // Maps normalized AST key of a GROUP BY expression to its physical column & type.
   struct GroupKeyEntry {
@@ -291,6 +303,8 @@ struct PlannerState {
   // would plan the subqueries inside it twice, and so double the work with each level.
   struct SubqueryFacts {
     std::optional<std::vector<ColumnRef>> from;  // the columns of its FROM; only their names and types hold
+    std::optional<bool> reads_outer;             // PartReadsOuter
+    std::optional<bool> parts_read_outer;        // PartsReadOuter, once something asked for it
     bool push_conditions = true;                 // for LATERAL: whether conditions may move to the tables on its left
   };
   std::map<std::shared_ptr<const QueryAst>, SubqueryFacts> subquery_facts;
@@ -302,11 +316,14 @@ struct PlannerState {
   std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
+  bool outer_read = false;        // the same, for a column that is out of reach
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
   // The table that an UPDATE, DELETE or MERGE changes, at the version it read (ReadTarget in rewrite.h).
   std::optional<Query> rewrite_source;
+  // Where a call of unnest goes while an expression is bound that can have one; see UnnestScope.
+  std::vector<UnnestCall>* unnest_calls = nullptr;
   // INSERT ... VALUES: this VALUES list binds each value with its column's type, as CAST
   // would, so an untyped NULL or a string converts directly.
   const ValuesAst* insert_values = nullptr;
@@ -429,15 +446,20 @@ Table MakeDummyOneRowTable();
 // 32-bit offset limit the Utf8 result can hold, and tests lower it.
 Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
                     size_t max_column_bytes = size_t(INT32_MAX));
-// Rows in which every value is a literal, or a null, of its column's type. The fields of `schema` become
+// Rows in which every value is a literal, or a null, of its column's type. One of a nested type is from TryFoldNested. The fields of `schema` become
 // nullable where there is a null. A batch ends before it has more than so many bytes of text, whose offsets
 // can be 32-bit. Its rows are one thread's share of the work.
 Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
                       size_t batch_rows = 32768, size_t batch_text = size_t{64} << 20);
 // `override_names` can be shorter than the columns, which then keep their other names.
+// `unread` are columns that the files behind `q` have besides. They get their places among the others.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names = nullptr);
+                    const std::vector<std::string>* override_names = nullptr,
+                    const std::vector<detail::UnreadColumn>* unread = nullptr);
+// Whoever computes a column without BindExpr has to ask this first. Otherwise the query fails only when it runs.
+void RequireReadable(const ColumnRef& column, Position pos);
+
 // The error for a list of names after an alias, a WITH query or a view.
 std::string TooManyNames(size_t names, size_t columns);
 
@@ -451,6 +473,10 @@ ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos)
 bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
+// Whether an expression calls unnest, outside of its subqueries. A SELECT with such an item does not
+// have one row for each row or group that it reads.
+bool ContainsUnnest(const ExprAst& ast);
+bool ContainsUnnest(const SelectAst& sel, const std::vector<OrderAst>& order_by);
 // Whether a call by this lowercase name without OVER is an aggregate.
 bool IsAggregateName(std::string_view fn);
 // The frame of a window, or the default one. `order_type` is the type of its first order key.
@@ -484,8 +510,6 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
 Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
                               const std::vector<ExprAst>& residuals);
-bool IsSubqueryCorrelated(PlannerState& st, const std::shared_ptr<QueryAst>& sub,
-                          const std::vector<ColumnRef>& outer_cols);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
 
@@ -493,6 +517,8 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
 // FROM provides. An input column wins over an alias of the same name; HAVING takes a group
 // key first, then an alias. Aliases inside nested subqueries are not resolved.
 void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+// The keys of a grouped SELECT whose stars and aliases of items are resolved, with those that name an item resolved too.
+std::vector<ExprAst> ResolveGroupKeys(SelectAst& sel, const std::vector<ColumnRef>& input);
 void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
 void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
                           const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
@@ -619,12 +645,14 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
 void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
-void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+// Fails if an aggregate reads only columns of queries around this one. SQL evaluates it there.
+void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
 // Fails if a call cannot work whatever its columns are, because the function is unknown or not
 // supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Reports a name in a grouped SELECT that is no group key.
-[[noreturn]] void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
+[[noreturn]] void FailUngrouped(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
@@ -643,6 +671,9 @@ class OuterScope {
   // can read the outer query.
   CteScope PlanCtes(const QueryAst& sub);
   Relation PlanFrom(const QueryAst& sub);
+  // The same, for a SELECT whose facts do not tell its columns yet. Nothing if a derived table in it reads the outer query,
+  // which PlanPartsForOuter then plans. A FROM that needs none of that is planned once. After PlanCtes, like PlanFrom.
+  std::optional<Relation> PlanFromAlone(const std::shared_ptr<QueryAst>& sub);
 
  private:
   PlannerState& st_;
@@ -716,6 +747,7 @@ struct DomainRows {
   const Domain& domain;
   std::vector<std::string> keys;  // the columns that hold the domain's keys, in the stage planned last
   bool single = false;            // at most one row for each row of the domain
+  bool ordered = false;           // whether a query around this one sees the order of ORDER BY
 };
 Relation PlanSelectForDomain(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                              std::optional<uint64_t> limit, uint64_t offset, DomainRows& rows);
@@ -734,6 +766,21 @@ struct Unnested {
   std::shared_ptr<const Relation> rows;
   std::vector<std::string> outer_keys, inner_keys;
 };
+// Whether a derived table in the FROM of a query, or an arm of a set operation, reads the query with the columns `outer`.
+// `ctes_known` says that its common table expressions are in scope. Planned again there, one that is called like the table
+// it reads would read itself.
+bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer, bool ctes_known);
+// Whether a query reads the outer one, there or in its own clauses.
+bool ReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer);
+// The same query with those parts planned, each for the outer values that it reads. They are tables now, whose keys
+// WHERE compares with columns added to the outer rows. The query is a SELECT then, also if it was a set operation. Its
+// common table expressions have to be in scope.
+QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& query);
+// Combines the arms of a set operation. The columns `keys` are in both, and hold the row of a domain that a row belongs
+// to. They are not among the columns of the result. LIMIT counts the rows of each, which come in the order of ORDER BY
+// only if they are `ordered`.
+Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right, const std::vector<OrderAst>& order_by,
+                      std::optional<uint64_t> limit, uint64_t offset, const std::vector<std::string>& keys = {}, bool ordered = true);
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
@@ -751,6 +798,38 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
 // Plans FROM and its WHERE.
 Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where);
 
+// Fails if a function in FROM is written with a schema that is not the session's own.
+void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref);
+// While it lives, the expressions that are bound can call unnest, and the calls go to `calls`. With null
+// they cannot. (These are in unnest_calls.cc.)
+class UnnestScope {
+ public:
+  UnnestScope(PlannerState& st, std::vector<UnnestCall>* calls)
+      : st_(st), before_(std::exchange(st.unnest_calls, calls)) {}
+  ~UnnestScope() { st_.unnest_calls = before_; }
+  UnnestScope(const UnnestScope&) = delete;
+  UnnestScope& operator=(const UnnestScope&) = delete;
+
+ private:
+  PlannerState& st_;
+  std::vector<UnnestCall>* before_;
+};
+BoundVal BindUnnestCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                        std::vector<WindowBinding>* windows);
+// Gives `rel` a row for each element of the lists, side by side, and the columns of the calls.
+// A row of the domain `rows`, if there is one, can have any number of rows then.
+void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls, DomainRows* rows);
+// Whether this is unnest(...) in FROM.
+bool IsUnnest(const TableRefAst& ref);
+// The rows of `left` with the columns of unnest(...) beside them. `keep_empty` is for a LEFT JOIN.
+Relation PlanUnnest(PlannerState& st, const TableRefAst& ref, Relation left, bool keep_empty);
+// Plans a join whose right side is, or starts with, `unnest`. Conditions for the result go to `above`.
+Relation PlanUnnestJoin(PlannerState& st, const TableRefAst& join, const TableRefAst& unnest, Relation left,
+                        std::vector<ExprAst>& above);
+// A table that is planned already, and `ref` with its first table replaced by another one.
+std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
+std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table);
+
 // range and generate_series, or nullopt for another table function (series.cc).
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
@@ -758,6 +837,8 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
 // The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
+// The literal of a nested value that is constant, for TableOfLiterals.
+std::optional<Expr> FoldNestedVal(PlannerState& st, const BoundVal& val);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 bool IsQuotedStringLiteral(const BoundVal& v);

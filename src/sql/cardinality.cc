@@ -15,6 +15,7 @@
 #include "host_aggregate.h"
 #include "iterate.h"
 #include "join.h"
+#include "list_unnest.h"
 #include "query.h"
 #include "scan.h"
 #include "shared_subplan.h"
@@ -31,6 +32,7 @@ using detail::Op;
 using detail::ScanColumnStats;
 
 constexpr double kDefaultUnknownRows = 10000.0;
+constexpr double kGuessedListLength = 10.0;
 constexpr double kMaxEstimate = 1e300;
 constexpr double kDefaultEqSel = 0.1;
 constexpr double kDefaultRangeSel = 0.33;
@@ -631,6 +633,12 @@ Columns NeededFromInput(const BoundPlan& stage, const Columns& wanted) {
   // These pass their input's columns on.
   if (stage.single_row || stage.row_limit || stage.window || !stage.order.empty()) return wanted;
   Columns needed;
+  if (stage.unnest) {
+    const auto& outputs = stage.unnest->outputs;
+    for (size_t i = 0; i < outputs.size(); ++i)
+      if (Has(wanted, i) && !outputs[i].elements) Mark(needed, outputs[i].column);
+    return needed;
+  }
   const auto need = [&](const std::shared_ptr<const BoundExpr>& value) {
     if (const auto* column = UnwrapLosslessCol(value.get())) Mark(needed, column->column);
   };
@@ -932,6 +940,19 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       const double after_off = std::max(0.0, stats.rows - static_cast<double>(stage.row_offset));
       const double rows = std::min(after_off, static_cast<double>(*stage.row_limit));
       static_cast<RowEstimate&>(stats) = {rows, std::min(stats.base_rows, rows)};
+      stats.has_parquet_probe = false;
+      continue;
+    }
+
+    if (stage.unnest) {
+      // Nothing says how long the lists are.
+      stats.rows *= kGuessedListLength;
+      stats.base_rows *= kGuessedListLength;
+      std::vector<ColumnDomain> next(stage.schema.fields.size());
+      for (size_t i = 0; i < stage.unnest->outputs.size(); ++i)
+        if (const auto& o = stage.unnest->outputs[i]; !o.elements) next[i] = DomainOf(stats, o.column);
+      stats.domains = std::move(next);
+      stats.unique.clear();
       stats.has_parquet_probe = false;
       continue;
     }

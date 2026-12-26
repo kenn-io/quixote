@@ -45,9 +45,53 @@ Result Try(Session& session, const std::string& expression) {
   } catch (const EngineError&) { return {Outcome::Fails, safe}; }
   return {Outcome::Works, safe};
 }
+
+// A column that cannot be read counts as safe, because nothing goes wrong until somebody computes it. Then the query
+// must fail with its message, in whatever step that is.
+void UnreadableColumns() {
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto rows = session.Sql("SELECT range AS l, range % 7 AS k FROM range(0, 5000)");
+  const std::string message = "cannot read the column 'x'";
+  for (const auto& type : {Type::Boolean, Type::Struct({{"a", Type::Boolean, true, {}}})}) {
+    const auto x = ExprAccess::Unreadable(type, message);
+    const auto with = rows.Select({x.Alias("x"), Col("l"), Col("k")});
+    const auto works = [&](const Query& query, uint64_t count) { CHECK(query.Collect().num_rows() == count); };
+    works(with.Select({Col("l")}), 5000);
+    works(with.Filter(Col("l").Less(Lit(int64_t{9}))).Select({Col("k")}), 9);
+    works(with.Sort({{"l", true}}).Limit(3).Select({Col("l")}), 3);
+    works(with.GroupBy({Col("k")}, {CountRows().Alias("n")}), 7);
+    works(with.Join(rows.Select({Col("l").Alias("r")}), {"l"}, {"r"}).Select({Col("k")}), 5000);
+    std::vector<Query> fails{
+        rows.Select({x.Alias("x")}), with, with.Limit(1), with.Sort({{"l"}}).Limit(3), with.Filter(Col("x").IsNull()),
+        with.Select({Col("x").IsNotNull().Alias("y")}), with.Select({Col("l"), Col("x")}).Filter(Col("l").Less(Lit(int64_t{9}))),
+        with.GroupBy({Col("k")}, {Col("x").Count().Alias("n")}), with.GroupBy({Col("k")}, {Col("x").AnyValue().Alias("n")}),
+        with.Select({Col("x").Count().Alias("n")}), with.GroupBy({Col("x")}, {CountRows().Alias("n")}),
+        with.Select({IfElse(Col("l").Less(Lit(int64_t{9})), Col("x"), Col("x")).Alias("y")}),
+        with.Join(rows.Select({Col("l").Alias("r")}), {"l"}, {"r"})};
+    if (type == Type::Boolean) {
+      fails.push_back(with.Filter(Col("x")));
+      fails.push_back(with.Filter(Col("x").Not().And(Col("l").Less(Lit(int64_t{9})))));
+      fails.push_back(with.Select({Col("x").Equal(Lit(true)).Alias("y")}));
+      fails.push_back(with.Sort({{"x"}, {"l"}}));
+      fails.push_back(with.Join(with.Select({Col("x").Alias("r")}), {"x"}, {"r"}));
+    } else {
+      fails.push_back(with.Select({Col("x").StructField("a").Alias("y")}));
+    }
+    for (size_t i = 0; i < fails.size(); ++i) {
+      std::string got = "no error";
+      auto code = ErrorCode::Internal;
+      try { fails[i].Collect(); }
+      catch (const EngineError& error) { got = error.what(); code = error.code(); }
+      if (got != message || code != ErrorCode::NotImplemented) std::cerr << type.ToString() << ", query " << i << ": " << got << '\n';
+      CHECK(got == message && code == ErrorCode::NotImplemented);
+    }
+  }
+}
 }  // namespace
 
 int main() {
+  UnreadableColumns();
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session session(runtime, 32 << 20);
   // Every pair of the ends, small numbers and null of all types, as the columns a_* and b_*.
@@ -113,4 +157,18 @@ int main() {
                                  "CAST(a_m AS DECIMAL(12, 2))", "CAST(a_d AS BIGINT)", "CAST(a_s AS INTEGER)", "1 + CAST(a_s AS INTEGER)",
                                  "left(a_s, a_l // b_l)"})
     CHECK(!Try(session, expression).safe);
+
+  // A grouping by a struct computes its keys and what it adds up in a stage of their own, for all rows. But not the length
+  // of two texts that could be too long together, since the CASE may leave out just the row where they are.
+  const auto staged = [&](const std::string& value) {
+    const auto query = session.Sql("SELECT k, sum(CASE WHEN fits THEN x END) FROM (SELECT struct_pack(i := a_i) AS k, a_i > 0 AS fits, " + value + " AS x FROM t) GROUP BY k");
+    size_t stages = 0;
+    for (auto plan = QueryAccess::Data(query).plan; plan; plan = plan->upstream)
+      stages += std::ranges::count(plan->values, Op::ByteLength, [](const auto& e) { return e->op; });
+    return stages > 0;
+  };
+  for (const char* text : {"a_s || b_s", "',' || a_s", "upper(a_s || a_s)", "replace(a_s, 'a', 'bc')", "CAST(a_i AS VARCHAR) || a_s"})
+    CHECK(!staged("byte_length(" + std::string(text) + ")"));
+  for (const char* text : {"upper(a_s)", "replace(a_s, 'ab', 'c')", "replace(a_s, 'a', '')", "CAST(a_i AS VARCHAR) || '-' || CAST(a_p AS VARCHAR)"})
+    CHECK(staged("byte_length(" + std::string(text) + ")"));
 }

@@ -1,4 +1,4 @@
-"""TIMESTAMP columns in files that Quixote writes, as PyArrow, DuckDB and Quixote itself read them."""
+"""TIME and TIMESTAMP columns in files that Quixote writes, as PyArrow, DuckDB and Quixote itself read them."""
 import base64
 import os
 
@@ -15,8 +15,8 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
 
 PER_SECOND = {"s": 1, "ms": 1000, "us": 1_000_000, "ns": 1_000_000_000}
 NAMES = {"ms": "milliseconds", "us": "microseconds", "ns": "nanoseconds"}
-# TIMESTAMP_MILLIS and TIMESTAMP_MICROS. There is none for nanoseconds.
-OLD = {"ms": 9, "us": 10}
+# TIME_MILLIS, TIME_MICROS, TIMESTAMP_MILLIS and TIMESTAMP_MICROS. There is none for nanoseconds.
+OLD = {("time", "ms"): 7, ("time", "us"): 8, ("timestamp", "ms"): 9, ("timestamp", "us"): 10}
 
 
 def in_file(unit):
@@ -24,7 +24,12 @@ def in_file(unit):
     return "ms" if unit == "s" else unit
 
 
-TYPES = {f"{unit}{' utc' if zone else ''}": (pa.timestamp(unit, zone), unit) for unit in PER_SECOND for zone in (None, "UTC")}
+def time_type(unit):
+    return pa.time32(unit) if unit in ("s", "ms") else pa.time64(unit)
+
+
+TYPES = {f"time {unit}": (time_type(unit), unit) for unit in PER_SECOND}
+TYPES |= {f"timestamp {unit}{' utc' if zone else ''}": (pa.timestamp(unit, zone), unit) for unit in PER_SECOND for zone in (None, "UTC")}
 
 
 @pytest.fixture(params=TYPES)
@@ -35,11 +40,11 @@ def kind(request):
 def ticks(column):
     if isinstance(column, pa.ChunkedArray):
         column = column.combine_chunks()
-    return column.cast(pa.int64()).to_pylist()
+    return column.cast(pa.int32() if pa.types.is_time32(column.type) else pa.int64()).to_pylist()
 
 
 def as_type(values, kind):
-    return pa.array(values, pa.int64()).cast(kind)
+    return pa.array(values, pa.int32() if pa.types.is_time32(kind) else pa.int64()).cast(kind)
 
 
 def write(path, table, **options):
@@ -50,21 +55,26 @@ def write(path, table, **options):
 
 def written(kind, unit):
     """The type in the file."""
-    return pa.timestamp(in_file(unit), kind.tz)
+    if pa.types.is_timestamp(kind):
+        return pa.timestamp(in_file(unit), kind.tz)
+    return time_type(in_file(unit))
 
 
 def test_type_and_values(tmp_path, kind):
     kind, unit = kind
     scale = 1000 if unit == "s" else 1
-    values = [0, None, 86_400 * PER_SECOND[unit] - 1, 45_045 * PER_SECOND[unit], -1]
+    # The first and the last tick of a day, and for timestamps also before 1970.
+    values = [0, None, 86_400 * PER_SECOND[unit] - 1, 45_045 * PER_SECOND[unit]] + [-1] * pa.types.is_timestamp(kind)
     path = tmp_path / "t.parquet"
     file = write(path, pa.table({"t": as_type(values, kind)}))
 
     column = file.schema.column(0)
-    assert column.physical_type == "INT64" and column.logical_type.type == "TIMESTAMP"
-    assert f"isAdjustedToUTC={str(kind.tz is not None).lower()}, timeUnit={NAMES[in_file(unit)]}" in str(column.logical_type)
+    timestamp, utc = pa.types.is_timestamp(kind), pa.types.is_timestamp(kind) and kind.tz is not None
+    assert column.physical_type == ("INT32" if kind in (pa.time32("s"), pa.time32("ms")) else "INT64")
+    assert column.logical_type.type == ("TIMESTAMP" if timestamp else "TIME")
+    assert f"isAdjustedToUTC={str(utc).lower()}, timeUnit={NAMES[in_file(unit)]}" in str(column.logical_type)
     # The format demands the old annotation without UTC, too.
-    assert converted_types(path) == [OLD.get(in_file(unit))]
+    assert converted_types(path) == [OLD.get(("timestamp" if timestamp else "time", in_file(unit)))]
 
     want = [None if v is None else v * scale for v in values]
     back = file.read()["t"]
@@ -77,7 +87,7 @@ def test_type_and_values(tmp_path, kind):
         db.execute("SET TimeZone = 'UTC'")
         ours, theirs = (db.execute(f"SELECT typeof(t), t::VARCHAR FROM '{tmp_path / name}'").fetchall() for name in ("t.parquet", "arrow.parquet"))
     assert ours == theirs and len(ours) == len(values)
-    assert ours[0][0].startswith("TIMESTAMP")
+    assert ours[0][0].startswith("TIMESTAMP" if timestamp else "TIME")
 
     with qe.Session() as session:
         again = session.scan_parquet(path).collect().to_arrow()["t"]
@@ -90,8 +100,9 @@ def test_readers_that_know_only_the_old_annotations(tmp_path, kind):
     path = tmp_path / "t.parquet"
     write(path, pa.table({"t": as_type([0, 5], kind)}))
     keep_only_old_annotations(path)
+    name = "TIMESTAMP" if pa.types.is_timestamp(kind) else "TIME"
     with duckdb.connect() as db:
-        assert db.execute(f"SELECT DISTINCT typeof(t) FROM '{path}'").fetchall() == [("BIGINT" if unit == "ns" else "TIMESTAMP",)]
+        assert db.execute(f"SELECT DISTINCT typeof(t) FROM '{path}'").fetchall() == [("BIGINT" if unit == "ns" else name,)]
 
 
 def test_statistics_and_page_index(tmp_path, kind):
@@ -116,7 +127,7 @@ def test_statistics_and_page_index(tmp_path, kind):
             want = db.execute(f"SELECT min(t)::VARCHAR, max(t)::VARCHAR FROM '{path}' WHERE i >= {first} AND i < {first + count}").fetchone()
             assert (low, high) == want and nulls == 5 and order == "ASCENDING"
     # A reader that skips row groups and pages by these limits finds the same rows.
-    text = "TIMESTAMPTZ '1970-01-01 00:00:00+00'" if kind.tz else "TIMESTAMP '1970-01-01'"
+    text = "TIME '00:00:00'" if not pa.types.is_timestamp(kind) else "TIMESTAMPTZ '1970-01-01 00:00:00+00'" if kind.tz else "TIMESTAMP '1970-01-01'"
     at = f"{text} + INTERVAL {250 * 1000 // PER_SECOND[unit] if unit in ('s', 'ms') else 0} MILLISECOND"
     if unit in ("s", "ms"):
         with duckdb.connect() as db:
@@ -132,7 +143,8 @@ def test_statistics_and_page_index(tmp_path, kind):
 @pytest.mark.parametrize("values,encodings", [
     ([i % 3 for i in range(3000)], {"RLE_DICTIONARY"}),
     (list(range(3000)), {"PLAIN", "DELTA_BINARY_PACKED"}),  # Either will do.
-], ids=["few values", "in steps"])
+    ([i * 2_654_435_761 % 86_399 for i in range(3000)], {"PLAIN", "DELTA_BINARY_PACKED"}),
+], ids=["few values", "in steps", "without order"])
 def test_encodings(tmp_path, kind, values, encodings):
     kind, unit = kind
     scale = 1000 if unit == "s" else 1
@@ -165,7 +177,9 @@ def test_inside_nested_values(tmp_path, kind):
     arrow = pa.ipc.read_schema(pa.py_buffer(base64.b64decode(file.metadata.metadata[b"ARROW:schema"])))
     assert [arrow.field("t").type, arrow.field("list").type.value_type, arrow.field("struct").type.field("t").type,
             arrow.field("map").type.item_type] == [stored] * 4
-    assert set(converted_types(path)) >= {OLD.get(in_file(unit))}
+    # The old annotations: of the list, the time and the text of the struct, key and value of the map, and the flat columns.
+    old, utf8 = OLD.get(("timestamp" if pa.types.is_timestamp(kind) else "time", in_file(unit))), 0
+    assert converted_types(path) == [old, old, utf8, utf8, old, utf8, old]
     assert back.schema.field("long").type == pa.large_string()
     times = lambda *values: [None if v is None else v * scale for v in values]
     assert ticks(back["list"].combine_chunks().flatten()) == times(1, None, 3, 4)
@@ -177,6 +191,19 @@ def test_inside_nested_values(tmp_path, kind):
         ours, theirs = (db.execute(f"SELECT list::VARCHAR, struct::VARCHAR, map::VARCHAR, t::VARCHAR FROM '{tmp_path / name}'").fetchall()
                         for name in ("t.parquet", "arrow.parquet"))
     assert ours == theirs and len(ours) == 3
+
+
+@pytest.mark.parametrize("unit", PER_SECOND)
+@pytest.mark.parametrize("nested", [False, True])
+def test_times_outside_the_day_are_refused(tmp_path, unit, nested):
+    """Arrow and C++ can hold them. DuckDB rejects a file that does."""
+    day = 86_400 * PER_SECOND[unit]
+    for value in (-1, day):
+        times = as_type([0, value], time_type(unit))
+        table = pa.table({"t": pa.ListArray.from_arrays([0, 1, 2], times) if nested else times})
+        with pytest.raises(ValueError, match="Parquet TIME requires values from 00:00:00 to before 24:00:00"):
+            write(tmp_path / "t.parquet", table)
+        assert not (tmp_path / "t.parquet").exists()
 
 
 def test_seconds_that_do_not_fit(tmp_path):
@@ -201,8 +228,8 @@ def test_copy(tmp_path):
     path = tmp_path / "t.parquet"
     with qe.Session() as session:
         session.execute(f"""COPY (SELECT TIMESTAMP '2024-01-02 03:04:05'::TIMESTAMP(0) AS s, '2024-01-02 03:04:05.123'::TIMESTAMP(3) AS ms,
-            '2024-01-02 03:04:05.123456789'::TIMESTAMP(9) AS ns)
+            '2024-01-02 03:04:05.123456789'::TIMESTAMP(9) AS ns, TIME '13:45:31.123456' AS t, '13:45:31.5'::TIME(3) AS t3)
             TO '{path}' (FORMAT parquet)""")
     with duckdb.connect() as db:
-        assert db.execute(f"SELECT s::VARCHAR, ms::VARCHAR, ns::VARCHAR FROM '{path}'").fetchall() == [
-            ("2024-01-02 03:04:05", "2024-01-02 03:04:05.123", "2024-01-02 03:04:05.123456789")]
+        assert db.execute(f"SELECT s::VARCHAR, ms::VARCHAR, ns::VARCHAR, t::VARCHAR, t3::VARCHAR FROM '{path}'").fetchall() == [
+            ("2024-01-02 03:04:05", "2024-01-02 03:04:05.123", "2024-01-02 03:04:05.123456789", "13:45:31.123456", "13:45:31.5")]

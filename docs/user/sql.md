@@ -145,10 +145,10 @@ operation that would appear more than eight times gets a number, as in
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
-`UPDATE` expressions cannot use aggregate or window functions directly; use a
-scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new version of the
-table, which shares what does not change with the old one. They fail if another
-statement modified the table meanwhile.
+`UPDATE` expressions cannot use aggregate or window functions or `unnest`
+directly; use a scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new
+version of the table, which shares what does not change with the old one. They
+fail if another statement modified the table meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
@@ -168,6 +168,9 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `[]` and a `NULL` in a list or struct take the type of what they meet: another
   value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
   subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
+  Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
+  no element, `l[i]` is NULL and a slice is empty.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -183,6 +186,25 @@ column in `CREATE TABLE`, and work in casts:
   becomes null if one of its keys cannot be converted.
 - There is no cast between nested types and text, and no array of a fixed size.
   `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
+
+`unnest(list)` gives a row for each element of a list, and the rest of the row repeats:
+
+```sql
+SELECT id, unnest(tags) AS tag FROM posts;
+SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag;
+SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
+```
+
+- A row whose list is empty or NULL gives no rows. In `FROM`,
+  `LEFT JOIN unnest(tags) AS u(tag) ON true` keeps it.
+- Several calls in one `SELECT` list go side by side, and the shorter lists end with
+  NULL. In `FROM` every element meets every other one.
+- In a `SELECT` list it runs after window functions, and before `DISTINCT`, `ORDER BY`
+  and `LIMIT`. As a key of `GROUP BY` it runs before the groups.
+- It cannot stand in `WHERE`, in an aggregate, in a window function or before `IN` and
+  `ANY` with a subquery. Call it in a subquery in `FROM` and use the column there.
+- Not supported yet: `unnest` of a struct or of an outer query's list, more than one
+  level at a time, and `LEFT JOIN unnest(...)` with another condition than `true`.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
@@ -429,10 +451,13 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
   Negative positions count from the end and either end can be left out: `s[-3:]`.
-  Lists and `BLOB` values cannot be sliced.
+  A `BLOB` cannot be sliced.
 - `substr(s, start, length)` counts from the end when `start` is negative, as in
   DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
   character instead. A negative length returns the characters before `start`.
+- `string_split(s, ',')` is the list of the parts between the separators, and with
+  `''` of the characters. `str_split`, `split` and `string_to_array` do the same.
+  `split_part(s, ',', 2)` is faster if you need one part.
 - `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
   given characters.
 - `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return
@@ -546,11 +571,15 @@ specification under `QUALIFY`.
   value itself.
 - `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
   from the row with the greatest or least `y`, ignoring rows where either is
-  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
-  without the `ORDER BY` it takes any.
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them in that
+  order.
 - `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
+- Where rows still tie, `last` takes the one that stands last in a table or in its
+  files, and the others the one that stands first. The rows of `unnest` stand in the
+  order of the elements. After a join, a grouping, a union, a window or a sort they
+  take any.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
@@ -599,12 +628,19 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   join. Without an equality between the two queries that join tests every pair of
   rows.
 
+- A subquery in its `FROM`, and each part of a `UNION`, `INTERSECT` or `EXCEPT`, can
+  read the outer query too:
+  `(SELECT sum(n) FROM (SELECT o.amount AS n FROM orders o WHERE o.cust = c.id UNION ALL SELECT 1) q)`.
+  It does not see the tables beside it in the same `FROM`. DuckDB takes a name from
+  there first if it is in both places.
+
 Not supported yet, each with an error that names the form: reading the outer query
-from `FROM`, `GROUP BY`, `VALUES`, a set operation, a common table expression or a
-subquery further in. A correlated subquery that is not a plain `EXISTS` on an
+from `GROUP BY`, `VALUES`, a common table expression, the `ON` of a join in `FROM` or
+a subquery further in. A correlated subquery that is not a plain `EXISTS` on an
 equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
 SETS`. An aggregate that reads only outer columns belongs to the outer query, and
-is refused too.
+is refused too. After `GROUP BY`, a subquery reads the keys that are columns. For a
+computed key, group in a subquery in `FROM` first.
 
 ### Joins and common table expressions
 
