@@ -539,6 +539,12 @@ A scan context lazily allocates one budgeted Zstd decoder workspace when needed
 and reuses it across its sequential columns and row groups. Decoder scratch is
 private working storage; it is never exported with a result page.
 
+Each reader of a Parquet scan holds the pages and values of its part. Before it
+takes the next part, it compares what the footer says about its size with the
+memory that is free and that the running readers will still take. One reader
+always goes on. The others ask before they take a part and not after it, because
+a stage in row order waits for the next part.
+
 Track engine-owned allocations separately from externally owned imported
 buffers and result buffers retained by the caller. A result's owner and accounting
 must survive query teardown; completed-query budgets must not leave exported
