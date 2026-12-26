@@ -224,7 +224,7 @@ int main() {
   const auto path = (dir / "data.parquet").string(), one_page = (dir / "one_page.parquet").string(),
              one_group = (dir / "one_group.parquet").string(), one_group_and_page = (dir / "one_group_and_page.parquet").string(),
              one_group_of_two = (dir / "one_group_of_two.parquet").string(),
-             one_group_of_five = (dir / "one_group_of_five.parquet").string(), two = (dir / "two.parquet").string(),
+             one_group_of_ten = (dir / "one_group_of_ten.parquet").string(), two = (dir / "two.parquet").string(),
              five = (dir / "five.parquet").string();
   std::vector<Cell> values, two_values, five_values;
   for (int64_t i = 0; i < kGroups * kGroupRows; ++i) {
@@ -232,8 +232,9 @@ int main() {
     two_values.push_back(i % 2 * 7'919'000'000'007);
     five_values.push_back(i % 5 * 7'919'000'000'007);
   }
-  const std::vector<Cell> first_two(two_values.begin(), two_values.begin() + kGroupRows),
-                          first_five(five_values.begin(), five_values.begin() + kGroupRows);
+  const std::vector<Cell> first_two(two_values.begin(), two_values.begin() + kGroupRows);
+  std::vector<Cell> first_ten;
+  for (int64_t i = 0; i < kGroupRows; ++i) first_ten.push_back(i % 10 * 7'919'000'000'007);
   {
     auto runtime = MakeTestRuntime({1, 1, kLimit});
     Session session(runtime, kLimit);
@@ -242,7 +243,7 @@ int main() {
     for (const auto& [name, group_rows, page_rows, column, type] :
          {File{path, kGroupRows, 1, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
           File{one_group_and_page, kGroups * kGroupRows, kGroups * kGroupRows, values}, File{one_group_of_two, kGroupRows, 5, first_two, Type::Float64},
-          File{one_group_of_five, kGroupRows, 14, first_five, Type::Float64},
+          File{one_group_of_ten, kGroupRows, 14, first_ten, Type::Float64},
           File{two, kGroupRows, 14, two_values, Type::Float64}, File{five, kGroupRows, 14, five_values, Type::Float64}}) {
       const Schema schema{{{"x", type, false, {}}}, {}};
       WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {column})})), name,
@@ -284,14 +285,14 @@ int main() {
            Shared{600, 1, 1 << 20, 4, one_group},
            Shared{300, 1, 1 << 20, 2, one_group_and_page},
            Shared{50, 1, 1 << 20, 4, one_group_of_two},
-           Shared{50, 1, 1 << 20, 2, one_group_of_five},
+           Shared{50, 1, 1 << 20, 2, one_group_of_ten},
            Shared{300, 1, kLimit / 4 + 1, 2, one_group}}) {
     const auto part_bytes = ReadAheadSettings().part_bytes.exchange(bytes);
     const auto query_bytes = ReadAheadSettings().query_bytes.exchange(memory);
     const auto [read, found] = Read(file, kGroups * kGroupBytes, 1, other, 4, rows);
     ReadAheadSettings().part_bytes = part_bytes;
     ReadAheadSettings().query_bytes = query_bytes;
-    CHECK(read == (file == one_group_of_two ? first_two : file == one_group_of_five ? first_five : values));
+    CHECK(read == (file == one_group_of_two ? first_two : file == one_group_of_ten ? first_ten : values));
     CHECK(found == parts);
   }
   PartsShareReads(path);

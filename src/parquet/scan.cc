@@ -1107,14 +1107,14 @@ class Plan final : public ScanPlan {
   // How many parts contexts may share a row group in. A part has 65,536 rows, or fewer if it still has `part_bytes`,
   // because few rows can be much work, as with long strings. There are never more of these than the columns have
   // pages, or each of them would decompress everything. Each part decodes the dictionaries again. So they do not
-  // count for its bytes, and it has at least twice as many as they. With as many, it took a quarter more CPU time
-  // to be a tenth faster.
+  // count for its bytes, and it has at least as many as they. With twice as many, one row group with dictionaries of
+  // 3 MiB kept two parts, and the query waited for these.
   uint64_t PartsShared(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes) const {
     const auto by_rows = 1 + (uint64_t(group.rows) - 1) / range_rows;
     const auto parts = group.indexed ? by_rows : std::min<uint64_t>(by_rows, kUnindexedReaders);
     if (part_bytes == UINT64_MAX) return parts;
     const auto paging = PagingOf(group, columns);
-    const auto by_bytes = (paging.stored - std::min(paging.stored, paging.dictionaries)) / std::max(part_bytes, 2 * paging.dictionaries);
+    const auto by_bytes = (paging.stored - std::min(paging.stored, paging.dictionaries)) / std::max(part_bytes, paging.dictionaries);
     const auto most = std::min<uint64_t>(paging.pages, group.rows);
     return std::max(parts, std::min({by_bytes, most, paging.indexed ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
   }
