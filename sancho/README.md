@@ -1,5 +1,8 @@
 # Sancho
 
+**Experimental.** The language and its Python functions can still change in every part. Sancho is not in the Quixote packages:
+it runs from this folder.
+
 A query language for time series and tables, on Quixote. A program says what one row of each table is, and what each
 column is. Before it runs, it is checked: names, types, missing values, and that no row uses what was not known yet.
 
@@ -87,6 +90,7 @@ table by_region: each group of lineitem by region = order.buyer.nation.region.na
 
 | | |
 |---|---|
+| [`SPECIFICATION.md`](SPECIFICATION.md) | what every program means, which programs look ahead, and the grammar |
 | `syntax.py`, `check.py`, `functions.py`, `known.py`, `zones.py` | reading and checking |
 | `core.py` | the small core that every program is written out into |
 | `reference.py` | an interpreter that follows the definition step by step, slow and simple |
