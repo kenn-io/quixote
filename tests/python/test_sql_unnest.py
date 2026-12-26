@@ -217,6 +217,23 @@ def test_a_scalar_subquery_that_groups_by_unnest(session, duck, query):
         assert list(zip(*session.sql(query).to_arrow().to_pydict().values())) == want
 
 
+@pytest.mark.parametrize("threads", [1, 8])
+def test_first_and_last_go_by_the_place_of_the_element(threads):
+    """Many rows have the same time. One list is long, so that the batches behind it are done before it."""
+    rows = [{"g": k % 3, "t": k // 200, "l": [1000 * k + j for j in range(5000 if k == 70 else k % 4)]} for k in range(400)]
+    kind = pa.schema([("g", pa.int64()), ("t", pa.int64()), ("l", pa.list_(pa.int64()))])
+    table = pa.Table.from_batches(pa.Table.from_pylist(rows, kind).to_batches(max_chunksize=3))
+    ends = []
+    for g in range(3):
+        flat = [(r["t"], x) for r in rows if r["g"] == g for x in r["l"]]
+        ends.append({"g": g, "a": min(flat, key=lambda row: row[0])[1], "b": max(reversed(flat), key=lambda row: row[0])[1]})
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        for _ in range(8):
+            session.register("s", session.from_arrow(table.to_reader()))
+            query = "SELECT g, first(x ORDER BY t) AS a, last(x ORDER BY t) AS b FROM s, unnest(l) AS u(x) GROUP BY g ORDER BY g"
+            assert session.sql(query).collect().to_arrow().to_pylist() == ends
+
+
 def test_a_scalar_subquery_has_one_row(session):
     for query in (
         "SELECT id, (SELECT unnest(m)) FROM t",

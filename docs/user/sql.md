@@ -577,8 +577,9 @@ specification under `QUALIFY`.
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
 - Where rows still tie, `last` takes the one that stands last in a table or in its
-  files, and the others the one that stands first. After a join, a grouping, a
-  union, a window or a sort they take any.
+  files, and the others the one that stands first. The rows of `unnest` stand in the
+  order of the elements. After a join, a grouping, a union, a window or a sort they
+  take any.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
