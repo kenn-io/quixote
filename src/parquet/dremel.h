@@ -75,7 +75,7 @@ struct ParquetSchema {
       }
       if (!type.is_nested()) {
         // A file can only say whether a timestamp is in UTC. Another time zone would be lost.
-        if (writes && ((type.id() == TypeId::Timestamp && !type.timezone().empty() && type.timezone() != "UTC") || type.is_time()))
+        if (writes && type.id() == TypeId::Timestamp && !type.timezone().empty() && type.timezone() != "UTC")
           throw EngineError(ErrorCode::NotImplemented, "Parquet output does not support " + type.ToString() +
                                                            " (column " + std::string(name) + ")");
         ParquetLeaf leaf{root, children, {}, type, definition, repetition};
