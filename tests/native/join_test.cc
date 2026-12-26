@@ -13,10 +13,12 @@
 #include <utility>
 #include "array_fixture.h"
 #include "join.h"
+#include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "runtime_factory.h"
 #include "runtime_filter.h"
+#include "shared_subplan.h"
 #include "sink.h"
 #include "quixote/query.h"
 #include "string_ops.h"
