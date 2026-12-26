@@ -39,9 +39,11 @@ struct TableName {
 class QUIXOTE_EXPORT TableVersion {
  public:
   // Number: AT (VERSION => 3), a BIGINT. Name: AT (VERSION => 'monday'), a VARCHAR, such as a tag or a branch.
-  // Time: AT (TIMESTAMP => TIMESTAMP '2026-01-01 12:00:00'), a TIMESTAMP, with a time zone if it was written with one.
+  // Time: AT (TIMESTAMP => TIMESTAMP '2026-01-01 12:00:00'), a TIMESTAMP in microseconds, however it was written. It has
+  // a time zone if it was written with one. Then the microseconds count from 1970 in UTC.
   enum class Kind : uint8_t { Number, Name, Time };
-  // A BIGINT, a VARCHAR or a TIMESTAMP, and not NULL. Its type says the kind. Any other value throws.
+  // A BIGINT, a VARCHAR or a TIMESTAMP, and not NULL. Its type says the kind. Any other value throws, and so does a time
+  // that has no exact number of microseconds in 64 bits.
   explicit TableVersion(Value value);
   Kind kind() const noexcept;
   // Two versions of a table are the same one if these have the same type and value.

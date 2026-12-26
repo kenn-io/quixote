@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -26,7 +27,8 @@ namespace {
 namespace fs = std::filesystem;
 using Words = std::vector<std::string>;
 
-const fs::path kFolder = fs::temp_directory_path() / "quixote sqltest";  // With a space.
+// With a space. Another run on the same machine has another one.
+const fs::path kFolder = fs::temp_directory_path() / ("quixote sqltest " + std::to_string(std::random_device{}()));
 
 struct Outcome {
   int code;
@@ -489,6 +491,8 @@ std::string InProcess(const Body& body, const End& end, int signal) {
   if (!child) {
     dup2(pipes[1], STDOUT_FILENO), dup2(pipes[1], STDERR_FILENO);
     close(pipes[0]), close(pipes[1]);
+    // Whoever runs the tests in the background ignores the interrupt.
+    std::signal(SIGINT, SIG_DFL);
     alarm(40);  // Ends the process if `end` never does. Then this test fails, and nothing is left behind.
     sqltest::NameRunningAtTheEnd();
     body();
@@ -545,7 +549,6 @@ void TestStress() {
 }  // namespace
 
 int main() {
-  fs::remove_all(kFolder);
 #ifndef _WIN32
   TestLastWords();  // Before there are other threads, which a new process would not have.
 #endif

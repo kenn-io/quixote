@@ -28,6 +28,7 @@
 #include "executor.h"
 #include "quixote/error.h"
 #include "task_trace.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 
@@ -100,9 +101,10 @@ struct RuntimeState : MemoryObserver {
     }
   };
 
-  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> waiting_threads)
+  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> io_executor,
+               std::unique_ptr<Executor> waiting_threads)
       : options(options), ledger(std::make_shared<MemoryLedger>()),
-        cpu(std::move(cpu_executor)), io(MakeThreadPool(options.io_threads)), waiting(std::move(waiting_threads)),
+        cpu(std::move(cpu_executor)), io(std::move(io_executor)), waiting(std::move(waiting_threads)),
         metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes() + waiting->metadata_bytes()) {
     (void)QueryCancelled();  // before it is needed
   }
@@ -1623,11 +1625,13 @@ Runtime::~Runtime() {
   else detail::RuntimeState::CloseElsewhere(state_);
 }
 std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
-    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)()) {
+    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)(),
+    std::unique_ptr<Executor> (*make_io)(std::size_t)) {
   if (options.cpu_threads == 0 || options.io_threads == 0 || options.memory_limit == 0) {
     throw EngineError(ErrorCode::Invalid, "runtime capacities must be positive");
   }
-  auto state = std::make_shared<RuntimeState>(options, make_cpu(options.cpu_threads), make_waiting());
+  auto cpu = make_cpu(options.cpu_threads);  // First, because a test can make the other one of it.
+  auto state = std::make_shared<RuntimeState>(options, std::move(cpu), make_io(options.io_threads), make_waiting());
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
@@ -1742,6 +1746,13 @@ TableVersion::TableVersion(Value value) : value_(std::move(value)) {
   if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
     throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
                                            (value_.is_null() ? "NULL" : value_.type().ToString()));
+  if (id != TypeId::Timestamp || value_.type().unit() == TimeUnit::Micro) return;
+  const auto unit = value_.type().unit();
+  int64_t micros = 0, back = 0;
+  if (!detail::ConvertTicks(value_.as_int64(), unit, TimeUnit::Micro, micros) ||
+      !detail::ConvertTicks(micros, TimeUnit::Micro, unit, back) || back != value_.as_int64())
+    throw EngineError(ErrorCode::Type, "the time of a version has microseconds, which cannot hold " + value_.ToString());
+  value_ = Value::Temporal(Type::Timestamp(TimeUnit::Micro, std::string(value_.type().timezone())), micros);
 }
 
 TableVersion::Kind TableVersion::kind() const noexcept {

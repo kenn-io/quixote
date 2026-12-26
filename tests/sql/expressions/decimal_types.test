@@ -1,0 +1,13 @@
+# An integer literal beside a decimal has as many digits as it needs, and not those of its type.
+
+statement ok
+CREATE TABLE prices AS SELECT 0.05::DECIMAL(15,2) AS disc, 0.05::DECIMAL(38,25) AS hi
+
+# DuckDB gives the product 18 digits and not 20.
+skipif duckdb
+query
+SELECT 1 - disc AS a, -1 - disc AS b, 00001 - disc AS c, 1000 * disc AS d, CAST(1 AS BIGINT) - disc AS e,
+       CASE WHEN TRUE THEN disc ELSE 0 END AS f, coalesce(hi, 0) AS g FROM prices
+----
+a decimal128(16, 2)  b decimal128(16, 2)  c decimal128(16, 2)  d decimal128(20, 2)  e decimal128(22, 2)  f decimal128(15, 2)  g decimal128(38, 25)
+0.95                 -1.05                0.95                 50.00                0.95                 0.05                 0.0500000000000000000000000
