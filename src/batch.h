@@ -47,6 +47,9 @@ Batch BuildBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schem
                  const std::function<Column(size_t)>& make_column);
 Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                 uint64_t rows, std::span<const Column> columns);
+// Checks nothing. For columns that are checked before anything uses them, see UncheckedReads.
+Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
+                         uint64_t rows, std::span<const Column> columns);
 // Sink-only batches may retain native 4/8-byte decimal columns in working memory.
 Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                     uint64_t rows, std::span<const Column> columns);
@@ -82,7 +85,7 @@ uint64_t ExportTableBuffers(const Table& table);
 // Takes a batch over into a query. Whatever made it has checked it, but host code that delivers batches can still
 // write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
 // that the query leaves out, and takes longer than many queries do. So the batches of a table, which stay as they
-// are, go without.
+// are, go without. So do those that a query hands on as they are, because it checks its output.
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
                   const Batch& input, bool check = true);
 }  // namespace quixote::detail

@@ -637,6 +637,19 @@ bool KeepsRowByPlace(const BoundPlan& plan) {
   });
 }
 
+// Whether the output is the input, with each column as it is. Then Project() checks all of its rows, on all threads, and
+// nothing reads them before.
+bool PassesAllOn(const BoundPlan& plan, const Schema& input) {
+  if (plan.aggregate || plan.ExtendsRows() || plan.single_row || !plan.predicates.empty() || !plan.keys.empty() ||
+      !plan.order.empty() || plan.distinct != BoundPlan::Distinct::None) return false;
+  std::vector<bool> passed(input.fields.size());
+  for (const auto& value : plan.values) {
+    if (value->op != Op::Column) return false;
+    passed[value->column] = true;
+  }
+  return std::ranges::all_of(passed, std::identity());
+}
+
 bool AllSampledGroupsOverlap(const ScanPlan& scan, size_t column, const RuntimeFilter& filter) {
   std::array<int64_t, 32> bounds;
   const auto n = scan.SampleKeyBounds(column, bounds);
@@ -713,6 +726,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto rows = input_->table ? std::optional<uint64_t>(input_->table->num_rows())
         : input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows;
     input_rows_known_ = rows.has_value();
+    passes_on_ = PassesAllOn(*plan_, input_->schema);
     if (rows) input_rows_ = *rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
@@ -2282,7 +2296,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     try {
       source.last_buffers.resize(ahead ? 3 * input_->schema.fields.size() : 0);
       auto& batch = next.emplace_back().batch;
-      batch = ReadSource(*input_->source, query);
+      batch = ReadSource(*input_->source, query, passes_on_);
       if (batch && batch->schema() != input_->schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::Cancelled || !output_->stopped) error = std::current_exception();
@@ -2387,7 +2401,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        current_ = ImportBatch(budget_, resource_.get(), *current_, !input_->table);
+        current_ = ImportBatch(budget_, resource_.get(), *current_, !input_->table && !passes_on_);
       }
     }
     if (eof_) return {};
@@ -4824,6 +4838,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   bool input_rows_known_ = false;
+  bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;

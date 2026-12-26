@@ -29,9 +29,19 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
                                              std::shared_ptr<const OpenSource> open,
                                              std::shared_ptr<const SourceBounds> bounds = {});
 
+// A source that can leave it to its reader to check the batches, as ImportStream makes them. The check reads all offsets
+// of texts and lists, and a source gives one batch after the other. Call it before the first read, and only if the
+// reader checks each column before it uses it.
+class UncheckedReads {
+ public:
+  virtual void LeaveCheckToReader() noexcept = 0;
+ protected:
+  ~UncheckedReads() = default;
+};
+
 // The next batch of any source, for `query`. A host's table is neither opened nor read for the
-// first time once the query is over.
-std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query);
+// first time once the query is over. With `reader_checks`, the batch can be unchecked, see UncheckedReads.
+std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query, bool reader_checks = false);
 
 // What the filter of `plan` says about single columns of `schema`. Leaves out what a source
 // must not act on, because skipping a row could hide an error that the filter would raise

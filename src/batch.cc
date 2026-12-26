@@ -490,6 +490,10 @@ Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema
                 uint64_t rows, std::span<const Column> columns) {
   return MakeBatchImpl(budget, schema, rows, columns, false);
 }
+Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
+                         uint64_t rows, std::span<const Column> columns) {
+  return BatchAccess::Make(std::make_shared<BatchData>(budget, schema, rows, columns));
+}
 Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                     uint64_t rows, std::span<const Column> columns) {
   return MakeBatchImpl(budget, schema, rows, columns, true);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
 #include "interchange/internal.h"
+#include "table_source.h"
 #include <cerrno>
 #include <exception>
 #include <nanobind/stl/unique_ptr.h>
@@ -169,7 +170,7 @@ struct PythonStream {
     stream->private_data = nullptr;
   }
 };
-class PythonSource final : public BatchSource {
+class PythonSource final : public BatchSource, public detail::UncheckedReads {
  public:
   explicit PythonSource(std::shared_ptr<CallbackError> error) : error_(std::move(error)) {}
   const Schema& schema() const override { return inner->schema(); }
@@ -178,6 +179,9 @@ class PythonSource final : public BatchSource {
     catch (...) { error_->Rethrow(); throw; }
   }
   void RequestCancel() noexcept override { inner->RequestCancel(); }
+  void LeaveCheckToReader() noexcept override {
+    if (auto* unchecked = dynamic_cast<detail::UncheckedReads*>(inner.get())) unchecked->LeaveCheckToReader();
+  }
   std::shared_ptr<BatchSource> inner;
  private:
   std::shared_ptr<CallbackError> error_;

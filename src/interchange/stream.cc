@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
 #include "memory.h"
+#include "table_source.h"
 #include "quixote/query.h"
 #include <algorithm>
 #include <atomic>
@@ -27,7 +28,7 @@ void CheckStreamCall(ArrowArrayStream* stream, int code) {
   const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
   throw EngineError(ImportedError(code), message ? message : "Arrow stream callback failed");
 }
-class ImportedStream final : public BatchSource {
+class ImportedStream final : public BatchSource, public UncheckedReads {
  public:
   explicit ImportedStream(Schema schema) : schema_(std::move(schema)) {}
   // Reads some columns of the stream that another object has got.
@@ -74,12 +75,12 @@ class ImportedStream final : public BatchSource {
       CheckStreamCall(&stream.value, code);
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
       if (!next.value.release) { Detach(detached); return {}; }
-      if (!columns_) return ReadArray(&c_schema.value, &next.value, &owner);
+      if (!columns_) return ReadArray(&c_schema.value, &next.value, &owner, check_);
       TakeColumns(next, part);
       auto part_schema = c_schema.value;  // Not an owner.
       part_schema.n_children = static_cast<int64_t>(schemas_.size());
       part_schema.children = schemas_.data();
-      return ReadArray(&part_schema, &part.value, &owner);
+      return ReadArray(&part_schema, &part.value, &owner, check_);
     } catch (...) {
       error_ = std::current_exception();
       Detach(detached);
@@ -99,6 +100,7 @@ class ImportedStream final : public BatchSource {
       Detach(detached);
     } catch (...) {}
   }
+  void LeaveCheckToReader() noexcept override { check_ = false; }
   Owned<ArrowSchema> c_schema;
   Owned<ArrowArrayStream> stream;
  private:
@@ -138,6 +140,7 @@ class ImportedStream final : public BatchSource {
   const Schema schema_;
   std::optional<std::vector<std::size_t>> columns_;  // All, if there is no list.
   std::vector<ArrowSchema*> schemas_;                // Of the columns in it.
+  bool check_ = true;  // Only the reader uses it.
   std::mutex mutex_;
   std::atomic<bool> cancelled_{false};
   // Set while Next() holds mutex_.
