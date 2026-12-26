@@ -288,64 +288,73 @@ void CheckRowsThatWait(const std::filesystem::path& directory) {
     size_t next = 0;
   };
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int32}, {"v", Type::Int16}}};
-  constexpr size_t kBatches = 40, kRows = 500, kAll = kBatches * kRows;
+  constexpr size_t kRows = 500;  // Of a batch.
   enum class Path {
     Wait,
     FlushInTheMiddle,
     FlushAtTheEnd,
-    MoreThanExpected,  // The source has more rows than its host said, and memory really runs short.
-    TooMany,           // The host says that they do not fit. So they never wait.
+    TooMany,           // The host says that they do not fit. So they never wait,
+    Unknown,           // and neither do they if it says nothing.
+    MoreThanExpected,  // The source has more rows than its host said, and more than fit.
   };
-  for (const bool repeats : {false, true}) {
+  const auto check = [&](bool repeats, size_t rows, std::initializer_list<Path> paths) {
     // Every row starts a group, or those of the second half repeat groups of the first.
     std::vector<Batch> batches;
-    for (size_t batch = 0; batch < kBatches; ++batch) {
+    for (size_t batch = 0; batch < rows / kRows; ++batch) {
       std::vector<Cell> a(kRows), b(kRows), v(kRows);
       for (size_t i = 0; i < kRows; ++i) {
-        const size_t row = batch * kRows + i, key = repeats && row >= kAll / 2 ? row * 7 % (kAll / 2) : row;
+        const size_t row = batch * kRows + i, key = repeats && row >= rows / 2 ? row * 7 % (rows / 2) : row;
         a[i] = key % 1000 == 999 ? Cell{} : Cell{int64_t(key) * 1'000'003};
         b[i] = key % 777 == 5 ? Cell{} : Cell{int64_t(key)};
         v[i] = row % 13 == 0 ? Cell{} : Cell{int64_t(row % 2001) - 1000};
       }
       batches.push_back(FixtureBatch(schema, {std::move(a), std::move(b), std::move(v)}));
     }
-    const auto collect = [&](Session& session, uint32_t contexts, uint64_t rows) {
+    const auto collect = [&](Session& session, uint32_t contexts, std::optional<uint64_t> estimate) {
       return session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<Source>(batches); },
-                                {.estimated_rows = rows})
+                                {.estimated_rows = estimate})
           .GroupBy({Col("a"), Col("b")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
-          .Sort({{"n", true}, {"b", true}}).Limit(50)
+          .Sort({{"n", true}, {"b", true}, {"a", true}}).Limit(50)
           .Select({Col("a"), Col("b").Cast(Type::Int64).Alias("b"), Col("n"), Col("s"), Col("m")})
           .Collect({.max_contexts = contexts, .profile = true});
     };
     const auto expected = [&] {
       auto runtime = Runtime::Make({1, 1, 64 << 20});
       Session session(runtime, 64 << 20);
-      return SortedRows(collect(session, 1, kAll));
+      return SortedRows(collect(session, 1, rows));
     }();
     CHECK(expected.size() == 50);
     for (const uint32_t threads : {1, 8}) {
-      for (const auto path : {Path::Wait, Path::FlushInTheMiddle, Path::FlushAtTheEnd, Path::MoreThanExpected, Path::TooMany}) {
+      for (const auto path : paths) {
         auto runtime = Runtime::Make({threads, 1, 128 << 20, directory, 64 << 20});
-        Session session(runtime, path == Path::MoreThanExpected ? 2800 << 10 : 64 << 20);
+        Session session(runtime, path == Path::MoreThanExpected ? 3 << 20 : 64 << 20);
         const auto result = [&] {
           NumericPartitionTestGuard guard(300, 1, 64, path == Path::FlushInTheMiddle ? 256 << 10 : 0,
                                           path == Path::FlushAtTheEnd ? 1 : 0);
-          return collect(session, std::max(2u, threads),
-                         path == Path::MoreThanExpected ? 1000 : path == Path::TooMany ? 100'000'000 : kAll);
+          std::optional<uint64_t> estimate = rows;
+          if (path == Path::TooMany) estimate = 100'000'000;
+          if (path == Path::MoreThanExpected) estimate = 1000;
+          if (path == Path::Unknown) estimate.reset();
+          return collect(session, std::max(2u, threads), estimate);
         }();
         CHECK(SortedRows(result) == expected);
-        CHECK((NumericPartitionHooks().numeric_activations.load() != 0) == (path == Path::TooMany));
+        const bool waits = path != Path::TooMany && path != Path::Unknown;
+        CHECK((NumericPartitionHooks().numeric_activations.load() != 0) == !waits);
         // When memory runs short, eight threads can spill before there are partitions.
         if (threads == 1 || (path != Path::FlushInTheMiddle && path != Path::MoreThanExpected)) {
           CHECK(std::ranges::any_of(result.profile()->spans, [](const auto& span) { return span.name == "GroupBy.RadixBuild"; }) ==
-                (path != Path::TooMany));
+                waits);
         }
         const auto stats = runtime->stats();
-        if (path != Path::TooMany) CHECK((stats.total_spilled_bytes != 0) == (path != Path::Wait));
+        if (waits) CHECK((stats.total_spilled_bytes != 0) == (path != Path::Wait));
         CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
         CHECK(std::filesystem::is_empty(directory));
       }
     }
+  };
+  for (const bool repeats : {false, true}) {
+    check(repeats, 20'000, {Path::Wait, Path::FlushInTheMiddle, Path::FlushAtTheEnd, Path::TooMany, Path::Unknown});
+    check(repeats, 100'000, {Path::MoreThanExpected});
   }
 }
 
