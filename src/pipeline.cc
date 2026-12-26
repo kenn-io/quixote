@@ -1674,7 +1674,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             const size_t max_q = std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
             radix_ = std::allocate_shared<RadixGroupState>(
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
-                groups_.size(), cfg->first, cfg->second, max_q);
+                groups_.size(), cfg->first, cfg->second, max_q, 2 * GroupRowBytes());
             if (rows_wait) radix_->Defer();
             radix_active_.store(true, std::memory_order_release);
           }
