@@ -678,6 +678,7 @@ class SortState {
       if (!eof) return InvokeResult::Waiting;
       ProfileScope phase(output_->op);
       input_finished_ = true;
+      cut_.bound.reset();  // Its keys can be large, and no row is compared with them any more.
       if (external_ && !external_->runs.empty() && order_.rows.empty()) {
         ScheduleMerge();
       } else {
@@ -1864,17 +1865,14 @@ class SortState {
     for (size_t c = 0; c < plan_->schema.fields.size(); ++c) {
       const auto type = plan_->schema.fields[c].type;
       const auto& column = columns[c];
-      double bytes = 0;
-      if (type.has_byte_offsets()) {
-        for (const auto [_, row] : rows) bytes += double(StringOffset(column, column.offset + row + 1) - StringOffset(column, column.offset + row));
-        bytes += double(rows.size() * column.offset_width);
-      } else if (type.is_nested()) {
-        for (const auto [_, row] : rows) bytes += double(ColumnRangeBytes(type, column, row, 1));
-      } else {
-        bytes = double(rows.size() * ((ValueBitWidth(type) + 7) / 8));
-      }
-      copied += bytes;
-      if (column.ChargedTo(*budget_)) freed += bytes * double(batch.num_rows()) / double(rows.size());
+      const auto bytes = [&](uint64_t start, uint64_t count) {
+        if (type.is_nested()) return double(ColumnRangeBytes(type, column, start, count));
+        if (!type.has_byte_offsets()) return double(count * ((ValueBitWidth(type) + 7) / 8));
+        return double(StringOffset(column, column.offset + start + count) - StringOffset(column, column.offset + start) +
+                      count * column.offset_width);
+      };
+      for (const auto [_, row] : rows) copied += bytes(row, 1);
+      if (column.ChargedTo(*budget_)) freed += bytes(0, batch.num_rows());
     }
     if (copied <= freed) return true;
     // A heap may still need 64 bytes for each row of the limit, and the output needs as many rows as wide as these.

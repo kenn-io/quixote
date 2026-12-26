@@ -423,6 +423,57 @@ void CheckLargeLimitLeavesRoomForOutput() {
   }
 }
 
+// Rows of a table with a key, a second key `t` and a payload of 4 KiB.
+Table RowsWithTexts(int64_t rows, const std::function<int64_t(int64_t)>& k, const std::function<std::string(int64_t)>& t) {
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  const Schema schema{{{"k", Type::Int64}, {"t", Type::Utf8}, {"s", Type::Utf8}}};
+  const std::string payload(4096, 'x');
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < rows; first += 16) {
+    std::vector<Cell> keys;
+    std::vector<std::string> texts;
+    for (int64_t i = first; i < first + 16; ++i) {
+      keys.push_back(k(i));
+      texts.push_back(t(k(i)));
+    }
+    const std::array columns{Columns(FixtureBatch(Schema{{schema.fields[0]}}, {keys}))[0],
+        MakeStrings(storage, 16, 4, [&](size_t i) { return StringValue(std::string_view(texts[i])); }),
+        MakeStrings(storage, 16, 4, [&](size_t) { return StringValue(std::string_view(payload)); })};
+    batches.push_back(MakeBatch(storage, schema, 16, columns));
+  }
+  return Table::FromBatches(schema, batches);
+}
+
+// The output of 50 rows takes 200 KiB of the memory. The bound is one of the rows with a second key of 32 KiB. The sort has
+// to let go of it when the input ends.
+void CheckLargeKeyOfTheBound() {
+  SmallLimits limits;
+  sort_step_rows.cut = 16;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 232 << 10);
+  const auto table = RowsWithTexts(1024, [](int64_t i) { return i * 5 % 1024; },
+                                   [](int64_t k) { return std::string(k >= 50 && k < 200 ? 32 << 10 : 1, 'x'); });
+  const auto keys = Values(session.FromTable(table).Sort({{"k"}, {"t"}}).Limit(50).Select({Col("k"), Col("s")})
+      .Collect({.max_contexts = 1}), 0);
+  CHECK(keys.size() == 50);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+}
+
+// The query computes a text, which is long for the rows that can win and empty for all others. So a copy of these rows frees
+// next to nothing, and needs room for their payload.
+void CheckLargeLimitWithUnevenTexts() {
+  SmallLimits limits;
+  sort_step_rows.cut = 16;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 400 << 10);
+  const auto table = RowsWithTexts(1024, [](int64_t i) { return i * 213 % 1024; },
+                                   [](int64_t k) { return std::string(k < 100 ? 1024 : 0, 'x'); });
+  const auto keys = Values(session.FromTable(table).Select({Col("k"), Col("t").Upper().Alias("t"), Col("s")})
+      .Sort({{"k"}}).Limit(50).Collect({.max_contexts = 1}), 0);
+  CHECK(keys.size() == 50);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+}
+
 // Each batch takes about 300 bytes besides its rows, so 1,000 batches of one row do not fit. The sort would look for a
 // bound at 4,000 rows. It has to go on with a heap long before.
 void CheckLargeLimitOfManyBatches() {
@@ -1087,6 +1138,8 @@ int main() {
     CheckLargeLimitWithoutDisk();
     CheckLargeLimitOfRowsInOrder();
     CheckLargeLimitLeavesRoomForOutput();
+    CheckLargeKeyOfTheBound();
+    CheckLargeLimitWithUnevenTexts();
     CheckLargeLimitOfManyBatches();
     CheckLargeLimitOfSmallBatches();
     CheckNumericPartitionDiskTransitions(name);
