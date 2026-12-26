@@ -420,8 +420,8 @@ void WrongOptions(Session& session) {
 }
 
 void FailingCalls(Session& session) {
-  const auto query = session.Sql("SELECT n, 'text ' || n AS s FROM generate_series(1, 10000) AS g(n)");
-  const ParquetWriteOptions options{.row_group_rows = 5000, .page_rows = 1000};
+  const auto query = session.Sql("SELECT n, 'text ' || n AS s FROM generate_series(1, 20) AS g(n)");
+  const ParquetWriteOptions options{.row_group_rows = 10, .page_rows = 2};
   auto good = std::make_shared<MemoryOutput>();
   (void)WriteParquet(query, good, options);
   CHECK(good->writes > 5);
