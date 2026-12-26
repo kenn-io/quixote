@@ -261,6 +261,9 @@ void APlainLimitSendsOnlyItsRows() {
   // DISTINCT needs more input than it returns, so the LIMIT must stay above it.
   CHECK(f.Run("SELECT DISTINCT acme_abs(x) FROM t LIMIT 5").size() == 5);
   CHECK(f.Run("SELECT DISTINCT ON (g) g, acme_abs(x) FROM t LIMIT 2").size() == 2);
+  // So does unnest, or it returns more than its input.
+  CHECK(f.Run("SELECT acme_abs(x), unnest([1, 2, 3]) FROM t LIMIT 4").size() == 4);
+  CHECK(f.Run("SELECT acme_abs(x), unnest(CASE WHEN id > 3 THEN [id] ELSE [] END) FROM t LIMIT 1").size() == 1);
   CHECK(f.Run("SELECT count(acme_abs(x)) FROM t LIMIT 1") == Rows{{5}});
 }
 
@@ -443,6 +446,8 @@ void ListsOfAGroupReachTheHost() {
 
   const auto error = Fails([&] { f.session.Sql("SELECT acme_sum(list(x)) FROM t"); });
   CHECK(Has(error.what(), "compute it in a subquery in FROM"));
+  const auto rows = Fails([&] { f.session.Sql("SELECT acme_sum([unnest([x])]) FROM t"); });
+  CHECK(Has(rows.what(), "cannot contain unnest; compute it in a subquery in FROM"));
 }
 
 void BatchesStaySmall() {

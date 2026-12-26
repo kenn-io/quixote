@@ -87,7 +87,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/date_ops.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_unnest.cc src/sql/host_calls.cc src/sql/unnest_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc)
@@ -1015,8 +1015,8 @@ if(BUILD_TESTING)
   target_link_libraries(swiss_table_test PRIVATE Quixote::core)
   add_test(NAME swiss_table COMMAND swiss_table_test)
   set_tests_properties(swiss_table PROPERTIES LABELS core TIMEOUT 20)
-  set(quixote_multithreaded_core_tests runtime query sort window_frame parallel scan grouping join)
-  foreach(name executor runtime submission completion_wait query sort window_frame cancellation lifecycle release_function parallel scan grouping distinct_group join sink)
+  set(quixote_multithreaded_core_tests runtime query sort window_frame unnest parallel scan grouping join)
+  foreach(name executor runtime submission completion_wait query sort window_frame unnest cancellation lifecycle release_function parallel scan grouping distinct_group join sink)
     add_executable(${name}_test tests/native/${name}_test.cc)
     target_include_directories(${name}_test PRIVATE src tests/support)
     target_link_libraries(${name}_test PRIVATE Quixote::core)

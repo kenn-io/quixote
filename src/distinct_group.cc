@@ -631,11 +631,13 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
                              std::shared_ptr<QueryBudget> budget,
                              const BoundPlan& plan,
                              std::span<const DistinctOperand> operands,
-                             size_t contexts)
+                             size_t contexts, uint64_t input_rows, size_t cache_bytes)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
       contexts_(contexts),
+      input_rows_(input_rows),
+      cache_bytes_(cache_bytes),
       key_count_(plan.keys.size()),
       operands_(table_resource),
       workers_(table_resource),
@@ -697,7 +699,7 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
   }
 }
 
-void DistinctState::TryActivatePartitioned(size_t d) {
+void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   auto& op = operands_[d];
   if (op.partitioned.load(std::memory_order_acquire) || contexts_ < 2) return;
   std::lock_guard guard(op.init_mu);
@@ -709,14 +711,21 @@ void DistinctState::TryActivatePartitioned(size_t d) {
     std::lock_guard bguard(bstate.ledger->mutex);
     headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
   }
-  const size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
+  const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
+  // The more partitions, the more likely the table of each fits into a cache. Texts gain nothing by that, and groups
+  // neither: each partition has a part of most groups, and these have to be added up in the end.
+  const bool single_numbers = !key_count_ && op.layout.val_kind == LaneKind::Fixed64;
+  const size_t max_p = single_numbers ? std::max(usual_p, PartitionsThatFit(expected_rows, cache_bytes_)) : usual_p;
   size_t chosen_p = 0;
   size_t chosen_chunk = 0;
   for (size_t p = max_p; p >= 16; p >>= 1) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
       const uint64_t staging = static_cast<uint64_t>(contexts_) * p * chunk * op.layout.row_stride;
       const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
-      if (headroom >= (staging + per_part) * 3) {
+      // More than usual are only for speed. So those of all operands and the rows that wait in them may take just a
+      // small share of the memory.
+      const uint64_t waiting = static_cast<uint64_t>(p) * kFewestPassRows * op.layout.row_stride;
+      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 * operands_.size() : (staging + per_part) * 3)) {
         chosen_p = p;
         chosen_chunk = chunk;
         break;
@@ -729,7 +738,9 @@ void DistinctState::TryActivatePartitioned(size_t d) {
   op.num_partitions = chosen_p;
   op.part_shift = 64 - static_cast<unsigned>(std::countr_zero(chosen_p));
   op.chunk_rows = chosen_chunk;
+  op.more_partitions = chosen_p > usual_p;
   op.max_queued_bytes = std::clamp<size_t>(headroom / 8, 256ULL << 10, 32ULL << 20);
+  op.most_pass_rows = std::clamp(op.max_queued_bytes / (chosen_p * op.layout.row_stride), kFewestPassRows, kMostPassRows);
   op.max_recycled_chunks = std::clamp<size_t>(
       op.max_queued_bytes / std::max<size_t>(1, chosen_p * chosen_chunk * op.layout.row_stride * 2),
       1, kMaxRecycledChunks);
@@ -738,6 +749,9 @@ void DistinctState::TryActivatePartitioned(size_t d) {
     part.queue.reserve(op.max_recycled_chunks);
     part.drain_chunks.reserve(op.max_recycled_chunks);
     part.free_chunks.reserve(op.max_recycled_chunks);
+    // Partitions fill evenly. If all were due for a pass at the same time, a context that is the last one still reading
+    // could get all these passes, while the others have nothing to do.
+    if (op.more_partitions) part.pass_rows.store(kFewestPassRows + p * kFewestPassRows / chosen_p, std::memory_order_relaxed);
   }
   op.partitioned.store(true, std::memory_order_release);
 }
@@ -765,7 +779,13 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
       part.free_chunks.pop_back();
     }
   }
-  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= op.max_queued_bytes)) {
+  // With little memory left, rows wait no longer than they have to.
+  const auto scarce = [&] {
+    const auto& state = *budget_->state();
+    return total_q >= (state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed))) / 64;
+  };
+  if (allow_drain && (p_rows >= part.pass_rows.load(std::memory_order_relaxed) || total_q >= op.max_queued_bytes ||
+                      (p_rows >= kFewestPassRows && scarce()))) {
     DrainPartitionTry(d, p);
     if (op.queued_bytes.load(std::memory_order_relaxed) >= op.max_queued_bytes) {
       for (size_t off = 1; off < op.num_partitions; ++off) {
@@ -960,10 +980,10 @@ bool DistinctState::SameTextTuple(const WorkerState& w, LaneKind value_kind, siz
 void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
                                 std::span<const Column> input, uint64_t begin,
                                 uint64_t count, Selection selection) {
+  auto& w = workers_[worker];
   const size_t total_rows = selection ? selection->size() : static_cast<size_t>(count);
   if (!total_rows) return;
 
-  auto& w = workers_[worker];
   const size_t K = key_count_;
   const size_t D = operands_.size();
 
@@ -1346,7 +1366,13 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           ++out;
         }
         tbl.InsertBatch(w.local_kbuf, w.local_vbuf, w.local_hbuf);
-        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) TryActivatePartitioned(d);
+        wo.local_rows += valid_count;
+        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
+          // Of the last rows, what comes after this tile does not count yet.
+          const double read = double(w.rows_read) - double(w.last_read) * (1 - double(tile_start + n) / double(total_rows));
+          const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);
+          TryActivatePartitioned(d, uint64_t(std::min(expected, double(kManyValues))));
+        }
         continue;
       }
 
@@ -1508,8 +1534,11 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   auto& part = op.partitions[p];
   if (!part.table) part.table.emplace(table_resource_, op.layout.tuple_types, key_count_);
   auto& tbl = *part.table;
+  // More partitions than usual have smaller tables, which take fewer bytes for a value. With half the share, they stop
+  // growing in large steps where the larger ones do.
   const auto& memory = *budget_->state();
-  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)), op.num_partitions);
+  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)),
+                  op.num_partitions * (op.more_partitions ? 2 : 1));
 
   const size_t K = key_count_;
   const size_t width = K + 1;
@@ -1638,6 +1667,8 @@ void DistinctState::DrainPartitionTry(size_t d, size_t p) {
   // tuple and its entry there. The claim is not released then: no context may
   // use this table again, and the query fails with the error the drain raised.
   DrainPartitionLoop(d, p);
+  if (operands_[d].more_partitions && part.table)
+    part.pass_rows.store(std::clamp(part.table->size(), kFewestPassRows, operands_[d].most_pass_rows), std::memory_order_relaxed);
   part.draining.store(false, std::memory_order_release);
 }
 
@@ -1679,11 +1710,21 @@ void DistinctState::PrepareFinalTasks() {
   if (final_tasks_prepared_.load(std::memory_order_acquire)) return;
   final_tasks_.clear();
   for (size_t d = 0; d < operands_.size(); ++d) {
-    if (operands_[d].partitioned.load(std::memory_order_acquire)) {
-      for (size_t p = 0; p < operands_[d].num_partitions; ++p)
-        final_tasks_.push_back({d, p, true});
-    } else {
-      final_tasks_.push_back({d, 0, false});
+    if (!operands_[d].partitioned.load(std::memory_order_acquire)) {
+      final_tasks_.push_back({d, 0, 0});
+      continue;
+    }
+    size_t waiting = SIZE_MAX;  // In the partitions of the last task, if it can take another one.
+    for (size_t p = 0; p < operands_[d].num_partitions; ++p) {
+      const auto& part = operands_[d].partitions[p];
+      const size_t rows = part.table ? SIZE_MAX : part.queued_rows.load(std::memory_order_relaxed);
+      if (waiting < kSharedTaskRows && rows <= kSharedTaskRows - waiting) {
+        ++final_tasks_.back().partitions;
+        waiting += rows;
+      } else {
+        final_tasks_.push_back({d, p, 1});
+        waiting = rows;
+      }
     }
   }
   total_final_tasks_.store(final_tasks_.size(), std::memory_order_release);
@@ -1692,24 +1733,28 @@ void DistinctState::PrepareFinalTasks() {
 
 bool DistinctState::MergeFinalStep(const FinalTask& task, FinalCursor& cursor, size_t max_rows) {
   auto& op = operands_[task.operand];
-  if (task.partitioned) {
-    // All producers have finished. Only the claimant reads this queue.
-    auto& part = op.partitions[task.partition];
+  if (task.partitions) {
+    // All producers have finished. Only the claimant reads these queues. What is in several partitions goes into the
+    // table of the first one.
     size_t rows = 0;
-    while (cursor.source < part.queue.size()) {
-      auto& chunk = part.queue[cursor.source];
-      if (rows && rows + chunk.count > max_rows) return false;
-      IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
-      rows += chunk.count;
-      chunk = StagedChunk(table_resource_);
-      ++cursor.source;
+    for (; cursor.offset < task.partitions; ++cursor.offset, cursor.source = 0) {
+      auto& part = op.partitions[task.partition + cursor.offset];
+      while (cursor.source < part.queue.size()) {
+        auto& chunk = part.queue[cursor.source];
+        if (rows && rows + chunk.count > max_rows) return false;
+        IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
+        rows += chunk.count;
+        chunk = StagedChunk(table_resource_);
+        ++cursor.source;
+      }
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.queue);
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
+      std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
+      std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
+      std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
     }
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.queue);
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
-    std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
-    std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
-    std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
+    cursor.offset = 0;
     return true;
   }
 
@@ -1742,7 +1787,7 @@ bool DistinctState::RunFinalStep(size_t context, GroupState* groups,
   auto& cursor = workers_[context].cursor;
   const auto& task = final_tasks_[workers_[context].claim];
   auto& op = operands_[task.operand];
-  auto& table = task.partitioned ? op.partitions[task.partition].table : workers_[0].ops[task.operand].local;
+  auto& table = task.partitions ? op.partitions[task.partition].table : workers_[0].ops[task.operand].local;
   if (cursor.phase == Phase::Merge) {
     if (!MergeFinalStep(task, cursor, max_rows)) return false;
     cursor.source = 0;
@@ -1841,7 +1886,9 @@ void DistinctState::ResetAfterSpill() {
     op.num_partitions = 0;
     op.part_shift = 0;
     op.chunk_rows = 0;
+    op.more_partitions = false;
     op.max_queued_bytes = 0;
+    op.most_pass_rows = 0;
     op.max_recycled_chunks = 0;
     op.queued_bytes.store(0, std::memory_order_relaxed);
     op.spill_worker = 0;
@@ -1850,8 +1897,10 @@ void DistinctState::ResetAfterSpill() {
   }
   for (size_t w = 0; w < contexts_; ++w) {
     auto& ws = workers_[w];
+    ws.rows_read = ws.last_read = 0;
     for (auto& wo : ws.ops) {
       wo.local.reset();
+      wo.local_rows = 0;
       wo.staging.clear();
       wo.seen_filter.clear();
       wo.filter_enabled = false;
