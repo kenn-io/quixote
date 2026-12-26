@@ -2199,32 +2199,17 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
     return record.size;
   };
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  // The arrays have a place for each key of their range, and whole words without a group are passed over. A frame of only a
-  // few groups costs far more than their places. So it goes on after the first `max_rows` places, but then it takes no more
-  // than an eighth of the memory that is free beside the cache of the reader.
-  const bool dense = !distinct_bits_.empty();
-  const auto pass_over = [&](size_t row) { return dense && row % 64 == 0 && !distinct_bits_[row / 64]; };
-  const size_t places = dense ? std::max(max_rows, 64 * kDenseStepWords) : max_rows;
-  const uint64_t cache = dense_counts_.size() > 1 ? kBlockKeys * sizeof(uint16_t) : 0, free = budget->state()->Available();
-  const size_t room = std::min<uint64_t>(byte_target, free > cache ? (free - cache) / 8 : 0);
-#else
-  const auto pass_over = [](size_t) { return false; };
-  const size_t places = max_rows, room = byte_target;
-#endif
   // Give an oversized row its own frame. The partition writer can forward
   // it intact, keeping just the arena and the serialized payload live.
   auto frame = [&]<class Offset>() {
     std::pmr::vector<Offset> offsets(1, 0, resource_);
     const auto begin = position;
-    const auto end = std::min(SpillExtent(), begin + places);
-    for (; position < end && offsets.size() <= max_rows; ++position) {
-      if (pass_over(position)) { position += 63; continue; }
+    const auto end = std::min(SpillExtent(), begin + max_rows);
+    for (; position < end; ++position) {
       const auto bytes = encode(position, nullptr);
       if (!bytes) continue;
       const size_t used = offsets.back();
-      const size_t most = position - begin < max_rows ? byte_target : room;
-      if (used && (used >= most || bytes > most - used)) break;
+      if (used && (used >= byte_target || bytes > byte_target - used)) break;
       if (bytes > std::numeric_limits<Offset>::max() - used)
         throw EngineError(ErrorCode::ResourceLimit, "group spill record exceeds binary offset range");
       offsets.push_back(static_cast<Offset>(used + bytes));
@@ -2232,10 +2217,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
     auto data = MutableBuffer::Allocate(budget, offsets.back());
     if (data.size()) {
       auto* out = data.data();
-      for (size_t row = begin; row < position; ++row) {
-        if (pass_over(row)) row += 63;
-        else out += encode(row, out);
-      }
+      for (size_t row = begin; row < position; ++row) out += encode(row, out);
     }
     Column column{std::move(data).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets))), width};
     return MakeSinkBatch(budget, frame_schema, offsets.size() - 1, {&column, 1});
