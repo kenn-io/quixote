@@ -2814,6 +2814,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     const auto reads_text = [&](const ColumnCursor& c) {
       const size_t slot = &c - context.columns.data();
       if (deferred && slot < eager_columns_ && !c.reader.CanFilterStrings()) return true;
+      // The output has numbers. If a filter leaves too few rows for that, their texts usually take less than twice the
+      // dictionary.
+      if (OutputsCoded(slot) && c.reader.PaysCoded(count, count)) return false;
       return !OutputsLength(slot) &&
              (!deferred || slot >= eager_columns_ || std::ranges::find(output_columns_, slot) != output_columns_.end());
     };
