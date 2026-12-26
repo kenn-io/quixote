@@ -262,21 +262,28 @@ void BudgetState::Announce() noexcept {
   std::lock_guard lock(announce_mutex_);
   for (;;) {
     const auto before = announced.load(std::memory_order_relaxed), used = Used();
-    const bool closed = !active.load(std::memory_order_seq_cst), exact = closed || !used;
-    if (before >= used && before - used <= (exact ? 0 : slack_)) {
+    const bool closed = !active.load(std::memory_order_seq_cst);
+    if (before >= used && before - used <= (closed ? 0 : slack_)) {
       if (closed && !used && std::exchange(registered_, false)) ledger->Unregister(this);
       return;
     }
-    const auto target = exact ? used : std::min(limit, used + slack_ / 4);
+    // Small queries take small steps, so that they do not seem to be large.
+    const auto step = std::min(slack_ / 4, std::max<uint64_t>(used, 64 << 10));
+    const auto target = closed ? used : std::max(used, std::min(reservation.load(std::memory_order_relaxed), used + step));
     if (target > before) {
       // All claims that see the new number rely on it. So the ledger hears of the bytes and makes room for them first.
-      ledger->MakeRoom(ledger->working_announced.fetch_add(target - before, std::memory_order_seq_cst) + (target - before));
+      const auto all = ledger->working_announced.fetch_add(target - before, std::memory_order_seq_cst) + (target - before);
+      if (ledger->queries.load(std::memory_order_seq_cst) > 1) RecordPeak(ledger->peak_working, all);
+      ledger->MakeRoom(all);
       announced.store(target, std::memory_order_seq_cst);
     } else {
       announced.store(target, std::memory_order_seq_cst);
       // A claim that came in between can rely on the old number, which the ledger still counts.
-      if (Used() > target) announced.store(before, std::memory_order_seq_cst);
-      else ledger->working_announced.fetch_sub(before - target, std::memory_order_seq_cst);
+      if (Used() > target) {
+        announced.store(before, std::memory_order_seq_cst);
+        continue;
+      }
+      ledger->working_announced.fetch_sub(before - target, std::memory_order_seq_cst);
     }
   }
 }
@@ -286,7 +293,7 @@ uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
   const auto told = announced.load(std::memory_order_seq_cst);
   // Only a hint while the grant changes or a claim fails. Announce looks again.
   const auto used = reservation.load(std::memory_order_relaxed) - left;
-  if (!used || told - used > slack_ || !active.load(std::memory_order_seq_cst)) Announce();
+  if (told - used > slack_ || (!used && !active.load(std::memory_order_seq_cst))) Announce();
   return ledger->working_announced.load(std::memory_order_seq_cst);
 }
 
@@ -362,17 +369,8 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     throw EngineError(ErrorCode::Invalid, "query budget is closed");
   }
   if (announced.load(std::memory_order_seq_cst) < usage) Announce();
-  const auto announced_before = announced.load(std::memory_order_seq_cst);
-  const auto working = ledger->working_announced.load(std::memory_order_seq_cst);
-  if (ledger->queries.load(std::memory_order_seq_cst) <= 1) {
-    RecordPeak(ledger->peak_working, usage);
-  } else {
-    // At least what the others use. This query's own number can change in between, so take the smaller one.
-    const auto own = std::min(announced_before, announced.load(std::memory_order_seq_cst));
-    if (usage + working - std::min(working, own) > ledger->peak_working.load(std::memory_order_relaxed))
-      RecordPeak(ledger->peak_working, ledger->Working());
-  }
-  return working;
+  RecordPeak(ledger->peak_working, usage);  // For several queries together, see Announce.
+  return ledger->working_announced.load(std::memory_order_seq_cst);
 }
 
 void BudgetState::AddSpare(void* owner, void (*give_back)(void* owner) noexcept) {
@@ -459,7 +457,7 @@ void QueryBudget::Close() noexcept {
     state_->ledger->counters.active_reserved_bytes -= state_->reservation;
     state_->active = false;
   }
-  state_->Announce();  // From now on the ledger hears of every release.
+  state_->Announce();
 }
 
 std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {

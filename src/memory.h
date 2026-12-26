@@ -66,6 +66,12 @@ struct MemoryLedger {
   void FinishWrite(uint64_t reserved, uint64_t written, ProfileSlot* op = nullptr) noexcept;
   void ReleaseSpill(uint64_t bytes, ProfileSlot* op = nullptr) noexcept;
   MemoryStats stats() const;
+  // What the admission of a query needs. stats() adds up all queries, which would be too much for every small one.
+  struct Commitments { uint64_t held, reserved; };
+  Commitments commitments() const {
+    std::lock_guard lock(mutex);
+    return {held.load(std::memory_order_relaxed), counters.active_reserved_bytes};
+  }
   // The working memory of all queries, added up.
   uint64_t Working() const;
   // A query counts from its start until it is closed and has given all its working memory back.
@@ -77,8 +83,8 @@ struct MemoryLedger {
   // The working memory of all queries, or a little more: see BudgetState::announced. stats() adds up what they really use.
   alignas(64) std::atomic<uint64_t> working_announced{0};
   std::atomic<uint32_t> queries{0};
-  // Exact with one query. With several, a claim that could make a new peak adds them all up right after it. So this can
-  // miss what another query gave back in that moment, but it is never too high.
+  // Exact with one query. With several, it is the most that they have announced together, which can be up to
+  // BudgetState::kMostSlack too high for each.
   alignas(64) std::atomic<uint64_t> peak_working{0};
   alignas(64) std::atomic<uint64_t> metadata_logical{0};
   // Changes under the mutex.
@@ -139,7 +145,7 @@ struct BudgetState {
   // Claims between their subtraction and its result. The others wait at `settling`.
   std::atomic<uint32_t> claiming{0};
   // What the ledger counts for this query. Never less than it uses, so that kept pages have made room before the memory
-  // is used, and at most slack_ more.
+  // is used, and at most slack_ more. Nothing any more when the query is closed and has given all back.
   std::atomic<uint64_t> announced{0};
   // Threads mostly read these.
   alignas(64) std::atomic<bool> settling{false};

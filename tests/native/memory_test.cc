@@ -233,6 +233,7 @@ void AnnouncementsKeepUpWithClaims() {
     }
   });
   for (auto& worker : workers) worker.join();
+  budget->Close();
   CHECK(wrong == 0 && ledger->working_announced == 0);
 }
 

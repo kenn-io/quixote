@@ -3931,12 +3931,12 @@ void TextPartitionReleasesStorage() {
       break;
     } catch (const EngineError& error) {
       CHECK(error.code() == ErrorCode::ResourceLimit);
-      CHECK(ledger->working_announced == 0);
+      CHECK(ledger->stats().working_live_bytes == 0);
     }
   }
   // With 17 validity bits the row stores a string reference in place of the hash.
   TextPartitionWithLatePartials(16, budget, SIZE_MAX);
-  CHECK(ledger->working_announced == 0);
+  CHECK(ledger->stats().working_live_bytes == 0);
 }
 
 // Single-text-key partitioned grouping across handover and disk spill using a
