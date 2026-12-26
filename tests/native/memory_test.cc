@@ -246,6 +246,35 @@ void AnnouncementsKeepUpWithClaims() {
   CHECK(peak >= kLarge && peak <= kLarge + kClaims * kSmall);
 }
 
+// One thread gives much back, so the query announces less. Another one claims in the middle of that. What it got must be
+// announced when the claim returns, or other queries count it too low. This does by hand what the first thread does.
+void AClaimIsAnnouncedWhenItReturns() {
+  constexpr uint64_t kBefore = 64 << 20, kClaimed = 60 << 20, kOther = 50 << 20;
+  for (int round = 0; round < 100; ++round) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    QueryBudget budget(ledger, uint64_t{1} << 30), other(ledger, uint64_t{1} << 30);
+    const auto state = budget.state();
+    state->Reserve(kBefore);
+    ++state->announcements;
+    state->remaining += kBefore;
+    std::thread claims([&] {
+      state->Reserve(kClaimed);
+      other.state()->Reserve(kOther);
+    });
+    while (state->Used() != kClaimed) std::this_thread::yield();
+    for (int i = 0; i < round; ++i) std::this_thread::yield();
+    // It has looked at what is in use before the claim.
+    ledger->working_announced -= state->announced;
+    state->announced = 0;
+    ++state->announcements;
+    claims.join();
+    CHECK(state->announced >= kClaimed && ledger->working_announced >= kClaimed + kOther);
+    state->ReleaseWorking(kClaimed);
+    other.state()->ReleaseWorking(kOther);
+    CHECK(ledger->stats().peak_working_bytes >= kClaimed + kOther);
+  }
+}
+
 // With one query, the peak is exact, although the ledger hears only of large changes.
 void PeakOfOneQueryIsExact() {
   auto ledger = std::make_shared<MemoryLedger>();
@@ -1070,6 +1099,7 @@ int main() {
     ClaimsThatFitSucceedBesideClaimsThatDoNot();
   ManyThreadsNearTheLimit();
   AnnouncementsKeepUpWithClaims();
+  AClaimIsAnnouncedWhenItReturns();
   PeakOfOneQueryIsExact();
   ClaimsAndReleasesSeeAGrantThatShrinks();
 #ifndef _WIN32

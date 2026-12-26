@@ -153,6 +153,8 @@ struct BudgetState {
   std::atomic<bool> active{true};
   // What the query was granted. Changes under the ledger mutex and Exact, together with `remaining`.
   std::atomic<uint64_t> reservation;
+  // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
+  std::atomic<uint32_t> announcements{0};
   // Makes `remaining` exact for its holder: no claim is in flight and none
   // starts. Releases still add to it. Hold the ledger mutex first.
   class Exact {
@@ -173,9 +175,9 @@ struct BudgetState {
   bool WaitForOthers() const noexcept;
   bool AnnouncedFits() const noexcept;
   void Announce() noexcept;
-  uint64_t Working(uint64_t used) const noexcept;
-  // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
-  std::atomic<uint32_t> announcements_{0};
+  // What this query and all others have announced.
+  struct Announced { uint64_t own, others; };
+  Announced ReadAnnounced() const noexcept;
   std::atomic<bool> registered_{true};
   std::atomic<uint32_t> grant_changes_{0};  // Odd while `remaining` and `reservation` do not fit together.
   friend class QueryBudget;

@@ -265,42 +265,42 @@ uint64_t BudgetState::Used() const noexcept {
 // Not less than what is in use, and nothing any more when the query is closed and has given all back. In between it can be
 // about twice as much. With many threads the memory in use goes up and down all the time, and this must not follow.
 bool BudgetState::AnnouncedFits() const noexcept {
-  const auto told = announced.load(std::memory_order_seq_cst), used = Used();
+  const auto told = ReadAnnounced().own, used = Used();
   if (!active.load(std::memory_order_seq_cst)) return told == used && (used || !registered_.load(std::memory_order_relaxed));
   return told >= used && told - used <= used + kSpareSteps * Step(used);
 }
 
 // Whoever claims or releases changes `remaining` first and then reads `announced`, and this does it the other way round.
-// So one of the two sees the other. When this returns, what the caller claimed is announced.
+// So one of the two sees the other. When this returns, what the caller claimed is announced, and stays so while it is held.
 void BudgetState::Announce() noexcept {
   // A forked child has no other queries, and `budgets_mutex_` can be locked for ever there.
   while (!ledger->IsForkedChild() && !AnnouncedFits()) {
-    auto version = announcements_.load(std::memory_order_seq_cst);
-    if ((version & 1) || !announcements_.compare_exchange_strong(version, version + 1, std::memory_order_seq_cst)) {
+    auto version = announcements.load(std::memory_order_seq_cst);
+    if ((version & 1) || !announcements.compare_exchange_strong(version, version + 1, std::memory_order_seq_cst)) {
       std::this_thread::yield();
       continue;
     }
-    // The others wait until `announcements_` is even again. So this must do nothing that can take long.
+    // The others wait until `announcements` is even again. So this must do nothing that can take long.
     const auto before = announced.load(std::memory_order_relaxed), used = Used();
     const bool closed = !active.load(std::memory_order_seq_cst);
     const auto target = closed ? used : std::max(used, std::min(reservation.load(std::memory_order_relaxed), used + Step(used)));
     const auto all = ledger->working_announced.fetch_add(target - before, std::memory_order_seq_cst) + (target - before);
     announced.store(target, std::memory_order_seq_cst);
-    announcements_.store(version + 2, std::memory_order_seq_cst);
+    announcements.store(version + 2, std::memory_order_seq_cst);
     if (target > before) ledger->MakeRoom(all - target + used);
     if (closed && !used && registered_.exchange(false, std::memory_order_seq_cst)) ledger->Unregister(this);
   }
 }
 
-// What this query uses, and what the others have announced. So each thread makes room for the memory of its own query
-// exactly.
-uint64_t BudgetState::Working(uint64_t used) const noexcept {
+// Only two numbers that did not change in between fit together. It is not enough that `announced` is the same again. This
+// waits for a change that is under way, because that can have begun before the caller claimed, and then does not contain
+// the claim.
+BudgetState::Announced BudgetState::ReadAnnounced() const noexcept {
   for (;;) {
-    const auto version = announcements_.load(std::memory_order_seq_cst);
-    const auto others = ledger->working_announced.load(std::memory_order_seq_cst) - announced.load(std::memory_order_seq_cst);
-    // Only a pair that did not change in between fits together. It is not enough that `announced` is the same again.
-    if (!(version & 1) && announcements_.load(std::memory_order_seq_cst) == version) return others + used;
-    if (!WaitForOthers()) return used;
+    const auto version = announcements.load(std::memory_order_seq_cst);
+    const auto own = announced.load(std::memory_order_seq_cst), all = ledger->working_announced.load(std::memory_order_seq_cst);
+    if (!(version & 1) && announcements.load(std::memory_order_seq_cst) == version) return {own, all - own};
+    if (!WaitForOthers()) return {own, 0};
   }
 }
 
@@ -312,9 +312,11 @@ uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
   // fails right now.
   const bool fit = left <= granted && !(changes & 1) && grant_changes_.load(std::memory_order_seq_cst) == changes;
   const auto used = fit ? granted - left : Used();
-  if (announced.load(std::memory_order_seq_cst) - used > used + kSpareSteps * Step(used) ||
-      (!used && !active.load(std::memory_order_seq_cst))) Announce();
-  return Working(used);
+  const auto told = ReadAnnounced();
+  if (told.own - used <= used + kSpareSteps * Step(used) && (used || active.load(std::memory_order_seq_cst)))
+    return told.others + used;
+  Announce();
+  return ReadAnnounced().others + used;
 }
 
 BudgetState::Exact::Exact(BudgetState& state) noexcept : state_(state) {
@@ -390,8 +392,13 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     ReleaseWorking(bytes);
     throw EngineError(ErrorCode::Invalid, "query budget is closed");
   }
-  if (announced.load(std::memory_order_seq_cst) < usage) Announce();
-  const auto working = Working(usage);
+  auto told = ReadAnnounced();
+  if (told.own < usage) {
+    Announce();
+    told = ReadAnnounced();
+  }
+  // Each thread makes room for the memory of its own query exactly, and for what the others have announced.
+  const auto working = told.others + usage;
   RecordPeak(ledger->peak_working, working);
   return working;
 }
