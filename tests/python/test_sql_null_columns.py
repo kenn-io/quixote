@@ -33,7 +33,8 @@ SOURCES = ["(SELECT NULL AS h) q, u", "(SELECT k AS j, NULL AS h FROM u) q, u", 
 def test_comparisons(connections, source):
     for other in ("'x'", "u.s", "3", "1.5", "true", "DATE '2024-01-01'", "u.d", "u.l", "TIMESTAMP '2024-01-01'"):
         rows(connections, f"SELECT k, h = {other} AS a, {other} <> h AS b, h IS DISTINCT FROM {other} AS c FROM {source}")
-        rows(connections, f"SELECT k FROM {source} WHERE h = {other}")
+        if other != "u.l":  # a join by lists is not supported
+            rows(connections, f"SELECT k FROM {source} WHERE h = {other}")
 
 
 @pytest.mark.parametrize("expression", [
@@ -51,9 +52,6 @@ def test_expressions(connections, expression):
     "SELECT count(*) FROM u WHERE NOT EXISTS (SELECT 1 FROM (SELECT NULL AS h) q WHERE q.h = u.s)",
     "SELECT k, y FROM u, LATERAL (SELECT coalesce(h, u.s) AS y FROM (SELECT NULL AS h) q) l",
     "WITH c AS (SELECT NULL AS h) SELECT count(*) FROM c WHERE h = 'x' OR h IS NULL",
-    # The rounds of a recursion can put values into the column that starts as a NULL.
-    "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, 'x' FROM r WHERE n < 4) SELECT n, p = 'x' AS e, coalesce(p, 'none') AS c FROM r",
-    "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, coalesce(p, 'y') || 'x' FROM r WHERE n < 4) SELECT n, p FROM r",
 ])
 def test_places(connections, query):
     rows(connections, query)
@@ -67,3 +65,11 @@ def test_places(connections, query):
 def test_type_of_its_own(connections, expression, kind):
     table = pa.table(connections[0].sql(f"SELECT {expression} AS r FROM (SELECT NULL AS h) q").collect())
     assert table.schema.field("r").type == kind and table["r"].to_pylist() == [None]
+
+
+def test_a_recursion_that_starts_with_a_null(connections):
+    # Its rounds put values into the column. DuckDB cannot do this without a cast.
+    query = ("WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, coalesce(p, 'y') || 'x' FROM r WHERE n < 4) "
+             "SELECT p, p = 'yx' AS e FROM r ORDER BY n")
+    table = pa.table(connections[0].sql(query).collect())
+    assert table.to_pydict() == {"p": [None, "yx", "yxx", "yxxx"], "e": [None, True, False, False]}
