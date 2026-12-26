@@ -71,6 +71,14 @@ def test_in_other_clauses(session, duck):
         assert column(session.sql(query).collect()) == column(duck.sql(query).to_arrow_table())
 
 
+def test_a_null_text_hides_an_error_in_the_separator(session):
+    split = "string_split(CASE WHEN id = 1 THEN 'a1b' END, (1 // (id - {}))::VARCHAR)"
+    query = f"SELECT {split.format(2)} AS x FROM t WHERE id IN (2, 5) ORDER BY id"
+    assert column(session.sql(query).collect()) == [None, None]
+    with pytest.raises(ValueError, match="division"):
+        session.sql(f"SELECT {split.format(1)} FROM t WHERE id = 1").collect()
+
+
 def test_types_and_python(session):
     result = pa.table(session.sql("SELECT string_split(s, ','), string_split(large, ',') FROM t").collect())
     assert result.schema.types == [pa.list_(pa.string()), pa.list_(pa.large_string())]

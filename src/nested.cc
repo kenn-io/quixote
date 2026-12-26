@@ -895,7 +895,9 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     nested.rows.resize(count);
     for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
       const auto row = selection ? (*selection)[j] : j;
-      if ((text.errors && bits::GetBit(text.errors, row)) || (separator.errors && bits::GetBit(separator.errors, row))) {
+      const auto failed = [&](const Vector& value) { return value.errors && bits::GetBit(value.errors, row); };
+      // A text that is NULL hides an error in the separator, as in split_part().
+      if (failed(text) || (IsValid(text, row) && failed(separator))) {
         bits::SetBitTo(out.errors.data(), row, true);
         bits::SetBitTo(out.validity.data(), row, true);
         result.errors = out.errors.data();
