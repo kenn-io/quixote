@@ -3223,7 +3223,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
       for (auto& a : ast.args) self(self, a, from, to);
-      if (ast.filter) self(self, *ast.filter, from, to);
+      if (ast.filter && ContainsSubquery(*ast.filter)) self(self, OwnFilter(ast), from, to);
       if (ast.window && ContainsSubquery(ast)) {
         ast.window = std::make_shared<WindowAst>(*ast.window);
         for (auto& p : ast.window->partition_by) self(self, p, from, to);
@@ -3320,7 +3320,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         return;
       }
       for (auto& a : ast.args) self(self, a);
-      if (ast.filter) self(self, *ast.filter);
+      if (ast.filter && ContainsSubquery(*ast.filter)) self(self, OwnFilter(ast));
       if (ast.window && ContainsSubquery(ast)) {
         ast.window = std::make_shared<WindowAst>(*ast.window);
         for (auto& p : ast.window->partition_by) self(self, p);

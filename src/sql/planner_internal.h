@@ -792,6 +792,13 @@ void ForEachPart(const ExprAst& ast, const Visit& visit) {
   if (ast.window) ForEachPart(*ast.window, visit);
 }
 
+// The filter of an expression, to be changed. Copies of an expression share it with the original, and that belongs to the
+// statement, which can be planned again. So this gives `ast` one of its own.
+inline ExprAst& OwnFilter(ExprAst& ast) {
+  ast.filter = std::make_shared<ExprAst>(*ast.filter);
+  return *ast.filter;
+}
+
 // Whether an expression, or one that ForEachPart finds in it, is what `is` looks for.
 template <class Is>
 bool AnyPart(const ExprAst& ast, const Is& is) {
