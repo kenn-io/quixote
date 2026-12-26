@@ -3169,6 +3169,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Merge disjoint blocks of the shared key domain in parallel.
       dense_merge_ = locals_.size() > 1 && groups_.size() > 1 &&
                      groups_[*dense].state->DistinctWords() > GroupState::kDenseBlockWords;
+      if (dense_merge_) dense_rows_.resize(groups_[*dense].state->DistinctWords() / GroupState::kDenseBlockWords);
       return;
     }
     const auto& destination = *groups_[largest].state;
@@ -3475,6 +3476,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (i == *merge_target_ || begin >= source.DistinctWords()) continue;
       added += target.MergeDistinctRange(source, begin, std::min(count, source.DistinctWords() - begin), carries);
     }
+    dense_rows_[begin / GroupState::kDenseBlockWords] = static_cast<uint32_t>(target.DistinctRows(begin, count));
     lock.lock();
     target.FinishDistinctRange(added, carries);
     if (--dense_merging_ == 0 && merge_offset_ == words) {
@@ -3494,6 +3496,24 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       query.Wake();
     }
     return InvokeResult::Ready;
+  }
+
+  // How many keys a batch from the arrays may have. All contexts together take an eighth of the free memory for it, but
+  // a step of 512 words is always allowed.
+  size_t DenseBatchRows(size_t publishers) const {
+    constexpr size_t kRowBytes = sizeof(int64_t) + sizeof(uint64_t);  // a key and its count
+    return std::min<uint64_t>(32768, GroupHeadroom() / (publishers * 8 * kRowBytes));
+  }
+
+  // The words of the next batch from `begin` on, once MergeDenseRange has counted the keys of each block.
+  size_t DenseBatchWords(size_t begin, size_t end) const {
+    constexpr auto block = GroupState::kDenseBlockWords;
+    const auto most = DenseBatchRows(locals_.size());
+    if (begin % block || dense_rows_[begin / block] > most) return block / 2;
+    end = std::min(end, begin + GroupState::kDenseStepWords);
+    size_t rows = 0, at = begin;
+    while (at < end && (rows += dense_rows_[at / block]) <= most) at += block;
+    return at - begin;
   }
 #endif
 
@@ -3547,9 +3567,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     auto& source = SliceSource(slice);
     const auto begin = slice.begin;
     const bool dense_words = slice.dense_words;
-    // 512 words hold at most one batch of 32,768 keys.
-    auto count = dense_words ? std::min<size_t>(512, slice.end - begin) :
-        GroupBatchRows(*source.state, begin, slice.end);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    auto count = dense_words ? DenseBatchWords(begin, slice.end) : GroupBatchRows(*source.state, begin, slice.end);
+#else
+    auto count = GroupBatchRows(*source.state, begin, slice.end);
+#endif
     slice.end = begin + count;
     if ((group_slices_.back().begin += count) == group_slices_.back().end) group_slices_.pop_back();
     ordered_.Reserve(index, next_ordinal_++, 1);
@@ -4732,8 +4754,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (target.DistinctWords()) {
       end = target.DistinctWords();
-      const auto words = std::min<size_t>(512, end - group_output_);
-      auto batch = KeepGroups(target.EmitDistinct(budget_, group_output_, words));
+      // As in DenseBatchWords, but nobody has counted the keys before.
+      const auto last = std::min(end, group_output_ + GroupState::kDenseStepWords);
+      const auto most = DenseBatchRows(1);
+      size_t words = 0, rows = 0;
+      while (group_output_ + words < last) {
+        const auto more = std::min<size_t>(512, last - group_output_ - words);
+        const auto keys = target.DistinctRows(group_output_ + words, more);
+        if (words && rows + keys > most) break;
+        words += more;
+        rows += keys;
+      }
+      auto batch = KeepGroups(target.EmitDistinct(budget_, group_output_, words, rows));
       group_output_ += words;
       if (batch && batch->num_rows()) {
         output_->CountOutput(batch->num_rows());
@@ -4874,6 +4906,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<GroupSlice> group_slices_{resource_.get()};
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
+  std::pmr::vector<uint32_t> dense_rows_{resource_.get()};  // How many keys each block of the merged arrays has.
   std::optional<ParallelGroupMerge> parallel_merge_;
   std::shared_ptr<RadixGroupState> radix_;
   // dense_merge_: contexts are adding ranges of dense counts to the merge

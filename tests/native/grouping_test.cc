@@ -1273,6 +1273,99 @@ void DenseDistinctAcrossWideBatches() {
   CHECK(actual == expected);
 }
 
+// The arrays hand on their keys in order, in batches of 32,768 at most. A wide range with few keys gives no more batches
+// than its keys need.
+void DenseBatchesFollowTheKeys() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  // 40,000 keys in a row, and then one in 100 up to two million.
+  std::vector<int64_t> expected;
+  for (int64_t k = 0; k < 40'000; ++k) expected.push_back(k);
+  for (int64_t k = 40'000; k < 2'000'000; k += 100) expected.push_back(k);
+  std::vector<Batch> batches;
+  for (size_t first = 0; first < 4; ++first) {
+    std::vector<Cell> keys;
+    for (size_t i = first; i < expected.size(); i += 4) keys.push_back(expected[expected.size() - 1 - i]);
+    const auto fixture = FixtureBatch(schema, {keys});
+    auto column = Columns(fixture)[0];
+    column.validity = {};
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    batches.push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
+  }
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto input = session.FromTable(Table::FromBatches(schema, batches));
+  for (const size_t contexts : {1, 2, 4}) {
+    for (const bool count : {false, true}) {
+      auto stream = input.GroupBy({Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{})
+                        .Stream({.max_contexts = contexts});
+      std::vector<size_t> sizes;
+      std::vector<int64_t> keys;
+      while (const auto batch = stream.Next()) {
+        sizes.push_back(batch->num_rows());
+        const auto table = Table::FromBatches(batch->schema(), {*batch});
+        for (const auto& key : Values(table)) keys.push_back(key.value());
+        CHECK(!count || Values(table, 1) == std::vector<Cell>(batch->num_rows(), 1));
+      }
+      CHECK(keys == expected);
+      // One context fills up its second batch. Several share whole blocks of 65,536 numbers, and half a block if it is full.
+      CHECK(sizes == (contexts == 1 ? std::vector<size_t>{32'768, 26'832} : std::vector<size_t>{32'768, 7'488, 19'344}));
+    }
+  }
+  // With little memory a batch takes fewer keys: 90 KiB are enough here, where all 20,000 at once would need 180.
+  std::vector<Cell> sparse;
+  for (int64_t k = 0; k < 20'000; ++k) sparse.push_back(4 * k);
+  const auto fixture = FixtureBatch(schema, {sparse});
+  auto column = Columns(fixture)[0];
+  column.validity = {};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  auto stream = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, sparse.size(), {&column, 1})}))
+                    .GroupBy({Col("k")}, {}).Stream({.memory_limit = 130 << 10, .max_contexts = 1});
+  size_t rows = 0;
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == 20'000);
+}
+
+// Arrays go to disk in frames of groups. A wide range with few groups gives no more frames than its groups need, and less
+// memory gives more frames.
+void DensePartialsFollowTheKeys() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  BudgetResource resource(budget);
+  std::vector<Cell> keys;
+  Rows expected;
+  for (int64_t k = 0; k < 6000; ++k) {
+    keys.push_back(k * 500);
+    expected.push_back({k * 500, 1});
+  }
+  const auto batch = FixtureBatch(schema, {keys});
+  auto column = Columns(batch)[0];
+  column.validity = {};
+  GroupState groups(&resource, plan, &resource);
+  CHECK(groups.AccumulateDense({&column, 1}, 0, batch.num_rows(), {}, 16 << 20, 1));
+  const auto frames = [&](size_t max_rows) {
+    GroupState replay(&resource, plan, &resource);
+    std::vector<size_t> sizes;
+    for (size_t position = 0; position < groups.SpillExtent();) {
+      const auto frame = groups.EncodePartials(budget, GroupState::SpillSchema(plan), position, max_rows, 1 << 20);
+      sizes.push_back(frame.num_rows());
+      replay.MergePartials(frame);
+    }
+    const auto rows = ReduceGroups(budget, &resource, plan, replay, 0, replay.size());
+    CHECK(SortedRows(Table::FromBatches(rows.schema(), {rows})) == expected);
+    return sizes;
+  };
+  CHECK(frames(16384) == std::vector<size_t>{6000});
+  CHECK(frames(2500) == (std::vector<size_t>{2500, 2500, 1000}));
+  // With hardly any memory left, a frame takes only a few of them.
+  const auto held = MutableBuffer::Allocate(budget, budget->state()->Available() - (8 << 10));
+  size_t position = 0;
+  const auto few = groups.EncodePartials(budget, GroupState::SpillSchema(plan), position, 16384, 1 << 20).num_rows();
+  CHECK(few >= 33 && few < 200);
+}
+
 void GrowthStreamingAndBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   std::vector<Batch> input;
@@ -4946,6 +5039,8 @@ int main(int argc, char** argv) {
     DenseCountsTakeAHashTable();
     DenseCountsListTheRowsOfAHashTable();
     DenseDistinctAcrossWideBatches();
+    DenseBatchesFollowTheKeys();
+    DensePartialsFollowTheKeys();
     LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
