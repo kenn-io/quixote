@@ -204,8 +204,9 @@ struct CatalogRead {
 // What a statement shares with those that the host plans on its thread and session to find an answer, such as the
 // SQL of a view. All of them together read one moment.
 struct StatementReads {
-  std::shared_ptr<const HostCatalogs> hosts;  // Those that are registered when the first of them starts.
   int64_t time_us;
+  // What is registered when each of the statements that are being planned now starts, the one around all others first.
+  std::list<std::shared_ptr<const HostCatalogs>> hosts = {};
   std::list<CatalogRead> catalogs = {};
 };
 

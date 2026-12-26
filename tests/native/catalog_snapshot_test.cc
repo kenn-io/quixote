@@ -216,6 +216,25 @@ void AViewOfTheHostReadsTheSameMoment() {
   CHECK(f.Ask("SELECT v FROM lake.s.a") == Cells{1000});
   f.session.RegisterCatalog("lake", f.lake);
   f.lake->before_answer = [&](const std::string& table) { if (table != "both") ++f.lake->version; };
+  // The same for a statement inside that is the first to know the catalog by this name.
+  for (const bool plain_before : {true, false}) for (const bool replaces : {true, false}) {
+    Fixture g;
+    auto first = std::make_shared<Lake>(), second = std::make_shared<Lake>();
+    first->version = 10;
+    second->version = 99;
+    second->transactions = false;
+    first->replace = [&] { replaces ? g.session.RegisterCatalog("lake", second) : (void)g.session.UnregisterCatalog("lake"); };
+    if (plain_before) g.lake->transactions = false;
+    else g.session.UnregisterCatalog("lake");
+    g.session.RegisterTableFunction("start", {.bind = [&](const BindContext& context, const TableFunctionCall&) {
+      g.session.RegisterCatalog("lake", first);
+      return context.session().Sql("SELECT x.v AS a, y.v AS b FROM lake.s.replace x, lake.s.b y");
+    }});
+    CHECK(g.Ask("SELECT a, b FROM start()") == (Cells{10, 10}));
+    CHECK(second->TakeCalls().empty() && first->TakeCalls() == (Calls{"begin", "s.replace", "s.a", "s.b"}));
+    // What it has registered is not there for the statement around it.
+    if (!plain_before) CHECK(Has(Fails([&] { g.session.UnregisterCatalog("lake"); g.Ask("SELECT a FROM start(), lake.s.a"); }), "unknown catalog: lake"));
+  }
   // The view begins with a catalog that the statement has not named, and the statement goes on with it.
   auto other = std::make_shared<Lake>();
   other->version = 50;
@@ -256,7 +275,7 @@ void ACatalogBeginsOnce() {
   CHECK(f.lake->TakeCalls() == (Calls{"begin", "plain s.runs_once", "plain s.once", "plain s.once"}));
   // And what the host registers in the middle counts at once, for a table and for the columns of a view.
   auto later = std::make_shared<Lake>();
-  later->version = 1000;
+  later->version = 2;
   later->transactions = false;
   f.session.Execute("CREATE TEMP VIEW seen AS SELECT * FROM lake.s.renamed");
   size_t columns = 0;
@@ -264,8 +283,8 @@ void ACatalogBeginsOnce() {
     f.session.RegisterCatalog("lake", later);
     columns = f.session.GetTableSchema("seen").fields.size();
   };
-  CHECK(f.Ask("SELECT x.v, y.v FROM lake.s.replace x, lake.s.b y") == (Cells{1000, 6}));
-  CHECK(columns == 3);
+  CHECK(f.Ask("SELECT x.v, y.v FROM lake.s.replace x, lake.s.b y") == (Cells{2, 6}));
+  CHECK(columns == 2);
   f.session.RegisterCatalog("lake", f.lake);
   f.lake->replace = [&] { f.session.UnregisterCatalog("lake"); };
   CHECK(Has(Fails([&] { f.Ask("SELECT * FROM lake.s.replace"); }), "unknown catalog: lake"));
@@ -455,6 +474,11 @@ void AtIsAName() {
   CHECK(f.Ask("SELECT at.version FROM lake.s.a AS at (version)") == Cells{1});
   CHECK(f.Ask("SELECT at.version FROM lake.s.a AT (VERSION => 1) at (version)") == Cells{1});
   CHECK(f.Ask("SELECT \"at\".v FROM lake.s.a \"at\"") == Cells{1});
+  // DuckDB has the version after the alias. Only one of both places can have one.
+  f.lake->version = 3;
+  for (const std::string alias : {"x", "AS x", "x (v)", "AS x (v)", "AS at (v)"})
+    CHECK(f.Ask("SELECT * FROM lake.s.a " + alias + " AT (VERSION => 2)") == Cells{2});
+  Fails([&] { f.Ask("SELECT * FROM lake.s.a AT (VERSION => 1) AS x AT (VERSION => 2)"); });
 }
 }  // namespace
 

@@ -273,7 +273,7 @@ struct StatementState {
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
   detail::StatementReads own_reads_;
-  detail::StatementReads* const previous_reads_;
+  detail::StatementReads* previous_reads_;
 };
 
 struct PlannerState {

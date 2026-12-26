@@ -174,10 +174,15 @@ StatementState::StatementState(const detail::ActiveStatement& active, std::optio
 StatementState::StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
     : active(active), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
-      reads(active.Reads() ? *active.Reads() : own_reads_), own_reads_{this->catalog.hosts, this->time_us},
-      previous_reads_(active.SetReads(&reads)) {}
+      reads(active.Reads() ? *active.Reads() : own_reads_), own_reads_{this->time_us} {
+  reads.hosts.push_back(this->catalog.hosts);
+  previous_reads_ = active.SetReads(&reads);
+}
 
-StatementState::~StatementState() { active.SetReads(previous_reads_); }
+StatementState::~StatementState() {
+  active.SetReads(previous_reads_);
+  reads.hosts.pop_back();
+}
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
@@ -696,14 +701,17 @@ detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& ca
 }
 
 // The registered catalog of this name, or null. If the host plans this statement to find an answer for another one, it
-// can have registered catalogs meanwhile. One that gives transactions stays the same for the whole statement around this
-// one, because all tables are from one moment. For any other, the host's change counts at once.
+// can have registered catalogs meanwhile. One that gives transactions stays the same for a statement that knew it and for
+// all inside of it, because their tables are from one moment. For any other, the host's change counts at once.
 std::shared_ptr<Catalog> HostOf(PlannerState& st, const TableRefAst& ref) {
   if (st.catalog.only_listed) return {};
   auto now = st.catalog.FindHost(ref.catalog);
-  auto before = detail::FindHost(st.statement.reads.hosts, ref.catalog);
-  if (!before || before == now) return now;
-  return ReadOf(st, before, ref).transaction ? before : now;
+  const auto& around = st.statement.reads.hosts;
+  const auto known = [&](const auto& hosts) { return detail::FindHost(hosts, ref.catalog); };
+  if (std::ranges::all_of(around, [&](const auto& hosts) { return !known(hosts) || known(hosts) == now; })) return now;
+  for (const auto& hosts : around)
+    if (auto before = known(hosts); before && ReadOf(st, before, ref).transaction) return before;
+  return now;
 }
 
 const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, const std::shared_ptr<Catalog>& catalog) {
