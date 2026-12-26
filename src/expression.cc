@@ -3543,6 +3543,19 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
   }
 }
 
+void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
+  if (!plan.aggregate) return;
+  std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
+  for (const auto& key : plan.keys) reads(*key);
+  for (const auto& value : plan.values) {
+    if (value->op == Op::Count && value->left->op == Op::Column) counted[value->left->column] = true;
+    else reads(*value);
+  }
+  for (size_t slot = 0; slot < counted.size(); ++slot)
+    if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
+}
+
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   return;  // That grouping reads its keys as text.
