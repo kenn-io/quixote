@@ -1689,7 +1689,8 @@ void SaysWhatItsGroupsHold(size_t contexts) {
       state.Wake();
       return InvokeResult::Ready;
     }
-    CHECK(rows || !output->Held());
+    // With several contexts, another one can have said it already and still make the first batch.
+    CHECK(rows || contexts > 1 || !output->Held());
     if (!output->finished && result != InvokeResult::Finished) return result == InvokeResult::OutputBlocked ? InvokeResult::Ready : result;
     last = std::min(last, output->Held());
     state.Wake();
