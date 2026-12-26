@@ -63,3 +63,13 @@ SELECT (SELECT x FROM main.v) AS main, (SELECT x FROM v) AS visible
 ----
 main int64  visible int64
 1           2
+
+# With its schema, DROP takes the one that is named. The view is visible again.
+statement ok
+DROP TABLE temp.v
+
+query
+SELECT x FROM v
+----
+x int64
+1
