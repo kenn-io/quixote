@@ -21,7 +21,7 @@ namespace quixote::sql {
 struct DdlTarget {
   std::shared_ptr<detail::DatabaseCatalog> db;
   std::string schema;
-  bool temporary;
+  bool temporary = false;
 };
 
 struct StoredTable {
