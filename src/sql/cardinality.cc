@@ -647,6 +647,15 @@ Columns NeededFromInput(const BoundPlan& stage, const Columns& wanted) {
   return needed;
 }
 
+// Whether a plan gives the same column of its input at both places, or one of them with a wider type.
+bool SameColumn(const BoundPlan& plan, size_t first, size_t second) {
+  if (first == second) return true;
+  if (plan.aggregate || plan.distinct != BoundPlan::Distinct::None || plan.ExtendsRows() || !plan.order.empty() ||
+      std::max(first, second) >= plan.values.size()) return false;
+  const auto *a = UnwrapLosslessCol(plan.values[first].get()), *b = UnwrapLosslessCol(plan.values[second].get());
+  return a && b && a->column == b->column;
+}
+
 QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
                          Columns wanted, EstimateMemo& memo) {
   QueryStats stats;
@@ -720,13 +729,16 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     JoinCardEstimate inner = EstimateEquiJoinCardinality(
         left.rows, left.base_rows, right.rows, right.base_rows, keys);
     double inner_rows = inner.rows;
-    // Keys without a partner are gone from the result. Only their shared range is left for the next join.
-    const auto keep_shared = [](QueryStats& side, size_t c, const ColumnDomain& own, const ColumnDomain& other) {
-      if (c < side.domains.size()) side.domains[c] = SharedDomain(own, other);
+    // Keys without a partner are gone from the result. Only their shared range is left for the next join. A side can
+    // have a key twice, as the column and as a copy to join by.
+    const auto keep_shared = [](QueryStats& side, const BoundPlan& plan, size_t key, const ColumnDomain& own, const ColumnDomain& other) {
+      for (size_t c = 0; c < side.domains.size(); ++c)
+        if (SameColumn(plan, c, key)) side.domains[c] = SharedDomain(own, other);
     };
     for (size_t i = 0; i < keys.size(); ++i) {
-      if (j.type == JoinType::Inner || j.type == JoinType::LeftSemi) keep_shared(left, j.left_keys[i], keys[i].first, keys[i].second);
-      if (j.type == JoinType::Inner || j.type == JoinType::RightSemi) keep_shared(right, j.right_keys[i], keys[i].second, keys[i].first);
+      const auto& [on_left, on_right] = keys[i];
+      if (j.type == JoinType::Inner || j.type == JoinType::LeftSemi) keep_shared(left, *j.left.plan, j.left_keys[i], on_left, on_right);
+      if (j.type == JoinType::Inner || j.type == JoinType::RightSemi) keep_shared(right, *j.right.plan, j.right_keys[i], on_right, on_left);
     }
     if (j.filter) {
       ApplyPredicates(inner_rows, j.filter->predicates, {});
@@ -1083,18 +1095,17 @@ JoinCardEstimate EstimateEquiJoinCardinality(
     prod_l = std::min(prod_l, lb);
     prod_r = std::min(prod_r, rb);
   }
-  const double denom = std::max({1.0, prod_l, prod_r});
-  const double base_prod = SafeProduct(left_base_rows, right_base_rows);
+  // Only the rows within the ranges that both sides have can find a partner.
+  const double denom = std::max({1.0, prod_l * shared_l, prod_r * shared_r});
+  const double base_prod = SafeProduct(left_base_rows * shared_l, right_base_rows * shared_r);
   const double out_base = (left_base_rows <= 0.0 || right_base_rows <= 0.0)
                               ? 0.0
                               : ClampPositive(base_prod / denom, base_prod);
   if (left_rows <= 0.0 || right_rows <= 0.0) {
     return {0.0, out_base};
   }
-  // Only the rows within the ranges that both sides have can find a partner.
   const double row_prod = SafeProduct(RowsInPart(left_rows, lb, shared_l), RowsInPart(right_rows, rb, shared_r));
-  const double shared_denom = std::max({1.0, prod_l * shared_l, prod_r * shared_r});
-  const double out_rows = ClampPositive(row_prod / shared_denom, SafeProduct(left_rows, right_rows));
+  const double out_rows = ClampPositive(row_prod / denom, SafeProduct(left_rows, right_rows));
   return {out_rows, out_base};
 }
 

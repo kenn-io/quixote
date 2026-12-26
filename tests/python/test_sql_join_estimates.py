@@ -25,6 +25,11 @@ def session(tmp_path_factory):
         "old_sales": {"day": [-1 - i % 50 for i in range(200)], "customer": [i % 150 for i in range(200)]},
         "hundred": {"k": range(100)},
         "many": {"k": range(10000)},
+        # A tenth of the keys of each is in the next one.
+        "first": {"k": range(DAYS)},
+        "second": {"k": range(1800, 1800 + DAYS), "j": [i * 37 % DAYS for i in range(DAYS)]},
+        "third": {"j": range(1800, 1800 + DAYS), "town": [i % 40 for i in range(DAYS)]},
+        "towns": {"town": range(40)},
         "visits": {"k": [i % 100 for i in range(DAYS)], "customer": [i * 7 % 150 for i in range(DAYS)]},
     }
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as s:
@@ -55,13 +60,29 @@ def test_keys_without_a_common_range_join_to_nothing(session):
     assert pa.table(result)["n"].to_pylist() == [0]
 
 
-@pytest.mark.parametrize("key", ["hundred.k", "many.k"])
-def test_a_joined_key_has_the_range_of_both_tables(session, key):
+@pytest.mark.parametrize("shared", [
+    "SELECT DISTINCT hundred.k AS k FROM hundred JOIN many ON hundred.k = many.k",
+    "SELECT DISTINCT many.k AS k FROM hundred JOIN many ON hundred.k = many.k",
+    "SELECT DISTINCT k FROM hundred JOIN many USING (k)",
+    "SELECT DISTINCT k FROM many JOIN hundred USING (k)",
+    "SELECT DISTINCT k FROM many WHERE k IN (SELECT k FROM hundred)",
+    "SELECT DISTINCT k FROM many SEMI JOIN hundred USING (k)",
+])
+def test_a_joined_key_has_the_range_of_both_tables(session, shared):
     # After the join, both keys have the hundred values that all visits have too. So there are more visits than customers.
-    result = session.sql(f"""SELECT count(*) AS n FROM (SELECT DISTINCT {key} AS k FROM hundred JOIN many ON hundred.k = many.k) AS shared, visits, customers
+    result = session.sql(f"""SELECT count(*) AS n FROM ({shared}) AS shared, visits, customers
         WHERE shared.k = visits.k AND visits.customer = customers.customer""").collect(profile=True)
     assert pa.table(result)["n"].to_pylist() == [DAYS]
     assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [100, 100, 150]
+
+
+def test_joins_without_a_filter_are_not_taken_for_filtered_ones(session):
+    result = session.sql("""SELECT count(*) AS n FROM first, second, third, towns
+        WHERE first.k = second.k AND second.j = third.j AND third.town = towns.town""").collect(profile=True)
+    found = pa.table(result)["n"].to_pylist()
+    assert found == [18]
+    # A tenth of a tenth of the rows is left, fewer than there are towns. So these rows go into the hash table.
+    assert [op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin"][-1:] == found
 
 
 def test_low_prices_are_not_as_rare_as_their_range_is_small(session):
