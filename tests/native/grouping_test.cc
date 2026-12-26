@@ -1202,6 +1202,40 @@ void DenseCountsTakeAHashTable() {
           (Rows{{0, 131070}, {5000, 1}, {5001, 131072}, {140000, 9}, {262143, 131070}}));
   }
 }
+
+// A block of counters takes 128 KiB. A group that comes from a hash table with one row needs only its bit, and the block
+// lists a few further rows.
+void DenseCountsListTheRowsOfAHashTable() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Count()});
+  const auto add = [&](size_t limit, const std::vector<Cell>& keys, const std::vector<Cell>& values, int times) {
+    auto input_budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    BudgetResource input_resource(input_budget);
+    KernelScratch scratch(&input_resource);
+    GroupState hashed(&input_resource, plan, &input_resource);
+    const auto rows = FixtureBatch(schema, {keys, values});
+    for (int i = 0; i < times; ++i) AccumulateGroups(scratch, plan, Columns(rows), 0, keys.size(), {}, hashed);
+
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+    BudgetResource resource(budget);
+    GroupState dense(&resource, plan, &resource);
+    const auto first = FixtureBatch(schema, {{0, 65536, 131072, 262143}, {1, 1, 1, 1}});
+    auto columns = std::vector<Column>(Columns(first).begin(), Columns(first).end());
+    columns[0].validity = {};
+    CHECK(dense.AccumulateDense(columns, 0, first.num_rows(), {}, 8 << 20, 64) && dense.FitsDense(hashed));
+    dense.AddToDense(hashed);
+    CHECK(dense.AccumulateDense(columns, 0, first.num_rows(), {}, 8 << 20, 64));
+    const auto result = dense.EmitDistinct(input_budget, 0, dense.DistinctWords());
+    return SortedRows(Table::FromBatches(result.schema(), {result}));
+  };
+  // Each of the four blocks gets a group, but there is only memory for the counters of one, which the result needs.
+  CHECK(add(256 << 10, {0, 0, 0, 70000, 131072, 200000, 200000}, {1, 1, 1, 1, 1, 1, 1}, 1) ==
+        (Rows{{0, 5}, {65536, 2}, {70000, 1}, {131072, 3}, {200000, 2}, {262143, 2}}));
+  // A group without a value is no row, and its bit would count as one. A block lists 16,384 rows at most.
+  CHECK(add(1 << 20, {0, 5, 65537, 131072, 200000}, {{}, {}, {}, 1, 1}, 16384) ==
+        (Rows{{0, 2}, {5, 0}, {65536, 2}, {65537, 0}, {131072, 16386}, {200000, 16384}, {262143, 2}}));
+}
 #endif
 
 void DenseDistinctAcrossWideBatches() {
@@ -4861,6 +4895,7 @@ int main(int argc, char** argv) {
     DenseCountsNeverTakeANullKey();
     DenseCountsNeverTakeALargeCount();
     DenseCountsTakeAHashTable();
+    DenseCountsListTheRowsOfAHashTable();
     DenseDistinctAcrossWideBatches();
     LargeIntegerGroupsWithNulls();
 #endif
