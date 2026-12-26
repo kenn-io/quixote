@@ -4992,6 +4992,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     lazy->projection.filtering |= selects_rows;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
     input->scan->ProjectCodedText(*bound, lazy->projection);
+    ProjectCounts(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
     lazy->projection.require_positions = bound->emit_row_position;
