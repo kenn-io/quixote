@@ -431,6 +431,22 @@ void CheckLargeLimitOfManyBatches() {
   for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(999 - i));
 }
 
+// The sort finds its bound here, but most of the small batches still have a row before it. So it cannot give up what it
+// notes about them, and 512 batches of 8 rows or 256 of 16 are too many for the memory. The heap needs 20 KiB.
+void CheckLargeLimitOfSmallBatches() {
+  SmallLimits limits;
+  sort_step_rows.cut = 16;
+  for (const auto [batch, memory] : {std::pair{8, 56 << 10}, {16, 36 << 10}}) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, memory);
+    const auto result = NumberedRows(session, 4096, batch, [](int64_t i) { return i * 1237 % 4096; })
+        .Sort({{"k"}}).Limit(40).Collect({.max_contexts = 1});
+    const auto keys = Values(result, 0), ids = Values(result, 1);
+    CHECK(keys.size() == 40);
+    for (int64_t i = 0; i < 40; ++i) CHECK(keys[size_t(i)] == i && *ids[size_t(i)] * 1237 % 4096 == i);
+  }
+}
+
 void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
   struct VectorSource : BatchSource {
@@ -1067,6 +1083,7 @@ int main() {
     CheckLargeLimitOfRowsInOrder();
     CheckLargeLimitLeavesRoomForOutput();
     CheckLargeLimitOfManyBatches();
+    CheckLargeLimitOfSmallBatches();
     CheckNumericPartitionDiskTransitions(name);
     CheckPrepareMergeHeadroomSpill(name);
     CheckLargeTable(name);

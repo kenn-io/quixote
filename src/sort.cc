@@ -1604,12 +1604,14 @@ class SortState {
         std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
         indexed_batches_ = 0;
       }
-      if (used() < state.limit / 3) return false;
-      // The batches of a table take little themselves. But there can be so many of them that they fill half of the memory
-      // before the sort looks for a bound.
-      const auto bytes = double(batches_.size() * (64 + plan_->schema.fields.size() * sizeof(Column)));
-      const bool many = bytes / double(cut_.rows) * double(cut_times_) * double(limit) > double(state.limit) / 2;
-      if (!many && std::ranges::none_of(batches_, [&](const Batch& batch) { return TakesMemory(batch); })) return false;
+      // The batches of a table take little themselves, but there can be so many that what the sort notes about them fills
+      // the memory. It has all of them until it looks for a bound. Then up to one for each row of the limit has a row that
+      // can win, and more than twice as many until it looks again.
+      const auto note = double(64 + plan_->schema.fields.size() * sizeof(Column)), batches = double(batches_.size());
+      const auto expected = note * double(limit) * std::max(1.0, double(cut_times_) * batches / double(cut_.rows));
+      const bool many = batches * note >= double(state.limit) / 16 && expected > double(state.limit) / 4;
+      if (!many && (used() < state.limit / 3 ||
+                    std::ranges::none_of(batches_, [&](const Batch& batch) { return TakesMemory(batch); }))) return false;
     }
     StartHeap();
     return true;
