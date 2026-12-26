@@ -147,7 +147,9 @@ each statement takes effect when it finishes; a later failure does not undo it.
   `DELETE FROM name [WHERE condition]`
 - `MERGE INTO name USING source ON condition WHEN ... THEN ...`
   (see [Change and add rows with MERGE](#change-and-add-rows-with-merge))
-- `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
+- `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`. It replaces an existing file,
+  as in DuckDB, unless you add `OVERWRITE false`. An option that is unknown, repeated
+  or has a wrong value is an error before the file changes.
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`

@@ -295,6 +295,27 @@ def test_pathlike_and_list(session, tmp_path):
     assert result.column("id").to_pylist() == [1, 2, 3]
 
 
+@requires_vortex
+def test_folder_and_pattern(session, tmp_path):
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    for name, ids in (("b", [3, 4]), ("a", [1, 2]), ("c", [5])):
+        session.from_arrow(pa.table({"id": pa.array(ids, pa.int64()), "x": ids})).sink_vortex(folder / f"{name}.vortex")
+
+    def ids(path, **options):
+        return pa.table(session.scan_vortex(path, **options).collect()).column("id").to_pylist()
+
+    # The same files as read_vortex and register find, in the same order.
+    for path, expected in ((folder, [1, 2, 3, 4, 5]), (folder / "[ab].vortex", [1, 2, 3, 4]), (str(folder / "*.vortex"), [1, 2, 3, 4, 5])):
+        assert ids(path) == ids(path, columns=["id"]) == expected
+        assert pa.table(session.sql(f"SELECT id FROM read_vortex('{path}')").collect()).column("id").to_pylist() == expected
+    assert ids([folder / "c.vortex", folder / "[ab]*"]) == [5, 1, 2, 3, 4]
+    with pytest.raises(OSError, match="no files matched Vortex pattern"):
+        session.scan_vortex(folder / "x*.vortex")
+    with pytest.raises(ValueError, match="contains no .vortex files"):
+        session.scan_vortex(tmp_path)
+
+
 @pytest.mark.skipif(bool(os.environ.get("QUIXOTE_TEST_VORTEX")), reason="checks a build without Vortex")
 def test_not_built_message(session, tmp_path):
     with pytest.raises(NotImplementedError, match="built without Vortex support"):

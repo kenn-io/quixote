@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "sql/ast.h"
+#include "cast_text.h"
 #include "stack_guard.h"
 #include "sql/catalog.h"
 #include "sql/interval.h"
@@ -708,34 +709,44 @@ class Parser {
     if (Peek().kind != TokKind::String) Fail(Peek().pos, "expected destination path string in COPY TO");
     c.path = Advance().text;
     if (MatchSym("(")) {
-      if (!AtSym(")")) {
-        do {
-          const auto opt = detail::FoldAscii(ParseIdent());
-          if (opt == "compression_level") {
-            const auto& t = Peek();
-            const auto* end = t.text.data() + t.text.size();
-            int level = 0;
-            if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
-              Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
-            c.compression_level = level;
-            Advance();
-            continue;
-          }
-          std::string val;
-          if (Peek().kind == TokKind::String || Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) {
-            val = detail::FoldAscii(Advance().text);
-          } else {
-            Fail(Peek().pos, "expected option value in COPY");
-          }
-          if (opt == "format") c.format = val;
-          else if (opt == "compression") c.compression = val;
-          else if (opt == "overwrite") c.overwrite = (val == "true" || val == "1");
-          else Fail(Peek().pos, "unsupported COPY option: " + opt, ErrorCode::NotImplemented);
-        } while (MatchSym(","));
-      }
+      if (!AtSym(")")) ParseCopyOptions(c);
       ExpectSym(")");
     }
     return c;
+  }
+
+  // What stands in the parentheses after the path. Anything that is wrong is an error here, before the query runs and before
+  // a file is opened: an option taken for another one could replace a file that should stay.
+  void ParseCopyOptions(CopyAst& c) {
+    std::vector<std::string> given;
+    do {
+      const Position p = Peek().pos;
+      const auto opt = detail::FoldAscii(ParseIdent());
+      if (opt != "format" && opt != "compression" && opt != "compression_level" && opt != "overwrite")
+        Fail(p, "unsupported COPY option: " + opt, ErrorCode::NotImplemented);
+      if (std::ranges::find(given, opt) != given.end()) Fail(p, "COPY has the option " + opt + " twice");
+      given.push_back(opt);
+      if (opt == "overwrite" && (AtSym(",") || AtSym(")"))) {
+        c.overwrite = true;
+        continue;
+      }
+      const auto& t = Peek();
+      if (opt == "compression_level") {
+        const auto* end = t.text.data() + t.text.size();
+        int level = 0;
+        if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
+          Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
+        c.compression_level = level;
+      } else if (opt == "overwrite") {
+        const bool word = t.kind == TokKind::String || t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent || t.kind == TokKind::Number;
+        if (!word || !detail::ParseSqlBoolean(t.text, c.overwrite)) Fail(t.pos, "OVERWRITE is true or false, not " + Describe(t));
+      } else {
+        if ((t.kind != TokKind::String && t.kind != TokKind::Ident && t.kind != TokKind::QuotedIdent) || t.text.empty())
+          Fail(t.pos, "expected a name for " + std::string(opt == "format" ? "FORMAT" : "COMPRESSION") + ", got " + Describe(t));
+        (opt == "format" ? c.format : c.compression) = detail::FoldAscii(t.text);
+      }
+      Advance();
+    } while (MatchSym(","));
   }
 
   ShowTablesAst ParseShow() {

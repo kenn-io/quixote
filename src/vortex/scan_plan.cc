@@ -919,23 +919,41 @@ std::shared_ptr<ScanPlan> MakeVortexScan(std::vector<std::string> paths, std::op
 }  // namespace quixote::detail::vortex
 
 namespace quixote {
+namespace {
+Query ScanExpandedVortex(const Session& session, const std::vector<std::string>& expanded,
+                         std::optional<std::vector<std::string>> columns = std::nullopt) {
+  (void)detail::RuntimeAccess::Bind(session);
+  auto scan = detail::vortex::MakeVortexScan(expanded, std::move(columns));
+  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+}
+
+// The files that the paths stand for, in the order of the paths.
+std::vector<std::string> ExpandVortexPaths(const std::vector<std::string>& paths) {
+  std::vector<std::string> expanded;
+  expanded.reserve(paths.size());
+  for (const auto& path : paths) {
+    auto files = detail::CatalogAccess::ExpandFilePath(path, "vortex");
+    expanded.insert(expanded.end(), files.begin(), files.end());
+  }
+  return expanded;
+}
+}  // namespace
+
 Query ScanVortex(const Session& session, const std::string& path, std::optional<std::vector<std::string>> columns) {
-  return ScanVortex(session, std::vector<std::string>{path}, std::move(columns));
+  return ScanExpandedVortex(session, detail::CatalogAccess::ExpandFilePath(path, "vortex"), std::move(columns));
 }
 
 Query ScanVortex(const Session& session, const std::vector<std::string>& paths,
                  std::optional<std::vector<std::string>> columns) {
-  (void)detail::RuntimeAccess::Bind(session);
-  auto scan = detail::vortex::MakeVortexScan(paths, std::move(columns));
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  return ScanExpandedVortex(session, ExpandVortexPaths(paths), std::move(columns));
 }
 
 void EnableVortexSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
   hooks.scan = [](const Session& s, const std::vector<std::string>& paths,
-                  const std::shared_ptr<const detail::OpenedFiles>&) { return ScanVortex(s, paths); };
+                  const std::shared_ptr<const detail::OpenedFiles>&) { return ScanExpandedVortex(s, paths); };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanVortex(s, paths).schema();
+    return ScanExpandedVortex(s, paths).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
                    std::optional<int> compression_level, bool overwrite, ExecutionOptions options,
@@ -951,7 +969,7 @@ namespace {
 void RegisterExpandedVortex(Session& session, std::string name, std::vector<std::string> expanded) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterVortex requires at least one path");
   EnableVortexSql(session);
-  auto schema = ScanVortex(session, expanded).schema();
+  auto schema = ScanExpandedVortex(session, expanded).schema();
   detail::CatalogAccess::RegisterFileEntry(session, "vortex", std::move(name), std::move(expanded), std::move(schema),
                                            false);
 }
