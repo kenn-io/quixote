@@ -23,7 +23,7 @@ Query Bars(Session& session, const std::vector<V>& columns, int64_t batch, Schem
   std::vector<Batch> batches;
   for (size_t begin = 0; begin < columns[0].size(); begin += batch) {
     std::vector<V> part;
-    for (const auto& column : columns) part.emplace_back(column.begin() + begin, column.begin() + std::min(column.size(), begin + batch));
+    for (const auto& column : columns) part.emplace_back(column.begin() + begin, column.begin() + std::min<size_t>(column.size(), begin + batch));
     batches.push_back(FixtureBatch(schema, part, 3, true));
   }
   return session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, std::move(batches))));
@@ -131,8 +131,16 @@ void EveryTypeOfTime() {
   // A million years, which are more microseconds than an Int64 holds.
   CHECK(times(Type::Date32, {-200'000'000, 200'000'000}, {200'000'000, "day"}, {1, "day"}).second == (V{5, kNull, 6}));
   CHECK(times(Type::Date32, {-200'000'000, 200'000'000}, {200'000'000, "day"}, {200'000'000, "day"}).second == (V{5, 5, 6}));
-  const int64_t era = INT64_C(20'000'000'000'000);  // in seconds
-  CHECK(times(Type::Timestamp(TimeUnit::Second), {-era, era}, {era, "second"}, {1, "minute"}).second == (V{5, kNull, 6}));
+  // From the first time that a column holds to the last one.
+  for (const auto& [unit, name] : {std::pair(TimeUnit::Second, "second"), std::pair(TimeUnit::Milli, "millisecond"),
+                                   std::pair(TimeUnit::Micro, "microsecond")}) {
+    const Type type = Type::Timestamp(unit);
+    CHECK(times(type, {INT64_MIN, INT64_MAX}, {third, name}, {1, "minute"}) ==
+          std::pair(V{INT64_MIN, INT64_MIN + third, INT64_MIN + third + third, INT64_MAX}, V{5, kNull, kNull, 6}));
+    CHECK(times(type, {INT64_MIN, INT64_MAX}, {third, name}, {third, name}).second == (V{5, 5, kNull, 6}));
+  }
+  const int64_t far = INT64_C(9'000'000'000'000'000'000);  // nanoseconds, which intervals have in microseconds
+  CHECK(times(Type::Timestamp(TimeUnit::Nano), {-far, far}, {far / 3 * 2 / 1000, "microsecond"}, {1, "minute"}).second == (V{5, kNull, kNull, 6}));
   CHECK(times(Type::UInt64, {INT64_MAX - 1, INT64_MIN + 1}, 1).first == (V{INT64_MAX - 1, INT64_MAX, INT64_MIN, INT64_MIN + 1}));
 }
 

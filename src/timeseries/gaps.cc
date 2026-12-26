@@ -53,18 +53,19 @@ Expr IsWithin(const Expr& time, const Expr& since, const FrameBound& within, con
   const auto edge = BindFrame(both, {&type, 1})->end;
   if (edge.months) throw EngineError(ErrorCode::Invalid, "the longest time to carry a value must have a fixed length, not months");
   if (edge.distance < 0) throw EngineError(ErrorCode::Invalid, "the longest time to carry a value cannot be negative");
-  if (type.integer_bits()) {
-    const auto wide = Type::Decimal128(38, 0);  // Two integers can lie further apart than an integer holds.
-    const auto most = LitUInt64(static_cast<uint64_t>(std::min(edge.distance, Int128{UINT64_MAX})));
-    return time.Cast(wide).Subtract(since.Cast(wide)).LessEqual(most.Cast(wide));
-  }
-  // The distance in the unit of the type, because another one can overflow. Only nanoseconds need microseconds. An
+  // As numbers in the unit of the type, because another one can overflow. Only nanoseconds count in microseconds: an
   // interval is a whole number of them, and so is the distance of two times on one grid.
-  const bool nanos = !type.is_date() && type.unit() == TimeUnit::Nano;
-  const char* unit = type == Type::Date32 ? "day" : type.is_date() || type.unit() == TimeUnit::Milli ? "millisecond"
-                   : type.unit() == TimeUnit::Second ? "second" : "microsecond";
-  const auto most = std::min(nanos ? edge.distance / 1000 : edge.distance, Int128{INT64_MAX});
-  return time.DateDiff(unit, since).LessEqual(Lit(static_cast<int64_t>(most)));
+  const bool nanos = !type.integer_bits() && !type.is_date() && type.unit() == TimeUnit::Nano;
+  const auto number = [&](const Expr& value) {
+    if (type.integer_bits()) return value;
+    if (type == Type::Date32) return value.DateDiff("day", Lit(std::chrono::sys_days{}));
+    if (type.is_date()) return value.DateDiff("millisecond", Lit(std::chrono::sys_days{}));
+    return value.DateDiff(type.unit() == TimeUnit::Second ? "second" : type.unit() == TimeUnit::Milli ? "millisecond" : "microsecond",
+                          LitTicks(0, type));
+  };
+  const auto wide = Type::Decimal128(38, 0);  // Two numbers of 64 bits can lie further apart than one holds.
+  const auto most = LitUInt64(static_cast<uint64_t>(std::min(nanos ? edge.distance / 1000 : edge.distance, Int128{UINT64_MAX})));
+  return number(time).Cast(wide).Subtract(number(since).Cast(wide)).LessEqual(most.Cast(wide));
 }
 
 [[noreturn]] void ThrowGap(const Gap& gap, const Schema& schema, std::span<const Column> columns, uint64_t row,
