@@ -108,6 +108,7 @@ grouping_test = [
 ]
 distinct_group_test = ["distinct_group"]
 coded_text_test = ["coded_text"]
+early_partition_test = ["early_partition"]
 grouped_runs_test = ["grouped_runs"]
 small_keys_test = ["small_keys"]
 group_index_test = ["group_index"]

@@ -590,6 +590,10 @@ struct GroupContext {
   uint32_t settled = 0;
   uint32_t batches = 0;
   uint64_t input_rows = 0;
+  // For the GroupCensus: the groups that it has, and the rows that this context
+  // has read since, before any filter.
+  size_t counted = 0;
+  uint64_t read_rows = 0;
   // Whether the state held its groups as a bitmap after this context's last
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
@@ -604,6 +608,8 @@ struct GroupContext {
     key_storage.reset();
     batches = 0;
     input_rows = 0;
+    counted = 0;
+    read_rows = 0;
     bitmap = false;
   }
 };
