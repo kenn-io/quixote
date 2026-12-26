@@ -190,6 +190,7 @@ enum class Op {
   Split,
   Series,  // the list of the values between two ends, see ExprAccess::Series
   ListConcat,  // the elements of both lists; `value` is 1 if a NULL is as good as no elements
+  MapPack,  // of a list of keys and a list of values
   StructField,
   ListLength,
   ListElement,
@@ -352,6 +353,9 @@ struct ExprAccess {
   // The elements of the first list and then those of the second. If one is NULL, so is the result, or else a NULL list
   // has no elements.
   static Expr ListConcat(Expr first, Expr second, bool skips_nulls);
+  // A map of the keys in one list and the values in the other. It is NULL if a list is. A key that is NULL or there twice
+  // fails, as do lists of different lengths.
+  static Expr MapPack(Expr keys, Expr values) { return Make({.op = Op::MapPack, .left = keys.node_, .right = values.node_}); }
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);

@@ -146,8 +146,9 @@ each statement takes effect when it finishes; a later failure does not undo it.
 
 `INSERT`, `UPDATE` and `MERGE` convert each value to its column's type as `CAST` would,
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
-`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
-reports how many rows it added, changed or removed.
+`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Through
+[ADBC](adbc.md) and in C++ (`rows_affected`), each statement reports how many rows
+it added, changed or removed. In Python, `execute()` returns `None` for it.
 
 `EXPLAIN` shows a part of the plan at each place that reads it. A join or set
 operation that would appear more than eight times gets a number, as in
@@ -192,6 +193,10 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
   `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
   `list_concat(l || NULL)` is NULL and not an empty list.
+- `MAP {'a': 1, k: 2}` is a map. Unlike the names in a struct, its keys are expressions, so `k` is a column
+  here. `MAP(keys, values)` makes one of two lists. A key that is NULL or there twice is an error, also
+  `1` beside `1.0`. The entries keep their order, and two maps are equal only if it is the same.
+- `m[k]` is the value of a key, or NULL. `map_keys(m)`, `map_values(m)` and `cardinality(m)` read the whole map.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -375,9 +380,9 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   release as a `VARCHAR`, the same string as Python's `quixote.__version__`.
 - `TRY_CAST(x AS type)` supports the same source/target pairs as `CAST` and
   returns `NULL` wherever Quixote's `CAST` raises a conversion, overflow, or
-  parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
-  looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
-  `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+  parse error, while keeping errors from `x` itself. Text that DuckDB's looser
+  parsers accept and Quixote's `CAST` rejects, such as `'0x10'` or `'1_000'` for
+  an integer, returns `NULL` under `TRY_CAST`.
 - A whole number that needs more than 64 bits is an exact `DECIMAL` with up to 38
   digits. Beside a `UBIGINT` column it is a `UBIGINT` if it fits.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
@@ -540,8 +545,9 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
-- `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases
-  (whereas DuckDB implicitly casts integers and picks the last duplicate alias).
+- `QUALIFY` takes a boolean or a number, which is true unless it is zero, as
+  `WHERE` does. It rejects ambiguous `SELECT` aliases, where DuckDB picks the last
+  of them.
 - Named `WINDOW` definitions follow DuckDB's left-to-right resolution and
   non-override extension rules, and are also visible in `ORDER BY` of the same
   `SELECT` as in PostgreSQL.
@@ -625,8 +631,8 @@ specification under `QUALIFY`.
   not supported inside correlated subqueries.
 
 Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
-`GROUPING(...)` inside `IN (SELECT ...)`; and subqueries in grouping-set keys.
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
+subqueries in grouping-set keys.
 
 ### Subqueries
 

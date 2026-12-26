@@ -412,18 +412,28 @@ void GroupState::AddToDense(const GroupState& hashed) {
   const bool blocks = dense_counts_.size() > 1;
   for (size_t id = 0; id < hashed.keys_.size(); ++id) {
     const auto offset = uint64_t(hashed.keys_[id]) - uint64_t(distinct_base_);
-    if (aggregate_count_) {
-      const auto index = blocks ? offset / kBlockKeys : 0;
-      // Before the bit is set, which would count as the first contribution.
-      if (blocks && dense_counts_[index].size() != kBlockKeys) ExpandBlock(index);
-      auto& low = dense_counts_[index][blocks ? offset % kBlockKeys : offset];
-      const uint64_t count = low + hashed.accumulators_[id].count;
-      low = static_cast<uint16_t>(count);
-      if (count >> 16) count_carries_[offset] += count >> 16 << 16;
-    }
     auto& word = distinct_bits_[offset / 64];
     const auto bit = uint64_t{1} << (offset % 64);
-    distinct_count_ += !(word & bit);
+    const bool present = word & bit;
+    if (aggregate_count_) {
+      const uint64_t rows = hashed.accumulators_[id].count;
+      const auto index = blocks ? offset / kBlockKeys : 0;
+      auto& block = dense_counts_[index];
+      // As in AccumulateDense, the bit counts as the first row of a new group, and the block lists the others. Counters
+      // for the whole block would take 128 KiB for one group. Only a new group without a row and a full list need them.
+      if (blocks && block.size() != kBlockKeys && (rows || present) &&
+          rows - !present <= kBlockKeys / 4 - block.size()) {
+        block.insert(block.end(), rows - !present, static_cast<uint16_t>(offset));
+      } else {
+        // Before the bit is set, which would count as a row.
+        if (blocks && block.size() != kBlockKeys) ExpandBlock(index);
+        auto& low = block[blocks ? offset % kBlockKeys : offset];
+        const uint64_t count = low + rows;
+        low = static_cast<uint16_t>(count);
+        if (count >> 16) count_carries_[offset] += count >> 16 << 16;
+      }
+    }
+    distinct_count_ += !present;
     word |= bit;
   }
 }

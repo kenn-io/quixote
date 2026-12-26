@@ -1,0 +1,52 @@
+"""Queries over Parquet files with little memory: with many threads they need about as much as with one."""
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+GROUP, GROUPS = 8_192, 16
+ROWS = GROUP * GROUPS
+
+
+@pytest.fixture(scope="module")
+def files(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("readers")
+    data = pa.table({"i": pa.array(range(ROWS), pa.int64()), "k": pa.array([i * 7919 % 1000 for i in range(ROWS)], pa.int64()),
+                     "s": [f"text {i * 13 % 5000}" for i in range(ROWS)], "l": [[i, i + 1] for i in range(ROWS)]})
+    pq.write_table(data, directory / "t.parquet", row_group_size=GROUP)
+    pq.write_table(data.select(["i", "k"]), directory / "one.parquet")  # one row group for all threads
+    return directory, data
+
+
+# About twice what a single thread needs. All 16 of them at once would need several times as much.
+@pytest.mark.parametrize("query, limit", [
+    ("SELECT i, k, s, l FROM t", 1_300), ("SELECT i, k FROM t WHERE k < 10", 600), ("SELECT i, s FROM t WHERE s LIKE '%99%'", 600),
+    ("SELECT sum(i) AS a, sum(k) AS b FROM t", 600), ("SELECT k, count(*) AS n, max(i) AS m FROM t GROUP BY k ORDER BY k", 900),
+    ("SELECT i, s FROM t ORDER BY k, i LIMIT 20", 1_800), ("SELECT i FROM t LIMIT 20000", 600), ("SELECT i, k FROM one", 3_500),
+])
+def test_threads_share_a_small_limit(files, query, limit):
+    directory, data = files
+    want = None
+    for threads in (1, 3, 16):
+        with make_runtime(cpu_threads=threads, io_threads=2) as runtime, qe.Session(runtime) as session:
+            for name in ("t", "one"):
+                session.register(name, session.scan_parquet(directory / f"{name}.parquet"))
+            want = want or pa.table(session.sql(query).collect())
+            for kib in (limit, 2 * limit, 5 * limit):
+                rows = pa.table(session.sql(query).stream(memory_limit=kib << 10))
+                assert rows.equals(want), (threads, kib)
+
+
+@pytest.mark.parametrize("threads", [1, 32])
+def test_a_larger_limit_never_makes_a_join_fail(files, tmp_path, threads):
+    """It goes to disk at the smaller ones and stays in memory at the larger ones. Between these, the readers of the probe side need room too."""
+    directory, data = files
+    with make_runtime(cpu_threads=threads, io_threads=2, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        session.register("t", session.scan_parquet(directory / "t.parquet"))
+        session.register("b", pa.table({"k": pa.array(range(40_000), pa.int64()), "v": pa.array(range(40_000), pa.int64())}))
+        query = "SELECT count(*) AS n, sum(b.v) AS s, sum(t.k) AS k FROM t LEFT JOIN b ON t.i = b.k"
+        want = pa.table(session.sql(query).collect())
+        for kib in range(2_500, 9_000, 500):
+            assert pa.table(session.sql(query).collect(memory_limit=kib << 10)).equals(want), kib

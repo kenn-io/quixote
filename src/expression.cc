@@ -1180,6 +1180,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     return {result, {std::string(node.value ? "generate_series(" : "range(") + left.field.name + ", " + stop.field.name + ", " + step.field.name + ")",
                      result->type, result->nullable}};
   }();
+  if (node.op == Op::MapPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto values = Bind(*node.right, input, false, extract);
+    if (!left.field.type.is_list() || !values.field.type.is_list()) throw EngineError(ErrorCode::Type, "a map requires a list of keys and a list of values");
+    result->left = left.expr;
+    result->right = values.expr;
+    result->type = Type::Map(left.field.type.value_field().type, values.field.type.value_field().type);
+    result->nullable = left.field.nullable || values.field.nullable;
+    return {result, {"map(" + left.field.name + ", " + values.field.name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
     result->type = left.field.type;
@@ -2653,7 +2662,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::MapPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });

@@ -157,8 +157,10 @@ class RadixGroupState {
   // Where a context looks for the staged row of a key. They fill half of the
   // first-level cache.
   static constexpr size_t kRecentSlots = 4096;
-  static constexpr size_t kDrainThresholdRows = 4096;
-  static constexpr size_t kMaxQueuedRows = 65536;
+  // What a partition collects before a context groups it in one pass: at least so many rows, and then so many bytes if
+  // the memory allows it. See EnoughForAPass.
+  static constexpr size_t kFewestPassRows = 4096, kPassBytes = 768 << 10;
+  static constexpr size_t kMaxQueuedRows = 131072;
   // Each worker keeps a chunk per partition. Oversized rows travel alone.
   static constexpr size_t kChunkTextBytes = 32 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
@@ -184,7 +186,7 @@ class RadixGroupState {
   // `targets_resource` allocates the vector that targets() returns, and only
   // that: the pipeline swaps it with its own vector of groups, which standard
   // containers allow only between equal resources. The tables in it, and all
-  // else, use `table_resource`.
+  // else, use `table_resource`. A new group takes at most about `group_bytes`.
   RadixGroupState(std::pmr::memory_resource* table_resource,
                   std::pmr::memory_resource* targets_resource,
                   std::shared_ptr<QueryBudget> budget,
@@ -192,7 +194,8 @@ class RadixGroupState {
                   size_t contexts,
                   size_t partitions,
                   size_t chunk_rows,
-                  size_t max_queued_bytes);
+                  size_t max_queued_bytes,
+                  size_t group_bytes = 128);
   ~RadixGroupState() = default;
 
   RadixGroupState(const RadixGroupState&) = delete;
@@ -386,6 +389,7 @@ class RadixGroupState {
     std::pmr::vector<Batch> partial_batches;
     std::pmr::vector<StagedChunk> free_chunks;
     std::atomic<size_t> queued_rows{0};
+    size_t waiting_bytes = 0;  // DataBytes of the queue while input arrives. Guarded by mu.
     // The rows queued since the last pass over this partition began, without
     // those that were deferred. Guarded by mu.
     size_t arrived_rows = 0;
@@ -415,6 +419,9 @@ class RadixGroupState {
   };
 
   uint64_t FreeBytes() const;
+  bool EnoughForAPass(size_t rows, size_t bytes) const;
+  // The rows of a chunk with their text, without the room that is left in it.
+  size_t DataBytes(const StagedChunk& chunk) const { return chunk.count * layout_.row_stride + chunk.text.size(); }
   void FlushChunkToPartition(WorkerState& w, size_t p);
   // Adds the tile row `src` to row `place` of a chunk if that has the same key
   // and the same columns are null.
@@ -456,6 +463,8 @@ class RadixGroupState {
   size_t chunk_rows_;
   size_t max_queued_bytes_;
   size_t max_queued_rows_;
+  size_t group_bytes_;
+  size_t pass_bytes_;
   size_t max_recycled_chunks_;
   std::atomic<size_t> queued_bytes_{0};  // of the staged rows in the queues
   std::atomic<size_t> partial_bytes_{0};
