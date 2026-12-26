@@ -156,6 +156,8 @@ class ColumnReader {
   // Set before Prepare if the output can have the numbers of dictionary entries: see Dictionary in utf8.h. The
   // reader is asked for the rows of a part of the row group, `part_rows` in all.
   void AllowCoded(int64_t part_rows) { coded_rows_ = part_rows; }
+  // Whether the output has numbers if it takes `rows` of the next `count` ones.
+  bool PaysCoded(uint32_t count, size_t rows) const;
   // As Read, ReadSelected or GatherStrings for the numbers. Returns nothing, and has read nothing, if the page has
   // no dictionary or too few of the rows share an entry: then the text of each row is the shorter way.
   std::optional<Column> ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
@@ -220,7 +222,6 @@ class ColumnReader {
   bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;
   Buffer dictionary_lengths_;  // One int32 per dictionary entry.
   int64_t filter_rows_ = 0;
-  bool PaysCoded(uint32_t count, size_t rows) const;
   Column Coded(MutableBuffer numbers, MutableBuffer validity);
   int64_t coded_rows_ = 0;
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
