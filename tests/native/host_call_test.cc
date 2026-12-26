@@ -396,6 +396,42 @@ void ASourceIsAskedOnlySoFarAhead() {
   CHECK(calls <= 2);
 }
 
+// Where the order leaves two rows equal, `first` and `last` go by their places in the source. So the batches keep them,
+// although one thread asks for many at once, some are empty, and several contexts take them.
+void TiesGoByThePlaceInTheSource() {
+  const Schema schema{{{"x", Type::Int64, false, {}}, {"t", Type::Int64, false, {}}}, {}};
+  struct Numbered final : BatchSource {
+    explicit Numbered(const Schema& s) : names(s) {}
+    const Schema& schema() const override { return names; }
+    std::optional<Batch> Next() override {
+      if (batch == 400) return {};
+      Cells x, t;
+      // Every third batch is empty, and each value of `t` is that of many batches.
+      if (batch % 3 != 1)
+        for (int i = 0; i < 1 + batch % 4; ++i) x.emplace_back(rows++), t.emplace_back(int64_t{batch / 100});
+      ++batch;
+      return FixtureBatch(names, {x, t});
+    }
+    void RequestCancel() noexcept override {}
+    const Schema names;
+    int batch = 0;
+    int64_t rows = 0;
+  };
+  auto runtime = Observed::Make({4, 1, 64 * MiB});
+  for (const bool all : {false, true}) {
+    const Quick quick(all);
+    for (int round = 0; round < 10; ++round) {
+      Session session(runtime, 32 * MiB);
+      const auto source = std::make_shared<Numbered>(schema);
+      session.RegisterQuery("s", session.FromSource(schema, [&](const ScanRequest&) { return source; }));
+      const auto result = session.Sql("SELECT first(x ORDER BY t) AS a, last(x ORDER BY t) AS b, last(x ORDER BY t DESC) AS c FROM s").Collect();
+      int64_t end_of_first = 0;  // The last row of the batches with the least `t`.
+      for (int batch = 0; batch < 100; ++batch) end_of_first += batch % 3 != 1 ? 1 + batch % 4 : 0;
+      CHECK(Values(result, 0) == Cells{0} && Values(result, 1) == Cells{source->rows - 1} && Values(result, 2) == Cells{end_of_first - 1});
+    }
+  }
+}
+
 // The reader stops, and then the source has nothing but empty batches. It is not asked for them for ever. Whether its thread
 // is on its way at that moment depends on where they begin.
 void EmptyBatchesCountToo() {
@@ -995,6 +1031,7 @@ int main(int count, char** names) {
       {"rows first", RowsDoNotWaitForTheNextCall},
       {"ahead", ASourceIsAskedOnlySoFarAhead},
       {"limit", ALimitAsksForNoMoreRows},
+      {"ties", TiesGoByThePlaceInTheSource},
       {"empty", EmptyBatchesCountToo},
       {"large", LargeArraysDoNotPileUp},
       {"no memory", ABatchNeedsNoMemoryToWait},

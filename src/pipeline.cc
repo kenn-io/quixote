@@ -2228,7 +2228,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         received_.splice(received_.end(), next);
         // Never further ahead than the query has got, which may want only the first rows.
         more = quick && ReadsAhead() && !eof_ && !query.IsTerminal() && !output_->stopped &&
-               received_rows_ < std::min(limits.source_rows.load(), taken_rows_) && received_bytes_ < budget_->state()->limit / 16;
+               received_rows_ < std::min(limits.source_rows.load(), used_rows_) && received_bytes_ < budget_->state()->limit / 16;
       }
       reading_ = more;
       if (std::exchange(came_in_vain_, false)) wake = true;
@@ -2276,7 +2276,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           current_.swap(received_.front().batch);
           const auto rows = std::max<uint64_t>(current_->num_rows(), 1);
           received_rows_ -= rows;
-          taken_rows_ += rows;
+          used_rows_ += rows;
           received_bytes_ -= received_.front().bytes;
           received_.pop_front();
         } else if (source_ended_) {
@@ -4624,7 +4624,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::list<Received> received_;  // Of the source, for the next steps.
   std::exception_ptr source_error_;  // Comes after them.
   std::vector<const void*> last_buffers_;  // Of the last batch, only to compare.
-  uint64_t received_rows_ = 0, received_bytes_ = 0, taken_rows_ = 0;
+  // An empty batch counts as a row here, so these say nothing about places in the source.
+  uint64_t received_rows_ = 0, received_bytes_ = 0, used_rows_ = 0;
   std::size_t table_index_ = 0, active_ = 0;
   std::atomic<std::size_t> finished_inputs_{0};
   uint64_t next_ordinal_ = 0;
