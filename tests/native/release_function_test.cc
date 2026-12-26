@@ -205,6 +205,11 @@ void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::strin
       [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) received.wait(); })));
   session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>(size)));
   auto stream = Statement(session, statement).Stream({.max_contexts = 4});
+  // Also if the query fails and there is no result. Then the error ends the test, and not its time limit.
+  struct Received {
+    std::latch& latch;
+    ~Received() { if (!latch.try_wait()) latch.count_down(); }
+  } done{received};
   CHECK(stream.Next()->num_rows() == 1);
   received.count_down();
   CHECK(!stream.Next());
@@ -247,7 +252,7 @@ int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   for (const auto& statement : kStatements) {
     if (!only.empty() && only != statement) continue;
-    if (argc > 2) std::cerr << statement << "\n";
+    std::cerr << statement << "\n";
     Waits(runtime, statement, "t");
     if (ReadsU(statement)) Waits(runtime, statement, "u");
   }
@@ -259,7 +264,7 @@ int main(int argc, char** argv) {
     if (!only.empty() && only != statement) continue;
     // A call has to keep its rows until it is over.
     if (statement.find("acme_same") != std::string::npos) continue;
-    if (argc > 2) std::cerr << "one thread: " << statement << "\n";
+    std::cerr << "one thread: " << statement << "\n";
     Waits(narrow, statement, "t");
     if (ReadsU(statement)) Waits(narrow, statement, "u");
   }
@@ -277,7 +282,7 @@ int main(int argc, char** argv) {
     for (const auto& on : {runtime, spilling}) for (const bool texts : {false, true}) for (const uint64_t limit : {1 << 20, 32 << 20}) {
       if (statement == "ASOF" && limit < (32 << 20)) continue;  // It keeps all rows in memory.
       const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
-      if (argc > 2) std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
+      std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
       for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
       WaitsForTheResult(on, statement, limit, size);
     }
@@ -287,12 +292,20 @@ int main(int argc, char** argv) {
   for (const auto* statements : {&kStatements, &kShortStatements, &kJoins})
     for (const auto& statement : *statements) {
       if (!only.empty() && only != statement) continue;
-      if (argc > 2) std::cerr << "with too little memory: " << statement << "\n";
+      std::cerr << "with too little memory: " << statement << "\n";
       const bool texts = statements == &kJoins;
       for (uint64_t limit = 12 << 10; limit < (1 << 20); limit += limit / 4)
         waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
     }
-  if (argc > 2) std::cerr << waited << " waited\n";
+  // The readers of a shared part leave the source to a thread of its own. When that one fails, it holds a batch. This
+  // takes a limit at which nothing has failed before, and there are only a few hundred of them.
+  for (const auto& statement : kStatements) {
+    if (!statement.starts_with("WITH") || (!only.empty() && only != statement)) continue;
+    std::cerr << "with a source for several readers: " << statement << "\n";
+    for (uint64_t limit = 5'000; limit < 16'000; limit += 100)
+      Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .only_keys = true});
+  }
+  std::cerr << waited << " waited\n";
   CHECK(!only.empty() || waited > 0);
   for (const auto& on : {runtime, spilling}) {
     const auto stats = on->stats();
