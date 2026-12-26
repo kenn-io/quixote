@@ -374,14 +374,13 @@ struct RuntimeState : MemoryObserver {
     std::exception_ptr error;
     // Memory of the application that the step has let go of.
     std::vector<std::shared_ptr<void>> released;
-    // Only this memory interrupts the turns of the context.
-    bool goes_on = false;
+    bool lost = false;  // Another worker has the context now. See ReleaseBetweenTurns().
     uint64_t cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
     NextCpuTask Finish(bool can_handoff) noexcept {
       if (query->profiler) {
         query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
       }
-      return query->runtime_->Complete(query, context, cpu_task, wake_generation, result, error, can_handoff, released, goes_on);
+      return query->runtime_->Complete(query, context, cpu_task, wake_generation, result, error, can_handoff, released, lost);
     }
   };
 
@@ -391,8 +390,8 @@ struct RuntimeState : MemoryObserver {
   [[gnu::noinline]] void Release(std::unique_lock<std::mutex>& lock, std::vector<std::shared_ptr<void>>& released,
                                  bool cpu_task) noexcept {
     cpu_away += cpu_task;
-    // Nearly always this takes no time, and this thread takes the context back. If not, a worker that does something
-    // else takes it after that. Only if there is none, or if sources are to be cancelled, others start now.
+    // Nearly always this takes no time. If not, a worker that does something else looks for contexts after that. Only if
+    // there is none, or if sources are to be cancelled, others start now.
     if (cpu_inflight > cpu_away && !stopping_queries) lock.unlock();
     else Pump(lock, nullptr);
     {
@@ -403,18 +402,57 @@ struct RuntimeState : MemoryObserver {
     cpu_away -= cpu_task;
   }
 
+  // A context whose worker releases memory between two turns.
+  struct KeptContext {
+    QueryState* query;
+    std::size_t index;
+    bool free = false;  // Others may take it.
+    KeptContext* next = nullptr;
+  };
+  // The worker goes on with the context after that, and nobody sees that it is ready, unless no other worker does anything
+  // any more. Returns whether it still has the context.
+  [[gnu::noinline]] bool ReleaseBetweenTurns(QueryState& query, std::size_t index,
+                                             std::vector<std::shared_ptr<void>>& released) noexcept {
+    KeptContext kept{&query, index};
+    std::unique_lock lock(mutex);
+    kept.next = std::exchange(kept_contexts, &kept);
+    Release(lock, released, true);
+    auto** link = &kept_contexts;
+    while (*link && *link != &kept) link = &(*link)->next;
+    if (*link) *link = kept.next;
+    if (!kept.free) return true;
+    auto& context = (*query.contexts_)[index];
+    if (query.phase_ != QueryState::Phase::Active || !CpuReady(context)) return false;
+    TakeLocked(query, context);
+    return true;
+  }
+  void FreeKeptContexts() noexcept {
+    for (auto* kept = std::exchange(kept_contexts, nullptr); kept; kept = kept->next) {
+      auto& query = *kept->query;
+      if (query.phase_ != QueryState::Phase::Active) continue;
+      kept->free = true;
+      (*query.contexts_)[kept->index].phase = ExecutionContext::Phase::Ready;
+      ++query.cpu_ready_;
+      RefreshCpu(query);
+    }
+  }
+  void TakeLocked(QueryState& query, ExecutionContext& context) noexcept {
+    --query.cpu_ready_;
+    context.phase = ExecutionContext::Phase::Running;
+    context.io_wake = false;
+    RefreshCpu(query);
+  }
+
   void RunCpuLoop(std::shared_ptr<QueryState> query, std::size_t index
                   QUIXOTE_TRACE(, uint64_t trace_task)) noexcept {
     auto& executor = *cpu;
     constexpr unsigned executor_check_interval = 8;
     constexpr unsigned max_handoffs = 8;
-    bool queued = true, went_on = false;
-    unsigned turn = 0;
-    for (unsigned handoffs = 0;;) {
+    for (unsigned handoffs = 0;; ++handoffs) {
       NextCpuTask next;
       {
         QUIXOTE_TRACE(task_trace::RuntimeScope trace_scope(query.get(), trace_task, (index << 1) | 1);)
-        if (std::exchange(queued, false)) {
+        if (handoffs == 0) {
           query->cpu_queued_.fetch_sub(1, std::memory_order_release);
           cpu_queued_total.fetch_sub(1, std::memory_order_release);
         }
@@ -425,11 +463,8 @@ struct RuntimeState : MemoryObserver {
           if (!query->IsTerminal()) {
             QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
             auto& context = (*query->contexts_)[index];
-            if (!went_on) {
-              slice_began.reset();
-              turn = 0;
-            }
-            for (;; ++turn) {
+            slice_began.reset();
+            for (unsigned turn = 0;; ++turn) {
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
               completion.wake_generation = gen;
               {
@@ -458,9 +493,8 @@ struct RuntimeState : MemoryObserver {
               if (turn % executor_check_interval == 0 &&
                   !executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) break;
               if (!completion.released.empty()) {
-                completion.goes_on = true;
-                ++turn;
-                break;
+                completion.lost = !ReleaseBetweenTurns(*query, index, completion.released);
+                if (completion.lost || query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed)) break;
               }
             }
           }
@@ -470,11 +504,9 @@ struct RuntimeState : MemoryObserver {
         const bool can_handoff = handoffs < max_handoffs &&
             executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire));
         next = completion.Finish(can_handoff);
-        went_on = completion.goes_on && next.query == query && next.index == index;
       }
       if (!next.query) return;
       QUIXOTE_TRACE(task_trace::FinishHandoff();)
-      handoffs += !went_on;
       query = std::move(next.query);
       index = next.index;
       QUIXOTE_TRACE(trace_task = next.trace_task;)
@@ -666,18 +698,11 @@ struct RuntimeState : MemoryObserver {
       return {};
     }
     query.next_context_ = (index + 1) % query.context_count_;
-    return ClaimLocked(query, index);
-  }
-  // Gives this thread a context that is ready.
-  NextCpuTask ClaimLocked(QueryState& query, std::size_t index) noexcept {
     auto& context = (*query.contexts_)[index];
     ++query.pending_;
     ++cpu_inflight;
-    --query.cpu_ready_;
     AddRunning(query);
-    context.phase = ExecutionContext::Phase::Running;
-    context.io_wake = false;
-    RefreshCpu(query);
+    TakeLocked(query, context);
     QUIXOTE_TRACE(const auto trace_task = task_trace::NextID();
       task_trace::Record(task_trace::Kind::task_submit, &query, trace_task, (index << 1) | 1);)
     return {*query.registry_position_, index QUIXOTE_TRACE(, trace_task)};
@@ -685,7 +710,7 @@ struct RuntimeState : MemoryObserver {
 
   NextCpuTask Complete(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
                        uint64_t wake_generation, InvokeResult result, std::exception_ptr error,
-                       bool can_handoff, std::vector<std::shared_ptr<void>>& released, bool goes_on) noexcept {
+                       bool can_handoff, std::vector<std::shared_ptr<void>>& released, bool lost) noexcept {
     QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_begin);)
     NextCpuTask next;
     std::unique_lock lock(mutex);
@@ -697,7 +722,9 @@ struct RuntimeState : MemoryObserver {
     // already there, and if its output is complete, as after a limit, nothing has failed.
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
       FailLocked(*query, std::move(error));
-    if (cpu_task) {
+    if (lost) {
+      // Its new worker says what becomes of it.
+    } else if (cpu_task) {
       if (query->phase_ == QueryState::Phase::Active) {
         switch (result) {
           case InvokeResult::Ready: context.phase = ExecutionContext::Phase::Ready; break;
@@ -727,7 +754,7 @@ struct RuntimeState : MemoryObserver {
       }
       query->IoWord(index).fetch_and(~(uint64_t{1} << (index % 64)), std::memory_order_release);
     }
-    UpdateReadyCount(*query, before, CpuReady(context));
+    if (!lost) UpdateReadyCount(*query, before, CpuReady(context));
     if (!released.empty()) {
       RefreshCpu(*query);
       RefreshIo(*query);
@@ -738,12 +765,10 @@ struct RuntimeState : MemoryObserver {
     else --io_inflight;
     RefreshCpu(*query);
     RefreshIo(*query);
-    QUIXOTE_TRACE(if (query->phase_ == QueryState::Phase::Active && context.phase == ExecutionContext::Phase::Ready &&
+    QUIXOTE_TRACE(if (!lost && query->phase_ == QueryState::Phase::Active && context.phase == ExecutionContext::Phase::Ready &&
                      !context.io_pending && !context.io_running)
       task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (index << 1) | 1);)
-    if (goes_on && query->phase_ == QueryState::Phase::Active && CpuReady(context) && !stopping_queries)
-      next = ClaimLocked(*query, index);
-    else if (can_handoff) next = ClaimCpuDirectLocked();
+    if (can_handoff) next = ClaimCpuDirectLocked();
     QueuePublishLocked(*query);
     Pump(lock, cpu_task ? &cpu_inflight : &io_inflight);
     return next;
@@ -797,6 +822,7 @@ struct RuntimeState : MemoryObserver {
     if (cleanup) return cleanup;
     AdmitLocked();
     for (;;) {
+      if (kept_contexts && cpu_inflight <= cpu_away) FreeKeptContexts();
       // Admission or the preceding submission may have failed a query.
       if (clean) cleanup = NextCleanupLocked(call_hook);
       if (cleanup) return cleanup;
@@ -1077,6 +1103,7 @@ struct RuntimeState : MemoryObserver {
   // How many of the CPU tasks run code of the application now: a release function, a cancel hook or the cleanup of a
   // query. That can take any time, so nobody may count on them to look for ready contexts soon.
   std::size_t cpu_away = 0;
+  KeptContext* kept_contexts = nullptr;  // See ReleaseBetweenTurns().
   std::size_t stopping_queries = 0;
   std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;

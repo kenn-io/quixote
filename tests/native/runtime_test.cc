@@ -1117,29 +1117,32 @@ void ReleaseLeavesTheContextFree() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
-// While a release function runs, nobody is woken for the context if another worker is busy, which looks for contexts when it
-// is done. If that one runs a cancel hook instead, it has to look before.
-void ABusyWorkerLooksForContextsBeforeAHook() {
+// While a release function runs, its thread keeps the context if another worker is busy. That one has to go on with the
+// context when it is done, or before it runs a cancel hook.
+void ABusyWorkerTakesTheContextOfARelease() {
   auto runtime = MakeTestRuntime({3, 1, MiB});
   Session session(runtime, 4096);
-  std::latch busy{1}, releasing{1}, called_again{1};
-  auto failed = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) -> InvokeResult {
-    busy.count_down();
-    releasing.wait();
-    throw EngineError(ErrorCode::IO, "the disk is full");
-  }, {}, [&] { called_again.wait(); });
-  busy.wait();
-  bool started = false;
-  auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
-    if (std::exchange(started, true)) {
-      called_again.count_down();
+  for (const bool fails : {false, true}) {
+    std::latch busy{1}, releasing{1}, called_again{1};
+    auto other = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      busy.count_down();
+      releasing.wait();
+      if (fails) throw EngineError(ErrorCode::IO, "the disk is full");
       return InvokeResult::Finished;
-    }
-    const auto memory = Foreign([&] { releasing.count_down(); called_again.wait(); });
-    return InvokeResult::Ready;
-  });
-  query->Wait();
-  CHECK(Failed(failed, ErrorCode::IO));
+    }, {}, [&] { called_again.wait(); });
+    busy.wait();
+    bool started = false;
+    RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      if (std::exchange(started, true)) {
+        called_again.count_down();
+        return InvokeResult::Finished;
+      }
+      const auto memory = Foreign([&] { releasing.count_down(); called_again.wait(); });
+      return InvokeResult::Ready;
+    })->Wait();
+    if (fails) CHECK(Failed(other, ErrorCode::IO));
+    else other->Wait();
+  }
 }
 
 void PendingIOCancellationAndSessionClose() {
@@ -1999,7 +2002,7 @@ int main() {
     BlockedIOAndFirstFailure();
     HostCallLeavesItsContextFree();
     ReleaseLeavesTheContextFree();
-    ABusyWorkerLooksForContextsBeforeAHook();
+    ABusyWorkerTakesTheContextOfARelease();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();
