@@ -2452,13 +2452,11 @@ size_t FitPairs(const Copied& batch, const BuildStore& store, const Batch& left,
 
 struct ProbeContext {
   explicit ProbeContext(BudgetResource* r)
-      : lookup(r), candidates(r), result(r), selection(r), places(r), scratch(r) {}
+      : lookup(r), candidates(r), result(r), selection(r), scratch(r), places(r) {}
   Lookup lookup;
   std::pmr::vector<Pair> candidates, result;
-  std::pmr::vector<uint32_t> selection, places;
+  std::pmr::vector<uint32_t> selection;
   KernelScratch scratch;
-  // The filter of a join without keys for one row of the left side, and for one build row.
-  std::optional<PairFilter> for_left, for_build;
   std::optional<Batch> left, pending;
   uint64_t ordinal = 0;
   uint32_t begin = 0, count = 0, lane = 0, probed = 0, next = missing;
@@ -2466,7 +2464,6 @@ struct ProbeContext {
   // Whether nothing of the range is left, except for `pending`.
   bool Done() const { return lane == count && result.empty() && taken == staying; }
   uint32_t most = kPairs;  // the rows of a batch if they are of the usual size
-  uint32_t step = kRunRows;  // the most rows for the next block of a join without keys
   uint64_t share = 0;      // the bytes that a batch can take
   uint64_t pairs = 0;
   bool matched = false;
@@ -2475,6 +2472,11 @@ struct ProbeContext {
   bool tail = false;
   size_t tail_begin = 0, tail_end = 0;
   uint64_t tail_bytes = 0;
+  // Of a join without keys: its filter for one row of the left side and for one build row, the most rows for its next block, and
+  // where the pairs of each of them go.
+  std::optional<PairFilter> for_left, for_build;
+  uint32_t step = kRunRows;
+  std::pmr::vector<uint32_t> places;
 };
 
 // One frame fits both gather and decode scratch. A partition that still exceeds
@@ -4245,7 +4247,7 @@ class JoinState {
     }
     p.lane += lanes;
     if (shrunk) p.step = lanes;
-    else if (lanes == p.step) p.step = std::min(lanes * 2, kRunRows);
+    else if (lanes == p.step && p.candidates.size() <= p.most) p.step = std::min(lanes * 2, kRunRows);
     if (right_only) return lanes;
     if (left_only) {
       for (uint32_t lane = 0; lane < lanes; ++lane)
