@@ -29,6 +29,15 @@ NULLS = {
 SIZES = [1, 7, 8, 9, 63, 64, 65, 200, 1003]
 
 
+def distinct_nulls():
+    """One pattern for each size and set of nulls. In few rows, many of the patterns are the same."""
+    cases = {}
+    for rows in SIZES:
+        for nulls, there in NULLS.items():
+            cases.setdefault(tuple(there(i, rows) for i in range(rows)), (nulls, rows))
+    return list(cases.values())
+
+
 def write(path, table, **options):
     with qe.Session() as session:
         session.sql("SELECT * FROM t", tables={"t": table}).write_parquet(path, **options)
@@ -46,8 +55,7 @@ def check(path, table):
     assert ours == theirs
 
 
-@pytest.mark.parametrize("rows", SIZES)
-@pytest.mark.parametrize("nulls", NULLS)
+@pytest.mark.parametrize(("nulls", "rows"), distinct_nulls())
 def test_nulls_of_flat_columns(tmp_path, nulls, rows):
     there = [NULLS[nulls](i, rows) for i in range(rows)]
     column = lambda make, kind: pa.array([make(i) if there[i] else None for i in range(rows)], kind)
@@ -66,8 +74,7 @@ def test_nulls_of_flat_columns(tmp_path, nulls, rows):
     check(tmp_path / "t.parquet", table)
 
 
-@pytest.mark.parametrize("rows", SIZES)
-@pytest.mark.parametrize("nulls", NULLS)
+@pytest.mark.parametrize(("nulls", "rows"), distinct_nulls())
 def test_nulls_of_nested_columns(tmp_path, nulls, rows):
     there = [NULLS[nulls](i, rows) for i in range(rows)]
     table = pa.table({

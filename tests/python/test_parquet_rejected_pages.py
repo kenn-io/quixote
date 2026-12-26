@@ -58,12 +58,8 @@ def _table(arrow_type, value):
                      "t": pa.array([f"t{i % 17}" for i in range(len(numbers))])})
 
 
-@pytest.mark.parametrize("workers", [1, 3])
-@pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("name", TYPES)
-def test_filters_match_a_table(tmp_path, name, layout, workers):
-    arrow_type, value, literal = TYPES[name]
-    table = _table(arrow_type, value)
+def _filters(name):
+    literal = TYPES[name][2]
     filters = [
         f"v = {literal(12)}", f"v = {literal(14)}", f"v = {literal(7)}", f"v IN ({literal(9)}, {literal(12)})",
         f"v > {literal(6)} AND v < {literal(9)}", f"v = {literal(7)} AND i % 5 <> 2", f"w = 20 AND v = {literal(5)}",
@@ -73,21 +69,42 @@ def test_filters_match_a_table(tmp_path, name, layout, workers):
     ]
     if name == "string":
         filters += ["v LIKE '%12%' AND t NOT LIKE '%3%'", "t LIKE '%7' AND v LIKE '%7'", "t LIKE 't1%' AND v = 'v12'"]
+    return filters
+
+
+SELECTS = ("SELECT i, v, t FROM {t} WHERE {w} ORDER BY i", "SELECT count(*), sum(w), max(v) FROM {t} WHERE {w}",
+           "SELECT i, t FROM {t} WHERE {w} ORDER BY w DESC, i LIMIT 7", "SELECT v, i FROM {t} WHERE {w} ORDER BY v, i LIMIT 7")
+
+
+@pytest.fixture(scope="module", params=[(name, workers) for name in TYPES for workers in (1, 3)], ids=lambda case: f"{case[0]}-{case[1]}")
+def answers(request):
+    """A table, the number of workers, and what each query finds in the table. That is the same for every layout and
+    version of a file, so it is computed once. pytest holds the answers for one type and number of workers at a time."""
+    name, workers = request.param
+    table = _table(*TYPES[name][:2])
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as session:
+        session.register("ref", table)
+        found = {}
+        for where in _filters(name):
+            for select in SELECTS:
+                sql = select.format(t="{t}", w=where)
+                found[sql] = pa.table(session.sql(sql.format(t="ref")).collect(max_contexts=1))
+    return table, workers, found
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_filters_match_a_table(tmp_path, answers, layout):
+    table, workers, found = answers
     for version, options in (("1.0", {}), ("2.0", dict(compression="zstd"))):
         path = str(tmp_path / f"v{version[0]}.parquet")
         # Pages of the columns end at different rows.
         pq.write_table(table, path, row_group_size=GROUP, data_page_size=100, write_batch_size=30,
                        data_page_version=version, store_decimal_as_integer=version == "2.0", **options, **LAYOUTS[layout])
         with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as session:
-            session.register("ref", table)
             session.register("t", path)
-            for where in filters:
-                for select in ("SELECT i, v, t FROM {t} WHERE {w} ORDER BY i", "SELECT count(*), sum(w), max(v) FROM {t} WHERE {w}",
-                               "SELECT i, t FROM {t} WHERE {w} ORDER BY w DESC, i LIMIT 7", "SELECT v, i FROM {t} WHERE {w} ORDER BY v, i LIMIT 7"):
-                    sql = select.format(t="{t}", w=where)
-                    expected = pa.table(session.sql(sql.format(t="ref")).collect(max_contexts=1))
-                    actual = pa.table(session.sql(sql.format(t="t")).collect(max_contexts=workers))
-                    assert actual.equals(expected), (version, sql)
+            for sql, expected in found.items():
+                actual = pa.table(session.sql(sql.format(t="t")).collect(max_contexts=workers))
+                assert actual.equals(expected), (version, sql)
 
 
 def _pruned(session, sql):
