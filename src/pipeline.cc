@@ -952,6 +952,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       work.text_bytes = 0;
       work.tested_rows = 0;
       work.cut = false;
+      work.unseen_rows = max_rows;
       const auto each_row = taken.row_factor * texts_->row_bytes;
       while (max_rows > 1 && (!work.Fits(max_rows, 0) || each_row * static_cast<double>(max_rows) > share)) {
         max_rows = (max_rows + 1) / 2;
@@ -985,7 +986,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ScanWork scan_work;
     scan_work.filter_profile = output_->filter_op;
     scan_work.scan_profile = output_->scan_op;
-    scan_work.count_hidden = output_->scan_op || distinct_;
+    // Not `distinct_`: another context can let go of that at the end, and this one does not hold the lock yet.
+    scan_work.count_hidden = output_->scan_op || has_distinct_;
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
@@ -2250,7 +2252,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       StateLock lock(*this);
       if (error) {
         // Somebody has to need this call first. Until then, rows of the calls before it are on their way to the caller.
-        if (!source.came_in_vain || !source.received.empty()) source.error = std::exchange(error, nullptr);
+        if (!came_in_vain_ || !source.received.empty()) source.error = std::exchange(error, nullptr);
       } else if (auto& [batch, bytes] = next.front(); !batch) {
         source.ended = wake = true;
       } else {
@@ -2262,9 +2264,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                source.rows < std::min(limits.source_rows.load(), source.used_rows) &&
                source.bytes < budget_->state()->limit / 16;
       }
+      has_received_ = !source.received.empty() || source.ended || source.error;
       // After an error, nobody may call before the query knows of it. The source has ended, and that would pass for its end.
-      source.reading = more || error;
-      if (std::exchange(source.came_in_vain, false)) wake = true;
+      reading_ = more || error;
+      if (std::exchange(came_in_vain_, false)) wake = true;
     }
     if (error) std::rethrow_exception(error);
     if (wake) query.Wake();
@@ -2306,6 +2309,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             throw EngineError(ErrorCode::Internal, "stage output schema changed");
         } else if (!eof_) return {};
       } else {
+        if (reading_ && !has_received_) {
+          came_in_vain_ = true;
+          return {};
+        }
         if (!source_) source_ = std::allocate_shared<SourceRows>(ResourceAllocator<SourceRows>(resource_));
         auto& source = *source_;
         if (!source.received.empty()) {
@@ -2315,14 +2322,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           source.used_rows += rows;
           source.bytes -= source.received.front().bytes;
           source.received.pop_front();
+          has_received_ = !source.received.empty() || source.ended || source.error;
         } else if (source.ended) {
           eof_ = true;
         } else if (source.error) {
           std::rethrow_exception(source.error);
         } else {
-          source.came_in_vain = true;
-          if (!std::exchange(source.reading, true))
-            query.StartHostCall([self = shared_from_this(), &query] { while (self->ReadOne(query)) {} });
+          came_in_vain_ = reading_ = true;
+          query.StartHostCall([self = shared_from_this(), &query] { while (self->ReadOne(query)) {} });
           return {};
         }
       }
@@ -4816,7 +4823,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::vector<const void*> last_buffers;  // Of the last batch, only to compare.
     // An empty batch counts as a row here, so these say nothing about places in the source.
     uint64_t rows = 0, bytes = 0, used_rows = 0;
-    bool reading = false, ended = false, came_in_vain = false;
+    bool ended = false;
   };
   // Null without a source. A pipeline counts toward the memory limit of the query, so the others do not pay for it.
   std::shared_ptr<SourceRows> source_;
@@ -4827,6 +4834,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t place_ = 0, taken_rows_ = 0;  // Of the current batch, and how many rows the batches had.
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
   bool eof_ = false, finished_ = false, ordered_waiting_ = false;
+  // Of the source: a call is under way, somebody has come in vain since then, and `source_` has something to take. After
+  // each batch most contexts come in vain, with the lock held. They need only these, which lie beside what the lock guards
+  // anyway. `source_` is on a cache line that the thread of the call has just changed.
+  bool reading_ = false, came_in_vain_ = false, has_received_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
 };
