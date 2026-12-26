@@ -582,6 +582,7 @@ to read the preceding Int64 sale, with zero for the first sale in each region.
 Pass a frame last to choose the rows that aggregates read:
 `{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
 and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+Add `WindowFrame::Exclude::Following` to leave out later rows with the same key.
 See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling

@@ -220,7 +220,9 @@ WindowFrame::Exclude FrameExclusion(nb::handle exclude) {
   if (name == "current_row") return WindowFrame::Exclude::CurrentRow;
   if (name == "group") return WindowFrame::Exclude::Group;
   if (name == "ties") return WindowFrame::Exclude::Ties;
-  throw nb::value_error("exclude must be 'current_row', 'group', 'ties' or None");
+  if (name == "following") return WindowFrame::Exclude::Following;
+  if (name == "preceding") return WindowFrame::Exclude::Preceding;
+  throw nb::value_error("exclude must be 'current_row', 'group', 'ties', 'following', 'preceding' or None");
 }
 ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   ExecutionOptions options;
@@ -1216,7 +1218,7 @@ void Bind(nb::module_& module) {
   };
   define_frame("rows_between", WindowFrame::Unit::Rows,
       "A frame between two row offsets from the current row. Negative offsets come before it.\n"
-      "None reaches the end of the partition. exclude is 'current_row', 'group' or 'ties'.");
+      "None reaches the end of the partition. exclude is 'current_row', 'group', 'ties', 'following' or 'preceding'.");
   define_frame("range_between", WindowFrame::Unit::Range,
       "A frame between two distances from the current row's order key. Pass numbers, or a\n"
       "timedelta or (count, unit) pair such as (-1, 'month') for dates and times. Zero includes\n"
