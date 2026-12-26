@@ -147,9 +147,7 @@ each statement takes effect when it finishes; a later failure does not undo it.
   `DELETE FROM name [WHERE condition]`
 - `MERGE INTO name USING source ON condition WHEN ... THEN ...`
   (see [Change and add rows with MERGE](#change-and-add-rows-with-merge))
-- `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`. It replaces an existing file,
-  as in DuckDB, unless you add `OVERWRITE false`. An option that is unknown, repeated
-  or has a wrong value is an error before the file changes.
+- `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
@@ -166,6 +164,9 @@ operation that would appear more than eight times gets a number, as in
 
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
+
+An option of `COPY` that is unknown, repeated or has a wrong value is an error, and
+a file that is there already stays as it is.
 
 `UPDATE` expressions cannot use aggregate or window functions or `unnest`
 directly; use a scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new
