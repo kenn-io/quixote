@@ -4245,6 +4245,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
   for (size_t i = 0; i < rows.columns.size(); ++i)
     if (rows.columns[i].untyped_null) nulls.push_back(i);
   if (!nulls.empty() && !st.inferred_params) {
+    for (const auto i : nulls) rows.columns[i].untyped_null = false;  // the rounds can put values there
     const auto plan = [&](const std::vector<Type>& given) {
       for (size_t i = 0; i < nulls.size(); ++i) rows.columns[nulls[i]].type = given[i];
       std::vector<Type> found;
@@ -4287,10 +4288,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     if (!types)
       Fail(cte.pos, "column '" + names[nulls[0]] + "' of the recursive query '" + cte.name +
                         "' starts as a NULL without a type; write NULL::BIGINT, for example");
-    for (size_t i = 0; i < nulls.size(); ++i) {
-      rows.columns[nulls[i]].type = (*types)[i];
-      rows.columns[nulls[i]].untyped_null = false;
-    }
+    for (size_t i = 0; i < nulls.size(); ++i) rows.columns[nulls[i]].type = (*types)[i];
   }
 
   const bool nested = distinct && std::ranges::any_of(rows.columns, [](const auto& c) { return c.type.is_nested(); });
