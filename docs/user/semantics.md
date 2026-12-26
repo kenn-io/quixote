@@ -699,6 +699,6 @@ release all exported objects.
 
 ## Disk spilling
 
-Sorts, hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

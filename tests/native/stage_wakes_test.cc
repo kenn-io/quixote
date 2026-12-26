@@ -33,6 +33,11 @@ struct Fixture {
   Session session;
 };
 
+struct SpillDirectory {
+  ~SpillDirectory() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-stage-wakes");
+};
+
 // Each query has a step for which a sleeping thread is needed: only the first context merges small groups, and it can
 // sleep while the others take the last input or end the stage before.
 void NothingStandsStill(size_t contexts) {
@@ -75,6 +80,38 @@ void NothingStandsStill(size_t contexts) {
         CHECK(rows == expected);
       }
     }
+  }
+}
+
+// With a place to spill, a further step keeps the rows of a shared part, and nobody is woken for each batch. With much
+// memory it leaves them in the channel, and with little it takes each one.
+void SharedRowsAreTaken(size_t contexts) {
+  const SpillDirectory directory;
+  std::vector<Batch> batches;
+  for (int64_t batch = 0; batch < 9; ++batch)
+    batches.push_back(FixtureBatch(kPairs, {Cells(5, Cell(batch % 3)), Cells{batch * 5, batch * 5 + 1, batch * 5 + 2, batch * 5 + 3, batch * 5 + 4}}));
+  const std::pair<const char*, uint64_t> queries[]{
+      {"WITH s AS (SELECT a, b FROM t LIMIT 40) SELECT b FROM s UNION ALL SELECT max(b) FROM s", 41},
+      {"WITH s AS (SELECT a + 1 AS a, b FROM t WHERE b % 5 < 4 LIMIT 40) SELECT a, count(*) FROM s GROUP BY a UNION ALL SELECT 0, sum(b) FROM s", 4},
+      {"WITH s AS (SELECT a, b FROM t ORDER BY b LIMIT 40) SELECT b FROM s UNION ALL SELECT max(b) FROM s", 41},
+      {"WITH s AS (SELECT a, b, row_number() OVER (ORDER BY b) AS r FROM t) SELECT x.r FROM s x JOIN s y ON x.r = y.r + 1", 44},
+      {"WITH s AS (SELECT a, any_value(b) AS b FROM t GROUP BY a) SELECT b FROM s UNION ALL SELECT max(b) FROM s", 4}};
+  for (const uint64_t limit : {uint64_t{8} << 20, uint64_t{1} << 30}) {
+    Fixture f(contexts, directory.path, limit);
+    f.session.RegisterQuery("t", f.session.FromTable(Table::FromBatches(kPairs, batches)));
+    for (const auto& [sql, expected] : queries)
+      for (const auto threads : {size_t{1}, size_t{3}})
+        for (uint64_t seed = 0; seed < 25; ++seed) {
+          f.order->Seed(seed);
+          auto stream = f.session.Sql(sql).Stream();
+          uint64_t rows = 0;
+          try { rows = f.order->TakeAll(stream, threads); }
+          catch (const std::exception& error) {
+            throw std::runtime_error(std::to_string(contexts) + " contexts on " + std::to_string(threads) + " threads, seed " +
+                                     std::to_string(seed) + ", limit " + std::to_string(limit) + ", " + sql + ": " + error.what());
+          }
+          CHECK(rows == expected);
+        }
   }
 }
 
@@ -166,10 +203,7 @@ void LongTextsAfterAQuietStretch() {
 void OthersTakeTheRestOfABatch() {
   constexpr uint64_t kLimit = 1 << 20;
   constexpr int64_t kRows = 600;
-  const struct Directory {
-    ~Directory() { std::error_code ignored; std::filesystem::remove(path, ignored); }
-    const std::filesystem::path path = MakeTestDirectory("quixote-stage-wakes");
-  } directory;
+  const SpillDirectory directory;
   Fixture f(kContexts, directory.path, kLimit);
   const auto channel = std::make_shared<OutputState>();
   channel->internal_sink = true;
@@ -295,6 +329,9 @@ void LongTextsWaitForRoom() {
 
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
+      {"SharedRowsAreTaken", [] {
+        for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) SharedRowsAreTaken(contexts);
+      }},
       {"ALongTextWaitsForMemory", ALongTextWaitsForMemory}, {"LongTextsAfterAQuietStretch", LongTextsAfterAQuietStretch},
       {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);

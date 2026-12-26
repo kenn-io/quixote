@@ -120,7 +120,7 @@ def main():
     parser.add_argument("--workspace-build-directory", type=Path, default=ROOT / "build",
                         help="Shared directory covered by the build budget")
     parser.add_argument("--build-timeout", type=int, default=1200,
-                        help="Seconds allowed for each native or wheel build (default: 1200)")
+                        help="Seconds allowed for each build and each run of the whole Python suite (default: 1200)")
     args = parser.parse_args()
     # Preserve a venv's path: resolving its symlink loses installed build tools.
     python = args.python.absolute()
@@ -198,12 +198,14 @@ def main():
                 dotenv.write_text("".join(f"{key}={json.dumps(value)}\n"
                                           for key, value in loader.items()))
                 command[2:2] = ["--env-file", str(dotenv)]
+        # The whole Python suite takes seven to nine minutes on the machines of CI, so it gets as long as a build.
+        slow = command[:2] in (["cmake", "--build"], ["uv", "build"]) or "pytest" in command
         with (logs / f"{name}.log").open("w") as log:
             log.write(json.dumps(command) + "\n")
             log.flush()
             subprocess.run(command, cwd=cwd, env=env | (extra_env or {}),
                            stdout=log, stderr=subprocess.STDOUT, check=True,
-                           timeout=args.build_timeout if command[:2] in (["cmake", "--build"], ["uv", "build"]) else 300)
+                           timeout=args.build_timeout if slow else 300)
         print(name, "passed", flush=True)
 
     run("compiler-cache", [ccache, "--version"])

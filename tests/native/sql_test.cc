@@ -2402,7 +2402,8 @@ void EstimatesAskForTheColumnsTheyUseTests() {
   // One table under two names, each compared by another column.
   check("WITH c AS (SELECT * FROM a WHERE d < 5) SELECT x.v FROM c x JOIN c y ON x.k = y.j JOIN b ON y.k = b.w",
         {"k", "j", "d"}, {"w"});
-  check("SELECT q.v FROM (SELECT k, v FROM a UNION ALL SELECT j, w FROM a) q JOIN b ON q.k = b.k", {}, {"k"});
+  // Each side of a UNION ALL has its own name for the key.
+  check("SELECT q.v FROM (SELECT k, v FROM a UNION ALL SELECT j, w FROM a) q JOIN b ON q.k = b.k", {"k", "j"}, {"k"});
   CHECK(wrong == 0);
 }
 

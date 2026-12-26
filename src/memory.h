@@ -63,7 +63,8 @@ struct MemoryLedger {
   }
   std::shared_ptr<SpillDirectory> spill;
   uint64_t max_spill_bytes = 0, reserved_spill_bytes = 0;
-  void ReserveSpill(uint64_t bytes);
+  // `optional` bytes can stay in memory. They get at most half of the room, since others may have no other way.
+  void ReserveSpill(uint64_t bytes, bool optional = false);
   void FinishWrite(uint64_t reserved, uint64_t written, ProfileSlot* op = nullptr) noexcept;
   void ReleaseSpill(uint64_t bytes, ProfileSlot* op = nullptr) noexcept;
   MemoryStats stats() const;
