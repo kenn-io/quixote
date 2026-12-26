@@ -892,6 +892,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<const void> Keep() const override { return shared_from_this(); }
   // Nobody needs more rows of the scan. Interrupts what the application reads for it.
   void StopScan() noexcept { if (scan_) scan_->RequestCancel(); }
+  void LeaveScan(std::size_t index) noexcept { if (scan_) scan_->Leave(index); }
   // Whether this stage has ended its input itself, with rows left to read.
   bool enough() const { return enough_; }
 
@@ -4701,13 +4702,19 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   }
   const auto reservation = restrict_memory ?
       Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;
-  // What tells the application to stop its reads, for a LIMIT of another stage and for the end of the query.
+  // What tells the application to stop its reads, for a LIMIT of another stage and for the end of the query. A reader of a
+  // shared part gives its rows back.
   std::function<void()> cancel;
-  if (input->scan && input->scan->ReadsHostFiles())
+  if (input->shared || (input->scan && input->scan->ReadsHostFiles()))
     cancel = [weak = std::weak_ptr(lazy)] {
       const auto stage = weak.lock();
       if (!stage) return;
       stage->stop_scan = true;
+      if (!stage->ready && stage->reader) {
+        // It may never begin, or is about to.
+        std::lock_guard lock(stage->mutex);
+        if (!stage->value) return stage->reader->Release();
+      }
       if (stage->ready) stage->value->StopScan();
     };
   const bool stops_reads = cancel != nullptr;
@@ -4723,6 +4730,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_owner);)
         std::optional<Table> replay;
         std::shared_ptr<const StoredRows> stored;
+        if (lazy->reader && lazy->stop_scan) return InvokeResult::Finished;
         if (auto shared = input->shared) {
           std::lock_guard ready(shared->output->mutex);
           if (!shared->output->finished) {
@@ -4768,7 +4776,10 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     if (output->internal_sink && query.IsTerminal()) return InvokeResult::Cancelled;
     const auto result = lazy->value->Invoke(query, index);
     // Ends the reads of the other contexts, if a LIMIT in this stage has its rows.
-    if (stops_reads && (lazy->value->enough() || lazy->stop_scan)) lazy->value->StopScan();
+    if (stops_reads) {
+      lazy->value->LeaveScan(index);
+      if (lazy->value->enough() || lazy->stop_scan) lazy->value->StopScan();
+    }
     return result;
   }, reservation, false, std::move(cancel)};
 }

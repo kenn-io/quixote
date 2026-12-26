@@ -298,6 +298,54 @@ void ALargeBatchDoesNotWait() {
   CHECK(waits && stops && taken && !runtime->stats().total_spilled_bytes);
 }
 
+// To copy 32,768 Booleans takes 128 KiB for the places of the rows, and much less for the values. If that is too much, the
+// batch stays as it is for now, and the store copies it in smaller parts.
+void ACopyThatDoesNotFitIsMadeInParts() {
+  constexpr size_t kFlags = 32768;
+  const Directory directory;
+  const Schema flags{{{"flag", Type::Boolean, false}}};
+  const auto batch = FixtureBatch(flags, {std::vector<Cell>(kFlags, 1)});
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  for (const uint64_t left : {40 << 10, 129 << 10, 200 << 10}) {
+    Session session(runtime, 1 << 20);
+    const auto rows = std::make_shared<OutputState>();
+    const auto part = std::make_shared<SharedResult>();
+    rows->keeps_rows = true;
+    rows->max_buffered = 64;
+    const auto store = StoreRows(rows, part, flags, 1);
+    MutableBuffer others;
+    bool ready = false, taken = false;
+    std::string error;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      const auto& budget = state.budget();
+      if (!ready) {
+        ready = true;
+        store(state, index);  // It has all it needs for itself now.
+        others = MutableBuffer::Allocate(budget, budget->state()->Available() - left);
+        BudgetResource resource(budget);
+        try {
+          auto copy = OwnIfRoom(budget, &resource, batch, *rows);
+          std::lock_guard lock(rows->mutex);
+          rows->PushBatch(std::move(copy));
+          rows->finished = true;
+        } catch (const EngineError& e) {
+          error = e.what();
+          return InvokeResult::Finished;
+        }
+      }
+      const auto result = store(state, index);
+      taken = part->output->finished || result == InvokeResult::Finished;
+      return taken ? InvokeResult::Finished : result;
+    }, {}, {}, 1);
+    query->Wait();
+    others = {};
+    CHECK(error.empty() && taken);
+    // On disk, or in memory if there was room.
+    const uint64_t kept = part->stored ? part->stored->file.rows() : part->output->table->num_rows();
+    CHECK(kept == kFlags);
+  }
+}
+
 // A thread adds rows and then asks the store to take them. If another one is in there, which may have looked before, the
 // first one goes on. So the other one has to look again, or nobody takes these rows.
 void AMissedContextIsMadeUpFor() {
@@ -365,6 +413,39 @@ void TheLastReaderFreesTheRows() {
   const auto stats = runtime->stats();
   CHECK(stats.total_spilled_bytes && !stats.spilled_bytes);
 }
+// A limit stops the first reader after a few rows, or before it has begun. It must not keep the file and its last rows for
+// the rest of the query. A function of the host sees the sum of the other reader, which is done by then.
+void AStoppedReaderFreesTheRows() {
+  struct Observer final : FunctionEvaluator {
+    Observer(const Runtime& r, std::atomic<uint64_t>& bytes) : runtime(r), on_disk(bytes) {}
+    Batch Evaluate(const Batch& arguments) override {
+      const auto now = runtime.stats().spilled_bytes;
+      for (auto least = on_disk.load(); now < least && !on_disk.compare_exchange_weak(least, now);) {}
+      return arguments;
+    }
+    void RequestCancel() noexcept override {}
+    const Runtime& runtime;
+    std::atomic<uint64_t>& on_disk;
+  };
+  const Directory directory;
+  for (const size_t workers : {1, 4}) {
+    auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});
+    Session session(runtime, 1200 << 10);
+    std::atomic<uint64_t> on_disk{UINT64_MAX};
+    session.RegisterFunction("acme_look", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
+      return std::make_shared<Observer>(*runtime, on_disk);
+    }});
+    for (const char* first : {"SELECT x FROM p WHERE n > 5 LIMIT 3", "SELECT x FROM (SELECT x FROM p UNION ALL SELECT n FROM p) LIMIT 3"}) {
+      on_disk = UINT64_MAX;
+      const auto rows = session.Sql(std::string("WITH p AS (SELECT x, 40000 - x AS n FROM t LIMIT 40000), f AS (") + first + ") "
+                                    "SELECT max(acme_look(u.x + a.m + b.m)) AS y FROM u, (SELECT count(*) AS m FROM f) AS a, (SELECT max(n) AS m FROM p) AS b",
+                                    {{"t", Numbers(session)}, {"u", Numbers(session, 4000, 5)}}).Collect();
+      CHECK(Values(rows) == std::vector<Cell>{3999 + 3 + kRows});
+      CHECK(runtime->stats().total_spilled_bytes > 0);  // nothing else in here needs the disk
+      CHECK(on_disk == 0);
+    }
+  }
+}
 }  // namespace
 
 int main() {
@@ -375,9 +456,11 @@ int main() {
   RowsOfAHostFunctionCount();
   RowsThatFitStayInMemory();
   ALargeBatchDoesNotWait();
+  ACopyThatDoesNotFitIsMadeInParts();
   AMissedContextIsMadeUpFor();
   AReaderLetsGoOfItsLastRows();
   TheLastReaderFreesTheRows();
+  AStoppedReaderFreesTheRows();
   ManySmallBatches();
   CancelledWhileTheRowsAreOnDisk();
   AReaderCanStopEarly();

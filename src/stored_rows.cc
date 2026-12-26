@@ -143,9 +143,16 @@ class RowStore {
     }
     const auto most = std::max(frame_bytes, budget->state()->Available() / 8);
     while (rows > 1 && RangeBytes(*source_, source_row_, rows) > most) rows /= 2;
-    auto piece = Slice(budget, resource_.get(), *source_, source_row_, rows);
-    source_row_ += rows;
-    return OwnSharedBuffers(budget, resource_.get(), std::move(piece));
+    for (;; rows -= rows / 2) {
+      try {
+        auto piece = OwnSharedBuffers(budget, resource_.get(), Slice(budget, resource_.get(), *source_, source_row_, rows));
+        source_row_ += rows;
+        return piece;
+      } catch (const EngineError& error) {
+        // The copy needs some memory for each row besides, which counts for narrow ones.
+        if (error.code() != ErrorCode::ResourceLimit || rows == 1) throw;
+      }
+    }
   }
 
   // Writing a frame needs some memory, just when there is little of it.
@@ -271,6 +278,8 @@ class State final : public ScanState {
   ScanResult Next(QueryState& query, size_t index, uint64_t max_rows, ScanWork&) override {
     if (index >= contexts_.size()) return {ScanStatus::Finished, {}, 0, 0};
     auto& c = *contexts_[index];
+    c.in_use = true;
+    if (stopped_) return {ScanStatus::Finished, {}, 0, 0};
     if (c.frame == c.frames.size()) {
       // These columns keep the last frame alive, and this scan lives as long as the query.
       c.first.clear();
@@ -297,8 +306,11 @@ class State final : public ScanState {
       }
       if (c.frames.empty()) {
         // With little memory it reads fewer frames than are left, but at least one.
+        c.reading = true;
         query.StartIO(index, [this, &c] {
           c.reader.Next(rows_->file, schema_, budget_, c.end - c.reader.offset(), c.frames);
+          c.reading = false;
+          if (stopped_) Free();
         });
         return {ScanStatus::Waiting, {}, 0, 0};
       }
@@ -324,6 +336,17 @@ class State final : public ScanState {
     return {ScanStatus::Ready, c.first, count, row};
   }
 
+  // A LIMIT can end the stage before its contexts have come to the end of the rows. Then they do not come back here.
+  void RequestCancel() noexcept override {
+    stopped_ = true;
+    Free();
+  }
+  void Leave(size_t index) noexcept override {
+    if (index >= contexts_.size()) return;
+    contexts_[index]->in_use = false;
+    if (stopped_) Free();
+  }
+
   std::optional<std::span<const Column>> BorrowOutput(size_t index, uint32_t) override { return contexts_[index]->outputs; }
   ScanOutput Hydrate(size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     return {contexts_[index]->outputs, selection.size() == rows};
@@ -339,7 +362,25 @@ class State final : public ScanState {
     uint64_t begin = 0;
     uint64_t row = 0;  // the same row, counted from the first one of all
     std::vector<Column> first, outputs;
+    // Whether the stage looks at these rows, and whether a read fills the frames. Free() is called after either ends.
+    std::atomic<bool> in_use{false}, reading{false};
   };
+  // Frees what the contexts hold that are not at work, and the rows after the last one. One that is comes here later.
+  void Free() noexcept {
+    std::lock_guard lock(free_mutex_);
+    bool all = true;
+    for (const auto& c : contexts_) {
+      if (c->in_use || c->reading) {
+        all = false;
+        continue;
+      }
+      c->first.clear();
+      c->outputs.clear();
+      c->frames.clear();
+      c->reader = {};
+    }
+    if (all) rows_.reset();
+  }
   const Schema& schema_;  // the plan's, which outlives the scan
   std::shared_ptr<const StoredRows> rows_;
   const std::shared_ptr<QueryBudget> budget_;
@@ -347,6 +388,8 @@ class State final : public ScanState {
   const std::vector<size_t> outputs_;
   const std::vector<size_t> first_;  // the columns that Next returns: the filter's, or the outputs without one
   std::atomic<size_t> next_{0}, ended_{0};
+  std::atomic<bool> stopped_{false};
+  std::mutex free_mutex_;
   std::vector<std::unique_ptr<Context>> contexts_;
 };
 
@@ -379,11 +422,16 @@ Batch OwnIfRoom(const std::shared_ptr<QueryBudget>& budget, BudgetResource* reso
     std::atomic<uint64_t>& all;
     const uint64_t bytes, before;
   } const share(output.copying, RangeBytes(batch, 0, batch.num_rows()));
-  if (share.before + share.bytes > budget->state()->Available() / 2) {
-    output.uncounted = true;
-    return batch;
+  if (share.before + share.bytes <= budget->state()->Available() / 2) {
+    try {
+      return OwnSharedBuffers(budget, resource, batch);
+    } catch (const EngineError& error) {
+      // The copy needs more than the rows, and others can have taken the memory meanwhile.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
   }
-  return OwnSharedBuffers(budget, resource, std::move(batch));
+  output.uncounted = true;
+  return batch;
 }
 
 std::shared_ptr<ScanPlan> ScanStoredRows(Schema schema, std::shared_ptr<const StoredRows> rows) {
