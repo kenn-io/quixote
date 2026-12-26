@@ -203,6 +203,9 @@ struct TableRefAst {
     Position pos{};
   };
   std::vector<ArgNameAst> arg_names;
+  // AT (VERSION => value) or AT (TIMESTAMP => value) behind the name of a table: the value, or nothing.
+  std::vector<ExprAst> at;
+  bool at_time = false;
   // For Join:
   detail::TreePtr<TableRefAst> left;
   detail::TreePtr<TableRefAst> right;

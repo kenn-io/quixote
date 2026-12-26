@@ -468,6 +468,20 @@ int32_t PageLevels::Decode(const Page& page, std::span<const uint8_t> bytes, boo
   return static_cast<int32_t>(size - bytes.size());
 }
 
+// A page in a file has less than 2 GiB, and what reads one counts on that: the offsets of texts have 32 bits. Values can
+// need more room once they are converted.
+static size_t ConvertedPageBytes(uint32_t levels, uint32_t values, size_t each) {
+  const auto bytes = uint64_t{levels} + uint64_t{values} * each;
+  if (bytes > LargestConvertedPage())
+    throw EngineError(ErrorCode::ResourceLimit, "a Parquet page is too large to convert its values");
+  return bytes;
+}
+
+std::atomic<uint64_t>& LargestConvertedPage() {
+  static std::atomic<uint64_t> bytes{INT32_MAX};
+  return bytes;
+}
+
 void ColumnReader::FinishPage(Page page) {
   const bool dictionary = page.type == format::PageType::DICTIONARY_PAGE;
   const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
@@ -479,7 +493,13 @@ void ColumnReader::FinishPage(Page page) {
   const auto bytes = static_cast<int32_t>(page_.size());
   if (dictionary) {
     if (type_.has_byte_offsets()) {
-      std::span entries(data, page_.size());
+      if (physical_.fixed) {
+        if (uint64_t(page.num_values) * physical_.fixed != page_.size()) Invalid("the values of a Parquet page do not fit its size");
+        auto entries = MutableBuffer::Allocate(budget_, ConvertedPageBytes(0, page.num_values, sizeof(uint32_t) + physical_.fixed_length()));
+        AddLengths({data, page_.size()}, entries.data());
+        page_ = std::move(entries).Freeze();
+      }
+      std::span entries(reinterpret_cast<const uint8_t*>(page_.data()), page_.size());
       dictionary_size_ = page.num_values;
       longest_entry_.reset();
       seen_dictionary_ = true;
@@ -513,7 +533,7 @@ void ColumnReader::FinishPage(Page page) {
     dictionary_size_ = page.num_values;
     if (physical_.stored && dictionary_size_) {
       auto wide = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * encoding_.bytes);
-      WidenNumbers(type_, physical_.stored, {dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
+      Convert({dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
       dictionary_ = std::move(wide).Freeze();
     }
     // A decimal dictionary often uses INT64 for precision even when every
@@ -617,6 +637,51 @@ void ColumnReader::FinishPage(Page page) {
     }
     return;
   }
+  // Puts other values behind the levels, on one lease. So a nullable page can release its input at once.
+  const auto replace = [&](uint32_t present, size_t bytes_each, const auto& fill) {
+    const auto size = ConvertedPageBytes(levels_bytes, present, bytes_each);
+    auto words = MutableBuffer::Allocate(budget_, size);
+    if (levels_bytes) std::memcpy(words.data(), data, levels_bytes);
+    fill(words.data() + levels_bytes);
+    page_ = std::move(words).Freeze();
+    data = reinterpret_cast<const uint8_t*>(page_.data());
+    plain_ = data + levels_bytes;
+    plain_bytes_ = static_cast<int32_t>(size - levels_bytes);
+    if (nullable_ && !page_levels_) {
+      if (legacy_levels_) legacy_levels_ = data;
+      else {
+        const auto prefix = v2 ? page.repetition_bytes : 4;
+        definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
+      }
+    }
+  };
+  if (physical_.fixed && !dictionary_indices_) {
+    const auto present = CountPresent(page_left_);
+    std::span values(data + levels_bytes, size_t(bytes - levels_bytes));
+    const auto fills_page = [&] { return uint64_t{present} * physical_.fixed == values.size(); };
+    Buffer decoded;
+    if (page.encoding == format::Encoding::BYTE_STREAM_SPLIT && fills_page() && present) {
+      auto joined = MutableBuffer::Allocate(budget_, values.size());
+      JoinStreams(values.data(), present, physical_.fixed, joined.data());
+      decoded = std::move(joined).Freeze();
+    } else if (page.encoding == format::Encoding::DELTA_BYTE_ARRAY) {
+      const auto strings = DecodeStringPage(values, page.num_values);
+      for (size_t i = 0; i < string_count_; ++i)
+        if (StringOffset(strings, i + 1) != int64_t(i + 1) * physical_.fixed) Invalid("a Parquet value has another length than its type");
+      decoded = strings.values;
+      values = {};
+    } else if (page.encoding != format::Encoding::PLAIN && page.encoding != format::Encoding::BYTE_STREAM_SPLIT) {
+      throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet encoding of values with a fixed length");
+    }
+    if (decoded.size()) values = {reinterpret_cast<const uint8_t*>(decoded.data()), decoded.size()};
+    if (!fills_page() || (v2 && present != uint32_t(page.num_values - page.num_nulls)))
+      Invalid("the values of a Parquet page do not fit its size");
+    const auto each = sizeof(uint32_t) + physical_.fixed_length();
+    if (present) replace(present, each, [&](std::byte* dest) { AddLengths(values, dest); });
+    plain_strings_.emplace(data + levels_bytes, present * each);
+    borrowed_ = false;
+    return;
+  }
   if (type_.has_byte_offsets() && page.encoding == format::Encoding::PLAIN) {
     plain_strings_.emplace(data + levels_bytes, size_t(bytes - levels_bytes));
     borrowed_ = false;
@@ -640,25 +705,6 @@ void ColumnReader::FinishPage(Page page) {
   }
   // Of a number in the page.
   const size_t width = physical_.stored ? physical_.stored : encoding_.bytes;
-  // Puts other values behind the levels, on one lease. So a nullable page can release its input at once.
-  const auto replace = [&](uint32_t present, size_t bytes_each, const auto& fill) {
-    const auto size = uint64_t(levels_bytes) + uint64_t{present} * bytes_each;
-    if (size > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "a Parquet page is too large to read it with a wider type");
-    auto words = MutableBuffer::Allocate(budget_, size);
-    if (levels_bytes) std::memcpy(words.data(), data, levels_bytes);
-    fill(words.data() + levels_bytes);
-    page_ = std::move(words).Freeze();
-    data = reinterpret_cast<const uint8_t*>(page_.data());
-    plain_ = data + levels_bytes;
-    plain_bytes_ = static_cast<int32_t>(size - levels_bytes);
-    if (nullable_ && !page_levels_) {
-      if (legacy_levels_) legacy_levels_ = data;
-      else {
-        const auto prefix = v2 ? page.repetition_bytes : 4;
-        definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
-      }
-    }
-  };
   switch (page.encoding) {
     case format::Encoding::BYTE_STREAM_SPLIT: {
       const auto present = CountPresent(page_left_);
@@ -672,7 +718,7 @@ void ColumnReader::FinishPage(Page page) {
       break;
     }
     case format::Encoding::DELTA_BINARY_PACKED:
-      if (type_.is_floating() || encoding_.big_endian || encoding_.bytes > 8)
+      if (type_.is_floating() || encoding_.big_endian || width > 8)
         Invalid("Parquet delta encoding requires integer storage");
       delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, static_cast<unsigned>(width * 8), page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
@@ -693,7 +739,7 @@ void ColumnReader::FinishPage(Page page) {
       throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet data encoding");
   }
   if (physical_.stored && !dictionary_indices_) {
-    // From here on, this is a page of the wide type in PLAIN encoding.
+    // From here on, this is a page of the type of the column in PLAIN encoding.
     const auto present = CountPresent(page_left_);
     const auto narrow = size_t{present} * width;
     if (delta_active_ && delta_.remaining() != present) Invalid("Parquet delta count disagrees with definition levels");
@@ -706,20 +752,40 @@ void ColumnReader::FinishPage(Page page) {
         for (uint32_t done = 0; done < present;) {
           const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
           delta_.Read(part);
-          WidenNumbers(type_, physical_.stored, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+          Convert(std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
           done += static_cast<uint32_t>(part.size());
         }
       });
     } else {
       if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
       replace(present, encoding_.bytes, [&](std::byte* dest) {
-        WidenNumbers(type_, physical_.stored, {reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
+        Convert({reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
       });
     }
     delta_active_ = false;
   }
   borrowed_ = plain_ && !encoding_.big_endian &&
               std::endian::native == std::endian::little;
+}
+
+void ColumnReader::AddLengths(std::span<const uint8_t> values, std::byte* to) const {
+  const uint32_t length = physical_.fixed_length();
+  const auto add = [&](const auto& copy) {
+    for (const auto *from = values.data(), *end = from + values.size(); from != end; from += physical_.fixed) {
+      std::memcpy(to, &length, sizeof(length));
+      copy(reinterpret_cast<const std::byte*>(from), to + sizeof(length));
+      to += sizeof(length) + length;
+    }
+  };
+  if (physical_.uuid) add([](const auto* from, auto* text) { WriteUuid(from, text); });
+  else if (length == 16) add([](const auto* from, auto* bytes) { std::memcpy(bytes, from, 16); });
+  else add([&](const auto* from, auto* bytes) { std::memcpy(bytes, from, length); });
+}
+
+void ColumnReader::Convert(std::span<const std::byte> from, std::byte* to) const {
+  if (ConvertNumbers(type_, physical_.stored, from, to)) return;
+  throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has an INT96 timestamp outside of the range of its type " +
+                                        type_.ToString() + ", in file \"" + std::string(file_) + "\"");
 }
 
 // A column of up to 18 digits is stored in 64 bits in many places. Only a field of more than eight bytes can

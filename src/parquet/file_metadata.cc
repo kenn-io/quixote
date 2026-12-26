@@ -10,6 +10,7 @@
 #include "file.h"
 #include "scan_predicate.h"
 #include "table_columns.h"
+#include "temporal.h"
 #include "runtime_filter.h"
 #include "utf8_check.h"
 #include "quixote/error.h"
@@ -142,21 +143,31 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {4, false, 2};
     return Type::Float32;
   }
+  // Without an annotation or with that of a UUID. Everything else with a fixed length, like an INTERVAL, is not known here.
+  if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY && !field.__isset.converted_type &&
+      (field.__isset.logicalType ? set.UUID && field.type_length == int32_t{kUuidBytes} : field.type_length > 0)) {
+    const bool uuid = field.__isset.logicalType;
+    encoding = {.bytes = 0, .big_endian = false, .fixed = static_cast<uint32_t>(field.type_length), .uuid = uuid};
+    return uuid ? Type(Type::Utf8) : Type::Binary();
+  }
   // A column of a program that has a type for NULL alone. An untyped NULL is an INTEGER in SQL too.
   if (field.type == format::Type::INT32 && field.__isset.logicalType && set.UNKNOWN && !field.__isset.converted_type) {
     encoding = {4, false};
     return Type::Int32;
   }
-  if (field.type == format::Type::BYTE_ARRAY && !field.__isset.logicalType && !field.__isset.converted_type) {
+  if (field.type == format::Type::BYTE_ARRAY) {
+    const bool annotated = field.__isset.logicalType || field.__isset.converted_type;
+    const auto is = [&](bool logical, format::ConvertedType::type converted) {
+      return annotated && (!field.__isset.logicalType || logical) && (!field.__isset.converted_type || field.converted_type == converted);
+    };
     encoding = {0, false};
-    return Type::Binary();
+    if (!annotated || is(set.BSON, format::ConvertedType::BSON)) return Type::Binary();
+    if (is(set.STRING, format::ConvertedType::UTF8) || is(set.JSON, format::ConvertedType::JSON) ||
+        is(set.ENUM, format::ConvertedType::ENUM)) return Type::Utf8;
   }
-  if (field.type == format::Type::BYTE_ARRAY &&
-      (field.__isset.logicalType || field.__isset.converted_type) &&
-      (!field.__isset.logicalType || set.STRING) &&
-      (!field.__isset.converted_type || field.converted_type == format::ConvertedType::UTF8)) {
-    encoding = {0, false};
-    return Type::Utf8;
+  if (field.type == format::Type::INT96 && !field.__isset.logicalType && !field.__isset.converted_type) {
+    encoding = {8, false, kInt96Bytes};
+    return Type::Timestamp(TimeUnit::Micro);  // Nanoseconds would end in 2262, and many files have the year 9999.
   }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
     Unsupported(TypeInFile(field));
@@ -533,6 +544,25 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
 }
 
 namespace {
+// Each INT96 has the nanoseconds of a day, and then the number of that day, counted from the year 4714 BC. What a column
+// has no digits for is cut off towards the past, as in DuckDB.
+bool ConvertInt96(TimeUnit unit, std::span<const std::byte> from, std::byte* to) {
+  constexpr int64_t kDayOf1970 = 2'440'588;
+  const int64_t ticks = TicksPerSecond(unit), nanos_per_tick = 1'000'000'000 / ticks;
+  bool fit = true;
+  for (size_t i = 0; i < from.size() / kInt96Bytes; ++i) {
+    int64_t nanos;
+    int32_t day;
+    std::memcpy(&nanos, from.data() + i * kInt96Bytes, sizeof(nanos));
+    std::memcpy(&day, from.data() + i * kInt96Bytes + sizeof(nanos), sizeof(day));
+    const Int128 time = Int128(day - kDayOf1970) * (86'400 * ticks) + nanos / nanos_per_tick - (nanos % nanos_per_tick < 0);
+    const auto value = static_cast<int64_t>(time);
+    fit &= value == time;
+    std::memcpy(to + i * sizeof(value), &value, sizeof(value));
+  }
+  return fit;
+}
+
 struct Half { uint16_t bits; };
 float FromHalf(Half half) {
   const uint32_t sign = (half.bits & 0x8000U) << 16, bits = half.bits & 0x7FFFU;
@@ -544,7 +574,21 @@ float FromHalf(Half half) {
 }
 }  // namespace
 
-void WidenNumbers(Type wide, uint8_t stored, std::span<const std::byte> from, std::byte* to) {
+void WriteUuid(const std::byte* from, std::byte* to) {
+  static constexpr auto digits = [] {
+    std::array<std::array<char, 2>, 256> pairs{};
+    for (size_t i = 0; i < pairs.size(); ++i) pairs[i] = {"0123456789abcdef"[i / 16], "0123456789abcdef"[i % 16]};
+    return pairs;
+  }();
+  for (size_t i = 0; i < kUuidBytes; ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) *to++ = std::byte{'-'};
+    std::memcpy(to, digits[std::to_integer<uint8_t>(from[i])].data(), 2);
+    to += 2;
+  }
+}
+
+bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to) {
+  if (to_type.id() == TypeId::Timestamp) return ConvertInt96(to_type.unit(), from, to);
   const auto widen = [&]<class Narrow, class Wide>(Narrow, Wide) {
     const auto* in = from.data();
     const auto count = from.size() / sizeof(Narrow);
@@ -557,10 +601,11 @@ void WidenNumbers(Type wide, uint8_t stored, std::span<const std::byte> from, st
       std::memcpy(to + i * sizeof(Wide), &number, sizeof(Wide));
     }
   };
-  if (wide == Type::Float32) widen(Half{}, float{});
-  else if (wide.is_floating()) stored == sizeof(Half) ? widen(Half{}, double{}) : widen(float{}, double{});
-  else if (wide.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
+  if (to_type == Type::Float32) widen(Half{}, float{});
+  else if (to_type.is_floating()) stored == sizeof(Half) ? widen(Half{}, double{}) : widen(float{}, double{});
+  else if (to_type.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
   else widen(int32_t{}, int64_t{});
+  return true;
 }
 
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding) {
@@ -705,22 +750,28 @@ bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndex
 
 namespace {
 struct FilterIndex {
-  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), wide(resource), stats(resource) {}
+  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), converted(resource), stats(resource) {}
   WireBytes bytes; // owns the strings referenced by stats
-  std::pmr::vector<int64_t> wide; // or these numbers, if the file has narrower ones
+  std::pmr::vector<char> converted; // or these values, if those of the column are not as in the file
   std::pmr::vector<PageStats> stats;
   size_t page = 0;
   PageStats segment; // Bounds and null counts for the current row interval.
 };
 
-// The bytes of a number of a wide type, which stands at the beginning of `number`.
-std::string_view WideBytes(Type type, const int64_t& number) {
-  return {reinterpret_cast<const char*>(&number), type == Type::Float32 ? sizeof(float) : sizeof(number)};
+// How many bytes a bound has in the file and in the column. Zeros if it is the same in both.
+struct BoundSizes { size_t stored, converted; };
+BoundSizes SizesOfBound(Type type, const ValueEncoding& encoding) {
+  if (encoding.uuid) return {kUuidBytes, encoding.fixed_length()};
+  if (!encoding.stored) return {0, 0};
+  return {encoding.stored, type == Type::Float32 ? sizeof(float) : sizeof(int64_t)};
 }
 
-std::string_view WideBound(Type type, std::string_view bound, int64_t& to) {
-  WidenNumbers(type, static_cast<uint8_t>(bound.size()), std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
-  return WideBytes(type, to);
+std::string_view ConvertBound(Type type, const ValueEncoding& encoding, std::string_view bound, char* to) {
+  const auto from = std::as_bytes(std::span(bound));
+  auto* const bytes = reinterpret_cast<std::byte*>(to);
+  if (encoding.uuid) WriteUuid(from.data(), bytes);
+  else ConvertNumbers(type, encoding.stored, from, bytes);
+  return {to, SizesOfBound(type, encoding).converted};
 }
 
 bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
@@ -761,8 +812,9 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
     return true;
   });
   if (!valid || (fields & 30) != 30) return false;
-  const size_t width = encoding.stored ? encoding.stored : encoding.bytes;
-  if (encoding.stored) dest.wide.resize(2 * pages.size());
+  const auto [stored, converted] = SizesOfBound(type, encoding);
+  const size_t width = stored ? stored : encoding.bytes;  // Zero if it can be any.
+  dest.converted.resize(2 * pages.size() * converted);
   for (size_t i = 0; i < pages.size(); ++i) {
     auto& s = dest.stats[i];
     if (s.null_count > pages[i].rows ||
@@ -771,13 +823,13 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
       if (!s.lower->empty() || !s.upper->empty()) return false;
       s.lower.reset();
       s.upper.reset();
-    } else if (type.has_byte_offsets()) {
-      if (*s.lower > *s.upper) return false;
     } else {
-      if (s.lower->size() != width || s.upper->size() != width) return false;
-      if (encoding.stored) {
-        s.lower = WideBound(type, *s.lower, dest.wide[2 * i]);
-        s.upper = WideBound(type, *s.upper, dest.wide[2 * i + 1]);
+      if (width && (s.lower->size() != width || s.upper->size() != width)) return false;
+      if (type.has_byte_offsets() && *s.lower > *s.upper) return false;
+      if (stored) {
+        auto* const to = dest.converted.data() + 2 * i * converted;
+        s.lower = ConvertBound(type, encoding, *s.lower, to);
+        s.upper = ConvertBound(type, encoding, *s.upper, to + converted);
       }
       if (type == Type::Boolean && (uint8_t(s.lower->front()) > 1 || uint8_t(s.upper->front()) > 1 ||
                                     *s.lower > *s.upper)) return false;
@@ -1575,9 +1627,13 @@ class GroupDecoder {
         chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY,
                                           E::BYTE_STREAM_SPLIT, E::DELTA_BINARY_PACKED});
         break;
-      case format::Type::FLOAT: case format::Type::DOUBLE: case format::Type::FIXED_LEN_BYTE_ARRAY:
+      case format::Type::FLOAT: case format::Type::DOUBLE:
         chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY,
                                           E::BYTE_STREAM_SPLIT});
+        break;
+      case format::Type::FIXED_LEN_BYTE_ARRAY:
+        chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY,
+                                          E::BYTE_STREAM_SPLIT, E::DELTA_BYTE_ARRAY});
         break;
       default:
         chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY});
@@ -1800,8 +1856,15 @@ struct FooterSchema {
 
 // Whether each value of a file is one of the wider type of the table, without a decision about it. A date has no time
 // of day, and an integer has no scale, so these are no timestamps and decimals. For numbers that take fewer bytes in
-// the file than the eight in the table, `encoding` says so then.
+// the file than the eight in the table, `encoding` says so then. INT96 says neither the unit nor the zone of its timestamps,
+// so there the table decides.
 bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
+  // The 16 bytes of a UUID are there for who asks for them.
+  if (encoding.uuid && want == Type::Binary()) {
+    encoding.uuid = false;
+    return true;
+  }
+  if (encoding.stored == kInt96Bytes) return want.id() == TypeId::Timestamp;
   if (type.id() == TypeId::Decimal128) return want.id() == type.id() && want.scale() == type.scale() && want.precision() > type.precision();
   const bool integers = type.integer_bits() && want.integer_bits() > type.integer_bits() &&
                         type.is_unsigned_integer() == want.is_unsigned_integer();
@@ -1995,7 +2058,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
       continue;
     }
     auto& source = sources->emplace_back(field.type);
-    if (!field.type.is_nested()) source.stored = encodings.front().stored;
+    if (!field.type.is_nested()) source.encoding = encodings.front();
     result.schema.fields.push_back(field);
     result.encodings.push_back(encodings.front());
     auto& nested = result.leaves.emplace_back();
@@ -2008,7 +2071,8 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
       const auto leaf = roots[index].first_leaf + l;
       if (leaf >= leaves.size() || plan->slots[leaf] == SIZE_MAX)
         throw EngineError(ErrorCode::Internal, "Parquet field does not match its schema");
-      const bool type_order = parsed.column_orders.size() == leaves.size() &&
+      // The bounds of INT96 are not used, because writers did not agree on their order.
+      const bool type_order = parsed.column_orders.size() == leaves.size() && encodings[l].stored != kInt96Bytes &&
           parsed.column_orders[leaf].__isset.TYPE_ORDER &&
           !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;
@@ -2102,7 +2166,7 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
   FooterColumns::Constants constants;
   if (table) {
     static const std::map<std::string, Value> none;
-    const auto& values = file ? *file->values : none;
+    const auto& values = file && file->values ? *file->values : none;
     for (size_t c = 0; c < schema.refused.size(); ++c)
       if (schema.refused[c] && !values.contains(table->columns()[c].name)) std::rethrow_exception(schema.refused[c]);
     // In a file without field IDs, the value of a partition comes before a field that has the right name.
@@ -2150,9 +2214,15 @@ uint8_t* FooterReader::Place(size_t bytes) {
   return block_.get() + used_ - bytes;
 }
 
+void RefuseFile(ErrorCode code, std::string_view why, std::string_view file) {
+  std::string message(why);
+  if (!file.empty()) message += " (Parquet file '" + std::string(file) + "')";
+  throw EngineError(code, std::move(message));
+}
+
 Footer FooterReader::Read(const File& file) {
   const auto size = file.size();
-  if (size < 12) Invalid("Parquet file is too short");
+  if (size < 12) RefuseFile(ErrorCode::Invalid, "Parquet file is too short", file.path());
   std::array<std::byte, 4> header;
   std::array<std::byte, 8> trailer;
   std::vector<std::byte> end;
@@ -2168,13 +2238,14 @@ Footer FooterReader::Read(const File& file) {
     file.Read(0, header);
     file.Read(size - 8, trailer);
   }
-  if (!std::memcmp(trailer.data() + 4, "PARE", 4)) Unsupported("encrypted Parquet is unsupported");
+  if (!std::memcmp(trailer.data() + 4, "PARE", 4))
+    RefuseFile(ErrorCode::NotImplemented, "encrypted Parquet is unsupported", file.path());
   if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
-    Invalid("invalid Parquet magic");
+    RefuseFile(ErrorCode::Invalid, "invalid Parquet magic", file.path());
   uint32_t length = 0;
   for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
   if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)
-    Invalid("invalid Parquet footer length");
+    RefuseFile(ErrorCode::Invalid, "invalid Parquet footer length", file.path());
   auto* const begin = Place(size_t{length} + CompactReader::kPadding);
   const auto start = size - 8 - length;
   const auto known = std::min<size_t>(length, end.size());
@@ -2195,8 +2266,9 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     try { return decode(); }
     catch (const EngineError& error) {
       const auto* file = file_of(f);
-      if (!file || file->name.empty()) throw;
-      throw EngineError(error.code(), std::string(error.what()) + " (Parquet file '" + std::string(file->name) + "')");
+      // A budget that is too small is not the fault of this file.
+      if (!file || error.code() == ErrorCode::ResourceLimit || error.code() == ErrorCode::Cancelled) throw;
+      RefuseFile(error.code(), error.what(), file->name);
     }
   };
   std::vector<FileMetadata> files;
@@ -2253,24 +2325,28 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
       rows_(std::move(rows)), positions_(std::move(positions)), constants_(std::move(constants)),
       slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
-  size_t wide_bytes = 0;
+  size_t bound_bytes = 0;
   for (size_t c = 0; c < sources_->size(); ++c) {
     const auto& source = (*sources_)[c];
-    if (!source.stored) continue;
-    wide_bounds_.resize(sources_->size());
-    auto& wide = wide_bounds_[c];
-    wide.resize(rows_.size());
-    wide_bytes += wide.capacity() * sizeof(wide[0]);
+    const auto [stored, converted] = SizesOfBound(source.type, source.encoding);
+    if (!stored) continue;
+    converted_bounds_.resize(sources_->size());
+    auto& bounds = converted_bounds_[c];
+    bounds.resize(2 * rows_.size() * converted);
+    bound_bytes += bounds.capacity();
     for (size_t group = 0; group < rows_.size(); ++group) {
       const auto range = ReadStoredRange(source, group);
-      if (range.lower && range.lower->size() == source.stored) WideBound(source.type, *range.lower, wide[group][0]);
-      if (range.upper && range.upper->size() == source.stored) WideBound(source.type, *range.upper, wide[group][1]);
+      auto* to = bounds.data() + 2 * group * converted;
+      for (const auto& bound : {range.lower, range.upper}) {
+        if (bound && bound->size() == stored) ConvertBound(source.type, source.encoding, *bound, to);
+        to += converted;
+      }
     }
   }
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t) +
                                             constants_.capacity() * sizeof(constants_[0]) +
-                                            wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
+                                            converted_bounds_.capacity() * sizeof(converted_bounds_[0]) + bound_bytes);
 }
 
 bool FooterColumns::IsFooterOf(const File& file) const {
@@ -2304,15 +2380,14 @@ ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
   const auto& source = (*sources_)[c];
   if (source.type.is_nested()) return {};
   auto range = ReadStoredRange(source, group);
-  if (source.stored) {
-    const auto& wide = wide_bounds_[c][group];
-    // A bound of another size says nothing. It must not pass for one that was widened.
-    const auto bound = [&](auto& stored, const int64_t& number) {
-      if (stored && stored->size() == source.stored) stored = WideBytes(source.type, number);
-      else stored.reset(), range.exact_bounds = range.extremes = false;
-    };
-    bound(range.lower, wide[0]);
-    bound(range.upper, wide[1]);
+  if (const auto [stored, converted] = SizesOfBound(source.type, source.encoding); stored) {
+    const auto* from = converted_bounds_[c].data() + 2 * group * converted;
+    // A bound of another size says nothing. It must not pass for one that was converted.
+    for (auto* bound : {&range.lower, &range.upper}) {
+      if (*bound && (*bound)->size() == stored) *bound = std::string_view(from, converted);
+      else bound->reset(), range.exact_bounds = range.extremes = false;
+      from += converted;
+    }
   }
   return range;
 }
@@ -2322,6 +2397,10 @@ ColumnRange FooterColumns::ReadStoredRange(const Source& source, size_t group) c
   const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
   auto range = MakeRange(chunk);
   ReadStatistics(chunk, rows_[group], source.type, leaf.type_order, range);
+  if (const int64_t each = source.encoding.fixed_length()) {
+    const auto values = std::max<int64_t>(chunk.num_values - std::max<int64_t>(range.null_count, 0), 0);
+    range.logical_string_bytes = values > INT64_MAX / each ? -1 : values * each;
+  }
   return range;
 }
 
@@ -2358,6 +2437,8 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
     double most = 0;
     if (!text) {
       decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
+    } else if (const auto each = (*sources_)[c].encoding.fixed_length()) {
+      decoded += values * each;
     } else if (chunk.string_bytes) {
       decoded += static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
     } else if (chunk.literal_strings) {
@@ -2403,6 +2484,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
                           const std::shared_ptr<MemoryLedger>& ledger, const Share& share) {
   std::vector<Footer> footers;
   footers.push_back(FooterReader(1).Read(file));
-  return std::move(DecodeFooters(std::move(footers), columns, ledger, share).front());
+  const TableFile named{file.path()};
+  return std::move(DecodeFooters(std::move(footers), columns, ledger, share, nullptr, {&named, 1}).front());
 }
 }  // namespace quixote::detail::parquet_scan

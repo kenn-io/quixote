@@ -20,6 +20,7 @@
 #include "small_keys.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <map>
 #include <memory_resource>
 #include <optional>
@@ -313,10 +314,16 @@ class GroupState {
                        size_t contexts, uint64_t input_rows = 0);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
-  Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
+  // The keys of so many words of the bitmap, with their counts. `rows` is how many there are, if the caller has counted.
+  Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words, std::optional<size_t> rows = {}) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
+  size_t DistinctRows(size_t begin, size_t words) const;
   // A merge claim covers one block of 16-bit key offsets.
   static constexpr size_t kDenseBlockWords = (size_t{1} << 16) / 64;
+  // A batch from the arrays costs far more than the words that it covers if only a few keys come from a wide range. So it
+  // goes on until it has enough keys. But it ends after so many words, so that others can help and a cancelled query stops
+  // soon.
+  static constexpr size_t kDenseStepWords = 64 * kDenseBlockWords;
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
@@ -326,6 +333,13 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
+  // The most memory that MaterializeDistinct and a few new groups take at once. The arrays for the rows double then, one
+  // after the other, and the lookup has at least two places for each.
+  uint64_t MaterializePeak() const {
+    const uint64_t rows = distinct_count_ + 1;
+    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator)) +
+        std::bit_ceil(2 * rows) * sizeof(uint32_t);
+  }
   // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
   bool FitsDense(const GroupState& hashed) const;
   void AddToDense(const GroupState& hashed);

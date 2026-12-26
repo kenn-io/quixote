@@ -206,6 +206,24 @@ def test_decimal_scan_and_null_peers(tmp_path):
     assert actual.to_pydict() == expected.to_pydict()
 
 
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("frame", [None, qe.rows_between(None, None)], ids=["all", "unbounded"])
+@pytest.mark.parametrize("numbers", [
+    ["999999999.999", "1.000"], ["-999999999.999", "-2.500"], [None, "-999999999.999", "-2.500", "123456.789"],
+    ["1.000", "999999999.999", None, "-999999999.999", "-1.000"],
+], ids=str)
+def test_extremes_of_decimals_that_a_file_holds_in_several_widths(tmp_path, numbers, frame):
+    """A row group with small numbers holds them in four bytes, one with large ones in eight."""
+    values = [None if n is None else Decimal(n) for n in numbers]
+    path = tmp_path / "numbers.parquet"
+    pq.write_table(pa.table({"x": pa.array(values, pa.decimal128(12, 3))}), path, row_group_size=1)
+    result = qe.scan_parquet(str(path)).window(
+        qe.col("x").min().alias("least"), qe.col("x").max().alias("most"), frame=frame).collect().to_arrow()
+    there = [value for value in values if value is not None]
+    assert result["least"].to_pylist() == [min(there)] * len(values)
+    assert result["most"].to_pylist() == [max(there)] * len(values)
+
+
 def test_nan_signed_zero_and_null_order_peers():
     t = pa.table({"id": range(8), "v": [float("nan"), -0., None, 4., float("nan"), 0., None, 4.]})
     with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:

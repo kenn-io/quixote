@@ -29,6 +29,15 @@ NULLS = {
 SIZES = [1, 7, 8, 9, 63, 64, 65, 200, 1003]
 
 
+def distinct_nulls():
+    """One pattern for each size and set of nulls. In few rows, many of the patterns are the same."""
+    cases = {}
+    for rows in SIZES:
+        for nulls, there in NULLS.items():
+            cases.setdefault(tuple(there(i, rows) for i in range(rows)), (nulls, rows))
+    return list(cases.values())
+
+
 def write(path, table, **options):
     with qe.Session() as session:
         session.sql("SELECT * FROM t", tables={"t": table}).write_parquet(path, **options)
@@ -46,8 +55,7 @@ def check(path, table):
     assert ours == theirs
 
 
-@pytest.mark.parametrize("rows", SIZES)
-@pytest.mark.parametrize("nulls", NULLS)
+@pytest.mark.parametrize(("nulls", "rows"), distinct_nulls())
 def test_nulls_of_flat_columns(tmp_path, nulls, rows):
     there = [NULLS[nulls](i, rows) for i in range(rows)]
     column = lambda make, kind: pa.array([make(i) if there[i] else None for i in range(rows)], kind)
@@ -66,8 +74,7 @@ def test_nulls_of_flat_columns(tmp_path, nulls, rows):
     check(tmp_path / "t.parquet", table)
 
 
-@pytest.mark.parametrize("rows", SIZES)
-@pytest.mark.parametrize("nulls", NULLS)
+@pytest.mark.parametrize(("nulls", "rows"), distinct_nulls())
 def test_nulls_of_nested_columns(tmp_path, nulls, rows):
     there = [NULLS[nulls](i, rows) for i in range(rows)]
     table = pa.table({
@@ -167,12 +174,12 @@ def test_integers_without_any_order_stay_plain(tmp_path, kind, nested):
     assert pq.read_table(tmp_path / "t.parquet").equals(table)
 
 
-@pytest.mark.parametrize("kind", [pa.uint64(), pa.timestamp("us"), pa.list_(pa.int64())], ids=str)
+@pytest.mark.parametrize("kind", [pa.list_(pa.uint64()), pa.list_(pa.timestamp("us")), pa.list_(pa.int64())], ids=str)
 def test_the_codec_decides_between_deltas_and_plain(tmp_path, kind):
     """Deltas take fewer bits for values that repeat in blocks, but hide the repetition from Zstd."""
     generator = random.Random(5)
     numbers = [n for _ in range(4000) for n in [generator.randrange(2**45)] * 5]
-    table = pa.table({"t": pa.array([numbers[i:i + 2] for i in range(0, 20_000, 2)] if pa.types.is_list(kind) else numbers, kind)})
+    table = pa.table({"t": pa.array([numbers[i:i + 2] for i in range(0, 20_000, 2)], kind)})
     for codec in ("uncompressed", "zstd"):
         chunk = write(tmp_path / f"{codec}.parquet", table, compression=codec).metadata.row_group(0).column(0)
         assert ("DELTA_BINARY_PACKED" in chunk.encodings) == (codec == "uncompressed")
@@ -246,7 +253,7 @@ def test_more_memory_never_makes_the_write_of_a_second_column_fail(tmp_path, cod
             except qe.ResourceLimitError:
                 return False
 
-    limits = range(2 << 20, 7 << 19, 1 << 14)
+    limits = range(3 << 19, 7 << 19, 1 << 14)
     results = [works(limit) for limit in limits]
     assert results == sorted(results) and set(results) == {False, True}
     assert pq.read_table(path).equals(table)

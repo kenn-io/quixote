@@ -87,3 +87,14 @@ def test_parts_of_a_value_can_be_null(session, query, rows, expected):
     assert result["v"].to_pylist() == expected
     kind = result.schema.field("v").type
     assert (kind.field(0) if pa.types.is_struct(kind) else kind.value_field).nullable
+
+
+@pytest.mark.parametrize("what", ["TABLE {} t AS SELECT 2 AS a", "TABLE {} t (a INT)", "VIEW {} t AS SELECT 2 AS a", "TEMP TABLE {} t AS SELECT 2 AS a"])
+def test_replacing_and_keeping_an_old_table_exclude_each_other(session, what):
+    # DuckDB refuses this too.
+    session.execute("CREATE TABLE t AS SELECT 1 AS a")
+    with pytest.raises(ValueError, match="either OR REPLACE or IF NOT EXISTS"):
+        session.execute("CREATE OR REPLACE " + what.format("IF NOT EXISTS"))
+    assert pa.table(session.sql("SELECT * FROM t").collect()).to_pydict() == {"a": [1]}
+    session.execute("CREATE TABLE IF NOT EXISTS t AS SELECT 2 AS a")
+    assert pa.table(session.sql("SELECT * FROM t").collect()).to_pydict() == {"a": [1]}

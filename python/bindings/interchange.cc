@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
 #include "interchange/internal.h"
+#include "table_source.h"
 #include <cerrno>
 #include <exception>
 #include <nanobind/stl/unique_ptr.h>
@@ -169,7 +170,7 @@ struct PythonStream {
     stream->private_data = nullptr;
   }
 };
-class PythonSource final : public BatchSource {
+class PythonSource final : public BatchSource, public detail::UncheckedReads {
  public:
   explicit PythonSource(std::shared_ptr<CallbackError> error) : error_(std::move(error)) {}
   const Schema& schema() const override { return inner->schema(); }
@@ -178,6 +179,9 @@ class PythonSource final : public BatchSource {
     catch (...) { error_->Rethrow(); throw; }
   }
   void RequestCancel() noexcept override { inner->RequestCancel(); }
+  void LeaveCheckToReader() noexcept override {
+    if (auto* unchecked = dynamic_cast<detail::UncheckedReads*>(inner.get())) unchecked->LeaveCheckToReader();
+  }
   std::shared_ptr<BatchSource> inner;
  private:
   std::shared_ptr<CallbackError> error_;
@@ -239,6 +243,15 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
   if (nb::isinstance<Batch>(input)) {
     auto batch = nb::cast<Batch>(input);
     return std::make_unique<PyQuery>(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})), session.value);
+  }
+  if (nb::isinstance<PyStream>(input)) {
+    // Threads of a runtime cannot wait for its queries. And to read the stream to its end here could take forever: with
+    // other streams open, its query may not have begun, and wait for their memory. An error now leaves it as it is.
+    auto& stream = nb::cast<PyStream&>(input);
+    Busy busy(stream);
+    if (detail::RuntimeAccess::Bind(*stream.session).runtime == detail::RuntimeAccess::Bind(*session.value).runtime)
+      throw nb::value_error("a Stream cannot be read by a query of the same runtime; use the result of collect() instead, "
+                            "or the query itself in the same session");
   }
   if (IsPolarsLazyFrame(input)) {
     throw nb::type_error(

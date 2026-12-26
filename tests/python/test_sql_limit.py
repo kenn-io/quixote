@@ -31,6 +31,14 @@ def rows(result):
     return [tuple(row.values()) for row in result.to_pylist()]
 
 
+def check(session, db, sql):
+    """The rows are those of DuckDB, collected and as a stream."""
+    expected = rows(db.sql(sql).to_arrow_table())
+    assert rows(pa.table(session.sql(sql).collect())) == expected
+    with session.sql(sql).stream() as stream:
+        assert rows(pa.table(stream)) == expected
+
+
 @pytest.mark.parametrize("sql", [
     f"SELECT {N} AS n FROM t LIMIT 10", f"SELECT {N} AS n, i, s || '!' AS u FROM t LIMIT 40", f"SELECT {N} + i AS n FROM t LIMIT 5 OFFSET 7",
     # Nor for the rows that OFFSET skips.
@@ -49,18 +57,22 @@ def rows(result):
     f"SELECT {N} AS n FROM (SELECT t.s FROM t JOIN t AS u ON t.i = u.i ORDER BY t.i) q LIMIT 6",
     f"SELECT {N} * r AS n FROM (SELECT s, row_number() OVER (ORDER BY i) AS r FROM t ORDER BY r) q LIMIT 11",
     f"SELECT i, (SELECT max(n) FROM (SELECT {N} AS n FROM t LIMIT 5) q) AS m FROM t LIMIT 2",
-    f"WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r) SELECT k * 2 AS d FROM r LIMIT 5",
     f"SELECT * FROM (SELECT {N} AS n FROM t LIMIT 3) a UNION ALL SELECT * FROM (SELECT {N} FROM t LIMIT 2) b",
+])
+def test_rows_that_a_limit_leaves_out_are_not_computed(engines, sql):
+    check(*engines, sql)
+
+
+# These do not read the table, so they run once and not for each of its layouts.
+@pytest.mark.parametrize("sql", [
+    "WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r) SELECT k * 2 AS d FROM r LIMIT 5",
     # A limit of more than a batch of rows.
     "SELECT r + 1 AS n FROM range(90000) r WHERE r % 2 = 0 LIMIT 40000", "SELECT length(r::VARCHAR) AS n FROM range(90000) r WHERE r % 2 = 0 LIMIT 40000 OFFSET 3",
     "SELECT CAST(CASE WHEN r = 89000 THEN 'x' ELSE '1' END AS INTEGER) AS n FROM range(90000) r WHERE r % 2 = 0 LIMIT 34000",
 ])
-def test_rows_that_a_limit_leaves_out_are_not_computed(engines, sql):
-    session, db = engines
-    expected = rows(db.sql(sql).to_arrow_table())
-    assert rows(pa.table(session.sql(sql).collect())) == expected
-    with session.sql(sql).stream() as stream:
-        assert rows(pa.table(stream)) == expected
+def test_rows_that_a_limit_leaves_out_of_a_series_are_not_computed(sql):
+    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        check(session, db, sql)
 
 
 @pytest.mark.parametrize("sql", [

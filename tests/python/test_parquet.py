@@ -380,10 +380,7 @@ def test_errors_and_budget(tmp_path):
             bad.write_bytes(b"PAR1brokenPAR1")
             with pytest.raises(ValueError):
                 session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": pa.array([0], type=pa.timestamp("ns"))}), bad, compression="zstd", use_deprecated_int96_timestamps=True)
-            with pytest.raises(NotImplementedError):
-                session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": pa.array([b"abcde"], type=pa.binary(5))}), bad)
+            pq.write_table(pa.table({"x": pa.array([1], type=pa.decimal256(70))}), bad)
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
             pq.write_table(pa.table({"x": range(262144)}), bad, compression="NONE", use_dictionary=False)

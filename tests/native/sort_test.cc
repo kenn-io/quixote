@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "chosen_order.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "give_way.h"
 #include "runtime_factory.h"
 #include "kernels_ext.h"
@@ -1529,7 +1531,7 @@ void LargePartitionNeedsRoomForItsFunctions(bool room) {
       CHECK(invoke(state, 0) == InvokeResult::Ready);
       // Each context has to have 32 MiB for a range of the usual size. The results and indexes of the large partition
       // are below 500 KiB, and the functions keep more than 1 MiB for it.
-      const auto used = state.budget()->state()->used.load();
+      const auto used = state.budget()->state()->Used();
       ballast = MutableBuffer::Allocate(state.budget(), kLimit - used - kContexts * (32 << 20) - (room ? 4 << 20 : 1 << 20));
       while (input->Count() > (kRows - kLarge) / kBatch - 1 && invoke(state, 0) == InvokeResult::Ready) {}
       for (size_t context : {1, 2, 1, 2}) while (invoke(state, context) == InvokeResult::Ready) {}
@@ -2190,47 +2192,59 @@ void LargeLimitWorksInSteps() {
 }
 
 // Every wake-up readies all contexts of a query. So a sort that empties a full queue wakes the
-// producers that wait there once, when half of it is free, and nobody for the other batches.
+// producers that wait there once, when half of it is free, and nobody for the other batches. The second context stands
+// for them. The order of the steps is chosen here, since a thread of the plain pool would go on with the first context
+// until the end, and the second one would never have a turn.
 void SortWakesProducersOnceForHalfAQueue() {
   using namespace quixote::detail;
-  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  // The engine has made this batch. The runtime wakes all when a step lets go of memory of the application, and a heap
+  // lets go of a batch in each step.
+  Session maker(MakeTestRuntime({1, 1, 16 << 20}), 8 << 20);
+  const auto batch = maker.Sql("SELECT x + 0 AS x FROM (VALUES (5::BIGINT), (1), (4), (2), (3)) AS t(x)").Collect().batches().front();
+  const auto& schema = batch.schema();
   // The queue is full at 8 batches, or at 20 rows, which are 4 batches. A top-K of 2 rows keeps a heap.
   struct Case { size_t batches; uint64_t max_rows; std::optional<uint64_t> limit; std::vector<bool> blocked; };
   for (const auto& c : {Case{8, 0, {}, {true, true, true, false, false, false, false, false}},
                         Case{4, 20, {}, {true, false, false, false}},
                         Case{8, 0, 2, {true, true, true, false, false, false, false, false}}}) {
-    auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 256 << 20});
     Session session(runtime, 192 << 20);
-    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
-    input->internal_sink = true;
-    input->max_buffered = 8;
-    input->max_buffered_rows = c.max_rows;
-    for (size_t i = 0; i < c.batches; ++i) input->PushBatch(FixtureBatch(schema, {{5, 1, 4, 2, 3}}));
-    CHECK(input->Full());
-    input->producer_blocked = true;
-    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
-    plan->row_limit = c.limit;
-    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, input), plan, output, true);
-    std::vector<bool> blocked;
-    size_t visits = 0;
-    bool done = false;
-    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
-      if (done) return InvokeResult::Finished;
-      if (index == 1) {
-        ++visits;
-        return InvokeResult::Waiting;
-      }
-      const auto before = input->Count();
-      const auto result = invoke(state, 0);
-      if (input->Count() < before) blocked.push_back(input->producer_blocked);
-      if (input->Count()) return result;
-      done = true;
-      state.Wake();
-      return InvokeResult::Finished;
-    }, {}, {}, 2);
-    query->Wait();
-    CHECK(blocked == c.blocked);
-    CHECK(visits <= 2);  // when the query starts, and for the free half
+    size_t most = 0;
+    for (uint64_t seed = 0; seed < 20; ++seed) {
+      order->Seed(seed);
+      auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+      input->internal_sink = true;
+      input->max_buffered = 8;
+      input->max_buffered_rows = c.max_rows;
+      for (size_t i = 0; i < c.batches; ++i) input->PushBatch(batch);
+      CHECK(input->Full());
+      input->producer_blocked = true;
+      auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
+      plan->row_limit = c.limit;
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, input), plan, output, true);
+      std::vector<bool> blocked;
+      size_t visits = 0;
+      bool done = false;
+      auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+        if (done) return InvokeResult::Finished;
+        if (index == 1) {
+          ++visits;
+          return InvokeResult::Waiting;
+        }
+        const auto before = input->Count();
+        const auto result = invoke(state, 0);
+        if (input->Count() < before) blocked.push_back(input->producer_blocked);
+        if (input->Count()) return result;
+        done = true;
+        state.Wake();
+        return InvokeResult::Finished;
+      }, {}, {}, 2);
+      order->RunToEnd(*query);
+      CHECK(blocked == c.blocked);
+      CHECK(visits <= 2);  // when the query starts, and for the free half
+      most = std::max(most, visits);
+    }
+    CHECK(most == 2);
   }
 }
 
@@ -3444,6 +3458,58 @@ void WindowStreamingPartitionsBoundedMemory() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+// A scan can give the decimals of one row group in 4 bytes and those of the next one in 8. The least and
+// the largest value so far must not lose digits when a batch with narrower ones follows.
+void WindowExtremesAcrossDecimalWidths(size_t contexts, WindowFrame frame, std::vector<Cell> least, std::vector<Cell> most) {
+  using namespace quixote::detail;
+  const Schema schema{{{"d", Type::Decimal128(12, 3), true, {}}}, {}};
+  constexpr int64_t large = 999'999'999'999;
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->internal_sink = true;
+  input->max_buffered = 5;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  const auto push = [&]<class T>(std::vector<std::optional<T>> cells) {
+    auto values = MutableBuffer::Allocate(budget, cells.size() * sizeof(T));
+    auto valid = MutableBuffer::Allocate(budget, 1);
+    valid.data()[0] = {};
+    for (size_t i = 0; i < cells.size(); ++i) {
+      const T value = cells[i].value_or(0);
+      std::memcpy(values.data() + i * sizeof(T), &value, sizeof(T));
+      if (cells[i]) valid.data()[0] |= std::byte(1u << i);
+    }
+    const std::array columns{Column{std::move(values).Freeze(), std::move(valid).Freeze(), 0, sizeof(T)}};
+    input->PushBatch(MakeSinkBatch(budget, schema, cells.size(), columns));
+  };
+  push(std::vector<std::optional<int32_t>>{7, {}});
+  push(std::vector<std::optional<int64_t>>{large});
+  push(std::vector<std::optional<int32_t>>{{}, 1000, -2500});
+  push(std::vector<std::optional<int64_t>>{-large});
+  push(std::vector<std::optional<int32_t>>{3});
+  input->finished = true;
+  input->Notify();
+  auto plan = BindWindow(BindInput(schema), {}, {}, {Col("d").Min().Alias("least"), Col("d").Max().Alias("most")}, frame).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, contexts);
+  std::array<std::vector<Cell>, 2> results;
+  RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    for (size_t i = 0; i < contexts; ++i) invoke(state, i);
+    while (auto batch = output->TakeBatch())
+      for (size_t c = 0; c < 2; ++c) {
+        const auto& column = Columns(*batch)[c + 1];
+        for (size_t row = 0; row < batch->num_rows(); ++row) {
+          Int128 value;
+          std::memcpy(&value, column.values.data() + (column.offset + row) * sizeof(value), sizeof(value));
+          results[c].push_back(static_cast<int64_t>(value));
+        }
+      }
+    return output->finished ? InvokeResult::Finished : InvokeResult::Ready;
+  })->Wait();
+  CHECK(results[0] == least);
+  CHECK(results[1] == most);
+}
+
 void WindowTypedNarrowDecimalsAndEdgeValues() {
   using namespace quixote::detail;
   // Feed narrow 4-byte and 8-byte Decimal128 columns with non-zero offsets and nulls
@@ -4511,6 +4577,12 @@ void Windows() {
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
   WindowTypedNarrowDecimalsAndEdgeValues();
+  constexpr int64_t large = 999'999'999'999;
+  for (const size_t contexts : {1, 2}) {
+    WindowExtremesAcrossDecimalWidths(contexts, {}, std::vector<Cell>(8, -large), std::vector<Cell>(8, large));
+    WindowExtremesAcrossDecimalWidths(contexts, {WindowFrame::Unit::Rows, {}, 0},
+                                      {7, 7, 7, 7, 7, -2500, -large, -large}, {7, 7, large, large, large, large, large, large});
+  }
 }
 
 void Sorts() {

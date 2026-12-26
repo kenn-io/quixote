@@ -139,10 +139,16 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   `catalog.schema.table` whose catalog is not the session's own goes to `ResolveTable`,
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
-  `Query`. `StatementState::host_tables` is shared by every planner state of a statement.
-  Looking up a name that the thread is already looking up is an error, as a cyclic
-  view is. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
-  catalogs, so it never asks one.
+  `Query`. Every planner state of a statement shares the answers. Looking up a name that
+  the thread is already looking up is an error, as a cyclic view is.
+  `Catalog::BeginStatement` can return an object for the statement that answers instead, so that all tables come
+  from one snapshot. `StatementReads` has these objects and their answers until the last
+  planning ends, and with them the registered catalogs and the time of the statement. A
+  statement that the host plans to find an answer uses those of the statement around it,
+  which it finds through `ActiveStatement::Reads`. A version in `AT (...)` is part of
+  the key of an answer, like the arguments of a table function. A list of tables
+  (`ListTables`, ADBC `GetObjects`) plans views without host catalogs, so it never asks
+  one.
 - **Active statements** (`ActiveStatement`): the runtime lists each statement from
   before it is parsed until it ends, so that a cancel finds it while it is planned and
   has no query yet. `Session::Cancel()`, both `Close()` and the shutdown at the end of a
@@ -170,7 +176,8 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   (`BoundPlan::call`) on top of FROM and WHERE. The item then reads the step's column, so
   the call is never folded, pushed down, copied or pruned as an expression. Every other
   place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
-  can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
+  can skip. A call that takes an aggregate gets its step after the grouping and HAVING, by the same
+  rules. `CheckFunctionName` plans `name()` to find out whether a name is built in.
 - **Host aggregates** (`Session::RegisterAggregate`): the parser marks calls of registered names, so
   every rule for aggregates in a statement holds for them. A `GROUP BY` with such a call is a plan step
   of its own (`src/host_aggregate.cc`), and no rewrite moves across it. The ordinary grouping has many
@@ -179,16 +186,17 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   groups than threads, each thread merges one part of them from all sources, and a state that only one
   thread has goes over as it is. With fewer groups, threads merge the states of a group two at a time.
   States stay in memory, so at the memory limit the query ends.
-- **Host table functions** (`Session::RegisterTableFunction`): kept in the same snapshot, in
-  a map of their own. `table_functions.cc` puts the arguments of a call in `FROM`, by position
-  or by name, into the order of the declaration and evaluates them to literals of the declared
-  types. Nothing stands for an argument that the call leaves out, which is not the same as NULL.
-  `CallTableFunction` asks the host for a `Query`. It
-  shares `StatementState::host_tables` with host catalogs, by the function's name and the
-  exact values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
-  when the planner plans a part of the statement twice, and a call that is already running
-  on the thread is an error. If a parameter has no value yet, the planner records the declared type and stops
-  at the call as it does at `read_parquet(?)`: the host never sees an invented value.
+- **Host table functions** (`Session::RegisterTableFunction`): kept in the same
+  snapshot, in a map of their own. `table_functions.cc` puts the arguments of a call in
+  `FROM`, by position or by name, into the order of the declaration and evaluates them to
+  literals of the declared types. Nothing stands for an argument that the call leaves
+  out, which is not the same as NULL. `CallTableFunction` asks the host for a `Query`. It
+  is kept in `StatementState::host_tables`, by the function's name and the exact
+  values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
+  when the planner plans a part of the statement twice, and a call that is already
+  running on the thread is an error. If a parameter has no value yet, the planner records
+  the declared type and stops at the call as it does at `read_parquet(?)`: the host never
+  sees an invented value.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -216,7 +224,7 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterQuery(std::string name, Query query);`
   - `bool Unregister(std::string_view name);`
   - `void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);`
-  - `void RegisterCatalog(std::string name, <function (BindContext, schema, table) -> optional<Query>>);`
+  - `void RegisterCatalog(std::string name, <function (BindContext, TableName) -> optional<Query>>);`
   - `bool UnregisterCatalog(std::string_view name);`
   - `void RegisterFunction(std::string name, ScalarFunction function);`
   - `bool UnregisterFunction(std::string_view name);`

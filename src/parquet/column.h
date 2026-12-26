@@ -9,9 +9,12 @@
 #include "block_codec.h"
 #include "brotli_codec.h"
 #include "gzip_codec.h"
+#include <atomic>
 #include <unordered_map>
 
 namespace quixote::detail::parquet_scan {
+// How many bytes a page may have once its values are converted: as many as one in a file. A test can set less.
+std::atomic<uint64_t>& LargestConvertedPage();
 // Retain successful decompressions only. An exact comparison of compressed
 // bytes also detects an in-place edit between the two reads.
 class DecodedPages {
@@ -184,6 +187,9 @@ class ColumnReader {
   void CheckBooleansEnd() const;
   void FinishPage(Page);
   uint32_t CountPresent(uint32_t rows) const;
+  void Convert(std::span<const std::byte> from, std::byte* to) const;
+  // Writes values of a fixed length as those of a BYTE_ARRAY, and UUIDs as their texts.
+  void AddLengths(std::span<const uint8_t> values, std::byte* to) const;
   template <class Word> void ReadValues(Word* out, int count);
   template <class Word> void CheckDecimals(const Word* values, size_t count) const;
   template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels,

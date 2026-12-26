@@ -1,0 +1,113 @@
+"""Quick calls of public names that otherwise only slow tests use. They run on each version of Python."""
+from datetime import date, timedelta
+from decimal import Decimal
+import os
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+NAN = float("nan")
+
+
+def test_objects_have_the_public_types():
+    runtime = qe.default_runtime()
+    assert isinstance(runtime, qe.Runtime) and qe.default_runtime() is runtime
+    with qe.Session(runtime) as session:
+        session.register("t", pa.table({"k": [1, 1, 2], "v": [1.0, 2.0, 4.0]}))
+        query = session.sql("SELECT * FROM t")
+        assert isinstance(query, qe.Query) and isinstance(query.schema.fields[0], qe.Field)
+        assert isinstance(qe.col("v").sum(), qe.Expr) and isinstance(qe.rows_between(-1, 0), qe.WindowFrame)
+        assert isinstance(query.group_by("k"), qe.GroupedQuery)
+        result = query.collect(profile=True)
+        assert isinstance(result, qe.Result) and isinstance(result.profile, qe.QueryProfile)
+        assert result.profile.peak_spilled_bytes == 0 and runtime.stats()["peak_spilled_bytes"] >= 0
+        with query.stream() as stream:
+            assert isinstance(stream, qe.Stream) and all(isinstance(batch, qe.Batch) for batch in stream)
+
+
+def test_join_suffix_and_a_named_limit():
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("l", pa.table({"k": [1, 2, 3], "v": [10, 20, 30]}))
+        session.register("r", pa.table({"k": [2, 3, 4], "v": [200, 300, 400]}))
+        left, right = session.sql("SELECT * FROM l"), session.sql("SELECT * FROM r")
+        joined = left.join(right, on="k", suffix="_new").sort("k")
+        assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "k_new": [2, 3], "v_new": [200, 300]}
+        assert pa.table(left.sort("k").limit(n=1, offset=1).collect())["v"].to_pylist() == [20]
+        with pytest.raises(TypeError):
+            left.join(right, on="k", suffix=1)
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_parquet_columns_by_name(tmp_path):
+    pq.write_table(pa.table({"a": [1, 2], "b": ["x", "y"], "c": [0.5, 1.5]}), tmp_path / "t.parquet")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.scan_parquet(tmp_path / "t.parquet", columns=["c", "a"])
+        assert pa.table(query.collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
+
+
+def test_python_frames():
+    t = pa.table({"id": [1, 2, 3, 4, 5], "k": [1, 1, 2, 4, 7], "v": [10, None, 30, 40, 50],
+                  "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1), date(2024, 3, 7), date(2024, 5, 1)],
+                  "m": pa.array([Decimal("0.1"), Decimal("0.2"), Decimal("0.3"), Decimal("0.4"), Decimal("0.6")])})
+    v = qe.col("v")
+
+    def window(expression, frame, order_by="id"):
+        with make_runtime() as runtime, qe.Session(runtime) as session:
+            query = session.from_arrow(t).window(expression.alias("out"), order_by=order_by, frame=frame)
+            return pa.table(query.sort("id").collect())["out"].to_pylist()
+
+    assert window(v.sum(), qe.rows_between(-1, 0)) == [10, 10, 30, 70, 90]
+    assert window(v.sum(), qe.rows_between(None, None)) == [130] * 5
+    assert window(v.sum(), qe.rows_between(-1, 1, exclude="current_row")) == [None, 40, 40, 80, 40]
+    assert window(qe.count_rows(), qe.groups_between(-1, 0), "k") == [2, 2, 3, 2, 2]
+    assert window(qe.count_rows(), qe.range_between(-2, 0), "k") == [2, 2, 3, 2, 1]
+    assert window(qe.count_rows(), qe.range_between(Decimal("-0.1"), 0), "m") == [1, 2, 2, 2, 1]
+    assert window(qe.count_rows(), qe.range_between(-timedelta(days=7), 0), "d") == [1, 1, 2, 3, 1]
+    assert window(qe.count_rows(), qe.range_between((-1, "month"), None), "d") == [5, 5, 4, 4, 1]
+    assert window(v.first_value(), qe.rows_between(-1, None)) == [10, 10, None, 30, 40]
+    assert window(v.first_value(ignore_nulls=True), qe.rows_between(-1, None)) == [10, 10, 30, 30, 40]
+    assert window(v.last_value(ignore_nulls=True), None) == [10, 10, 30, 40, 50]
+    assert window(v.nth_value(3), None) == [None, None, 30, 30, 30]
+    assert window(v.nth_value(2, ignore_nulls=True), None) == [None, None, 30, 30, 30]
+    assert window(v.lag(ignore_nulls=True), None) == [None, 10, 10, 30, 40]
+    assert window(v.lead(2, default=0, ignore_nulls=True), None) == [40, 40, 50, 0, 0]
+    assert window(v.count_distinct(), qe.rows_between(-2, 0)) == [1, 1, 2, 2, 3]
+    assert window(v.stddev_pop(), qe.rows_between(-1, 0)) == [0.0, 0.0, 0.0, 5.0, 5.0]
+    assert window(v.any_value(), qe.rows_between(0, 1)) == [10, 30, 30, 40, 50]
+
+    for frame, order_by, error in [
+        (lambda: qe.rows_between("a", 0), "id", TypeError),
+        (lambda: qe.rows_between(-1.5, 0), "id", TypeError),
+        (lambda: qe.rows_between(-1, 0, exclude="row"), "id", ValueError),
+        (lambda: qe.range_between(-1, 0), ["id", "k"], ValueError),
+        (lambda: qe.range_between((-1, "fortnight"), 0), "d", ValueError),
+        (lambda: qe.range_between((0, "fortnight"), 0), "d", ValueError),
+        (lambda: qe.range_between((-1, "day"), 0), "id", TypeError),
+        (lambda: qe.range_between(NAN, 0), "id", ValueError),
+        (lambda: qe.range_between(-0.1, 0), "m", TypeError),
+    ]:
+        with pytest.raises(error):
+            window(v.sum(), frame(), order_by)
+    with pytest.raises(ValueError):
+        window(v.nth_value(0), None)
+
+
+def test_a_value_of_a_wrong_type_is_named():
+    x, by_time = qe.col("x"), qe.col("t").time_bucket
+    total = x.sum().alias("s")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(pa.table({"t": [1, 2], "x": [1.0, 2.0]}))
+        for call, message in [
+            (lambda: q.window([total]), "argument of its own"), (lambda: q.window(total, "x"), "argument of its own"),
+            (lambda: q.window_join(q, [total], start=None, end=None, on="t"), "argument of its own"),
+            (lambda: x.ewm_mean(span="3"), "span must be"), (lambda: x.ewm_mean(alpha=[1]), "alpha must be"),
+            (lambda: x.ewm_mean(half_life=("1", "day")), "count, unit"), (lambda: by_time((1, 2)), "count, unit"),
+            (lambda: q.fill_gaps("t", every=("day", 1)), "count, unit"), (lambda: qe.range_between((1, None), 0), "count, unit"),
+            (lambda: qe.rows_between(-1, 0, exclude=1), "exclude must be"),
+        ]:  # fmt: skip
+            with pytest.raises(TypeError, match=message):
+                call()

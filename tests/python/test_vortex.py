@@ -1,4 +1,5 @@
 import datetime
+import errno
 import os
 from decimal import Decimal
 from pathlib import Path
@@ -278,12 +279,48 @@ def test_overwrite_rule(session, tmp_path):
     source = sample()
     query = session.from_arrow(session.from_arrow(source).collect())
     query.sink_vortex(path)
-    with pytest.raises(OSError, match="already exists"):
+    with pytest.raises(FileExistsError, match="already exists") as error:
         query.sink_vortex(path)
+    assert error.value.filename == str(path)
+    missing = tmp_path / "missing" / "once.vortex"
+    with pytest.raises(FileNotFoundError) as error:
+        query.sink_vortex(missing)
+    assert error.value.filename == str(missing)
     profile = query.select(qe.col("id")).write_vortex(path, overwrite=True, profile=True)
     writer, = [op for op in profile.operators if op["name"] == "VortexWrite"]
     assert writer["rows_in"] == writer["rows_out"] == source.num_rows
     assert [field.name for field in session.scan_vortex(path).schema.fields] == ["id"]
+
+
+@requires_vortex
+def test_a_write_that_fails_halfway_names_the_file(session, tmp_path):
+    import resource
+
+    path = tmp_path / "large.vortex"
+    query = session.sql("SELECT range * 7919 % 100003 AS a FROM range(1000000)")
+    old = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10_000, old[1]))
+    try:
+        with pytest.raises(OSError, match="Vortex file") as error:
+            query.sink_vortex(path)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, old)
+    # Vortex does not say which number the system gave.
+    assert (error.value.errno, error.value.filename) == (errno.EIO, str(path)) and "/fd/" not in str(error.value)
+    assert os.listdir(tmp_path) == []
+
+
+@requires_vortex
+def test_reading_names_the_file(session, tmp_path):
+    (tmp_path / "forbidden.vortex").touch(mode=0)
+    for name in ["missing.vortex"] + ["forbidden.vortex"] * (os.geteuid() != 0):
+        path = str(tmp_path / name)
+        with pytest.raises(OSError) as expected:
+            open(path, "rb")
+        for read in (lambda: session.scan_vortex(path), lambda: session.sql(f"SELECT * FROM read_vortex('{path}')")):
+            with pytest.raises(type(expected.value)) as error:
+                read()
+            assert str(error.value) == str(expected.value) and error.value.filename == path
 
 
 @requires_vortex
@@ -293,6 +330,27 @@ def test_pathlike_and_list(session, tmp_path):
     session.from_arrow(pa.table({"id": pa.array([3], pa.int64())})).sink_vortex(str(second))
     result = pa.table(session.scan_vortex([first, str(second)]).collect())
     assert result.column("id").to_pylist() == [1, 2, 3]
+
+
+@requires_vortex
+def test_folder_and_pattern(session, tmp_path):
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    for name, ids in (("b", [3, 4]), ("a", [1, 2]), ("c", [5])):
+        session.from_arrow(pa.table({"id": pa.array(ids, pa.int64()), "x": ids})).sink_vortex(folder / f"{name}.vortex")
+
+    def ids(path, **options):
+        return pa.table(session.scan_vortex(path, **options).collect()).column("id").to_pylist()
+
+    # The same files as read_vortex and register find, in the same order.
+    for path, expected in ((folder, [1, 2, 3, 4, 5]), (folder / "[ab].vortex", [1, 2, 3, 4]), (str(folder / "*.vortex"), [1, 2, 3, 4, 5])):
+        assert ids(path) == ids(path, columns=["id"]) == expected
+        assert pa.table(session.sql(f"SELECT id FROM read_vortex('{path}')").collect()).column("id").to_pylist() == expected
+    assert ids([folder / "c.vortex", folder / "[ab]*"]) == [5, 1, 2, 3, 4]
+    with pytest.raises(OSError, match="no files matched Vortex pattern"):
+        session.scan_vortex(folder / "x*.vortex")
+    with pytest.raises(FileNotFoundError, match="contains no .vortex files"):
+        session.scan_vortex(tmp_path)
 
 
 @pytest.mark.skipif(bool(os.environ.get("QUIXOTE_TEST_VORTEX")), reason="checks a build without Vortex")
@@ -316,6 +374,13 @@ def test_sql_tables_accept_vortex_directories(session, tmp_path):
     session.register("listed", [folder, folder / "a.vortex"])
     listed = pa.table(session.sql("SELECT id FROM listed").collect())
     assert listed.column("id").to_pylist() == [0, 1, 2, 3, 0, 1]
+    # A wrong key leaves the name as it was.
+    with pytest.raises(ValueError, match="primary key column not found in listed: no"):
+        session.register("listed", folder, primary_key="no")
+    assert session.sql("SELECT id FROM listed").collect().num_rows == 6
+    session.register("listed", folder, primary_key="id")
+    described = pa.table(session.sql("DESCRIBE listed").collect()).to_pylist()
+    assert [row["key"] for row in described] == ["PRI"]
 
 
 @requires_vortex

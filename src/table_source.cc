@@ -42,6 +42,10 @@ void CheckSchema(const Schema& expected, const Schema& actual) {
   throw EngineError(ErrorCode::Type, message + " in its metadata");
 }
 
+void LeaveCheckToReader(BatchSource& source) noexcept {
+  if (auto* unchecked = dynamic_cast<UncheckedReads*>(&source)) unchecked->LeaveCheckToReader();
+}
+
 std::optional<Batch> ReadNext(BatchSource& source) {
   const ApplicationCall call;
   return source.Next();
@@ -55,7 +59,7 @@ class OpenedSource final : public BatchSource {
   const Schema& schema() const override { return schema_; }
 
   std::optional<Batch> Next() override { return Read(nullptr); }
-  std::optional<Batch> Read(const QueryState* query) {
+  std::optional<Batch> Read(const QueryState* query, bool reader_checks = false) {
     if (!open_) return {};
     std::optional<Batch> batch;
     try {
@@ -63,6 +67,7 @@ class OpenedSource final : public BatchSource {
         Drop(query);
         return {};
       }
+      if (reader_checks) LeaveCheckToReader(*source_);
       batch = ReadNext(*source_);
       if (batch) CheckSchema(schema_, batch->schema());
     } catch (...) {
@@ -260,8 +265,9 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
   return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open), std::move(bounds));
 }
 
-std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query) {
-  if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query);
+std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query, bool reader_checks) {
+  if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query, reader_checks);
+  if (reader_checks) LeaveCheckToReader(source);
   return ReadNext(source);
 }
 }  // namespace quixote::detail

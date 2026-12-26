@@ -66,9 +66,12 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `decimal.Decimal` to Decimal128, `bytes` to Binary, and a naive or UTC
   `datetime.datetime` to a microsecond timestamp. Use helpers such as
   `qe.lit_int8(-128)`, `qe.lit_uint64(2**64 - 1)` and `qe.lit_float32(1.5)` for
-  other numeric widths. Cast with type descriptors such as `qe.float32` and
-  `qe.uint16`. Integer membership lists accept the full UInt64 range.
-- Compare schema descriptors with `qe.Type.date64()`, `qe.Type.large_utf8()`,
+  other numeric widths, and `qe.lit_null(qe.Type.int64)` for a null of a type.
+  Integer membership lists accept the full UInt64 range.
+- Cast to the types in `qe.Type`, as in `qe.col("x").cast(qe.Type.int64)`, and
+  compare the fields of a schema with them. Simple types are values, such as
+  `qe.Type.utf8`, `qe.Type.date32` and `qe.Type.uint16`. The others are calls:
+  `qe.Type.decimal128(12, 2)`, `qe.Type.date64()`, `qe.Type.large_utf8()`,
   `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.timestamp("us")` and
   `qe.Type.timestamp("us", tz="UTC")`.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
@@ -93,9 +96,11 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.
+  `result.iter_batches()` goes through its batches.
   To read incrementally, use `with query.stream() as stream:` and call
   `batch.to_arrow()` (or `pa.record_batch(batch)`). The context manager closes
-  the stream even if you stop early.
+  the stream even if you stop early. A query cannot read a stream of its own
+  runtime: use the first query itself in the same session, or its `collect()`.
 
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
@@ -107,10 +112,11 @@ Importing `quixote` does not start any worker threads. The first top-level call
 or `qe.Session()` creates one shared default `Runtime` sized to your machine
 (and container cgroup limits on Linux):
 
-- `cpu_threads`: available process CPUs
+- `cpu_threads`: the CPU cores that the process may use
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
-- `memory_limit`: 80% of available RAM
+- `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
+  much of it is free at the moment does not matter
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
   all of it while they run, also while a stream waits, so a fifth query waits for one of
   the first four. Lower it to run more at the same time
@@ -151,11 +157,11 @@ such limit.
 
 ## Memory between queries
 
-On Linux a runtime keeps some memory that its queries have freed, so that the
-next query need not ask the system for it. Queries that follow each other
-closely then run faster, above all with many threads. By default the runtime
-keeps up to a quarter of its `memory_limit` and at most 8 GiB. With a
-`memory_limit` below 8 GiB it keeps none.
+On Linux with memory pages of 4 KiB, the usual size, a runtime keeps some memory
+that its queries have freed, so that the next query need not ask the system for
+it. Queries that follow each other closely then run faster, above all with many
+threads. By default the runtime keeps up to a quarter of its `memory_limit` and
+at most 8 GiB. With a `memory_limit` below 8 GiB it keeps none.
 
 The memory goes back to the system when a query or its result needs the room,
 after about two seconds without use, and when the runtime closes. The runtime
@@ -225,7 +231,7 @@ would then see others of the same moment that come after it. Pass
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
+Pass `spill_directory` to `Runtime` to let sorts, also those of windows, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 
@@ -237,8 +243,8 @@ in `actual`.
 ## Count distinct values
 
 Use `distinct()` to keep one copy of each row. Use `count_distinct()` to count
-different non-null values in a group. Omit the keys in `group_by().agg(...)`
-to count across the whole input.
+different non-null values in a group. To count across the whole input, use it
+in `select(...)`, or omit the keys in `group_by().agg(...)`.
 
 ```python
 --8<-- "examples/distinct_suppliers.py"
@@ -252,11 +258,14 @@ otherwise fails with the memory limit error.
 
 ## Nested Arrow columns
 
-Use `qe.col("order").struct_field("items")` to select a struct field.
-List expressions support `list_length()`, `list_element(index)` and
-`list_contains(value)`, and `slice(first, last)` returns some of the elements. Build a struct with ordered keyword arguments, such as
-`qe.struct_(id=qe.col("id"), items=qe.col("items"))`, and a list of values in each
-row with `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
+Use `qe.col("order").struct_field("items")` to select a struct field. List
+expressions support `list_length()`, `list_element(index)` and
+`list_contains(value)`, and `slice(first, last)` returns some of the elements.
+`list_element` counts from 0, and `slice` from 1 with both ends included: see
+[positions in a list](semantics.md#positions-in-a-list). Build a struct with
+ordered keyword arguments, such as `qe.struct_(id=qe.col("id"),
+items=qe.col("items"))`, and a list of values in each row with
+`qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
 int32; cast it to another list type.
 
 Inspect child descriptors through `type.fields`, `list_type.value_field` and

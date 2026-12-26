@@ -3,6 +3,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,8 @@ struct HostFunction;
 struct HostTableFunction;
 
 std::string FoldAscii(std::string_view text);
+// Whether an optional component reads and writes files of this format, by its lower-case name.
+bool KnownFileFormat(std::string_view format);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
 std::string FileFormatLabel(std::string_view format);
 
@@ -76,6 +79,13 @@ using SharedCatalogPayload = std::variant<TableCatalogEntry, FileCatalogEntry, V
 // A fresh, process-wide catalog object version.
 uint64_t NextCatalogVersion() noexcept;
 
+inline const Schema& SchemaOf(const SharedCatalogPayload& payload) noexcept {
+  if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
+  if (const auto* p = std::get_if<FileCatalogEntry>(&payload)) return p->schema;
+  if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
+  return std::get<ViewCatalogEntry>(payload).schema;
+}
+
 struct StoredCatalogObject {
   std::string catalog;
   std::string schema;
@@ -93,13 +103,12 @@ struct StoredCatalogObject {
   CatalogObjectKind kind() const noexcept {
     return std::holds_alternative<ViewCatalogEntry>(payload) ? CatalogObjectKind::View : CatalogObjectKind::Table;
   }
-  const Schema& table_schema() const noexcept {
-    if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
-    if (const auto* p = std::get_if<FileCatalogEntry>(&payload)) return p->schema;
-    if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
-    return std::get<ViewCatalogEntry>(payload).schema;
-  }
+  const Schema& table_schema() const noexcept { return SchemaOf(payload); }
 };
+
+// The columns of `schema` that a declared primary key names, spelled as there. Throws Invalid for a key without
+// columns, and for one that is unknown, ambiguous or listed twice.
+std::vector<std::string> ResolvePrimaryKey(std::string_view table, const Schema& schema, const std::vector<std::string>& columns);
 
 // Catalog of named tables and views, safe to share across ADBC connections on one
 // Database. A shared instance never stores QueryCatalogEntry (see above).
@@ -166,7 +175,8 @@ class DatabaseCatalog {
   friend class SessionCatalog;
   Key MakeKey(std::string_view schema, std::string_view name) const;
   // Pure builders: a new version derived from `base`; nothing is published.
-  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload) const;
+  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload,
+               std::vector<std::string> primary_key = {}) const;
   Version Without(const Version& base, std::string_view name, std::optional<CatalogObjectKind> expected_kind) const;
   std::string default_catalog_;
   std::string default_schema_;
@@ -182,16 +192,34 @@ using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
 using HostAggregates = std::map<std::string, std::shared_ptr<const HostAggregate>>;
 
-// What the host has answered to one statement: a table of a host catalog, by case-folded catalog, schema
-// and table, or a call of a table function, by "", "" and its case-folded name and by its arguments.
-// References to one table must read one query, and so must calls with the same values. All of a statement
-// reads one snapshot, in which a name stands for one registration.
+// What the host has answered to one statement: a table of one of its catalogs, by case-folded catalog, schema and table,
+// or a call of a table function, by "", "", its case-folded name and its arguments. In CatalogRead below, the catalog is
+// "", and a version of a table counts as an argument. References to one table must read one query, and so must calls
+// with the same values.
 using HostName = std::array<std::string, 3>;
 struct HostAnswer {
   TableFunctionArguments arguments;
   StoredCatalogObject table;
 };
 using HostTables = std::map<HostName, std::deque<HostAnswer>>;
+
+// A catalog of the host that a statement reads.
+struct CatalogRead {
+  std::shared_ptr<Catalog> catalog;
+  std::shared_ptr<CatalogTransaction> transaction = {};  // What Catalog::BeginStatement() has returned. Can be nothing.
+  bool beginning = true;
+  HostTables tables = {};
+};
+// What a statement shares with those that the host plans on its thread and session to find an answer, such as the
+// SQL of a view. All of them together read one moment.
+struct StatementReads {
+  int64_t time_us;
+  // What is registered when each of the statements that are being planned now starts, the one around all others first.
+  std::list<std::shared_ptr<const HostCatalogs>> hosts = {};
+  std::list<CatalogRead> catalogs = {};
+};
+
+std::shared_ptr<Catalog> FindHost(const std::shared_ptr<const HostCatalogs>& hosts, std::string_view catalog);
 
 // One consistent view of a session's temporary and main schemas, its host functions and
 // its host catalogs, taken once per statement so every table reference in it reads the same
@@ -203,6 +231,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
+  bool only_listed = false;  // Asks no catalog of the host, also none that a statement around this one reads.
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
@@ -242,7 +271,9 @@ class SessionCatalog {
                                          const std::function<bool()>& cancelled = {});
   // Registers a name so that it reads `payload`: a temporary registration also removes
   // the name from a session-owned main schema; a main one removes the temporary object.
-  void Register(bool temporary, std::string name, SharedCatalogPayload payload);
+  // With `primary_key`, no reader sees the object without its key, and a wrong key changes nothing.
+  void Register(bool temporary, std::string name, SharedCatalogPayload payload,
+                const std::vector<std::string>& primary_key = {});
   // Drops the object a statement would read: schema "" checks temp first, then main.
   // A visible object of another kind fails without removing anything.
   bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind,
@@ -314,7 +345,11 @@ struct CatalogAccess {
                                                        std::shared_ptr<DatabaseCatalog> shared_database);
   static void SetFormatHooks(Session& session, std::string format, FileFormatSqlHooks hooks);
   static void RegisterFileEntry(Session& session, std::string format, std::string name,
-                                std::vector<std::string> paths, Schema schema, bool temporary = false);
+                                std::vector<std::string> paths, Schema schema, bool temporary = false,
+                                const std::vector<std::string>& primary_key = {});
+  // Session::RegisterTable and RegisterQuery with a declared key, in one step.
+  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key);
+  static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
   static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
 };
@@ -328,9 +363,8 @@ namespace quixote::sql {
 void CheckFunctionName(const Session& session, const std::string& name);
 // Fails unless SQL could call `function`, apart from its name.
 void CheckTableFunction(const std::string& name, const TableFunction& function);
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement,
-                                  const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
-                                  bool is_temp);
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement, detail::CatalogSnapshot snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp);
 // The same for a list of tables, which must not ask the host. A view that reads a host catalog or a table
 // function does not plan without it, so this throws, and the caller lists it with the columns from its creation.
 Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,

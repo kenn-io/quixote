@@ -19,13 +19,24 @@ enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported
 struct ValueEncoding {
   uint8_t bytes;
   bool big_endian;
-  // Not 0 if the file has narrower numbers than the column: their width. The reader widens each page and the
-  // footer each bound, so that whatever comes after them only sees numbers of `bytes`.
+  // Not 0 if the numbers in the file have another width than those of the column: that width. The reader converts each
+  // page and the footer each bound, so that whatever comes after them only sees numbers of `bytes`.
   uint8_t stored = 0;
+  // Not 0 for texts and bytes that are all as long, so that the file has no lengths: how many bytes each has there. The
+  // reader puts a length before each one, and whatever comes after it sees them as in a BYTE_ARRAY.
+  uint32_t fixed = 0;
+  bool uuid = false;  // The column has the texts of these UUIDs.
+  // How many bytes each of them has in the column.
+  uint32_t fixed_length() const { return uuid ? 36 : fixed; }
 };
-// Turns INT32 into INT64, FLOAT into DOUBLE, or FLOAT16 into either of FLOAT and DOUBLE, for a column of the wide type.
-// `stored` is the width of the numbers in the file.
-void WidenNumbers(Type wide, uint8_t stored, std::span<const std::byte> from, std::byte* to);
+constexpr uint32_t kUuidBytes = 16;
+// Writes 36 characters: lower case, with hyphens. Texts have the same order as the bytes.
+void WriteUuid(const std::byte* from, std::byte* to);
+// The width of an INT96, which only holds timestamps, of files from before there was a type for them.
+constexpr uint8_t kInt96Bytes = 12;
+// Turns INT32 into INT64, FLOAT into DOUBLE, FLOAT16 into either of FLOAT and DOUBLE, or INT96 into a timestamp, for a
+// column of type `to_type`. `stored` is the width of the numbers in the file. False if a timestamp does not fit.
+bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
@@ -74,7 +85,7 @@ class FooterColumns {
     struct Leaf { size_t slot; bool type_order; };
     Type type;
     std::vector<Leaf> leaves;
-    uint8_t stored = 0;  // As in ValueEncoding, for a column that is not nested.
+    ValueEncoding encoding{0, false};  // Of a column that is not nested.
   };
   using Sources = std::vector<Source>;
 
@@ -129,8 +140,8 @@ class FooterColumns {
   std::vector<int64_t> rows_;
   std::vector<uint32_t> positions_;
   Constants constants_;
-  // For each column with wider numbers than the file has: the bounds of each row group.
-  std::vector<std::vector<std::array<int64_t, 2>>> wide_bounds_;
+  // For each column whose values are not as in the file: both bounds of each row group, side by side.
+  std::vector<std::vector<char>> converted_bounds_;
   size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
   std::optional<MetadataCharge> charge_;
@@ -170,6 +181,8 @@ struct Footer {
   uint32_t length;
   int64_t start;
 };
+// Throws an error about a file, with its name if it has one.
+[[noreturn]] void RefuseFile(ErrorCode code, std::string_view why, std::string_view file);
 // Reads the footers of a data set into shared blocks of memory. With a buffer for each
 // file, the kernel took longer to provide their pages than to copy the bytes.
 class FooterReader {
@@ -186,8 +199,8 @@ class FooterReader {
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
 // With the columns of a `table`, every file must have those instead or a value for them.
 struct TableFile {
-  std::string_view name;  // for errors
-  const std::map<std::string, Value>* values;  // see ParquetFile
+  std::string_view name;  // for errors, also without a `table`
+  const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
   const ParquetFieldIds* field_ids = nullptr;  // there too
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,

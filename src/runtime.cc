@@ -185,7 +185,8 @@ struct RuntimeState : MemoryObserver {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
     }
     if (!MayWait()) {
-      throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");
+      throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread, and this one runs a query of "
+                                                "the same runtime; collect what that query reads before it starts");
     }
   }
 
@@ -330,9 +331,8 @@ struct RuntimeState : MemoryObserver {
     std::lock_guard lock(mutex);
     if (closed || std::ranges::any_of(queries, [](const auto& query) { return query->phase_ == QueryState::Phase::Admission; }))
       return {};
-    const auto stats = ledger->stats();
-    if (stats.held_bytes >= options.memory_limit || stats.active_reserved_bytes >= options.memory_limit - stats.held_bytes ||
-        bytes > options.memory_limit - stats.held_bytes - stats.active_reserved_bytes) return {};
+    const auto [held, reserved] = ledger->commitments();
+    if (held >= options.memory_limit || reserved >= options.memory_limit - held || bytes > options.memory_limit - held - reserved) return {};
     return std::make_shared<QueryBudget>(ledger, bytes);
   }
 
@@ -340,20 +340,18 @@ struct RuntimeState : MemoryObserver {
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission) continue;
       try {
-        const auto stats = ledger->stats();
-        const auto held_free = stats.held_bytes >= options.memory_limit ? 0 :
-                               options.memory_limit - stats.held_bytes;
+        const auto [held, reserved] = ledger->commitments();
+        const auto held_free = held >= options.memory_limit ? 0 : options.memory_limit - held;
         if (query->limit_ > options.memory_limit) {
           throw EngineError(ErrorCode::ResourceLimit, "query budget exceeds runtime admission limit");
         }
         if (query->limit_ > held_free) {
           throw EngineError(ErrorCode::ResourceLimit,
               "caller-held results block admission: Q=" + std::to_string(query->limit_) +
-              ", H=" + std::to_string(stats.held_bytes) + ", R=" +
+              ", H=" + std::to_string(held) + ", R=" +
               std::to_string(options.memory_limit) + "; release results and retry");
         }
-        const auto free = stats.active_reserved_bytes >= held_free ? 0 :
-                          held_free - stats.active_reserved_bytes;
+        const auto free = reserved >= held_free ? 0 : held_free - reserved;
         if (query->reservation_ > free) continue;
         if (CheckedSize(query->context_count_, sizeof(ExecutionContext)) > query->limit_) {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
@@ -1300,6 +1298,21 @@ std::atomic<uint64_t>& QueryState::IoWord(std::size_t index) noexcept {
   return index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
 }
 
+void QueryState::CallerAsks(const std::atomic<bool>& waits) noexcept {
+  caller_waits_.store(&waits, std::memory_order_seq_cst);
+  Wake();
+}
+void QueryState::CallerGotRows() noexcept {
+  if (!HasExtraContexts()) return;
+  begun_parts_.store(0, std::memory_order_seq_cst);
+  Wake();
+}
+void QueryState::WantMore() noexcept {
+  const auto now = WantedContexts();
+  if (now >= context_count_) return;
+  wanted_contexts_.store(now * 2, std::memory_order_release);
+  Wake();
+}
 bool QueryState::IsLastTask() const noexcept {
   std::lock_guard lock(runtime_->mutex);
   return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
@@ -1423,6 +1436,12 @@ std::size_t RuntimeAccess::CpuCapacity(const SessionBinding& binding) {
   return binding.runtime->state_->options.cpu_threads;
 }
 
+std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.queries.size();
+}
+
 uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional<uint64_t> override) {
   return override.value_or(binding.session->limit);
 }
@@ -1455,7 +1474,8 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
-    std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler) {
+    std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
+    std::size_t usual_contexts) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1465,6 +1485,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
   auto query = std::make_shared<QueryState>(runtime, binding.session, limit, grant,
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
+  query->SetExtra(usual_contexts);
   {
     if (runtime->IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
@@ -1663,14 +1684,24 @@ void Session::Close() {
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
 void Session::RegisterTable(std::string name, Table table) {
-  state_->catalog->Register(false, std::move(name), detail::TableCatalogEntry{std::move(table)});
+  detail::CatalogAccess::RegisterWithKey(*this, std::move(name), std::move(table), {});
 }
 
 void Session::RegisterQuery(std::string name, Query query) {
+  detail::CatalogAccess::RegisterWithKey(*this, std::move(name), std::move(query), {});
+}
+
+void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Table table,
+                                            const std::vector<std::string>& primary_key) {
+  Get(session)->Register(false, std::move(name), TableCatalogEntry{std::move(table)}, primary_key);
+}
+
+void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Query query,
+                                            const std::vector<std::string>& primary_key) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table name must be nonempty");
-  if (!detail::QueryAccess::BelongsTo(*this, query))
+  if (!QueryAccess::BelongsTo(session, query))
     throw EngineError(ErrorCode::Invalid, "registered query must belong to the same session");
-  state_->catalog->Register(true, std::move(name), detail::QueryCatalogEntry{std::move(query)});
+  Get(session)->Register(true, std::move(name), QueryCatalogEntry{std::move(query)}, primary_key);
 }
 
 void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::string>& columns) {
@@ -1688,18 +1719,34 @@ void Session::RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog
   state_->catalog->RegisterHost(name, std::move(catalog));
 }
 
-std::optional<Query> Catalog::ResolveTable(const BindContext&, std::string_view, std::string_view) { return {}; }
+std::optional<Query> Catalog::ResolveTable(const BindContext&, const TableName&) { return {}; }
+
+std::shared_ptr<CatalogTransaction> Catalog::BeginStatement(const BindContext&) { return {}; }
+
+TableVersion::TableVersion(Value value) : value_(std::move(value)) {
+  const auto id = value_.type().id();
+  if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
+    throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
+                                           (value_.is_null() ? "NULL" : value_.type().ToString()));
+}
+
+TableVersion::Kind TableVersion::kind() const noexcept {
+  const auto id = value_.type().id();
+  return id == TypeId::Int64 ? Kind::Number : id == TypeId::Utf8 ? Kind::Name : Kind::Time;
+}
+
+std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, const TableName& name, const TableVersion&) {
+  throw EngineError(ErrorCode::NotImplemented, "the catalog of table " + std::string(name.schema) + "." + std::string(name.table) +
+                                                   " has no versions of its tables");
+}
 
 void Session::RegisterCatalog(std::string name,
-                              std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
-                                                                 std::string_view table)> resolve) {
+                              std::function<std::optional<Query>(const BindContext& context, const TableName& name)> resolve) {
   using Resolve = decltype(resolve);
   class Function final : public Catalog {
    public:
     explicit Function(Resolve resolve) : resolve_(std::move(resolve)) {}
-    std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema, std::string_view table) override {
-      return resolve_(context, schema, table);
-    }
+    std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) override { return resolve_(context, name); }
 
    private:
     const Resolve resolve_;
@@ -1810,9 +1857,10 @@ void CatalogAccess::SetFormatHooks(Session& session, std::string format, FileFor
   session.state_->catalog->SetFormatHooks(std::move(format), std::move(hooks));
 }
 void CatalogAccess::RegisterFileEntry(Session& session, std::string format, std::string name,
-                                      std::vector<std::string> paths, Schema schema, bool temporary) {
+                                      std::vector<std::string> paths, Schema schema, bool temporary,
+                                      const std::vector<std::string>& primary_key) {
   session.state_->catalog->Register(temporary, std::move(name),
-                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema)});
+                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema)}, primary_key);
 }
 }  // namespace detail
 }  // namespace quixote

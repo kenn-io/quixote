@@ -71,12 +71,20 @@ programs together take 13 GB. For a debugger configure with
 ```sh
 uv python install --install-dir prefix/python --no-bin 3.14.4
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv sync --managed-python --locked --no-install-project --group dev --group interop
+uv run --no-sync python scripts/workspace.py check
 cmake --preset dev
 cmake --build --preset dev
 ctest --preset dev --output-on-failure
 uv pip install --no-build-isolation --no-deps -e .
-QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile --max-worker-restart 0
 ```
+
+`-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
+of them. Without `--max-worker-restart 0`, a file that crashes is started again up to 16
+times. Leave all three out to stop in a debugger.
+
+The `check` stops you before a build that the disk has no room for. See
+[workspace upkeep](#workspace-upkeep) for the limits and how to make room.
 
 After a change to how the SQL planner looks up names, also run
 `uv run --no-sync python scripts/compare_name_lookup.py`. It compares about 260,000
@@ -403,11 +411,12 @@ application selection is always the explicit API argument.
 
 ## Optional Parquet reader and writer
 
-The Parquet component builds its private PIC static Zstandard 1.5.7 codec from
-vendored sources. No system package, external codec prefix or download is needed.
-Its upstream archive and file hashes are in `third_party/provenance.json`.
-Apple consumers force-load the hidden codec archive so a host's earlier dylib
-cannot satisfy those calls; Linux uses ordinary static linking.
+The Parquet component builds two private PIC static codecs from vendored sources:
+Zstandard 1.5.7, and the Brotli decoder. No system package, external codec prefix
+or download is needed. Their upstream archives and file hashes are in
+`third_party/provenance.json`. Apple consumers force-load the hidden Zstandard
+archive so a host's earlier dylib cannot satisfy those calls; Linux uses ordinary
+static linking.
 
 ```sh
 cmake --preset dev -DQUIXOTE_BUILD_PARQUET=ON
@@ -422,9 +431,10 @@ checks do not require those libraries. The production component and default
 wheel do not discover or link an Arrow SDK.
 
 Installed C++ consumers request the `parquet` component and link
-`Quixote::parquet`; the exported package carries the private static codec archive.
+`Quixote::parquet`; the exported package carries both private static codec archives,
+`libquixote_zstd.a` and `libquixote_brotli.a`, and CMake links them.
 Thrift's compact-protocol/memory-transport subset is compiled under a private
-namespace. No Thrift, Boost or Zstd package installation is required. Core-only
+namespace. No Thrift, Boost, Zstd or Brotli package installation is required. Core-only
 consumers do not load Parquet components; shared TBB remains optional.
 
 Normal `uv build` wheels now include Parquet. PyArrow and Polars are optional
@@ -521,7 +531,10 @@ four compilation jobs and baseline x86-64 flags are explicit. The host root is
 not mounted. Container cache writes use the host's group and a writable group
 mask. Each repaired wheel runs `tests/wheel/run.py` outside the source checkout.
 It checks bare Parquet/value/lifetimes before installing locked test consumers,
-then runs the complete runtime suite with PyArrow and Polars. The private native
+then runs the runtime suite with PyArrow and Polars: all of it on the oldest
+Python, and on the others only `BINDING_TESTS` in `scripts/wheel_manifest.py`.
+Add a test file there if its result can depend on the version of Python. All wheels
+of a platform hold the same engine, and the manifest refuses them otherwise. The private native
 test fixture reuses the wheel's build cache, selecting the test environment's
 Ninja after uv removes the isolated build environment. Receipts identify the
 installed module and actual Arrow libraries. The loader audit records the
@@ -564,7 +577,9 @@ For final candidate identity, qualification and eventual publication, follow
 The [CI workflow](../.github/workflows/ci.yml) runs on every pull request and
 every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
-the ADBC validation suite.
+the ADBC validation suite. The native tests also run on the optional TBB executor,
+with the oldest oneTBB that it accepts. The Python module of this job is built
+without TBB, like the wheels.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that
@@ -575,15 +590,17 @@ registered native test. Add a new test executable to that file, and to the first
 one if it reads bytes Quixote did not write. The label does nothing on a pull
 request that changes no engine code. Start the workflow by hand there.
 
-The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one sdist,
-then four repaired/tested cells on each of Linux, macOS, and Windows plus Linux
-and macOS standalone SDKs. A final job runs `scripts/wheel_manifest.py` to reject
-missing/extra cells, wrong source identities, failed receipts, changed module
-payloads and inconsistent metadata/tags/notices. Source, candidate and manifest
-artifacts are retained for seven days. There is no PyPI upload step. Both
-`wheels.yml` and the [Windows workflow](../.github/workflows/windows.yml) run
-automatically on pushes to `main` and manual dispatch; on pull requests they are
-opt-in via the `run-wheels` and `run-windows` labels (`run-wheels` enables both).
+The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one
+sdist, then one repaired and tested wheel for each supported version of Python
+on each of Linux, macOS, and Windows (`EXPECTED_CELLS` in
+`scripts/wheel_manifest.py`), plus Linux and macOS standalone SDKs. A final job
+runs `scripts/wheel_manifest.py` to reject missing/extra cells, wrong source
+identities, failed receipts, changed module payloads and inconsistent
+metadata/tags/notices. Source, candidate and manifest artifacts are retained for
+seven days. There is no PyPI upload step. Both `wheels.yml` and the [Windows
+workflow](../.github/workflows/windows.yml) run automatically on pushes to
+`main` and manual dispatch; on pull requests they are opt-in via the
+`run-wheels` and `run-windows` labels (`run-wheels` enables both).
 
 Disposable GitHub Actions jobs select an 8 GiB build budget, 4 GiB minimum free
 space and 2 GiB ccache through `GITHUB_ACTIONS=true`, including inside the Linux

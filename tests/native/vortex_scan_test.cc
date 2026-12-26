@@ -251,8 +251,21 @@ void PathsAreLiteral(const Session& s, const TempDir& dir) {
   // Vortex treats paths as glob patterns; Quixote passes a normalized path.
   const auto dotted = (dir.path() / "sub" / ".." / "literal.vortex").string();
   CHECK(Int64s(ScanVortex(s, dotted).Collect(), 0) == Range(0, 3));
-  ExpectThrows([&] { (void)ScanVortex(s, dir.File("lit*.vortex")); }, ErrorCode::NotImplemented,
-               "glob characters");
+
+  // Quixote itself finds the files of a pattern or a folder, in sorted order, as ScanParquet does.
+  std::filesystem::create_directories(dir.path() / "parts" / "more.vortex");
+  Write(Ids(s, 2, 20), dir.File("parts/b.vortex"));
+  Write(Ids(s, 2, 10), dir.File("parts/a.vortex"));
+  Write(Ids(s, 1, 90), dir.File("parts/more.vortex/z.vortex"));
+  const std::vector<Cell> both{10, 11, 20, 21};
+  CHECK(Int64s(ScanVortex(s, dir.File("lit*.vortex")).Collect(), 0) == Range(0, 3));
+  CHECK(Int64s(ScanVortex(s, dir.File("parts")).Collect(), 0) == both);
+  CHECK(Int64s(ScanVortex(s, dir.File("parts/[ab].vortex")).Collect(), 0) == both);
+  CHECK(Int64s(ScanVortex(s, dir.File("parts/**/z.vortex")).Collect(), 0) == (std::vector<Cell>{90}));
+  CHECK(Int64s(ScanVortex(s, std::vector<std::string>{path, dir.File("parts/b*"), dir.File("parts")}).Collect(), 0) ==
+        (std::vector<Cell>{0, 1, 2, 20, 21, 10, 11, 20, 21}));
+  ExpectThrows([&] { (void)ScanVortex(s, dir.File("none*.vortex")); }, ErrorCode::IO, "no files matched");
+  ExpectThrows([&] { (void)ScanVortex(s, dir.File("sub")); }, ErrorCode::IO, "contains no .vortex files");
 
   // ".." after a symlink resolves from the link's target, as the OS does.
   std::filesystem::create_directories(dir.path() / "target" / "inner");

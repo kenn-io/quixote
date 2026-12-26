@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "file_error.h"
 #include "profile.h"
 #include "write_file.h"
 #include "write_metadata.h"
@@ -26,10 +27,21 @@ namespace {
   const int error = errno;
   throw EngineError(ErrorCode::IO, std::string(action) + ": " + std::strerror(error));
 }
+// Both name the file that was asked for, also if the error is about the temporary one beside it.
 #if defined(_WIN32)
-[[noreturn]] void WinError(const char* action, DWORD error = GetLastError()) {
-  throw EngineError(ErrorCode::IO, std::string(action) + ": " + win32::ErrorText(error));
+[[noreturn]] void FileFailed(const std::string& path, DWORD error = GetLastError()) {
+  throw FileError({static_cast<int>(error), std::system_category()}, path);
 }
+#else
+[[noreturn]] void FileFailed(const std::string& path, int error = errno) {
+  throw FileError({error, std::generic_category()}, path);
+}
+#endif
+[[noreturn]] void NoProgress(const std::string& path) {
+  throw FileError(std::errc::io_error, "Parquet write made no progress", path);
+}
+
+#if defined(_WIN32)
 
 class LocalWriteFile final : public WriteFile {
  public:
@@ -49,8 +61,8 @@ class LocalWriteFile final : public WriteFile {
       CheckCancelled();
       DWORD written = 0;
       if (!::WriteFile(file_, bytes.data(), win32::Chunk(bytes.size()), &written, nullptr))
-        WinError("write Parquet file");
-      if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+        FileFailed(path_);
+      if (!written) NoProgress(path_);
       io.bytes += written;
       bytes = bytes.subspan(written);
     }
@@ -63,17 +75,17 @@ class LocalWriteFile final : public WriteFile {
     const auto target = win32::Widen(path_);
     const DWORD renamed = Rename(target);
     const auto file = std::exchange(file_, INVALID_HANDLE_VALUE);
-    if (!CloseHandle(file)) WinError("close Parquet file");
+    if (!CloseHandle(file)) FileFailed(path_);
     if (renamed == ERROR_SUCCESS) {
       temporary_.clear();
       return;
     }
     if (renamed != ERROR_INVALID_PARAMETER && renamed != ERROR_NOT_SUPPORTED && renamed != ERROR_INVALID_FUNCTION)
-      WinError("publish Parquet file", renamed);
+      FileFailed(path_, renamed);
     // Volumes without POSIX renames. Without MOVEFILE_REPLACE_EXISTING the move fails if
     // the path exists, as link() does.
     if (!MoveFileExW(temporary_.c_str(), target.c_str(), overwrite_ ? MOVEFILE_REPLACE_EXISTING : 0))
-      WinError("publish Parquet file");
+      FileFailed(path_);
     temporary_.clear();
   }
   void RequestCancel() noexcept override { cancelled_ = true; }
@@ -109,7 +121,7 @@ class LocalWriteFile final : public WriteFile {
         temporary_ = std::move(name);
         return;
       }
-      if (GetLastError() != ERROR_FILE_EXISTS) WinError("create Parquet temporary file");
+      if (GetLastError() != ERROR_FILE_EXISTS) FileFailed(path_);
     }
   }
   std::string path_;
@@ -137,8 +149,8 @@ class LocalWriteFile final : public WriteFile {
     while (!bytes.empty()) {
       CheckCancelled();
       const auto written = ::write(fd_, bytes.data(), bytes.size());
-      if (written < 0) { if (errno == EINTR) continue; IOError("write Parquet file"); }
-      if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+      if (written < 0) { if (errno == EINTR) continue; FileFailed(path_); }
+      if (!written) NoProgress(path_);
       io.bytes += written;
       bytes = bytes.subspan(written);
     }
@@ -161,8 +173,8 @@ class LocalWriteFile final : public WriteFile {
       while (first < n) {
         CheckCancelled();
         const auto written = ::writev(fd_, vectors.data() + first, static_cast<int>(n - first));
-        if (written < 0) { if (errno == EINTR) continue; IOError("write Parquet file"); }
-        if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+        if (written < 0) { if (errno == EINTR) continue; FileFailed(path_); }
+        if (!written) NoProgress(path_);
         io.bytes += written;
         auto consumed = static_cast<size_t>(written);
         while (first < n && consumed >= vectors[first].iov_len) consumed -= vectors[first++].iov_len;
@@ -180,13 +192,13 @@ class LocalWriteFile final : public WriteFile {
     Open();
     finished_ = true;
     const auto fd = fd_; fd_ = -1;
-    if (::close(fd)) IOError("close Parquet file");
+    if (::close(fd)) FileFailed(path_);
     CheckCancelled();
     if (overwrite_) {
-      if (::rename(temporary_.c_str(), path_.c_str())) IOError("publish Parquet file");
+      if (::rename(temporary_.c_str(), path_.c_str())) FileFailed(path_);
     } else {
-      if (::link(temporary_.c_str(), path_.c_str())) IOError("publish Parquet file");
-      if (::unlink(temporary_.c_str())) IOError("remove Parquet temporary file");
+      if (::link(temporary_.c_str(), path_.c_str())) FileFailed(path_);
+      if (::unlink(temporary_.c_str())) FileFailed(temporary_);
     }
     temporary_.clear();
   }
@@ -202,8 +214,8 @@ class LocalWriteFile final : public WriteFile {
     if (fd_ >= 0) return;
     temporary_ = path_ + ".quixote-XXXXXX";
     fd_ = ::mkstemp(temporary_.data());
-    if (fd_ < 0) { temporary_.clear(); IOError("create Parquet temporary file"); }
-    if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0) IOError("configure Parquet output descriptor");
+    if (fd_ < 0) { const int error = errno; temporary_.clear(); FileFailed(path_, error); }
+    if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0) FileFailed(path_);
   }
   std::string path_, temporary_;
   bool overwrite_, finished_ = false;
