@@ -1529,7 +1529,7 @@ void LargePartitionNeedsRoomForItsFunctions(bool room) {
       CHECK(invoke(state, 0) == InvokeResult::Ready);
       // Each context has to have 32 MiB for a range of the usual size. The results and indexes of the large partition
       // are below 500 KiB, and the functions keep more than 1 MiB for it.
-      const auto used = state.budget()->state()->used.load();
+      const auto used = state.budget()->state()->Used();
       ballast = MutableBuffer::Allocate(state.budget(), kLimit - used - kContexts * (32 << 20) - (room ? 4 << 20 : 1 << 20));
       while (input->Count() > (kRows - kLarge) / kBatch - 1 && invoke(state, 0) == InvokeResult::Ready) {}
       for (size_t context : {1, 2, 1, 2}) while (invoke(state, context) == InvokeResult::Ready) {}

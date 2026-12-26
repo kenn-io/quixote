@@ -709,7 +709,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   {
     const auto& bstate = *budget_->state();
     std::lock_guard bguard(bstate.ledger->mutex);
-    headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
+    headroom = bstate.limit > bstate.Used() ? bstate.limit - bstate.Used() : 0;
   }
   const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
   // The more partitions, the more likely the table of each fits into a cache. Texts gain nothing by that, and groups
@@ -782,7 +782,7 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
   // With little memory left, rows wait no longer than they have to.
   const auto scarce = [&] {
     const auto& state = *budget_->state();
-    return total_q >= (state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed))) / 64;
+    return total_q >= (state.limit - std::min<uint64_t>(state.limit, state.Used())) / 64;
   };
   if (allow_drain && (p_rows >= part.pass_rows.load(std::memory_order_relaxed) || total_q >= op.max_queued_bytes ||
                       (p_rows >= kFewestPassRows && scarce()))) {
@@ -1537,7 +1537,7 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   // More partitions than usual have smaller tables, which take fewer bytes for a value. With half the share, they stop
   // growing in large steps where the larger ones do.
   const auto& memory = *budget_->state();
-  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)),
+  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.Used()),
                   op.num_partitions * (op.more_partitions ? 2 : 1));
 
   const size_t K = key_count_;

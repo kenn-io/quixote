@@ -2355,7 +2355,7 @@ void ParallelSpillPublishRetryPreservesSource() {
               size_t free_bytes = 0;
               {
                 std::lock_guard guard(st.ledger->mutex);
-                free_bytes = st.limit > st.used ? st.limit - st.used : 0;
+                free_bytes = st.limit > st.Used() ? st.limit - st.Used() : 0;
               }
               if (free_bytes > (384 << 10)) {
                 try {

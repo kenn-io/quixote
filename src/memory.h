@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -35,6 +36,7 @@ struct MemoryObserver {
 // Output retains accounting, but only a weak reference to an admission observer.
 struct ProfileSlot;
 class SpillDirectory;
+struct BudgetState;
 struct MemoryLedger {
   uint64_t owner_fork_epoch = CurrentForkEpoch();
 #ifndef _WIN32
@@ -45,9 +47,7 @@ struct MemoryLedger {
   std::unique_ptr<PageHeap> pages;
   // Whoever has added to used or held memory calls this before the memory is used, so that kept
   // pages go back first, and whoever has freed a block of the heap calls it after that.
-  // `working` is what `working_live` was right after the change. The last one to change it sees
-  // what all others have added. Do not read it again for this: every allocation changes it, so
-  // with many threads each more reading moves its cache line once more and slows all of them.
+  // `working` is what its own query uses after the change, and what the others have announced.
   void MakeRoom(uint64_t working) const noexcept {
     if (pages) pages->MakeRoom(working + held.load(std::memory_order_seq_cst));
   }
@@ -68,15 +68,34 @@ struct MemoryLedger {
   void FinishWrite(uint64_t reserved, uint64_t written, ProfileSlot* op = nullptr) noexcept;
   void ReleaseSpill(uint64_t bytes, ProfileSlot* op = nullptr) noexcept;
   MemoryStats stats() const;
+  // What the admission of a query needs. stats() adds up all queries, which would be too much for every small one.
+  struct Commitments { uint64_t held, reserved; };
+  Commitments commitments() const {
+    std::lock_guard lock(mutex);
+    return {held.load(std::memory_order_relaxed), counters.active_reserved_bytes};
+  }
+  // The working memory of all queries, added up.
+  uint64_t Working() const;
+  // A query counts from its start until it is closed and has given all its working memory back.
+  void Register(const BudgetState* budget);
+  void Unregister(const BudgetState* budget) noexcept;
   void NotifyRelease() noexcept;
   alignas(64) mutable std::mutex mutex;
   MemoryStats counters;
-  alignas(64) std::atomic<uint64_t> working_live{0};
+  // What all queries have announced, at least their working memory: see BudgetState::announced. stats() adds up what they
+  // really use.
+  alignas(64) std::atomic<uint64_t> working_announced{0};
+  // Exact with one query. With several, each claim counts for the others what they have announced. So this is not too
+  // low, but it can be too high.
   alignas(64) std::atomic<uint64_t> peak_working{0};
   alignas(64) std::atomic<uint64_t> metadata_logical{0};
   // Changes under the mutex.
   alignas(64) std::atomic<uint64_t> held{0};
   std::weak_ptr<MemoryObserver> observer;
+
+ private:
+  mutable std::mutex budgets_mutex_;
+  std::vector<const BudgetState*> budgets_;
 };
 
 // A pointer that does not count itself. For a member of an object that keeps `owner` alive in
@@ -102,30 +121,40 @@ class MetadataCharge {
 
 class QueryProfiler;
 struct BudgetState {
-  virtual ~BudgetState() = default;
+  virtual ~BudgetState();
   // Memory of the query that it can do without, such as what a scan has read ahead. When the query runs out of memory,
   // it calls `give_back(owner)`, on any thread. The caller can hold any lock of a stage. So that must neither allocate
   // from the budget nor take a lock under which somebody does.
   void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
   // After this, nobody calls it any more.
   void RemoveSpare(void* owner) noexcept;
-  // Returns the working bytes of all queries with these, or nothing if an optional request does not fit.
+  // Returns the working memory of all queries for MakeRoom, or nothing if an optional request does not fit.
   virtual std::optional<uint64_t> Reserve(uint64_t bytes, bool optional = false);
   std::optional<uint64_t> Claim(uint64_t bytes, bool optional, uint64_t& usage);
   uint64_t Available() noexcept;
-  // Returns the working bytes of all queries without these.
+  // The working memory of the query. While a claim fails, it can read too high for an instant, but never too low.
+  uint64_t Used() const noexcept;
+  // Returns the same without these bytes.
   uint64_t ReleaseWorking(uint64_t bytes) noexcept;
   BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
   std::shared_ptr<MemoryLedger> ledger;
   const uint64_t limit;
-  // Grant changes and allocations compete for the same remaining bytes. A
-  // claim subtracts first and puts the bytes back when too few remained, so
-  // `remaining` can read low for an instant. Read or lower it through Exact.
-  alignas(64) std::atomic<uint64_t> remaining, used{0};
-  // Claims between their subtraction and its result, and a request that new ones wait.
+  // Every allocation and every free of all threads changes this number. With many threads its cache line is what they
+  // wait for, so they share nothing else: what the query uses follows from it, and the ledger hears only of large
+  // changes. Grant changes and allocations compete for the same remaining bytes. A claim subtracts first and puts the
+  // bytes back when too few remained, so `remaining` can read low for an instant. Read or lower it through Exact.
+  alignas(64) std::atomic<uint64_t> remaining;
+  // Claims between their subtraction and its result. The others wait at `settling`.
   std::atomic<uint32_t> claiming{0};
+  // What the other queries take this one for when they make room for their memory. See AnnouncedFits.
+  std::atomic<uint64_t> announced{0};
+  // Threads mostly read these.
   alignas(64) std::atomic<bool> settling{false};
   std::atomic<bool> active{true};
+  // What the query was granted. Changes under the ledger mutex and Exact, together with `remaining`.
+  std::atomic<uint64_t> reservation;
+  // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
+  std::atomic<uint32_t> announcements{0};
   // Makes `remaining` exact for its holder: no claim is in flight and none
   // starts. Releases still add to it. Hold the ledger mutex first.
   class Exact {
@@ -137,10 +166,21 @@ struct BudgetState {
    private:
     BudgetState& state_;
   };
-  uint64_t reservation;
   MetadataCharge metadata;
 
  private:
+  // How much more than it uses a query announces at once. Small queries take small steps.
+  static uint64_t Step(uint64_t used) noexcept { return std::clamp<uint64_t>(used / 8, 64 << 10, 16 << 20); }
+  static constexpr uint64_t kSpareSteps = 2;
+  bool WaitForOthers() const noexcept;
+  bool AnnouncedFits() const noexcept;
+  void Announce() noexcept;
+  // What this query and all others have announced.
+  struct Announced { uint64_t own, others; };
+  Announced ReadAnnounced() const noexcept;
+  std::atomic<bool> registered_{true};
+  std::atomic<uint32_t> grant_changes_{0};  // Odd while `remaining` and `reservation` do not fit together.
+  friend class QueryBudget;
   struct Spare {
     void* owner;
     void (*give_back)(void* owner) noexcept;

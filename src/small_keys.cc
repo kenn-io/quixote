@@ -93,7 +93,7 @@ Range RangeOf(const SmallKeys::Digit& digit) {
 bool TakesLittle(const KernelScratch& scratch, uint64_t numbers) {
   if (!scratch.query) return true;
   const auto& memory = *scratch.query->budget()->state();
-  const auto left = memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed));
+  const auto left = memory.limit - std::min<uint64_t>(memory.limit, memory.Used());
   return numbers * sizeof(uint32_t) <= left / 64;
 }
 

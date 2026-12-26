@@ -1106,7 +1106,7 @@ class IntegerIndex {
     const auto& state = *query.budget()->state();
     {
       std::lock_guard lock(state.ledger->mutex);
-      if (span * sizeof(uint32_t) > std::min(state.limit / 128, (state.reservation - state.used) / 16))
+      if (span * sizeof(uint32_t) > std::min(state.limit / 128, (state.reservation - state.Used()) / 16))
         return false;
     }
     // Another stage can use the reservation between the check and allocation.
@@ -2597,7 +2597,7 @@ class GraceJoin {
     size_t cap;
     {
       std::lock_guard lock(state.ledger->mutex);
-      cap = std::min(state.limit / 64, (state.reservation - state.used) / 16);
+      cap = std::min(state.limit / 64, (state.reservation - state.Used()) / 16);
     }
     if (cap < 8) return;
     std::array<int64_t, 32> sample;
@@ -2892,7 +2892,7 @@ class GraceJoin {
   bool Pressure(uint64_t estimate) const {
     const auto& state = *budget_->state();
     std::lock_guard lock(state.ledger->mutex);
-    return state.used >= state.limit / 2 || estimate >= (state.limit - state.used) / 2;
+    return state.Used() >= state.limit / 2 || estimate >= (state.limit - state.Used()) / 2;
   }
 
   // Whether something that holds `held` bytes and needs `estimate` more has to
@@ -2902,7 +2902,7 @@ class GraceJoin {
   // reads all of its probe rows again. So take a share of what others leave.
   bool Full(uint64_t estimate, uint64_t held = 0) const {
     const auto& state = *budget_->state();
-    const auto used = state.used.load(std::memory_order_relaxed);
+    const auto used = state.Used();
     const auto free = state.limit > used ? state.limit - used : 0;
     if (used < state.limit / 2) return estimate >= free / 2;
     return held + estimate >= free / 4;
@@ -4106,7 +4106,7 @@ class JoinState {
 
   uint64_t Free() const {
     const auto& state = *budget_->state();
-    const auto used = state.used.load(std::memory_order_relaxed);
+    const auto used = state.Used();
     return state.limit > used ? state.limit - used : 0;
   }
 

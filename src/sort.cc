@@ -385,7 +385,7 @@ struct SortMemory {
   // `rows` is how many the sort has an index for. It also needs room to sort that.
   bool Short(uint64_t rows = 0) const {
     const auto& state = *budget.state();
-    const auto used = state.used.load(std::memory_order_relaxed);
+    const auto used = state.Used();
     if (used < state.limit / 3 && rows < state.limit / (8 * sizeof(SortRow))) return false;
     const auto held = std::min(input->Held(), used), rest = state.limit - held;
     return used - held >= rest / 3 || rows >= rest / (8 * sizeof(SortRow));
@@ -930,7 +930,7 @@ class SortState {
     }
     const std::size_t chunks = (remaining + chunk - 1) / chunk;
     const auto& st = *budget_->state();
-    const uint64_t used = st.used.load(std::memory_order_relaxed);
+    const uint64_t used = st.Used();
     const uint64_t headroom = st.limit > used ? st.limit - used : 0;
     const bool has_strings = std::ranges::any_of(plan_->schema.fields, [](const Field& f) {
       return f.type.has_byte_offsets();
@@ -1608,7 +1608,7 @@ class SortState {
     if (cut_.rows <= limit || cut_.rows - limit <= limit) return false;
     const auto& state = *budget_->state();
     const auto new_rows = batches_.back().num_rows();
-    const auto used = [&] { return state.used.load(std::memory_order_relaxed); };
+    const auto used = [&] { return state.Used(); };
     if (external_) {
       // The same limits as in MaybeFlush().
       if (limit > spill_heap_ || (cut_.rows < state.limit / (8 * sizeof(SortRow)) &&
@@ -1892,7 +1892,7 @@ class SortState {
     if (copied <= freed) return true;
     // A heap may still need 64 bytes for each row of the limit, and the output needs as many rows as wide as these.
     const auto& state = *budget_->state();
-    const auto used = double(state.used.load(std::memory_order_relaxed)) + copied, limit = double(state.limit);
+    const auto used = double(state.Used()) + copied, limit = double(state.limit);
     const auto result = double(*plan_->row_limit);
     return used + result * 64 < limit / 4 && used + result * (64 + copied / double(rows.size())) < limit * 3 / 4;
   }
@@ -2258,7 +2258,7 @@ struct LocalTopKHeap {
     //    charged batches only when their combined copy fits in headroom).
     auto headroom = [&]() -> uint64_t {
       const auto& st = *budget->state();
-      const auto used = st.used.load(std::memory_order_relaxed);
+      const auto used = st.Used();
       return st.limit > used ? st.limit - used : 0;
     };
     const bool pressure = memory->Short();
