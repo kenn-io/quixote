@@ -158,10 +158,10 @@ int main() {
                                  "left(a_s, a_l // b_l)"})
     CHECK(!Try(session, expression).safe);
 
-  // A grouping by a struct computes its keys and what it adds up in a stage of their own, for all rows. But not the length
+  // A grouping by a list computes its keys and what it adds up in a stage of their own, for all rows. But not the length
   // of two texts that could be too long together, since the CASE may leave out just the row where they are.
   const auto staged = [&](const std::string& value) {
-    const auto query = session.Sql("SELECT k, sum(CASE WHEN fits THEN x END) FROM (SELECT struct_pack(i := a_i) AS k, a_i > 0 AS fits, " + value + " AS x FROM t) GROUP BY k");
+    const auto query = session.Sql("SELECT k, sum(CASE WHEN fits THEN x END) FROM (SELECT [a_i] AS k, a_i > 0 AS fits, " + value + " AS x FROM t) GROUP BY k");
     size_t stages = 0;
     for (auto plan = QueryAccess::Data(query).plan; plan; plan = plan->upstream)
       stages += std::ranges::count(plan->values, Op::ByteLength, [](const auto& e) { return e->op; });
