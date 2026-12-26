@@ -9,7 +9,10 @@ namespace quixote::detail {
 // each reader goes through them on its own, and none waits for another. The last one frees them.
 struct StoredRows {
   // Rows that one thread reads at once: consecutive frames of the file.
-  struct Piece { uint64_t offset, bytes, first_row; };
+  struct Piece {
+    uint64_t offset, bytes, first_row;
+    uint64_t memory;  // that its rows take, once they are read
+  };
 
   StoredRows(std::shared_ptr<BudgetResource> r, SpillFile f)
       : resource(std::move(r)), file(std::move(f)), pieces(resource.get()), rest(resource.get()), rest_first(resource.get()) {}

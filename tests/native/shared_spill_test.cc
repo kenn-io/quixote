@@ -447,6 +447,45 @@ void AStoppedReaderFreesTheRows() {
   }
 }
 
+// The number of readers goes by the memory that the largest piece takes, and not by its size on disk. For small batches of
+// nested values, most of it is what describes their columns.
+void APieceKnowsItsSizeInMemory() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 32 << 20);
+  const auto rows = session.Sql("SELECT {'a': x, 'b': [x], 'c': {'d': x}} AS v FROM t", {{"t", Numbers(session, 600, 2)}}).Collect();
+  const auto from = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  from->internal_sink = true;
+  auto batches = rows.batches();
+  const auto store = StoreRows(from, part, rows.schema(), 1);
+  size_t next = 0, pieces = 0;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    {
+      std::lock_guard lock(from->mutex);
+      if (!from->batch && next < batches.size()) from->PushBatch(batches[next++]);
+      else if (next == batches.size()) from->finished = true;
+    }
+    auto result = store(state, index);
+    if (result == InvokeResult::Waiting && !from->finished) result = InvokeResult::Ready;
+    if (result != InvokeResult::Finished) return result;
+    CHECK(part->stored);
+    for (const auto& piece : part->stored->pieces) {
+      const auto before = state.budget()->state()->Available();
+      std::pmr::vector<Batch> frames;
+      SpillReader reader(piece.offset);
+      reader.Next(part->stored->file, rows.schema(), state.budget(), piece.bytes, frames);
+      const auto taken = before - state.budget()->state()->Available();
+      CHECK(taken > 4 * piece.bytes);  // or this test shows nothing
+      CHECK(piece.memory >= taken / 2 && piece.memory <= 2 * taken);
+      ++pieces;
+    }
+    return result;
+  }, 1 << 20, {}, 1);
+  query->Wait();
+  CHECK(pieces);
+}
+
 // An aggregation takes only as many long texts at once as it has room for. It keeps the place of the others in the batch,
 // and goes on there in its next step without another look at the reader. A cancel between the two must leave the batch.
 void ACancelLeavesTheRestOfABatch() {
@@ -475,7 +514,7 @@ void ACancelLeavesTheRestOfABatch() {
           }), Columns(numbers)[0]};
           CHECK(SpillWriter::TryWrite(stored->file, MakeBatch(state.budget(), texts, kFrame, columns), state.budget()));
         }
-        stored->pieces.push_back({0, stored->file.size(), 0});
+        stored->pieces.push_back({0, stored->file.size(), 0, stored->file.size()});
         rows = stored;
         shared->stored = std::move(stored);
         shared->output->finished = true;
@@ -515,6 +554,7 @@ int main() {
   AReaderLetsGoOfItsLastRows();
   TheLastReaderFreesTheRows();
   AStoppedReaderFreesTheRows();
+  APieceKnowsItsSizeInMemory();
   ACancelLeavesTheRestOfABatch();
   ManySmallBatches();
   CancelledWhileTheRowsAreOnDisk();

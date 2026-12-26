@@ -189,6 +189,7 @@ class RowStore {
     auto& file = stored_->file;
     const auto begin = file.size(), first_row = file.rows();
     bool room = true;
+    uint64_t memory = 0;
     while (room && file.size() - begin < frame_bytes) {
       std::optional<Batch> frame;
       uint64_t bytes = 0;
@@ -203,6 +204,7 @@ class RowStore {
       }
       room = SpillWriter::TryWrite(file, *frame, budget);
       if (!room) break;
+      memory += bytes + HeaderBytes(*frame);
       std::optional<Batch> written;  // freed after the lock
       std::lock_guard lock(mutex_);
       first_ += frame->num_rows();
@@ -214,7 +216,7 @@ class RowStore {
       }
       waiting_bytes_ -= std::min(waiting_bytes_, bytes);
     }
-    if (file.size() > begin) stored_->pieces.push_back({begin, file.size() - begin, first_row});
+    if (file.size() > begin) stored_->pieces.push_back({begin, file.size() - begin, first_row, memory});
     return room;
   }
 
@@ -269,7 +271,7 @@ class State final : public ScanState {
         outputs_(projection.outputs), first_(projection.filtering ? projection.filters : projection.outputs) {
     // Each context holds the piece that it works on. With little memory, fewer of them read.
     uint64_t largest = 1;
-    for (const auto& piece : rows_->pieces) largest = std::max(largest, piece.bytes);
+    for (const auto& piece : rows_->pieces) largest = std::max({largest, piece.bytes, piece.memory});
     const auto readers = std::clamp<uint64_t>(budget_->state()->Available() / 4 / largest, 1, contexts);
     contexts_.reserve(readers);
     while (contexts_.size() < readers) contexts_.push_back(std::make_unique<Context>(&resource_));
@@ -298,10 +300,10 @@ class State final : public ScanState {
           c.frames.push_back(rows_->rest[piece - on_disk]);
           c.row = rows_->rest_first[piece - on_disk];
         } else {
-          const auto& [offset, bytes, first_row] = rows_->pieces[piece];
-          c.reader = SpillReader(offset);
-          c.end = offset + bytes;
-          c.row = first_row;
+          const auto& next = rows_->pieces[piece];
+          c.reader = SpillReader(next.offset);
+          c.end = next.offset + next.bytes;
+          c.row = next.first_row;
         }
       }
       if (c.frames.empty()) {
