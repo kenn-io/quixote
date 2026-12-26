@@ -182,6 +182,7 @@ class DistinctState {
   // A context adds the rows of a partition to its table once so many wait there: 64 for each partition if there are more
   // than usual. The smaller the tables, the more often one is loaded again, and a pass has to be worth that.
   static constexpr size_t kFewestPassRows = 4096, kPassRowsOfAll = 64;
+  static constexpr size_t kSharedTaskRows = 8192;
   // How many partitions it takes until the table of each fits into the cache of a thread, if all these numbers are
   // different. It is about the nearest power of two. They are counted up to 128 MiB of tables: often there are fewer, and
   // partitions that are not needed cost time, on an Apple M2 much of it.
@@ -247,7 +248,9 @@ class DistinctState {
     return eof_workers_flushed_.load(std::memory_order_acquire) == workers_.size();
   }
 
-  // Total finalization tasks across all operands (P per partitioned operand, 1 per local operand).
+  size_t NumPartitions(size_t d) const noexcept { return operands_[d].num_partitions; }
+  // Total finalization tasks across all operands: 1 per local operand, and up to P per partitioned operand. Partitions
+  // next to each other share one if they have no table yet and only a few rows. A table for each would take longer.
   size_t TotalFinalTasks() const noexcept { return total_final_tasks_.load(std::memory_order_acquire); }
   void PrepareFinalTasks();
   // A context can ask between the last worker's flush and PrepareFinalTasks.
@@ -407,8 +410,7 @@ class DistinctState {
 
   struct FinalTask {
     size_t operand = 0;
-    size_t partition = 0;
-    bool partitioned = false;
+    size_t partition = 0, partitions = 0;  // None if the operand is not partitioned.
   };
 
   DistinctTable* NextSpillTable(size_t d, size_t& drain_rows);

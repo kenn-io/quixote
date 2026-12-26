@@ -178,7 +178,9 @@ void PartitionsFitTheCache() {
     for (size_t worker = 0; worker < c.contexts; ++worker)
       while (!state.FinishWorkerFlush(worker)) {}
     state.PrepareFinalTasks();
-    return state.TotalFinalTasks();
+    // The few rows here share the tasks at the end.
+    CHECK(state.TotalFinalTasks() <= 3 && state.TotalFinalTasks() <= state.NumPartitions(0));
+    return state.NumPartitions(0);
   };
   // 24 bytes for a value: 24 MB take 46 parts of 512 KiB, or 6 of 4 MiB.
   CHECK(partitions({1'000'000}) == 64 && partitions({1'000'000, 4 << 20}) == 16);
@@ -196,9 +198,10 @@ void PartitionsFitTheCache() {
 }
 
 // Like a file with a filter: one context gets slices of which an eighth passes, packed without the rows between, and
-// skips as many rows after each. The number of partitions has to be that of an input without the other rows.
+// skips as many rows after each. It has to take the same steps in the end as an input without the other rows. With too
+// many partitions, none would have enough rows for a table before the end.
 struct PackedScan : ScanPlan {
-  static constexpr uint64_t kPassing = 1024, kSlices = 12;
+  static constexpr uint64_t kPassing = 1024, kSlices = 100;
   uint64_t sparse, claimed_rows;  // One in so many rows passes in a slice.
   Schema fields{{{"v", Type::Int64, false}}, {}};
   PackedScan(uint64_t sparse, uint64_t claimed_rows) : sparse(sparse), claimed_rows(claimed_rows) {}
@@ -216,7 +219,7 @@ struct PackedScan : ScanPlan {
     ScanResult Next(QueryState&, size_t context, uint64_t max_rows, ScanWork&) override {
       if (context || step == 2 * kSlices) return {ScanStatus::Finished, {}, 0, 0};
       const auto rows = kPassing * plan.sparse, ordinal = step * rows;
-      CHECK(rows <= max_rows);
+      if (rows > max_rows) return {ScanStatus::Yield, {}, 0, 0};
       if (step++ % 2) return {ScanStatus::Skipped, {}, plan.sparse > 1 ? rows : 1, ordinal};
       return {ScanStatus::Ready, {}, rows, ordinal, passing};
     }
@@ -231,15 +234,16 @@ struct PackedScan : ScanPlan {
                                   std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
 };
 void PackedRowsCountAsAllThatWereRead() {
-  auto runtime = MakeTestRuntime({2, 1, 256 << 20});
+  // Small limits would allow only the usual partitions. The query needs a few MiB.
+  auto runtime = MakeTestRuntime({2, 1, uint64_t{8} << 30});
   const auto final_steps = [&](uint64_t sparse, uint64_t claimed_rows) {
-    Session session(runtime, 128 << 20);
+    Session session(runtime, uint64_t{4} << 30);
     session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<PackedScan>(sparse, claimed_rows))));
     const auto result = session.Sql("SELECT count(DISTINCT v) AS n FROM t").Collect({.profile = true});
     CHECK(Values(result) == std::vector{Cell(PackedScan::kPassing * PackedScan::kSlices)});
     return std::ranges::count(result.profile()->spans, "Distinct.Drain", &TraceSpan::name);
   };
-  CHECK(final_steps(8, 4'000'000) == final_steps(1, 4'000'000 / 16));
+  CHECK(final_steps(8, 8'000'000) == final_steps(1, 8'000'000 / 16));
 }
 }
 

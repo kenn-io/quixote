@@ -1784,11 +1784,21 @@ void DistinctState::PrepareFinalTasks() {
   if (final_tasks_prepared_.load(std::memory_order_acquire)) return;
   final_tasks_.clear();
   for (size_t d = 0; d < operands_.size(); ++d) {
-    if (operands_[d].partitioned.load(std::memory_order_acquire)) {
-      for (size_t p = 0; p < operands_[d].num_partitions; ++p)
-        final_tasks_.push_back({d, p, true});
-    } else {
-      final_tasks_.push_back({d, 0, false});
+    if (!operands_[d].partitioned.load(std::memory_order_acquire)) {
+      final_tasks_.push_back({d, 0, 0});
+      continue;
+    }
+    size_t waiting = SIZE_MAX;  // In the partitions of the last task, if it can take another one.
+    for (size_t p = 0; p < operands_[d].num_partitions; ++p) {
+      const auto& part = operands_[d].partitions[p];
+      const size_t rows = part.table ? SIZE_MAX : part.queued_rows.load(std::memory_order_relaxed);
+      if (waiting < kSharedTaskRows && rows <= kSharedTaskRows - waiting) {
+        ++final_tasks_.back().partitions;
+        waiting += rows;
+      } else {
+        final_tasks_.push_back({d, p, 1});
+        waiting = rows;
+      }
     }
   }
   total_final_tasks_.store(final_tasks_.size(), std::memory_order_release);
@@ -1797,24 +1807,28 @@ void DistinctState::PrepareFinalTasks() {
 
 bool DistinctState::MergeFinalStep(const FinalTask& task, FinalCursor& cursor, size_t max_rows) {
   auto& op = operands_[task.operand];
-  if (task.partitioned) {
-    // All producers have finished. Only the claimant reads this queue.
-    auto& part = op.partitions[task.partition];
+  if (task.partitions) {
+    // All producers have finished. Only the claimant reads these queues. What is in several partitions goes into the
+    // table of the first one.
     size_t rows = 0;
-    while (cursor.source < part.queue.size()) {
-      auto& chunk = part.queue[cursor.source];
-      if (rows && rows + chunk.count > max_rows) return false;
-      IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
-      rows += chunk.count;
-      chunk = StagedChunk(table_resource_);
-      ++cursor.source;
+    for (; cursor.offset < task.partitions; ++cursor.offset, cursor.source = 0) {
+      auto& part = op.partitions[task.partition + cursor.offset];
+      while (cursor.source < part.queue.size()) {
+        auto& chunk = part.queue[cursor.source];
+        if (rows && rows + chunk.count > max_rows) return false;
+        IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
+        rows += chunk.count;
+        chunk = StagedChunk(table_resource_);
+        ++cursor.source;
+      }
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.queue);
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
+      std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
+      std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
+      std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
     }
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.queue);
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
-    std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
-    std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
-    std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
+    cursor.offset = 0;
     return true;
   }
 
@@ -1847,7 +1861,7 @@ bool DistinctState::RunFinalStep(size_t context, GroupState* groups,
   auto& cursor = workers_[context].cursor;
   const auto& task = final_tasks_[workers_[context].claim];
   auto& op = operands_[task.operand];
-  auto& table = task.partitioned ? op.partitions[task.partition].table : workers_[0].ops[task.operand].local;
+  auto& table = task.partitions ? op.partitions[task.partition].table : workers_[0].ops[task.operand].local;
   if (cursor.phase == Phase::Merge) {
     if (!MergeFinalStep(task, cursor, max_rows)) return false;
     cursor.source = 0;
