@@ -517,8 +517,8 @@ void SeriesIndex::Number(Dictionary& dictionary, std::span<const Row> rows, uint
     for (size_t i = 0; i < count; ++i)
       if (!swiss_util::GetBit(lookup.matches.data(), i)) lookup.absent[absent++] = static_cast<uint16_t>(i);
     Adding adding{{dictionary, lookup, text_keys_}, dictionary, first};
-    dictionary.table.map_new_keys(absent, lookup.absent.data(), lookup.hashes.data(), lookup.ids.data(),
-        &lookup.workspace,
+    dictionary.table.map_new_keys(absent, lookup.absent.data(), lookup.hashes.data(), lookup.slots.data(),
+        lookup.ids.data(), &lookup.workspace,
         [](int n, const uint16_t* selection, const uint32_t* ids, uint32_t* mismatches, uint16_t* out, void* context) {
           Compare(n, selection, ids, mismatches, out, &static_cast<Adding*>(context)->matching);
         },
