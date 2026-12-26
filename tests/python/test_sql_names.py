@@ -240,8 +240,8 @@ def test_sql_a_path_to_a_field_is_named_after_its_last_part(session, duck):
         assert pa.table(session.sql(f"SELECT {item} FROM r").collect()).column_names == [column[0] for column in duck.execute(f"SELECT {item} FROM r").description]
     for sql in (
         "SELECT q.v FROM (SELECT r.s.v FROM r) q",
-        # Without the name in the derived table, the outer v would be meant.
-        "SELECT g FROM r GROUP BY g HAVING sum(r.v) > (SELECT max(v) + 1 FROM (SELECT r.s.v FROM r) q)",
+        # Without the name in the derived table, the outer v would be meant, and no maximum is larger than itself.
+        "SELECT g FROM r GROUP BY g HAVING max(r.v) > (SELECT max(v) + 1 FROM (SELECT r.s.v FROM r LIMIT 1) q)",
     ):
         assert rows(session, sql) == duck.execute(sql).fetchall()
 
