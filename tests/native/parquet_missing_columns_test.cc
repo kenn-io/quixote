@@ -246,7 +246,8 @@ void EveryTypeCanHaveAValue() {
       // The file that comes out of it has the column.
       const auto written = (folder.dir / "written.parquet").string();
       WriteParquet(given, written, {.overwrite = true});
-      CHECK(count(ScanParquet(session, written).Filter(Col("v").Equal(literal))) == 1500);
+      const auto stored = ScanParquet(session, written);  // Parquet has milliseconds in place of seconds.
+      CHECK(count(stored.Filter(Col("v").Equal(literal.Cast(stored.schema().fields[1].type)))) == 1500);
     } catch (const std::exception& error) { throw std::runtime_error(name + ": " + error.what()); }
   }
 }
