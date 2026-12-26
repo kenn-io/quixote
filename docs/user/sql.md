@@ -168,6 +168,9 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `[]` and a `NULL` in a list or struct take the type of what they meet: another
   value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
   subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
+  Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
+  no element, `l[i]` is NULL and a slice is empty.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -429,10 +432,13 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
   Negative positions count from the end and either end can be left out: `s[-3:]`.
-  Lists and `BLOB` values cannot be sliced.
+  A `BLOB` cannot be sliced.
 - `substr(s, start, length)` counts from the end when `start` is negative, as in
   DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
   character instead. A negative length returns the characters before `start`.
+- `string_split(s, ',')` is the list of the parts between the separators, and with
+  `''` of the characters. `str_split`, `split` and `string_to_array` do the same.
+  `split_part(s, ',', 2)` is faster if you need one part.
 - `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
   given characters.
 - `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return
@@ -546,11 +552,14 @@ specification under `QUALIFY`.
   value itself.
 - `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
   from the row with the greatest or least `y`, ignoring rows where either is
-  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
-  without the `ORDER BY` it takes any.
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them in that
+  order.
 - `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
+- Where rows still tie, `last` takes the one that stands last in a table or in its
+  files, and the others the one that stands first. After a join, a grouping, a
+  union, a window or a sort they take any.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never

@@ -26,6 +26,7 @@ KINDS = {
     "float": (pa.float32(), lambda i: float(i) / 4),
     "double": (pa.float64(), lambda i: float(i) * 2**40),
     "timestamp": (pa.timestamp("us"), lambda i: datetime.datetime(2020, 1, 1) + datetime.timedelta(days=i)),
+    "time": (pa.time64("us"), lambda i: (datetime.datetime.min + datetime.timedelta(microseconds=i * 1_000_003 % 86_400_000_000)).time()),
 }
 
 
@@ -60,11 +61,12 @@ def test_each_value_is_in_the_dictionary_once(tmp_path, name, different):
     assert ours == theirs
 
 
-@pytest.mark.parametrize("name", [*KINDS, "tinyint", "date64"])
+@pytest.mark.parametrize("name", [*KINDS, "tinyint", "date64", "time in seconds"])
 def test_values_between_nulls(tmp_path, name):
     """The writer looks at up to 64 rows at a time, and a column can start within a byte of its validity bits."""
     kind, make = {"tinyint": (pa.int8(), lambda i: i % 256 - 128),
-                  "date64": (pa.date64(), lambda i: datetime.date(1960, 1, 1) + datetime.timedelta(days=i))}.get(name) or KINDS[name]
+                  "date64": (pa.date64(), lambda i: datetime.date(1960, 1, 1) + datetime.timedelta(days=i)),
+                  "time in seconds": (pa.time32("s"), lambda i: datetime.time(i // 60 % 24, i % 60, 59))}.get(name) or KINDS[name]
     generator = random.Random(name)
     valid = [False] * 70 + [True] * 200 + [i % 2 == 0 for i in range(130)] + [i % 64 == 63 for i in range(300)]
     valid += [generator.random() < share for share in (0.02, 0.5, 0.98) for _ in range(500)]

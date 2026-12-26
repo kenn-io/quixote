@@ -26,6 +26,16 @@ struct ScanWork {
   std::size_t decode_bytes = decode_quantum_bytes;
   ProfileSlot* filter_profile = nullptr;
   ProfileSlot* scan_profile = nullptr;
+  // Long texts make fewer rows a batch. A batch has `room` bytes, of which each row takes `row_bytes` and its texts.
+  // The scan sets `text_bytes` to what the texts of a row took on average, or at most.
+  double room = std::numeric_limits<double>::infinity(), row_bytes = 0, text_bytes = 0;
+  // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
+  // rows before them took does not count.
+  double entry_room = std::numeric_limits<double>::infinity();
+  uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
+  bool cut = false;          // Whether there were more rows than fit.
+  // Whether so many rows fit, with more texts of `bytes` together.
+  bool Fits(uint64_t rows, double bytes) const { return (row_bytes + text_bytes) * static_cast<double>(rows) + bytes <= room; }
 };
 // What a scan knows of rows that it has skipped, for the summaries of its projection.
 struct ScanSummary {
@@ -151,10 +161,22 @@ struct ScanCosts {
   std::vector<Column> columns;
 };
 
+// A column of a file that Quixote cannot read. It is not in the schema of the scan.
+struct UnreadColumn {
+  size_t place;           // Among all columns of the file.
+  std::string name, why;  // `why` is a sentence for an error.
+  bool is_struct;
+  bool operator==(const UnreadColumn&) const = default;
+};
+using UnreadColumns = std::vector<UnreadColumn>;
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
+  // The columns that the files have besides, in their order, or null if there are none. Whoever plans a query over all
+  // columns must not leave them out without a word.
+  virtual std::shared_ptr<const UnreadColumns> unread() const { return nullptr; }
   virtual const char* ProfileName() const { return "Scan"; }
   // Whether the application reads any of the files. Then a stage tells its ScanState when to stop.
   virtual bool ReadsHostFiles() const { return false; }

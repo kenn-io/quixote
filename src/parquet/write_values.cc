@@ -3,6 +3,7 @@
 #include "write_delta.h"
 #include "write_runs.h"
 #include "batch.h"
+#include "temporal.h"
 #include "vendor/arrow/bit_util.h"
 #include <array>
 #include <bit>
@@ -64,6 +65,16 @@ void AppendWords(Type type, const std::byte* values, const uint8_t* valid, size_
   };
   const auto widen = [](auto value) { return int32_t{value}; };
   const auto keep = [](auto value) { return value; };
+  if (type.is_time()) {
+    const auto day = TicksPerDay(type);
+    const auto checked = [&](auto value) {
+      if (value < 0 || value >= day)
+        throw EngineError(ErrorCode::Invalid, "Parquet TIME requires values from 00:00:00 to before 24:00:00");
+      return value;
+    };
+    if (type.unit() == TimeUnit::Second) return append(int32_t{}, [&](int32_t value) { return checked(value) * 1000; });
+    return lane == 4 ? append(int32_t{}, checked) : append(int64_t{}, checked);
+  }
   switch (type.id()) {
     case TypeId::kDate64:
       return append(int64_t{}, [](int64_t value) {
@@ -220,7 +231,7 @@ ValueEncoding EncodePageValues(Type type, const PageValues& values, bool first_p
   if (values.lane) {
     Bytes delta(resource), ids(resource);
     if constexpr (std::endian::native == std::endian::little) {
-      if ((type == Type::Int32 || type == Type::Date64()) && TryEncodeDelta(output, 32, delta))
+      if ((type == Type::Int32 || type == Type::Date64() || type.id() == TypeId::kTime32) && TryEncodeDelta(output, 32, delta))
         best = Delta;
     }
     const auto limit = best == Delta ? delta.size() : output.size();

@@ -740,7 +740,7 @@ class ColumnEncoder {
   // Flat columns of these types look for a dictionary before they write their pages.
   static bool HasDictionary(Type type) {
     return (type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() ||
-           type == Type::Date64() || type.id() == TypeId::Timestamp;
+           type == Type::Date64() || type.id() == TypeId::Timestamp || type.is_time();
   }
 
   // Moves on by `count` rows and collects their values without the nulls: texts in `texts`, and all others in raw_ as the

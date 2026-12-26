@@ -282,6 +282,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   if (scratch.slots[slot].keeps) scratch.slots[slot].keeps.reset();
+  if (expr.op == Op::Unreadable) throw EngineError(ErrorCode::NotImplemented, expr.text);
   if (expr.op == Op::TypedNull) {
     auto& out = scratch.slots[slot];
     out.validity.assign((count + 7) / 8, 0);
