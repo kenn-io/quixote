@@ -62,6 +62,9 @@ inline uint8_t SlotBytes(const Type& type, int bits) noexcept {
   return own && own <= bits ? 4 : 8;
 }
 
+// Arrays of so many bytes do not fit the nearest cache. What a later row adds to is then loaded ahead of time.
+constexpr size_t kLargeArrays = 128 << 10, kGroupAhead = 24;
+
 // A staged row stands for at most 256 rows, which adds eight bits to a sum.
 constexpr int kSummedBits = 32 - 8;
 
@@ -252,7 +255,8 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
                                  size_t contexts,
                                  size_t partitions,
                                  size_t chunk_rows,
-                                 size_t max_queued_bytes)
+                                 size_t max_queued_bytes,
+                                 size_t group_bytes)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
@@ -264,6 +268,8 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       max_queued_rows_(std::clamp<size_t>(
           4 * max_queued_bytes / std::max<size_t>(1, partitions * layout_.row_stride),
           4 * chunk_rows, kMaxQueuedRows)),
+      group_bytes_(group_bytes),
+      pass_bytes_(std::min(kPassBytes, max_queued_bytes / partitions)),
       max_recycled_chunks_(std::clamp<size_t>(
           max_queued_bytes / std::max<size_t>(1, partitions * chunk_rows * layout_.row_stride * 2),
           1, kMaxRecycledChunks)),
@@ -371,6 +377,18 @@ uint64_t RadixGroupState::FreeBytes() const {
   return state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed));
 }
 
+std::optional<uint64_t> RadixGroupState::DeferredBytes(const BoundPlan& plan, uint64_t rows) {
+  const auto layout = RadixGroupLayout::Build(plan);
+  if (!layout.text_offsets.empty() || rows > UINT64_MAX / layout.row_stride) return std::nullopt;
+  return rows * layout.row_stride;
+}
+
+size_t RadixGroupState::LongestQueue() const {
+  size_t rows = 0;
+  for (const auto& part : partitions_) rows = std::max(rows, part.queued_rows.load(std::memory_order_relaxed));
+  return rows;
+}
+
 void RadixGroupState::Defer() {
   if (!layout_.text_offsets.empty()) return;
   const size_t chunk_bytes = chunk_rows_ * layout_.row_stride;
@@ -430,9 +448,20 @@ size_t RadixGroupState::QueueBlock(StagedChunk& block, size_t p) {
   block.queued_bytes = block.rows.capacity();
   queued_bytes_.fetch_add(block.queued_bytes, std::memory_order_relaxed);
   std::lock_guard lock(part.mu);
+  part.waiting_bytes += DataBytes(block);
   part.queue.push_back(std::move(block));
   block.count = 0;
   return part.queued_rows.fetch_add(rows, std::memory_order_relaxed) + rows;
+}
+
+// Whether a pass over so many waiting rows is worth it. The table of a partition can be far larger than the cache. The
+// more rows a pass has, the more of them find a part of it that an earlier row of the pass has read. That ends where
+// the rows themselves, with their text, no longer fit the cache. It also ends where memory is short: at end of input
+// every row that waits may start a group, and a grouping that has no memory for all of these goes to disk. Before that,
+// tables that grow need the room. So together the rows and their groups may take an eighth of what is free now.
+bool RadixGroupState::EnoughForAPass(size_t rows, size_t bytes) const {
+  return rows >= kFewestPassRows &&
+         (bytes >= pass_bytes_ || (rows * group_bytes_ + bytes) * num_partitions_ >= FreeBytes() / 8);
 }
 
 void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
@@ -452,9 +481,13 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   full.queued_bytes = full.rows.capacity() + (!layout_.text_offsets.empty() ? full.text.capacity() + 1 : 0);
   const size_t added_rows = full.count;
   const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
-  size_t p_rows = 0, arrived = 0;
+  size_t p_rows = 0, p_bytes = 0, arrived = 0;
+  bool groups_wait = false;
   {
     std::lock_guard lock(part.mu);
+    p_bytes = part.waiting_bytes += DataBytes(full);
+    // Groups that a context handed over take more memory than in the table.
+    groups_wait = !part.partial_batches.empty();
     part.queue.push_back(std::move(full));
     p_rows = part.queued_rows.fetch_add(added_rows, std::memory_order_relaxed) + added_rows;
     arrived = part.arrived_rows += added_rows;
@@ -463,8 +496,9 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
       part.free_chunks.pop_back();
     }
   }
-  const size_t enough = deferring && p == kSampledPartition ? kSampleRows : kDrainThresholdRows;
-  if (p_rows >= enough || (!deferring && total_q >= max_queued_bytes_)) {
+  const bool enough = deferring && p == kSampledPartition ? p_rows >= kSampleRows
+                                                          : EnoughForAPass(p_rows, groups_wait ? SIZE_MAX : p_bytes);
+  if (enough || (!deferring && total_q >= max_queued_bytes_)) {
     // After rows were deferred, a long queue does not show that rows arrive too fast.
     // Then only the rows count that arrived during the pass of another context.
     DrainOrTakeBack(w, p, w.blocks.empty() ? p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_
@@ -1310,6 +1344,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     }
   }
 
+  const size_t known = state.size();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!part.swiss) {
     for (size_t r = 0; r < n; ++r)
@@ -1326,48 +1361,65 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     return merged ? 1 + static_cast<uint64_t>(rows[r * stride + kRepeatOffset]) : 1;
   };
   auto* accs = state.accumulators().data();
+  // A group's part of each array is a load that misses the cache once there are many groups. Started for a later row, these
+  // loads overlap. New groups were just written, so they are there already.
+  const bool ahead = state.AccumulatorBytes() >= kLargeArrays && 2 * (state.size() - known) < n;
+  const auto each_row = [&](size_t a, bool decimals, auto add) {
+    if (!ahead) {
+      for (size_t r = 0; r < n; ++r) add(r);
+      return;
+    }
+    for (size_t r = 0; r < n; ++r) {
+      if (r + kGroupAhead < n) {
+        const uint32_t later = gids[r + kGroupAhead];
+        __builtin_prefetch(accs + static_cast<size_t>(later) * A + a, 1);
+        if (decimals) __builtin_prefetch(&state.Decimal(later, a), 1);
+      }
+      add(r);
+    }
+  };
   for (size_t a = 0; a < A; ++a) {
     const auto& as = layout_.aggs[a];
     const auto& expr = *plan_.values[a];
     const size_t bit_idx = K + a;
     switch (as.kind) {
       case RadixGroupLayout::AggKind::CountRows:
-        for (size_t r = 0; r < n; ++r) accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r);
+        each_row(a, false, [&](size_t r) { accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r); });
         break;
       case RadixGroupLayout::AggKind::Count:
-        for (size_t r = 0; r < n; ++r) {
+        each_row(a, false, [&](size_t r) {
           if (GetValidBit(rows + r * stride, bit_idx)) accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r);
-        }
+        });
         break;
       case RadixGroupLayout::AggKind::SumInt:
         WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
-          for (size_t r = 0; r < n; ++r) {
+          each_row(a, false, [&](size_t r) {
             const std::byte* src = rows + r * stride;
-            if (!GetValidBit(src, bit_idx)) continue;
+            if (!GetValidBit(src, bit_idx)) return;
             const int64_t val = LoadSlot<decltype(lane)>(src + offset);
             auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
             target.count += repeats(r);
             target.sum += static_cast<uint64_t>(val);
-          }
+          });
         });
         break;
       case RadixGroupLayout::AggKind::AvgInt:
         WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
-          for (size_t r = 0; r < n; ++r) {
+          each_row(a, false, [&](size_t r) {
             const std::byte* src = rows + r * stride;
-            if (!GetValidBit(src, bit_idx)) continue;
+            if (!GetValidBit(src, bit_idx)) return;
             const int64_t val = LoadSlot<decltype(lane)>(src + offset);
             auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
             AddNarrowAverage(target, state.aggregate_storage, expr.left->type, val, repeats(r));
-          }
+          });
         });
         break;
       case RadixGroupLayout::AggKind::SumDecimal64:
       case RadixGroupLayout::AggKind::AvgDecimal64: {
         bool overflow = false;
-        for (size_t r = 0; r < n; ++r) {
+        each_row(a, true, [&](size_t r) {
           const std::byte* src = rows + r * stride;
-          if (!GetValidBit(src, bit_idx)) continue;
+          if (!GetValidBit(src, bit_idx)) return;
           const int64_t val = LoadSlot<int64_t>(src + as.offset);
           const uint32_t gid = gids[r];
           auto& target = accs[static_cast<size_t>(gid) * A + a];
@@ -1375,16 +1427,16 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           overflow |= added > UINT64_MAX - target.count;
           target.count += added;
           state.Decimal(gid, a).Add(Int128{val});
-        }
+        });
         if (overflow) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
         break;
       }
       case RadixGroupLayout::AggKind::SumDecimal128:
       case RadixGroupLayout::AggKind::AvgDecimal128: {
         bool overflow = false;
-        for (size_t r = 0; r < n; ++r) {
+        each_row(a, true, [&](size_t r) {
           const std::byte* src = rows + r * stride;
-          if (!GetValidBit(src, bit_idx)) continue;
+          if (!GetValidBit(src, bit_idx)) return;
           Int128 val;
           std::memcpy(&val, src + as.offset, sizeof(Int128));
           const uint32_t gid = gids[r];
@@ -1393,7 +1445,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           overflow |= added > UINT64_MAX - target.count;
           target.count += added;
           state.Decimal(gid, a).Add(val);
-        }
+        });
         if (overflow) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
         break;
       }
@@ -1502,6 +1554,7 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
       partials.swap(part.partial_batches);
       chunks.swap(part.queue);
       part.queued_rows.store(0, std::memory_order_relaxed);
+      part.waiting_bytes = 0;
       rows = queued;
     } else {
       // More is queued than this caller may group. Take whole batches and
@@ -1514,8 +1567,12 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
         }
       };
       take(part.partial_batches, partials, [](const Batch& batch) { return size_t(batch.num_rows()); });
-      if (!rows_wait) take(part.queue, chunks, [](const StagedChunk& chunk) { return size_t(chunk.count); });
+      if (!rows_wait) take(part.queue, chunks, [&](const StagedChunk& chunk) {
+        part.waiting_bytes -= DataBytes(chunk);
+        return size_t(chunk.count);
+      });
       part.queued_rows.store(queued - std::min(queued, rows), std::memory_order_relaxed);
+      assert(!part.queue.empty() || !part.waiting_bytes);
     }
   }
   size_t popped_bytes = 0;

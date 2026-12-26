@@ -35,6 +35,8 @@ struct ScanWork {
   double entry_room = std::numeric_limits<double>::infinity();
   uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
   bool cut = false;          // Whether there were more rows than fit.
+  // Rows that leave unseen take no room. A call can pass so many of them, if that is more than it may take.
+  uint64_t unseen_rows = 0;
   // Whether so many rows fit, with more texts of `bytes` together.
   bool Fits(uint64_t rows, double bytes) const { return (row_bytes + text_bytes) * static_cast<double>(rows) + bytes <= room; }
 };
@@ -93,9 +95,15 @@ class ScanState {
   virtual void SetOwner(const ScanOwner&) {}
   // Nobody needs more rows. Interrupts reads of the application and does not wait for them. On any thread.
   virtual void RequestCancel() noexcept {}
+  // The stage does not look at what this context got from Next any more if RequestCancel has come. After each step that
+  // has used all of it.
+  virtual void Leave(std::size_t /*context*/) noexcept {}
   // Whether the application reads for this context now. The runtime does not wait for that, so the stage is called
   // meanwhile, and has to leave the context alone.
   virtual bool IsReading(std::size_t /*context*/) const { return false; }
+  // Whether Next has nothing for this context until another one goes on. That one wakes the query then. A stage asks
+  // before it gives the context a place for its rows, which others may wait for.
+  virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.

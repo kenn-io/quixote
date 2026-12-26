@@ -96,6 +96,9 @@ struct GroupScratch {
 // A context can defer grouping high-cardinality integer rows until replay.
 // Its partitions hold ordinary spill frames, so the groups already accumulated
 // and the rows that follow them share the same merge and disk fallback.
+// That is for queries with a spill directory which keep all groups, or whose
+// rows may not all fit in memory. Where a query keeps few groups and there is
+// room for all rows, RadixGroupState::Defer is faster and takes less memory.
 class NumericPartitions {
  public:
   static bool Supports(const BoundPlan&);
@@ -422,6 +425,8 @@ class GroupState {
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
   std::span<Accumulator> accumulators() { return accumulators_; }
   std::span<const Accumulator> accumulators() const { return accumulators_; }
+  // Of all groups, with the wide parts of decimal sums.
+  size_t AccumulatorBytes() const { return accumulators_.size() * sizeof(Accumulator) + decimal_sums_.size() * sizeof(DecimalSum); }
   DecimalSum& Decimal(std::size_t id, std::size_t aggregate) {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
