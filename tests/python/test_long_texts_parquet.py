@@ -193,7 +193,42 @@ def test_dropped_rows_are_not_taken_one_by_one(tmp_path, threads, value, conditi
     want = {n: length, 2 * n: 2} if "last" in condition else {n: length}
     assert dict(rows(result.to_arrow().to_batches())) == want
     (filtered,) = [op for op in result.profile.to_dict()["operators"] if op["name"] == "Filter"]
+    # This holds in whatever order the threads run. Batches of short rows get larger each time a thread finishes one of the
+    # latest size, so each thread finishes only a few small ones.
     assert filtered["rows_in"] == 2 * n + 1 and filtered["batches_in"] < 300 + 60 * threads
+
+
+def batches_filtered(runtime, path, query):
+    with qe.Session(runtime) as session:
+        result = session.sql(query, tables={"t": session.scan_parquet(path)}).collect(memory_limit="48 MiB", profile=True)
+    (filtered,) = [op for op in result.profile.to_dict()["operators"] if op["name"] == "Filter"]
+    return rows(result.to_arrow().to_batches()), filtered["rows_in"], filtered["batches_in"]
+
+
+def test_rows_that_the_page_index_excludes_are_not_taken_one_by_one(one_thread, tmp_path):
+    """The first row makes 2 MB, so the next batches would be small. But the filter needs only the last of 20 pages."""
+    n = 20_000
+    data = pa.table({"i": pa.array(range(n), pa.int64()), "s": ["ab"] * n, "c": pa.array([1_000_000] + [1] * (n - 1), pa.int64())})
+    with pq.ParquetWriter(tmp_path / "t.parquet", data.schema, use_dictionary=False, write_page_index=True, data_page_size=8 << 10) as writer:
+        writer.write_table(data.slice(0, 1))
+        writer.write_table(data.slice(1))
+    got, rows_in, batches = batches_filtered(one_thread, tmp_path / "t.parquet",
+                                             f"SELECT i, length(repeat(s, c)) AS n FROM t WHERE i IN (0, {n - 1})")
+    assert got == [(0, 2_000_000), (n - 1, 2)]
+    assert rows_in == n and batches < 100
+
+
+def test_rows_that_a_filter_has_dropped_are_not_taken_one_by_one(one_thread, tmp_path):
+    """The filter has tested thousands of rows at once when one of them makes 2 MB. The pages of z end before and behind
+    that row, so it is a batch of its own. None of the other tested rows is left."""
+    n, at = 60_000, 41_000
+    data = pa.table({"k": [i in (at, n - 1) for i in range(n)], "s": ["ab"] * n, "c": pa.array([1_000_000 if i == at else 1 for i in range(n)], pa.int64()),
+                     "z": ["-" * 100_000 if i in (at - 1, at) else "z" for i in range(n)]})
+    pq.write_table(data, tmp_path / "t.parquet", use_dictionary=["s", "c"], write_batch_size=1, data_page_size=64_000)
+    got, rows_in, batches = batches_filtered(one_thread, tmp_path / "t.parquet",
+                                             "SELECT octet_length(z) AS z, length(repeat(s, c)) AS n FROM t WHERE k")
+    assert got == [(100_000, 2_000_000), (1, 2)]
+    assert rows_in == n and batches < 100
 
 
 def test_a_filter_on_a_second_text(runtime, tmp_path):

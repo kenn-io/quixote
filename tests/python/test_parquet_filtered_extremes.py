@@ -60,7 +60,9 @@ def session(tmp_path_factory):
 
 
 @pytest.mark.parametrize("values, columns", [
-    ("count(*) AS a", 0), ("max(ts) AS a", 1), ("min(id) AS a, max(id) AS b, count(*) AS c", 0), ("count(holes) AS a, count(*) AS b", 1),
+    ("count(*) AS a", 0), ("max(ts) AS a", 1), ("min(id) AS a, max(id) AS b, count(*) AS c", 0),
+    # At both edges the column has no NULL, so nobody has to read it for its count.
+    ("count(holes) AS a, count(*) AS b", 0),
     ("min(price) AS a, max(price) AS b, min(text) AS c, max(text) AS d, min(holes) AS e, count(holes) AS f", 3)])
 def test_only_the_edges_of_a_range_are_read(session, values, columns):
     answer, pages, groups = ask(session, f"SELECT {values} FROM plain WHERE {RANGE}")

@@ -53,6 +53,8 @@ void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t r
 // Adds one row, or the bytes of another state, to the state of a StoresBytes aggregate that already
 // holds something. BoundExpr::decimal has the order of KeepFirst's keys, as above.
 void AddToStored(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& state);
+// The same for all rows of a batch, or of a selection, of a CoMoments aggregate.
+void AddPairs(const BoundExpr& aggregate, const Vector& values, uint64_t rows, Selection selection, const RowStates& to);
 void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::string& state);
 
 // Whether Op::KeepNumber can take the place of Op::KeepFirst for these fields, which start with the condition.

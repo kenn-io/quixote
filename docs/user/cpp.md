@@ -53,7 +53,7 @@ the query uses them.
 - **Dates and text.** Use `Col("shipped").DateDiffDays(Col("ordered"))` for
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
-  to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
+  or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
   `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
@@ -65,7 +65,8 @@ the query uses them.
   remainders, and `Abs()`, `Floor()`, `Ceil()` and `Round(digits)` on numbers.
   In `Select` or `GroupBy`, use `StddevSamp()`, `StddevPop()`, `VarSamp()` and
   `VarPop()` to measure spread, and `AnyValue()` to keep one non-null value in
-  its original type.
+  its original type. `Col("price").First({{"time"}})` and `Col("price").Last({{"time"}})`
+  take the value in the first and in the last row by time.
 - **Set operations, joins and sorting.** Use `left.Intersect(right)` to keep
   common rows and `left.Except(right)` to keep rows found only on the left
   (pass `true` as the second argument to compare duplicate counts).
@@ -76,6 +77,8 @@ the query uses them.
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
   `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
+  `bars.FillGaps("minute", {"sym"}, {1, "minute"}, {.carry = {"close"}, .zero = {"volume"}})` adds the
+  [missing rows of a series](semantics.md#missing-rows-of-a-series).
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
@@ -580,11 +583,12 @@ to read the preceding Int64 sale, with zero for the first sale in each region.
 Pass a frame last to choose the rows that aggregates read:
 `{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
 and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+Add `WindowFrame::Exclude::Following` to leave out later rows with the same key.
 See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates and set operations write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
 
 ## Nested Arrow columns
 

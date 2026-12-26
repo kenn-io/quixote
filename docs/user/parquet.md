@@ -315,6 +315,10 @@ files are unsupported.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
+- If a query needs a column only for `count(column)`, the scan does not read it in
+  row groups without a NULL there, as the statistics tell. Damaged data in it stays
+  unnoticed too. So use another function, such as `max(length(name))`, to check that a
+  text column can be read.
 - Quixote cuts text and binary bounds after 256 bytes and marks them as inexact.
   A cut minimum is a prefix of the value. A cut maximum is a prefix whose end is
   raised, so it still sorts after the value. If one row group has no such prefix,

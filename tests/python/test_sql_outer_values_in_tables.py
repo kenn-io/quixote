@@ -70,6 +70,7 @@ TABLES = [
     "(SELECT e + 1 AS y, count(*) FROM (SELECT unnest([u.k, u.w]) AS e FROM u WHERE u.k >= t.k) r GROUP BY e) q",
     "(SELECT unnest([u.k, u.w]) AS y, count(*) FROM u WHERE u.w > t.v GROUP BY unnest([u.k, u.w])) q",
     "(SELECT e AS y FROM u, unnest([u.k, u.w]) AS l(e) WHERE u.k = t.k) q",
+    "(SELECT e AS y FROM u, unnest([t.v, t.k]) AS l(e) WHERE u.k = e) q",
     "(SELECT unnest([u.w, u.k]) AS y FROM u WHERE u.k = t.k UNION SELECT unnest([15, t.v])) q",
     # Set operations. A part that does not read t has its rows for each row of t.
     "(SELECT u.w AS y FROM u WHERE u.k = t.k UNION ALL SELECT 1) q",
@@ -208,11 +209,9 @@ def test_changed_rows():
     ("SELECT (SELECT count(*) FROM x NATURAL LEFT JOIN (SELECT u.k FROM u WHERE u.w > t.v) q) FROM t", "USING or NATURAL .* use ON"),
     ("SELECT (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY u.w) AS r FROM u WHERE u.k = t.k) q) FROM t", "a window function"),
     ("SELECT (SELECT count(*) FROM (SELECT u.k FROM u WHERE u.k = t.k GROUP BY ROLLUP (u.k)) q) FROM t", "GROUPING SETS"),
-    ("SELECT (SELECT count(*) FROM (SELECT u.k FROM u WHERE u.w > (SELECT max(m) FROM x WHERE x.k = t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM (VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM (SELECT 1 UNION ALL VALUES (t.k)) q) FROM t", "'t.k' in FROM"),
     ("SELECT (SELECT count(*) FROM u JOIN x ON x.m > t.v) FROM t", "'t.v' in FROM"),
-    ("SELECT (SELECT count(*) FROM (SELECT e FROM u, unnest([t.v]) AS l(e)) q) FROM t", "'t.v' in FROM"),
     ("SELECT (SELECT count(*) FROM (SELECT unnest([t.v]) AS e, count(*) FROM u GROUP BY unnest([t.v])) q) FROM t", "in GROUP BY"),
     # Neither side reads t, although both have a column k as t does.
     ("SELECT (SELECT count(*) FROM (SELECT k FROM u UNION ALL SELECT k FROM x ORDER BY t.v) q) FROM t", "'t.v' in"),
@@ -223,16 +222,8 @@ def test_what_is_refused(connections, query, message):
         connections[0].sql(query)
 
 
-# After GROUP BY, a subquery reads the groups of the outer query. The error says what it cannot read there.
+# After GROUP BY, a subquery reads the groups of the outer query.
 @pytest.mark.parametrize("query, kind, message", [
-    ("SELECT k % 3 FROM t GROUP BY k % 3 HAVING EXISTS (SELECT 1 FROM u WHERE u.k = t.k % 3)", NotImplementedError,
-     "'t.k' .* computed group key .* subquery in FROM"),
-    ("SELECT k % 3, (SELECT max(w) FROM u WHERE u.k = t.k % 3) FROM t GROUP BY 1", NotImplementedError, "'t.k' .* computed group key"),
-    ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w > sum(t.v))", NotImplementedError, "'v' here, belongs to the outer query"),
-    ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT u.s FROM u WHERE u.k = t.k GROUP BY u.s HAVING count(*) > max(t.v))", NotImplementedError,
-     "'v' here, belongs to the outer query"),
-    ("SELECT k FROM t GROUP BY k ORDER BY (SELECT count(*) FROM u WHERE u.w > sum(t.v))", NotImplementedError, "'v' here, belongs to the outer query"),
-    # Not a matter of support.
     ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w = t.v)", ValueError, "'t.v' must appear in the GROUP BY clause"),
     ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE sum(u.w) > 3)", ValueError, "aggregate function 'sum' is not allowed here"),
     ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w = t.nothing)", ValueError, "unknown column: t.nothing"),

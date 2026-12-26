@@ -67,6 +67,10 @@ ConstantColumn::ConstantColumn(const Value& value, const std::shared_ptr<MemoryL
   if (ledger) charge_.emplace(ledger, sizeof(*this) + value_.capacity());
 }
 
+Value ConstantColumn::Zero(const Type& type) {
+  return type.id() == TypeId::Decimal128 ? ValueAccess::Decimal(type, 0) : ValueAccess::Make(type, 0);
+}
+
 int64_t ConstantColumn::PageRows() const {
   if (null_ || !type_.has_byte_offsets()) return INT32_MAX;
   return std::clamp<int64_t>(kPageText / std::max<int64_t>(value_.size(), 1), 1, INT32_MAX);

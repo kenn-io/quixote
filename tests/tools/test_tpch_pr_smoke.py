@@ -2121,6 +2121,7 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
             return number
 
     def compare(*args: Any, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        kwargs["before_step"]()
         order.append(head_sha)
         return pr_smoke.SmokeResult(
             status="inconclusive" if head_sha in noisy else "no_regression", base_sha=base_sha, head_sha=head_sha,
@@ -2144,6 +2145,49 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
     tick(3800)  # Now the third is due as well, and it never ran.
     tick(3900)
     assert order[2:] == ["sha_1", "sha_3", "sha_2"]
+
+
+def test_a_run_that_is_stopped_while_it_waits_for_the_machine_is_no_attempt(tmp_path: Path) -> None:
+    building = False
+    compared: list[str] = []
+
+    class Client(_PrHeads):
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return [_make_pr(1, "one"), _make_pr(2, "two")]
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+    def fake_compare(*args: Any, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        if building:
+            kwargs["before_step"]()
+        raise SystemExit(143)
+
+    def tick(now: float) -> None:
+        with pytest.raises(SystemExit):
+            pr_smoke.poll_once(
+                Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+                state_path=tmp_path / "state.json", settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+                now_fn=lambda: now, compare_fn=fake_compare,
+                fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+            )
+
+    tick(1000)
+    building = True
+    tick(1120)
+    # The second stop came during a build. So the first PR waits now, and the next one runs.
+    tick(1240)
+    assert compared == ["one", "one", "two"]
 
 
 def test_a_push_or_a_closed_pr_ends_the_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

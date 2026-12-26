@@ -26,6 +26,10 @@ not replace delivery.
   when there is a strong reason to hold the PR back). Do not ask again for these
   routine steps. Keep the PR focused on the user-visible outcome, evidence and
   remaining risks.
+- When the work of an issue is on `main`, try what the issue asks for, with its own
+  examples, on a build of `main`. If it works, close the issue with a comment that says
+  what works, what was left out, and where the documentation explains it. If something
+  is missing, the issue stays open.
 - Do not push directly to `main` or merge a PR without an explicit user request.
   Publication, tags, deployment and visibility changes also need authorization.
 - Do not amend commits, rewrite history or force-push unless explicitly asked.

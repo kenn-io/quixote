@@ -8,8 +8,10 @@
 #include "collected.h"
 #include "kernels_ext.h"
 #include "nested_key.h"
+#include "query.h"
 #include "sort.h"
 #include "string_search_block.h"
+#include "temporal.h"
 
 #include <algorithm>
 #include <functional>
@@ -32,7 +34,18 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop) {
+  return Make({.op = Op::Series, .value = with_stop, .left = start.node_, .right = stop.node_, .otherwise = step.node_, .length = months});
+}
+Expr detail::ExprAccess::WithStrictStep(const Expr& series) {
+  auto node = Get(series);
+  if (node.op == Op::Series) node.value |= kStrictStep;
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
+Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
+  return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
+}
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -155,6 +168,12 @@ Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
 Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
+Expr detail::ExprAccess::ListPosition(Expr list, Expr value) {
+  return Make({Op::ListPosition, {}, 0, {}, list.node_, value.node_});
+}
+Expr detail::ExprAccess::ListAny(Expr list, Expr value, int64_t orders) {
+  return Make({Op::ListAny, {}, orders, {}, list.node_, value.node_});
+}
 Expr detail::ExprAccess::PartsOfMinute(Expr value, int64_t parts) {
   return Make({Op::Second, {}, parts, Type::Int64, value.node_});
 }
@@ -201,6 +220,15 @@ Expr Expr::ListAgg(std::vector<SortKey> order_by) const {
 }
 Expr Expr::First(std::vector<SortKey> order_by) const {
   return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "first");
+}
+Expr Expr::Last(std::vector<SortKey> order_by) const {
+  if (order_by.empty()) throw EngineError(ErrorCode::Invalid, "last requires an order, because rows have none of their own");
+  // The last row is the first one in the opposite order.
+  for (auto& key : order_by) {
+    key.descending = !key.descending;
+    key.nulls_first = !key.nulls_first;
+  }
+  return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "last", 0, {}, true);
 }
 Expr Expr::ArgMin(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), false); }
 Expr Expr::ArgMax(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), true); }
@@ -354,6 +382,47 @@ Expr Expr::DateTrunc(std::string unit) const {
   auto it = std::ranges::find(units, unit);
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_trunc unit: " + unit);
   return detail::ExprAccess::Make({detail::Op::DateTrunc, std::move(unit), it - units, Type::Date32, node_});
+}
+Expr Expr::TimeBucket(int64_t count, std::string unit) const {
+  constexpr int64_t kDay = 86'400'000'000;
+  struct Unit { std::string_view name; int64_t months, micros; };
+  constexpr Unit units[]{{"year", 12, 0}, {"quarter", 3, 0}, {"month", 1, 0}, {"week", 0, 7 * kDay}, {"day", 0, kDay},
+                         {"hour", 0, kDay / 24}, {"minute", 0, kDay / 1440}, {"second", 0, 1'000'000}, {"millisecond", 0, 1000},
+                         {"microsecond", 0, 1}};
+  const auto it = std::ranges::find(units, unit, &Unit::name);
+  if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid time_bucket unit: " + unit);
+  const auto months = detail::Int128{count} * it->months, micros = detail::Int128{count} * it->micros;
+  (void)detail::StepsToBucket(Type::Date32, months, micros);
+  // `length` tells whether these are months.
+  return detail::ExprAccess::Make({.op = detail::Op::TimeBucket, .name = std::to_string(count) + " " + unit,
+                                   .value = static_cast<int64_t>(months + micros), .left = node_, .length = months != 0});
+}
+detail::BucketSteps detail::StepsToBucket(const Type& type, Int128 months, Int128 micros) {
+  constexpr int64_t kDay = 86'400'000'000;
+  if (months < 0 || micros < 0 || months + micros == 0) throw EngineError(ErrorCode::Invalid, "time_bucket requires a positive interval");
+  if (months > INT32_MAX || micros > INT64_MAX / 3) throw EngineError(ErrorCode::Invalid, "time_bucket interval is out of range");
+  const Type source = type.is_date() ? Type::Date32 : type;
+  // One of these units is what DateTrunc computes, faster.
+  if (months == 12 || months == 3 || months == 1)
+    return {source, months == 12 ? DateUnit::Year : months == 3 ? DateUnit::Quarter : DateUnit::Month, 0, source};
+  if (months) return {source, {}, -static_cast<int64_t>(months), source};
+  if (type.is_date()) {
+    // Midnight starts a bucket if the width divides a day.
+    if (kDay % micros == 0) return {source, {}, 0, source};
+    if (micros % kDay == 0) return {source, {}, static_cast<int64_t>(micros / kDay), source};
+  }
+  // Whole seconds or milliseconds cannot hold the start of a bucket that is no multiple of them.
+  Type result = source;
+  if (!type.is_date() && ((type.unit() == TimeUnit::Second && micros % 1'000'000) || (type.unit() == TimeUnit::Milli && micros % 1000)))
+    result = Type::Timestamp(TimeUnit::Micro, type.timezone());
+  // Seconds and milliseconds reach every date. A width that nanoseconds cannot hold is whole microseconds.
+  const Type stamp = type.is_date() ? micros % 1000      ? Type::TimestampUs()
+                                    : micros % 1'000'000 ? Type::Timestamp(TimeUnit::Milli)
+                                                         : Type::Timestamp(TimeUnit::Second)
+                     : result.unit() == TimeUnit::Nano && micros > INT64_MAX / 1000
+                         ? Type::Timestamp(TimeUnit::Micro, type.timezone())
+                         : result;
+  return {stamp, {}, static_cast<int64_t>(micros * TicksPerSecond(stamp.unit()) / 1'000'000), result};
 }
 Expr Expr::DayOfWeek() const { return detail::ExprAccess::Make({detail::Op::DayOfWeek, {}, 0, Type::Int64, node_}); }
 Expr Expr::IsoDayOfWeek() const { return detail::ExprAccess::Make({detail::Op::IsoDayOfWeek, {}, 0, Type::Int64, node_}); }
@@ -1079,6 +1148,29 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::List(item);
     return {result, {name + ")", result->type, false}};
   }();
+  if (node.op == Op::ListConcat) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    // a || b || c is one step, so that it copies each element once.
+    std::vector<const ExprNode*> terms;
+    const auto* first = &node;
+    for (; first->op == node.op && first->value == node.value; first = first->left.get()) terms.push_back(first->right.get());
+    terms.push_back(first);
+    std::vector<Binding> values;
+    values.reserve(terms.size());
+    for (const auto* term : std::views::reverse(terms)) {
+      values.push_back(Bind(*term, input, false, extract));
+      if (!values.back().field.type.is_list()) throw EngineError(ErrorCode::Type, "list_concat requires lists");
+    }
+    result->type = UnifyTerms(values, node.op);
+    result->value = node.value;
+    result->nullable = !node.value && std::ranges::any_of(values, [](const Binding& value) { return value.field.nullable; });
+    std::string name = "list_concat(";
+    for (auto& value : values) {
+      if (!result->fields.empty()) name += ", ";
+      name += value.field.name;
+      result->fields.push_back(std::move(value.expr));
+    }
+    return {result, {name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
   if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct) ||
@@ -1128,6 +1220,31 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = left.field.nullable;
     return {result, {"split(" + left.field.name + ", " + separator.field.name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::Series) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto stop = Bind(*node.right, input, false, extract), step = Bind(*node.otherwise, input, false, extract);
+    const auto& type = left.field.type;
+    const bool micros = type == Type::TimestampUs() || type == Type::TimestampUtc();
+    if (stop.field.type != type || step.field.type != Type::Int64 || !(micros || (type == Type::Int64 && !node.length)))
+      throw EngineError(ErrorCode::Type, "a series requires two integers or two timestamps, and a step");
+    result->left = left.expr;
+    result->right = stop.expr;
+    result->otherwise = step.expr;
+    result->value = node.value;
+    result->length = node.length;
+    result->type = Type::List(type);
+    result->nullable = left.field.nullable || stop.field.nullable || step.field.nullable;
+    return {result, {std::string(node.value & 1 ? "generate_series(" : "range(") + left.field.name + ", " + stop.field.name + ", " + step.field.name + ")",
+                     result->type, result->nullable}};
+  }();
+  if (node.op == Op::MapPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto values = Bind(*node.right, input, false, extract);
+    if (!left.field.type.is_list() || !values.field.type.is_list()) throw EngineError(ErrorCode::Type, "a map requires a list of keys and a list of values");
+    result->left = left.expr;
+    result->right = values.expr;
+    result->type = Type::Map(left.field.type.value_field().type, values.field.type.value_field().type);
+    result->nullable = left.field.nullable || values.field.nullable;
+    return {result, {"map(" + left.field.name + ", " + values.field.name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
     result->type = left.field.type;
@@ -1144,7 +1261,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.otherwise) result->otherwise = position(node.otherwise);
     return {result, {name + ")", result->type, result->nullable}};
   }();
-  if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
+  if (node.op == Op::ListLength || node.op == Op::ListElement || (node.op >= Op::ListContains && node.op <= Op::ListAny))
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
     result->left = left.expr;
@@ -1153,16 +1270,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto& item = left.field.type.fields().front().type;
     const char* name = "list_length";
     if (node.op == Op::ListElement) { result->type = item; name = "list_element"; }
-    if (node.op == Op::ListContains) {
-      name = "list_contains";
-      result->type = Type::Boolean;
-      if (item.is_nested()) throw EngineError(ErrorCode::Type, "list_contains requires scalar elements");
+    if (node.op >= Op::ListContains) {
+      name = node.op == Op::ListContains ? "list_contains" : node.op == Op::ListPosition ? "list_position" : "list_any";
+      result->type = node.op == Op::ListPosition ? Type::Int64 : Type::Boolean;
       if (node.right) {
         result->right = Bind(*node.right, input, false, extract).expr;
         const auto& needle = result->right->type;
-        if (needle != item && !(node.value && CanBeEqual(item, needle)) && !(item.integer_bits() && needle.integer_bits()) &&
-            !(item.is_text() && needle.is_text()) && !(item.is_binary() && needle.is_binary()))
-          throw EngineError(ErrorCode::Type, "list_contains requires a compatible scalar needle");
+        const bool texts = (item.is_text() && needle.is_text()) || (item.is_binary() && needle.is_binary());
+        const bool numbers = node.op == Op::ListContains ? (node.value && CanBeEqual(item, needle)) || (item.integer_bits() && needle.integer_bits())
+                                                         : item.id() == TypeId::Decimal128 && needle.id() == TypeId::Decimal128;
+        if (item.is_nested() ? !SameValues(item, needle) : needle != item && !texts && !numbers)
+          throw EngineError(ErrorCode::Type, std::string(name) + " requires a compatible " + (item.is_nested() ? "" : "scalar ") + "needle");
       }
     }
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
@@ -1480,6 +1598,25 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = out_type;
     result->nullable = nullable;
     return {result, {"case(" + left.field.name + ")", out_type, nullable}};
+  }();
+  if (node.op == Op::TimeBucket && !node.name.empty()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto type = left.field.type;
+    if (!type.is_date() && type.id() != TypeId::Timestamp)
+      throw EngineError(ErrorCode::Type, "time_bucket requires Date32, Date64 or Timestamp");
+    const auto steps = StepsToBucket(type, node.length ? node.value : 0, node.length ? 0 : node.value);
+    left.field = {"time_bucket(" + left.field.name + ", '" + node.name + "')", type, left.field.nullable, {}};
+    if (type.is_date()) Widen(left, Type::Date32);  // A Date64 can hold a time of day, which does not count.
+    Widen(left, steps.from);
+    if (steps.unit || steps.width) {
+      result->op = steps.unit ? Op::DateTrunc : Op::TimeBucket;
+      result->value = steps.unit ? static_cast<int64_t>(*steps.unit) : steps.width;
+      result->type = steps.from;
+      result->nullable = left.field.nullable;
+      result->left = std::exchange(left.expr, result);
+    }
+    Widen(left, steps.type);
+    if (type.is_date()) Widen(left, type);  // By way of a Date32 again, so that the result is at midnight.
+    return left;
   }();
   if (node.op >= Op::Year) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
@@ -1988,7 +2125,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 }
 
 const char* TermsName(Op op) {
-  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : "a list";
+  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : op == Op::ListConcat ? "list_concat" : "a list";
 }
 
 // Gives all terms the one type that they have in common, but for what is nullable in a nested one.
@@ -2089,10 +2226,11 @@ BoundPlan BindInput(const Schema& schema) {
 }
 
 // Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
-// values here. Making or reading a key is the whole value of a column and goes into no other expression.
+// values here. Making or reading a key, and the parts of a series, are the whole value of a column and go into no other
+// expression.
 static bool NeedsStage(const BoundPlan& input) {
   return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
-         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey; });
+         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey || value->op == Op::SeriesParts; });
 }
 
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
@@ -2232,6 +2370,17 @@ bool CanFailOnAnyRow(const BoundExpr& e) {
   return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
          (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
          std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+}
+
+bool MakesSeries(const BoundExpr& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field); });
+}
+bool MakesSeries(const ExprNode& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field.second); });
 }
 
 namespace {
@@ -2589,7 +2738,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::MapPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });
@@ -3507,6 +3656,19 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
       value = std::move(column);
     }
   }
+}
+
+void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
+  if (!plan.aggregate) return;
+  std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
+  for (const auto& key : plan.keys) reads(*key);
+  for (const auto& value : plan.values) {
+    if (value->op == Op::Count && value->left->op == Op::Column) counted[value->left->column] = true;
+    else reads(*value);
+  }
+  for (size_t slot = 0; slot < counted.size(); ++slot)
+    if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {

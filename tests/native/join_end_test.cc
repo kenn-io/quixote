@@ -17,6 +17,7 @@
 #include <memory>
 #include <memory_resource>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <semaphore>
 #include <utility>
@@ -210,9 +211,97 @@ void NobodyGoesOnWithAHalfBuiltTable() {
   }
   CHECK(failed > 0);
 }
+
+// Who keeps the memory of the build rows: only the join, the join more than once, or somebody else as well.
+enum class Kept { Once, Twice, Elsewhere };
+
+// The most that a join with these rows says it holds while it has output. The next stage leaves that out of account when
+// it asks whether memory is short. So the join must not say it before its build side is complete, nor when it has freed it.
+constexpr size_t kHeldRows = 20'000;
+uint64_t MostHeld(JoinType type, Kept kept) {
+  const Schema wide{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, false, {}}, {"c", Type::Int64, false, {}}}, {}};
+  std::vector<int64_t> numbers(kHeldRows);
+  std::iota(numbers.begin(), numbers.end(), 0);
+  std::vector<Cell> probe(kHeldRows);
+  for (size_t i = 0; i < kHeldRows; ++i) probe[i] = i;
+  const auto runtime = MakeTestRuntime({1, 1, 4 * kLimit});
+  Session session(runtime, kLimit);
+  const auto table = [&](const Schema& schema) {
+    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, std::vector<std::vector<Cell>>(schema.fields.size()))}));
+  };
+  // With three keys, a semi join keeps them and not the rows.
+  const auto plan = QueryAccess::Data(table(kLeft).Join(table(wide), {"k", "k", "k"}, {"a", "b", "c"}, type)).input->join;
+  const auto right = Channel(), output = Channel();
+  const auto built = std::make_shared<std::atomic<bool>>(false);
+  uint64_t most = 0, last = UINT64_MAX;
+  std::optional<Batch> elsewhere;
+  const auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(plan, Channel(FixtureBatch(kLeft, {probe})), right, output, built, 1, nullptr)](
+                                                       QueryState& state, size_t index) {
+    if (!right->finished) {
+      const auto copy = [&] { return Column(Buffer::Copy(state.budget(), std::as_bytes(std::span(numbers)))); };
+      const auto column = copy();
+      const auto batch = kept == Kept::Twice ? MakeBatch(state.budget(), wide, kHeldRows, std::array{column, column, column})
+                                             : MakeBatch(state.budget(), wide, kHeldRows, std::array{copy(), copy(), copy()});
+      if (kept == Kept::Elsewhere) elsewhere = batch;
+      std::lock_guard lock(right->mutex);
+      right->PushBatch(batch);
+      right->finished = true;
+      right->Notify();
+      return InvokeResult::Ready;
+    }
+    if (!*built) CHECK(output->Held() == 0);
+    join(state, index);
+    std::lock_guard lock(output->mutex);
+    if (output->batch) most = std::max(most, output->Held());
+    while (output->TakeBatch()) {}
+    if (!output->finished) return InvokeResult::Ready;
+    last = output->Held();
+    elsewhere.reset();
+    return InvokeResult::Finished;
+  }, {}, [&] { output->Fail(); }, 1);
+  query->Wait();
+  CHECK(last < most / 10);
+  return most;
+}
+
+// If two joins read the same result of a WITH, each would say that it holds that memory. The next stage would add it up and
+// not see that memory is short. So a join says only what nobody else keeps.
+void SaysWhatOnlyItHolds() {
+  for (const auto type : {JoinType::Inner, JoinType::LeftSemi}) {
+    const auto once = MostHeld(type, Kept::Once);
+    for (const auto kept : {Kept::Twice, Kept::Elsewhere})
+      CHECK(once == MostHeld(type, kept) + 3 * kHeldRows * sizeof(int64_t));
+  }
+}
+
+// A grouping over a join of two groupings, and a stage between them that holds nothing.
+void AddsUpAllStages() {
+  const auto runtime = MakeTestRuntime({1, 1, 4 * kLimit});
+  Session session(runtime, kLimit);
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    const auto stage = [&](uint64_t bytes, std::shared_ptr<OutputState> left = {}, std::shared_ptr<OutputState> right = {}) {
+      auto output = Channel();
+      output->below = {left, right};
+      if (bytes) output->Hold(std::make_shared<BudgetResource>(state.budget()), bytes);
+      return output;
+    };
+    const auto left = stage(1), right = stage(20), join = stage(300, left, right), between = stage(0, join), last = stage(4000, between);
+    CHECK(last->Held() == 4321 && between->Held() == 321 && right->Held() == 20);
+    join->ReleaseBatches();
+    CHECK(last->Held() == 4021);
+    // A plan can have any number of stages. One that reads itself stands for a plan without an end.
+    const auto endless = stage(1);
+    endless->below = {endless, endless};
+    CHECK(endless->Held() >= 1);
+    return InvokeResult::Finished;
+  }, {}, {}, 1);
+  query->Wait();
+}
 }
 
 int main() {
+  SaysWhatOnlyItHolds();
+  AddsUpAllStages();
   NobodyGoesOnWithAHalfBuiltTable();
   TheNextStageBeginsIfThereIsMemoryForBoth();
   NobodyWaitsForTheLock();

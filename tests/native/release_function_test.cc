@@ -5,7 +5,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -182,22 +181,24 @@ uint64_t Rows(Session& session, const std::string& statement) {
 }
 
 // The release function of a batch waits until the source has been asked for a later one, or for none any more. This is
-// so much later that all steps have to go on for it. The batch is not one of the first: only one context can start the
-// build of a join, and it could be the one that waits. It does not wait on the thread that takes the results either,
-// because the query cannot go on without it.
+// so much later that all steps have to go on for it. With one of the first batches, that includes the context which
+// alone can start the build of a join. It does not wait on the thread that takes the results, because the query cannot
+// go on without it.
 void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement, const std::string& waiting,
-           uint64_t limit = 32 << 20, Size size = {}) {
-  // The session keeps the source, so it goes first.
-  std::latch asked(1);
-  std::atomic<bool> done = false;
-  Session session(runtime, limit);
-  const auto source = std::make_shared<ForeignRows>(size,
-      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) asked.wait(); },
-      [&](int batch) { if (batch >= size.batches * 3 / 4 && !done.exchange(true)) asked.count_down(); });
-  const auto other = std::make_shared<ForeignRows>(size);
-  for (const std::string name : {"t", "u"}) session.RegisterQuery(name, session.FromSource(name == waiting ? source : other));
-  RegisterSeriesJoins(session);
-  Rows(session, statement);
+           uint64_t limit = 32 << 20, Size size = {}, const std::vector<int>& batches = {0, 1, 2, 3, 4, 5}) {
+  for (const int waits : batches) {
+    // The session keeps the source, so it goes first.
+    std::latch asked(1);
+    std::atomic<bool> done = false;
+    Session session(runtime, limit);
+    const auto source = std::make_shared<ForeignRows>(size,
+        [&, caller = std::this_thread::get_id()](int batch) { if (batch == waits && std::this_thread::get_id() != caller) asked.wait(); },
+        [&](int batch) { if (batch >= size.batches * 3 / 4 && !done.exchange(true)) asked.count_down(); });
+    const auto other = std::make_shared<ForeignRows>(size);
+    for (const std::string name : {"t", "u"}) session.RegisterQuery(name, session.FromSource(name == waiting ? source : other));
+    RegisterSeriesJoins(session);
+    Rows(session, statement);
+  }
 }
 
 // The release function of a batch of the build side, `t`, waits until the caller has the result. The build side goes when
@@ -218,16 +219,16 @@ void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::strin
   CHECK(!stream.Next());
 }
 
-// A step fails while it holds rows of the application, for example because there is not enough memory. The release functions that
-// run then wait until the source has nothing more to do. The query has to know of the error before, or nobody tells the
-// source. Returns whether a release function has waited.
-bool Fails(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size) {
+// The query fails, for example because there is not enough memory. The release function of a batch waits until the source
+// has nothing more to do. If the step that fails holds this batch, the query has to know of the error before, or nobody
+// tells the source. Returns whether the release function has waited.
+bool Fails(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size, int waits) {
   std::latch over(1);
   std::atomic<bool> done = false, waited = false;
   Session session(runtime, limit);
   session.RegisterQuery("t", session.FromSource(std::make_shared<ForeignRows>(size,
-      [&, caller = std::this_thread::get_id()](int) {
-        if (!std::uncaught_exceptions() || std::this_thread::get_id() == caller) return;
+      [&, caller = std::this_thread::get_id()](int batch) {
+        if (batch != waits || std::this_thread::get_id() == caller) return;
         waited = true;
         over.wait();
       },
@@ -283,7 +284,9 @@ int main(int argc, char** argv) {
     if (!only.empty() && only != statement) return;
     std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
     const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
-    for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
+    // Each query on disk makes 33 files, and there are machines on which a file takes several milliseconds.
+    const std::vector<int> batches = on == spilling ? std::vector{0, 5} : std::vector{0, 1, 2, 3, 4, 5};
+    for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size, batches);
     WaitsForTheResult(on, statement, limit, size);
   };
   // With 1 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them. That is
@@ -292,13 +295,13 @@ int main(int argc, char** argv) {
     if (statement != "ASOF") joins(runtime, statement, texts, 1 << 20);
     if (statement == "ASOF" || texts) joins(runtime, statement, texts, 32 << 20);
   }
-  // On disk, all kinds of joins do the same with the rows of the application. Two are enough, because each query makes
-  // 33 files, and there are machines on which a file takes several milliseconds.
+  // On disk, all kinds of joins do the same with the rows of the application, so two are enough.
   joins(spilling, "SELECT count(*) AS n FROM u JOIN t USING (k)", false, 1 << 20);
   joins(spilling, "SELECT count(*) AS n FROM u FULL JOIN t USING (k)", true, 1 << 20);
   CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);
   int waited = 0;
-  for (const auto* statements : {&kStatements, &kShortStatements, &kJoins})
+  // The short statements are not among these: with enough memory, nobody would ask for the batch that a release function waits for.
+  for (const auto* statements : {&kStatements, &kJoins})
     for (const auto& statement : *statements) {
       if (!only.empty() && only != statement) continue;
       std::cerr << "with too little memory: " << statement << "\n";
@@ -306,13 +309,14 @@ int main(int argc, char** argv) {
       // Joins, groups and set operations fail with rows of the application at nearly every limit up to 300 KB. Filters,
       // sorts, windows and calls do so only at some up to 30 KB, and these were found by trying.
       for (const uint64_t limit : {11'000, 13'500, 17'400, 24'600, 118'000, 230'000})
-        waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
+        for (const int waits : {0, 3})
+          waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true}, waits);
     }
   // The threads that read a source are no workers. When such a read fails, it holds a batch.
   for (const std::string statement : {"SELECT i FROM t", "WITH c AS (SELECT i, k FROM t) SELECT i FROM c UNION ALL SELECT k FROM c"}) {
     if (!only.empty() && only != statement) continue;
     std::cerr << "with another schema: " << statement << "\n";
-    for (int i = 0; i < 20; ++i) CHECK(Fails(runtime, statement, 32 << 20, {.other_schema = i % 5}));
+    for (int i = 0; i < 20; ++i) CHECK(Fails(runtime, statement, 32 << 20, {.other_schema = i % 5}, i % 5));
   }
   std::cerr << waited << " waited\n";
   CHECK(!only.empty() || waited > 0);

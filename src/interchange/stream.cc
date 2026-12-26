@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
+#include "memory.h"
 #include "quixote/query.h"
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,9 @@ class ImportedStream final : public BatchSource {
   bool has_columns() const { return c_schema.value.release && !std::strcmp(c_schema.value.format, "+s"); }
   const Schema& schema() const override { return schema_; }
   std::optional<Batch> Next() override {
+    // Only get_next is code of the application here. What the stream lets go of at its end is released once the query
+    // knows of the end.
+    const ApplicationCall engine(false);
     // Declared first, so that they release after mutex_ is unlocked.
     Detached detached;
     Owned<ArrowArray> next, part;
@@ -63,7 +67,11 @@ class ImportedStream final : public BatchSource {
     if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
     if (!stream.value.release) return {};
     try {
-      CheckStreamCall(&stream.value, stream.value.get_next(&stream.value, &next.value));
+      const int code = [&] {
+        const ApplicationCall call;
+        return stream.value.get_next(&stream.value, &next.value);
+      }();
+      CheckStreamCall(&stream.value, code);
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
       if (!next.value.release) { Detach(detached); return {}; }
       if (!columns_) return ReadArray(&c_schema.value, &next.value, &owner);
@@ -182,6 +190,12 @@ struct ExportedStream {
     if (index == table->batches().size()) return {};
     return table->batches()[index++];
   }
+  // This can be within a call of get_next by the engine, which then has to hear of the end or the error first.
+  void Drop() noexcept {
+    const ApplicationCall engine(false);
+    query.reset();
+    table.reset();
+  }
 };
 int GetSchema(ArrowArrayStream* stream, ArrowSchema* out) noexcept {
   if (!stream || !stream->release || !stream->private_data) { if (out) out->release = nullptr; return EINVAL; }
@@ -205,12 +219,12 @@ int GetNext(ArrowArrayStream* stream, ArrowArray* out) noexcept {
   try {
     auto next = state.Next();
     if (next) WriteArray(*next, out);
-    else { state.finished = true; state.query.reset(); state.table.reset(); }
+    else { state.finished = true; state.Drop(); }
     return 0;
   } catch (...) {
     const auto code = state.last.Capture();
     state.terminal.Message(code, state.last.text());
-    state.query.reset(); state.table.reset();
+    state.Drop();
     return code;
   }
 }

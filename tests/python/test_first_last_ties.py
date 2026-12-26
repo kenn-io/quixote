@@ -68,8 +68,18 @@ def test_rows_of_a_table_and_of_a_stream(threads):
     for _ in range(3):
         assert session.sql(SQL.format(source="t")).collect().to_arrow().to_pylist() == expected(ROWS)
         assert session.sql(SQL.format(source="(SELECT * FROM t WHERE v % 7 < 3)")).collect().to_arrow().to_pylist() == expected([r for r in ROWS if r["v"] % 7 < 3])
-        rows = session.from_arrow(table).group_by(["g"], [qe.col("v").first(order_by="t").alias("a"), qe.col("s").first(order_by="t").alias("c")])
-        assert rows.sort("g").collect().to_arrow().to_pylist() == [{k: r[k] for k in ("g", "a", "c")} for r in expected(ROWS)]
+        rows = session.from_arrow(table).group_by(["g"], [qe.col("v").first(order_by="t").alias("a"), qe.col("s").first(order_by="t").alias("c"),
+                                                              qe.col("v").last(order_by="t").alias("b"), qe.col("s").last(order_by="t").alias("d"),
+                                                              qe.col("v").last(order_by=qe.SortKey("t", nulls_first=True)).alias("f"),
+                                                              qe.col("v").last(order_by=["u", "t"]).alias("h")])
+        assert rows.sort("g").collect().to_arrow().to_pylist() == [{k: r[k] for k in ("g", "a", "c", "b", "d", "f", "h")} for r in expected(ROWS)]
+
+
+def test_last_needs_an_order():
+    with pytest.raises(TypeError):
+        qe.col("v").last()
+    with pytest.raises(ValueError, match="last requires an order"):
+        qe.col("v").last(order_by=[])
 
 
 @pytest.mark.parametrize("threads, limit, from_file", [(1, "3 MiB", False), (8, "3 MiB", False), pytest.param(1, "4 MiB", True, marks=needs_parquet)])

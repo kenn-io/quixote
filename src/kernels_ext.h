@@ -107,6 +107,10 @@ bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uin
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>, uint64_t most = UINT64_MAX);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
+// BETWEEN in blocks, for numbers, dates and times of up to 64 bits. Returns false, and leaves the rows to a slower loop, for
+// all else.
+bool EvaluateBetween(const BoundExpr&, const Vector& value, const Vector& low, const Vector& high, uint64_t count, Selection,
+                     KernelScratch::Slot& out, Vector& result);
 // Evaluates an operator on integers or floating-point numbers, or returns false if number_ops.cc does not have it.
 // `validity` has a bit for each row, or is null if no operand has nulls. So has `errors`, where bits are only
 // set, or it is null for an operator that cannot fail.
@@ -221,6 +225,8 @@ void MergeCollected(const BoundExpr&, Accumulator& state, AggregateStorage& stor
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
 void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
                         KeptStrings* kept = nullptr);
+// From this many groups on, a grouping no longer fits the nearest caches.
+inline constexpr size_t kLargeGrouping = 4096;
 // The states of the rows of a batch: that of row r is states[ids[r] * stride], and its wide part, for a
 // WideAggregate, wide[ids[r] * wide_stride]. Without `ids`, all rows have the first.
 struct RowStates {

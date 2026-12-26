@@ -3142,11 +3142,6 @@ def poll_once(
                 runs_completed += 1
                 continue
 
-            # Persist attempt timestamp before building so crashes do not spin immediately.
-            rec.last_attempt_at = float(now_fn())
-            state.prs[key] = rec
-            state.save(state_path)
-
             token = client.get_token(repo)
             ensure_clone_fn(repo_dir, repo, token)
             base_sha, eval_head_sha = fetch_fn(
@@ -3171,6 +3166,19 @@ def poll_once(
                     raise HeadMovedError(f"{pr.head_sha[:8]} is outdated, now {head_sha[:8]} into {base_ref}")
                 if not is_open and not finished:
                     raise HeadMovedError(f"closed during the run of {pr.head_sha[:8]}")
+
+            begun = False
+
+            def before_step(rec: PRRecord = rec, key: str = key) -> None:
+                nonlocal begun
+                if not begun:
+                    # Persist the attempt before the first build, so crashes do not spin immediately. A run that is
+                    # stopped earlier only waited for the machine, and that is no attempt.
+                    begun = True
+                    rec.last_attempt_at = float(now_fn())
+                    state.prs[key] = rec
+                    state.save(state_path)
+                stop_if_outdated()
 
             result = compare_fn(
                 repo_dir,
@@ -3205,7 +3213,7 @@ def poll_once(
                 clickbench_memory_limit=clickbench_memory_limit,
                 clickbench_query_memory_limit=clickbench_query_memory_limit,
                 clickbench_max_spill_bytes=clickbench_max_spill_bytes,
-                before_step=stop_if_outdated,
+                before_step=before_step,
             )
             # The push can come in the last round. If the PR was closed then, its finished result still counts.
             stop_if_outdated(finished=True)

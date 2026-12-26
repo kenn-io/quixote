@@ -237,12 +237,12 @@ without spilling.
 
 ```sh
 uv run --no-sync python benchmarks/tpch/suite.py \
-  --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/formats \
+  --condition warm-session --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/formats \
   --engines quixote-sql,quixote-sql-vortex --threads 64,32,16,8 --runs 3 \
   --memory-limit "96 GiB" --query-memory-limit "16 GiB" \
   --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
 uv run --no-sync python benchmarks/clickbench/suite.py \
-  --data-dir build/clickbench-data/partitioned --out-dir build/clickbench-results/formats \
+  --condition warm-session --data-dir build/clickbench-data/partitioned --out-dir build/clickbench-results/formats \
   --engines quixote-sql,quixote-sql-vortex --threads 64,32,16,8 --runs 3 \
   --memory-limit "96 GiB" --query-memory-limit "16 GiB" --max-spill-bytes 64GiB \
   --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1

@@ -165,5 +165,6 @@ def test_floating_point_statistics_and_distinct_values(seed):
         values = [r[2] for r in rows if r[2] is not None]
         mean = sum(values) / len(values) if values else None
         std = (sum((v - mean) ** 2 for v in values) / (len(values) - 1)) ** 0.5 if len(values) > 1 else None
-        assert row["mean"] == pytest.approx(mean, rel=1e-9) and row["std"] == pytest.approx(std, rel=1e-9)
+        for name, value in {"mean": mean, "std": std}.items():
+            assert row[name] == (None if value is None else pytest.approx(value, rel=1e-9))
         assert row["low"] == min(values, default=None) and row["kinds"] == len({r[3] for r in rows})
