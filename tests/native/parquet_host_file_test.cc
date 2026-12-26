@@ -1201,6 +1201,20 @@ void AStreamOfOneContextReadsNothingAhead() {
     };
     const auto one = asked({.max_contexts = 1});
     CHECK(one <= 2 && asked({}) == one);
+    {
+      // Also if only the first file has rows for the caller, who has them now. Then it asks for more, and there are none.
+      std::vector<ParquetFile> others(40, {.file = std::make_shared<Remote>(FilesOfOneGroup()[1], [&](const CancelToken&) { stops.Ask(0); })});
+      others[0].file = std::make_shared<Remote>(FilesOfOneGroup()[0], [&](const CancelToken&) { stops.Ask(0); });
+      stops.planned = false;
+      session.RegisterQuery("t", ScanParquet(session, others));
+      stops.planned = true;
+      stops.asked = 0;
+      auto stream = session.Sql("SELECT id FROM t WHERE id % 100000 < 10").Stream();
+      CHECK(stops.AtRest() == 0 && stops.asked <= 2);
+      CHECK(stream.Next()->num_rows() == 10);
+      CHECK(stops.AtRest() == 0 && stops.asked <= 5);
+      CHECK(!stream.Next() && stops.asked >= 40);
+    }
     // More of them read as soon as the caller has taken some batches and waits for the next.
     stops.passes = 8;
     auto stream = scan.Stream();
@@ -1214,32 +1228,35 @@ void AStreamOfOneContextReadsNothingAhead() {
   }
 }
 
-// The first file answers last. Until then, those behind it get as far as they may. Its rows go on all the same, because
-// the others wait for them.
-void TheFirstRowsComeLast() {
+// The first file answers last. Until then, those behind it get as far as they may, and they wait for its rows. They go on
+// all the same, also if it has none that the query wants.
+void TheFirstFileAnswersLast() {
   const Long all(true);
-  const auto runtime = Watched::Make({2, 1, 1024 * MiB});
-  Session session(runtime, 512 * MiB);
-  std::latch go(1);
-  std::atomic<bool> planned{false};
-  std::atomic<int> waiting{0};
-  std::vector<ParquetFile> files;
-  for (int i = 0; i < 20; ++i)
-    files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[i % 2], [&, i](const CancelToken&) {
-      if (i || !planned) return;
-      ++waiting;
-      go.wait();
-      --waiting;
-    })});
-  session.RegisterQuery("t", ScanParquet(session, files));
-  planned = true;
-  auto stream = session.Sql("SELECT id FROM t WHERE k < 5").Stream();
-  Watched::Rest([&] { return waiting.load(); });
-  CHECK(waiting == 1);
-  go.count_down();
-  uint64_t rows = 0;
-  while (const auto batch = stream.Next()) rows += batch->num_rows();
-  CHECK(rows == 20 * 15);
+  for (const size_t threads : {1, 2, 3}) for (const auto limit : {512 * MiB, 2048 * MiB}) for (const bool has_rows : {true, false}) {
+    const auto runtime = Watched::Make({threads, 1, 2 * limit});
+    Session session(runtime, limit);
+    std::latch go(1);
+    std::atomic<bool> planned{false};
+    std::atomic<int> waiting{0};
+    std::vector<ParquetFile> files;
+    for (int i = 0; i < 20; ++i)
+      files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[i == 0 && !has_rows], [&, i](const CancelToken&) {
+        if (i || !planned) return;
+        ++waiting;
+        go.wait();
+        --waiting;
+      })});
+    session.RegisterQuery("t", ScanParquet(session, files));
+    planned = true;
+    // Rows of the first kind of file only, which its statistics do not tell.
+    auto stream = session.Sql("SELECT id FROM t WHERE id % 100000 < 10").Stream();
+    Watched::Rest([&] { return waiting.load(); });
+    CHECK(waiting == 1);
+    go.count_down();
+    uint64_t rows = 0;
+    while (const auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == (has_rows ? 200 : 190));
+  }
 }
 
 void RowsOfAContextThatRestsGoOn() {
@@ -1369,7 +1386,7 @@ int main(int count, char** names) {
       {"requests decide", RequestsDecideHowManyWait},
       {"few requests for a stream", AStreamBeginsWithFewRequests},
       {"a stream of one context", AStreamOfOneContextReadsNothingAhead},
-      {"the first rows come last", TheFirstRowsComeLast},
+      {"the first file answers last", TheFirstFileAnswersLast},
       {"rows of a context that rests", RowsOfAContextThatRestsGoOn},
       {"many requests for a stream", AStreamThatNeedsAllRowsBeginsWithMany},
       {"rest and finish", ThoseThatRestFinishWithoutARequest},

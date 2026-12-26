@@ -126,10 +126,10 @@ class StoredObject final : public quixote::RandomAccessFile {
   them: at most 1 MiB, and in requests of more than 128 KiB never more than what is needed. A column
   that is only needed for rows that pass a filter comes later, unless it is small and lies close by.
 - **Memory.** What was read ahead counts toward the memory limit of the query. It takes at most
-  16 MiB for each context, and all contexts together take at most a quarter of the memory that the
-  query has left at that time. The query gives it up when it needs the memory for something else,
-  except for a call of `ReadAt` that still runs. With too little memory, Quixote asks for one page at
-  a time.
+  16 MiB for each context. When a context starts to read, it aims at its share of a quarter of the
+  memory that the query has left at that time. The query gives this memory up when it needs it for
+  something else, except for a call of `ReadAt` that still runs. With too little memory, Quixote asks
+  for one page at a time.
 
 An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
 write a file again when they delete a few of its rows. They keep the positions of these rows:

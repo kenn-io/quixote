@@ -76,6 +76,17 @@ struct StreamData {
     try { query->Wait(); } catch (...) {}
     FinishProfile();
   }
+  // Whether the caller gets something now. With the lock of the output.
+  bool HasAnswer() const { return output->failed || output->finished || output->batch.has_value(); }
+  // Before the caller waits. A scan can hold back for one that may want only the first rows.
+  void AskForRows() {
+    if (!query->HasExtraContexts()) return;
+    {
+      std::lock_guard lock(output->mutex);
+      if (HasAnswer()) return;
+    }
+    query->CallerAsks();
+  }
   std::function<void()> Canceller() const {
     return [query = std::weak_ptr(query)] {
       if (const auto live = query.lock()) live->Cancel();
@@ -803,10 +814,9 @@ bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   const auto deadline = std::chrono::steady_clock::now() + duration;
   auto& output = *data_->output;
+  data_->AskForRows();
   std::unique_lock lock(output.mutex);
-  if (!output.changed.wait_until(lock, deadline, [&] {
-    return output.failed || output.finished || output.batch.has_value();
-  })) return false;
+  if (!output.changed.wait_until(lock, deadline, [&] { return data_->HasAnswer(); })) return false;
   if (!output.failed && output.batch) return true;
   // Terminal pulls drain accepted work. Keep that wait inside the deadline so
   // callers can continue checking signals while a cancelled producer settles.
@@ -821,9 +831,10 @@ std::optional<Batch> ResultStream::Next() {
   try {
     auto& output = *data_->output;
     bool wake = true;
+    data_->AskForRows();
     {
       std::unique_lock lock(output.mutex);
-      output.changed.wait(lock, [&] { return output.failed || output.finished || output.batch.has_value(); });
+      output.changed.wait(lock, [&] { return data_->HasAnswer(); });
       if (!output.failed && output.batch) {
         data_->query->TransferOutput(*output.batch);
         result = output.TakeBatch();
@@ -833,6 +844,7 @@ std::optional<Batch> ResultStream::Next() {
       }
     }
     if (result) {
+      data_->query->CallerGotRows();
       if (wake) data_->query->Wake();
       if (std::exchange(data_->took_one, true)) data_->query->WantMore();
     } else {

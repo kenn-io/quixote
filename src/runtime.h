@@ -92,10 +92,22 @@ class QueryState {
   // gains nothing. Comes before the query starts.
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
   std::size_t UsualContexts() const noexcept { return usual_contexts_; }
+  bool HasExtraContexts() const noexcept { return usual_contexts_ < context_count_; }
   // How many may read for a caller that takes the rows as they come, and may want only the first ones.
   std::size_t WantedContexts() const noexcept { return wanted_contexts_.load(std::memory_order_acquire); }
   // Twice as many as before, because the caller goes on taking rows. Only one thread at a time calls this.
   void WantMore() noexcept;
+  // The caller of a stream has asked for rows and there were none, or it has got some. Only one thread at a time calls these.
+  void CallerAsks() noexcept;
+  void CallerGotRows() noexcept;
+  // Whether a scan may begin with one more part of its files for a caller who may want only the first rows. A query that
+  // would have one context without the extra ones begins with few until the caller asks. From then on nothing holds it
+  // back, so the caller cannot wait for something that rests.
+  bool MayBeginPart() const noexcept {
+    return usual_contexts_ != 1 || !HasExtraContexts() || asks_.load(std::memory_order_seq_cst) ||
+           begun_parts_.load(std::memory_order_seq_cst) < WantedContexts();
+  }
+  void BeginsPart() noexcept { begun_parts_.fetch_add(1, std::memory_order_seq_cst); }
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
@@ -136,6 +148,8 @@ class QueryState {
   std::size_t context_count_, next_context_ = 0, finished_contexts_ = 0;
   std::size_t usual_contexts_ = context_count_;
   std::atomic<std::size_t> wanted_contexts_{context_count_};
+  std::atomic<bool> asks_{false};             // The caller has asked for rows and has none yet.
+  std::atomic<std::size_t> begun_parts_{0};   // Since the caller last got rows.
   std::exception_ptr error_;
   std::size_t pending_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;

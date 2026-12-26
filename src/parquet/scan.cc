@@ -1997,10 +1997,12 @@ size_t State::Readers(const QueryState& query) const {
   return caller_may_stop_ ? std::min(threads_, query.WantedContexts()) : threads_;
 }
 
-// Whether this context is one too many, because more requests to the application would gain nothing. With nothing left
-// to take, it has to find that out, because a scan ends when all contexts have.
+// Whether this context should not begin a part now: more requests to the application would gain nothing, or the caller
+// may not want more rows. With nothing left to take, it has to find that out, because a scan ends when all contexts have.
 bool State::IsSurplus(const QueryState& query, std::size_t index) const {
-  return host_reads_ && index >= query.UsualContexts() && index >= Readers(query) && NextPart(false).range;
+  if (!host_reads_) return false;
+  const bool gains_nothing = index >= query.UsualContexts() && index >= Readers(query);
+  return (gains_nothing || (caller_may_stop_ && !query.MayBeginPart())) && NextPart(false).range;
 }
 
 bool State::HasToRest(const QueryState& query, std::size_t index) const {
@@ -2631,6 +2633,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       NoteRoom(query);
       if (host_reads_) {
         allowed_.store(Readers(query), std::memory_order_relaxed);
+        if (part->range && caller_may_stop_) query.BeginsPart();
         if (part->range && !NextPart(false).range) query.Wake();  // Those that are too many can finish now.
       }
       if (!part->range) return {ScanStatus::Finished, {}, 0};

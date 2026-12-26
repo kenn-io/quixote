@@ -1300,6 +1300,15 @@ std::atomic<uint64_t>& QueryState::IoWord(std::size_t index) noexcept {
   return index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
 }
 
+void QueryState::CallerAsks() noexcept {
+  if (HasExtraContexts() && !asks_.exchange(true, std::memory_order_seq_cst)) Wake();
+}
+void QueryState::CallerGotRows() noexcept {
+  if (!HasExtraContexts()) return;
+  begun_parts_.store(0, std::memory_order_seq_cst);
+  asks_.store(false, std::memory_order_seq_cst);
+  Wake();
+}
 void QueryState::WantMore() noexcept {
   const auto now = WantedContexts();
   if (now >= context_count_) return;
