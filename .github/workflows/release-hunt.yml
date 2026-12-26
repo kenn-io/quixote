@@ -1,0 +1,96 @@
+name: Release test on Windows, many times
+
+# Only for this pull request. It goes before the merge.
+on:
+  pull_request:
+    types: [synchronize]
+    paths: [.github/workflows/release-hunt.yml]
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
+
+jobs:
+  hunt:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6]
+        engine: [main, fixed]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
+      CCACHE_MAXSIZE: 2GiB
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings in the checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.14.0"
+          enable-cache: true
+      - name: Restore matching compiler cache
+        # Pull requests and main reuse earlier objects; manual runs compile
+        # from source. Only pushes to main save caches, so pull requests always
+        # restore main's matching header cache before falling back.
+        id: ccache-restore
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-windows-tests-v2-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-tests-v2-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+      - name: Restore fallback compiler cache
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-windows-tests-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-tests-v2-
+      - name: Prepare workspace-local tools
+        run: |
+          # Windows' bsdtar reads the xz and zip archives directly.
+          bsdtar=/c/Windows/System32/tar.exe
+          mkdir -p prefix/llvm prefix/ccache
+          curl -fL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz -o prefix/llvm.tar.xz
+          printf '%s  %s\n' 16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2 prefix/llvm.tar.xz | sha256sum --check
+          "$bsdtar" -xf prefix/llvm.tar.xz -C prefix/llvm --strip-components=1
+          rm prefix/llvm.tar.xz
+          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip -o prefix/ccache/ccache.zip
+          printf '%s  %s\n' 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84 prefix/ccache/ccache.zip | sha256sum --check
+          "$bsdtar" -xf prefix/ccache/ccache.zip -C prefix/ccache --strip-components=1
+          rm prefix/ccache/ccache.zip
+          uv python install --no-bin 3.14.4
+          uv venv prefix/tools --python 3.14.4
+          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
+          uv sync --locked --no-install-project --group dev --group interop
+          for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
+          # The restored cache carries earlier runs' counts; report this run's.
+          prefix/ccache/ccache --zero-stats
+      - name: Take the fix
+        if: matrix.engine == 'fixed'
+        run: |
+          git fetch --depth 1 origin fix/release-after-a-host-call
+          git checkout FETCH_HEAD -- src/runtime.cc
+      - name: Build the test
+        run: |
+          cmake --preset windows -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=
+          cmake --build --preset windows --target release_function_test
+      - name: Run it many times, four at once
+        run: |
+          mkdir -p out
+          one() { timeout -k 5 45 build/windows/release_function_test.exe > out/$1.txt 2>&1; echo "$1 $?" >> out/codes-$1; }
+          for i in $(seq 1 160); do
+            one $i &
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 0.2; done
+          done
+          wait
+          cat out/codes-* | awk '{n[$2]++} END {for (c in n) print "exit code", c, "times", n[c]}'
+          for f in $(cat out/codes-* | awk '$2 != 0 {print $1}'); do echo "run $f:"; tail -n 2 out/$f.txt; done
