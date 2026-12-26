@@ -123,6 +123,15 @@ false            1
 true             1
 ```
 
+**`query same`** has no answer. `sqltest` runs the query once in a plain way, with one thread and much memory, and all other runs
+have to agree with that. It finds what goes wrong between threads and on disk, and not an answer that is always wrong. So it is
+for tests that a program writes, and not for a file in this folder.
+
+```text
+query same
+SELECT s, sum(i) AS total FROM t GROUP BY s
+```
+
 **`foreach`** repeats the tests up to `endloop`, once with each value in the place of `${name}`. A value with spaces stands in
 quotes.
 
