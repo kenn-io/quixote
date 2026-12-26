@@ -544,6 +544,8 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return result;
   }
   if (expr.op == Op::Series) return MakeSeriesLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.type.is_nested() && (expr.op == Op::IfElse || expr.op == Op::Coalesce) && MakesSeries(expr))
+    return ChooseSeriesLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||

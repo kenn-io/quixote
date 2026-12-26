@@ -533,6 +533,10 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&);
+// Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
+// computed only for the rows that take it.
+bool MakesSeries(const BoundExpr&);
+bool MakesSeries(const ExprNode&);
 // Whether a Concat or Replace in the expression could make a text too long for the offsets of its type. Who computes it
 // for more rows has to ask this as well.
 bool CanMakeLongText(const BoundExpr&);

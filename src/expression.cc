@@ -2287,6 +2287,17 @@ bool CanFailOnAnyRow(const BoundExpr& e) {
          std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
 }
 
+bool MakesSeries(const BoundExpr& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field); });
+}
+bool MakesSeries(const ExprNode& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field.second); });
+}
+
 namespace {
 // The most bytes that a text can have. It knows only of parts that are often put together with others.
 uint64_t MostBytes(const BoundExpr& e) {

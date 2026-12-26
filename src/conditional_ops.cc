@@ -571,7 +571,7 @@ Selection RowsThatNeed(KernelScratch& scratch, Op op, const BoundExpr& operand, 
                        uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals) {
   const auto cost = CostOf(operand, scratch, {begin, count, selection, narrow_decimals});
   if (cost == Cost::Low) return selection;
-  if ((op == Op::And || op == Op::Or) && CanFailOnAnyRow(operand)) return selection;
+  if ((op == Op::And || op == Op::Or) && CanFailOnAnyRow(operand) && !MakesSeries(operand)) return selection;
   const auto total = selection ? selection->size() : count;
   LaneBlock lanes;
   // Calls word(row, bits) for each 64 rows, with a bit for each that needs the operand.
@@ -599,7 +599,7 @@ Selection RowsThatNeed(KernelScratch& scratch, Op op, const BoundExpr& operand, 
   uint64_t size = 0;
   each([&](uint64_t, uint64_t bits) { size += std::popcount(bits); });
   // A row costs a little more when it is one of a list. What is kept for all rows anyway would cost these twice.
-  if (size > (cost == Cost::High ? total - total / 8 : total / 4)) return selection;
+  if (size > (cost == Cost::High ? total - total / 8 : total / 4) && (size == total || !MakesSeries(operand))) return selection;
   if (scratch.next == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   auto& rows = scratch.slots[scratch.next++].rows;
   rows.resize(std::max<uint64_t>(size, 1));  // A list of no rows has a place too.

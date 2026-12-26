@@ -130,6 +130,38 @@ def test_lists_that_are_too_long():
         assert rows(session, "SELECT sum(len(range(1000000))) AS n FROM t") == [(12_000_000,)]
 
 
+def test_a_condition_protects_rows_with_long_lists():
+    # One row in a hundred would need more than there is, or more than a list can have.
+    n = [2**40 if i % 100 == 7 else 10**9 if i % 100 == 8 else None if i % 100 == 9 else i % 5 for i in range(1000)]
+    lists = [None if v is None or v > 100 else list(range(v)) for v in n]
+    with make_runtime(cpu_threads=2, memory_limit=128 << 20) as runtime, qe.Session(runtime, query_memory_limit=64 << 20) as session:
+        session.register("t", pa.table({"id": range(1000), "n": pa.array(n, pa.int64()), "l": pa.array([[1] if v is None or v > 100 else None for v in n], pa.list_(pa.int64()))}))
+
+        def column(expression, where=""):
+            return [x for (x,) in rows(session, f"SELECT {expression} FROM t {where} ORDER BY id")]
+
+        assert column("CASE WHEN n < 100 THEN range(n) END") == lists
+        assert column("CASE WHEN n > 100 OR n IS NULL THEN [7] ELSE range(n) END") == [[7] if x is None else x for x in lists]
+        assert column("CASE WHEN n > 100 THEN NULL WHEN n = 3 THEN [3] WHEN n = 2 THEN range(n, 9) ELSE range(n) END") == [
+            [3] if v == 3 else list(range(2, 9)) if v == 2 else x for v, x in zip(n, lists)]
+        assert column("CASE n WHEN 3 THEN range(n) WHEN 2 THEN generate_series(1, n) END") == [{3: [0, 1, 2], 2: [1, 2]}.get(v) for v in n]
+        assert column("coalesce(l, range(n))") == [[1] if x is None else x for x in lists]
+        assert column("CASE WHEN n < 100 THEN {'r': [range(n)]} END") == [None if x is None else {"r": [x]} for x in lists]
+        assert column("[CASE WHEN n < 100 THEN range(n) END, [0]]") == [[x, [0]] for x in lists]
+        # The same list twice, below functions that give no list.
+        sizes = [None if x is None else len(x) for x in lists]
+        assert column("CASE WHEN n < 100 THEN len(range(n)) END") == sizes
+        assert column("[CASE WHEN n < 100 THEN len(range(n)) END, CASE WHEN n < 100 THEN len(range(n)) + 1 END]") == [[s, None if s is None else s + 1] for s in sizes]
+        assert column("CASE n WHEN 3 THEN len(range(n)) WHEN 2 THEN 7 ELSE 0 END") == [{3: 3, 2: 7}.get(v, 0) for v in n]
+        assert column("range(n)", "WHERE n < 100") == [x for x in lists if x is not None]
+        assert column("n", "WHERE n < 100 AND len(range(n)) > 2") == [v for v in n if v is not None and 2 < v < 100]
+        assert column("n < 100 AND len(range(n)) > 2") == [None if v is None else 2 < v < 100 for v in n]
+        assert column("n > 100 OR len(range(n)) > 2") == [None if v is None else v > 2 for v in n]
+        for expression in ("range(n)", "CASE WHEN n > 1 THEN range(n) END", "coalesce(l, range(n), range(5))[1] + len(range(n))"):
+            with pytest.raises(qe.ResourceLimitError):
+                column(expression)
+
+
 def test_parameters():
     dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc
