@@ -3684,7 +3684,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                                    : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
                                               else_val.literal_ast})
                              .expr;
-        return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
+        const auto makes_series = [](const Expr& e) { return detail::MakesSeries(detail::ExprAccess::Get(e)); };
+        if (makes_series(else_expr) || std::ranges::any_of(when_then, makes_series)) {
+          // A CASE of conditions computes the list of a series only for the rows that take it.
+          for (size_t i = when_then.size(); i; i -= 2) else_expr = IfElse(operand.expr.Equal(when_then[i - 2]), when_then[i - 1], std::move(else_expr));
+        } else {
+          else_expr = detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr));
+        }
+        return {std::move(else_expr),
                 target, !has_type, nullptr, std::move(untyped_params), false, std::move(untyped_parts)};
       }
 
@@ -4504,6 +4511,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
         return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int64, false, nullptr};
       }();
+      if (auto series = BindSeriesList(st, fn, ast, cols, group_env, windows)) return std::move(*series);
       if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");
         std::vector<BoundVal> lists;

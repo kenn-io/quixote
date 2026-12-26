@@ -781,6 +781,11 @@ void SeriesTests() {
   CHECK(rows("SELECT 1 FROM (SELECT count(*) AS c, count(DISTINCT CAST(d AS DATE)) AS k, min(d) AS a, max(d) AS b FROM "
              "generate_series(DATE '0001-01-31', DATE '29999-12-31', INTERVAL 1 MONTH) t(d)) q WHERE c = 359988 AND k = c "
              "AND a = DATE '0001-01-31' AND b = DATE '29999-12-28'") == 1);
+  // As lists: of a column with nulls, beside others, after a filter, and in steps of months.
+  CHECK(rows("SELECT 1 FROM (SELECT count(x) AS c, sum(x) AS s FROM (SELECT unnest(range(CASE WHEN r % 5 > 0 THEN r END)) AS x "
+             "FROM range(200) t(r) WHERE r % 3 = 1)) q WHERE c = 5400 AND s = 359586") == 1);
+  CHECK(rows("SELECT 1 FROM (SELECT r, [generate_series(r, -r, -2), range(3)] AS l FROM range(100) t(r)) q "
+             "WHERE len(l[1]) = r + 1 AND l[1][-1] = -r AND l[2] = [0, 1, 2]") == 100);
 
   // 160 MB of numbers pass through 8 MiB, because no more than a batch per thread exists.
   Session small(MakeTestRuntime({4, 1, 16 << 20}), 8 << 20);

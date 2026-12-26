@@ -33,6 +33,9 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop) {
+  return Make({.op = Op::Series, .value = with_stop, .left = start.node_, .right = stop.node_, .otherwise = step.node_, .length = months});
+}
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
 Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
   return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
@@ -1161,6 +1164,22 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = left.field.nullable;
     return {result, {"split(" + left.field.name + ", " + separator.field.name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::Series) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto stop = Bind(*node.right, input, false, extract), step = Bind(*node.otherwise, input, false, extract);
+    const auto& type = left.field.type;
+    const bool micros = type == Type::TimestampUs() || type == Type::TimestampUtc();
+    if (stop.field.type != type || step.field.type != Type::Int64 || !(micros || (type == Type::Int64 && !node.length)))
+      throw EngineError(ErrorCode::Type, "a series requires two integers or two timestamps, and a step");
+    result->left = left.expr;
+    result->right = stop.expr;
+    result->otherwise = step.expr;
+    result->value = node.value;
+    result->length = node.length;
+    result->type = Type::List(type);
+    result->nullable = left.field.nullable || stop.field.nullable || step.field.nullable;
+    return {result, {std::string(node.value ? "generate_series(" : "range(") + left.field.name + ", " + stop.field.name + ", " + step.field.name + ")",
+                     result->type, result->nullable}};
+  }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
     result->type = left.field.type;
@@ -2268,6 +2287,17 @@ bool CanFailOnAnyRow(const BoundExpr& e) {
          std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
 }
 
+bool MakesSeries(const BoundExpr& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field); });
+}
+bool MakesSeries(const ExprNode& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field.second); });
+}
+
 namespace {
 // The most bytes that a text can have. It knows only of parts that are often put together with others.
 uint64_t MostBytes(const BoundExpr& e) {
@@ -2623,7 +2653,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });

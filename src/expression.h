@@ -188,6 +188,7 @@ enum class Op {
   StructPack,
   ListPack,
   Split,
+  Series,  // the list of the values between two ends, see ExprAccess::Series
   ListConcat,  // the elements of both lists; `value` is 1 if a NULL is as good as no elements
   StructField,
   ListLength,
@@ -344,6 +345,10 @@ struct ExprAccess {
   static Expr WithType(const Expr& expr, Type type);
   // The list of the parts between the separators. An empty separator gives the characters, and a null one the whole string.
   static Expr Split(Expr text, Expr separator);
+  // The list of the values from `start` to `stop`, both integers or both timestamps, or without `stop` itself. Each is
+  // `step` more than the one before it, or for timestamps that many months and then `step` microseconds. A step of zero
+  // gives no values. `months` and `step` may not point in different directions.
+  static Expr Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop);
   // The elements of the first list and then those of the second. If one is NULL, so is the result, or else a NULL list
   // has no elements.
   static Expr ListConcat(Expr first, Expr second, bool skips_nulls);
@@ -528,6 +533,10 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&);
+// Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
+// computed only for the rows that take it.
+bool MakesSeries(const BoundExpr&);
+bool MakesSeries(const ExprNode&);
 // Whether a Concat or Replace in the expression could make a text too long for the offsets of its type. Who computes it
 // for more rows has to ask this as well.
 bool CanMakeLongText(const BoundExpr&);
