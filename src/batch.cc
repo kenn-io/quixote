@@ -233,16 +233,19 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
 int64_t ValidateOffsets(const Column& column, uint64_t end, bool list) {
   const auto* offsets = column.offsets.data();
   auto validate = [&]<class Offset>() {
-    auto previous = LoadOffset<Offset>(offsets, column.offset);
-    if (previous < 0)
+    if (LoadOffset<Offset>(offsets, column.offset) < 0)
       throw EngineError(ErrorCode::Invalid, list ? "negative list offset" : "negative UTF-8 offset");
+    // While no offset is negative, the difference of two is negative only if they descend. Without a branch for each
+    // row, compilers make vector code of this.
+    using Bits = std::make_unsigned_t<Offset>;
+    Bits wrong = 0;
     for (auto i = column.offset; i < end; ++i) {
-      const auto next = LoadOffset<Offset>(offsets, i + 1);
-      if (next < previous)
-        throw EngineError(ErrorCode::Invalid, list ? "descending list offsets" : "descending UTF-8 offsets");
-      previous = next;
+      const auto next = static_cast<Bits>(LoadOffset<Offset>(offsets, i + 1));
+      wrong |= next | (next - static_cast<Bits>(LoadOffset<Offset>(offsets, i)));
     }
-    return previous;
+    if (static_cast<Offset>(wrong) < 0)
+      throw EngineError(ErrorCode::Invalid, list ? "descending list offsets" : "descending UTF-8 offsets");
+    return LoadOffset<Offset>(offsets, end);
   };
   return column.offset_width == 8 ? validate.operator()<int64_t>() : validate.operator()<int32_t>();
 }
@@ -334,6 +337,13 @@ std::shared_ptr<const NestedColumns> NestedColumns::Make(const std::shared_ptr<Q
   return children;
 }
 
+std::shared_ptr<const NestedColumns> NestedColumns::MakeDictionary(const std::shared_ptr<QueryBudget>& budget,
+    const Type& text, uint64_t entries, Column texts) {
+  auto dictionary = AllocateChildren(budget, text, entries);
+  dictionary->columns.push_back(std::move(texts));
+  return dictionary;
+}
+
 struct BatchData {
   BatchData(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
             uint64_t rows, std::span<const Column> source)
@@ -362,6 +372,7 @@ struct TableData {
                                          Add(sizeof(TableData), SchemaBytes(this->schema)));
   }
   mutable std::shared_ptr<const QueryProfile> profile;
+  mutable int64_t spare = 0;
   // The resource outlives the collected descriptor vector, including after handoff.
   std::shared_ptr<BudgetResource> resource;
   Schema schema;
@@ -380,21 +391,77 @@ void AttachProfile(Table& result, std::shared_ptr<const QueryProfile> profile) {
   TableAccess::Get(result).profile = std::move(profile);
 }
 
+int64_t SpareBytes(const Table& table) { return TableAccess::Get(table).spare; }
+void SetSpareBytes(Table& result, int64_t bytes) { TableAccess::Get(result).spare = bytes; }
+
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
-                std::pmr::vector<Batch> batches) {
+                std::pmr::vector<Batch> batches, std::size_t known) {
   uint64_t rows = 0;
   for (const auto& batch : batches) {
-    if (schema != batch.schema()) throw EngineError(ErrorCode::Type, "batch schema differs from table");
+    if (known) --known;
+    else if (schema != batch.schema()) throw EngineError(ErrorCode::Type, "batch schema differs from table");
     rows = Add(rows, batch.num_rows());
   }
   return TableAccess::Make(std::make_shared<TableData>(std::move(resource), std::move(schema),
                                                      std::move(batches), rows));
 }
 
-void ExportTableBuffers(const Table& table) {
+namespace {
+// Whether a column of type `from` has the buffers of a column of type `to`, with the same names inside structs.
+bool SameLayout(const Type& to, const Type& from) {
+  if (to == from) return true;
+  if (!to.is_nested() || to.id() != from.id() || to.keys_sorted() != from.keys_sorted()) return false;
+  return std::ranges::equal(to.fields(), from.fields(), [&](const Field& a, const Field& b) {
+    return (a.name == b.name || to.has_list_offsets()) && SameLayout(a.type, b.type);
+  });
+}
+
+// The column with `type` for the types that it has inside.
+Column Retyped(const std::shared_ptr<QueryBudget>& budget, const Column& column, const Type& type) {
+  if (!type.is_nested() || column.children->type == type) return column;
+  auto children = AllocateChildren(budget, type, column.children->length);
+  for (std::size_t i = 0; i < type.fields().size(); ++i)
+    children->columns.push_back(Retyped(budget, column.children->columns[i], type.fields()[i].type));
+  auto result = column;
+  result.children = std::move(children);
+  return result;
+}
+}  // namespace
+
+bool SameColumns(const Schema& to, const Schema& from) {
+  return std::ranges::equal(to.fields, from.fields, [](const Field& a, const Field& b) {
+    return a.name == b.name && SameLayout(a.type, b.type);
+  });
+}
+
+Table WithSchema(const Table& table, const Schema& schema) {
+  const auto count = schema.fields.size();
+  const auto& from = table.schema().fields;
+  for (std::size_t i = 0; i < count; ++i)
+    if (i >= from.size() || !SameLayout(schema.fields[i].type, from[i].type))
+      throw EngineError(ErrorCode::Type, "batch schema differs from table");
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
+  std::pmr::vector<Batch> batches(std::pmr::new_delete_resource());
+  batches.reserve(table.batches().size());
+  for (const auto& batch : table.batches()) {
+    // The columns were checked when the batch was made, but not against these null rules.
+    std::vector<Column> columns;
+    columns.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      columns.push_back(Retyped(budget, Columns(batch)[i], schema.fields[i].type));
+      ValidateRequired(schema.fields[i], columns.back(), 0, batch.num_rows());
+    }
+    batches.push_back(BatchAccess::Make(std::make_shared<BatchData>(budget, schema, batch.num_rows(), columns)));
+  }
+  return MakeTable(schema, {}, std::move(batches));
+}
+
+uint64_t ExportTableBuffers(const Table& table) {
   const auto& data = TableAccess::Get(table);
-  for (const auto& batch : data.batches) ExportBatch(batch);
-  if (data.resource) data.resource->Export();
+  uint64_t bytes = 0;
+  for (const auto& batch : data.batches) bytes += ExportBatch(batch);
+  if (data.resource) bytes += data.resource->Export();
+  return bytes;
 }
 
 namespace {
@@ -428,9 +495,19 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
 }
 
 std::span<const Column> Columns(const Batch& batch) { return BatchAccess::Get(batch).columns; }
-bool Column::ChargedTo(const QueryBudget& budget) const {
-  return values.ChargedTo(budget) && validity.ChargedTo(budget) && offsets.ChargedTo(budget) &&
-         (!children || std::ranges::all_of(children->columns, [&](const Column& c) { return c.ChargedTo(budget); }));
+namespace {
+bool Charged(const Column& column, const auto& budget) {
+  return column.values.ChargedTo(budget) && column.validity.ChargedTo(budget) && column.offsets.ChargedTo(budget) &&
+         (!column.children || std::ranges::all_of(column.children->columns, [&](const Column& c) { return Charged(c, budget); }));
+}
+}  // namespace
+bool Column::ChargedTo(const QueryBudget& budget) const { return Charged(*this, budget); }
+bool HasOwnStorage(const Batch& batch, size_t column) {
+  const auto& data = BatchAccess::Get(batch);
+  return Charged(data.columns[column], *data.resource);
+}
+bool IsForeign(const Batch& batch, const QueryBudget& budget) {
+  return !std::ranges::all_of(Columns(batch), [&](const Column& c) { return c.ChargedTo(budget); });
 }
 void RequireCanonicalBatch(const Batch& batch) {
   for (const auto& column : Columns(batch))
@@ -474,7 +551,7 @@ TableInputLease::~TableInputLease() {
 }
 
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input) {
+                  const Batch& input, bool check) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
 
@@ -490,23 +567,32 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
     }
     return result;
   };
-  return BuildBatch(budget, input.schema(), input.num_rows(), [&](size_t i) { return import(import, Columns(input)[i]); });
+  const auto& schema = input.schema();
+  auto data = std::make_shared<BatchData>(budget, schema, input.num_rows(), std::span<const Column>{});
+  data->columns.reserve(schema.fields.size());
+  for (size_t i = 0; i < schema.fields.size(); ++i) {
+    auto column = import(import, Columns(input)[i]);
+    if (check) ValidateColumn(schema.fields[i], input.num_rows(), column, false);
+    data->columns.push_back(std::move(column));
+  }
+  return BatchAccess::Make(std::move(data));
 }
 
-void ExportBatch(const Batch& batch) {
+uint64_t ExportBatch(const Batch& batch) {
   RequireCanonicalBatch(batch);
   const auto& data = BatchAccess::Get(batch);
+  uint64_t bytes = 0;
   auto visit = [&](auto& self, const Column& column) -> void {
-    column.values.Export();
-    column.validity.Export();
-    column.offsets.Export();
+    bytes += column.values.Export() + column.validity.Export() + column.offsets.Export();
     if (column.children) {
       for (const auto& c : column.children->columns) self(self, c);
-      column.children->resource->Export();
+      // Those of a table that came straight from Arrow were never exported, but they are not of this query.
+      const auto described = column.children->resource->Export();
+      if (column.children->resource->SameBudget(*data.resource)) bytes += described;
     }
   };
   for (const auto& col : data.columns) visit(visit, col);
-  data.resource->Export();
+  return bytes + data.resource->Export();
 }
 
 }  // namespace quixote::detail

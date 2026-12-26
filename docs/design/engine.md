@@ -289,7 +289,10 @@ single-stage scalar reduction's smaller bound to a multi-stage working set.
 The single-stage physical path and its measured optimizations remain available.
 
 A join binds its two child plans in the same session. The right child builds
-a columnar batch store and a SwissTable with duplicate chains. The left child
+a columnar batch store and a SwissTable with duplicate chains. For a large build
+side, the rows are divided by the upper bits of their hashes, each context makes
+the tables of some parts, and a merge puts these into one table. A part visits its
+rows in input order, so the order of the output does not change. The left child
 starts after the build completes. Probe contexts take left-row ranges in order,
 look up composite keys in minibatches and resume duplicate expansion across
 invocations. Each context can hold one pending output batch. A range ordinal
@@ -302,7 +305,8 @@ A downstream limit stops the stages in its own input subtree.
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
-its unspecified output order. Python accepts nonnegative integers through
+its unspecified output order. A projection right before a limit is computed after
+it, for the rows that are left, so an error in another row is not reported. Python accepts nonnegative integers through
 UINT64_MAX, rejects bool/non-integers, and rejects negative or oversized values.
 Zero validates the full bound plan but skips all preceding execution, source
 claims and data pulls. Downstream reductions still see empty input normally.
@@ -316,6 +320,11 @@ outstanding read; only its resulting Cancelled exception is suppressed during
 this successful upstream stop. Other accepted-work failures retain the shared
 first-error policy. C Stream has no interruption callback: an in-flight foreign
 get_next must return before drain can finish, as for explicit cancellation.
+A sink that writes a file therefore starts its last step, which puts the file in
+place, with `QueryState::StartPublish`. It runs once no other task of the query
+runs or is ready to, so a query that reports an error has not replaced a file.
+Only putting the file in place has to wait. A writer that has long work left at
+the end, such as encoding its last rows, does that before, with `StartIO`.
 
 Keep decode batch size, kernel vector size and scheduling quantum independent.
 Start from the qualified 32K-row research setting, then measure their effects
@@ -358,7 +367,9 @@ before doing more work. Parallel and external sorting require separate workload 
 performance target is claimed here.
 
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
-rotation. Sessions share a caller-supplied runtime. Creating a session does not
+rotation. Sources and functions of the application can wait without end, so they run
+on [threads of their own](../runtime.md#threads-for-code-that-waits) and not on those.
+Sessions share a caller-supplied runtime. Creating a session does not
 create a pool or arena. Closing a session cancels and drains its queries without
 closing other sessions. Closing the runtime drains all of them. Separate explicitly created runtimes have independent limits and no
 cross-runtime fairness guarantee. Their configured capacities can add. The C++ core has no hidden process-wide

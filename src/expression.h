@@ -46,6 +46,9 @@ enum class Op {
   Between,
   InExprs,
   Assert,
+  // A column that the files have and that cannot be read. The query fails if it computes this. Until then nothing can go
+  // wrong with it, so it is pruned like any other column, and filters pass it.
+  Unreadable,
   ConcatWs,
   IsDistinctFrom,
   SimpleCase,
@@ -117,7 +120,8 @@ enum class Op {
   Minute,
   Second,
   DateTrunc,
-  TimeBucket,  // of `value` ticks, or days for a Date32
+  TimeBucket,  // of `value` ticks, or days for a Date32. A negative one counts months, two or more, from January 2000.
+  LastDay,     // of the month of a Date32
   DayOfWeek,
   IsoDayOfWeek,
   DayOfYear,
@@ -170,6 +174,7 @@ enum class Op {
   QuantileDisc,
   StringAgg,
   ListAgg,
+  CallAggregate,  // of a function of the host. Only as a whole value of a grouping.
   RowNumber,
   Rank,
   DenseRank,
@@ -177,13 +182,22 @@ enum class Op {
   FirstValue,
   LastValue,
   NthValue,
+  EwmMean,  // `decimal` holds the bits of alpha. Or `right` and `name` are the half-life as a count and a unit.
   Lag,
   Lead,
   StructPack,
+  ListPack,
+  Split,
   StructField,
   ListLength,
   ListElement,
   ListContains,
+  ListPosition,  // of a value in a list, from 1, or of a NULL
+  ListAny,       // whether a value and any element of a list are in one of the orders in `value`, see ExprAccess::ListAny
+  // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
+  // whole value of a column in a projection, never a part of another expression.
+  EncodeKey,
+  DecodeKey,
   MapKeys,
   MapValues,
   MapGet,
@@ -192,6 +206,8 @@ enum class Op {
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
+// Whether the result of a window function comes from the rows of its frame alone, whatever row it is for.
+bool ReadsFrame(Op op);
 // The reduction that a distinct aggregate applies to each distinct value.
 inline Op BaseAggregateOp(Op op) {
   switch (op) {
@@ -249,6 +265,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::DateAddDays:
     case Op::DateTrunc:
     case Op::TimeBucket:
+    case Op::LastDay:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strptime:
@@ -283,8 +300,12 @@ struct InList {
   std::vector<Int128> integers;
   std::vector<std::string> strings;
   bool has_null = false;
+  // If the numbers lie close together: bit i tells whether `integers.front() + i` is one.
+  std::vector<uint64_t> bits{};
+  void SetBits();  // Once the numbers are complete and sorted.
   bool operator==(const InList&) const = default;
 };
+struct HostAggregate;
 struct ExprNode {
   Op op;
   std::string name;
@@ -296,6 +317,7 @@ struct ExprNode {
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
   std::vector<std::pair<std::string, TreePtr<const ExprNode>>> fields;
+  std::shared_ptr<const HostAggregate> host;
 };
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
@@ -304,30 +326,67 @@ struct ExprAccess {
     node.fields.emplace_back(std::move(name), std::move(value.node_));
   }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
+  static TreePtr<const ExprNode> Node(const Expr& expr) { return expr.node_; }
+  // The column in this place of the input, also one that is hidden. A column by name has the value 0.
+  static Expr ColumnAt(size_t place) { return Make({Op::Column, {}, static_cast<int64_t>(place) + 1}); }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
+  static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
+  // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
+  static Expr NullIfEqual(Expr a, Expr b);
+  // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
+  // of `a` that has no cast to that one is NULL in every row.
+  static constexpr int64_t kOnlyNulls = 4;  // in the value of the node, beside the mode of the cast
+  static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
+  // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
+  // or of the struct that a field is taken from.
+  static Expr WithType(const Expr& expr, Type type);
+  // The list of the parts between the separators. An empty separator gives the characters, and a null one the whole string.
+  static Expr Split(Expr text, Expr separator);
+  // The character at a position, as text, or a list of the element there: Slice(position, position).
+  static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);
+  static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
+  static Expr LastDay(Expr date);
   static Expr TimeBucket(Expr value, int64_t width);
+  // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
+  // One that has no equal of their type, such as 2.5 among integers, is not found.
+  static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
+  // The place of a value in a list, from 1, or that of a NULL. The value has the type of the elements, here and below,
+  // but decimals can differ in their precision and scale.
+  static Expr ListPosition(Expr list, Expr value);
+  // `value < ANY(list)` and the like: true if the value and an element are in one of these orders, NULL if one is
+  // NULL and that could be, and else false, also for no list.
+  enum Order : int64_t { kBefore = 1, kSame = 2, kAfter = 4 };
+  static Expr ListAny(Expr list, Expr value, int64_t orders);
+  // The seconds of the minute of a timestamp or time, where each second counts as 1,000 or 1,000,000 `parts`.
+  static Expr PartsOfMinute(Expr value, int64_t parts);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
+  // In `decimal` of FirstKept, KeepFirst and KeepNumber, above two bits for each of up to 32 keys. See `latest` below.
+  static constexpr Int128 kLatestPlace = Int128{1} << 64;
   // An aggregate of collected.h over the struct that it stores. `order` is that of the keys KeepFirst and
   // KeepNumber compare, and `required` how many fields of a KeepNumber must not be null.
   static Expr Store(Op op, Expr operand, Int128 order, int64_t required = 0);
   struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
   // string_agg, list or the first `value` over the rows where `condition`, if any, is true. `option` is
   // whether to take each value once, or for FirstKept how many of the value and keys must not be null.
+  // `latest` is for FirstKept: of rows with equal keys, the last one in the input counts, and not the first.
   static Expr OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator = {},
-                               int64_t option = 0, std::optional<Expr> condition = {});
+                               int64_t option = 0, std::optional<Expr> condition = {}, bool latest = false);
   // The value at the least or greatest `by`, over rows where both are present. `ties` orders equal ones.
   static Expr ArgExtreme(Expr value, Expr by, bool max, std::optional<Expr> condition = {},
                          std::vector<OrderKey> ties = {});
   // A statistic of the rows where `y`, `x` and any condition are present and true.
   static Expr PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition = {});
+  // A call of an aggregate function of the host, over the rows where `condition`, if any, is true.
+  static Expr CallAggregate(std::shared_ptr<const HostAggregate> aggregate, std::vector<Expr> arguments,
+                            std::optional<Expr> condition = {});
 };
 struct RegexProgram;
 class TimeFormat;
@@ -363,6 +422,7 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
 // What a column of a subquery is computed from can occur many times in an expression that uses the
 // column. These are one node, and stay one in the copy: `copies` has those that anybody else holds.
 using ExprCopies = std::unordered_map<const BoundExpr*, std::shared_ptr<const BoundExpr>>;
+// `map` gets the number of a column, or the whole node if it takes that, and returns the new number.
 template <typename Map>
 std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map,
                                               ExprCopies& copies) {
@@ -371,7 +431,10 @@ std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundE
   const bool shared = expr.use_count() > 1;
   if (shared) if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
   auto copy = std::make_shared<BoundExpr>(*expr);
-  if (expr->op == Op::Column) copy->column = map(expr->column);
+  if (expr->op == Op::Column) {
+    if constexpr (std::is_invocable_v<const Map&, decltype(expr)>) copy->column = map(expr);
+    else copy->column = map(expr->column);
+  }
   copy->left = RemapColumns(expr->left, map, copies);
   copy->right = RemapColumns(expr->right, map, copies);
   copy->otherwise = RemapColumns(expr->otherwise, map, copies);
@@ -391,6 +454,8 @@ inline Int128 LiteralNumber(const BoundExpr& literal) {
 }
 struct WindowPlan;
 struct CallPlan;
+struct UnnestPlan;
+struct HostGroupPlan;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -406,11 +471,21 @@ struct BoundPlan {
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
   std::shared_ptr<const CallPlan> call;
-  // Whether the stage adds columns that depend on more than an expression: on the other rows,
-  // or on the host. Nothing may move across it, and running it twice is not the same as once.
-  bool ExtendsRows() const { return window || call; }
+  std::shared_ptr<const HostGroupPlan> host_groups;  // The stage groups its rows, but `aggregate` is not set.
+  std::shared_ptr<const UnnestPlan> unnest;
+  // Questions about the kind of the stage. A new kind has to be in each that is true for it.
+  // Whether a second run over the same rows can give other ones: a window numbers tied rows as they arrive, and the
+  // host can answer in another way.
+  bool CanAnswerDifferently() const { return window || call || host_groups; }
+  // Whether every row of the input stays one row, with its columns in front of the new ones.
+  bool AddsColumns() const { return window || call; }
+  // Whether the stage computes columns that depend on more than an expression: on the other rows,
+  // on the host, or on the number of rows it makes of one. Nothing may move across it.
+  bool ExtendsRows() const { return CanAnswerDifferently() || unnest; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
+  // How many of the last columns no expression finds by their name.
+  size_t hidden = 0;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
@@ -424,6 +499,12 @@ bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_p
 // emitted once the distinct values have been reduced.
 std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const BoundPlan>&);
 BoundPlan BindDistinct(const BoundPlan&);
+// The types of the columns of a plan that hold the key of a list, struct or map; see nested_key.h.
+using NestedKeys = std::vector<std::optional<Type>>;
+NestedKeys NestedTypes(const Schema& schema);
+// The input with keys for its nested columns, and the plan with values again for such keys.
+BoundPlan BindNestedKeys(const BoundPlan& input);
+BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
@@ -439,10 +520,25 @@ BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partition
                      const std::vector<SortKey>& order, std::span<const FramedExpressions> calls);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
+// Whether computing the expression can fail on a row. It does not tell that Concat and Replace refuse a text of more than
+// 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
+// can only stay away.
+bool CanFailOnAnyRow(const BoundExpr&);
+// Whether a Concat or Replace in the expression could make a text too long for the offsets of its type. Who computes it
+// for more rows has to ask this as well.
+bool CanMakeLongText(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
+// Whether the operator can fail on a row although its operands did not, or could if its result
+// were stored: text can outgrow the offsets of a batch.
+bool OperatorCanFail(const BoundExpr& expr);
 class TopKCutoff;
+// What an aggregate without groups needs to know of a column.
+struct SummaryNeed {
+  bool extremes = false;  // The least and the greatest value.
+  bool count = false;     // How many values are not NULL.
+};
 struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
@@ -457,9 +553,20 @@ struct ScanProjection {
   // Physical columns whose output slots receive Int64 byte lengths. Filter
   // slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
+  // utf8.h. A scan decides that for each batch.
+  std::vector<size_t> coded_text;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
+  // One for each output if nothing else is needed of any. The scan may then skip rows that pass all predicates and say
+  // this about them instead.
+  std::optional<std::vector<SummaryNeed>> summaries;
+  // What one context may read ahead of an ordered consumer, or 0. A scan without
+  // a filter splits row groups that take more.
+  uint64_t part_bytes = 0;
+  // The consumer takes the rows before this one, in the order of the file.
+  uint64_t end_row = UINT64_MAX;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
@@ -467,5 +574,7 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = 
 // Turn each ByteLength of a string column that nothing else reads into an Int64
 // column, and list the columns whose output slots must then receive lengths.
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
+// List the text columns that a grouping uses as keys and for nothing else in `coded_text`.
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail

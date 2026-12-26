@@ -37,6 +37,34 @@ inline uint64_t LoadWord(const std::byte* p) noexcept {
 
 inline size_t AlignUp8(size_t n) noexcept { return (n + 7) & ~size_t{7}; }
 
+// Calls `fn` with an integer of the type that a slot holds, so that a loop does not ask for each row.
+template <class Fn>
+void WithSlotType(uint8_t bytes, Fn fn) {
+  if (bytes == 4) fn(int32_t{});
+  else fn(int64_t{});
+}
+inline void StoreLane(std::byte* to, int64_t value, uint8_t bytes) noexcept {
+  std::memcpy(to, &value, bytes == 4 ? 4 : 8);  // The low bytes come first.
+}
+template <class T>
+inline T LoadSlot(const std::byte* from) noexcept {
+  T value;
+  std::memcpy(&value, from, sizeof(T));
+  return value;
+}
+inline int64_t FetchLane(const std::byte* from, uint8_t bytes) noexcept {
+  return bytes == 4 ? LoadSlot<int32_t>(from) : LoadSlot<int64_t>(from);
+}
+// The bytes of a slot for integers of a type: four if they all fit into so many bits with a sign.
+inline uint8_t SlotBytes(const Type& type, int bits) noexcept {
+  const bool is_unsigned = type == Type::UInt8 || type == Type::UInt16 || type == Type::UInt32 || type == Type::UInt64;
+  const int own = type == Type::Date32 ? 32 : type.integer_bits() + is_unsigned;
+  return own && own <= bits ? 4 : 8;
+}
+
+// A staged row stands for at most 256 rows, which adds eight bits to a sum.
+constexpr int kSummedBits = 32 - 8;
+
 inline void SetValidBit(std::byte* row, size_t bit_index) noexcept {
   row[4 + (bit_index >> 3)] |= std::byte(1u << (bit_index & 7));
 }
@@ -45,14 +73,34 @@ inline bool GetValidBit(const std::byte* row, size_t bit_index) noexcept {
   return (static_cast<uint8_t>(row[4 + (bit_index >> 3)]) >> (bit_index & 7)) & 1u;
 }
 
-// In a staged rank: the number that belongs to it is valid. Ranks themselves end far below.
-constexpr UInt128 kKeptValid = UInt128{1} << 127;
+// In a staged rank: the number that belongs to it is valid. Ranks themselves have a zero there.
+constexpr UInt128 kKeptValid = 1;
 
 // These aggregates take a condition, the value and ordering keys, or two numbers, as a struct.
 inline size_t EncodedBytes(const Batch& partials) { return Columns(partials)[0].values.size(); }
 
 inline bool StagesRowState(const BoundExpr& agg) { return StoresBytes(agg.op) && agg.left->type.is_nested(); }
 
+}  // namespace
+
+namespace {
+// Whether LoadLanes has all of a value.
+bool HasLane(const Type& type) {
+  return (type.integer_bits() && type != Type::UInt64) || type.is_floating() || type.is_date() || type.is_time() ||
+      type.id() == TypeId::Timestamp;
+}
+}  // namespace
+
+namespace {
+// Reads the first `rows` values of a tile whose type has lanes.
+void LoadTile(const Vector& v, Selection selection, size_t rows, std::span<int64_t> lanes) {
+  LaneBlock block;
+  for (size_t first = 0; first < rows; first += kLaneBlock) {
+    const LaneRows from{first, std::min<uint64_t>(kLaneBlock, rows - first), selection ? selection->data() + first : nullptr};
+    LoadLanes(v, from, block);
+    std::copy_n(block.begin(), from.count, lanes.begin() + first);
+  }
+}
 }  // namespace
 
 bool RadixGroupLayout::Supports(const BoundPlan& plan) {
@@ -72,97 +120,103 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   const size_t K = plan.keys.size();
   const size_t A = plan.values.size();
   layout.valid_bytes = (K + A + 7) / 8;
-  const size_t keys_begin = AlignUp8(4 + layout.valid_bytes);
-  size_t off = keys_begin;
 
+  // First what each slot holds, then where it lies.
+  size_t texts = 0;
   layout.keys.reserve(K);
   for (const auto& key : plan.keys) {
     if (key->type.has_byte_offsets()) {
-      if (layout.text_offsets.empty() && 4 + layout.valid_bytes <= kTextOffset)
-        layout.hashed_text_key = layout.keys.size();
-      layout.keys.push_back({KeyKind::Text, off});
-      layout.text_offsets.push_back(off);
-      off += sizeof(StrRef);
+      if (!texts++ && 4 + layout.valid_bytes <= kTextOffset) layout.hashed_text_key = layout.keys.size();
+      layout.keys.push_back({KeyKind::Text, sizeof(StrRef)});
     } else if (key->type.id() == TypeId::Decimal128 && key->type.precision() > 18) {
-      layout.keys.push_back({KeyKind::WideDecimal128, off});
-      off += sizeof(Int128);
+      layout.keys.push_back({KeyKind::WideDecimal128, sizeof(Int128)});
     } else {
-      layout.keys.push_back({KeyKind::Fixed64, off});
-      off += sizeof(int64_t);
+      layout.keys.push_back({KeyKind::Fixed64, SlotBytes(key->type, 32)});
     }
   }
-
-  const size_t keys_end = off;
-  layout.key_words = (keys_end - keys_begin) / 8;
 
   layout.aggs.reserve(A);
   layout.mergeable = layout.valid_bytes == 1;
   for (const auto& agg : plan.values) {
     if (agg->op == Op::CountRows) {
-      layout.aggs.push_back({AggKind::CountRows, 0, false});
-    } else if (agg->op == Op::Count) {
-      layout.aggs.push_back({AggKind::Count, 0, false});
-    } else if (agg->op == Op::Sum) {
-      const Type in_type = agg->left->type;
+      layout.aggs.push_back({AggKind::CountRows, 0});
+      continue;
+    }
+    if (agg->op == Op::Count) {
+      layout.aggs.push_back({AggKind::Count, 0});
+      continue;
+    }
+    const Type in_type = agg->left->type;
+    const bool wide = (in_type.id() == TypeId::Decimal128 && in_type.precision() > 18) || in_type == Type::UInt64;
+    if (agg->op == Op::Sum) {
       if (agg->type == Type::Float64 || in_type.is_floating()) {
-        layout.aggs.push_back({AggKind::ExtendedScalar64, off, false});
-        off += sizeof(int64_t);
+        layout.aggs.push_back({AggKind::ExtendedScalar64, 8});
         layout.mergeable = false;
       } else if (agg->type.id() == TypeId::Decimal128) {
-        const bool wide = (in_type.id() == TypeId::Decimal128 && in_type.precision() > 18) ||
-                          in_type == Type::UInt64;
-        if (wide) {
-          layout.aggs.push_back({AggKind::SumDecimal128, off, true});
-          off += sizeof(Int128);
-        } else {
-          layout.aggs.push_back({AggKind::SumDecimal64, off, false});
-          off += sizeof(int64_t);
-        }
+        layout.aggs.push_back(wide ? AggSlot{AggKind::SumDecimal128, sizeof(Int128), true} : AggSlot{AggKind::SumDecimal64, 8});
         layout.checked_sums = true;
       } else {
-        layout.aggs.push_back({AggKind::SumInt, off, false});
-        off += sizeof(int64_t);
+        layout.aggs.push_back({AggKind::SumInt, SlotBytes(in_type, kSummedBits)});
       }
     } else if (agg->op == Op::Avg) {
-      const Type in_type = agg->left->type;
       if (NarrowAverage(*agg)) {
-        layout.aggs.push_back({AggKind::AvgInt, off, false});
-        off += sizeof(int64_t);
+        layout.aggs.push_back({AggKind::AvgInt, SlotBytes(in_type, kSummedBits)});
       } else if (in_type.is_floating()) {
-        layout.aggs.push_back({AggKind::ExtendedScalar64, off, false});
-        off += sizeof(int64_t);
+        layout.aggs.push_back({AggKind::ExtendedScalar64, 8});
         layout.mergeable = false;
-      } else if ((in_type.id() == TypeId::Decimal128 && in_type.precision() > 18) ||
-                 in_type == Type::UInt64) {
-        layout.aggs.push_back({AggKind::AvgDecimal128, off, true});
-        off += sizeof(Int128);
-        layout.checked_sums = true;
       } else {
-        layout.aggs.push_back({AggKind::AvgDecimal64, off, false});
-        off += sizeof(int64_t);
+        layout.aggs.push_back(wide ? AggSlot{AggKind::AvgDecimal128, sizeof(Int128), true} : AggSlot{AggKind::AvgDecimal64, 8});
         layout.checked_sums = true;
       }
     } else {
-      layout.mergeable = false;
-      const Type in_type = agg->left->type;
+      const bool extreme = agg->op == Op::Min || agg->op == Op::Max;
+      if (in_type.has_byte_offsets() && extreme)
+        layout.extreme_texts.push_back({texts, K + layout.aggs.size(), agg->op == Op::Max});
+      else
+        layout.mergeable = false;
       if (agg->op == Op::KeepNumber) {
-        layout.aggs.push_back({AggKind::KeptNumber, off, agg->type.id() == TypeId::Decimal128});
-        off += sizeof(UInt128) + (layout.aggs.back().input_wide128 ? sizeof(Int128) : sizeof(int64_t));
+        const bool decimal = agg->type.id() == TypeId::Decimal128;
+        layout.aggs.push_back({AggKind::KeptNumber, uint8_t(sizeof(UInt128) + (decimal ? sizeof(Int128) : 8)), decimal});
       } else if (in_type.has_byte_offsets() || StagesRowState(*agg)) {
-        layout.aggs.push_back({in_type.has_byte_offsets() ? AggKind::ExtendedText : AggKind::RowState, off, false});
-        layout.text_offsets.push_back(off);
-        off += sizeof(StrRef);
+        layout.aggs.push_back({in_type.has_byte_offsets() ? AggKind::ExtendedText : AggKind::RowState, sizeof(StrRef)});
+        ++texts;
       } else if (in_type.id() == TypeId::Decimal128 || in_type == Type::UInt64) {
-        layout.aggs.push_back({AggKind::ExtendedDecimal128, off, true});
-        off += sizeof(Int128);
+        layout.aggs.push_back({AggKind::ExtendedDecimal128, sizeof(Int128), true});
       } else {
-        layout.aggs.push_back({AggKind::ExtendedScalar64, off, false});
-        off += sizeof(int64_t);
+        layout.aggs.push_back({AggKind::ExtendedScalar64, extreme ? SlotBytes(in_type, 32) : uint8_t{8}});
       }
     }
   }
-  layout.row_stride = AlignUp8(off);
+
+  // The keys come first, in words that MergeStagedRow compares, with the narrow ones last. The narrow values follow, so
+  // that they fill the word of the last key.
+  const size_t keys_begin = AlignUp8(4 + layout.valid_bytes);
+  size_t off = keys_begin;
+  for (const bool narrow : {false, true})
+    for (auto& key : layout.keys) if ((key.bytes == 4) == narrow) key.offset = std::exchange(off, off + key.bytes);
+  layout.key_words = (off - keys_begin) / 8;
+  layout.key_half = (off - keys_begin) % 8 != 0;
+  const size_t keys_end = off;
+  for (const bool narrow : {true, false})
+    for (auto& agg : layout.aggs) if ((agg.bytes == 4) == narrow) agg.offset = std::exchange(off, off + agg.bytes);
   layout.has_sums = off > keys_end;
+  layout.row_stride = off;
+  for (const auto& key : layout.keys) if (key.kind == KeyKind::Text) layout.text_offsets.push_back(key.offset);
+  for (const auto& agg : layout.aggs)
+    if (agg.kind == AggKind::ExtendedText || agg.kind == AggKind::RowState) layout.text_offsets.push_back(agg.offset);
+  layout.foldable = layout.valid_bytes == 1;
+  for (size_t a = 0; a < A; ++a) {
+    const auto& agg = *plan.values[a];
+    switch (layout.aggs[a].kind) {
+      case AggKind::CountRows: case AggKind::Count: case AggKind::SumInt: case AggKind::AvgInt:
+      case AggKind::SumDecimal64: case AggKind::AvgDecimal64: case AggKind::KeptNumber: break;
+      // The rows of a float sum stay single: added up in another order, they can have other last digits.
+      case AggKind::ExtendedScalar64:
+        layout.foldable &= (agg.op == Op::Min || agg.op == Op::Max) && HasLane(agg.left->type);
+        break;
+      default: layout.foldable = false;
+    }
+  }
   return layout;
 }
 
@@ -397,7 +451,6 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   st.count = 0;
   full.queued_bytes = full.rows.capacity() + (!layout_.text_offsets.empty() ? full.text.capacity() + 1 : 0);
   const size_t added_rows = full.count;
-  if (p == kSampledPartition) sampled_input_rows_.fetch_add(added_rows, std::memory_order_relaxed);
   const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
   size_t p_rows = 0, arrived = 0;
   {
@@ -459,15 +512,27 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
   auto* row = chunk.rows.data() + place * layout_.row_stride;
   // The hash and the validity bits.
   if ((LoadWord(row) ^ LoadWord(src)) & ((uint64_t{1} << (8 * kRepeatOffset)) - 1)) return false;
-  if (static_cast<uint8_t>(row[kRepeatOffset]) == kMaxRepeats) return false;
+  // Either may stand for a run already.
+  const size_t repeats = size_t{static_cast<uint8_t>(row[kRepeatOffset])} + static_cast<uint8_t>(src[kRepeatOffset]) + 1;
+  if (repeats > kMaxRepeats) return false;
   if (layout_.text_offsets.empty()) {
     for (size_t word = 1; word <= layout_.key_words; ++word)
       if (LoadWord(row + 8 * word) != LoadWord(src + 8 * word)) return false;
+    const size_t rest = 8 * (layout_.key_words + 1);
+    if (layout_.key_half && LoadSlot<int32_t>(row + rest) != LoadSlot<int32_t>(src + rest)) return false;
   } else if (!SameTextKey(chunk, place, src, tile_text, texts)) {
     return false;
   }
+  // A staged text cannot change. If the new row has a smaller one for MIN, it gets a place of its own, and the next rows join there.
+  for (const auto& extreme : layout_.extreme_texts) {
+    if (!GetValidBit(row, extreme.bit)) continue;
+    RadixGroupLayout::StrRef ref;
+    std::memcpy(&ref, row + layout_.text_offsets[extreme.text], sizeof(ref));
+    const std::string_view staged(chunk.text.data() + ref.offset, ref.length), next = texts[extreme.text].Resolve(tile_text);
+    if (extreme.largest ? staged < next : next < staged) return false;
+  }
   if (layout_.has_sums && !AddStagedSums(row, src)) return false;
-  reinterpret_cast<uint8_t&>(row[kRepeatOffset]) += 1;
+  row[kRepeatOffset] = static_cast<std::byte>(repeats);
   return true;
 }
 
@@ -478,8 +543,7 @@ bool RadixGroupState::SameTextKey(const StagedChunk& chunk, size_t place, const 
   for (size_t c = 0; c < layout_.keys.size(); ++c) {
     const auto& key = layout_.keys[c];
     if (key.kind != RadixGroupLayout::KeyKind::Text) {
-      const size_t bytes = key.kind == RadixGroupLayout::KeyKind::Fixed64 ? sizeof(int64_t) : sizeof(Int128);
-      if (std::memcmp(row + key.offset, src + key.offset, bytes) != 0) return false;
+      if (std::memcmp(row + key.offset, src + key.offset, key.bytes) != 0) return false;
       continue;
     }
     size_t begin, end;
@@ -518,8 +582,8 @@ bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const 
         case RadixGroupLayout::AggKind::SumInt:
         case RadixGroupLayout::AggKind::AvgInt:
           if (commit) {
-            const uint64_t sum = LoadWord(row + agg.offset) + LoadWord(src + agg.offset);
-            std::memcpy(row + agg.offset, &sum, sizeof(sum));
+            const uint64_t sum = static_cast<uint64_t>(FetchLane(row + agg.offset, agg.bytes)) + static_cast<uint64_t>(FetchLane(src + agg.offset, agg.bytes));
+            StoreLane(row + agg.offset, static_cast<int64_t>(sum), agg.bytes);
           }
           break;
         case RadixGroupLayout::AggKind::SumDecimal64:
@@ -536,6 +600,141 @@ bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const 
     }
   }
   return true;
+}
+
+size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::span<const Column> input,
+                                 uint64_t begin, uint64_t count, Selection selection, size_t rows) try {
+  using AggKind = RadixGroupLayout::AggKind;
+  if (rows < 64) return 0;
+  const size_t K = layout_.keys.size(), A = layout_.aggs.size(), stride = layout_.row_stride;
+  const auto row_at = [&](size_t r) { return selection ? uint64_t{(*selection)[r]} : r; };
+  auto& changed = w.tile_changed;
+  changed.resize(rows);
+  MarkKeyChanges(scratch, plan_.keys, input, begin, count, selection, changed);
+  const auto too_short = [&] {
+    if (RunGauge::Long(rows, std::ranges::count(changed, uint8_t{1}))) return false;
+    w.run_gauge.Miss();
+    return true;
+  };
+  if (too_short()) return 0;
+
+  // A staged row says once for each aggregate whether it has a value, and has one count for all. So a run ends where
+  // a value to count follows a NULL, or the other way round.
+  const auto evaluate = [&](size_t a) {
+    const auto& expr = *plan_.values[a]->left;
+    if (expr.op == Op::Column) return ColumnVector(expr.type, input[expr.column], begin);
+    scratch.next = 0;
+    const auto v = Evaluate(scratch, expr, input, begin, count, selection);
+    if (const auto err = FirstError(v, {}, count, selection, false)) ThrowFailure(scratch, expr, input, begin, count, *err);
+    return v;
+  };
+  const auto counts = [&](size_t a) {
+    return layout_.aggs[a].kind != AggKind::CountRows && layout_.aggs[a].kind != AggKind::KeptNumber &&
+        layout_.aggs[a].kind != AggKind::ExtendedScalar64;
+  };
+  for (size_t a = 0; a < A; ++a) {
+    if (!counts(a)) continue;
+    const auto v = evaluate(a);
+    if (v.validity) for (size_t r = 1; r < rows; ++r) changed[r] |= IsValid(v, row_at(r)) != IsValid(v, row_at(r - 1));
+  }
+  if (too_short()) return 0;
+  w.run_gauge.Hit();
+  w.run_starts.clear();
+  w.run_rows.clear();
+  for (size_t r = 0; r < rows; ++r) {
+    if (!changed[r] && r - w.run_starts.back() <= kMaxRepeats) continue;
+    w.run_starts.push_back(static_cast<uint32_t>(r));
+    w.run_rows.push_back(static_cast<uint32_t>(row_at(r)));
+  }
+  const size_t runs = w.run_rows.size();
+  w.run_starts.push_back(static_cast<uint32_t>(rows));
+  const auto* starts = w.run_starts.data();
+  auto* staged = w.tile_rows.data();
+  std::memset(staged, 0, runs * stride);
+  for (size_t i = 0; i < runs; ++i) staged[i * stride + kRepeatOffset] = static_cast<std::byte>(starts[i + 1] - starts[i] - 1);
+
+  std::array<int64_t, kScatterTileRows> lanes;
+  for (size_t a = 0; a < A; ++a) {
+    const auto& slot = layout_.aggs[a];
+    const auto& expr = *plan_.values[a];
+    if (slot.kind == AggKind::CountRows) continue;
+    const auto v = evaluate(a);
+    auto* to = staged + slot.offset;
+    const auto put = [&](size_t i, const auto& what) {
+      SetValidBit(staged + i * stride, K + a);
+      std::memcpy(to + i * stride, &what, sizeof(what));
+    };
+    if (slot.kind == AggKind::Count) {
+      for (size_t i = 0; i < runs; ++i) if (IsValid(v, row_at(starts[i]))) SetValidBit(staged + i * stride, K + a);
+      continue;
+    }
+    if (slot.kind == AggKind::KeptNumber) {
+      const RankedNumbers numbers(expr, v);
+      const size_t width = slot.input_wide128 ? sizeof(Int128) : sizeof(int64_t);
+      for (size_t i = 0; i < runs; ++i) {
+        RankedNumbers::Key key, next;
+        uint64_t best = 0;
+        bool any = false;
+        for (size_t r = starts[i]; r < starts[i + 1]; ++r) {
+          const uint64_t row = row_at(r);
+          if (!numbers.Read(row, next) || (any && !numbers.Before(row, next, numbers.Rank(best, key)))) continue;
+          key = next;
+          best = row;
+          any = true;
+        }
+        if (!any) continue;
+        Int128 value;
+        const bool valid = numbers.Value(best, value);
+        put(i, numbers.Rank(best, key) | (valid ? kKeptValid : 0));
+        std::memcpy(to + i * stride + sizeof(UInt128), &value, width);
+      }
+      continue;
+    }
+    const auto type = expr.left->type;
+    if (type.id() == TypeId::Decimal128) {
+      for (size_t r = 0; r < rows; ++r) lanes[r] = IsValid(v, row_at(r)) ? Lane64(ReadLane(v, row_at(r)), type) : 0;
+    } else {
+      LoadTile(v, selection, rows, lanes);
+    }
+    if (slot.kind == AggKind::ExtendedScalar64) {
+      const auto fold = [&](auto better) {
+        for (size_t i = 0; i < runs; ++i) {
+          size_t r = starts[i];
+          const size_t end = starts[i + 1];
+          if (v.validity) while (r < end && !IsValid(v, row_at(r))) ++r;
+          if (r == end) continue;
+          auto best = lanes[r];
+          if (!v.validity) for (++r; r < end; ++r) best = better(lanes[r], best) ? lanes[r] : best;
+          else for (++r; r < end; ++r) if (IsValid(v, row_at(r)) && better(lanes[r], best)) best = lanes[r];
+          SetValidBit(staged + i * stride, K + a);
+          StoreLane(to + i * stride, best, slot.bytes);
+        }
+      };
+      const bool minimum = expr.op == Op::Min;
+      if (type.is_floating()) {
+        fold([type, order = minimum ? -1 : 1](int64_t x, int64_t y) { return FloatCompare(FloatValue(x, type), FloatValue(y, type)) == order; });
+      } else {
+        fold([turn = minimum ? int64_t{0} : int64_t{-1}](int64_t x, int64_t y) { return (x ^ turn) < (y ^ turn); });
+      }
+      continue;
+    }
+    bool overflow = false;
+    for (size_t i = 0; i < runs; ++i) {
+      if (!IsValid(v, row_at(starts[i]))) continue;
+      int64_t sum = 0;
+      if (!layout_.checked_sums) for (size_t r = starts[i]; r < starts[i + 1]; ++r) sum = static_cast<int64_t>(static_cast<uint64_t>(sum) + static_cast<uint64_t>(lanes[r]));
+      else for (size_t r = starts[i]; r < starts[i + 1]; ++r) overflow |= __builtin_add_overflow(sum, lanes[r], &sum);
+      SetValidBit(staged + i * stride, K + a);
+      StoreLane(to + i * stride, sum, slot.bytes);
+    }
+    if (overflow && (slot.kind == AggKind::SumDecimal64 || slot.kind == AggKind::AvgDecimal64)) return 0;
+  }
+  return runs;
+} catch (const EngineError& error) {
+  if (error.code() == ErrorCode::Cancelled) throw;
+  // The rows are staged one by one, which finds the same fault again.
+  w.run_gauge.Miss();
+  return 0;
 }
 
 std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
@@ -565,20 +764,25 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
   auto& tile_strs = w.tile_strs;
 
   for (size_t tile_start = 0; tile_start < total_rows; tile_start += kScatterTileRows) {
-    const size_t n = std::min(kScatterTileRows, total_rows - tile_start);
+    const size_t tile_n = std::min(kScatterTileRows, total_rows - tile_start);
     const uint64_t eval_begin = selection ? begin : begin + tile_start;
-    const uint64_t eval_count = selection ? count : n;
+    const uint64_t eval_count = selection ? count : tile_n;
     Selection tile_sel;
-    if (selection) tile_sel = selection->subspan(tile_start, n);
+    if (selection) tile_sel = selection->subspan(tile_start, tile_n);
     const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), eval_begin, eval_count, tile_sel);
     auto row_at = [&](size_t r) -> uint64_t { return tile_sel ? (*tile_sel)[r] : r; };
-    // A row's place in the batch, as a selection gives it to the caller.
+    // The place in the batch of a row of the tile, as a selection gives it to the caller.
     auto batch_row = [&](size_t r) -> uint32_t {
-      return tile_sel ? (*tile_sel)[r] : static_cast<uint32_t>(tile_start + r);
+      return selection ? (*selection)[tile_start + r] : static_cast<uint32_t>(tile_start + r);
     };
 
     std::byte* rows_base = w.tile_rows.data();
-    std::memset(rows_base, 0, n * stride);
+    // From here on, `n` staged rows of the tile, each for the row `row_at` or for the run that starts there.
+    const size_t runs = layout_.foldable && w.run_gauge.Look()
+        ? FoldRuns(w, scratch, input, eval_begin, eval_count, tile_sel, tile_n) : 0;
+    const size_t n = runs ? runs : tile_n;
+    if (runs) tile_sel = Selection(std::span(w.run_rows).first(runs));
+    else std::memset(rows_base, 0, n * stride);
     uint64_t* h64 = w.tile_h64.data();
     std::memset(h64, 0, n * sizeof(uint64_t));
     if (text_count != 0) {
@@ -663,30 +867,23 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
           if (const auto err = FirstError(v, {}, eval_count, tile_sel, false))
             ThrowFailure(scratch, expr, input, eval_begin, eval_count, *err);
         }
-        if (!v.validity && !tile_sel && !is_float && !is_dec &&
-            (v.kind == Vector::Integers || v.kind == Vector::Integers32)) {
-          if (v.kind == Vector::Integers) {
-            const auto* src = v.values + v.offset * sizeof(int64_t);
-            for (size_t r = 0; r < n; ++r) {
-              int64_t val;
-              std::memcpy(&val, src + r * sizeof(int64_t), sizeof(int64_t));
+        if (!is_float && !is_dec && HasLane(expr.type)) {
+          LoadTile(v, tile_sel, n, w.tile_lanes);
+          WithSlotType(slot.bytes, [&](auto lane) {
+            using T = decltype(lane);
+            const auto add = [&, lanes = w.tile_lanes.data(), offset = slot.offset](size_t r) {
+              const T val = static_cast<T>(lanes[r]);
               std::byte* dst = rows_base + r * stride;
               SetValidBit(dst, c);
-              std::memcpy(dst + slot.offset, &val, sizeof(int64_t));
+              std::memcpy(dst + offset, &val, sizeof(T));
               h64[r] = RadixStepHash(h64[r], RadixNumericLaneHash(val, true));
+            };
+            if (!v.validity) for (size_t r = 0; r < n; ++r) add(r);
+            else for (size_t r = 0; r < n; ++r) {
+              if (IsValid(v, row_at(r))) add(r);
+              else h64[r] = RadixStepHash(h64[r], 0x9e3779b97f4a7c15ULL);
             }
-          } else {
-            const auto* src = v.values + v.offset * sizeof(int32_t);
-            for (size_t r = 0; r < n; ++r) {
-              int32_t v32;
-              std::memcpy(&v32, src + r * sizeof(int32_t), sizeof(int32_t));
-              const int64_t val = v32;
-              std::byte* dst = rows_base + r * stride;
-              SetValidBit(dst, c);
-              std::memcpy(dst + slot.offset, &val, sizeof(int64_t));
-              h64[r] = RadixStepHash(h64[r], RadixNumericLaneHash(val, true));
-            }
-          }
+          });
         } else {
           for (size_t r = 0; r < n; ++r) {
             const uint64_t ri = row_at(r);
@@ -717,7 +914,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     }
 
     // 2. Evaluate aggregate inputs into tile_rows (and tile_strs for string aggregates).
-    for (size_t a = 0; a < A; ++a) {
+    for (size_t a = 0; a < A && !runs; ++a) {
       const auto& expr = *plan_.values[a];
       const auto& slot = layout_.aggs[a];
       if (slot.kind == RadixGroupLayout::AggKind::CountRows) continue;
@@ -767,13 +964,16 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         const RankedNumbers numbers(expr, v);
         const size_t width = slot.input_wide128 ? sizeof(Int128) : sizeof(int64_t);
         for (size_t r = 0; r < n; ++r) {
-          RankedNumber next;
-          if (!numbers.Read(row_at(r), next)) continue;
+          const uint64_t row = row_at(r);
+          RankedNumbers::Key key;
+          if (!numbers.Read(row, key)) continue;
+          Int128 value;
+          const bool valid = numbers.Value(row, value);
           std::byte* dst = rows_base + r * stride;
           SetValidBit(dst, bit_idx);
-          const auto rank = next.rank | (next.valid ? kKeptValid : 0);
+          const auto rank = numbers.Rank(row, key) | (valid ? kKeptValid : 0);
           std::memcpy(dst + slot.offset, &rank, sizeof(rank));
-          std::memcpy(dst + slot.offset + sizeof(rank), &next.value, width);  // The low bytes come first.
+          std::memcpy(dst + slot.offset + sizeof(rank), &value, width);  // The low bytes come first.
         }
         continue;
       }
@@ -812,14 +1012,27 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
             std::memcpy(dst + slot.offset, &val, sizeof(Int128));
           }
         }
-      } else if (!v.validity && !tile_sel && (v.kind == Vector::Integers || v.kind == Vector::Decimal64)) {
+      } else if (HasLane(expr.left->type)) {
+        LoadTile(v, tile_sel, n, w.tile_lanes);
+        WithSlotType(slot.bytes, [&](auto lane) {
+          using T = decltype(lane);
+          const auto add = [&, lanes = w.tile_lanes.data(), offset = slot.offset](size_t r) {
+            const T val = static_cast<T>(lanes[r]);
+            std::byte* dst = rows_base + r * stride;
+            SetValidBit(dst, bit_idx);
+            std::memcpy(dst + offset, &val, sizeof(T));
+          };
+          if (!v.validity) for (size_t r = 0; r < n; ++r) add(r);
+          else for (size_t r = 0; r < n; ++r) if (IsValid(v, row_at(r))) add(r);
+        });
+      } else if (!v.validity && !tile_sel && v.kind == Vector::Decimal64) {
         const auto* src = v.values + v.offset * sizeof(int64_t);
         for (size_t r = 0; r < n; ++r) {
           std::byte* dst = rows_base + r * stride;
           SetValidBit(dst, bit_idx);
           std::memcpy(dst + slot.offset, src + r * sizeof(int64_t), sizeof(int64_t));
         }
-      } else if (!v.validity && !tile_sel && (v.kind == Vector::Integers32 || v.kind == Vector::Decimal32)) {
+      } else if (!v.validity && !tile_sel && v.kind == Vector::Decimal32) {
         const auto* src = v.values + v.offset * sizeof(int32_t);
         for (size_t r = 0; r < n; ++r) {
           int32_t v32;
@@ -846,8 +1059,11 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     // looks for its key among the rows there. If it finds none, `entry` is
     // where to note its own place.
     auto tag = [&](size_t r) { return static_cast<uint32_t>(h64[r] >> 32) & 0xffff0000u; };
+    const bool look = layout_.mergeable && !w.tiles_without_look;
+    size_t joined = 0;
+    if (w.tiles_without_look) --w.tiles_without_look;
     auto merged = [&](size_t p, size_t r, uint32_t*& entry) {
-      if (!layout_.mergeable) return false;
+      if (!look) return false;
       const auto* src = rows_base + r * stride;
       entry = &w.recent[((h64[r] >> 20) ^ (static_cast<size_t>(src[4]) * 0x9e5)) & (kRecentSlots - 1)];
       auto& st = w.staging[p];
@@ -858,11 +1074,15 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     for (size_t r = 0; r < n; ++r) {
       const size_t p = parts_out[r];
       if (w.own_part[p]) {
-        w.own_rows.push_back(batch_row(r));
+        for (size_t i = runs ? w.run_starts[r] : r, end = runs ? w.run_starts[r + 1] : r + 1; i < end; ++i)
+          w.own_rows.push_back(batch_row(i));
         continue;
       }
       uint32_t* entry = nullptr;
-      if (merged(p, r, entry)) continue;
+      if (merged(p, r, entry)) {
+        ++joined;
+        continue;
+      }
       auto& st = w.staging[p];
       const auto* texts = tile_strs.data() + r * text_count;
       if (text_count) {
@@ -892,6 +1112,10 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       ++st.count;
       if (st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
       else if (entry) *entry = tag(r) | st.count;
+    }
+    if (look && !layout_.extreme_texts.empty()) {
+      w.look_backoff = joined >= n / 4 ? 0 : std::clamp<uint32_t>(2 * w.look_backoff, 1, 64);
+      w.tiles_without_look = w.look_backoff;
     }
   }
   return w.own_rows;
@@ -928,6 +1152,9 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   std::pmr::vector<uint8_t>(table_resource_).swap(w.tile_part);
   std::pmr::vector<TileStr>(table_resource_).swap(w.tile_strs);
   std::pmr::string(table_resource_).swap(w.tile_text_copy);
+  std::pmr::vector<uint8_t>(table_resource_).swap(w.tile_changed);
+  std::pmr::vector<uint32_t>(table_resource_).swap(w.run_starts);
+  std::pmr::vector<uint32_t>(table_resource_).swap(w.run_rows);
   std::pmr::vector<uint32_t>(table_resource_).swap(w.own_rows);
   std::pmr::vector<uint8_t>(table_resource_).swap(w.own_part);
 }
@@ -1032,51 +1259,54 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
       gids[r] = hash == empty_hash ? 0 : state.strings.PrefetchCandidate(hash);
     }
   }
-  int64_t empty_id = -1;
-  for (size_t r = 0; r < n; ++r) {
-    const std::byte* src = rows + r * stride;
-    constexpr size_t kByteLookahead = 12;
-    if (text_key != SIZE_MAX && r + kByteLookahead < n) {
-      if (const auto candidate = gids[r + kByteLookahead])
-        __builtin_prefetch(state.strings.Get(candidate - 1).data(), 0, 1);
-    }
-    std::memcpy(&hbuf[r], src, sizeof(uint32_t));
-    for (size_t c = 0; c < K; ++c) {
-      const bool present = GetValidBit(src, c);
-      vbuf[r * K + c] = present;
-      if (!present) {
-        kbuf[r * K + c] = 0;
-        continue;
+  for (size_t r = 0; r < n; ++r) std::memcpy(&hbuf[r], rows + r * stride, sizeof(uint32_t));
+  // One key at a time, so that a loop does not ask for its kind and width again for each row.
+  for (size_t c = 0; c < K; ++c) {
+    const auto& ks = layout_.keys[c];
+    const auto each = [&, offset = ks.offset](auto read) {
+      for (size_t r = 0; r < n; ++r) {
+        const std::byte* src = rows + r * stride;
+        const bool present = GetValidBit(src, c);
+        vbuf[r * K + c] = present;
+        kbuf[r * K + c] = present ? read(r, src + offset) : 0;
       }
-      const auto& ks = layout_.keys[c];
-      if (ks.kind == RadixGroupLayout::KeyKind::Fixed64) {
-        std::memcpy(&kbuf[r * K + c], src + ks.offset, sizeof(int64_t));
-      } else if (c == text_key) {
+    };
+    if (ks.kind == RadixGroupLayout::KeyKind::Fixed64) {
+      WithSlotType(ks.bytes, [&](auto lane) {
+        each([](size_t, const std::byte* from) { return static_cast<int64_t>(LoadSlot<decltype(lane)>(from)); });
+      });
+    } else if (c == text_key) {
+      int64_t empty_id = -1;
+      each([&](size_t r, const std::byte*) -> int64_t {
+        constexpr size_t kByteLookahead = 12;
+        if (r + kByteLookahead < n) {
+          if (const auto candidate = gids[r + kByteLookahead])
+            __builtin_prefetch(state.strings.Get(candidate - 1).data(), 0, 1);
+        }
         const auto [off, end] = HashedTextRange(chunk, r);
         const std::string_view sv(chunk.text.data() + off, end - off);
-        // The offsets alone identify an empty string. NULL was handled
-        // above, and every present empty key in this chunk has the same ID.
-        if (sv.empty()) {
-          if (empty_id < 0) empty_id = state.strings.Intern(sv, text_hash(r));
-          kbuf[r * K + c] = empty_id;
-        } else {
-          kbuf[r * K + c] = state.strings.Intern(sv, text_hash(r));
-        }
-      } else if (ks.kind == RadixGroupLayout::KeyKind::Text) {
+        if (!sv.empty()) return state.strings.Intern(sv, text_hash(r));
+        // The offsets alone identify an empty string, and every one in this chunk has the same ID.
+        if (empty_id < 0) empty_id = state.strings.Intern(sv, text_hash(r));
+        return empty_id;
+      });
+    } else if (ks.kind == RadixGroupLayout::KeyKind::Text) {
+      each([&](size_t, const std::byte* from) -> int64_t {
         RadixGroupLayout::StrRef ref;
-        std::memcpy(&ref, src + ks.offset, sizeof(ref));
-        const std::string_view sv(chunk.text.data() + ref.offset, ref.length);
+        std::memcpy(&ref, from, sizeof(ref));
         // Each partition already has its own string pool. A second cache
         // can cost 4 MiB per partition even when most keys are new.
-        kbuf[r * K + c] = state.strings.Intern(sv);
-      } else {
-        const std::string_view bytes(reinterpret_cast<const char*>(src + ks.offset), sizeof(Int128));
+        return state.strings.Intern({chunk.text.data() + ref.offset, ref.length});
+      });
+    } else {
+      each([&](size_t, const std::byte* from) -> int64_t {
+        const std::string_view bytes(reinterpret_cast<const char*>(from), sizeof(Int128));
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        kbuf[r * K + c] = state.InternKey(bytes);
+        return state.InternKey(bytes);
 #else
-        kbuf[r * K + c] = state.strings.Intern(bytes);
+        return state.strings.Intern(bytes);
 #endif
-      }
+      });
     }
   }
 
@@ -1091,8 +1321,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
   }
 
   // How many input rows a staged row stands for.
-  auto repeats = [&](size_t r) -> uint64_t {
-    return layout_.mergeable ? 1 + static_cast<uint64_t>(rows[r * stride + kRepeatOffset]) : 1;
+  const bool merged = layout_.mergeable || layout_.foldable;
+  auto repeats = [=](size_t r) -> uint64_t {
+    return merged ? 1 + static_cast<uint64_t>(rows[r * stride + kRepeatOffset]) : 1;
   };
   auto* accs = state.accumulators().data();
   for (size_t a = 0; a < A; ++a) {
@@ -1109,25 +1340,27 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         }
         break;
       case RadixGroupLayout::AggKind::SumInt:
-        for (size_t r = 0; r < n; ++r) {
-          const std::byte* src = rows + r * stride;
-          if (!GetValidBit(src, bit_idx)) continue;
-          int64_t val;
-          std::memcpy(&val, src + as.offset, sizeof(int64_t));
-          auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
-          target.count += repeats(r);
-          target.sum += static_cast<uint64_t>(val);
-        }
+        WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
+          for (size_t r = 0; r < n; ++r) {
+            const std::byte* src = rows + r * stride;
+            if (!GetValidBit(src, bit_idx)) continue;
+            const int64_t val = LoadSlot<decltype(lane)>(src + offset);
+            auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
+            target.count += repeats(r);
+            target.sum += static_cast<uint64_t>(val);
+          }
+        });
         break;
       case RadixGroupLayout::AggKind::AvgInt:
-        for (size_t r = 0; r < n; ++r) {
-          const std::byte* src = rows + r * stride;
-          if (!GetValidBit(src, bit_idx)) continue;
-          int64_t val;
-          std::memcpy(&val, src + as.offset, sizeof(int64_t));
-          auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
-          AddNarrowAverage(target, state.aggregate_storage, expr.left->type, val, repeats(r));
-        }
+        WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
+          for (size_t r = 0; r < n; ++r) {
+            const std::byte* src = rows + r * stride;
+            if (!GetValidBit(src, bit_idx)) continue;
+            const int64_t val = LoadSlot<decltype(lane)>(src + offset);
+            auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
+            AddNarrowAverage(target, state.aggregate_storage, expr.left->type, val, repeats(r));
+          }
+        });
         break;
       case RadixGroupLayout::AggKind::SumDecimal64:
       case RadixGroupLayout::AggKind::AvgDecimal64: {
@@ -1135,8 +1368,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         for (size_t r = 0; r < n; ++r) {
           const std::byte* src = rows + r * stride;
           if (!GetValidBit(src, bit_idx)) continue;
-          int64_t val;
-          std::memcpy(&val, src + as.offset, sizeof(int64_t));
+          const int64_t val = LoadSlot<int64_t>(src + as.offset);
           const uint32_t gid = gids[r];
           auto& target = accs[static_cast<size_t>(gid) * A + a];
           const auto added = repeats(r);
@@ -1169,8 +1401,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         for (size_t r = 0; r < n; ++r) {
           const std::byte* src = rows + r * stride;
           if (!GetValidBit(src, bit_idx)) continue;
-          int64_t val;
-          std::memcpy(&val, src + as.offset, sizeof(int64_t));
+          const int64_t val = FetchLane(src + as.offset, as.bytes);
           const uint32_t gid = gids[r];
           const Vector sv{.kind = Vector::Scalar, .scalar = val};
           AccumulateExtended(expr, sv, 0, accs[static_cast<size_t>(gid) * A + a],
@@ -1242,7 +1473,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
 // tables of all partitions, they grow in smaller steps.
 void RadixGroupState::MakeRoom(size_t p, size_t rows) {
   auto& state = *targets_[p].state;
-  if (block_bytes_ && state.ReservedBytes() * num_partitions_ > FreeBytes()) state.ReserveMore(rows);
+  const auto free = FreeBytes();
+  if (block_bytes_ && state.ReservedBytes() * num_partitions_ > free) state.ReserveMore(rows);
+  if (auto& lookup = partitions_[p].swiss) lookup->share(free, num_partitions_);
 }
 
 size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
@@ -1296,7 +1529,9 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
     MergePartitionPartials(p, batch);
   }
   partials.clear();
+  const bool sample = p == kSampledPartition && deferring_.load(std::memory_order_relaxed);
   for (auto& ch : chunks) {
+    if (sample) sampled_input_rows_.fetch_add(ch.count, std::memory_order_relaxed);
     MakeRoom(p, ch.count);
     IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
     ch.count = 0;
@@ -1383,9 +1618,17 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     }
     EnsurePartitionInitialized(p);
     const size_t added = partial ? size_t(partial->num_rows()) : size_t(chunk->count);
-    // Almost every row that still waits starts a group, so the arrays need not grow step by step.
-    if (deferring_.load(std::memory_order_relaxed)) targets_[p].state->Reserve(targets_[p].state->size() + queued);
-    else MakeRoom(p, added);
+    // Almost every row that still waits starts a group, so the arrays and the lookup need not grow step by step.
+    if (deferring_.load(std::memory_order_relaxed)) {
+      const size_t groups = targets_[p].state->size() + queued;
+      targets_[p].state->Reserve(groups);
+      if (part.swiss) {
+        part.swiss->share(FreeBytes(), std::min(workers_.size(), num_partitions_));
+        part.swiss->reserve(groups);
+      }
+    } else {
+      MakeRoom(p, added);
+    }
     queued -= std::min(queued, added);
     part.queued_rows.store(queued, std::memory_order_relaxed);
     if (partial) {

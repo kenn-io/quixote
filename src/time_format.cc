@@ -6,6 +6,7 @@
 #include <charconv>
 
 #include "decimal.h"
+#include "digits.h"
 #include "quixote/error.h"
 #include "temporal.h"
 
@@ -22,13 +23,6 @@ bool IsSpace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 int64_t FloorModulo(int64_t value, int64_t divisor) {
   const int64_t rest = value % divisor;
   return rest < 0 ? rest + divisor : rest;
-}
-
-void AppendNumber(std::pmr::string& out, int64_t value, int width) {
-  char buf[24];
-  const auto end = std::to_chars(buf, std::end(buf), value).ptr;
-  for (auto digits = end - buf; digits < width; ++digits) out.push_back('0');
-  out.append(buf, end);
 }
 
 // Reads one to `most` digits.
@@ -65,7 +59,12 @@ TimeFormat::TimeFormat(std::string_view format) {
     if (pieces_.empty() || pieces_.back().specifier) pieces_.push_back({});
     pieces_.back().literal.push_back(c);
   };
+  // %c, %x, %X and %T each expand to several pieces, and a format may be tens of
+  // kilobytes, so a format of those specifiers could build hundreds of thousands
+  // of pieces that nothing charges. No real format needs this many.
+  constexpr size_t kMaxPieces = 4096;
   for (size_t i = 0; i < format.size(); ++i) {
+    if (pieces_.size() > kMaxPieces) throw EngineError(ErrorCode::Invalid, "time format is too long");
     if (format[i] != '%') { literal(format[i]); continue; }
     if (++i == format.size()) throw EngineError(ErrorCode::Invalid, "time format ends with %");
     const bool padded = format[i] != '-';
@@ -83,6 +82,9 @@ TimeFormat::TimeFormat(std::string_view format) {
       throw EngineError(ErrorCode::Invalid, std::string("unknown time format specifier: %") + (padded ? "" : "-") + c);
     pieces_.push_back({c == 'h' ? 'b' : c, padded, {}});
   }
+  // The longest field is a year before the common era with 12 digits.
+  most_bytes_ = kDigitSlack;
+  for (const auto& piece : pieces_) most_bytes_ += piece.specifier ? 13 : piece.literal.size();
 }
 
 std::shared_ptr<const TimeFormat> TimeFormat::ForFormatting(std::string_view format) {
@@ -103,55 +105,56 @@ Type TimeFormat::parsed_type() const {
   return Type::Timestamp(has('n') ? TimeUnit::Nano : TimeUnit::Micro, has('z') ? "UTC" : "");
 }
 
-void TimeFormat::Format(int64_t value, const Type& type, std::pmr::string& out) const {
-  const bool date = type == Type::Date32;  // a number of days
-  const int64_t per_second = type.is_date() ? 1000 : TicksPerSecond(type.unit());
-  const int64_t per_day = date ? 1 : per_second * 86400;
-  const int64_t days = FloorQuotient(value, per_day);
-  const int64_t ticks = FloorModulo(value, per_day);
-  const int64_t second = date ? 0 : ticks / per_second;
-  const int64_t nanos = date ? 0 : ticks % per_second * (kNanosPerSecond / per_second);
+char* TimeFormat::Format(const Moment& moment, bool with_zone, char* at) const {
+  const auto& [days, year, month, day, second, nanos] = moment;
   const int64_t hour = second / 3600;
-  const auto [year, month, day] = GregorianDate(days);
   const int64_t weekday = FloorModulo(days + 4, 7);  // Sunday is 0
-  const int64_t yearday = days - DaysFromCivil(year, 1, 1);
+  const auto yearday = [&] { return days - DaysFromCivil(year, 1, 1); };
   // The Thursday of a week is in the year that ISO 8601 counts the week in.
-  const int64_t thursday = days - FloorModulo(days + 3, 7) + 3;
+  const auto thursday = [&] { return days - FloorModulo(days + 3, 7) + 3; };
+  const auto text = [&](std::string_view from) { at = std::copy(from.begin(), from.end(), at); };
+  const auto digits = [&](int64_t n, int count) {
+    PutDigits(at, static_cast<uint64_t>(n), count);
+    at += count;
+  };
+  const auto number = [&](int64_t n) { at = PutNumber(at, static_cast<uint64_t>(n)); };
+  const auto whole_year = [&](int64_t n) {
+    if (n < 0) *at++ = '-';
+    if (n >= 0 && n < 10'000) digits(n, 4);
+    else number(n < 0 ? -n : n);
+  };
   for (const auto& [specifier, padded, literal] : pieces_) {
-    const auto two = [&](int64_t n) { AppendNumber(out, n, padded ? 2 : 0); };
+    const auto two = [&](int64_t n) { padded ? digits(n, 2) : number(n); };
     switch (specifier) {
-      case 0: out += literal; break;
-      case 'a': out += kDays[weekday].substr(0, 3); break;
-      case 'A': out += kDays[weekday]; break;
-      case 'w': AppendNumber(out, weekday, 0); break;
-      case 'u': AppendNumber(out, weekday ? weekday : 7, 0); break;
+      case 0: text(literal); break;
+      case 'a': text(kDays[weekday].substr(0, 3)); break;
+      case 'A': text(kDays[weekday]); break;
+      case 'w': number(weekday); break;
+      case 'u': number(weekday ? weekday : 7); break;
       case 'd': two(day); break;
-      case 'b': out += kMonths[month - 1].substr(0, 3); break;
-      case 'B': out += kMonths[month - 1]; break;
+      case 'b': text(kMonths[month - 1].substr(0, 3)); break;
+      case 'B': text(kMonths[month - 1]); break;
       case 'm': two(month); break;
       case 'y': two(year < 0 ? -(year % 100) : year % 100); break;
-      case 'Y': AppendNumber(out, year, year < 0 ? 0 : 4); break;
+      case 'Y': whole_year(year); break;
       case 'H': two(hour); break;
       case 'I': two(hour % 12 ? hour % 12 : 12); break;
-      case 'p': out += hour < 12 ? "AM" : "PM"; break;
+      case 'p': text(hour < 12 ? "AM" : "PM"); break;
       case 'M': two(second / 60 % 60); break;
       case 'S': two(second % 60); break;
-      case 'f': AppendNumber(out, nanos / 1000, 6); break;
-      case 'n': AppendNumber(out, nanos, 9); break;
-      case 'g': AppendNumber(out, nanos / 1'000'000, 3); break;
-      case 'j': AppendNumber(out, yearday + 1, padded ? 3 : 0); break;
-      case 'U': two((yearday + 7 - weekday) / 7); break;
-      case 'W': two((yearday + 7 - (weekday + 6) % 7) / 7); break;
-      case 'V': two((thursday - DaysFromCivil(GregorianDate(thursday).year, 1, 1)) / 7 + 1); break;
-      case 'G': {
-        const int64_t iso_year = GregorianDate(thursday).year;
-        AppendNumber(out, iso_year, iso_year < 0 ? 0 : 4);
-        break;
-      }
-      case 'z': out += "+00"; break;
-      case 'Z': if (!type.timezone().empty()) out += "UTC"; break;
+      case 'f': digits(nanos / 1000, 6); break;
+      case 'n': digits(nanos, 9); break;
+      case 'g': digits(nanos / 1'000'000, 3); break;
+      case 'j': padded ? digits(yearday() + 1, 3) : number(yearday() + 1); break;
+      case 'U': two((yearday() + 7 - weekday) / 7); break;
+      case 'W': two((yearday() + 7 - (weekday + 6) % 7) / 7); break;
+      case 'V': two((thursday() - DaysFromCivil(GregorianDate(thursday()).year, 1, 1)) / 7 + 1); break;
+      case 'G': whole_year(GregorianDate(thursday()).year); break;
+      case 'z': text("+00"); break;
+      case 'Z': if (with_zone) text("UTC"); break;
     }
   }
+  return at;
 }
 
 bool TimeFormat::Parse(std::string_view text, int64_t& out) const {

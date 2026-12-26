@@ -8,6 +8,7 @@
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "scan.h"
 #include "test_platform.h"
@@ -205,6 +206,57 @@ void GatheredBatchesArriveOnce(bool tight) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// As many rows in a batch as the reader asks for, up to a page.
+struct AskedRowsScan : ScanPlan {
+  static constexpr uint64_t kRows = 50'000, kPage = 1000;
+  Schema fields{{{"x", Type::Int64, false, {}}}, {}};
+  mutable std::atomic<uint64_t> taken{0}, batches{0};
+  const Schema& schema() const override { return fields; }
+  struct State : ScanState {
+    const AskedRowsScan& plan;
+    std::shared_ptr<QueryBudget> budget;
+    std::vector<std::optional<Batch>> filters, output;
+    State(const AskedRowsScan& plan, std::shared_ptr<QueryBudget> budget, std::size_t contexts)
+        : plan(plan), budget(std::move(budget)), filters(contexts), output(contexts) {}
+    std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override { return {}; }
+    ScanOutput Hydrate(std::size_t context, uint32_t, std::span<const uint32_t> selection) override {
+      output[context] = Compact(budget, *filters[context], selection);
+      return {Columns(*output[context]), true};
+    }
+    ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows, ScanWork&) override {
+      const auto begin = plan.taken.fetch_add(std::min(max_rows, kPage));
+      if (begin >= kRows) return {ScanStatus::Finished, {}, 0};
+      const auto rows = std::min({max_rows, kPage, kRows - begin});
+      ++plan.batches;
+      auto data = MutableBuffer::Allocate(budget, rows * sizeof(int64_t));
+      for (uint64_t r = 0; r < rows; ++r) {
+        const int64_t value = begin + r;
+        std::memcpy(data.data() + r * sizeof(value), &value, sizeof(value));
+      }
+      Column column{std::move(data).Freeze(), {}, 0};
+      filters[context] = MakeBatch(budget, plan.fields, rows, {&column, 1});
+      return {ScanStatus::Ready, Columns(*filters[context]), rows, begin};
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
+      const ScanProjection&, std::size_t contexts, std::span<const ScanKeyFilter>) const override {
+    return std::make_unique<State>(*this, std::move(budget), contexts);
+  }
+};
+
+// The guess for a long text makes the first batches small. Rows that a filter rejects have no text, so the next
+// batches have to grow, also for a stage that takes them in any order.
+void BatchesGrowWhileNoRowIsLeft() {
+  auto runtime = MakeTestRuntime({2, 1, 256 << 20});
+  Session session(runtime, 128 << 20);
+  auto source = std::make_shared<AskedRowsScan>();
+  const auto result = QueryAccess::Make(session, std::make_shared<Input>(source)).Filter(Col("x").Less(Lit(int64_t{0})))
+      .Select({Col("x").Cast(Type::Utf8).Repeat(Lit(int64_t{1'000'000})).Alias("text"), Col("x")})
+      .Sort({{"text"}, {"x"}}).Collect();
+  CHECK(result.num_rows() == 0 && source->taken >= AskedRowsScan::kRows);
+  CHECK(source->batches < 10 * AskedRowsScan::kRows / AskedRowsScan::kPage);
+}
+
 Executor* observed_cpu = nullptr;
 std::unique_ptr<Executor> ObserveCpu(std::size_t count) {
   auto executor = MakeTestExecutor(count);
@@ -271,6 +323,7 @@ void CutoffSnapshotsStayPaired() {
 }
 
 void SmallPages() {
+  const GiveWayAtOnce at_once;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session session(runtime, 4 << 20);
   auto source = std::make_shared<SmallPageScan>();
@@ -724,6 +777,7 @@ int main() {
   GroupedBackpressureQuiesces();
   GatheredBatchesArriveOnce(false);
   GatheredBatchesArriveOnce(true);
+  BatchesGrowWhileNoRowIsLeft();
   CutoffSnapshotsStayPaired();
   SmallPages();
   auto runtime = MakeTestRuntime({1, 2, 4 << 20});

@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:35:57Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
 ---
 
 # SQL
@@ -31,7 +31,8 @@ creating a separate runtime. Pass `primary_key=[...]` to
 [declare the table's key](#declare-a-primary-key).
 
 To use a source for one statement only, pass `tables={"name": source}` to
-`sql()` or `execute()`.
+`sql()` or `execute()`. From an Arrow table or stream, the statement then takes
+only the columns that it needs.
 
 ## Query Polars and Arrow variables directly
 
@@ -125,22 +126,29 @@ each statement takes effect when it finishes; a later failure does not undo it.
   `INSERT INTO name [(columns)] VALUES (...), ... | query`
 - `UPDATE name SET column = value, ... [WHERE condition]` and
   `DELETE FROM name [WHERE condition]`
+- `MERGE INTO name USING source ON condition WHEN ... THEN ...`
+  (see [Change and add rows with MERGE](#change-and-add-rows-with-merge))
 - `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
 
-`INSERT` and `UPDATE` convert each value to its column's type as `CAST` would,
+`INSERT`, `UPDATE` and `MERGE` convert each value to its column's type as `CAST` would,
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
 reports how many rows it added, changed or removed.
 
+`EXPLAIN` shows a part of the plan at each place that reads it. A join or set
+operation that would appear more than eight times gets a number, as in
+`inner join #1`, and shows its inputs only the first time.
+
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
-`UPDATE` expressions cannot use aggregate or window functions directly; use a
-scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
-another statement modified it meanwhile.
+`UPDATE` expressions cannot use aggregate or window functions or `unnest`
+directly; use a scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new
+version of the table, which shares what does not change with the old one. They
+fail if another statement modified the table meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
@@ -151,6 +159,26 @@ one digit. `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_US`, `TIMESTAMP_NS` and
 while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
+
+Write a list as `[1, 2]` or `ARRAY[1, 2]` and a struct as `{'name': 'a', 'size': 1}`, with
+any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the same.
+
+- The elements of a list get one common type, as the arms of a `CASE` do. Structs in a
+  list can have different fields, and a missing one is null.
+- `[]` and a `NULL` in a list or struct take the type of what they meet: another
+  value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
+  subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
+  Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
+  no element, `l[i]` is NULL and a slice is empty.
+- `x IN l` is true if the list has the value, as `list_contains(l, x)` and `array_has(l, x)`
+  are, and `list_position(l, x)` says where: from 1, or NULL if it is not there.
+- `x = ANY(l)` and `x < ALL(l)` compare with the elements as with the rows of a subquery, so
+  the result is NULL if a NULL among them could change it. Without elements `ANY` is false and
+  `ALL` is true.
+- `len(l)` and `cardinality(l)` count the elements.
+- Two structs that you compare need the same fields. DuckDB gives null to a field that
+  only one of them has.
 
 `INTEGER[]` is a list, `STRUCT(name VARCHAR, size INTEGER)` a struct and
 `MAP(VARCHAR, INTEGER)` a map. They can contain each other, name the type of a
@@ -165,9 +193,65 @@ column in `CREATE TABLE`, and work in casts:
 - There is no cast between nested types and text, and no array of a fixed size.
   `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
 
+`unnest(list)` gives a row for each element of a list, and the rest of the row repeats:
+
+```sql
+SELECT id, unnest(tags) AS tag FROM posts;
+SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag;
+SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
+```
+
+- A row whose list is empty or NULL gives no rows. In `FROM`,
+  `LEFT JOIN unnest(tags) AS u(tag) ON true` keeps it.
+- Several calls in one `SELECT` list go side by side, and the shorter lists end with
+  NULL. In `FROM` every element meets every other one.
+- In a `SELECT` list it runs after window functions, and before `DISTINCT`, `ORDER BY`
+  and `LIMIT`. As a key of `GROUP BY` it runs before the groups.
+- It cannot stand in `WHERE`, in an aggregate, in a window function or before `IN` and
+  `ANY` with a subquery. Call it in a subquery in `FROM` and use the column there.
+- Not supported yet: `unnest` of a struct or of an outer query's list, more than one
+  level at a time, and `LEFT JOIN unnest(...)` with another condition than `true`.
+
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
 `sql()` accepts only read-only statements; use `execute()` for the others.
+
+## Change and add rows with MERGE
+
+`MERGE` compares a table with a source of new rows and changes, removes and adds
+rows in one step. Readers see all of it or nothing. Run `examples/sql_merge.py`:
+
+```python
+--8<-- "examples/sql_merge.py"
+```
+
+The source can be anything that `FROM` takes, such as a table, a Parquet file, a
+subquery in parentheses or a join. It is read once. Each kind of row has its own
+clauses:
+
+| Clause | Its rows | What it can do | Columns it can use |
+|---|---|---|---|
+| `WHEN MATCHED` | a row of the table with a row of the source | `UPDATE SET column = value, ...`, `DELETE` | both |
+| `WHEN NOT MATCHED [BY TARGET]` | rows of the source without a match | `INSERT [(columns)] VALUES (...)` | the source's |
+| `WHEN NOT MATCHED BY SOURCE` | rows of the table without a match | `UPDATE SET ...`, `DELETE` | the table's |
+
+- After `AND`, a clause can have a condition. The first clause that fits takes the
+  row, and `DO NOTHING` leaves it as it is.
+- If two rows of the source would change the same row of the table, the statement
+  fails and changes nothing, as in PostgreSQL. DuckDB changes the row once.
+- A NULL key matches nothing under `=`, so `WHEN NOT MATCHED` takes its row. Use
+  `ON t.id IS NOT DISTINCT FROM s.id` if NULL should match NULL.
+- Conditions and values are only computed for the rows that reach their clause, so
+  a failed cast in another row does not matter. Subqueries are an exception: one in a
+  condition is computed for all rows, and one that uses no column of the row always
+  runs, as in `UPDATE`.
+- All expressions see the table as it was before the statement, also if the source
+  reads the same table.
+
+Rows that stay keep their order, and new rows come after them. A `MERGE` that only
+inserts does not copy the table. One that changes a few rows copies only the parts of
+the table around them. `RETURNING`, `UPDATE SET *` and `INSERT *` are not
+supported yet, nor is a subquery in `ON` together with a `NOT MATCHED` clause.
 
 ## Declare a primary key
 
@@ -212,7 +296,7 @@ rows and does not read `orders` a second time. The subquery must read the
 same table as the outer query, matched on the join's columns alone with no
 filter of its own, and the outer query must not filter that table either.
 
-Any `INSERT`, `UPDATE` or `DELETE` on the table removes the key, and so does
+Any `INSERT`, `UPDATE`, `DELETE` or `MERGE` on the table removes the key, and so does
 registering the name again, because the new rows were not checked either.
 Declare it again after you load data. `DESCRIBE name` marks the key's columns
 with `PRI` in its `key` column. A view cannot have a key.
@@ -229,6 +313,8 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - `SELECT * EXCLUDE (a, b)` leaves columns out, and `SELECT * REPLACE (upper(name)
   AS name)` changes one in place. Both work after `t.*` too, and `EXCLUDE` comes
   first. `EXCLUDE (t.id)` removes the column of one table only.
+- `s.*` gives each field of the struct column `s` as a column, with `EXCLUDE` and
+  `REPLACE` as after a table. If a table is called `s` too, it means the table.
 - `FROM t` selects every column, and `FROM t SELECT a WHERE b > 1` puts the
   tables first. `TABLE t` is the PostgreSQL spelling of `FROM t`.
 - `UNION BY NAME` and `UNION ALL BY NAME` match columns by name. A column that
@@ -274,6 +360,8 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
   looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
   `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- A whole number that needs more than 64 bits is an exact `DECIMAL` with up to 38
+  digits. Beside a `UBIGINT` column it is a `UBIGINT` if it fits.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
   `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
@@ -302,7 +390,10 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   `date - n` return the date `n` days away, for any integer `n`.
 - Comparing or unifying a `DATE` with a `TIMESTAMP` promotes `DATE32` to
   midnight UTC in that timestamp's unit and timezone (`DATE64` keeps its
-  milliseconds at millisecond precision or finer). Casting a `TIMESTAMP` to
+  milliseconds at millisecond precision or finer). A `TIMESTAMP` column can be
+  compared with a constant that its unit does not reach: every `TIMESTAMP_NS`
+  is before `DATE '9999-12-31'`. Two columns are compared in the finer unit,
+  and a value that does not fit it is an error. Casting a `TIMESTAMP` to
   `DATE` or `TIME` always floors to the target unit (including nanosecond values
   within 500 ns of a boundary, where DuckDB rounds through microsecond
   timestamps). Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
@@ -317,12 +408,15 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   or alias of that name when one is in scope, matching DuckDB.
 - `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
   (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
-  `quarter`, and `epoch` work on dates and timestamps (`epoch` also works on
-  `TIME`). `date_trunc` supports `'week'` (Monday) and `'quarter'` in addition
-  to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, and `'second'`; SQL
-  `extract`, `date_part`, and `date_trunc` accept plural unit names, and
-  `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
+  `quarter`, and `epoch` work on dates and timestamps. `hour`, `minute`, `second`
+  and `epoch` also work on `TIME`. `date_trunc` supports `'week'` (Monday) and
+  `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
+  and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
+  names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
+- `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
+  and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
+  `millisecond` is 12345.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
   `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
@@ -363,10 +457,13 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
   Negative positions count from the end and either end can be left out: `s[-3:]`.
-  Lists and `BLOB` values cannot be sliced.
+  A `BLOB` cannot be sliced.
 - `substr(s, start, length)` counts from the end when `start` is negative, as in
   DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
   character instead. A negative length returns the characters before `start`.
+- `string_split(s, ',')` is the list of the parts between the separators, and with
+  `''` of the characters. `str_split`, `split` and `string_to_array` do the same.
+  `split_part(s, ',', 2)` is faster if you need one part.
 - `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
   given characters.
 - `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return
@@ -480,11 +577,15 @@ specification under `QUALIFY`.
   value itself.
 - `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
   from the row with the greatest or least `y`, ignoring rows where either is
-  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
-  without the `ORDER BY` it takes any.
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them in that
+  order.
 - `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
+- Where rows still tie, `last` takes the one that stands last in a table or in its
+  files, and the others the one that stands first. The rows of `unnest` stand in the
+  order of the elements. After a join, a grouping, a union, a window or a sort they
+  take any.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
@@ -533,12 +634,19 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   join. Without an equality between the two queries that join tests every pair of
   rows.
 
+- A subquery in its `FROM`, and each part of a `UNION`, `INTERSECT` or `EXCEPT`, can
+  read the outer query too:
+  `(SELECT sum(n) FROM (SELECT o.amount AS n FROM orders o WHERE o.cust = c.id UNION ALL SELECT 1) q)`.
+  It does not see the tables beside it in the same `FROM`. DuckDB takes a name from
+  there first if it is in both places.
+
 Not supported yet, each with an error that names the form: reading the outer query
-from `FROM`, `GROUP BY`, `VALUES`, a set operation, a common table expression or a
-subquery further in. A correlated subquery that is not a plain `EXISTS` on an
+from `GROUP BY`, `VALUES`, a common table expression, the `ON` of a join in `FROM` or
+a subquery further in. A correlated subquery that is not a plain `EXISTS` on an
 equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
 SETS`. An aggregate that reads only outer columns belongs to the outer query, and
-is refused too.
+is refused too. After `GROUP BY`, a subquery reads the keys that are columns. For a
+computed key, group in a subquery in `FROM` first.
 
 ### Joins and common table expressions
 
@@ -635,6 +743,9 @@ The SQL frontend runs seven main optimization passes:
   grouping below key-lookup joins.
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
   even when sort keys are not selected.
+- **Limit before the select list.** Computes `SELECT f(x) FROM t LIMIT 10` for ten
+  rows. A limit also reaches a sort below a select list, as in
+  `SELECT f(x) FROM (SELECT * FROM t ORDER BY y) LIMIT 10`.
 - **Early choice of groups.** For `GROUP BY ... LIMIT n` without `ORDER BY`,
   picks `n` groups from the first rows and skips the rows of all others.
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
@@ -656,7 +767,7 @@ for the per-query numbers and 1 to 64 core scaling.
   within 1.5x of hand-written plans at SF 100. The largest remaining gaps are
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
-  [Contribute with your agent](contribute.md)).
+  [open problems](contribute.md#open-problems)).
 - **Large constants.** An argument of `range` or `generate_series` and the
   default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million

@@ -3,10 +3,14 @@
 #include "column.h"
 
 namespace quixote::detail::parquet_scan {
+class HiddenRows;
 class NestedReader {
  public:
   NestedReader(std::shared_ptr<QueryBudget>, ZstdDecoder&, const Field&, int64_t rows,
-               std::span<const NestedLeaf>, std::vector<ColumnRange>, int64_t footer, std::string_view file);
+               std::span<const NestedLeaf>, std::vector<ColumnRange>, int64_t footer,
+               std::string_view column, std::string_view file,
+               // Text in these rows is read as empty. `first_row` is the first one of the row group there.
+               const HiddenRows* hidden = nullptr, uint64_t first_row = 0);
   ~NestedReader();
   bool Prepare(PageInput&, size_t& quantum);
   bool computing() const;

@@ -2,6 +2,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "quixote/query.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "kernels_ext.h"
 #include "pipeline.h"
@@ -18,9 +19,11 @@
 #include <filesystem>
 #include <future>
 #include <latch>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -232,6 +235,7 @@ void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_st
   ScopedSortSteps steps({.order = 20});
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session large(runtime, 32 << 20), small(runtime, 1 << 20);
+  const GiveWayAtOnce at_once;
   const Schema schema{{{"x", long_ties ? Type::Utf8 : Type::Int64, false, {}}}, {}};
   std::vector<Cell> values;
   for (int i = 10; i > 0; --i) values.push_back(257 * i);
@@ -1199,8 +1203,9 @@ void WindowRangesFinishOutOfOrder(bool cancel) {
   input->PushBatch(FixtureBatch(schema, {{2, {}, {}}, {3, 1, 2}}, 1, true));
   input->finished = true;
   input->Notify();
+  // A distinct count needs the whole partition, so ranges end where partitions do.
   auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}},
-      {Col("v").Sum().Alias("s"), Rank().Alias("r"), Col("v").Lead().Alias("next")}).upstream;
+      {Col("v").Sum().Alias("s"), Rank().Alias("r"), Col("v").Lead().Alias("next"), Col("v").CountDistinct().Alias("d")}).upstream;
   auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 2);
   std::vector<Batch> batches;
   bool second_ready = false;
@@ -1223,9 +1228,11 @@ void WindowRangesFinishOutOfOrder(bool cancel) {
     }
     const auto later = invoke(state, 1);
     const auto earlier = invoke(state, 0);
-    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    auto batch = output->TakeBatch();
+    const bool published = batch.has_value();
+    if (batch) batches.push_back(std::move(*batch));
     if (output->finished) return InvokeResult::Finished;
-    CHECK(later == InvokeResult::Ready || earlier == InvokeResult::Ready);
+    CHECK(published || later == InvokeResult::Ready || earlier == InvokeResult::Ready);
     return InvokeResult::Ready;
   });
   bool cancelled = false;
@@ -1273,7 +1280,8 @@ void WindowContextGoesOnBeforeEarlierRanges() {
   }
   input->finished = true;
   input->Notify();
-  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Lag().Alias("prev"), RowNumber().Alias("n")}).upstream;
+  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}},
+      {Col("v").Lag().Alias("prev"), RowNumber().Alias("n"), Col("v").CountDistinct().Alias("d")}).upstream;
   auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
   std::vector<Batch> batches;
   bool started = false;
@@ -1295,6 +1303,246 @@ void WindowContextGoesOnBeforeEarlierRanges() {
     CHECK(Values(result, 1) == values);
     CHECK(Values(result, 2) == previous);
     CHECK(Values(result, 3) == numbers);
+  }
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// If the output needs no order, a range leaves as soon as it is done, whatever became of those before it. The output can
+// be full in between. It ends after all ranges, not after the last one.
+void WindowRangesLeaveInAnyOrder(bool partitioned, size_t room) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  constexpr int64_t kRows = 60, kBatch = 5;
+  input->internal_sink = true;
+  input->max_buffered = kRows / kBatch;
+  output->ordered_output = false;
+  output->max_buffered = room;
+  for (int64_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> k, v;
+    for (int64_t i = row; i < row + kBatch; ++i) {
+      k.push_back(i / 4);
+      v.push_back(i);
+    }
+    input->PushBatch(FixtureBatch(schema, {k, v}));
+  }
+  input->finished = true;
+  input->Notify();
+  auto plan = BindWindow(BindInput(schema), partitioned ? std::vector<std::string>{"k"} : std::vector<std::string>{}, {{"v"}},
+                         {Col("v").Lag().Alias("previous")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
+  std::map<int64_t, Cell> previous;
+  const auto take = [&] {
+    while (auto batch = output->TakeBatch()) {
+      const auto table = Table::FromBatches(plan->schema, {*batch});
+      const auto values = Values(table, 1), results = Values(table, 2);
+      for (size_t i = 0; i < values.size(); ++i) CHECK(previous.emplace(*values[i], results[i]).second);
+    }
+  };
+  bool started = false;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    if (!std::exchange(started, true)) {
+      while (input->Count() == kRows / kBatch) CHECK(invoke(state, 0) == InvokeResult::Ready);
+      for (size_t round = 0; round < 200; ++round) {
+        for (size_t context : {1, 2}) invoke(state, context);
+        take();
+      }
+      // Only the rows of the first range are missing. It has no more than one batch and the start of the next one.
+      CHECK(input->Count() == 0 && !output->finished);
+      CHECK(previous.size() >= kRows - 2 * kBatch && previous.size() < kRows && !previous.contains(0));
+    }
+    for (size_t round = 0; round < 200 && !output->finished; ++round) {
+      for (size_t context : {0, 1, 2}) invoke(state, context);
+      take();
+    }
+    CHECK(output->finished);
+    return InvokeResult::Finished;
+  });
+  query->Wait();
+  CHECK(previous.size() == kRows);
+  for (const auto& [row, result] : previous) CHECK(result == (row % (partitioned ? 4 : kRows) ? Cell{row - 1} : Cell{}));
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Eight threads, ranges of five rows, and totals that pass from range to range. The grouping needs no order. So ranges
+// finish far ahead of others that still wait for their totals.
+void RunningTotalsBelowAGrouping() {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({8, 1, 1 << 30});
+  Session session(runtime, 1 << 30);
+  const Schema schema{{{"one", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kRows = 2000;
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows; row += 50) {
+    std::vector<Cell> v;
+    for (int64_t i = row; i < row + 50; ++i) v.push_back(i);
+    batches.push_back(FixtureBatch(schema, {std::vector<Cell>(50, 1), v}));
+  }
+  const auto input = Table::FromBatches(schema, std::move(batches));
+  for (size_t round = 0; round < 20; ++round) {
+    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"v"}}, {Col("v").Sum().Alias("s"), DenseRank().Alias("r")})
+        .GroupBy({Col("one")}, {Col("s").Sum(), Col("r").Sum(), Col("r").CountDistinct()}).Collect();
+    CHECK(Values(result, 1) == (std::vector<Cell>{(kRows - 1) * kRows * (kRows + 1) / 6}));
+    CHECK(Values(result, 2) == (std::vector<Cell>{kRows * (kRows + 1) / 2}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{kRows}));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Ranks, for the thread sanitizer. The first rows are equal, so they are one large range. Its context needs many steps to
+// look at them. Meanwhile many other ranges finish, or wait if the rank needs a running total, as a dense one does.
+void RanksBelowAGrouping(bool dense) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  // The estimate for the large range counts 32 MiB for five rows. With less than this only one range could be open.
+  constexpr uint64_t kLimit = uint64_t{1} << 42;
+  auto runtime = MakeTestRuntime({8, 1, kLimit});
+  Session session(runtime, kLimit);
+  const Schema schema{{{"one", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kEqual = 20'000, kPairs = 500;
+  std::vector<Cell> v(kEqual, 0);
+  int64_t sum = kEqual;  // Of the ranks. The first group has rank 1.
+  for (int64_t pair = 1; pair <= kPairs; ++pair) {
+    v.insert(v.end(), 2, pair);
+    sum += 2 * (dense ? pair + 1 : kEqual + 2 * pair - 1);
+  }
+  const auto rows = v.size();
+  const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(rows, 1), std::move(v)})});
+  for (size_t round = 0; round < 20; ++round) {
+    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"v"}}, {(dense ? DenseRank() : Rank()).Alias("r"), Col("v").Lag().Alias("before")})
+        .GroupBy({Col("one")}, {Col("r").Sum(), Col("r").CountDistinct(), Col("before").Count()}).Collect();
+    CHECK(Values(result, 1) == (std::vector<Cell>{sum}));
+    CHECK(Values(result, 2) == (std::vector<Cell>{1 + kPairs}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{int64_t(rows) - 1}));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// A partition that fills several batches is a range too. The context that takes it leaves the input
+// after it to the others. That does not hold for a function that can write a long string for every
+// row: nobody knows what memory that needs, so its context takes all that follows.
+void LargePartitionLeavesTheRestToOthers(bool repeats_text) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"v", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}}, {}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  // One partition of 12 rows and eight of 3 rows, in eight batches.
+  constexpr size_t kRows = 36, kBatch = 5;
+  const auto key = [](size_t row) { return std::string_view("abcdefghi").substr(row < 12 ? 0 : 1 + (row - 12) / 3, 1); };
+  input->internal_sink = true;
+  input->max_buffered = 8;
+  std::vector<Cell> values, sums;
+  for (size_t row = 0; row < kRows; ++row) {
+    values.push_back(row);
+    sums.push_back(row < 12 ? 66 : 3 * (row - row % 3) + 3);
+  }
+  for (size_t row = 0; row < kRows; row += kBatch) {
+    const auto rows = std::min(kBatch, kRows - row);
+    auto numbers = MutableBuffer::Allocate(storage, rows * sizeof(int64_t));
+    for (size_t i = 0; i < rows; ++i) std::memcpy(numbers.data() + i * sizeof(int64_t), &*values[row + i], sizeof(int64_t));
+    const std::vector<Column> columns{Column(std::move(numbers).Freeze()),
+                                      MakeStrings(storage, rows, 4, [&](size_t i) { return StringValue(key(row + i)); })};
+    input->PushBatch(MakeBatch(storage, schema, rows, columns));
+  }
+  input->finished = true;
+  input->Notify();
+  std::vector<Expr> functions{Col("v").Sum().Alias("sum")};
+  if (repeats_text) functions.push_back(Col("k").Max().Alias("max"));
+  auto plan = BindWindow(BindInput(schema), {"k"}, {}, functions).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
+  std::vector<Batch> batches;
+  bool started = false;
+  size_t rounds = 0, rows = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    if (!std::exchange(started, true)) {
+      // The end of the first partition is in the third batch.
+      for (size_t batch = 0; batch < (repeats_text ? 2 : 3); ++batch) CHECK(invoke(state, 0) == InvokeResult::Ready);
+      for (size_t context : {1, 2, 1, 2}) while (invoke(state, context) == InvokeResult::Ready) {}
+      CHECK(input->Count() == (repeats_text ? 6 : 3) && !output->batch);
+    }
+    CHECK(++rounds < 200);
+    for (size_t context : {2, 1, 0}) invoke(state, context);
+    if (auto batch = output->TakeBatch()) {
+      for (size_t r = 0; repeats_text && r < batch->num_rows(); ++r) CHECK(StringAt(Columns(*batch)[3], r) == key(rows + r));
+      rows += batch->num_rows();
+      batches.push_back(std::move(*batch));
+    }
+    return output->finished && !output->batch ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  query->Wait();
+  {
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    CHECK(Values(result, 0) == values);
+    CHECK(Values(result, 2) == sums);
+  }
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Counting different values takes memory for each row of a partition. So a large partition is only a range if there
+// is room for that, too. Otherwise its context takes all that follows, and the partitions come one after the other.
+void LargePartitionNeedsRoomForItsFunctions(bool room) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 500});
+  constexpr size_t kLimit = 192 << 20, kContexts = 3, kRows = 6000, kBatch = 500, kLarge = 4000;
+  auto runtime = MakeTestRuntime({1, 1, kLimit});
+  Session session(runtime, kLimit);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->internal_sink = true;
+  input->max_buffered = kRows / kBatch;
+  std::vector<Cell> expected;
+  for (size_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> k, v;
+    for (size_t i = row; i < row + kBatch; ++i) {
+      k.push_back(i < kLarge ? 0 : i / 250);
+      v.push_back(i % 100);
+      expected.push_back(100);
+    }
+    input->PushBatch(FixtureBatch(schema, {k, v}));
+  }
+  input->finished = true;
+  input->Notify();
+  std::vector<Expr> functions;
+  for (int f = 0; f < 10; ++f) functions.push_back(Col("v").CountDistinct().Alias("d" + std::to_string(f)));
+  auto plan = BindWindow(BindInput(schema), {"k"}, {}, functions).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, kContexts);
+  MutableBuffer ballast;
+  std::vector<Batch> batches;
+  bool started = false;
+  size_t rounds = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    if (!std::exchange(started, true)) {
+      CHECK(invoke(state, 0) == InvokeResult::Ready);
+      // Each context has to have 32 MiB for a range of the usual size. The results and indexes of the large partition
+      // are below 500 KiB, and the functions keep more than 1 MiB for it.
+      const auto used = state.budget()->state()->used.load();
+      ballast = MutableBuffer::Allocate(state.budget(), kLimit - used - kContexts * (32 << 20) - (room ? 4 << 20 : 1 << 20));
+      while (input->Count() > (kRows - kLarge) / kBatch - 1 && invoke(state, 0) == InvokeResult::Ready) {}
+      for (size_t context : {1, 2, 1, 2}) while (invoke(state, context) == InvokeResult::Ready) {}
+      CHECK((input->Count() < (kRows - kLarge) / kBatch - 1) == room);
+      ballast = {};
+    }
+    CHECK(++rounds < 1000);
+    for (size_t context : {2, 1, 0}) invoke(state, context);
+    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    return output->finished && !output->batch ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  query->Wait();
+  {
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    CHECK(Values(result, 2) == expected && Values(result, 11) == expected);
   }
   invoke = {};
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
@@ -1580,6 +1828,7 @@ void SmallWindowBudgetWithManyContexts() {
 
 void ShortQueryRunsDuringWindowReduction(bool ordered) {
   using namespace quixote::detail;
+  const GiveWayAtOnce at_once;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session large(runtime, 8 << 20), small(runtime, 1 << 20);
   constexpr size_t rows = 32768;
@@ -3830,7 +4079,7 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
   std::filesystem::remove_all(spill_dir);
 }
 
-int main() {
+void SortsWithParallelOutput() {
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
   ParallelSortMaterializeCollectAndStream();
@@ -3845,6 +4094,9 @@ int main() {
   }
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
+}
+
+void Windows() {
   ShortQueryRunsDuringWindowReduction(false);
   ShortQueryRunsDuringWindowReduction(true);
   WindowPeersAcrossBatches();
@@ -3852,6 +4104,16 @@ int main() {
   WindowRangesFinishOutOfOrder(false);
   WindowRangesFinishOutOfOrder(true);
   WindowContextGoesOnBeforeEarlierRanges();
+  for (const bool partitioned : {false, true}) {
+    WindowRangesLeaveInAnyOrder(partitioned, 100);
+    WindowRangesLeaveInAnyOrder(partitioned, 1);
+  }
+  RunningTotalsBelowAGrouping();
+  for (const bool dense : {false, true}) RanksBelowAGrouping(dense);
+  LargePartitionLeavesTheRestToOthers(false);
+  LargePartitionLeavesTheRestToOthers(true);
+  LargePartitionNeedsRoomForItsFunctions(true);
+  LargePartitionNeedsRoomForItsFunctions(false);
   WindowRowsLeaveBeforeTheInputEnds();
   WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
@@ -3863,6 +4125,9 @@ int main() {
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
   WindowTypedNarrowDecimalsAndEdgeValues();
+}
+
+void Sorts() {
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   TopKSpansOutputBatches();
@@ -3895,4 +4160,16 @@ int main() {
   SlicesMeasureAcrossUnevenBatches();
   SortedRowsCopyWithoutRoomForTheBatchTable();
   MergeWorkspaceUsesQueryBudget();
+}
+
+// Two tests, because under sanitizers all of this takes longer than one test may: `windows` runs the windows, and without
+// an argument the program runs the rest.
+int main(int argc, char** argv) {
+  if (argc > 1) {
+    CHECK(argc == 2 && std::string_view(argv[1]) == "windows");
+    Windows();
+    return 0;
+  }
+  SortsWithParallelOutput();
+  Sorts();
 }

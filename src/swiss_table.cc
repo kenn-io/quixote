@@ -21,6 +21,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <numeric>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -131,35 +132,11 @@ void SwissTable::init_slot_ids(const int num_keys, const uint16_t* selection,
 }
 
 void SwissTable::init_slot_ids_for_new_keys(uint32_t num_ids, const uint16_t* ids,
-                                            const uint32_t* hashes,
+                                            const uint32_t* hashes, const uint8_t* local_slots,
                                             uint32_t* slot_ids) const {
-  int num_groupid_bits = num_groupid_bits_from_log_blocks(log_blocks_);
-  int num_block_bytes = num_block_bytes_from_num_groupid_bits(num_groupid_bits);
-  if (log_blocks_ == 0) {
-    uint64_t block = blocks_[0];
-    uint32_t empty_slot =
-        static_cast<uint32_t>(kSlotsPerBlock - std::popcount(block & kHighBitOfEachByte));
-    for (uint32_t i = 0; i < num_ids; ++i) {
-      int id = ids[i];
-      slot_ids[id] = empty_slot;
-    }
-  } else {
-    for (uint32_t i = 0; i < num_ids; ++i) {
-      int id = ids[i];
-      uint32_t hash = hashes[id];
-      uint32_t iblock = block_id_from_hash(hash, log_blocks_);
-      uint64_t block;
-      for (;;) {
-        block = *reinterpret_cast<const uint64_t*>(block_data(iblock, num_block_bytes));
-        block &= kHighBitOfEachByte;
-        if (block) {
-          break;
-        }
-        iblock = (iblock + 1) & ((1 << log_blocks_) - 1);
-      }
-      uint32_t empty_slot = static_cast<int>(kSlotsPerBlock - std::popcount(block));
-      slot_ids[id] = global_slot_id(iblock, empty_slot);
-    }
+  for (uint32_t i = 0; i < num_ids; ++i) {
+    const int id = ids[i];
+    slot_ids[id] = wrap_global_slot_id(first_slot(hashes[id]) + local_slots[id]);
   }
 }
 
@@ -224,6 +201,10 @@ uint32_t SwissTable::wrap_global_slot_id(uint32_t global_slot_id) const {
   uint32_t global_slot_id_mask =
       static_cast<uint32_t>((1ULL << (log_blocks_ + kLogSlotsPerBlock)) - 1ULL);
   return global_slot_id & global_slot_id_mask;
+}
+
+uint8_t SwissTable::skipped_slots(uint32_t hash, uint32_t slot) const {
+  return static_cast<uint8_t>(std::min<uint32_t>(wrap_global_slot_id(slot - first_slot(hash)), 255));
 }
 
 #if defined(QUIXOTE_HAS_SWISS_AVX2)
@@ -372,7 +353,7 @@ bool SwissTable::find_next_stamp_match(const uint32_t hash, const uint32_t in_sl
 // match flag is of interest.
 //
 void SwissTable::find(const int num_keys, const uint32_t* hashes,
-                      uint8_t* inout_match_bitvector, const uint8_t* local_slots,
+                      uint8_t* inout_match_bitvector, uint8_t* local_slots,
                       uint32_t* out_group_ids, swiss_util::TempVectorStack* temp_stack,
                       const EqualImpl& equal_impl, void* callback_ctx) const {
   // Temporary selection vector.
@@ -429,6 +410,7 @@ void SwissTable::find(const int num_keys, const uint32_t* hashes,
       // If next match was not found then clear match bit in a bit vector
       if (!match_found) {
         swiss_util::ClearBit(inout_match_bitvector, id);
+        local_slots[id] = skipped_slots(hashes[id], next_slot_id);
       } else {
         ids[num_ids++] = id;
       }
@@ -443,20 +425,19 @@ void SwissTable::find(const int num_keys, const uint32_t* hashes,
 // compact IDs are hot. Continue from this slot on collisions or block overflow.
 int SwissTable::find_one_batch(int count, const uint32_t* hashes, const int64_t* keys,
                                const uint8_t* valid, const int64_t* stored_keys,
-                               const uint8_t* stored_valid, uint32_t* ids,
+                               const uint8_t* stored_valid, uint8_t* slots, uint32_t* ids,
                                uint16_t* missing) const {
   const auto width = num_groupid_bits_from_log_blocks(log_blocks_);
   const auto stride = num_block_bytes_from_num_groupid_bits(width);
   const auto* blocks = reinterpret_cast<const uint8_t*>(blocks_.data());
-  std::array<uint8_t, kMiniBatchLength> slots;
   std::array<uint8_t, kMiniBatchLength / 8> matches{};
   int processed = 0;
 #if defined(QUIXOTE_HAS_SWISS_AVX2)
   if (__builtin_cpu_supports("avx2") && (uint64_t(stride) << log_blocks_) <= INT32_MAX)
-    processed = FilterGroupIdsAvx2(count, hashes, matches.data(), slots.data(), ids, blocks,
+    processed = FilterGroupIdsAvx2(count, hashes, matches.data(), slots, ids, blocks,
         stride, width / 8, bits_shift_for_block_and_stamp_, bits_shift_for_block_);
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-  processed = FilterBlocksNeon<true>(count, hashes, matches.data(), slots.data(), ids, blocks,
+  processed = FilterBlocksNeon<true>(count, hashes, matches.data(), slots, ids, blocks,
       stride, width / 8, bits_shift_for_block_and_stamp_, bits_shift_for_block_);
 #endif
   const auto mask = UINT32_MAX >> (32 - width);
@@ -485,6 +466,7 @@ int SwissTable::find_one_batch(int count, const uint32_t* hashes, const int64_t*
         }
       }
       if (found) continue;
+      slots[row] = skipped_slots(hashes[row], next);
     }
     missing[absent++] = row;
   }
@@ -580,7 +562,7 @@ void SwissTable::map_new_keys_helper(
 // Do inserts and find group ids for a set of new keys (with possible duplicates within
 // this set).
 //
-void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* hashes,
+void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* hashes, const uint8_t* local_slots,
                                 uint32_t* group_ids, swiss_util::TempVectorStack* temp_stack,
                                 const EqualImpl& equal_impl,
                                 const AppendImpl& append_impl, void* callback_ctx) {
@@ -601,7 +583,7 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
   // Allocate temporary buffers for slot ids and initialize them
   auto slot_ids_buf = swiss_util::TempVectorHolder<uint32_t>(temp_stack, max_id + 1);
   uint32_t* slot_ids = slot_ids_buf.mutable_data();
-  init_slot_ids_for_new_keys(num_ids, ids, hashes, slot_ids);
+  init_slot_ids_for_new_keys(num_ids, ids, hashes, local_slots, slot_ids);
 
   do {
     // A single round of slow-pass (robust) lookup or insert.
@@ -615,7 +597,7 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
                                       slot_ids, temp_stack, equal_impl, append_impl,
                                       callback_ctx);
     if (out_of_capacity) {
-      grow_double();
+      grow_when_full();
       // Reset start slot ids for still unprocessed input keys.
       //
       for (uint32_t i = 0; i < num_ids; ++i) {
@@ -630,10 +612,44 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
   return;
 }
 
-void SwissTable::grow_double() {
+void SwissTable::map(int count, const uint32_t* hashes, uint32_t* group_ids, swiss_util::TempVectorStack* temp_stack,
+                     const EqualImpl& equal_impl, const AppendImpl& append_impl, void* callback_ctx, const OneKey* one) {
+  std::array<uint8_t, kMiniBatchLength / 8> matches;
+  std::array<uint8_t, kMiniBatchLength> slots;
+  std::array<uint16_t, kMiniBatchLength> rows;
+  const auto known = num_inserted_;
+  prefetch_blocks(count, hashes);
+  int left = count;
+  if (one && !mostly_new_) {
+    left = find_one_batch(count, hashes, one->keys, one->valid, one->stored_keys, one->stored_valid, slots.data(),
+                          group_ids, rows.data());
+  } else {
+    early_filter(count, hashes, matches.data(), slots.data());
+    if (mostly_new_) {
+      std::iota(rows.begin(), rows.begin() + count, uint16_t{0});
+    } else {
+      find(count, hashes, matches.data(), slots.data(), group_ids, temp_stack, equal_impl, callback_ctx);
+      swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &left, rows.data());
+    }
+  }
+  if (left) map_new_keys(left, rows.data(), hashes, slots.data(), group_ids, temp_stack, equal_impl, append_impl, callback_ctx);
+  mostly_new_ = 4 * (num_inserted_ - known) > 3 * static_cast<uint32_t>(count);
+}
+
+void SwissTable::reserve(size_t groups) {
+  int next = log_blocks_;
+  while (next < 29 && groups >= static_cast<size_t>(num_groups_for_resize(next))) ++next;
+  if (next > log_blocks_ && bytes_for(next) <= spare_bytes_) grow(next);
+}
+
+void SwissTable::grow_when_full() {
   if (log_blocks_ == 29)
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-  const int next = log_blocks_ + 1;
+  const int next = std::min(29, log_blocks_ + 2);
+  grow(bytes_for(next) <= spare_bytes_ ? next : log_blocks_ + 1);
+}
+
+void SwissTable::grow(int next) {
   const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(next));
   const uint32_t block_count = 1u << next;
   std::pmr::vector<uint64_t> blocks(num_bytes_total_blocks(stride, next) / 8, 0, blocks_.get_allocator());
@@ -665,6 +681,53 @@ void SwissTable::grow_double() {
     }
   }
   assert(id == num_inserted_);
+}
+
+void SwissTable::init_for_merge(uint32_t groups, int bits) {
+  int log_blocks = bits;
+  while (groups >= num_groups_for_resize(log_blocks)) {
+    if (log_blocks == 29) throw EngineError(ErrorCode::ResourceLimit, "too many groups");
+    ++log_blocks;
+  }
+  const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks));
+  blocks_.assign(num_bytes_total_blocks(stride, log_blocks) / 8, 0);
+  for (size_t i = 0; i < size_t{1} << log_blocks; ++i) blocks_[i * (stride / 8)] = kHighBitOfEachByte;
+  hashes_.clear();
+  log_blocks_ = log_blocks;
+  bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(log_blocks);
+  bits_shift_for_block_ = ComputeBitsShiftForBlock(log_blocks);
+  num_inserted_ = groups;
+}
+
+bool SwissTable::insert_new_group(uint32_t group, uint32_t hash, uint32_t last_block) {
+  const auto words = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks_)) / 8;
+  uint32_t block = block_id_from_hash(hash, log_blocks_);
+  auto empty = blocks_[size_t{block} * words] & kHighBitOfEachByte;
+  while (!empty) {
+    if (block == last_block) return false;
+    block = (block + 1) & ((1u << log_blocks_) - 1);
+    empty = blocks_[size_t{block} * words] & kHighBitOfEachByte;
+  }
+  insert_into_empty_slot(global_slot_id(block, std::countl_zero(empty) / 8), hash, group);
+  return true;
+}
+
+void SwissTable::merge_part(const SwissTable& source, uint32_t part, int bits, uint32_t first_group,
+                            std::pmr::vector<Overflow>& overflow) {
+  assert(bits > 0 && bits <= log_blocks_);
+  const uint32_t last_block = ((part + 1) << (log_blocks_ - bits)) - 1;
+  uint32_t group = first_group;
+  for (const auto& page : source.hashes_) {
+    for (const auto shifted : page) {
+      const auto hash = shifted >> bits | part << (bits_hash_ - bits);
+      if (!insert_new_group(group, hash, last_block)) overflow.push_back({group, hash});
+      ++group;
+    }
+  }
+}
+
+void SwissTable::insert_overflow(const std::pmr::vector<Overflow>& overflow) {
+  for (const auto [group, hash] : overflow) insert_new_group(group, hash, 1u << log_blocks_);
 }
 
 void SwissTable::init() {

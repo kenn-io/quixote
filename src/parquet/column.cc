@@ -116,7 +116,21 @@ uint64_t LiteralMask(std::string_view page, std::span<const uint32_t> offsets,
     if (hit + needle.size() <= end) word |= uint64_t{1} << row;
     ++row;
   }
+  if (!predicate.literals.recheck.empty() && HasOtherCaseOfAscii(page.substr(offsets.front()))) {
+    for (row = 0; row < offsets.size(); ++row) {
+      const auto begin = offsets[row] + header;
+      const auto end = row + 1 < offsets.size() ? offsets[row + 1] : page.size();
+      word |= uint64_t{predicate.literals.MatchesIgnoringCase(page.substr(begin, end - begin), predicate.search)} << row;
+    }
+  }
   return predicate.negate ? ~word & (UINT64_MAX >> (64 - offsets.size())) : word;
+}
+
+template <class T>
+T ByteSwap(T value) {
+  if constexpr (sizeof(T) == 2) return __builtin_bswap16(value);
+  else if constexpr (sizeof(T) == 4) return __builtin_bswap32(value);
+  else return __builtin_bswap64(value);
 }
 
 // Choose physical decoding once per batch, including selected hydration. Page
@@ -124,6 +138,21 @@ uint64_t LiteralMask(std::string_view page, std::span<const uint32_t> offsets,
 template <class Word, class Fn>
 void VisitDecoder(ValueEncoding encoding, Fn&& fn) {
   if (encoding.big_endian) {
+    // More than half a word: the first and the last half of one, which overlap and agree where they do.
+    using Half = std::conditional_t<sizeof(Word) == 4, uint16_t, std::conditional_t<sizeof(Word) == 8, uint32_t, uint64_t>>;
+    if (encoding.bytes >= sizeof(Half)) {
+      fn([last = encoding.bytes - sizeof(Half)](const std::byte* data) {
+        const auto half = [](const std::byte* at) {
+          Half value;
+          std::memcpy(&value, at, sizeof(value));
+          if constexpr (std::endian::native == std::endian::little) value = ByteSwap(value);
+          return value;
+        };
+        const Word high = static_cast<std::make_signed_t<Half>>(half(data));
+        return static_cast<Word>(high * (Word{1} << (8 * last)) | static_cast<Word>(half(data + last)));
+      });
+      return;
+    }
     fn([width = encoding.bytes](const std::byte* data) {
       using Unsigned = std::conditional_t<sizeof(Word) == 4, uint32_t,
                        std::conditional_t<sizeof(Word) == 8, uint64_t, UInt128>>;
@@ -221,13 +250,13 @@ Buffer DecodedPages::Take(int64_t offset, const Page& page) {
 ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder,
     Type type, bool nullable, int64_t rows,
     Codec codec, ValueEncoding encoding, DecodedPages* pages, bool save_pages)
-    : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), rows_left_(rows),
+    : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), dictionary_encoding_(encoding), rows_left_(rows),
       nullable_(nullable) {
   if (type.is_nested()) return;
   if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type.has_byte_offsets() && !encoding.bytes) return;
   if ((!type.integer_bits() && !type.is_floating() && type.id() != TypeId::Timestamp && type != Type::Date32 &&
-       type.id() != TypeId::Decimal128) ||
+       !type.is_time() && type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
@@ -248,6 +277,10 @@ bool ColumnReader::owns_decoder() const {
 bool ColumnReader::decoding() const { return assembled_ ? assembled_->computing() : decoding_; }
 
 bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t skip_rows) {
+  if (constant()) {
+    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+    return true;
+  }
   if (assembled_) {
     if (!assembled_->Prepare(input, decode_bytes)) return false;
     page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
@@ -282,7 +315,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     skipped_page_ = page.skipped;
     rejected_page_ = entries_rejected_ && page.skipped &&
         (page.encoding == format::Encoding::RLE_DICTIONARY || page.encoding == format::Encoding::PLAIN_DICTIONARY);
-    if (auto* op = ProfileScope::Current(); op && !prefix_ &&
+    if (auto* op = ProfileScope::Current(); op && !prefix_ && !made_up_ &&
         (page.skipped || page.type == format::PageType::DATA_PAGE || page.type == format::PageType::DATA_PAGE_V2)) {
       ProfileSlot::Add(op->op.pages_total, 1);
       if (page.skipped) ProfileSlot::Add(op->op.pages_pruned, 1);
@@ -376,7 +409,7 @@ uint32_t ColumnReader::CountPresent(uint32_t rows) const {
   if (page_levels_) return std::ranges::count(std::span(page_levels_->definitions).first(rows), page_levels_->max_def);
   uint32_t present = 0;
   if (legacy_levels_) {
-    for (uint32_t i = 0; i < rows; ++i)
+    for (uint32_t i = legacy_offset_; i < legacy_offset_ + rows; ++i)
       present += (legacy_levels_[i / 8] >> (7 - i % 8)) & 1;
   } else {
     auto levels = definitions_;
@@ -448,6 +481,7 @@ void ColumnReader::FinishPage(Page page) {
     if (type_.has_byte_offsets()) {
       std::span entries(data, page_.size());
       dictionary_size_ = page.num_values;
+      longest_entry_.reset();
       seen_dictionary_ = true;
       if (type_.is_text()) CheckDictionaryText(entries);
       if (!string_filters_.empty() && !MostlyDistinct()) {
@@ -463,6 +497,7 @@ void ColumnReader::FinishPage(Page page) {
         dictionary_lengths_ = std::move(lengths).Freeze();
         return;
       }
+      shared_dictionary_.reset();
       string_dictionary_ = DecodeDenseStrings(budget_, entries, page.num_values, true);
       dictionary_string_width_ = dictionary_size_ && StringOffset(string_dictionary_, 0) == 0
           ? StringOffset(string_dictionary_, 1) : 0;
@@ -472,34 +507,41 @@ void ColumnReader::FinishPage(Page page) {
       }
       return;
     }
-    const auto dictionary_bytes = uint64_t(page.num_values) * encoding_.bytes;
+    const auto dictionary_bytes = uint64_t(page.num_values) * (physical_.stored ? physical_.stored : encoding_.bytes);
     if (dictionary_bytes > page_.size()) Invalid("truncated Parquet dictionary");
     dictionary_ = page_.Slice(0, dictionary_bytes);
     dictionary_size_ = page.num_values;
+    if (physical_.stored && dictionary_size_) {
+      auto wide = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * encoding_.bytes);
+      WidenNumbers(type_, physical_.stored, {dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
+      dictionary_ = std::move(wide).Freeze();
+    }
     // A decimal dictionary often uses INT64 for precision even when every
     // actual unscaled value fits INT32. Narrow the dictionary once so scans
-    // can gather and compare twice as many values per vector.
-    if (type_.id() == TypeId::Decimal128 && physical_.bytes == 8 && !physical_.big_endian &&
+    // can gather and compare twice as many values per vector. Entries in byte
+    // arrays become numbers here, so that not every row has to turn them around.
+    if (type_.id() == TypeId::Decimal128 && physical_.bytes <= 8 && (physical_.big_endian || physical_.bytes == 8) &&
         std::endian::native == std::endian::little && dictionary_size_) {
-      const auto* src = dictionary_.data();
-      auto value = [&](size_t i) {
-        int64_t v;
-        std::memcpy(&v, src + 8*i, 8);
-        return v;
-      };
-      uint32_t i = 0;
-      while (i < dictionary_size_ && value(i) == static_cast<int32_t>(value(i))) ++i;
-      if (i == dictionary_size_) {
+      VisitDecoder<int64_t>(physical_, [&](auto decode) {
+        const auto* src = dictionary_.data();
+        auto value = [&](size_t i) { return decode(src + physical_.bytes * i); };
+        uint32_t i = 0;
+        while (i < dictionary_size_ && value(i) == static_cast<int32_t>(value(i))) ++i;
+        const bool narrow = i == dictionary_size_;
+        if (!narrow && !physical_.big_endian) return;
         try {
-          auto packed = MutableBuffer::Allocate(budget_, size_t(i) * 4);
-          auto* out = reinterpret_cast<int32_t*>(packed.data());
-          for (uint32_t j = 0; j < i; ++j) out[j] = static_cast<int32_t>(value(j));
+          auto packed = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * (narrow ? 4 : 8));
+          const auto pack = [&]<class T>(T* out) {
+            for (uint32_t j = 0; j < dictionary_size_; ++j) out[j] = static_cast<T>(value(j));
+          };
+          if (narrow) pack(reinterpret_cast<int32_t*>(packed.data()));
+          else pack(reinterpret_cast<int64_t*>(packed.data()));
           dictionary_ = std::move(packed).Freeze();
-          narrow_dictionary_ = true;
+          dictionary_encoding_ = {static_cast<uint8_t>(narrow ? 4 : 8), false};
         } catch (const EngineError& error) {
           if (error.code() != ErrorCode::ResourceLimit) throw;
         }
-      }
+      });
     }
     if (type_.integer_bits() && type_.integer_bits() < 32 && physical_.bytes == 4 && !physical_.big_endian &&
         std::endian::native == std::endian::little) {
@@ -550,7 +592,7 @@ void ColumnReader::FinishPage(Page page) {
   indices_.Reset({}, 0);
   dictionary_indices_ = page.encoding == format::Encoding::RLE_DICTIONARY ||
                         page.encoding == format::Encoding::PLAIN_DICTIONARY;
-  encoding_ = dictionary_indices_ && narrow_dictionary_ ? ValueEncoding{4, false} : physical_;
+  encoding_ = dictionary_indices_ ? dictionary_encoding_ : physical_;
   plain_strings_.reset();
   delta_strings_.reset();
   if (type_ == Type::Boolean) {
@@ -596,39 +638,43 @@ void ColumnReader::FinishPage(Page page) {
     string_index_ = 0;
     return;
   }
+  // Of a number in the page.
+  const size_t width = physical_.stored ? physical_.stored : encoding_.bytes;
+  // Puts other values behind the levels, on one lease. So a nullable page can release its input at once.
+  const auto replace = [&](uint32_t present, size_t bytes_each, const auto& fill) {
+    const auto size = uint64_t(levels_bytes) + uint64_t{present} * bytes_each;
+    if (size > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "a Parquet page is too large to read it with a wider type");
+    auto words = MutableBuffer::Allocate(budget_, size);
+    if (levels_bytes) std::memcpy(words.data(), data, levels_bytes);
+    fill(words.data() + levels_bytes);
+    page_ = std::move(words).Freeze();
+    data = reinterpret_cast<const uint8_t*>(page_.data());
+    plain_ = data + levels_bytes;
+    plain_bytes_ = static_cast<int32_t>(size - levels_bytes);
+    if (nullable_ && !page_levels_) {
+      if (legacy_levels_) legacy_levels_ = data;
+      else {
+        const auto prefix = v2 ? page.repetition_bytes : 4;
+        definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
+      }
+    }
+  };
   switch (page.encoding) {
     case format::Encoding::BYTE_STREAM_SPLIT: {
       const auto present = CountPresent(page_left_);
       plain_bytes_ = bytes - levels_bytes;
       if ((v2 && present != page.num_values - page.num_nulls) ||
-          uint64_t(present) * encoding_.bytes != static_cast<uint32_t>(plain_bytes_))
+          uint64_t(present) * width != static_cast<uint32_t>(plain_bytes_))
         Invalid("Parquet BYTE_STREAM_SPLIT size disagrees with definition levels");
       plain_ = data + levels_bytes;
       if (!present) break;
-      auto words = MutableBuffer::Allocate(budget_, bytes);
-      auto* dest = words.data();
-      // Keep levels and transposed values on one lease, so a nullable page
-      // can release its split input as soon as the transpose completes.
-      if (levels_bytes) std::memcpy(dest, data, levels_bytes);
-      const auto* split = plain_;
-      dest += levels_bytes;
-      JoinStreams(split, present, encoding_.bytes, dest);
-      page_ = std::move(words).Freeze();
-      data = reinterpret_cast<const uint8_t*>(page_.data());
-      plain_ = data + levels_bytes;
-      if (nullable_ && !page_levels_) {
-        if (legacy_levels_) legacy_levels_ = data;
-        else {
-          const auto prefix = v2 ? page.repetition_bytes : 4;
-          definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
-        }
-      }
+      replace(present, width, [&](std::byte* dest) { JoinStreams(plain_, present, width, dest); });
       break;
     }
     case format::Encoding::DELTA_BINARY_PACKED:
       if (type_.is_floating() || encoding_.big_endian || encoding_.bytes > 8)
         Invalid("Parquet delta encoding requires integer storage");
-      delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, encoding_.bytes * 8, page.num_values);
+      delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, static_cast<unsigned>(width * 8), page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
         Invalid("Parquet delta count disagrees with V2 null count");
       delta_active_ = true;
@@ -645,6 +691,32 @@ void ColumnReader::FinishPage(Page page) {
       break;
     default:
       throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet data encoding");
+  }
+  if (physical_.stored && !dictionary_indices_) {
+    // From here on, this is a page of the wide type in PLAIN encoding.
+    const auto present = CountPresent(page_left_);
+    const auto narrow = size_t{present} * width;
+    if (delta_active_ && delta_.remaining() != present) Invalid("Parquet delta count disagrees with definition levels");
+    if (!present) {
+      plain_ = data + levels_bytes;
+      plain_bytes_ = 0;
+    } else if (delta_active_) {
+      replace(present, encoding_.bytes, [&](std::byte* dest) {
+        std::array<int32_t, 1024> numbers;
+        for (uint32_t done = 0; done < present;) {
+          const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
+          delta_.Read(part);
+          WidenNumbers(type_, physical_.stored, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+          done += static_cast<uint32_t>(part.size());
+        }
+      });
+    } else {
+      if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
+      replace(present, encoding_.bytes, [&](std::byte* dest) {
+        WidenNumbers(type_, physical_.stored, {reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
+      });
+    }
+    delta_active_ = false;
   }
   borrowed_ = plain_ && !encoding_.big_endian &&
               std::endian::native == std::endian::little;
@@ -809,6 +881,12 @@ ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
 }
 
 Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers) {
+  if (constant()) {
+    if (count > BatchSize() || count * size_t{StorageWidth()} > constant_.size()) Invalid("invalid Parquet read count");
+    rows_left_ -= count;
+    page_left_ -= count;
+    return {constant_, {}, 0, PrivateWidth()};
+  }
   if (assembled_) {
     if (count > page_left_) Invalid("invalid nested Parquet read count");
     auto col = assembled_->column();
@@ -986,7 +1064,8 @@ void ColumnReader::SkipFilterRows(uint32_t count, std::pmr::vector<int16_t>& lev
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
   if (assembled_) { (void)Read(count, levels); return; }
-  if (CanSkipUnread(count)) {
+  // The end of a page of a nested column is checked, so its last values must be passed. See Prepare().
+  if (CanSkipUnread(count) && !page_levels_) {
     rows_left_ -= count;
     page_left_ -= count;
     return;
@@ -1016,6 +1095,37 @@ Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> sele
     case 8: return ReadSelectedTyped<int64_t>(count, selection, levels, indices);
     default: return ReadSelectedTyped<Int128>(count, selection, levels, indices);
   }
+}
+
+Column ColumnReader::ReadSpread(uint32_t count, std::span<const uint32_t> rows,
+    std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
+  if (rows.size() == count) return Read(count, levels);
+  Column text;
+  if (rows.empty()) Skip(count, levels, indices);
+  else text = ReadSelected(count, rows, levels, indices);
+  const auto spread = [&]<class Offset>() {
+    auto offsets = MutableBuffer::Allocate(budget_, (size_t{count} + 1) * sizeof(Offset));
+    auto* out = reinterpret_cast<Offset*>(offsets.data());
+    size_t next = 0;
+    for (uint32_t row = 0; row <= count; ++row) {
+      out[row] = rows.empty() ? 0 : static_cast<Offset>(StringOffset(text, text.offset + next));
+      next += next < rows.size() && rows[next] == row;
+    }
+    return std::move(offsets).Freeze();
+  };
+  const auto width = type_.offset_width();
+  MutableBuffer validity;
+  if (text.validity.size()) {
+    validity = MutableBuffer::Allocate(budget_, (size_t{count} + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto at = text.offset + i;
+      const auto valid = text.validity.data()[at / 8] >> (at % 8) & std::byte{1};
+      validity.data()[rows[i] / 8] |= valid << (rows[i] % 8);
+    }
+  }
+  return {text.values, std::move(validity).Freeze(), 0, 0,
+          width == 8 ? spread.template operator()<int64_t>() : spread.template operator()<int32_t>(), static_cast<uint8_t>(width)};
 }
 
 template <class Word>
@@ -1173,11 +1283,11 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
 // False only if the filter is known to reject every entry of the dictionary.
 bool ColumnReader::MayPassDictionary() const {
   // The entries of a big-endian decimal are not in the layout of a column.
-  if (std::endian::native != std::endian::little || physical_.big_endian || dictionary_size_ > max_entries_) return true;
+  if (std::endian::native != std::endian::little || dictionary_encoding_.big_endian || dictionary_size_ > max_entries_) return true;
   constexpr uint32_t batch = 4096;
   try {
     Column entries{dictionary_};
-    if (type_.id() == TypeId::Decimal128) entries.value_width = narrow_dictionary_ ? 4 : physical_.bytes;
+    if (type_.id() == TypeId::Decimal128) entries.value_width = dictionary_encoding_.bytes;
     if (type_.integer_bits() && type_.integer_bits() < 32) entries = PackNarrow(std::move(entries), dictionary_size_);
     BudgetResource resource(budget_);
     KernelScratch scratch(&resource);
@@ -1395,6 +1505,7 @@ void ColumnReader::FilterDictionary(std::span<const uint8_t> entries) {
   dictionary_matches_ = std::move(bits).Freeze();
   entries_rejected_ = skip_rejected_ && dictionary_size_ && std::all_of(set, set + words, [](auto word) { return !word; });
   dictionary_lengths_ = std::move(lengths).Freeze();
+  shared_dictionary_.reset();
   if (ends) string_dictionary_ = CopyPlainStrings<int32_t>(
       budget_, input, std::move(offsets), dictionary_size_, bytes, false);
 }
@@ -1549,6 +1660,77 @@ Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_
   return {std::move(bytes).Freeze(), {}, 0, 0, std::move(ends_buffer).Freeze()};
 }
 
+// To pass on a dictionary pays if about two of the rows that are read share an entry. How many of the part's rows
+// that will be follows from this batch.
+bool ColumnReader::PaysCoded(uint32_t count, size_t rows) const {
+  constexpr uint64_t kRowsPerEntry = 2;
+  return coded_rows_ && dictionary_indices_ && kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
+}
+
+Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {
+  if (!shared_dictionary_)
+    shared_dictionary_ = NestedColumns::MakeDictionary(budget_, type_, dictionary_size_, string_dictionary_);
+  Column coded(std::move(numbers).Freeze(), std::move(validity).Freeze());
+  coded.children = shared_dictionary_;
+  return coded;
+}
+
+std::optional<Column> ColumnReader::ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
+                                              std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
+  const size_t rows = selection ? selection->size() : count;
+  if (!PaysCoded(count, rows)) return {};
+  if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet string row count");
+  const uint32_t present = ReadLevels(count, levels);
+  const bool has_nulls = present != count;
+  auto numbers = MutableBuffer::Allocate(budget_, rows * sizeof(uint32_t));
+  auto* out = reinterpret_cast<uint32_t*>(numbers.data());
+  MutableBuffer validity;
+  if (!has_nulls && rows == count) {
+    ReadIndices({out, rows});
+  } else {
+    indices.resize(present);
+    ReadIndices(indices);
+    if (!has_nulls) {
+      for (size_t i = 0; i < rows; ++i) out[i] = indices[(*selection)[i]];
+    } else {
+      validity = MutableBuffer::Allocate(budget_, (rows + 7) / 8);
+      std::memset(validity.data(), 0, validity.size());
+      uint32_t row = 0, next = 0;
+      for (size_t i = 0; i < rows; ++i) {
+        for (const uint32_t wanted = selection ? (*selection)[i] : i; row < wanted; ++row) next += levels[row];
+        const bool valid = levels[row++];
+        out[i] = valid ? indices[next++] : 0;
+        if (valid) validity.data()[i / 8] |= std::byte(1U << (i % 8));
+      }
+    }
+  }
+  rows_left_ -= count;
+  page_left_ -= count;
+  return Coded(std::move(numbers), std::move(validity));
+}
+
+std::optional<Column> ColumnReader::GatherCoded(const Column& column, uint32_t count, std::span<const uint32_t> selected) {
+  if (!PaysCoded(count, selected.size())) return {};
+  const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
+  auto numbers = MutableBuffer::Allocate(budget_, selected.size() * sizeof(uint32_t));
+  auto* out = reinterpret_cast<uint32_t*>(numbers.data());
+  bool has_nulls = false;
+  for (size_t i = 0; i < selected.size(); ++i) {
+    out[i] = ids[selected[i]];
+    has_nulls |= out[i] == UINT32_MAX;
+  }
+  MutableBuffer validity;
+  if (has_nulls) {
+    validity = MutableBuffer::Allocate(budget_, (selected.size() + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+    for (size_t i = 0; i < selected.size(); ++i) {
+      if (out[i] == UINT32_MAX) out[i] = 0;
+      else validity.data()[i / 8] |= std::byte(1U << (i % 8));
+    }
+  }
+  return Coded(std::move(numbers), std::move(validity));
+}
+
 Column ColumnReader::GatherLengths(const Column& column, std::span<const uint32_t> selected) const {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
   auto lengths = MutableBuffer::Allocate(budget_, selected.size() * sizeof(int64_t));
@@ -1639,6 +1821,58 @@ Column ColumnReader::ReadLengths(uint32_t count, std::optional<std::span<const u
   rows_left_ -= count;
   page_left_ -= count;
   return {std::move(lengths).Freeze(), std::move(validity).Freeze()};
+}
+
+uint32_t ColumnReader::EntryBytes(uint32_t entry) const {
+  return static_cast<uint32_t>(StringOffset(string_dictionary_, entry + 1) - StringOffset(string_dictionary_, entry));
+}
+
+uint64_t ColumnReader::MostTextBytes(uint32_t rows) {
+  // Without a needed row, a page is not loaded. What is here is then from the one before.
+  if (!type_.has_byte_offsets() || !page_left_ || skipped_page_) return 0;
+  if (dictionary_indices_) {
+    if (!longest_entry_) {
+      longest_entry_ = 0;
+      // Without offsets, only the filter needs the entries.
+      for (uint32_t i = 0; string_dictionary_.offsets.size() && i < dictionary_size_; ++i)
+        longest_entry_ = std::max(*longest_entry_, EntryBytes(i));
+    }
+    return uint64_t{rows} * *longest_entry_;
+  }
+  if (plain_strings_) return plain_strings_->size();
+  if (delta_strings_) return delta_strings_->size();
+  return string_index_ < string_count_ ? StringOffset(strings_, string_count_) - StringOffset(strings_, string_index_) : 0;
+}
+
+uint64_t ColumnReader::NextTextBytes(uint32_t rows) {
+  if (!MostTextBytes(rows)) return 0;
+  auto left = CountPresent(rows);
+  uint64_t bytes = 0;
+  std::array<uint32_t, 256> block;
+  if (dictionary_indices_) {
+    // Reading the rows checks the numbers.
+    for (auto indices = indices_; left;) {
+      const auto ids = std::span(block).first(std::min<size_t>(left, block.size()));
+      indices.Read(ids);
+      for (const auto id : ids)
+        if (id < dictionary_size_) bytes += EntryBytes(id);
+      left -= ids.size();
+    }
+  } else if (plain_strings_) {
+    for (auto data = *plain_strings_; left; --left) bytes += TakePlainString(data).size();
+  } else if (delta_strings_) {
+    left = std::min(left, delta_.remaining());
+    for (auto lengths = delta_; left;) {
+      const auto part = std::span(reinterpret_cast<int32_t*>(block.data()), std::min<size_t>(left, block.size()));
+      lengths.Read(part);
+      for (const auto length : part) bytes += static_cast<uint32_t>(length);
+      left -= part.size();
+    }
+  } else {
+    const auto end = std::min(string_index_ + left, string_count_);
+    bytes = StringOffset(strings_, end) - StringOffset(strings_, string_index_);
+  }
+  return bytes;
 }
 
 Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,

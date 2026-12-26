@@ -3,11 +3,14 @@
 
 #include <atomic>
 #include "cancel_token.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "table_function.h"
+#include "nested.h"
 #include "quixote/error.h"
 #include "path_text.h"
 #include "runtime.h"
+#include "sort.h"
 #include <algorithm>
 #include <filesystem>
 #include <iterator>
@@ -143,10 +146,27 @@ DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
   return std::exchange(entries_, EmptyVersion());
 }
 
+namespace {
+// The first `kept` batches of a table, and others behind them.
+Table WithBatches(const Table& table, size_t kept, std::span<const Batch> others) {
+  std::pmr::vector<Batch> batches(std::pmr::new_delete_resource());
+  batches.reserve(kept + others.size());
+  batches.insert(batches.end(), table.batches().begin(), table.batches().begin() + static_cast<std::ptrdiff_t>(kept));
+  batches.insert(batches.end(), others.begin(), others.end());
+  auto longer = MakeTable(table.schema(), {}, std::move(batches), kept);
+  // What the new batches keep is not known, so it has to be added up again some time. The values that were made anew
+  // count for that, now also those of the batches that `others` replaces.
+  auto made_anew = -std::min<int64_t>(SpareBytes(table), 0);
+  for (const auto& batch : table.batches().subspan(kept)) made_anew += static_cast<int64_t>(batch.num_rows() * table.schema().fields.size());
+  SetSpareBytes(longer, -made_anew);
+  return longer;
+}
+}  // namespace
+
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
                                                            Table data, IngestMode mode,
                                                            const std::function<bool()>& cancelled,
-                                                           Version* retired) {
+                                                           Version* retired, const Appended* appended, const Table* rows) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "target table name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto key = MakeKey(schema, name);
@@ -178,22 +198,64 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
-  const auto& lhs = existing->table.schema();
-  const auto& rhs = data.schema();
-  if (lhs.fields.size() != rhs.fields.size()) return IngestStatus::SchemaMismatch;
-  Schema merged = lhs;
-  for (size_t i = 0; i < lhs.fields.size(); ++i) {
-    // The stored batches keep their schema, so nullable data cannot join a non-null column.
-    if (lhs.fields[i].name != rhs.fields[i].name || lhs.fields[i].type != rhs.fields[i].type ||
-        (rhs.fields[i].nullable && !lhs.fields[i].nullable))
-      return IngestStatus::SchemaMismatch;
-  }
-  std::vector<Batch> combined;
-  combined.reserve(existing->table.batches().size() + data.batches().size());
-  for (const auto& b : existing->table.batches()) combined.push_back(b);
-  for (const auto& b : data.batches()) combined.push_back(b);
-  return publish(Table::FromBatches(std::move(merged), std::move(combined)));
+  if (appended && appended->version == it->second.version) return publish(appended->table);
+  const auto& added = rows ? *rows : data;
+  if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;
+  return publish(WithBatches(existing->table, existing->table.batches().size(), added.batches()));
 }
+
+namespace {
+// The batches of `table` and the rows of `added` behind them. A few rows join the batches before them that are not
+// larger, as one new batch. So with one row at a time, sizes grow as in 1, 2, 4 and so on: each row is copied once for
+// each doubling, and the table has few batches, which queries read faster. A batch that has enough rows or bytes for
+// one step of a query stays as it is, and so do large rows, such as long texts: a batch less saves a query about a
+// microsecond, and to copy 32 KB takes longer. Nothing if there is nothing to join.
+std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, const Table& table, const Table& added) {
+  constexpr uint64_t kMostRows = 32768, kMostRowBytes = 32 << 10;
+  const auto most_bytes = joined_batch_bytes;
+  const auto& schema = table.schema();
+  uint64_t rows = 0, bytes = 0;
+  const auto fits = [&](const Batch& batch) {
+    if (batch.num_rows() > kMostRows - rows) return false;
+    auto size = bytes;
+    for (size_t c = 0; c < schema.fields.size() && size <= most_bytes; ++c)
+      size += ColumnRangeBytes(schema.fields[c].type, Columns(batch)[c], 0, batch.num_rows());
+    if (size > most_bytes || size > (rows + batch.num_rows()) * kMostRowBytes) return false;
+    rows += batch.num_rows();
+    bytes = size;
+    return true;
+  };
+  if (!std::ranges::all_of(added.batches(), fits)) return {};
+  const auto stored = table.batches();
+  auto kept = stored.size();
+  while (kept && stored[kept - 1].num_rows() <= rows && fits(stored[kept - 1])) --kept;
+  if (rows && kept == stored.size() && added.batches().size() == 1) return {};
+
+  std::vector<Batch> joined;
+  if (rows) {
+    std::vector<Batch> small(stored.begin() + static_cast<std::ptrdiff_t>(kept), stored.end());
+    small.insert(small.end(), added.batches().begin(), added.batches().end());
+    // Memory for the copy, its padding, and the list of rows to copy, if so much is free. A query that comes meanwhile
+    // can wait for it.
+    struct Notice {
+      MemoryLedger& ledger;
+      ~Notice() { ledger.NotifyRelease(); }
+    } const after_the_budget{*ledger};
+    const auto needed = 2 * bytes + rows * sizeof(SortRow) + (schema.fields.size() + 8) * 1024;
+    const auto runtime = ledger->observer.lock();
+    const auto budget = runtime ? runtime->TryReserve(needed) : nullptr;
+    if (!budget) return {};
+    BudgetResource scratch(budget);
+    std::pmr::vector<SortRow> order(&scratch);
+    order.reserve(rows);
+    for (size_t b = 0; b < small.size(); ++b)
+      for (uint64_t row = 0; row < small[b].num_rows(); ++row) order.push_back({b, row});
+    joined.push_back(MaterializeRows(budget, &scratch, schema, small, order));
+    ExportBatch(joined.back());
+  }
+  return WithBatches(table, kept, joined);
+}
+}  // namespace
 
 uint64_t NextCatalogVersion() noexcept {
   static std::atomic<uint64_t> next{0};
@@ -255,16 +317,16 @@ std::vector<CatalogEntry> CatalogSnapshot::List() const {
   return out;
 }
 
-SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database)
+SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database, std::shared_ptr<MemoryLedger> ledger)
     : database(std::move(shared_database)),
       temp(std::make_shared<DatabaseCatalog>("quixote", "temp")),
-      owns_database_(!database) {
+      owns_database_(!database), ledger_(std::move(ledger)) {
   if (owns_database_) database = std::make_shared<DatabaseCatalog>("quixote", "main");
 }
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
-  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_};
+  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
 }
 
 std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const {
@@ -303,10 +365,38 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
 DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
                                                     Table data, DatabaseCatalog::IngestMode mode,
                                                     const std::function<bool()>& cancelled) {
-  DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
-  std::lock_guard admission(admission_);
-  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled, &retired);
+  using Mode = DatabaseCatalog::IngestMode;
+  const bool appends = mode == Mode::Append || mode == Mode::CreateAppend;
+  for (;;) {
+    // Rows for a stored table take its schema. That looks for nulls, so it happens before the locks.
+    const auto stored = appends ? target.Lookup(schema, name) : std::nullopt;
+    const auto* table = stored ? std::get_if<TableCatalogEntry>(&stored->payload) : nullptr;
+    const auto* columns = table ? &table->table.schema() : nullptr;
+    std::optional<Table> rows;
+    if (columns && *columns != data.schema() && SameColumns(*columns, data.schema())) rows = WithSchema(data, *columns);
+    std::optional<DatabaseCatalog::Appended> appended;
+    if (const auto& added = rows ? *rows : data; ledger_ && columns && *columns == added.schema()) {
+      try {
+        if (auto joined = AppendRows(ledger_, table->table, added))
+          appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+      }
+    }
+    if (cancelled && cancelled()) return DatabaseCatalog::IngestStatus::Cancelled;
+    DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
+    {
+      std::lock_guard admission(admission_);
+      if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+      // `data` stays here until the lock is released, because its memory can be the host's.
+      const auto status = target.IngestTable(schema, name, data, mode, cancelled, &retired, appended ? &*appended : nullptr,
+                                             rows ? &*rows : nullptr);
+      if (status != DatabaseCatalog::IngestStatus::SchemaMismatch) return status;
+    }
+    // Another session can have created or replaced the table meanwhile. Then its present columns count.
+    const auto now = target.Lookup(schema, name);
+    if ((now ? now->version : 0) == (stored ? stored->version : 0)) return DatabaseCatalog::IngestStatus::SchemaMismatch;
+  }
 }
 
 DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, std::string_view schema,
@@ -383,11 +473,22 @@ static std::shared_ptr<const Map> Publish(std::shared_ptr<const Map>& entries, s
 }
 
 template <class Map>
-void SessionCatalog::Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value) {
+void SessionCatalog::Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value,
+                         const std::function<void(const std::string& key)>& check) {
   std::shared_ptr<const Map> previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (check) check(FoldAscii(name));
   previous = Publish(entries, FoldAscii(name), value);
+}
+
+// Fails if the host has a function of another kind by this name.
+template <class Map>
+static void RefuseTaken(const std::shared_ptr<const Map>& others, const std::string& key, std::string_view name,
+                        std::string_view kind) {
+  if (others && others->contains(key))
+    throw EngineError(ErrorCode::Invalid, "cannot register function '" + std::string(name) + "': there is " +
+                                              std::string(kind) + " function with that name");
 }
 
 template <class Map>
@@ -408,9 +509,21 @@ bool SessionCatalog::UnregisterHost(std::string_view name) { return Remove(hosts
 
 void SessionCatalog::RegisterFunction(HostFunction function) {
   const auto shared = std::make_shared<const HostFunction>(std::move(function));
-  Put(functions_, shared->name, shared);
+  Put(functions_, shared->name, shared,
+      [&](const std::string& key) { RefuseTaken(aggregates_, key, shared->name, "an aggregate"); });
 }
 bool SessionCatalog::UnregisterFunction(std::string_view name) { return Remove(functions_, name); }
+
+void SessionCatalog::RegisterAggregate(HostAggregate aggregate) {
+  const auto shared = std::make_shared<const HostAggregate>(std::move(aggregate));
+  Put(aggregates_, shared->name, shared,
+      [&](const std::string& key) { RefuseTaken(functions_, key, shared->name, "a scalar"); });
+}
+bool SessionCatalog::UnregisterAggregate(std::string_view name) { return Remove(aggregates_, name); }
+std::shared_ptr<const HostAggregates> SessionCatalog::Aggregates() const {
+  std::lock_guard lock(admission_);
+  return aggregates_;
+}
 
 void SessionCatalog::RegisterTableFunction(HostTableFunction function) {
   const auto shared = std::make_shared<const HostTableFunction>(std::move(function));
@@ -424,12 +537,14 @@ void SessionCatalog::Close() noexcept {
   std::unique_ptr<OpenedFilesMap> opened;
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
+  std::shared_ptr<const HostAggregates> aggregates;
   std::lock_guard lock(admission_);
   closed_ = true;
   opened = TakeOpened();
   hosts.swap(hosts_);
   functions.swap(functions_);
   table_functions.swap(table_functions_);
+  aggregates.swap(aggregates_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
 }

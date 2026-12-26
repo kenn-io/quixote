@@ -7,6 +7,7 @@
 #include "string_ops.h"
 #include "text_hash.h"
 #include "vendor/arrow/bit_util.h"
+#include <cassert>
 #include <cmath>
 #include <limits>
 
@@ -41,16 +42,6 @@ double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
 
 namespace {
 
-double RoundHalfToEven(double x) noexcept {
-  // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
-  if (!std::isfinite(x) || std::fabs(x) >= 0x1p52) return x;
-  const double lo = std::floor(x);
-  const double frac = x - lo;
-  if (frac > 0.5) return lo + 1.0;
-  if (frac < 0.5) return lo;
-  return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
-}
-
 bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
   const auto exponent = (bits >> 23) & 255;
   if (exponent == 255) return false;
@@ -74,27 +65,31 @@ bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
 }
 }  // namespace
 
-void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends) {
+bool GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends, uint64_t most) {
   ends[0] = 0;
   for (size_t i = 0; i < selection.size(); ++i) {
     int32_t pair[2];
     std::memcpy(pair, offsets + 4 * size_t(selection[i]), 8);
     const auto length = pair[1] - pair[0];
-    if (length > std::numeric_limits<int32_t>::max() - ends[i])
+    if (length > std::numeric_limits<int32_t>::max() - ends[i]) {
+      if (most <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
       throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+    }
     ends[i + 1] = ends[i] + length;
   }
+  return static_cast<uint64_t>(ends[selection.size()]) <= most;
 }
 
 Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& column,
-                     std::span<const uint32_t> selection) {
+                     std::span<const uint32_t> selection, uint64_t most) {
+  assert(!Dictionary(column));
   if (column.offset_width == 8 || selection.empty() || column.validity.size())
-    return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); });
+    return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); }, most);
   const auto* src = column.values.data();
   const auto* offsets = column.offsets.data() + 4 * column.offset;
   auto out_offsets = MutableBuffer::Allocate(budget, CheckedSize(selection.size() + 1, 4));
   auto* ends = reinterpret_cast<int32_t*>(out_offsets.data());
-  GatherStringOffsets(offsets, selection, ends);
+  if (!GatherStringOffsets(offsets, selection, ends, most)) return {};
   auto values = MutableBuffer::Allocate(budget, ends[selection.size()]);
   auto* dest = values.data();
   for (size_t i = 0; i < selection.size(); ++i) {
@@ -333,7 +328,7 @@ bool ExtendedOp(const BoundExpr& e) {
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
-  if (EvaluateIntegers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
+  if (EvaluateNumbers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
   auto type = e.left->type;
   if (e.op == Op::Cast && e.type == Type::Float64 && type.id() == TypeId::Decimal128) {
     // This cast always works, so a row needs nothing but its number.
@@ -447,7 +442,12 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
                         DecimalSum* wide, AggregateStorage& aggregate_storage, KeptStrings* kept) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
   if (e.op == Op::KeepNumber) {
-    if (RankedNumber next; RankedNumbers(e, v).Read(row, next)) KeepNumber(a, *wide, next);
+    const RankedNumbers numbers(e, v);
+    if (RankedNumbers::Key key; numbers.Read(row, key)) {
+      Int128 value;
+      const bool valid = numbers.Value(row, value);
+      KeepNumber(a, *wide, {numbers.Rank(row, key), value, valid});
+    }
     return;
   }
   if (StoresBytes(e.op)) {
@@ -461,13 +461,13 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
     ++a.count;
     return;
   }
-  if (e.type.is_nested()) {
+  if (e.type.is_nested() && e.op == Op::AnyValue) {
     if (!a.count) {
       a.sum = aggregate_storage.strings.size();
       auto& saved = aggregate_storage.strings.emplace_back();
       AppendCell(saved, e.type, CellAt(e.type, v, row));
     }
-  } else if (e.type.has_byte_offsets()) {
+  } else if (e.type.has_byte_offsets() || e.type.is_nested()) {  // the least or greatest list has the least or greatest key
     UpdateStringExtremum(e, *ReadString(v, row), a, aggregate_storage, kept);
   } else {
     auto value = ReadLane(v, row);

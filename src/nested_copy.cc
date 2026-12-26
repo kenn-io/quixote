@@ -15,26 +15,12 @@
 #include "vendor/arrow/bit_util.h"
 
 namespace quixote::detail {
+void StopCheck::Look(uint64_t bytes) {
+  if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, message_);
+  bytes_ = std::min(bytes, kEvery);
+}
+
 namespace {
-class StopCheck {
- public:
-  explicit StopCheck(const QueryState* query) : query_(query) {}
-  // Call it before copying the bytes of a run.
-  void Add(uint64_t bytes) {
-    if (bytes < kEvery - bytes_) {
-      bytes_ += bytes;
-      return;
-    }
-    if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "copy of nested values cancelled");
-    bytes_ = std::min(bytes, kEvery);
-  }
-
- private:
-  static constexpr uint64_t kEvery = 8 << 20;
-  const QueryState* query_;
-  uint64_t bytes_ = kEvery;  // The first call checks.
-};
-
 const uint8_t* Bits(const Buffer& buffer) {
   return buffer.size() ? reinterpret_cast<const uint8_t*>(buffer.data()) : nullptr;
 }
@@ -182,7 +168,7 @@ uint64_t CopyOffsets(std::span<const ColumnRun> runs, Offset* to, bool elements,
 Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, std::span<const ColumnRun> runs,
                 uint64_t count, const QueryState* query) {
   Column out;
-  StopCheck stop(query);
+  StopCheck stop(query, "copy of nested values cancelled");
   const bool nulls = std::ranges::any_of(runs, [&](const ColumnRun& run) { return HasNulls(run, stop); });
   if (nulls) out.validity = CopyBitmap(budget, runs, count, &Column::validity, stop);
   if (!type.is_nested() && !type.has_byte_offsets()) {

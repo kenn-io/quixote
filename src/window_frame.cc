@@ -4,6 +4,7 @@
 #include "temporal.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -27,16 +28,17 @@ Int128 DivideRounding(Int128 value, Int128 divisor, bool up) {
   return quotient + (up ? 1 : -1);
 }
 
-int64_t TicksPerDay(const Type& type) {
-  if (type == Type::Date32) return 1;
-  if (type == Type::Date64()) return 86400000;
-  return 86400 * TicksPerSecond(type.unit());
-}
-
 // Far past any date a key can hold, and small enough for the calendar arithmetic.
 constexpr int64_t kMonthLimit = 10'000'000'000'000;
 
-FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, bool start) {
+// The nanoseconds between two neighbouring values of a date, timestamp or time.
+Int128 TickNanos(const Type& key) {
+  return key.is_date() ? Int128(86'400'000'000'000) / TicksPerDay(key) : Int128(1'000'000'000 / TicksPerSecond(key.unit()));
+}
+
+// The months or the nanoseconds of an interval beside an order key of this type.
+struct Interval { Int128 months, nanos; };
+Interval ReadInterval(int64_t count, const std::string& unit, const Type& key) {
   struct Unit { std::string_view name; int64_t months, micros; };
   constexpr int64_t kDay = 86'400'000'000;
   constexpr Unit units[]{{"year", 12, 0}, {"quarter", 3, 0}, {"month", 1, 0}, {"week", 0, 7 * kDay},
@@ -48,13 +50,17 @@ FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, 
     throw EngineError(ErrorCode::Type, "an interval frame offset requires a date, timestamp or time order key");
   if (it->months) {
     if (key.is_time()) throw EngineError(ErrorCode::Type, "a time order key has no " + unit + " offset");
-    const auto months = SaturatingMultiply(count, it->months);
+    return {SaturatingMultiply(count, it->months), 0};
+  }
+  return {0, Int128(count) * it->micros * 1000};
+}
+
+FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, bool start) {
+  const auto [months, nanos] = ReadInterval(count, unit, key);
+  if (months)
     return {.kind = FrameEdge::Offset,
             .months = static_cast<int64_t>(std::clamp<Int128>(months, -kMonthLimit, kMonthLimit))};
-  }
-  const Int128 tick_nanos = key.is_date() ? Int128(kDay) * 1000 / TicksPerDay(key)
-                                          : Int128(1'000'000'000 / TicksPerSecond(key.unit()));
-  return {FrameEdge::Offset, DivideRounding(Int128(count) * it->micros * 1000, tick_nanos, start)};
+  return {FrameEdge::Offset, DivideRounding(nanos, TickNanos(key), start)};
 }
 
 Int128 IntegerOffset(const ExprNode& literal) {
@@ -126,6 +132,29 @@ std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<
                      : peers && bound.end.kind == FrameEdge::CurrentRow))
     return {};
   return std::make_shared<const BoundFrame>(bound);
+}
+
+std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Type> order) {
+  Decay decay{std::bit_cast<double>(static_cast<int64_t>(mean.decimal)), mean.value != 0, {}};
+  if (mean.right) {
+    if (order.size() != 1)
+      throw EngineError(ErrorCode::Invalid, "a mean that is weighted by time requires one order key");
+    const auto& key = order.front();
+    if (key.id() == TypeId::Decimal128)
+      throw EngineError(ErrorCode::Type, "a mean that is weighted by time requires an integer, floating-point, date or time order key");
+    if (mean.name.empty()) {
+      WindowFrame frame;
+      frame.end.offset = ExprAccess::Make(*mean.right);
+      const auto edge = BindFrame(frame, order)->end;
+      decay.half_life = key.is_floating() ? edge.real : static_cast<double>(edge.distance);
+    } else {
+      const auto [months, nanos] = ReadInterval(mean.right->value, mean.name, key);
+      if (months) throw EngineError(ErrorCode::Invalid, "a half-life must have a fixed length, not months");
+      // It can lie between two values of the key, such as 1.5 seconds.
+      decay.half_life = static_cast<double>(nanos) / static_cast<double>(TickNanos(key));
+    }
+  }
+  return std::make_shared<const Decay>(decay);
 }
 
 bool RunsByRow(const BoundFrame& frame, Op function, Type input) {
@@ -256,6 +285,9 @@ struct FrameRows {
   std::pmr::vector<Partition> partitions;
   std::array<std::pmr::vector<RowRange>, 3> ranges;
   size_t parts = 1;
+  // Whether frames can lie anywhere in a large partition, a few at a time. The frames of a window go
+  // through all of it.
+  bool scattered = false;
   size_t first = kNoRow;  // The input row of the first output row.
 };
 
@@ -599,6 +631,9 @@ struct FunctionContext {
   const WindowFunction& function;
   Type input = Type::Int64;
   unsigned block_bits = 0;
+  // The first order key, for a mean that is weighted by it.
+  size_t order_column = 0;
+  Type order = Type::Int64;
 };
 
 struct FunctionInput {
@@ -627,13 +662,44 @@ class FrameFunction {
       for (size_t i = partition.first; i < partition.first + partition.count; ++i) row(i);
     }
   }
+  // The same for a function that looks at all rows that frames can have before it computes the first one.
+  // prepare(rows) gets the partition. If frames are scattered it gets the rows that they need, and is
+  // called again when others need more. Then it gets three times as many rows as before, so that frames
+  // that go through a whole partition cost little more than if it had been prepared at once.
+  template <class Prepare, class Row>
+  void ForEachPreparedRow(const FunctionInput& input, Prepare prepare, Row row) {
+    for (const auto& partition : input.frames.partitions) {
+      const auto& all = partition.rows;
+      const bool begins = std::exchange(partition_, all.begin) != all.begin;
+      if (begins) prepared_ = {all.begin, all.begin};
+      const auto needed = input.frames.scattered ? Hull(input.frames, partition) : all;
+      if (begins || needed.begin < prepared_.begin || needed.end > prepared_.end) {
+        const auto more = prepared_.end - prepared_.begin;
+        prepared_ = {needed.begin - std::min(more, needed.begin - all.begin), needed.end + std::min(more, all.end - needed.end)};
+        if (window_rows_prepared) *window_rows_prepared += prepared_.end - prepared_.begin;
+        prepare(prepared_);
+      }
+      for (size_t i = partition.first; i < partition.first + partition.count; ++i) row(i);
+    }
+  }
   ColumnCursor Cursor(const FunctionInput& input) const {
     return {input.rows, context_.input, context_.function.column};
   }
   FunctionContext context_;
 
  private:
+  // The rows from the first to the last one of the partition's frames, or none that are not prepared.
+  RowRange Hull(const FrameRows& frames, const FrameRows::Partition& partition) const {
+    RowRange hull{kNoRow, 0};
+    for (size_t part = 0; part < frames.parts; ++part)
+      for (size_t i = partition.first; i < partition.first + partition.count; ++i)
+        if (const auto& range = frames.ranges[part][i]; range.begin < range.end)
+          hull = {std::min(hull.begin, range.begin), std::max(hull.end, range.end)};
+    return hull.begin < hull.end ? hull : RowRange{prepared_.begin, prepared_.begin};
+  }
+
   size_t partition_ = kNoRow;
+  RowRange prepared_{};
 };
 
 class CountRowsInFrame : public FrameFunction {
@@ -866,7 +932,7 @@ class ValueInFrame : public FrameFunction {
     const auto& function = context_.function;
     picked_.resize(input.count);
     auto column = Cursor(input);
-    ForEachRow(input,
+    ForEachPreparedRow(input,
         [&](RowRange rows) {
           if (!function.ignore_nulls) return;
           present_.clear();
@@ -947,8 +1013,70 @@ class ValueInFrame : public FrameFunction {
   }
 
   std::pmr::vector<size_t> picked_;
-  std::pmr::vector<size_t> present_;  // The rows of the partition with a value, to pass over nulls.
+  std::pmr::vector<size_t> present_;  // The prepared rows with a value, to pass over nulls.
   std::array<size_t, 6> ranks_{};
+};
+
+// Keeps the mean of the rows so far and the weight that it has beside the next one.
+class DecayedMean : public FrameFunction {
+ public:
+  using FrameFunction::FrameFunction;
+  Column Evaluate(const FunctionInput& input) override {
+    const auto& decay = *context_.function.decay;
+    const double kept = 1 - decay.alpha, added = decay.adjust ? 1 : decay.alpha;
+    FixedOutput output(context_.budget, input.output, input.count);
+    auto values = Cursor(input);
+    std::optional<ColumnCursor> times;
+    if (decay.half_life) times.emplace(input.rows, context_.order, context_.order_column);
+    ForEachRow(input, [&](RowRange) { seen_ = false; weight_ = 0; },
+        [&](size_t i) {
+          const auto row = input.first + i;
+          if (times) {
+            // Nulls come first or last in the order and have no distance to other rows.
+            if (!times->Valid(row)) return output.SetNull(i);
+            const auto distance = Distance(*times, row);
+            if (weight_) weight_ *= std::exp2(-std::abs(distance) / *decay.half_life);
+          } else {
+            weight_ *= kept;
+          }
+          if (values.Valid(row)) {
+            const auto value = values.Get<double>(row);
+            if (!seen_) {
+              mean_ = value;
+              weight_ = 1;
+            } else {
+              const auto total = weight_ + added;
+              // Not by the difference of the two, which can lose the smaller one or be too large. After an
+              // infinity the shares have no meaning. The sum keeps it, or gives NaN.
+              if (!std::isfinite(mean_)) mean_ += value;
+              else if (value != mean_) mean_ = mean_ * (weight_ / total) + value * (added / total);
+              weight_ = decay.adjust ? total : 1;
+            }
+            seen_ = true;
+          }
+          if (seen_) output.Set(i, mean_);
+          else output.SetNull(i);
+        });
+    return output.Finish();
+  }
+
+ private:
+  // From the time of the last call. Whole numbers are subtracted exactly: two timestamps in nanoseconds are
+  // too large for a double, but their distance is not.
+  double Distance(ColumnCursor& times, size_t row) {
+    if (context_.order.is_floating()) {
+      const auto time = times.Get<double>(row), last = std::exchange(real_time_, time);
+      // Infinities and NaNs have no difference. Two of them are peers in the order.
+      if (time == last || (std::isnan(time) && std::isnan(last))) return 0;
+      return std::isnan(time) || std::isnan(last) ? std::numeric_limits<double>::infinity() : time - last;
+    }
+    const auto time = times.Get<Int128>(row);
+    return static_cast<double>(time - std::exchange(time_, time));
+  }
+  double mean_ = 0, weight_ = 0;
+  Int128 time_ = 0;
+  double real_time_ = 0;
+  bool seen_ = false;
 };
 
 struct TextKey {
@@ -982,7 +1110,7 @@ class DistinctInFrame : public FrameFunction {
         sum_.Add(enter ? value : -value);
       }
     };
-    ForEachRow(input,
+    ForEachPreparedRow(input,
         [&](RowRange rows) { Number(rows, column, input.interrupt); },
         [&](size_t i) {
           for (size_t part = 0; part < input.frames.parts; ++part) {
@@ -1004,11 +1132,12 @@ class DistinctInFrame : public FrameFunction {
     return output.Finish();
   }
 
- private:
   struct Entry {
     Key key;
     size_t row;
   };
+
+ private:
   static constexpr uint32_t kNull = UINT32_MAX;
   static constexpr size_t kKeptEntries = 4096;
 
@@ -1063,8 +1192,8 @@ class DistinctInFrame : public FrameFunction {
   }
 
   size_t base_ = 0;
-  std::pmr::vector<Entry> entries_;     // To sort the values of a partition.
-  std::pmr::vector<uint32_t> ids_;      // For each row of the partition.
+  std::pmr::vector<Entry> entries_;     // To sort the values of the prepared rows.
+  std::pmr::vector<uint32_t> ids_;      // For each of these rows.
   std::pmr::vector<uint32_t> rows_of_;  // How many rows of the frame hold each value.
   std::pmr::vector<double> tree_;
   std::array<MovingFrame, 3> frames_;
@@ -1108,6 +1237,7 @@ std::unique_ptr<FrameFunction> MakeFunction(FunctionContext context) {
     case Op::FirstValue:
     case Op::LastValue:
     case Op::NthValue: return std::make_unique<ValueInFrame>(std::move(context));
+    case Op::EwmMean: return std::make_unique<DecayedMean>(std::move(context));
     default: throw EngineError(ErrorCode::Internal, "no such window function");
   }
 }
@@ -1124,8 +1254,13 @@ class FramedFunctions {
       slot.bounds = size_t(known - bounds_.begin());
       if (known == bounds_.end())
         bounds_.push_back(std::make_unique<FrameBounds>(resource.get(), function.frame, schema, window));
-      slot.function = MakeFunction({resource, budget, function,
-          function.op == Op::CountRows ? Type::Int64 : schema.fields[function.column].type, block_bits});
+      FunctionContext context{resource, budget, function,
+          function.op == Op::CountRows ? Type::Int64 : schema.fields[function.column].type, block_bits};
+      if (window.keys.size() > window.partition_keys) {
+        context.order_column = window.keys[window.partition_keys].column;
+        context.order = schema.fields[context.order_column].type;
+      }
+      slot.function = MakeFunction(std::move(context));
     }
   }
   Column Evaluate(size_t function, Type output, const SortedInput& input, size_t first, size_t count,
@@ -1144,6 +1279,31 @@ class FramedFunctions {
   std::vector<Slot> slots_;
   std::vector<std::unique_ptr<FrameBounds>> bounds_;
 };
+
+struct RangeFunctions::State {
+  explicit State(std::pmr::memory_resource* resource) : frames(resource) { frames.scattered = true; }
+  std::vector<std::unique_ptr<FrameFunction>> functions;
+  FrameRows frames;
+};
+RangeFunctions::RangeFunctions(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+                               const Schema& input, std::span<const WindowFunction> functions, unsigned block_bits)
+    : state_(std::make_unique<State>(resource.get())) {
+  for (const auto& function : functions)
+    state_->functions.push_back(MakeFunction({resource, budget, function,
+        function.op == Op::CountRows ? Type::Int64 : input.fields[function.column].type, block_bits}));
+}
+RangeFunctions::RangeFunctions(RangeFunctions&&) noexcept = default;
+RangeFunctions::~RangeFunctions() = default;
+Column RangeFunctions::Evaluate(size_t function, Type output, std::span<const Batch> batches,
+                                std::span<const size_t> starts, std::span<const Stretch> stretches,
+                                std::span<const RowRange> ranges, const QueryState& query) {
+  auto& frames = state_->frames;
+  frames.partitions.clear();
+  for (const auto& stretch : stretches) frames.partitions.push_back({stretch.first, stretch.count, stretch.rows});
+  frames.ranges[0].assign(ranges.begin(), ranges.end());
+  const SortedInput rows{batches, starts, {}, {}};
+  return state_->functions[function]->Evaluate({rows, frames, 0, ranges.size(), output, Interrupt{query}});
+}
 
 WindowFrames::WindowFrames(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
                            const Schema& input, const WindowPlan& window, unsigned block_bits)
@@ -1240,6 +1400,17 @@ void WindowFrames::AddWorking(WorkingBound& bound, const WindowPlan& window) {
   const auto framed = std::ranges::count_if(window.functions, Handles);
   // Frame bounds of the rows being evaluated, and a block of partial results.
   bound.Add(framed * kInterruptRows, 3 * sizeof(RowRange) + 3 * 2 * sizeof(MomentsFold::Value));
+}
+
+size_t WindowFrames::BytesPerRow(const WindowFunction& function) {
+  switch (function.op) {
+    // The number of the row's value. Then either an entry to sort or, for each value, a count and two sums.
+    case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct:
+      return sizeof(uint32_t) + std::max({sizeof(DistinctInFrame<Int128>::Entry), sizeof(DistinctInFrame<TextKey>::Entry),
+                                          sizeof(uint32_t) + 2 * sizeof(double)});
+    // Its place, in a list that is copied when it grows to twice the size.
+    default: return function.ignore_nulls ? 3 * sizeof(size_t) : 0;
+  }
 }
 
 Column WindowFrames::Evaluate(size_t function, Type output, const SortedInput& input, size_t first, size_t count,

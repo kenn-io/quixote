@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "kernels_visit.h"
+#include "list_column.h"
 #include "nested.h"
 #include "nested_copy.h"
+#include "nested_key.h"
 #include "kernels_output.h"
 #include "profile.h"
 #include "range_selection.h"
@@ -49,17 +51,15 @@ std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Colu
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows.data()),
                         [&](size_t row, unsigned n) { return predicate.Mask(row, n); });
   }
-  // Visit only words containing survivors. Each test consumes its input
-  // position before the in-place write can reach it.
+  // Visit only words containing survivors. Each word is read before the in-place write can reach it.
   size_t selected = 0;
   for (size_t i = 0; i < rows.size();) {
     const uint64_t base = rows[i] & ~uint32_t{63};
-    auto mask = predicate.Mask(base, std::min<uint64_t>(64, count - base));
-    do {
-      const uint32_t row = rows[i++];
-      rows[selected] = row;
-      selected += (mask >> (row - base)) & 1;
-    } while (i < rows.size() && rows[i] < base + 64);
+    uint64_t open = 0;
+    do open |= uint64_t{1} << (rows[i++] - base);
+    while (i < rows.size() && rows[i] < base + 64);
+    for (auto mask = predicate.Mask(base, std::min<uint64_t>(64, count - base), open); mask; mask &= mask - 1)
+      rows[selected++] = static_cast<uint32_t>(base + std::countr_zero(mask));
   }
   return selected;
 }
@@ -112,7 +112,8 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
   }
   const bool pair = predicate.left && predicate.right &&
       predicate.left->op == Op::Column && predicate.right->op == Op::Column;
-  if (pair || predicate.op == Op::And || predicate.op == Op::Or ||
+  const bool text = (predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets();
+  if (pair || text || predicate.op == Op::And || predicate.op == Op::Or ||
       predicate.op == Op::Not || predicate.op == Op::IsIn) {
     if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))
       return *matched;
@@ -196,18 +197,19 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   }
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
-  bool first = !prefix;
+  // Whether the next condition sees every row. Then it needs no list of rows, which costs more than a loop over a block.
+  bool all = !prefix;
   const auto predicates = std::span(plan.predicates).first(std::min(end, plan.predicates.size()));
-  const auto ranges = first ? BindScanRanges(predicates, input, begin) : FilterRanges{};
+  const auto ranges = all ? BindScanRanges(predicates, input, begin) : FilterRanges{};
   if (ranges.size) {
     active = SelectRanges(ranges.view(), count, reinterpret_cast<std::byte*>(selection.data()));
     if (!active) return {};
-    first = false;
+    all = active == count;
   }
   for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
-    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), first ? count : active, first);
+    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), active, all);
     if (!active) break;
-    first = false;
+    all = active == count;
   }
   return {selection.data(), active};
 }
@@ -276,12 +278,25 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   columns.reserve(plan.values.size() + (row_positions.has_value() ? 1 : 0));
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey) {
+      scratch.next = 0;
+      const auto values = Evaluate(scratch, *expr.left, input, begin, count, selection);
+      if (const auto row = FirstError(values, {}, count, selection, false))
+        ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+      const auto at = [&](size_t i) -> uint64_t { return filtered ? (*selection)[i] : i; };
+      columns.push_back(expr.op == Op::EncodeKey ? EncodeKeys(budget, expr.left->type, values, rows, at, scratch.query) :
+          DecodeKeys(budget, expr.type, rows, [&](size_t i) -> StringValue {
+            return IsValid(values, at(i)) ? ReadString(values, at(i)) : std::nullopt;
+          }, scratch.query));
+      continue;
+    }
     if (expr.type.is_nested() && expr.op != Op::Column) {
       scratch.next = 0;
       auto value = Evaluate(scratch, expr, input, begin, count, selection);
       if (const auto row = FirstError(value, {}, count, selection, false))
         ThrowFailure(scratch, expr, input, begin, count, *row);
-      columns.push_back(PackCells(budget, expr.type, rows, [&](size_t i) {
+      auto lists = PackLists(budget, expr.type, value, count, selection, scratch.query);
+      columns.push_back(lists ? std::move(*lists) : PackCells(budget, expr.type, rows, [&](size_t i) {
         return CellAt(expr.type, value, filtered ? (*selection)[i] : i);
       }));
       continue;

@@ -18,7 +18,9 @@ class Decoder {
   void StartLiteral(size_t length);
   void StartCopy(size_t length, size_t distance);
   void SnappyTag();
+  void SnappyTags(size_t& quantum);
   void Lz4Sequence();
+  void Lz4Sequences(size_t& quantum);
   std::span<const std::byte> input_;
   std::span<std::byte> output_;
   ParquetCompression codec_ = ParquetCompression::Snappy;

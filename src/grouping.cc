@@ -2,6 +2,7 @@
 #include "grouping.h"
 #include "collected.h"
 #include "distinct_group.h"
+#include "group_keys.h"
 #include "text_hash.h"
 #include "group_probe.h"
 #include "string_ops_view.h"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -131,14 +133,14 @@ void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uin
   int num_missing;
   if (key_count_ == 1) {
     num_missing = table.find_one_batch(count, hashes.data(), keys.data(), valid.data(),
-        keys_.data(), valid_.data(), ids.data(), missing.data());
+        keys_.data(), valid_.data(), slots.data(), ids.data(), missing.data());
   } else {
     table.early_filter(count, hashes.data(), matches.data(), slots.data());
     table.find(count, hashes.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
     swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &num_missing, missing.data());
   }
   if (!num_missing) return;
-  table.map_new_keys(num_missing, missing.data(), hashes.data(), ids.data(), &temp, equal, append,
+  table.map_new_keys(num_missing, missing.data(), hashes.data(), slots.data(), ids.data(), &temp, equal, append,
                      &input);
 }
 #else
@@ -352,11 +354,146 @@ uint64_t GroupState::CountReader::Get(size_t offset) {
   return counts[offset % kBlockKeys];
 }
 
+namespace {
+constexpr size_t kKeySample = 1024;
+// How many different keys there are at least where these come from, if all of them are equally frequent. If two of 1,024
+// are equal by chance, there are about half a million. The repeats are few, so chance counts for much, and this takes
+// more of them than it finds. If some keys are more frequent, there are more than this says, and the groups will show it.
+[[gnu::noinline]] uint64_t ExpectedKeys(std::span<const int64_t> sample) {
+  std::array<int64_t, 2 * kKeySample> slots;
+  std::array<bool, 2 * kKeySample> used{};
+  uint64_t repeats = 0;
+  for (const auto key : sample) {
+    size_t slot = uint64_t(key) * 0x9e3779b97f4a7c15 >> 53;
+    while (used[slot] && slots[slot] != key) slot = (slot + 1) % slots.size();
+    repeats += used[slot];
+    used[slot] = true;
+    slots[slot] = key;
+  }
+  const uint64_t rows = sample.size();
+  const auto likely = static_cast<uint64_t>(static_cast<double>(repeats) + 2 * std::sqrt(static_cast<double>(repeats)) + 1);
+  return std::max(rows - repeats, repeats * 4 < rows ? rows * rows / (2 * likely) : 0);
+}
+}  // namespace
+
+// Whether each group of the hash table has a place in arrays with 16 bits for a count. NULL has none, and a larger count
+// would take memory beyond the arrays, which AccumulateDense does not count.
+bool GroupState::FitsCounters() const {
+  return std::ranges::find(valid_, uint8_t{0}) == valid_.end() &&
+      std::ranges::all_of(accumulators_, [](const Accumulator& a) { return a.count <= UINT16_MAX; });
+}
+
+void GroupState::StartDense(size_t words, bool blocks) {
+  refused_rows_ = 0;
+  distinct_bits_.resize(words);
+  if (aggregate_count_) {
+    if (blocks) dense_counts_.resize(words / kDenseBlockWords);
+    else dense_counts_.emplace_back(words * 64);
+  }
+  if (keys_.empty()) return;
+  AddToDense(*this);
+  std::pmr::vector<int64_t>(resource_).swap(keys_);
+  std::pmr::vector<uint8_t>(resource_).swap(valid_);
+  std::pmr::vector<Accumulator>(resource_).swap(accumulators_);
+  std::pmr::vector<GroupHash>(resource_).swap(hashes_);
+  std::pmr::vector<uint32_t>(resource_).swap(slots_);
+}
+
+bool GroupState::FitsDense(const GroupState& hashed) const {
+  assert(!distinct_bits_.empty() && hashed.packed_rows_.empty() && !hashed.appended_);
+  return hashed.distinct_bits_.empty() &&
+      std::ranges::all_of(hashed.valid_, [](uint8_t valid) { return valid != 0; }) &&
+      std::ranges::all_of(hashed.keys_, [&](int64_t key) {
+        return key >= distinct_base_ && (uint64_t(key) - uint64_t(distinct_base_)) / 64 < distinct_bits_.size();
+      });
+}
+
+void GroupState::AddToDense(const GroupState& hashed) {
+  const bool blocks = dense_counts_.size() > 1;
+  for (size_t id = 0; id < hashed.keys_.size(); ++id) {
+    const auto offset = uint64_t(hashed.keys_[id]) - uint64_t(distinct_base_);
+    if (aggregate_count_) {
+      const auto index = blocks ? offset / kBlockKeys : 0;
+      // Before the bit is set, which would count as the first contribution.
+      if (blocks && dense_counts_[index].size() != kBlockKeys) ExpandBlock(index);
+      auto& low = dense_counts_[index][blocks ? offset % kBlockKeys : offset];
+      const uint64_t count = low + hashed.accumulators_[id].count;
+      low = static_cast<uint16_t>(count);
+      if (count >> 16) count_carries_[offset] += count >> 16 << 16;
+    }
+    auto& word = distinct_bits_[offset / 64];
+    const auto bit = uint64_t{1} << (offset % 64);
+    distinct_count_ += !(word & bit);
+    word |= bit;
+  }
+}
+
+// Starts the arrays for a batch whose keys lie between `low` and `high`, if they are worth their memory. `read` gives its
+// first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows changes how that
+// is compiled.
+template <class Read>
+[[gnu::noinline]] bool GroupState::ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit,
+                                               size_t contexts, Read read) {
+  uint64_t groups = size(), needed = 0;
+  const auto extend = [&](int64_t key) {
+    low = std::min(low, key);
+    high = std::max(high, key);
+  };
+  const auto refuse = [&](uint64_t until) {
+    refused_rows_ = rows;
+    refused_groups_ = until;
+    refused_low_ = low;
+    refused_high_ = high;
+    return false;
+  };
+  // The arrays have a bit for each key in the range, and two bytes if they count, whether it comes or not. So there must
+  // be enough groups for the range, already or by what the first rows show. For a small range they take half a MiB at
+  // most and are fast with few groups too. With many contexts the counters come in blocks, as they are needed.
+  const bool blocks = contexts > 16;
+  const auto enough = [&] {
+    constexpr uint64_t kSmallRange = uint64_t{1} << 18;
+    const uint64_t range = uint64_t(high) - uint64_t(low);
+    needed = range / (!aggregate_count_ ? 4096 : blocks ? 1024 : 512);
+    if (range < kSmallRange || needed < groups) return true;
+    std::array<int64_t, kKeySample> sample;
+    const auto first = std::span(sample).first(std::min(rows, kKeySample));
+    read(first);
+    groups = std::max(groups, std::min(ExpectedKeys(first), std::max<uint64_t>(rows, all_rows)));
+    return needed < groups;
+  };
+  if (refused_rows_) {
+    extend(refused_low_);
+    extend(refused_high_);
+  }
+  // The keys of the hash table are only read if the arrays have a chance without them.
+  if (!enough()) return refuse(needed);
+  for (const auto key : keys_) extend(key);
+  if (!enough()) return refuse(needed);
+  if (size() && !FitsCounters()) {
+    refused_rows_ = 0;
+    return false;
+  }
+  const auto base = low & ~int64_t{4095};
+  const auto words = std::bit_ceil((uint64_t(high) - uint64_t(base)) / 64 + 1);
+  if (words > byte_limit / (8 + (aggregate_count_ ? 64 * sizeof(uint16_t) : 0))) return refuse(2 * std::max(size(), rows));
+  distinct_base_ = low >= 0 && uint64_t(high) / 64 < words ? 0 : base;
+  // With fewer contexts each sees more repeats, often enough to
+  // expand every block. Keep direct counters for those scans.
+  StartDense(words, blocks && words > kDenseBlockWords);
+  return true;
+}
+
 // Budget for a membership bit and, for COUNT, a full counter per key even
 // when the context can start with just the membership bitmap.
 bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, uint64_t count,
-                                 Selection selection, uint64_t byte_limit, size_t contexts) {
-  if (key_count_ != 1 || aggregate_count_ > 1 || (size() && distinct_bits_.empty())) return false;
+                                 Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows) {
+  if (key_count_ != 1 || aggregate_count_ > 1) return false;
+  const auto rows = selection ? selection->size() : count;
+  // The arrays were refused, for the few groups in the range of their keys or for want of memory. So the first batches
+  // started a hash table. Enough groups or a batch twice as large decide again. To move a group takes less time than it
+  // took to find it.
+  if (size() && distinct_bits_.empty() && (!refused_rows_ || (size() <= refused_groups_ && rows / 2 <= refused_rows_)))
+    return false;
   const auto& expr = *plan.keys[0];
   if (expr.op != Op::Column || (expr.type != Type::Int32 && expr.type != Type::Date32 &&
       expr.type != Type::Int64)) return false;
@@ -368,7 +505,6 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
     if (agg.op == Op::Count && agg.left->op == Op::Column) operand = &input[agg.left->column];
     else if (agg.op != Op::CountRows) return false;
   }
-  const auto rows = selection ? selection->size() : count;
   if (!rows) return true;
   const IntegerKeyLanes lanes{key.values.data(), nullptr, key.offset + begin, 0};
   auto map = [&]<class T, bool selected>() {
@@ -379,25 +515,10 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       low = std::min(low, value);
       high = std::max(high, value);
     }
-    if (distinct_bits_.empty()) {
-      const auto base = low & ~int64_t{4095};
-      const uint64_t width = uint64_t(high) - uint64_t(base);
-      // A Parquet page can sample the whole column domain. Bound its
-      // expansion in bytes as well as by the number of observed rows.
-      if (width / 16384 >= rows) return false;
-      const auto words = std::bit_ceil(width / 64 + 1);
-      if (words > byte_limit / (8 + (aggregate_count_ ? 64 * sizeof(uint16_t) : 0))) return false;
-      distinct_base_ = low >= 0 && uint64_t(high) / 64 < words ? 0 : base;
-      distinct_bits_.resize(words);
-      if (aggregate_count_) {
-        // With fewer contexts each sees more repeats, often enough to
-        // expand every block. Keep direct counters for those scans.
-        if (contexts > 16 && words > kDenseBlockWords)
-          dense_counts_.resize(words / kDenseBlockWords);
-        else
-          dense_counts_.emplace_back(words * 64);
-      }
-    }
+    // If as many of the later rows are selected as here.
+    if (distinct_bits_.empty() && !ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
+          for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
+        })) return false;
     if (low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size())
       return false;
     const auto* validity = operand && operand->validity.size()
@@ -1611,6 +1732,33 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   }
 }
 
+void GroupState::MapGroups(const GroupState& other, std::span<const uint32_t> rows, std::span<uint32_t> ids) {
+  if (size() != hashes_.size() || other.size() != other.hashes_.size())
+    throw EngineError(ErrorCode::Internal, "cannot map packed groups");
+  // The number of an interned key belongs to the pool of its state.
+  const bool translate = std::ranges::any_of(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); });
+  std::pmr::vector<int64_t> key(key_count_, resource_);
+  for (size_t r = 0; r < rows.size(); ++r) {
+    const auto valid = other.Valid(rows[r]);
+    if (!translate) {
+      ids[r] = FindOrInsert(other.Key(rows[r]), valid, other.hashes_[rows[r]]);
+      continue;
+    }
+    std::ranges::copy(other.Key(rows[r]), key.begin());
+    GroupHash hash = 0;
+    for (size_t c = 0; c < key_count_; ++c) {
+      if (valid[c] && InternedGroupKey(plan.keys[c]->type)) key[c] = strings.Intern(other.strings, static_cast<size_t>(key[c]));
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      const auto part = HashNumericGroupKey(key[c], valid[c]);
+      hash = c == 0 ? part : CombineGroupHashes(hash, part);
+#else
+      hash = HashGroupKey(hash, key[c], valid[c]);
+#endif
+    }
+    ids[r] = FindOrInsert(key, valid, hash);
+  }
+}
+
 void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (compact_sums_ && other.compact_sums_) {
@@ -2179,100 +2327,28 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
 #endif
   struct Input {
     GroupState& groups;
-    std::span<const int64_t> keys;
-    std::span<const uint8_t> valid;
+    KeyRows rows;
   };
   static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected,
       const uint32_t* gids, uint32_t* mismatches, uint16_t* output, void* context) {
-    const auto& in = *static_cast<const Input*>(context);
-    const auto& groups = in.groups;
-    const auto width = groups.key_count_;
-    const auto* stored_keys = groups.keys_.data();
-    const auto* stored_valid = groups.valid_.data();
-    const auto* kdata = in.keys.data();
-    const auto* vdata = in.valid.data();
-    uint32_t out = 0;
-    auto compare = [&]<bool Selected>(auto matches) {
-      for (int i = 0; i < count; ++i) {
-        const auto row = Selected ? selected[i] : i;
-        if (!matches(row, gids[row])) output[out++] = row;
-      }
-    };
-    auto compare_rows = [&](auto matches) {
-      if (selected) compare.template operator()<true>(matches);
-      else compare.template operator()<false>(matches);
-    };
-    if (width == 1) {
-      compare_rows([&](int row, uint32_t id) {
-        return stored_keys[id] == kdata[row] && stored_valid[id] == vdata[row];
-      });
-    } else if (width == 2) {
-      compare_rows([&](int row, uint32_t id) {
-        const size_t r2 = static_cast<size_t>(row) * 2;
-        const size_t i2 = static_cast<size_t>(id) * 2;
-        return stored_keys[i2] == kdata[r2] && stored_keys[i2 + 1] == kdata[r2 + 1] &&
-               stored_valid[i2] == vdata[r2] && stored_valid[i2 + 1] == vdata[r2 + 1];
-      });
-    } else {
-      compare_rows([&](int row, uint32_t id) {
-        const auto* k = kdata + static_cast<size_t>(row) * width;
-        const auto* v = vdata + static_cast<size_t>(row) * width;
-        const size_t off = static_cast<size_t>(id) * width;
-        return std::equal(k, k + width, stored_keys + off) &&
-               std::equal(v, v + width, stored_valid + off);
-      });
-    }
-    *mismatches = out;
+    const auto& [groups, rows] = *static_cast<const Input*>(context);
+    *mismatches = DifferentKeys(groups.key_count_, count, selected, gids, rows, {groups.keys_.data(), groups.valid_.data()}, output);
   };
   static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
     if (!count) return;
-    const auto& in = *static_cast<const Input*>(context);
-    auto& groups = in.groups;
-    const auto width = groups.key_count_;
-    const size_t old_groups = groups.keys_.size() / width;
-    const size_t new_groups = old_groups + static_cast<size_t>(count);
-    if (new_groups > std::numeric_limits<uint32_t>::max())
-      throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-    groups.keys_.resize(CheckedSize(new_groups, width));
-    groups.valid_.resize(CheckedSize(new_groups, width));
-    for (int i = 0; i < count; ++i) {
-      const size_t row = selected[i];
-      const size_t dst = (old_groups + static_cast<size_t>(i)) * width;
-      const size_t src = row * width;
-      std::memcpy(groups.keys_.data() + dst, in.keys.data() + src, width * sizeof(int64_t));
-      std::memcpy(groups.valid_.data() + dst, in.valid.data() + src, width * sizeof(uint8_t));
-    }
-    groups.accumulators_.resize(CheckedSize(new_groups, groups.aggregate_count_));
+    auto& [groups, rows] = *static_cast<Input*>(context);
+    const auto size = AppendKeys(groups.key_count_, count, selected, rows, groups.keys_, groups.valid_);
+    groups.accumulators_.resize(CheckedSize(size, groups.aggregate_count_));
     if (groups.decimal_count_)
-      groups.decimal_sums_.resize(CheckedSize(new_groups, groups.decimal_count_));
+      groups.decimal_sums_.resize(CheckedSize(size, groups.decimal_count_));
   };
 
-  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
-  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
-  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
-  for (size_t begin = 0; begin < hashes.size();) {
-    const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
-    const auto ksub = keys.subspan(begin * key_count_, cnt * key_count_);
-    const auto vsub = valid.subspan(begin * key_count_, cnt * key_count_);
-    const auto hsub = hashes.subspan(begin, cnt);
-    const auto isub = ids.subspan(begin, cnt);
-    Input input{*this, ksub, vsub};
-    const int n = static_cast<int>(cnt);
-    table.prefetch_blocks(n, hsub.data());
-    int num_missing = 0;
-    if (key_count_ == 1) {
-      num_missing = table.find_one_batch(n, hsub.data(), ksub.data(), vsub.data(),
-                                         keys_.data(), valid_.data(), isub.data(), missing.data());
-    } else {
-      table.early_filter(n, hsub.data(), matches.data(), slots.data());
-      table.find(n, hsub.data(), matches.data(), slots.data(), isub.data(), &temp, equal, &input);
-      swiss_util::bit_util::bits_to_indexes(0, n, matches.data(), &num_missing, missing.data());
-    }
-    if (num_missing) {
-      table.map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hsub.data(),
-                         isub.data(), &temp, equal, append, &input);
-    }
-    begin += cnt;
+  for (size_t begin = 0; begin < hashes.size(); begin += SwissTable::kMiniBatchLength) {
+    const auto count = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
+    Input input{*this, {keys.data() + begin * key_count_, valid.data() + begin * key_count_}};
+    const SwissTable::OneKey one{input.rows.keys, input.rows.valid, keys_.data(), valid_.data()};
+    table.map(static_cast<int>(count), hashes.data() + begin, ids.data() + begin, &temp, equal, append, &input,
+              key_count_ == 1 ? &one : nullptr);
   }
 }
 
@@ -2307,7 +2383,7 @@ void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t
       auto bytes = TakeText(record, width);
       if (StoresBytes(expr.op)) {
         MergeCollected(expr, target, aggregate_storage, bytes, acc.count);
-      } else if (expr.type.is_nested()) {
+      } else if (expr.type.is_nested() && expr.op == Op::AnyValue) {
         if (!target.count) {
           target.sum = aggregate_storage.strings.size();
           aggregate_storage.strings.emplace_back(bytes);
@@ -2809,6 +2885,7 @@ void GroupState::Reset() {
   std::pmr::vector<CountBlock>(resource_).swap(dense_counts_);
   count_carries_.clear();
   distinct_count_ = 0;
+  refused_rows_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;
   partition_indexed_ = false;

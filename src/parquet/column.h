@@ -71,6 +71,13 @@ class ColumnReader {
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // For errors. The names must outlive the reader.
   void SetSource(std::string_view column, std::string_view file) { name_ = column; file_ = file; }
+  // Delivers these values, which are all alike, in place of those in the file, and never needs a page. They
+  // have the width of StorageWidth and are enough for one batch.
+  void SetConstant(Buffer values) {
+    constant_ = std::move(values);
+    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+  }
+  bool constant() const { return constant_.size() != 0; }
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   void StartAt(int64_t row, int64_t page_start = 0) {
@@ -86,6 +93,8 @@ class ColumnReader {
     return !prefix_ && page_left_;
   }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
+  // The pages are not from the file, so a profile must not count them.
+  void SetMadeUp() { made_up_ = true; }
   bool decoding() const;
   // A suspended page that uses the context's Zstd state or holds a Brotli window.
   bool owns_decoder() const;
@@ -96,6 +105,9 @@ class ColumnReader {
   Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  // For text or binary data: as Read, but the rows that are not in `selection` have no bytes.
+  Column ReadSpread(uint32_t count, std::span<const uint32_t> selection,
+                    std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare. The terms belong to the scan and apply to this
   // column for the whole row group, including dictionary-to-PLAIN changes.
   // With entry_filters the caller tests more conditions on the dictionary's
@@ -106,7 +118,13 @@ class ColumnReader {
     entry_filters_ = entry_filters;
     filter_rows_ = rows_left_;
   }
+  // How long the next `rows` texts of the loaded page are together. The first is a limit that costs nothing. The second
+  // looks at each of them. Zero for other types, and for nested values: their reader decodes a row group before it
+  // gives the first row.
+  uint64_t MostTextBytes(uint32_t rows);
+  uint64_t NextTextBytes(uint32_t rows);
   uint32_t DictionarySize() const { return dictionary_size_; }
+  uint32_t EntryBytes(uint32_t entry) const;
   // Testing entries costs more than testing rows when few entries repeat. The
   // number of rows is that of the whole chunk, some of which may be PLAIN.
   bool MostlyDistinct() const { return entry_filters_ && dictionary_size_ > filter_rows_ / 4 * 3; }
@@ -126,7 +144,7 @@ class ColumnReader {
   }
   // Whether Skip needs nothing from the page: it was skipped, or ends there.
   bool CanSkipUnread(uint32_t count) const {
-    return skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
+    return constant() || skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
   }
   // Rows left in a page that was skipped because every one of them is rejected.
   uint32_t RejectedRows() const { return rejected_page_ ? page_left_ : 0; }
@@ -135,6 +153,14 @@ class ColumnReader {
   void ProjectLengths() { project_lengths_ = true; }
   Column ReadLengths(uint32_t count, std::optional<std::span<const uint32_t>> selection,
                      std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  // Set before Prepare if the output can have the numbers of dictionary entries: see Dictionary in utf8.h. The
+  // reader is asked for the rows of a part of the row group, `part_rows` in all.
+  void AllowCoded(int64_t part_rows) { coded_rows_ = part_rows; }
+  // As Read, ReadSelected or GatherStrings for the numbers. Returns nothing, and has read nothing, if the page has
+  // no dictionary or too few of the rows share an entry: then the text of each row is the shorter way.
+  std::optional<Column> ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
+                                  std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  std::optional<Column> GatherCoded(const Column& ids, uint32_t count, std::span<const uint32_t> selected);
   // GatherStrings, for lengths.
   Column GatherLengths(const Column& ids, std::span<const uint32_t> selected) const;
   Column FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches);
@@ -164,6 +190,7 @@ class ColumnReader {
   Column PackNarrow(Column physical, size_t rows) const;
   Column ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& levels,
                       std::optional<std::span<const uint32_t>> selection = {});
+  Buffer constant_;
   bool boolean_rle_ = false;
   uint32_t boolean_offset_ = 0;
   std::shared_ptr<NestedReader> assembled_;
@@ -193,6 +220,11 @@ class ColumnReader {
   bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;
   Buffer dictionary_lengths_;  // One int32 per dictionary entry.
   int64_t filter_rows_ = 0;
+  bool PaysCoded(uint32_t count, size_t rows) const;
+  Column Coded(MutableBuffer numbers, MutableBuffer validity);
+  int64_t coded_rows_ = 0;
+  std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
+  std::optional<uint32_t> longest_entry_;  // Of string_dictionary_, once somebody has asked.
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
@@ -211,7 +243,7 @@ class ColumnReader {
   std::shared_ptr<parquet_gzip::Decoder> gzip_;
   std::shared_ptr<parquet_brotli::Decoder> brotli_;
   DecodedPages* pages_;
-  bool save_pages_;
+  bool save_pages_, made_up_ = false;
   int64_t page_offset_ = 0;
   Page encoded_;
   MutableBuffer decoded_;
@@ -220,7 +252,7 @@ class ColumnReader {
   Codec codec_;
   Type type_;
   ValueEncoding physical_, encoding_;
-  bool narrow_dictionary_ = false;
+  ValueEncoding dictionary_encoding_;  // Of the entries. A decimal can have other ones than its plain pages.
   bool dictionary_fits_ = false;  // Every INT32 entry fits the column's narrower integer type.
   Buffer dictionary_;
   uint32_t dictionary_size_ = 0;

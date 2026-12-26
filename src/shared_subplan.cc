@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
 #include "column_pruning.h"
+#include "filter_pushdown.h"
 #include "host_function.h"
 #include "iterate.h"
 #include "scan_predicate.h"
+#include "semi_joins.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
@@ -84,10 +86,13 @@ void SharedReader::Release() noexcept {
 }
 
 InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
-  std::optional<Table> retired, unread;
+  // Both are freed after the lock. `rows` keeps what this call reads: the last reader can take the
+  // table away while the rows are copied without the lock.
+  std::optional<Table> rows, unread;
   std::unique_lock lock(output->mutex);
   if (!output->table || output->finished || query.IsTerminal()) return result;
-  const auto& table = *output->table;
+  rows = output->table;
+  const auto& table = *rows;
   const auto batches = table.batches();
   if (coalesce && !packed) {
     auto budget = query.budget();
@@ -135,11 +140,7 @@ InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
     if (coalesce && next < batches.size()) return InvokeResult::Ready;
   }
   if (active) return InvokeResult::Waiting;
-  if (coalesce) {
-    auto combined = MakeTable(table.schema(), resource, std::move(*packed));
-    retired.swap(output->table);
-    output->table.emplace(std::move(combined));
-  }
+  if (coalesce) output->table = MakeTable(table.schema(), resource, std::move(*packed));
   packed.reset();
   if (readers.empty()) unread.swap(output->table);
   output->finished = true;
@@ -175,9 +176,10 @@ void SourceReplay::Cancel(BatchSource& source) {
 
 void SourceReplay::StopReader(BatchSource& source) {
   if (Stopped()) Cancel(source);
+  std::optional<Batch> pending;  // Freed after the lock, because that can run host code.
   std::lock_guard lock(mutex_);
   if (batches_) DropConsumed();
-  if (Stopped()) pending_.reset();
+  if (Stopped()) pending.swap(pending_);
 }
 
 bool SourceReplay::Consumed(size_t ordinal) const {
@@ -236,7 +238,7 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
   if (eof_) return true;
   if (std::exchange(reading_, true)) return false;
   lock.unlock();
-  query.StartStreamRead([this, input, &query] {
+  query.StartHostCall([this, input, &query] {
     std::optional<Batch> next;
     try { next = ReadSource(*input->source, query); }
     catch (const EngineError& error) {
@@ -249,7 +251,10 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
     }
     {
       std::lock_guard guard(mutex_);
-      if (!Stopped()) pending_ = std::move(next);
+      if (!Stopped()) {
+        pending_ = std::move(next);
+        next.reset();  // Moving copies the reference. The last one must not go on this thread, as in a stage.
+      }
       eof_ = !pending_;
       reading_ = false;
     }
@@ -335,7 +340,7 @@ size_t OrderDependentStages(const BoundPlan& plan) {
   };
   size_t count = 0;
   for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-    count += stage->row_limit.has_value() + stage->ExtendsRows() +
+    count += stage->row_limit.has_value() + stage->CanAnswerDifferently() +
              (stage->aggregate && !std::ranges::all_of(stage->values, order_free));
   }
   return count;
@@ -690,7 +695,9 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   auto [root, producers] = BuildPlan(data, collect, contexts);
+  PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
+  UseSemiJoins(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);
 }

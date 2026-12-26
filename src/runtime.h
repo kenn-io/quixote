@@ -10,6 +10,7 @@
 
 #include "memory.h"
 #include "executor.h"
+#include "regex_engine.h"
 #include "quixote/runtime.h"
 
 namespace quixote {
@@ -24,6 +25,18 @@ struct QueryQueueLink {
   QueryState* next = nullptr;
 };
 using Invocation = std::function<InvokeResult(QueryState&, std::size_t)>;
+
+// A context whose thread others wait for goes on for a while, because its data is in the caches of
+// that thread. Tests change the lengths and the clock.
+struct TimeSlices {
+  // Nanoseconds from the first look that finds somebody waiting.
+  std::atomic<int64_t> length{5'000'000};
+  // The same while a query waits that has no thread at all.
+  std::atomic<int64_t> length_for_new{200'000};
+  std::atomic<int64_t (*)()> now;
+  TimeSlices();
+};
+TimeSlices& TimeSliceSettings();
 
 struct ExecutionContext {
   explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}
@@ -45,18 +58,39 @@ class QueryState {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
   bool IsTerminal() const noexcept;
-  // A different query currently has runnable CPU work without an I/O dependency.
+  // A different query has a CPU task, or is ready for one. A thread that idles now will soon be needed then. Any thread
+  // can ask, also one that has no CPU task.
+  bool OthersWork() const noexcept;
+  // A different query has runnable CPU work without an I/O dependency, and the time slice of the
+  // context on this thread is over.
   bool ShouldYield() const;
   void RestrictWorkingMemory(uint64_t additional_bytes);
+  // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
+  // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
-  // Reads the next batch of a stream or calls a host function, which can take forever. The read belongs to no
-  // context: one that waited for it could not hand on the rows that it holds. `body` wakes the query when there
-  // is something to do.
-  void StartStreamRead(std::function<void()> body);
+  // Runs code of the host, which can wait forever: the next read of a source, a call of a function. Only for a
+  // context that runs. The call has a thread of its own and belongs to no context: one that waited for it could not
+  // hand on the rows that it holds. `body` wakes the query when there is something to do. The query does not end while
+  // `body` runs. If it has ended before, `body` is destroyed without a call. An exception of `body` fails the query.
+  // Throws ResourceLimit if the system gives no thread.
+  void StartHostCall(std::function<void()> body);
+  // Runs `work` on this thread and on up to `helpers` others that may wait too. Only for the body of a host call, and
+  // as RuntimeAccess::ShareWaiting.
+  void ShareHostCall(std::size_t helpers, const std::function<void()>& work);
+  // Like StartIO, for the last step of a query, which publishes its result. `body` runs once no other task of the
+  // query runs or is ready to. So nothing can fail after it, and an error or a cancel before it keeps it from
+  // running. No thread waits for that. Call it when all input of the last step has arrived.
+  void StartPublish(std::size_t context, std::function<void()> body);
+  // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
+  // itself, without StartPublish.
+  bool IsLastTask() const noexcept;
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
+  // The table of states for a regular expression, which all contexts of this query share. Only for a
+  // context that runs.
+  RegexTable* TableOf(const std::shared_ptr<const RegexProgram>& program) const { return regexes_.Find(program, budget_); }
   void Cancel() noexcept;
   // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
   // running a cancel hook in the code of the host that destroys the stream.
@@ -71,8 +105,9 @@ class QueryState {
   void Wait() const;
   void Export(const Buffer& buffer);
   void Export(const Batch& batch);
-  void TransferOutput(const Batch& batch);
-  void TransferOutput(const Table& table);
+  // Both return the bytes that the caller holds now, without storage that it shares with others.
+  uint64_t TransferOutput(const Batch& batch);
+  uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
@@ -86,18 +121,15 @@ class QueryState {
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<BudgetResource> context_resource_;
   std::optional<std::pmr::vector<ExecutionContext>> contexts_;
+  mutable RegexTables regexes_;
   std::size_t context_count_, next_context_ = 0, finished_contexts_ = 0;
   std::exception_ptr error_;
   std::size_t pending_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
-  struct StreamRead {
-    std::function<void()> body;
-    ProfileSlot* profile = nullptr;
-  };
-  std::vector<StreamRead> stream_reads_;  // those that have not begun, at most one for each stream or call step
-  std::size_t stream_reads_queued_ = 0;   // how many of these still need an I/O thread
+  std::atomic<bool> works_{false};  // Whether any CPU task runs, for a look without the lock.
+  std::size_t publisher_ = SIZE_MAX;  // the context whose I/O waits for all other tasks
   std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
   Phase phase_ = Phase::Admission;
@@ -112,6 +144,7 @@ class QueryState {
   std::unique_ptr<std::atomic<uint64_t>[]> extra_io_words_;
   std::atomic<bool> extra_io_ready_{false};
   std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
+  void QueueIO(std::size_t index, std::function<void()> body, bool publish);
   std::atomic<bool> terminal_{false};
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
@@ -130,7 +163,7 @@ struct RuntimeAccess {
   static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
-      std::unique_ptr<Executor> (*make_cpu)(std::size_t));
+      std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)() = MakeWaitingThreads);
   // Cancels the queries that run now and waits for them, but not longer than `wait`. Returns how many
   // tasks are left, at least one for each query. The runtime stays open.
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);
@@ -152,6 +185,8 @@ struct RuntimeAccess {
   // returns when none is left. It must not throw on a helper. The caller waits only for
   // helpers that have begun, and never for a thread to come free.
   static void Share(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
+  // The same with threads for code of the application, which can wait as long as it likes.
+  static void ShareWaiting(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
 };
 }  // namespace detail
 }  // namespace quixote

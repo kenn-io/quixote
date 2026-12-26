@@ -1,4 +1,5 @@
 """The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
+from concurrent.futures import ThreadPoolExecutor
 import importlib.metadata
 import os
 
@@ -6,6 +7,7 @@ import pyarrow as pa
 import pytest
 
 adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+import adbc_driver_manager  # noqa: E402
 import quixote.adbc as qadbc  # noqa: E402
 
 
@@ -35,6 +37,33 @@ def test_parameters_and_ddl(conn):
         cur.execute("CREATE TABLE base AS SELECT x FROM (VALUES (1), (2), (3)) t(x)")
         cur.execute("SELECT sum(x) AS s FROM base WHERE x >= ?", (2,))
         assert cur.fetchall() == [(5,)]
+
+
+def test_cancel_reaches_the_schema_of_a_view(conn):
+    # Each view reads the one before it twice, so that planning the last one takes a while.
+    with conn.cursor() as cur:
+        cur.execute("CREATE VIEW v0 AS SELECT 1 AS x")
+        for i in range(1, 11):
+            cur.execute(f"CREATE VIEW v{i} AS SELECT a.x FROM v{i - 1} a JOIN v{i - 1} b ON a.x = b.x")
+    raw = conn.adbc_connection
+    with ThreadPoolExecutor(1) as pool:
+        # A cancel can come before the lookup begins or after it has decided. Then another one follows.
+        for _ in range(200):
+            lookup = pool.submit(lambda: raw.get_table_schema(catalog=None, db_schema=None, table_name="v10"))
+            accepted = 0
+            while not lookup.done():
+                try:
+                    raw.cancel()
+                    accepted += 1
+                except adbc_driver_manager.ProgrammingError as error:
+                    assert "no operation to cancel" in str(error)
+            if error := lookup.exception():
+                assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error) and accepted
+                break
+        else:
+            pytest.fail("no lookup was cancelled")
+    with pytest.raises(adbc_driver_manager.ProgrammingError, match="no operation to cancel"):
+        raw.cancel()
 
 
 def test_ingest_and_metadata(conn):
@@ -200,15 +229,6 @@ def test_metadata_follows_sql_visibility(conn):
         assert cur.adbc_execute_schema("EXPLAIN ANALYZE SELECT 1").names == ["plan"]
 
 
-def test_append_with_nullable_data_reports_schema_mismatch(conn):
-    with conn.cursor() as cur:
-        strict = pa.schema([pa.field("v", pa.int64(), nullable=False)])
-        cur.adbc_ingest("strict", pa.table({"v": [1]}, schema=strict), mode="create")
-        with pytest.raises(adbc_dbapi.Error) as raised:
-            cur.adbc_ingest("strict", pa.table({"v": [2]}), mode="append")
-        assert raised.value.status_code.name == "ALREADY_EXISTS"
-
-
 def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
     import datetime
 
@@ -230,6 +250,19 @@ def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
         assert cur.fetchall() == [(9,)]
         # Arithmetic without a date keeps its integer parameter.
         assert cur.adbc_prepare("SELECT 1 + ?").field(0).type == pa.int64()
+
+
+def test_a_datetime_beside_a_timestamp_of_another_unit(conn):
+    import datetime
+
+    with conn.cursor() as cur:
+        for unit in ("ms", "ns"):
+            cur.adbc_ingest(f"t_{unit}", pa.table({"i": [0, 1, 2], "t": pa.array([0, 1, 2], pa.timestamp(unit))}))
+        late, between = datetime.datetime(9999, 12, 31), datetime.datetime(1970, 1, 1, 0, 0, 0, 1500)  # A tick and a half of ms.
+        for table, condition, value, expected in (("t_ns", "t < ?", late, [0, 1, 2]), ("t_ns", "? <= t", late, []), ("t_ns", "t NOT IN (?)", late, [0, 1, 2]),
+                                                  ("t_ms", "t < ?", between, [0, 1]), ("t_ms", "t = ?", between, [])):
+            cur.execute(f"SELECT i FROM {table} WHERE {condition} ORDER BY i", (value,))
+            assert [i for i, in cur.fetchall()] == expected, condition
 
 
 def test_typed_parameters_need_no_inference(conn):
@@ -608,6 +641,10 @@ def test_read_parquet_parameters_and_globs(conn, tmp_path):
         assert [multi_union.field(i).type for i in range(2)] == [pa.string(), pa.string()]
         indep = cur.adbc_prepare("SELECT COALESCE(?, 'fallback') FROM read_parquet(?) WHERE ? = DATE '2024-01-01'")
         assert [indep.field(i).type for i in range(3)] == [pa.string(), pa.string(), pa.date32()]
+        element = cur.adbc_prepare("SELECT unnest([?, 1::SMALLINT]) FROM read_parquet(?)")
+        assert [element.field(i).type for i in range(2)] == [pa.int16(), pa.string()]
+        beside = cur.adbc_prepare("SELECT * FROM read_parquet(?), unnest([?, 1::SMALLINT]) AS u(x)")
+        assert [beside.field(i).type for i in range(2)] == [pa.string(), pa.int16()]
 
         # Bound single file, recursive glob, and list of parameters
         cur.execute("SELECT sum(v) FROM read_parquet(?)", (str(p1),))

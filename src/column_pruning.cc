@@ -4,7 +4,10 @@
 #include "scan_predicate.h"
 #include "window.h"
 #include "iterate.h"
+#include "host_aggregate.h"
 #include "host_function.h"
+#include "list_unnest.h"
+#include "timeseries/window_join.h"
 #include <algorithm>
 #include <cstdint>
 #include <set>
@@ -33,12 +36,14 @@ bool WindowFunctionHasInput(Op op) {
   return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
 }
 
-enum class StageKind { SingleRow, Window, Call, Sort, Limit, Aggregate, Project };
+enum class StageKind { SingleRow, Window, Call, HostGroups, Unnest, Sort, Limit, Aggregate, Project };
 
 StageKind Classify(const BoundPlan& stage) {
   if (stage.single_row) return StageKind::SingleRow;
   if (stage.window) return StageKind::Window;
   if (stage.call) return StageKind::Call;
+  if (stage.unnest) return StageKind::Unnest;
+  if (stage.host_groups) return StageKind::HostGroups;
   if (!stage.order.empty()) return StageKind::Sort;
   if (stage.row_limit) return StageKind::Limit;
   if (stage.aggregate) return StageKind::Aggregate;
@@ -131,6 +136,26 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       if (kept.back()) CollectRefs(call.arguments.values, in);
       break;
     }
+    case StageKind::Unnest: {
+      // The length of every list counts, even if nobody reads its elements.
+      const auto& unnest = *stage.unnest;
+      for (const auto list : unnest.lists) in[list] = 1;
+      for (size_t i = 0; i < unnest.outputs.size(); ++i)
+        if (kept[i]) in[unnest.outputs[i].column] = 1;
+      break;
+    }
+    case StageKind::HostGroups: {
+      // The planner asks for no aggregate that nobody reads.
+      kept.assign(kept.size(), 1);
+      const auto& step = *stage.host_groups;
+      CollectRefs(step.groups.keys, in);
+      CollectRefs(step.groups.values, in);
+      for (const auto& call : step.calls) {
+        CollectRefs(call.arguments.values, in);
+        CollectRefs(call.arguments.predicates, in);
+      }
+      break;
+    }
     case StageKind::Aggregate: {
       const size_t nkeys = stage.keys.size();
       for (size_t k = 0; k < nkeys; ++k) kept[k] = 1;
@@ -145,7 +170,8 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
     case StageKind::Project: {
       CollectRefs(stage.predicates, in);
       for (size_t i = 0; i < stage.values.size(); ++i) {
-        if (!kept[i] && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
+        // Reading keys fails only if the values are too many for one batch, which matters only if they are read.
+        if (!kept[i] && stage.values[i]->op != Op::DecodeKey && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
         if (kept[i]) VisitColumnRefs(*stage.values[i], [&](size_t c) { in[c] = 1; });
       }
       break;
@@ -159,16 +185,6 @@ std::vector<const BoundPlan*> FlattenStages(const BoundPlan& top) {
   for (const BoundPlan* s = &top; s; s = s->upstream.get()) stages.push_back(s);
   std::reverse(stages.begin(), stages.end());
   return stages;
-}
-
-// SQL projects a temporary join key beside the original column. Both names
-// refer to the same input slot, even when only the original is selected.
-bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
-  if (column == key) return true;
-  if (Classify(plan) != StageKind::Project) return false;
-  const auto& value = *plan.values[column];
-  const auto& match = *plan.values[key];
-  return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
 }
 
 // An inner join emits only matched pairs. Gather a key once from the probe
@@ -515,6 +531,37 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     return out;
   }
 
+  if (kind == StageKind::Unnest) {
+    actual_out = wanted_out;
+    auto out = std::make_shared<BoundPlan>();
+    out->schema = SelectSchema(stage.schema, BuildSlots(actual_out).cols);
+    out->upstream = std::move(pruned_upstream);
+    auto unnest = std::make_shared<UnnestPlan>(*stage.unnest);
+    unnest->outputs.clear();
+    for (size_t i = 0; i < stage.unnest->outputs.size(); ++i)
+      if (const auto& o = stage.unnest->outputs[i]; actual_out[i]) unnest->outputs.push_back({up_map.slots[o.column], o.elements});
+    for (auto& list : unnest->lists) list = up_map.slots[list];
+    unnest->position = unnest->position && actual_out.back();
+    out->unnest = std::move(unnest);
+    return out;
+  }
+
+  if (kind == StageKind::HostGroups) {
+    actual_out = wanted_out;
+    auto out = std::make_shared<BoundPlan>(stage);
+    out->upstream = std::move(pruned_upstream);
+    auto step = std::make_shared<HostGroupPlan>(*stage.host_groups);
+    const auto remap_all = [&](auto& exprs) { for (auto& expr : exprs) expr = remap(expr); };
+    remap_all(step->groups.keys);
+    remap_all(step->groups.values);
+    for (auto& call : step->calls) {
+      remap_all(call.arguments.values);
+      remap_all(call.arguments.predicates);
+    }
+    out->host_groups = std::move(step);
+    return out;
+  }
+
   if (kind == StageKind::Aggregate) {
     actual_out = wanted_out;
     auto out = std::make_shared<BoundPlan>();
@@ -618,6 +665,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       new_join->asof = join.asof;
       new_join->asof->left_time = lmap.slots[join.asof->left_time];
       new_join->asof->right_time = rmap.slots[join.asof->right_time];
+      if (join.asof->aggregates) new_join->asof->aggregates = KeepAggregates(*join.asof->aggregates, rmap.cols);
     }
 
     if (!join.combined.fields.empty()) {
@@ -721,6 +769,14 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
   return {{std::move(pruned_input), std::move(prev_plan)}, std::move(prev_kept)};
 }
 }  // namespace
+
+bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
+  if (column == key) return true;
+  if (Classify(plan) != StageKind::Project) return false;
+  const auto& value = *plan.values[column];
+  const auto& match = *plan.values[key];
+  return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
+}
 
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
   const bool host_tables = ReadsHostTable(*root.input) ||

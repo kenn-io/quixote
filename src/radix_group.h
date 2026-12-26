@@ -35,14 +35,18 @@ struct RadixGroupLayout {
     // What Op::KeepNumber keeps after this row alone: the value, whether it is valid, and its rank.
     KeptNumber,
   };
+  // An integer takes four bytes if every value of its type fits, and so does the sum of all rows that a staged row can
+  // stand for. Any other number has eight or more.
   struct KeySlot {
     KeyKind kind;
-    size_t offset;
+    uint8_t bytes;
+    size_t offset = 0;
   };
   struct AggSlot {
     AggKind kind;
-    size_t offset;
+    uint8_t bytes;
     bool input_wide128 = false;
+    size_t offset = 0;
   };
   struct StrRef {
     uint32_t offset;
@@ -60,7 +64,14 @@ struct RadixGroupLayout {
   // Whether a staged row can stand for several input rows with its key: see
   // RadixGroupState::ScatterBatch. `checked_sums`: a sum can overflow.
   bool mergeable = false, has_sums = false, checked_sums = false;
+  // Whether a staged row can stand for a run of rows with its key: see RadixGroupState::FoldRuns.
+  bool foldable = false;
+  // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
+  struct ExtremeText { size_t text, bit; bool largest; };
+  std::vector<ExtremeText> extreme_texts;
+  // The keys start with so many words, and may end with half of one.
   size_t key_words = 0;
+  bool key_half = false;
 
   static bool Supports(const BoundPlan& plan);
   static RadixGroupLayout Build(const BoundPlan& plan);
@@ -295,11 +306,19 @@ class RadixGroupState {
     // row in the partition's chunk, from one. The row itself decides whether
     // the entry is still good.
     std::pmr::vector<uint32_t> recent;
+    // Beside MIN or MAX of a text, few rows may join although keys repeat. After such a tile, the next ones do not
+    // look for a row to join, up to 64 of them.
+    uint32_t tiles_without_look = 0, look_backoff = 0;
     std::pmr::vector<std::byte> tile_rows;
     std::pmr::vector<uint64_t> tile_h64;
+    std::array<int64_t, 1024> tile_lanes;  // One column of the tile.
     std::pmr::vector<uint8_t> tile_part;
     std::pmr::vector<TileStr> tile_strs;
     std::pmr::string tile_text_copy;
+    // The runs of a tile: a mark for each row that starts one, and the places of these rows with the end behind them.
+    std::pmr::vector<uint8_t> tile_changed;
+    std::pmr::vector<uint32_t> run_starts, run_rows;
+    RunGauge run_gauge{512};  // A look reads a whole tile.
     // Partitions whose rows this context groups itself, and those rows of the
     // current batch.
     std::pmr::vector<uint8_t> own_part;
@@ -316,7 +335,7 @@ class RadixGroupState {
 
     explicit WorkerState(std::pmr::memory_resource* r)
         : staging(r), blocks(r), recent(r), tile_rows(r), tile_h64(r),
-          tile_part(r), tile_strs(r), tile_text_copy(r), own_part(r), own_rows(r),
+          tile_part(r), tile_strs(r), tile_text_copy(r), tile_changed(r), run_starts(r), run_rows(r), own_part(r), own_rows(r),
           flush_buckets(r) {}
   };
 
@@ -369,6 +388,10 @@ class RadixGroupState {
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void SampleGroups(size_t rows);
+  // Neighboring rows of a tile with the same keys. If they are long enough, adds the values of each run to one staged
+  // row in `tile_rows`, without its key and hash, and returns how many there are. Else returns zero.
+  size_t FoldRuns(WorkerState&, KernelScratch&, std::span<const Column> input, uint64_t begin, uint64_t count,
+                  Selection, size_t rows);
   static bool MostlyNew(size_t groups, size_t rows);
   void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
@@ -397,6 +420,8 @@ class RadixGroupState {
   std::atomic<size_t> partial_bytes_{0};
   std::atomic<bool> deferring_{false};
   size_t block_bytes_ = 0;
+  // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
+  // groups them is late, the other partitions must look at themselves.
   std::atomic<size_t> sampled_input_rows_{0};
   // The rows of the current sample, and the groups before it. Only the context
   // that drains the sampled partition uses them.

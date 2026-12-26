@@ -10,11 +10,43 @@ permissions:
   contents: read
 
 jobs:
+  check-ref:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Require a version tag matching pyproject.toml
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          if ref_type != "tag" or not re.fullmatch(
+              r"v[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?",
+              ref_name,
+          ):
+              sys.exit(
+                  f"error: publish requires a version tag (v<version>), got {ref_type or 'unknown'} {ref_name!r}"
+              )
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          expected = f"v{version}"
+          if ref_name != expected:
+              sys.exit(
+                  f"error: tag {ref_name!r} does not match pyproject.toml version {version!r} (expected {expected!r})"
+              )
+          print(f"Verified release tag {ref_name} matches pyproject.toml version {version}")
+          PY
+
   build:
+    needs: check-ref
     uses: ./.github/workflows/wheels.yml
 
   publish:
-    needs: build
+    needs: [check-ref, build]
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -34,15 +66,15 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          args=(
-            --candidate build/release/candidate
-            --output build/release/dist
-            --revision "$EXPECTED_REVISION"
-          )
-          if [ "$REF_TYPE" = "tag" ]; then
-            args+=(--tag "$REF_NAME")
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "error: publish requires a version tag, got ${REF_TYPE:-unknown} '$REF_NAME'" >&2
+            exit 1
           fi
-          python3 scripts/stage_pypi_dist.py "${args[@]}"
+          python3 scripts/stage_pypi_dist.py \
+            --candidate build/release/candidate \
+            --output build/release/dist \
+            --revision "$EXPECTED_REVISION" \
+            --tag "$REF_NAME"
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@v1.14.3
         with:

@@ -108,9 +108,12 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 (and container cgroup limits on Linux):
 
 - `cpu_threads`: available process CPUs
-- `io_threads`: `min(cpu_threads, 8)`
+- `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
+  query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of available RAM
-- default `Session` `query_memory_limit`: `runtime.memory_limit // 4`
+- default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
+  all of it while they run, also while a stream waits, so a fifth query waits for one of
+  the first four. Lower it to run more at the same time
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.
@@ -183,6 +186,12 @@ each trade. Every trade stays, also without a quote. Neither table has to be sor
 See [the latest row at a time](semantics.md#the-latest-row-at-a-time) for ties,
 nulls and looking forward.
 
+To aggregate all rows around a time instead of taking one, use `window_join`:
+
+```python
+--8<-- "examples/window_join.py"
+```
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.
@@ -229,8 +238,10 @@ otherwise fails with the memory limit error.
 
 Use `qe.col("order").struct_field("items")` to select a struct field.
 List expressions support `list_length()`, `list_element(index)` and
-`list_contains(value)`. Build a struct with ordered keyword arguments, such as
-`qe.struct_(id=qe.col("id"), items=qe.col("items"))`.
+`list_contains(value)`, and `slice(first, last)` returns some of the elements. Build a struct with ordered keyword arguments, such as
+`qe.struct_(id=qe.col("id"), items=qe.col("items"))`, and a list of values in each
+row with `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
+int32; cast it to another list type.
 
 Inspect child descriptors through `type.fields`, `list_type.value_field` and
 `list_type.value_type`. Construct them with `qe.Type.struct([qe.Field("id", qe.Type.int64)])`,

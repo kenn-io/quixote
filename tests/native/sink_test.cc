@@ -112,6 +112,82 @@ void ParallelPreparation() {
   }
 }
 
+// The last step of a query publishes its result: it renames a file, for example. Other work that began before can
+// still fail or be cancelled then. With one I/O thread, a step that did not wait would run before that work.
+class PublishingSink final : public QuerySink {
+ public:
+  enum class Other { Ends, Fails, IsCancelled };
+  struct Result {
+    std::latch other_began{1}, other_may_end{1};
+    std::atomic<bool> other_ended{false}, published{false}, published_early{false};
+  };
+  PublishingSink(Other other, Result& result) : other_(other), result_(result) {}
+  InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
+    std::scoped_lock lock(mutex_, output.mutex);
+    if (!index) {
+      if (output.batch) output.batch.reset();
+      else if (output.finished) input_ended_ = true;
+      else return InvokeResult::Waiting;
+      query.Wake();
+      return input_ended_ ? InvokeResult::Finished : InvokeResult::Ready;
+    }
+    if (!asked_) return InvokeResult::Waiting;
+    // This belongs to no context.
+    query.StartHostCall([this] {
+      result_.other_began.count_down();
+      result_.other_may_end.wait();
+      if (other_ == Other::Fails) throw EngineError(ErrorCode::IO, "other work failed");
+      result_.other_ended = true;
+    });
+    return InvokeResult::Finished;
+  }
+  InvokeResult Write(QueryState& query, std::size_t index) override {
+    std::lock_guard lock(mutex_);
+    if (result_.published) return InvokeResult::Finished;
+    if (!input_ended_) return InvokeResult::Waiting;
+    CHECK(!asked_);  // not run again before the step is over
+    query.StartPublish(index, [this, &query] {
+      result_.published_early = !result_.other_ended;
+      result_.published = true;
+      query.Wake();
+    });
+    asked_ = true;
+    query.Wake();
+    return InvokeResult::Waiting;
+  }
+  void RequestCancel() noexcept override {}
+
+ private:
+  const Other other_;
+  Result& result_;
+  std::mutex mutex_;
+  bool input_ended_ = false, asked_ = false;
+};
+
+void PublishesAfterAllOtherWork() {
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  using Other = PublishingSink::Other;
+  for (const std::size_t workers : {2, 4}) {
+    auto runtime = MakeTestRuntime({workers, 1, 4 << 20});
+    Session session(runtime, 1 << 20);
+    auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{5, {}, 9}})}));
+    for (const auto other : {Other::Ends, Other::Fails, Other::IsCancelled}) {
+      PublishingSink::Result result;
+      auto operation = QueryAccess::StartSink(query, [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) {
+        return std::make_shared<PublishingSink>(other, result);
+      }, 2);
+      result.other_began.wait();
+      if (other == Other::IsCancelled) session.Cancel();
+      result.other_may_end.count_down();
+      std::optional<ErrorCode> error;
+      try { operation.Finish(); }
+      catch (const EngineError& e) { error = e.code(); }
+      CHECK(result.published == (other == Other::Ends) && !result.published_early);
+      CHECK(error == (other == Other::Ends ? std::nullopt : std::optional(other == Other::Fails ? ErrorCode::IO : ErrorCode::Cancelled)));
+    }
+  }
+}
+
 // Gives its batch away. The last user of the batch releases the memory.
 class OneBatch final : public BatchSource {
  public:
@@ -157,6 +233,7 @@ void JoinReleasesBuildRowsOutsidePublication() {
 
 int main() {
   ParallelPreparation();
+  PublishesAfterAllOtherWork();
   JoinReleasesBuildRowsOutsidePublication();
   const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});

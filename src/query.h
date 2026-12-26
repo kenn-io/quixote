@@ -19,6 +19,8 @@ class Collection {
   Collection& operator=(Collection&&) noexcept;
   bool WaitFor(std::chrono::milliseconds duration);
   Table Finish();
+  // How many bytes the table from Finish() takes, without storage that it shares with others.
+  uint64_t HandedOver() const;
   void Cancel();
   // Cancels it from any thread, also while another one is in Finish().
   std::function<void()> Canceller() const;
@@ -67,8 +69,15 @@ struct QueryAccess {
   // Adds the column `name` with the results of a host function, in a plan step of its own.
   static Query Call(const Query& query, std::shared_ptr<const HostFunction> function,
                     std::vector<Expr> arguments, std::string name);
+  // A row for each element of a list. Each named column, a list, holds the elements instead, and the other columns
+  // repeat. With more than one, the lists of a row go side by side and the shorter ones end with nulls. A row whose
+  // lists are all empty or null gives no rows, or with `keep_empty` one with nulls. The order of rows and elements
+  // stays. `position` names an Int64 column to add, if it is not empty: the place of each element in its list, from 1.
+  static Query Unnest(const Query& query, std::vector<std::string> columns, bool keep_empty = false, std::string position = {});
   // The same rows, with a schema that lets every column hold nulls.
   static Query Nullable(const Query& query);
+  // The same rows with these names, metadata and nullability. The types have to be the same.
+  static Query WithSchema(const Query& query, Schema schema);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);
   // Thread-safe cancellation of a running stream; safe to call after the stream is gone.

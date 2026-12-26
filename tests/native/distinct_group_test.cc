@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
 #include "distinct_group.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+#include "scan.h"
+#include <algorithm>
 #include <array>
 #include <memory_resource>
 #include <set>
@@ -128,10 +134,136 @@ void PartitionLeftHalfFilledIsNotUsedAgain() {
   }
   CHECK(failures > 0);
 }
+
+// Numbers without groups get as many partitions as it takes until the table of each fits into the cache of a thread.
+void PartitionsFitTheCache() {
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, false}}, {}};
+  constexpr int64_t rows = 10'000;
+  std::vector<uint32_t> tenth;
+  for (uint32_t i = 0; i < rows; i += 10) tenth.push_back(i);
+  std::vector<Batch> input;
+  for (int64_t b = 0; b < 10; ++b) {
+    std::vector<Cell> keys, values;
+    for (int64_t i = b * rows; i < (b + 1) * rows; ++i) {
+      keys.push_back(i % 3);
+      values.push_back(i);
+    }
+    input.push_back(FixtureBatch(schema, {keys, values}));
+  }
+  struct Case {
+    uint64_t input_rows;
+    size_t cache_bytes = 512 << 10;
+    bool groups = false, filtered = false;
+    size_t contexts = 2;
+    uint64_t limit = 1 << 30;
+    Expr counted = Col("v");
+  };
+  const auto partitions = [&](const Case& c) {
+    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(
+        BindInput(schema), c.groups ? std::vector<Expr>{Col("k")} : std::vector<Expr>{}, {c.counted.CountDistinct(), CountRows()}));
+    while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+    CHECK(plan);
+    const auto storage = DistinctStoragePlan(plan);
+    const auto operands = DistinctOperands(*plan, *storage);
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), c.limit);
+    BudgetResource resource(budget);
+    DistinctState state(&resource, budget, *plan, operands, c.contexts, c.input_rows, c.cache_bytes);
+    KernelScratch scratch(&resource);
+    // One context gets all rows. With a filter, a tenth of them passes, and it takes nearly all batches until there are
+    // enough values for partitions.
+    for (const auto& batch : std::span(input).first(c.filtered ? 10 : 1)) {
+      state.CountInput(0, rows);
+      state.IngestBatch(0, scratch, Columns(batch), 0, rows, c.filtered ? Selection(tenth) : Selection());
+    }
+    for (size_t worker = 0; worker < c.contexts; ++worker)
+      while (!state.FinishWorkerFlush(worker)) {}
+    state.PrepareFinalTasks();
+    // The few rows here share the tasks at the end.
+    CHECK(state.TotalFinalTasks() <= 3 && state.TotalFinalTasks() <= state.NumPartitions(0));
+    return state.NumPartitions(0);
+  };
+  // 24 bytes for a value: 120 MB take 114 parts of 1 MiB, or 29 of 4 MiB.
+  CHECK(partitions({5'000'000, 1 << 20}) == 128 && partitions({5'000'000, 4 << 20}) == 32);
+  // A million take 46 parts of 512 KiB. That is closer to 64 than to 32, but none is for less than 20,000 values.
+  CHECK(partitions({1'500'000}) == 64 && partitions({1'000'000}) == 32 && partitions({600'000}) == 16);
+  CHECK(partitions({UINT64_MAX}) == 256 && partitions({UINT64_MAX, 4 << 20}) == 32);
+  CHECK(partitions({0}) == 16 && partitions({.input_rows = 0, .contexts = 20}) == 128);  // As many as the contexts need.
+  CHECK(partitions({.input_rows = 15'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
+  // Groups and texts keep theirs.
+  CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 16);
+  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 16);
+  // With a small limit, additional ones have to be small beside it.
+  CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 32);
+  CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
+}
+
+// Like a file with a filter: one context gets slices of which an eighth passes, packed without the rows between, and
+// skips as many rows after each, or hides them. It has to take the same steps in the end as an input without the other
+// rows. With too many partitions, none would have enough rows for a table before the end.
+struct PackedScan : ScanPlan {
+  static constexpr uint64_t kPassing = 1024, kSlices = 100;
+  uint64_t sparse, claimed_rows;  // One in so many rows passes in a slice.
+  bool hides;
+  Schema fields{{{"v", Type::Int64, false}}, {}};
+  PackedScan(uint64_t sparse, uint64_t claimed_rows, bool hides) : sparse(sparse), claimed_rows(claimed_rows), hides(hides) {}
+  const Schema& schema() const override { return fields; }
+  std::optional<uint64_t> EstimatedRows() const override { return claimed_rows; }
+  struct State : ScanState {
+    const PackedScan& plan;
+    std::vector<uint32_t> passing;
+    std::optional<Batch> output;
+    uint64_t step = 0;
+    explicit State(const PackedScan& plan) : plan(plan) {
+      for (uint32_t i = 0; i < kPassing; ++i) passing.push_back(i * plan.sparse);
+    }
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanResult Next(QueryState&, size_t context, uint64_t max_rows, ScanWork& work) override {
+      if (context || step == 2 * kSlices) return {ScanStatus::Finished, {}, 0, 0};
+      const auto rows = kPassing * plan.sparse, ordinal = step * rows;
+      if (rows > max_rows) return {ScanStatus::Yield, {}, 0, 0};
+      if (step++ % 2) {
+        ScanResult skipped{ScanStatus::Skipped, {}, plan.sparse > 1 ? rows : 1, ordinal};
+        if (plan.hides) {
+          CHECK(work.count_hidden);
+          skipped.hidden = skipped.rows;
+        }
+        return skipped;
+      }
+      return {ScanStatus::Ready, {}, rows, ordinal, passing};
+    }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t> selection) override {
+      std::vector<Cell> values;
+      for (const auto row : selection) values.push_back(int64_t(step * 100'000 + row));
+      output = FixtureBatch(plan.fields, {values});
+      return {Columns(*output), true};
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                  std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
+};
+void PackedRowsCountAsAllThatWereRead() {
+  // Small limits would allow only the usual partitions. The query needs a few MiB.
+  auto runtime = MakeTestRuntime({2, 1, uint64_t{8} << 30});
+  const auto final_steps = [&](uint64_t sparse, uint64_t claimed_rows, bool hides = false) {
+    Session session(runtime, uint64_t{4} << 30);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<PackedScan>(sparse, claimed_rows, hides))));
+    const auto query = session.Sql("SELECT count(DISTINCT v) AS n FROM t");
+    CHECK(Values(query.Collect()) == std::vector{Cell(PackedScan::kPassing * PackedScan::kSlices)});
+    const auto result = query.Collect({.profile = true});
+    CHECK(Values(result) == std::vector{Cell(PackedScan::kPassing * PackedScan::kSlices)});
+    return std::ranges::count(result.profile()->spans, "Distinct.Drain", &TraceSpan::name);
+  };
+  CHECK(final_steps(8, 8'000'000) == final_steps(1, 8'000'000 / 16));
+  // The estimate leaves hidden rows out, and so must the count. Otherwise it would be 32 partitions instead of 64 here, with
+  // 512 KiB or 1 MiB of cache for each thread.
+  CHECK(final_steps(8, 16'000'000, true) == final_steps(1, 16'000'000 / 8));
+}
 }
 
 int main() {
+  PackedRowsCountAsAllThatWereRead();
   LateNullKeys();
+  PartitionsFitTheCache();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {
     SpillAcrossContexts(type, 3, 1024, {3, 2});

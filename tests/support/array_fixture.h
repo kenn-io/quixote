@@ -22,10 +22,13 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
   for (std::size_t c = 0; c < columns.size(); ++c) {
     CHECK(columns[c].size() == rows);
     const auto length = rows + offset;
-    const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64;
-    const bool four_bytes = schema.fields[c].type == Type::Int32 || schema.fields[c].type == Type::Date32;
+    const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64 ||
+                             schema.fields[c].type.id() == TypeId::Timestamp;
+    // Of an integer of up to 32 bits, or a date.
+    const std::size_t narrow_bytes = schema.fields[c].type == Type::Date32 ? 4 :
+                                     eight_bytes ? 0 : schema.fields[c].type.integer_bits() / 8;
     const auto bytes = eight_bytes ? length * 8 :
-                       four_bytes ? length * 4 :
+                       narrow_bytes ? length * narrow_bytes :
                        schema.fields[c].type.id() == TypeId::Decimal128 ? length * 16 : (length + 7) / 8;
     auto data = std::make_shared<std::vector<std::byte>>(bytes + unaligned);
     auto valid = std::make_shared<std::vector<std::byte>>((length + 7) / 8);
@@ -40,10 +43,12 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
         const __int128_t decimal = value;
         std::memcpy(values + 16 * index, &decimal, 16);
       }
-      else if (four_bytes) {
-        CHECK(value >= INT32_MIN && value <= INT32_MAX);
-        const auto number = static_cast<int32_t>(value);
-        std::memcpy(values + 4 * index, &number, 4);
+      else if (narrow_bytes) {
+        const bool negative = schema.fields[c].type != Type::UInt8 && schema.fields[c].type != Type::UInt16 &&
+                              schema.fields[c].type != Type::UInt32;
+        const int64_t values_of_type = int64_t{1} << (8 * narrow_bytes), least = negative ? -values_of_type / 2 : 0;
+        CHECK(value >= least && value < least + values_of_type);
+        std::memcpy(values + narrow_bytes * index, &value, narrow_bytes);
       }
       else if (value != 0) values[index / 8] |= std::byte(1 << (index % 8));
     }
