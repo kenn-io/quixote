@@ -27,6 +27,7 @@
 #include "runtime.h"
 #include "kernels.h"
 #include "kernels_visit.h"
+#include "nested.h"
 #include "pipeline.h"
 #include "range_selection.h"
 #include "set_ops.h"
@@ -2814,6 +2815,32 @@ void CancelEndsALongExpression() {
   CHECK(cancelled);
 }
 
+// A single text can have very many parts.
+void CancelEndsTheSplitOfAText() {
+  using namespace quixote::detail;
+  Session session(Runtime::Make({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 20}), 1 << 20);
+  for (const char* separator : {"", ","}) {
+    const auto plan = BindSelect(BindInput(Schema{{{"s", Type::Utf8}}}), {Col("s").Split(LitUtf8(separator)).Alias("p")});
+    uint64_t parts = 0;
+    bool cancelled = false;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+      BudgetResource resource(state.budget());
+      KernelScratch scratch(&resource);
+      scratch.query = &state;
+      const auto text = MakeStrings(state.budget(), 1, 4, [&](size_t) { return StringValue("a,b,c"); });
+      const auto evaluate = [&] { return ListSize(CellAt(plan.values.front()->type, Evaluate(scratch, *plan.values.front(), {&text, 1}, 0, 1, {}), 0).nested); };
+      parts = evaluate();
+      state.Cancel();
+      try { evaluate(); }
+      catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+      return InvokeResult::Finished;
+    });
+    try { query->Wait(); }
+    catch (const EngineError& e) { if (e.code() != ErrorCode::Cancelled) throw; }
+    CHECK(parts == (*separator ? 3 : 5) && cancelled);
+  }
+}
+
 void ConditionalStringScratchAcrossBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
@@ -3717,6 +3744,7 @@ int main() {
     NonfiniteStatisticalPartials();
     RemappedColumnsKeepSharedParts();
     CancelEndsALongExpression();
+  CancelEndsTheSplitOfAText();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();

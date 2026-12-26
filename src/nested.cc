@@ -886,6 +886,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   }
   if (expr.op == Op::Split) {
     const auto text = operand(*expr.left), separator = operand(*expr.right);
+    StopCheck stop(scratch.query, "split of a string cancelled");
     // The parts of all rows, one after the other. They point into the text.
     nested.fields.assign(1, {});
     auto& out = scratch.slots[slot];
@@ -906,7 +907,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       if (!IsValid(text, row)) continue;
       const auto whole = *ReadString(text, row);
       const auto first = out.strings.size();
-      if (IsValid(separator, row)) SplitText(whole, *ReadString(separator, row), out.strings);
+      if (IsValid(separator, row)) SplitText(whole, *ReadString(separator, row), out.strings, stop);
       else out.strings.push_back(whole);
       bits::SetBitTo(out.validity.data(), row, true);
       nested.rows[row] = {.row = first, .packed_fields = nested.fields.data(), .size = out.strings.size() - first};
