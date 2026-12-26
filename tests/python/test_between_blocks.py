@@ -6,7 +6,6 @@ import math
 
 import pyarrow as pa
 import pytest
-
 import quixote as qe
 
 NAN = math.nan
