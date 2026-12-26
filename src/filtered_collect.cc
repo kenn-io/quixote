@@ -5,8 +5,12 @@
 #include "task_trace.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
+#include <mutex>
+#include <optional>
+#include <utility>
 
 namespace quixote::detail {
 namespace {
@@ -85,11 +89,11 @@ class FilteredCollect {
     return total.bytes();
   }
 
-  InvokeResult Invoke(const QueryState& query, std::size_t index) {
+  InvokeResult Invoke(QueryState& query, std::size_t index) {
     auto& local = locals_[index];
+    if (local.done || local.waits_since == wakes_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
     local.scratch.query = &query;
-    if (local.done) return InvokeResult::Waiting;
-    if (!local.remaining) return coalesced_ ? FinishTail(local) : Complete(local);
+    if (!local.remaining) return coalesced_ ? FinishTail(query, local) : Complete(query, local);
     const auto batches = input_.table().batches();
     while (local.begin == batches[local.batch].num_rows()) {
       ++local.batch;
@@ -107,20 +111,29 @@ class FilteredCollect {
       if (masked_) {
         result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks, output_->filter_op);
       } else {
+        TakeRoom(local);
         try {
           const auto selection = SelectRows(local.scratch, *plan_, columns, local.begin, count,
                                             local.selection, output_->filter_op);
-          if (!selection.empty())
+          if (!selection.empty()) {
+            // Later it would be too late to take the rows again.
+            if (local.batches.size() == local.batches.capacity()) local.batches.reserve(2 * local.batches.size() + 1);
             result = Project(budget_, resource_.get(), local.scratch,
                 *plan_, columns, local.begin, count, Selection{selection});
+          }
         } catch (const EngineError& error) {
           // Texts that the expressions build can be too large for so many rows. The rows belong to this context, and
           // nothing outside of it has happened yet. So it takes them again, a quarter of them at a time.
-          if (error.code() != ErrorCode::ResourceLimit || count == 1) throw;
-          FreeScratch(local);
+          if (error.code() != ErrorCode::ResourceLimit) throw;
           local.max_rows = std::max<uint64_t>(count / 4, 1);
           local.fitting = 0;
-          return InvokeResult::Ready;
+          if (count > 1) {
+            LeaveRoom(query, local);
+            return InvokeResult::Ready;
+          }
+          const auto next = WaitForRoom(local);
+          if (!next) throw;
+          return *next;
         }
         // The other contexts need the memory of long texts.
         const bool cut = local.max_rows < kRowsPerInvocation;
@@ -134,6 +147,7 @@ class FilteredCollect {
           local.max_rows = std::min(2 * local.max_rows, kRowsPerInvocation);
           local.fitting = 0;
         }
+        if (waiting_.load(std::memory_order_relaxed)) LeaveRoom(query, local);
       }
       if (result) {
         if (output_->op) {
@@ -151,7 +165,7 @@ class FilteredCollect {
     }
     local.begin += count;
     local.remaining -= count;
-    return local.remaining || (coalesced_ && local.filled) ? InvokeResult::Ready : Complete(local);
+    return local.remaining || (coalesced_ && local.filled) ? InvokeResult::Ready : Complete(query, local);
   }
 
  private:
@@ -162,6 +176,10 @@ class FilteredCollect {
     uint64_t begin = 0, remaining = 0;
     uint64_t max_rows = kRowsPerInvocation;
     int fitting = 0;  // How many batches of max_rows have fit since it changed.
+    bool has_room = false;      // Whether it has memory to work with, also between its steps.
+    bool new_room = false;      // Whether it took that for the present batch and has nothing left from others.
+    uint64_t alone_since = 0;   // The value of rooms_ when it took it, if nobody else had any.
+    uint64_t waits_since = 0;   // It waits for memory as long as this is wakes_.
     bool done = false;
     KernelScratch scratch;
     std::pmr::vector<uint32_t> selection;
@@ -170,6 +188,46 @@ class FilteredCollect {
     MutableBuffer values, tail;
     uint64_t filled = 0, copied = 0;
   };
+
+  // Each context works with memory for its rows and keeps that for the next ones. So a batch can be too large only because
+  // of what the others have at that moment. Smaller batches help at first. But a context with short texts gets down to one
+  // row within microseconds, while another one still fills the memory with rows that will not fit either. So a context
+  // for which even one row is too large gives its memory back and waits until the others have done the same. It is an
+  // error only if nobody else had memory all the time. Somebody always goes on: a context waits only while another one
+  // has memory, and that one comes back here after its batch.
+  void TakeRoom(Local& local) {
+    local.new_room = !local.has_room;
+    if (local.has_room) return;
+    std::lock_guard lock(room_mutex_);
+    local.has_room = true;
+    ++rooms_;
+    local.alone_since = ++have_room_ == 1 ? rooms_ : 0;
+  }
+
+  void LeaveRoom(QueryState& query, Local& local) {
+    FreeScratch(local);
+    {
+      std::lock_guard lock(room_mutex_);
+      if (std::exchange(local.has_room, false)) --have_room_;
+      if (!waiting_.load(std::memory_order_relaxed)) return;
+      waiting_.store(false, std::memory_order_relaxed);
+      wakes_.fetch_add(1, std::memory_order_release);
+    }
+    query.Wake();
+  }
+
+  // After one row was too large. Nothing if it was too large for the whole query.
+  std::optional<InvokeResult> WaitForRoom(Local& local) {
+    FreeScratch(local);
+    std::lock_guard lock(room_mutex_);
+    local.has_room = false;
+    --have_room_;
+    if (local.new_room && local.alone_since == rooms_) return {};
+    if (!have_room_) return InvokeResult::Ready;
+    waiting_.store(true, std::memory_order_relaxed);
+    local.waits_since = wakes_.load(std::memory_order_relaxed);
+    return InvokeResult::Waiting;
+  }
 
   void FreeScratch(Local& local) {
     local.scratch = KernelScratch(resource_.get());
@@ -225,7 +283,7 @@ class FilteredCollect {
     }
   }
 
-  InvokeResult FinishTail(Local& local) {
+  InvokeResult FinishTail(QueryState& query, Local& local) {
     if (local.filled) {
       if (!local.tail.size()) local.tail = MutableBuffer::Allocate(budget_, local.filled * 8);
       const auto count = std::min(kRowsPerInvocation, local.filled - local.copied);
@@ -237,12 +295,12 @@ class FilteredCollect {
       local.values = MutableBuffer{};
       local.filled = 0;
     }
-    return Complete(local);
+    return Complete(query, local);
   }
 
-  InvokeResult Complete(Local& local) {
+  InvokeResult Complete(QueryState& query, Local& local) {
     local.done = true;
-    FreeScratch(local);
+    LeaveRoom(query, local);
     // The last context acquires all other contexts' completed output here.
     std::lock_guard lock(finish_mutex_);
     if (++finished_ == locals_.size()) {
@@ -275,6 +333,11 @@ class FilteredCollect {
   bool masked_;
   bool coalesced_ = false;
   std::pmr::vector<Local> locals_;
+  std::mutex room_mutex_;
+  std::size_t have_room_ = 0;          // How many contexts have memory to work with,
+  uint64_t rooms_ = 0;                 // and how often one has taken some. Both under the mutex.
+  std::atomic<bool> waiting_{false};   // Whether a context waits for memory.
+  std::atomic<uint64_t> wakes_{1};     // How often those that waited were woken. They change under the mutex.
   std::mutex finish_mutex_;
   std::size_t finished_ = 0;
 };

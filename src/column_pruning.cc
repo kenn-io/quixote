@@ -6,6 +6,7 @@
 #include "iterate.h"
 #include "host_aggregate.h"
 #include "host_function.h"
+#include "list_unnest.h"
 #include "timeseries/window_join.h"
 #include <algorithm>
 #include <cstdint>
@@ -35,12 +36,13 @@ bool WindowFunctionHasInput(Op op) {
   return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
 }
 
-enum class StageKind { SingleRow, Window, Call, HostGroups, Sort, Limit, Aggregate, Project };
+enum class StageKind { SingleRow, Window, Call, HostGroups, Unnest, Sort, Limit, Aggregate, Project };
 
 StageKind Classify(const BoundPlan& stage) {
   if (stage.single_row) return StageKind::SingleRow;
   if (stage.window) return StageKind::Window;
   if (stage.call) return StageKind::Call;
+  if (stage.unnest) return StageKind::Unnest;
   if (stage.host_groups) return StageKind::HostGroups;
   if (!stage.order.empty()) return StageKind::Sort;
   if (stage.row_limit) return StageKind::Limit;
@@ -132,6 +134,14 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       for (size_t i = 0; i < call.pass_through.size(); ++i)
         if (kept[i]) in[call.pass_through[i]] = 1;
       if (kept.back()) CollectRefs(call.arguments.values, in);
+      break;
+    }
+    case StageKind::Unnest: {
+      // The length of every list counts, even if nobody reads its elements.
+      const auto& unnest = *stage.unnest;
+      for (const auto list : unnest.lists) in[list] = 1;
+      for (size_t i = 0; i < unnest.outputs.size(); ++i)
+        if (kept[i]) in[unnest.outputs[i].column] = 1;
       break;
     }
     case StageKind::HostGroups: {
@@ -521,6 +531,21 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     return out;
   }
 
+  if (kind == StageKind::Unnest) {
+    actual_out = wanted_out;
+    auto out = std::make_shared<BoundPlan>();
+    out->schema = SelectSchema(stage.schema, BuildSlots(actual_out).cols);
+    out->upstream = std::move(pruned_upstream);
+    auto unnest = std::make_shared<UnnestPlan>(*stage.unnest);
+    unnest->outputs.clear();
+    for (size_t i = 0; i < stage.unnest->outputs.size(); ++i)
+      if (const auto& o = stage.unnest->outputs[i]; actual_out[i]) unnest->outputs.push_back({up_map.slots[o.column], o.elements});
+    for (auto& list : unnest->lists) list = up_map.slots[list];
+    unnest->position = unnest->position && actual_out.back();
+    out->unnest = std::move(unnest);
+    return out;
+  }
+
   if (kind == StageKind::HostGroups) {
     actual_out = wanted_out;
     auto out = std::make_shared<BoundPlan>(stage);
@@ -778,6 +803,7 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
     auto bounds = input->allow_join_bounds && table.readers == 1 ? std::make_shared<SourceBounds>() : nullptr;
     auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open, bounds));
     opened->bounds = std::move(bounds);
+    opened->estimated_rows = input->estimated_rows;
     remaps.tables.emplace(input, OpenedTable{std::move(opened), std::move(map)});
   }
   PruneProducers(producers, demand, remaps, analysis);

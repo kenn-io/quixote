@@ -641,6 +641,10 @@ def test_read_parquet_parameters_and_globs(conn, tmp_path):
         assert [multi_union.field(i).type for i in range(2)] == [pa.string(), pa.string()]
         indep = cur.adbc_prepare("SELECT COALESCE(?, 'fallback') FROM read_parquet(?) WHERE ? = DATE '2024-01-01'")
         assert [indep.field(i).type for i in range(3)] == [pa.string(), pa.string(), pa.date32()]
+        element = cur.adbc_prepare("SELECT unnest([?, 1::SMALLINT]) FROM read_parquet(?)")
+        assert [element.field(i).type for i in range(2)] == [pa.int16(), pa.string()]
+        beside = cur.adbc_prepare("SELECT * FROM read_parquet(?), unnest([?, 1::SMALLINT]) AS u(x)")
+        assert [beside.field(i).type for i in range(2)] == [pa.string(), pa.int16()]
 
         # Bound single file, recursive glob, and list of parameters
         cur.execute("SELECT sum(v) FROM read_parquet(?)", (str(p1),))

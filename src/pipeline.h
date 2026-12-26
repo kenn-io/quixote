@@ -134,6 +134,9 @@ struct OutputState {
   // may combine batches. Off unless the consumer says so: a sort places batches
   // by their ordinals and would return combined ones in the wrong order.
   bool accepts_gathered = false;
+  // The ordinal of a batch is the place of its first row among all rows that the stage reads, and the consumer
+  // reads it. Only behind a scan or a table.
+  bool has_places = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
@@ -159,7 +162,7 @@ struct OutputState {
   std::atomic<bool> stopped{false}, limit_reached{false};
 };
 
-// When and how far an ordered scan reads ahead. A test can lower the numbers.
+// When and how far an ordered scan reads ahead, and a source of the application. A test can change the numbers.
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
@@ -168,6 +171,12 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> ahead_bytes{16 << 20};
   // A query with less memory for each context does not read ahead. It needs all of it to get by.
   std::atomic<uint64_t> query_bytes{64 << 20};
+  // How many rows of a source may wait for the steps, about as many as one step takes.
+  std::atomic<uint64_t> source_rows{32768};
+  // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
+  std::atomic<int64_t> quick_call{50'000};
+  // And only if other queries are at work. Otherwise a CPU worker waits for each batch and has nothing else to do.
+  std::atomic<bool> beside_others{true};
 };
 ReadAheadLimits& ReadAheadSettings();
 // What an ordered scan may read ahead, in bytes.
@@ -266,6 +275,15 @@ class OrderedBatches {
     reserved.extent = extent;
     ++count_;
   }
+  // The batch in this slot gets only the first `extent` rows. The others come in another one.
+  void Shorten(std::size_t slot, uint64_t extent) { At(slot).extent = extent; }
+  // There is no batch for this slot yet after all.
+  void Cancel(std::size_t slot) {
+    At(slot) = {};
+    --count_;
+  }
+  // Whether the batch in this slot is ready and cannot go out before the one with this ordinal.
+  bool WaitsFor(std::size_t slot, uint64_t ordinal) const { return ordered_ && At(slot).ready && At(slot).ordinal > ordinal; }
   // `bytes` is what the batch takes, for waiting_bytes().
   void Publish(std::size_t slot, std::optional<Batch> batch, uint64_t bytes = 0) {
     auto& target = At(slot);

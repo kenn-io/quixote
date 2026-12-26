@@ -383,7 +383,7 @@ def test_errors_and_budget(tmp_path):
             pq.write_table(pa.table({"x": pa.array([0], type=pa.timestamp("ns"))}), bad, compression="zstd", use_deprecated_int96_timestamps=True)
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": pa.array([8766], type=pa.time32("ms"))}), bad)
+            pq.write_table(pa.table({"x": pa.array([b"abcde"], type=pa.binary(5))}), bad)
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
             pq.write_table(pa.table({"x": range(262144)}), bad, compression="NONE", use_dictionary=False)

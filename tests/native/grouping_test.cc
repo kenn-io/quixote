@@ -3235,6 +3235,12 @@ void StagedRowsCompareWholeKeys() {
   const auto tuples = FixtureBatch(pair, {{1, 1, 1, 1}, {4572982, 13544497, 13544497, 4572982}});
   CHECK((StageAndDrain(pair, tuples, {Col("a"), Col("b")}, {CountRows()}, 3) ==
          TextRows{{"I:1", "I:13544497", "I:2"}, {"I:1", "I:4572982", "I:2"}}));
+  // An Int32 takes half a word of the row, here after a whole one and alone.
+  const Schema half{{{"a", Type::Int64, false, {}}, {"b", Type::Int32, false, {}}}, {}};
+  CHECK((StageAndDrain(half, FixtureBatch(half, {{1, 1, 1, 1}, {4572982, 13544497, 13544497, 4572982}}), {Col("a"), Col("b")},
+                       {CountRows()}, 3) == TextRows{{"I:1", "I:13544497", "I:2"}, {"I:1", "I:4572982", "I:2"}}));
+  CHECK((StageAndDrain(half, FixtureBatch(half, {{1, 1, 1, 1}, {9165096, 52079762, 52079762, 9165096}}), {Col("b")},
+                       {CountRows()}, 3) == TextRows{{"I:52079762", "I:2"}, {"I:9165096", "I:2"}}));
   // Both zeros are one key, and so are all NaNs.
   const Schema wide{{{"d", Type::Decimal128(38, 0), false, {}}, {"a", Type::Int64, false, {}},
                      {"b", Type::Int64, false, {}}}, {}};
@@ -3798,6 +3804,38 @@ void PartitionedKeptNumbers() {
       {"S:a", "I:11", "I:11", "I:15", top, "I:1", "I:24"},
       {"S:b", "I:10", "<NULL>", "I:15", top, "I:1", "I:24"},
       {"S:c", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "I:12"}}));
+}
+
+// Rows with the same place in the order go by their place in the input, also if one is still in a context and the
+// other in a partition. All batches have the same order keys, and each value tells its row.
+void PartitionedRowsOfOnePlaceInTheOrder() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Int64, false, {}}, {"o", Type::Int64, true, {}}}, {}};
+  const std::array<StringValue, 6> keys{"a", "a", "b", "b", "a", {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i < 12; ++i) {
+    const auto numbers = FixtureBatch({{schema.fields[1], schema.fields[2]}, {}},
+        {{6 * i, 6 * i + 1, 6 * i + 2, 6 * i + 3, 6 * i + 4, 6 * i + 5}, {7, 7, 1, 2, 7, {}}});
+    batches.push_back(MakeBatch(budget, schema, keys.size(), std::array{key, Columns(numbers)[0], Columns(numbers)[1]}));
+  }
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto v = Col("v"), o = Col("o");
+  const auto last = [&](const Expr& value) {  // As SQL has it: the first row of the opposite order.
+    return ExprAccess::OrderedAggregate(Op::FirstKept, value, {{o, true, true}}, "last", 0, {}, true);
+  };
+  for (int round = 0; round < 5; ++round) {
+    const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches)))
+        .GroupBy({Col("k")}, {v.First({{"o"}}).Alias("first"), last(v).Alias("last"), v.ArgMax(o).Alias("greatest"),
+                              v.Cast(Type::Utf8).First({{"o"}}).Alias("first_text"), last(v.Cast(Type::Utf8)).Alias("last_text")})
+        .Collect({.max_contexts = 2, .profile = true});
+    CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
+        {"<NULL>", "I:5", "I:71", "<NULL>", "S:5", "S:71"}, {"S:a", "I:0", "I:70", "I:0", "S:0", "S:70"},
+        {"S:b", "I:2", "I:69", "I:3", "S:2", "S:69"}}));
+  }
 }
 
 // The same text keys reach a partition first as groups and then as rows.
@@ -4621,15 +4659,17 @@ void PartitionedWideDecimalAndFloatKeys() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Spillable handoff: 2 contexts and over 100,000 groups with a spill directory, under 18 MiB
-// for two integer keys or 52 MiB for an integer and a string key. Must activate radix
+// Spillable handoff: 2 contexts and over 100,000 groups with a spill directory, under 26 MiB
+// for three keys of four and eight bytes or 52 MiB for an integer and a string key. Must activate radix
 // grouping and then degrade cleanly to disk spill inside one streaming run, matching the
 // 1-context reference. This checks the result of each way to write the partitions, not
 // that two contexts wrote at the same moment.
 void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   using namespace quixote::detail;
   const auto spill_dir = MakeTestDirectory("quixote-radix-group-spill");
-  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  // The numbers `n` lie in the whole range of their type, and the days before 1970.
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}},
+                       {"n", Type::Int32, false, {}}, {"day", Type::Date32, true, {}}, {"h", Type::Int16, false, {}}}, {}};
   constexpr size_t kBatches = 30, kPerBatch = 4096, kDistinct = 100000;
   auto src_ledger = std::make_shared<MemoryLedger>();
   auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
@@ -4637,6 +4677,11 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   for (size_t b = 0; b < kBatches; ++b) {
     auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
     auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto nbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 4);
+    auto dbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 4);
+    auto dval = MutableBuffer::Allocate(src_budget, kPerBatch / 8);
+    auto hbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 2);
+    std::memset(dval.data(), 0, dval.size());
     std::vector<std::string> ss(kPerBatch);
     for (size_t r = 0; r < kPerBatch; ++r) {
       const size_t idx = b * kPerBatch + r;
@@ -4645,10 +4690,17 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
       int64_t vv = static_cast<int64_t>((b + r) % 17);
       std::memcpy(kbuf.data() + r * 8, &kv, 8);
       std::memcpy(vbuf.data() + r * 8, &vv, 8);
+      const auto n = static_cast<int32_t>(INT32_MIN + kv * 42949), day = static_cast<int32_t>(-kv);
+      const auto h = static_cast<int16_t>(r % 5 ? INT16_MIN : INT16_MAX);
+      std::memcpy(nbuf.data() + r * 4, &n, 4);
+      std::memcpy(dbuf.data() + r * 4, &day, 4);
+      if (g % 7) dval.data()[r / 8] |= std::byte(1u << (r % 8));
+      std::memcpy(hbuf.data() + r * 2, &h, 2);
       ss[r] = "radix-spill-key-" + std::to_string(g);
     }
     auto scol = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue { return ss[r]; });
-    std::vector<Column> cols{{std::move(kbuf).Freeze()}, std::move(scol), {std::move(vbuf).Freeze()}};
+    std::vector<Column> cols{{std::move(kbuf).Freeze()}, std::move(scol), {std::move(vbuf).Freeze()}, {std::move(nbuf).Freeze()},
+                             {std::move(dbuf).Freeze(), std::move(dval).Freeze()}, {std::move(hbuf).Freeze()}};
     batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
   }
   auto table = Table::FromBatches(schema, std::move(batches));
@@ -4660,7 +4712,8 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   auto run = [&](size_t contexts, uint64_t limit, bool text_aggregate) {
     auto make_q = [&] {
       if (!text_aggregate)
-        return session.FromTable(table).GroupBy({Col("k"), Col("v")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c")});
+        return session.FromTable(table).GroupBy({Col("n"), Col("v"), Col("day")},
+                                                {Col("h").Sum().Alias("sh"), CountRows().Alias("c"), Col("h").Avg().Alias("mean")});
       return session.FromTable(table).GroupBy(
           {Col("k"), Col("s")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c"), Col("s").Min().Alias("m")});
     };
@@ -4683,7 +4736,7 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   };
   if (text_aggregate) run(2, 52 << 20, true);
-  else run(2, 18 << 20, false);
+  else run(2, 26 << 20, false);
   CHECK(std::filesystem::is_empty(spill_dir));
   std::filesystem::remove_all(spill_dir);
 }
@@ -4769,6 +4822,7 @@ int main(int argc, char** argv) {
       PartitionedBitAggregates();
       PartitionedStoredRows();
       PartitionedKeptNumbers();
+      PartitionedRowsOfOnePlaceInTheOrder();
       PartitionedDecimalsBeyond64Bits();
       PartitionedTextKeysAcrossHandover();
       PartitionedTextExtremesOfRepeatedKeys();

@@ -27,6 +27,9 @@ struct Vector {
   const Column* nested_column = nullptr;
   const NestedRow* nested_rows = nullptr;
   const Vector* packed_fields = nullptr;
+  // For a struct with packed_fields, the place of its first row (see KernelScratch). It is where numbers have a
+  // constant, because some windows make a vector for each row, and every byte more costs them.
+  uint64_t place() const { return static_cast<uint64_t>(scalar); }
 };
 Vector ColumnVector(const Type&, const Column&, uint64_t begin = 0);
 inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }
@@ -218,6 +221,8 @@ void MergeCollected(const BoundExpr&, Accumulator& state, AggregateStorage& stor
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
 void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
                         KeptStrings* kept = nullptr);
+// From this many groups on, a grouping no longer fits the nearest caches.
+inline constexpr size_t kLargeGrouping = 4096;
 // The states of the rows of a batch: that of row r is states[ids[r] * stride], and its wide part, for a
 // WideAggregate, wide[ids[r] * wide_stride]. Without `ids`, all rows have the first.
 struct RowStates {

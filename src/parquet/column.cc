@@ -256,7 +256,7 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
   if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type.has_byte_offsets() && !encoding.bytes) return;
   if ((!type.integer_bits() && !type.is_floating() && type.id() != TypeId::Timestamp && type != Type::Date32 &&
-       type.id() != TypeId::Decimal128) ||
+       !type.is_time() && type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
@@ -513,7 +513,7 @@ void ColumnReader::FinishPage(Page page) {
     dictionary_size_ = page.num_values;
     if (physical_.stored && dictionary_size_) {
       auto wide = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * encoding_.bytes);
-      WidenNumbers(type_, {dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
+      WidenNumbers(type_, physical_.stored, {dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
       dictionary_ = std::move(wide).Freeze();
     }
     // A decimal dictionary often uses INT64 for precision even when every
@@ -706,14 +706,14 @@ void ColumnReader::FinishPage(Page page) {
         for (uint32_t done = 0; done < present;) {
           const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
           delta_.Read(part);
-          WidenNumbers(type_, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+          WidenNumbers(type_, physical_.stored, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
           done += static_cast<uint32_t>(part.size());
         }
       });
     } else {
       if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
       replace(present, encoding_.bytes, [&](std::byte* dest) {
-        WidenNumbers(type_, {reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
+        WidenNumbers(type_, physical_.stored, {reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
       });
     }
     delta_active_ = false;

@@ -70,7 +70,6 @@ def main() -> None:
                         help="Settings from benchmarks/engines.py")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
-    parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
     first_run.add_option(parser)
     args = parser.parse_args()
@@ -95,7 +94,6 @@ def main() -> None:
             runs=args.runs,
             queries=harness.parse_queries(args.queries),
             normalize=harness.normalize_sql_result,
-            require_all=not args.allow_failures,
         )
     finally:
         sess.close()
