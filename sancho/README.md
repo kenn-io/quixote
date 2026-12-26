@@ -116,7 +116,7 @@ data after a random moment and looks whether something changed that was known be
 - The last digits of a sum of floats can differ from run to run on Quixote, because it adds in parallel. The interpreter
   adds exactly.
 - `upper` and `lower` change only the letters A to Z on Quixote.
-- Quixote cannot yet run `mod` of decimals that together need more than 38 digits, `decimal(…)` of a float with more than
-  21 digits after the point, `text(…)` of an instant or a duration, `replace` with a text that is not constant, `instant(…)`
-  with a time of day that is not constant, and a row of the table itself that is picked with a condition.
+- Quixote cannot yet run `mod` of decimals that together need more than 38 digits, `decimal(x, 38, n)` of a float with n
+  above 21, `text(…)` of an instant or a duration, `replace` with a text that is not constant, `instant(…)` with a time of
+  day that is not constant, and a row of the table itself that is picked with a condition.
 - An input that comes sorted is sorted again for windows.

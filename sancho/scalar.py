@@ -302,8 +302,8 @@ def conversion(name: str, a: qe.Expr, have: Type, kind: Type) -> qe.Expr:
             return a
         return require(a.trunc().cast(INT64), a == a.trunc())
     if have.name == "float":
-        if kind.scale > 21:  # The engine multiplies by a power of ten that a float cannot hold from here on.
-            raise Unsupported("decimal(…) of a float with more than 21 digits after the point")
+        if kind.precision == 38 and kind.scale > 21:  # A float below 2^53 and one digit more need more than 38 digits.
+            raise Unsupported("decimal(x, 38, n) of a float with n above 21")
         # The cast cuts off. One digit more is enough to round what the float really is.
         wide = qe.Type.decimal128(min(38, kind.precision + 1), kind.scale + 1) if kind.scale < 38 else engine_type(kind)
         rounded = a.cast(wide).round(kind.scale).cast(engine_type(kind))

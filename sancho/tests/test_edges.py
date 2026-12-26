@@ -53,6 +53,8 @@ def test_a_conversion_does_not_lose_digits(run):
     assert run(program, pa.table({"id": ids(2), "d": pa.array([Decimal("1.20"), Decimal("-3.50")], pa.decimal128(6, 2))})) == [Decimal("1.2"), Decimal("-3.5")]
     with pytest.raises(RunError):
         run(program, pa.table({"id": ids(1), "d": pa.array([Decimal("1.25")], pa.decimal128(6, 2))}))
+    many = run(ONE + "  f : float\ntable a: each row of t\n  x = decimal(f, 37, 30)", pa.table({"id": ids(3), "f": [0.1, -0.75, 1e-30]}))
+    assert many == [Decimal("0.100000000000000005551115123126"), Decimal("-0.75"), Decimal("0.000000000000000000000000000001")]
     # A float is rounded by its exact value: 1.005 is a little less, and 0.125 is exact.
     floats = pa.table({"id": ids(4), "f": [1.239, 1.005, 0.125, -2.675]})
     assert run(ONE + "  f : float\ntable a: each row of t\n  x = decimal(f, 6, 2)", floats) == [Decimal("1.24"), Decimal("1.00"), Decimal("0.13"), Decimal("-2.67")]
