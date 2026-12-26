@@ -897,7 +897,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (total < limit) {
       const auto& state = *budget_->state();
       std::lock_guard lock(state.ledger->mutex);
-      fits = total < state.reservation - state.used;
+      fits = total < state.reservation - state.Used();
     }
     if (fits) scan_->EnableAdaptiveIO();
 #endif
@@ -1574,11 +1574,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           pressure = true;
         } else if (flush_override && (!spill_->numeric.empty() || spill_->spilled || (radix_ && radix_->Deferring()))) {
           const auto& state = *budget_->state();
-          pressure = state.used.load(std::memory_order_relaxed) >= flush_override;
+          pressure = state.Used() >= flush_override;
         } else if (!spill_->numeric.empty()) {
           // Keep room to encode the initial tables and build replay tables.
           const auto& state = *budget_->state();
-          pressure = state.used.load(std::memory_order_relaxed) >= state.limit / 3;
+          pressure = state.Used() >= state.limit / 3;
         } else if (has_distinct_ && DistinctMemoryPressure()) {
           pressure = true;
         } else if (radix_) {
@@ -3240,7 +3240,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // the grant through QueryBudget.
   uint64_t GroupHeadroom() const {
     const auto& state = *budget_->state();
-    const auto used = state.used.load(std::memory_order_relaxed);
+    const auto used = state.Used();
     return state.limit > used ? state.limit - used : 0;
   }
 
@@ -3643,7 +3643,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!growth) return true;
     // A flush and the groups of the top-K need far less than the reserve, and
     // come when the scan holds no batch.
-    const uint64_t used = budget_->state()->used.load(std::memory_order_relaxed), table = spill_->memory.size();
+    const uint64_t used = budget_->state()->Used(), table = spill_->memory.size();
     return GroupHeadroom() < *growth + std::max<uint64_t>(large_table_reserve_, used > table ? used - table : 0);
 #else
     return true;

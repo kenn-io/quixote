@@ -410,7 +410,7 @@ void TheListOfPartsIsCounted() {
     Fixture f(limit);
     KernelScratch scratch(&f.resource);
     KeptResults::Attach(scratch, *parts, &f.resource, f.budget->state(), 4);
-    const auto used = f.budget->state()->used.load();
+    const auto used = f.budget->state()->Used();
     CHECK(limit == uint64_t{1} << 30 ? scratch.reuse && used > parts->size() * sizeof(Vector) : !scratch.reuse && !used);
   }
 }

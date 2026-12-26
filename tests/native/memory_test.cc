@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <exception>
 #include <latch>
 #include <thread>
@@ -151,6 +152,74 @@ void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
   CHECK(state->Reserve(limit, true) && !state->Reserve(1, true));
   state->ReleaseWorking(limit);
   CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// Many threads claim more than there is, so claims fail all the time. What was granted never exceeds the limit, and
+// nobody reads less memory in use than there is. Meanwhile the grant becomes smaller, and a second query comes and goes.
+void ManyThreadsNearTheLimit() {
+  constexpr uint64_t kLimit = 64 << 20, kKept = 5 << 20, kLess = 48 << 20;
+  constexpr int kThreads = 32, kSteps = 3000;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, kLimit);
+  const auto state = budget->state();
+  CHECK(state->Reserve(kKept));  // All the time.
+  std::atomic<uint64_t> granted{kKept};
+  std::atomic<int> refused{0}, wrong{0};
+  std::barrier start(kThreads + 1);
+  std::vector<std::thread> workers;
+  for (int t = 0; t < kThreads; ++t) workers.emplace_back([&, t] {
+    std::mt19937 random(t);
+    start.arrive_and_wait();
+    for (int i = 0; i < kSteps; ++i) {
+      const uint64_t bytes = 1 + random() % (i % 8 ? 4 << 20 : 40 << 20);
+      const auto announced = state->Reserve(bytes, true);
+      if (!announced) {
+        ++refused;
+        continue;
+      }
+      // Counted here after the claim and no longer before the release, so this is at most what is in use.
+      const auto now = granted.fetch_add(bytes) + bytes;
+      const auto used = state->Used();
+      if (now > kLimit || used < kKept + bytes || used > kLimit || *announced < kKept + bytes ||
+          ledger->stats().working_live_bytes < kKept + bytes) ++wrong;
+      granted.fetch_sub(bytes);
+      state->ReleaseWorking(bytes);
+      if (state->Used() < kKept || state->Available() > kLimit - kKept) ++wrong;
+    }
+  });
+  start.arrive_and_wait();
+  for (int i = 0; i < 200; ++i) {
+    QueryBudget other(ledger, 1 << 20);
+    auto buffer = MutableBuffer::Allocate(std::make_shared<QueryBudget>(ledger, 1 << 20), 1000);  // It outlives its query.
+    CHECK(other.state()->Reserve(1 << 19));
+    if (ledger->stats().working_live_bytes < kKept + (1 << 19) + 1000) ++wrong;
+    other.state()->ReleaseWorking(1 << 19);
+    if (i == 100) budget->RestrictRemaining(kLess);
+  }
+  for (auto& worker : workers) worker.join();
+  CHECK(refused > 0 && wrong == 0 && granted == kKept);
+  CHECK(state->Used() == kKept && state->Available() == state->reservation - kKept);
+  CHECK(ledger->stats().working_live_bytes == kKept && ledger->stats().peak_working_bytes <= ledger->stats().peak_reserved_bytes);
+  CHECK(ledger->working_announced >= kKept && ledger->working_announced <= kKept + BudgetState::kMostSlack);
+  budget->Close();
+  CHECK(ledger->working_announced == kKept && ledger->queries == 1);
+  state->ReleaseWorking(kKept);
+  CHECK(ledger->working_announced == 0 && ledger->queries == 0 && ledger->stats().working_live_bytes == 0);
+}
+
+// With one query, the peak is exact, although the ledger hears only of large changes.
+void PeakOfOneQueryIsExact() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  {
+    auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 30);
+    std::vector<MutableBuffer> buffers;
+    for (int i = 0; i < 100; ++i) buffers.push_back(MutableBuffer::Allocate(budget, 300'001));
+    buffers.erase(buffers.begin(), buffers.begin() + 90);
+    for (int i = 0; i < 50; ++i) buffers.push_back(MutableBuffer::Allocate(budget, 7));
+    CHECK(ledger->stats().working_live_bytes == 10 * 300'001 + 50 * 7);
+    CHECK(ledger->stats().peak_working_bytes == 100 * 300'001);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0 && ledger->stats().peak_working_bytes == 100 * 300'001);
 }
 
 void AvailableNeverExposesWrappedOverdraw() {
@@ -901,6 +970,8 @@ int main() {
     ContextsShareOneResource();
     ExportWhileOtherThreadsFree();
     ClaimsThatFitSucceedBesideClaimsThatDoNot();
+  ManyThreadsNearTheLimit();
+  PeakOfOneQueryIsExact();
     AvailableNeverExposesWrappedOverdraw();
     CloseDuringAllocation();
     return 0;

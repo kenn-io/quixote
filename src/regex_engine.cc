@@ -1223,7 +1223,7 @@ RegexStates* RegexTable::Get(size_t bytes) {
   uint64_t room;
   {
     std::lock_guard lock(state.ledger->mutex);
-    room = state.reservation - state.used;
+    room = state.reservation - state.Used();
   }
   const auto allowance = std::min<uint64_t>(room / 32, 512 << 10);
   if (allowance < RegexStates::Bytes(*program_)) return nullptr;

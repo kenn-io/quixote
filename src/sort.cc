@@ -739,7 +739,7 @@ class SortState {
     }
     const std::size_t chunks = (remaining + chunk - 1) / chunk;
     const auto& st = *budget_->state();
-    const uint64_t used = st.used.load(std::memory_order_relaxed);
+    const uint64_t used = st.Used();
     const uint64_t headroom = st.limit > used ? st.limit - used : 0;
     const bool has_strings = std::ranges::any_of(plan_->schema.fields, [](const Field& f) {
       return f.type.has_byte_offsets();
@@ -1382,7 +1382,7 @@ class SortState {
     bool pressure;
     {
       std::lock_guard lock(state.ledger->mutex);
-      pressure = state.used >= state.limit / 3 ||
+      pressure = state.Used() >= state.limit / 3 ||
           order_.rows.size() >= state.limit / (8 * sizeof(SortRow));
     }
     if (pressure) BeginRun();
@@ -1816,11 +1816,11 @@ struct LocalTopKHeap {
     //    charged batches only when their combined copy fits in headroom).
     auto headroom = [&]() -> uint64_t {
       const auto& st = *budget->state();
-      const auto used = st.used.load(std::memory_order_relaxed);
+      const auto used = st.Used();
       return st.limit > used ? st.limit - used : 0;
     };
     const auto& st = *budget->state();
-    const bool pressure = st.used.load(std::memory_order_relaxed) >= st.limit / 3;
+    const bool pressure = st.Used() >= st.limit / 3;
 
     std::pmr::vector<uint8_t> mode(kept, 0, resource.get());  // 0=keep, 1=sparse, 2=dense-charged
     std::pmr::vector<uint64_t> live_bytes(kept, 0, resource.get());
@@ -2072,7 +2072,7 @@ struct LocalTopKHeap {
     pending_batch_id = UINT32_MAX;
     const auto& state = *budget->state();
     const bool pressure = batches_since_compact >= 1 &&
-        state.used.load(std::memory_order_relaxed) >= state.limit / 3;
+        state.Used() >= state.limit / 3;
     if (batches_since_compact >= 16 || pressure) Compact(plan, budget);
     return true;
   }
@@ -2128,7 +2128,7 @@ class ParallelTopKState {
           if (phase == Phase::Accumulate) {
             const auto& st = *budget_->state();
             if (!folding_ && (spill_enabled_ || active_workers_.load(std::memory_order_relaxed) > 1) &&
-                st.used.load(std::memory_order_relaxed) >= st.limit / 3) {
+                st.Used() >= st.limit / 3) {
               folding_ = true;
               if (in_flight_ == 0) {
                 const auto next = spill_enabled_ ? Phase::Spill : Phase::Fold;
@@ -2202,7 +2202,7 @@ class ParallelTopKState {
         }
         bool wake_merge = false, paused = false;
         const auto& st = *budget_->state();
-        const bool pressure = st.used.load(std::memory_order_relaxed) >= st.limit / 3;
+        const bool pressure = st.Used() >= st.limit / 3;
         {
           std::lock_guard state_lock(state_mutex_);
           guard.active = false;
@@ -2285,7 +2285,7 @@ class ParallelTopKState {
         merge_src_bids_.clear();
         std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
         const auto& st = *budget_->state();
-        if (spill_enabled_ && st.used.load(std::memory_order_relaxed) >= st.limit / 3) {
+        if (spill_enabled_ && st.Used() >= st.limit / 3) {
           phase_.store(Phase::Spill, std::memory_order_release);
           return InvokeResult::Ready;
         }
@@ -2293,7 +2293,7 @@ class ParallelTopKState {
         phase_.store(Phase::Order, std::memory_order_release);
       } else if (merge_pos_ == 0 && spill_enabled_) {
         const auto& st = *budget_->state();
-        if (st.used.load(std::memory_order_relaxed) >= st.limit / 3) {
+        if (st.Used() >= st.limit / 3) {
           merge_src_bids_.clear();
           std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
           phase_.store(Phase::Spill, std::memory_order_release);
@@ -2455,7 +2455,7 @@ class ParallelTopKState {
       merge_pos_ = 0;
       merge_src_bids_.clear();
       const auto& st = *budget_->state();
-      const bool pressure = st.used.load(std::memory_order_relaxed) >= st.limit / 3;
+      const bool pressure = st.Used() >= st.limit / 3;
       if (dst.batches_since_compact >= 16 || (dst.batches_since_compact >= 1 && pressure)) {
         dst.Compact(*plan_, budget_);
       }

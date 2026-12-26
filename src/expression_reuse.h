@@ -153,7 +153,7 @@ class KeptResults {
   void LendBuffers(KernelScratch& scratch);
   bool Keep(KernelScratch& scratch, size_t first, Entry& entry);
   // Whether the rest of the query uses so much that this should add nothing.
-  bool MemoryIsShort() const noexcept { return budget_->used.load(std::memory_order_relaxed) > budget_->limit / 2; }
+  bool MemoryIsShort() const noexcept { return budget_->Used() > budget_->limit / 2; }
   std::shared_ptr<Held>* Unused() {
     const auto held = std::ranges::find_if(pool_, [](const auto& h) { return h.use_count() == 1; });
     return held == pool_.end() ? nullptr : &*held;

@@ -116,7 +116,7 @@ void ALongTextWaitsForMemory() {
     }
     const auto result = invoke(state, index);
     if (!asleep) {
-      if (state.budget()->state()->used < 700 << 10) return result;
+      if (state.budget()->state()->Used() < 700 << 10) return result;
       ++asleep;
       return InvokeResult::Waiting;
     }

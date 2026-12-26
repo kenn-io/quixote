@@ -1191,9 +1191,9 @@ class Writer final : public QuerySink {
   };
   size_t EncoderCount(size_t preparations) const {
     std::lock_guard lock(budget_->ledger->mutex);
-    const auto remaining = budget_->reservation - budget_->used;
+    const auto remaining = budget_->reservation - budget_->Used();
     const auto affordable = remaining / EncoderAllowance(schema_, options_);
-    if (remaining / 3 >= budget_->used && affordable >= preparations) return preparations;
+    if (remaining / 3 >= budget_->Used() && affordable >= preparations) return preparations;
     // Columns in one group can still encode in parallel at an intermediate grant.
     return std::clamp<uint64_t>(affordable, 1, std::min(preparations, layout_.leaves.size()));
   }
@@ -1231,7 +1231,7 @@ class Writer final : public QuerySink {
     need.Add(group_rows_.size() + 2, 2 * sizeof(int64_t));
     need.Add(group.slices.size() + 1, 2 * sizeof(Slice));
     std::lock_guard lock(budget_->ledger->mutex);
-    return need.bytes() < budget_->reservation - budget_->used;
+    return need.bytes() < budget_->reservation - budget_->Used();
   }
   // Before the file is finished: whatever fails later could not take that back.
   void Describe(size_t footer_size) {

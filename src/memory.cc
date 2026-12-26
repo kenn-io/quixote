@@ -97,12 +97,28 @@ uint64_t CurrentForkEpoch() noexcept {
 MemoryStats MemoryLedger::stats() const {
   std::lock_guard lock(mutex);
   auto result = counters;
-  result.working_live_bytes = working_live.load(std::memory_order_relaxed);
+  result.working_live_bytes = Working();
   result.peak_working_bytes = std::max(result.working_live_bytes, peak_working.load(std::memory_order_relaxed));
   result.metadata_logical_bytes = metadata_logical.load(std::memory_order_relaxed);
   result.held_bytes = held.load(std::memory_order_relaxed);
   result.kept_bytes = pages ? pages->kept() : 0;
   return result;
+}
+
+uint64_t MemoryLedger::Working() const {
+  std::lock_guard lock(budgets_mutex_);
+  uint64_t bytes = 0;
+  for (const auto* budget : budgets_) bytes += budget->Used();
+  return bytes;
+}
+void MemoryLedger::Register(const BudgetState* budget) {
+  std::lock_guard lock(budgets_mutex_);
+  budgets_.push_back(budget);
+  queries.fetch_add(1, std::memory_order_seq_cst);
+}
+void MemoryLedger::Unregister(const BudgetState* budget) noexcept {
+  std::lock_guard lock(budgets_mutex_);
+  if (std::erase(budgets_, budget)) queries.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void MemoryLedger::ReserveSpill(uint64_t bytes) {
@@ -176,7 +192,7 @@ ProfileLease::ProfileLease(const ProfileLease& other) : ledger_(other.ledger_), 
       auto& stats = ledger_->counters;
       stats.peak_held_bytes = std::max(stats.peak_held_bytes, Add(ledger_->held, bytes_));
     }
-    ledger_->MakeRoom(ledger_->working_live.load(std::memory_order_seq_cst));
+    ledger_->MakeRoom(ledger_->working_announced.load(std::memory_order_seq_cst));
   }
 }
 
@@ -224,16 +240,54 @@ void ProfileLease::Export(uint64_t retained) {
     }
     bytes_ = retained;
   }
-  ledger_->MakeRoom(ledger_->working_live.load(std::memory_order_seq_cst));
+  ledger_->MakeRoom(ledger_->working_announced.load(std::memory_order_seq_cst));
   working_.reset();
 }
 
+uint64_t BudgetState::Used() const noexcept {
+  for (;;) {
+    const auto changes = grant_changes_.load(std::memory_order_acquire);
+    const auto granted = reservation.load(std::memory_order_acquire);
+    const auto left = remaining.load(std::memory_order_seq_cst);
+    // A claim that overdraws puts its bytes back in the next moment.
+    if (left <= granted && !(changes & 1) && grant_changes_.load(std::memory_order_acquire) == changes) return granted - left;
+    std::this_thread::yield();
+  }
+}
+
+// The ledger hears of the bytes and makes room for them before this query shows that it has announced them. All claims
+// that see it rely on that.
+void BudgetState::Announce(uint64_t used) {
+  std::lock_guard lock(announce_mutex_);
+  const auto before = announced.load(std::memory_order_relaxed);
+  if (before >= used) return;
+  const auto target = limit - used < slack_ / 4 ? limit : used + slack_ / 4;
+  ledger->MakeRoom(Add(ledger->working_announced, target - before, std::memory_order_seq_cst));
+  announced.store(target, std::memory_order_seq_cst);
+}
+
+void BudgetState::Retract() noexcept {
+  std::lock_guard lock(announce_mutex_);
+  const auto before = announced.load(std::memory_order_relaxed), used = Used();
+  const bool closed = !active.load(std::memory_order_seq_cst), exact = closed || !used;
+  const auto target = exact ? used : used + slack_ / 4;
+  if (target < before && (exact || before - used > slack_)) {
+    announced.store(target, std::memory_order_seq_cst);
+    // A claim since then either sees the lower number and announces its bytes, or this sees them here. Then the claim may
+    // rely on the old number, which the ledger still counts.
+    if (Used() > target) announced.store(before, std::memory_order_seq_cst);
+    else ledger->working_announced.fetch_sub(before - target, std::memory_order_seq_cst);
+  }
+  if (closed && !used && std::exchange(registered_, false)) ledger->Unregister(this);
+}
+
 uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
-  // Whoever sees these bytes gone from here also sees them among the held or the kept ones.
-  const auto working = ledger->working_live.fetch_sub(bytes, std::memory_order_acq_rel) - bytes;
-  used.fetch_sub(bytes, std::memory_order_relaxed);
-  remaining.fetch_add(bytes, std::memory_order_release);
-  return working;
+  const auto left = remaining.fetch_add(bytes, std::memory_order_seq_cst) + bytes;
+  const auto told = announced.load(std::memory_order_seq_cst);
+  // Only a hint while the grant changes or a claim fails. Retract looks again.
+  const auto used = reservation.load(std::memory_order_relaxed) - left;
+  if (!used || told - used > slack_ || !active.load(std::memory_order_seq_cst)) Retract();
+  return ledger->working_announced.load(std::memory_order_seq_cst);
 }
 
 BudgetState::Exact::Exact(BudgetState& state) noexcept : state_(state) {
@@ -268,12 +322,14 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
   // balance until it is undone, so a claim that reads such a value, or too
   // few bytes, settles under the ledger mutex.
   bool claimed = false;
+  const auto used_after = [&](uint64_t before) { return reservation.load(std::memory_order_relaxed) - (before - bytes); };
   if (bytes <= kLargestFastClaim) {
     claiming.fetch_add(1, std::memory_order_seq_cst);
     if (!settling.load(std::memory_order_seq_cst)) {
-      const auto before = remaining.fetch_sub(bytes, std::memory_order_acq_rel);
+      const auto before = remaining.fetch_sub(bytes, std::memory_order_seq_cst);
       claimed = bytes <= before && before <= kLargestBalance;
-      if (!claimed) remaining.fetch_add(bytes, std::memory_order_acq_rel);
+      if (claimed) usage = used_after(before);  // The grant cannot change meanwhile.
+      else remaining.fetch_add(bytes, std::memory_order_acq_rel);
     }
     claiming.fetch_sub(1, std::memory_order_seq_cst);
   }
@@ -298,25 +354,27 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
                           " bytes; pass a larger memory_limit or use stream())");
       throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
     }
-    remaining.fetch_sub(bytes, std::memory_order_acq_rel);
+    usage = used_after(remaining.fetch_sub(bytes, std::memory_order_seq_cst));
     claimed = true;
   }
-  uint64_t working;
   try {
-    if (!active.load(std::memory_order_acquire))
+    if (!active.load(std::memory_order_seq_cst))
       throw EngineError(ErrorCode::Invalid, "query budget is closed");
-    // Every admitted query's reservation fits within uint64_t without overflow,
-    // so claimed working bytes cannot wrap on the fast path; use a single
-    // atomic fetch_add instead of a CAS retry loop across all workers.
-    working = bytes <= kLargestFastClaim
-        ? ledger->working_live.fetch_add(bytes, std::memory_order_acq_rel) + bytes
-        : Add(ledger->working_live, bytes, std::memory_order_acq_rel);
-    RecordPeak(ledger->peak_working, working);
+    if (announced.load(std::memory_order_seq_cst) < usage) Announce(usage);
   } catch (...) {
-    remaining.fetch_add(bytes, std::memory_order_release);
+    ReleaseWorking(bytes);
     throw;
   }
-  usage = used.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+  const auto announced_before = announced.load(std::memory_order_seq_cst);
+  const auto working = ledger->working_announced.load(std::memory_order_seq_cst);
+  if (ledger->queries.load(std::memory_order_seq_cst) <= 1) {
+    RecordPeak(ledger->peak_working, usage);
+  } else {
+    // At least what the others use. This query's own number can change in between, so take the smaller one.
+    const auto own = std::min(announced_before, announced.load(std::memory_order_seq_cst));
+    if (usage + working - std::min(working, own) > ledger->peak_working.load(std::memory_order_relaxed))
+      RecordPeak(ledger->peak_working, ledger->Working());
+  }
   return working;
 }
 
@@ -358,7 +416,10 @@ struct ProfiledBudgetState final : BudgetState {
 
 BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation)
     : ledger(std::move(ledger)), limit(limit), remaining(reservation), reservation(reservation),
-      metadata(this->ledger, sizeof(BudgetState)) {}
+      metadata(this->ledger, sizeof(BudgetState)), slack_(std::clamp<uint64_t>(limit / 64, 4096, kMostSlack)) {
+  this->ledger->Register(this);
+}
+BudgetState::~BudgetState() { if (registered_ && !ledger->IsForkedChild()) ledger->Unregister(this); }
 
 QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
     std::optional<uint64_t> reservation, QueryProfiler* profiler) {
@@ -384,21 +445,24 @@ bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
   BudgetState::Exact exact(*state_);
   // Only releases change the balance now, and they only raise it.
   auto unused = state_->remaining.load(std::memory_order_relaxed);
-  do {
-    if (additional_bytes >= unused) return false;
-  } while (!state_->remaining.compare_exchange_weak(unused, additional_bytes, std::memory_order_acq_rel));
+  if (additional_bytes >= unused) return false;
+  state_->grant_changes_.fetch_add(1, std::memory_order_seq_cst);
+  while (!state_->remaining.compare_exchange_weak(unused, additional_bytes, std::memory_order_seq_cst)) {}
+  state_->reservation.fetch_sub(unused - additional_bytes, std::memory_order_seq_cst);
+  state_->grant_changes_.fetch_add(1, std::memory_order_seq_cst);
   state_->ledger->counters.active_reserved_bytes -= unused - additional_bytes;
-  state_->reservation -= unused - additional_bytes;
   return true;
 }
 
 void QueryBudget::Close() noexcept {
   if (state_->ledger->IsForkedChild()) return;
-  std::lock_guard lock(state_->ledger->mutex);
-  if (state_->active) {
+  {
+    std::lock_guard lock(state_->ledger->mutex);
+    if (!state_->active) return;
     state_->ledger->counters.active_reserved_bytes -= state_->reservation;
     state_->active = false;
   }
+  state_->Retract();  // From now on the ledger hears of every release.
 }
 
 std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {
@@ -584,7 +648,7 @@ void BudgetResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t ali
     if (exported_) {
       std::lock_guard ledger_lock(state_->ledger->mutex);
       state_->ledger->held.fetch_sub(bytes, std::memory_order_seq_cst);
-      working = state_->ledger->working_live.load(std::memory_order_seq_cst);
+      working = state_->ledger->working_announced.load(std::memory_order_seq_cst);
     } else working = state_->ReleaseWorking(bytes);
     live_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
     notify = exported_;
@@ -665,7 +729,7 @@ class Allocation {
       std::lock_guard lock(ledger_->mutex);
       if (exported_) ledger_->held.fetch_sub(size, std::memory_order_seq_cst);
       else ledger_->counters.imported_logical_bytes -= size;
-      working = ledger_->working_live.load(std::memory_order_seq_cst);
+      working = ledger_->working_announced.load(std::memory_order_seq_cst);
     }
     if (kept) ledger_->MakeRoom(working);
     if (exported_) ledger_->NotifyRelease();

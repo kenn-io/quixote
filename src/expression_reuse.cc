@@ -160,7 +160,7 @@ void KeptResults::Attach(KernelScratch& scratch, const RepeatedParts& parts, std
                          const std::shared_ptr<BudgetState>& budget, size_t contexts) {
   const auto most = KeptResultBytes(budget->limit, contexts);
   const auto list = CheckedSize(parts.size(), sizeof(Entry));
-  if (list > most / 4 || budget->used.load(std::memory_order_relaxed) > budget->limit / 2) return;
+  if (list > most / 4 || budget->Used() > budget->limit / 2) return;
   scratch.reuse.reset(new KeptResults(parts, resource, budget, most - list));
 }
 
