@@ -1,0 +1,10 @@
+-- How often a trade is far from the average price of the five minutes before it.
+use "market.sancho"
+
+table distances: each row of trades where regular
+  let recent = last 5 min of this
+  distance = (price - recent.vwap) / std(recent.price)
+
+table answer: each group of distances by sym
+  trades    = count()
+  stretched = count(where distance > 2 or distance < -2)

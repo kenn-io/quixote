@@ -1,0 +1,23 @@
+-- Which of the most traded symbols move together, by the changes of their price each minute.
+use "market.sancho"
+
+table busy: each group of trades by sym
+  keep volume
+  sort by volume down
+  first 40 rows
+
+-- Which symbols are the busiest is known only at the end of the day.
+hindsight table moves: each row of bars(trades, 1 min)
+  where exists(busy as b where b.sym == sym)
+  move = change(close, 1)
+
+hindsight table both: each pair of moves as a, moves as b where a.start == b.start and a.sym < b.sym
+  key left    = a.sym
+  key right   = b.sym
+  key start   = a.start
+  x = a.move
+  y = b.move
+
+table together: each group of both by left, right
+  correlation = corr(x, y)
+  minutes     = count(where x is present and y is present)

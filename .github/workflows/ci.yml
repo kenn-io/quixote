@@ -102,6 +102,8 @@ jobs:
             --validate-checks build/parquet/python-checks.xml --platform linux
           QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/parquet" \
             uv run --no-sync pytest tests/tools -q -rfEs
+      - name: Run the tests of Sancho
+        run: uv run --no-sync pytest sancho/tests -q -rfE
       - name: Run the ADBC validation suite
         env:
           PYTHONUTF8: "1"

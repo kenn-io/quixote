@@ -1,0 +1,8 @@
+use "inputs.sancho"
+
+table buyers: each row of customer
+  c_count = count(orders as o where o.custkey == custkey and not o.comment like "%special%requests%")
+
+table answer: each group of buyers by c_count
+  custdist = count()
+  sort by custdist down, c_count down

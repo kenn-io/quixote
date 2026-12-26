@@ -1,0 +1,11 @@
+-- Volume and average price in the five minutes before and after each news item.
+use "market.sancho"
+
+table reaction: each row of news
+  let runup     = trades of sym from ts - 5 min before ts
+  let aftermath = trades of sym from ts before ts + 5 min
+  keep id
+  volume_before = runup.volume
+  vwap_before   = runup.vwap
+  hindsight volume_after = aftermath.volume
+  hindsight vwap_after   = aftermath.vwap

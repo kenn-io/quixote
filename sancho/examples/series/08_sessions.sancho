@@ -1,0 +1,9 @@
+use "inputs.sancho"
+
+hindsight table sessions: each group of clicks by user split when ts - prior(ts) > 30 min
+  time start = first(ts)
+  end        = last(ts)
+  clicks     = count()
+  first_page = first(page)
+  last_page  = last(page)
+  duration   = end - start

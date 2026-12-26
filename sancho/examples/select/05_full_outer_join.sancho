@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table answer: each group of staff or sales by dept
+  where dept is present
+  people = count(staff as s where s.dept == dept)
+  let sold_here = sales as s where s.dept == dept
+  sold = sum(sold_here.amount)

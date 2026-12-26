@@ -1,0 +1,9 @@
+use "inputs.sancho"
+
+table usual: each group of lineitem by partkey
+  quantity = mean(quantity)
+
+table answer: one group of lineitem
+  where part[partkey].brand == "Brand#23" and part[partkey].container == "MED BOX"
+    and quantity < 0.2 * usual[partkey].quantity
+  avg_yearly = sum(extendedprice) / 7

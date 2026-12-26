@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  keep dept, salary
+  sort by salary down
+  first 2 rows for each dept

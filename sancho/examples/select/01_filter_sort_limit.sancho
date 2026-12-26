@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  where salary > 40 and dept in ("a", "b")
+  keep name, salary
+  sort by salary down, name
+  first 7 rows

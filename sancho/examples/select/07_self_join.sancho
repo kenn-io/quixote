@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each pair of staff as a, staff as b
+  where a.city == b.city and a.id < b.id
+  key left  = a.id
+  key right = b.id

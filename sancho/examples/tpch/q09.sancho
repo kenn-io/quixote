@@ -1,0 +1,11 @@
+use "inputs.sancho"
+
+table profit: each row of lineitem
+  where part[partkey].name like "%green%"
+  nation = nation[supplier[suppkey].nationkey].name
+  o_year = year(orders[orderkey].orderdate)
+  amount = extendedprice * (1 - discount) - partsupp[partkey, suppkey].supplycost * quantity
+
+table answer: each group of profit by nation, o_year
+  sum_profit = sum(amount)
+  sort by nation, o_year down

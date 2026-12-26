@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  let same_city = staff as s where s.city == city and s.id != id
+  others = mean(same_city.salary)
+  having salary > others

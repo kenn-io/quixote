@@ -1,0 +1,4 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  where depts[dept] is missing

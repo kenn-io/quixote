@@ -1,0 +1,4 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  where not exists(guests as g where g.city == city or g.city is missing or city is missing)

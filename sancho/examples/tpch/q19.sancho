@@ -1,0 +1,15 @@
+use "inputs.sancho"
+
+table sold: each row of lineitem
+  let product = part[partkey]
+  where shipmode in ("AIR", "AIR REG") and shipinstruct == "DELIVER IN PERSON"
+    and (product.brand == "Brand#12" and product.container in ("SM CASE", "SM BOX", "SM PACK", "SM PKG")
+        and quantity from 1 through 11 and product.size from 1 through 5
+      or product.brand == "Brand#23" and product.container in ("MED BAG", "MED BOX", "MED PKG", "MED PACK")
+        and quantity from 10 through 20 and product.size from 1 through 10
+      or product.brand == "Brand#34" and product.container in ("LG CASE", "LG BOX", "LG PACK", "LG PKG")
+        and quantity from 20 through 30 and product.size from 1 through 15)
+  revenue = extendedprice * (1 - discount)
+
+table answer: one group of sold
+  revenue = sum(revenue)

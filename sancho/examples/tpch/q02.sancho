@@ -1,0 +1,22 @@
+use "inputs.sancho"
+
+table sellers: each row of supplier
+  let home = nation[nationkey]
+  where region[home.regionkey].name == "EUROPE"
+  keep acctbal, name, address, phone, comment
+  n_name = home.name
+
+table answer: each row of partsupp
+  let product = part[partkey]
+  let seller  = sellers[suppkey]
+  where product.size == 15 and product.type like "%BRASS" and seller is present
+  acctbal = seller.acctbal
+  name    = seller.name
+  n_name  = seller.n_name
+  mfgr    = product.mfgr
+  address = seller.address
+  phone   = seller.phone
+  comment = seller.comment
+  having supplycost == min(supplycost within partkey)
+  sort by acctbal down, n_name, name, partkey
+  first 100 rows

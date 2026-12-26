@@ -1,0 +1,11 @@
+use "inputs.sancho"
+
+table bars: each group of trades by sym, start = floor(ts, 5 min)
+  where time_of_day(ts, NY) from 09:30 before 16:00
+  open   = first(price)
+  high   = max(price)
+  low    = min(price)
+  close  = last(price)
+  volume = sum(size)
+  vwap   = mean(price, weight: size)
+  trades = count()

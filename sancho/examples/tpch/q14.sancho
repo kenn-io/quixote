@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table answer: one group of lineitem
+  where shipdate from 1995-09-01 before 1995-10-01
+  let revenue   = sum(extendedprice * (1 - discount))
+  let promoted  = sum(extendedprice * (1 - discount) where part[partkey].type like "PROMO%")
+  promo_revenue = 100 * promoted / revenue

@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table answer: each pair of staff as s, grades as g
+  where s.salary from g.low before g.high
+  key id    = s.id
+  key grade = g.grade
+  name = s.name

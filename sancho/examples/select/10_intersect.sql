@@ -1,0 +1,1 @@
+SELECT city FROM staff INTERSECT SELECT city FROM guests

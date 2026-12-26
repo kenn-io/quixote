@@ -1,0 +1,14 @@
+use "inputs.sancho"
+
+table offers: each row of partsupp
+  let product = part[partkey]
+  where product.brand != "Brand#45" and not product.type like "MEDIUM POLISHED%"
+    and product.size in (49, 14, 23, 45, 19, 3, 36, 9)
+    and not supplier[suppkey].comment like "%Customer%Complaints%"
+  brand = product.brand
+  type  = product.type
+  size  = product.size
+
+table answer: each group of offers by brand, type, size
+  supplier_cnt = count(distinct suppkey)
+  sort by supplier_cnt down, brand, type, size

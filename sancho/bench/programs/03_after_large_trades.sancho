@@ -1,0 +1,16 @@
+-- Where the price goes after a large trade: one second, one minute and ten minutes later.
+use "market.sancho"
+
+function middle_at(s, when) = last(quotes of s through when).mid
+function moved(s, when, length) = (middle_at(s, when + length) / middle_at(s, when) - 1) * 10_000
+
+table large: each row of trades where regular and size >= 10_000
+  hindsight second  = moved(sym, ts, 1 s)
+  hindsight minute  = moved(sym, ts, 1 min)
+  hindsight minutes = moved(sym, ts, 10 min)
+
+table answer: each group of large by sym
+  large_trades = count()
+  second  = mean(second)
+  minute  = mean(minute)
+  minutes = mean(minutes)

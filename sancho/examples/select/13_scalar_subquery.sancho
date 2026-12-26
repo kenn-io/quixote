@@ -1,0 +1,8 @@
+use "inputs.sancho"
+
+table everyone: one group of staff
+  salary = mean(salary)
+
+table answer: each row of staff
+  where salary > everyone.salary
+  over = salary - everyone.salary

@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each row of depts
+  people = count(staff as s where s.dept == dept)
+  let sold = sales as s where s.dept == dept
+  amount = sum(sold.amount)

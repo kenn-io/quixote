@@ -1,0 +1,5 @@
+use "inputs.sancho"
+
+table answer: each group of staff by city
+  some_rich = any(salary > 60)
+  all_rich  = every(salary > 60)

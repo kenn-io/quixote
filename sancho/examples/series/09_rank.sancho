@@ -1,0 +1,10 @@
+use "inputs.sancho"
+
+table momentum: each row of daily
+  gain = close / prior(close, 20) - 1
+
+table weights: each row of momentum where gain is present
+  let side = floor(count(gain within date) / 10)
+  let rank = place(gain within date)
+  keep gain
+  weight = 1 / side if rank > count(gain within date) - side else -1 / side if rank <= side else 0

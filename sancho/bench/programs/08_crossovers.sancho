@@ -1,0 +1,12 @@
+-- How often a fast average of the price crosses a slow one, by symbol.
+use "market.sancho"
+
+table averages: each row of bars(trades, 1 min)
+  above = decayed_mean(history of close, span: 12) > decayed_mean(history of close, span: 26) + 0.0001
+
+table crossings: each row of averages
+  crossed = above != prior(above)
+
+table answer: each group of crossings by sym
+  crossings = count(where crossed)
+  minutes   = count()

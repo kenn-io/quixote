@@ -1,0 +1,13 @@
+use "inputs.sancho"
+
+table minutes: each group of trades by sym, minute = floor(ts, 1 min)
+  close  = last(price)
+  volume = sum(size)
+
+table spans: each group of minutes by sym, day = date(minute, NY)
+  opens  = first(minute)
+  closes = last(minute)
+
+hindsight table grid: each row of spans, minute from opens through closes every 1 min
+  close  = last(minutes of sym through minute).close
+  volume = minutes[sym, minute].volume otherwise 0

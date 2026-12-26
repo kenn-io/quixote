@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table returns: each row of daily
+  log_1d   = ln(close / prior(close))
+  ret_5d   = close / prior(close, 5) - 1
+  ret_lag  = prior(close / prior(close) - 1)
+  hindsight ret_next = next(close) / close - 1

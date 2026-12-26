@@ -1,0 +1,70 @@
+input region
+  key regionkey : int
+  name : text
+
+input nation
+  key nationkey : int
+  name : text
+  regionkey : int
+
+input customer
+  key custkey : int
+  name : text
+  address : text
+  nationkey : int
+  phone : text
+  acctbal : decimal(15, 2)
+  mktsegment : text
+  comment : text
+
+input supplier
+  key suppkey : int
+  name : text
+  address : text
+  nationkey : int
+  phone : text
+  acctbal : decimal(15, 2)
+  comment : text
+
+input part
+  key partkey : int
+  name : text
+  mfgr : text
+  brand : text
+  type : text
+  size : int
+  container : text
+  retailprice : decimal(15, 2)
+
+input partsupp
+  key partkey : int
+  key suppkey : int
+  availqty : int
+  supplycost : decimal(15, 2)
+
+input orders
+  key orderkey : int
+  custkey : int
+  orderstatus : text
+  totalprice : decimal(15, 2)
+  orderdate : date
+  orderpriority : text
+  shippriority : int
+  comment : text
+
+input lineitem
+  key orderkey : int
+  key linenumber : int
+  partkey : int
+  suppkey : int
+  quantity : decimal(15, 2)
+  extendedprice : decimal(15, 2)
+  discount : decimal(15, 2)
+  tax : decimal(15, 2)
+  returnflag : text
+  linestatus : text
+  shipdate : date
+  commitdate : date
+  receiptdate : date
+  shipinstruct : text
+  shipmode : text

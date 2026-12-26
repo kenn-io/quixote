@@ -1,0 +1,9 @@
+-- The last price of every symbol at every minute of the day, also where it did not trade.
+use "market.sancho"
+
+table hours: each group of trades by sym, day = date(ts, NY)
+  opens  = instant(day, 09:30, NY)
+  closes = instant(day, 16:00, NY)
+
+hindsight table minutes: each row of hours, minute from opens before closes every 1 min
+  price = last(trades of sym through minute).price

@@ -1,0 +1,14 @@
+use "inputs.sancho"
+
+table answer: each group of lineitem by custkey = orders[orderkey].custkey
+  where returnflag == "R" and orders[orderkey].orderdate from 1993-10-01 before 1994-01-01
+  let buyer = customer[custkey]
+  name    = buyer.name
+  revenue = sum(extendedprice * (1 - discount))
+  acctbal = buyer.acctbal
+  n_name  = nation[buyer.nationkey].name
+  address = buyer.address
+  phone   = buyer.phone
+  comment = buyer.comment
+  sort by revenue down
+  first 20 rows

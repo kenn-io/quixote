@@ -1,0 +1,5 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  level = "mid" if salary is missing else "high" if salary >= 70 else "low" if salary < 40 else "mid"
+  town  = city otherwise "nowhere"

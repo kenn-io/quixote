@@ -1,0 +1,4 @@
+-- Bars of one minute for every symbol, in regular trading hours.
+use "market.sancho"
+
+table minutes = bars(trades, 1 min)

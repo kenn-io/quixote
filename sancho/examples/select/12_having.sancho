@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each group of staff by dept
+  people = count()
+  paid   = sum(salary)
+  having people > 2 and paid > 100

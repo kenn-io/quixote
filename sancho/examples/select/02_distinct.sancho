@@ -1,0 +1,3 @@
+use "inputs.sancho"
+
+table answer: each group of staff by dept, city

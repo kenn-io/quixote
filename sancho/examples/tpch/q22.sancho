@@ -1,0 +1,15 @@
+use "inputs.sancho"
+
+table callers: each row of customer
+  cntrycode = left(phone, 2)
+  where cntrycode in ("13", "31", "23", "29", "30", "18", "17")
+  keep acctbal
+
+table usual: one group of callers
+  where acctbal > 0
+  acctbal = mean(acctbal)
+
+table answer: each group of callers by cntrycode
+  where acctbal > usual.acctbal and not exists(orders as o where o.custkey == custkey)
+  numcust    = count()
+  totacctbal = sum(acctbal)

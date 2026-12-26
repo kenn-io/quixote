@@ -1,0 +1,14 @@
+use "inputs.sancho"
+
+table sold: each row of lineitem
+  let order = orders[orderkey]
+  let buyer = nation[customer[order.custkey].nationkey]
+  where part[partkey].type == "ECONOMY ANODIZED STEEL"
+    and region[buyer.regionkey].name == "AMERICA"
+    and order.orderdate from 1995-01-01 through 1996-12-31
+  o_year = year(order.orderdate)
+  volume = extendedprice * (1 - discount)
+  nation = nation[supplier[suppkey].nationkey].name
+
+table answer: each group of sold by o_year
+  mkt_share = sum(volume where nation == "BRAZIL") / sum(volume)

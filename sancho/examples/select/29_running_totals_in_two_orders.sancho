@@ -1,0 +1,13 @@
+use "inputs.sancho"
+
+table by_amount: each row of sales
+  order at = amount * 1000 + sale
+  keep sale
+  total = sum(history of amount)
+
+table answer: each row of sales
+  order at = sale
+  keep sale
+  one = sum(history of amount)
+  let other = by_amount as b where b.sale == sale
+  two = single(other).total

@@ -1,0 +1,20 @@
+input staff
+  key id : int
+  name : text
+  dept : text?
+  city : text?
+  salary : int?
+input guests
+  name : text
+  city : text?
+input depts
+  key dept : text
+  budget : int
+input grades
+  key grade : int
+  low : int
+  high : int
+input sales
+  key sale : int
+  dept : text?
+  amount : int

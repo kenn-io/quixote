@@ -1,0 +1,18 @@
+use "inputs.sancho"
+
+table late: each row of lineitem
+  where receiptdate > commitdate
+  keep suppkey
+
+table sellers: each group of lineitem by orderkey
+  n = count(distinct suppkey)
+
+table late_sellers: each group of late by orderkey
+  n = count(distinct suppkey)
+
+table answer: each group of late by name = supplier[suppkey].name
+  where orders[orderkey].orderstatus == "F" and nation[supplier[suppkey].nationkey].name == "SAUDI ARABIA"
+    and sellers[orderkey].n > 1 and late_sellers[orderkey].n == 1
+  numwait = count()
+  sort by numwait down, name
+  first 100 rows

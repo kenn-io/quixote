@@ -1,0 +1,12 @@
+-- What traders paid against the middle of the quote of the moment, by symbol.
+use "market.sancho"
+
+table fills: each row of trades where regular
+  let quote = last(quotes of sym from ts - 1 min through ts)
+  keep size
+  paid = 2 * abs(price - quote.mid) / quote.mid * 10_000
+
+table costs: each group of fills by sym
+  fills  = count(paid)
+  paid   = mean(fills.paid, weight: size)
+  sort by fills down, sym

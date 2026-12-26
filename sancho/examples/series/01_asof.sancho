@@ -1,0 +1,10 @@
+use "inputs.sancho"
+
+table fills: each row of trades
+  let quote = last(quotes of sym from ts - 5 s through ts)
+  let mid   = (quote.bid + quote.ask) / 2
+  keep price
+  bid      = quote.bid
+  ask      = quote.ask
+  age      = ts - quote.ts
+  slippage = (price - mid) / mid * 10_000

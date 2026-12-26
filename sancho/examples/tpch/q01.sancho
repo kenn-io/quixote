@@ -1,0 +1,12 @@
+use "inputs.sancho"
+
+table answer: each group of lineitem by returnflag, linestatus
+  where shipdate <= 1998-09-02
+  sum_qty        = sum(quantity)
+  sum_base_price = sum(extendedprice)
+  sum_disc_price = sum(extendedprice * (1 - discount))
+  sum_charge     = sum(extendedprice * (1 - discount) * (1 + tax))
+  avg_qty        = mean(quantity)
+  avg_price      = mean(extendedprice)
+  avg_disc       = mean(discount)
+  count_order    = count()

@@ -1,0 +1,40 @@
+let NY = "America/New_York"
+let BERLIN = "Europe/Berlin"
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  venue : text
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+
+input news
+  series sym : text
+  time ts : instant
+  id : int
+  headline : text
+
+input daily
+  series sym : text
+  time date : date in NY
+  close : float
+  volume : int
+
+input readings
+  series sensor : text
+  time ts : instant
+  value : float?
+
+input clicks
+  series user : int
+  time ts : instant
+  page : text
+
+input universe
+  key sym : text

@@ -1,0 +1,26 @@
+use "inputs.sancho"
+
+table holds: each row of readings
+  where value is present
+  keep value
+  hindsight ends = least(next(ts), ts + 1 h)
+
+hindsight table pieces: each row of holds, day from date(ts, BERLIN) through date(ends, BERLIN) every 1 day
+  keep value
+  held = least(ends, midnight(day + 1 day, BERLIN)) - greatest(ts, midnight(day, BERLIN))
+
+hindsight table days: each group of pieces by sensor, day
+  where held > 0 s
+  mean    = mean(value, weight: held)
+  covered = sum(held) / (midnight(day + 1 day, BERLIN) - midnight(day, BERLIN))
+
+hindsight table spans: each group of holds by sensor
+  opens  = first(ts)
+  closes = last(ts)
+
+hindsight table quarters: each row of spans, tick from floor(opens, 15 min) through closes every 15 min
+  let left  = last(holds of sensor through tick)
+  let right = first(holds of sensor from tick)
+  let gap   = right.ts - left.ts
+  let share = ((tick - left.ts) / gap) otherwise 0
+  value = left.value + (right.value - left.value) * share if (gap <= 1 h) otherwise false else missing
