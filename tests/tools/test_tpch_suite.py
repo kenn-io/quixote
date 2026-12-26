@@ -60,8 +60,8 @@ def test_time_queries_rejects_wrong_answer_before_timing(tmp_path: Path):
         calls.append(qid)
         return _revenue("123.46")
 
-    with pytest.raises(RuntimeError, match="Q06 mismatch"):
-        harness.time_queries(data_dir, execute, runs=3, queries=[6])
+    (record,) = harness.time_queries(data_dir, execute, runs=3, queries=[6])
+    assert record["status"] == "fail" and "Q06 mismatch" in record["error"] and "median_ms" not in record
     assert calls == [6]
 
 
@@ -633,13 +633,12 @@ def test_a_failed_engine_is_recorded_with_what_it_said_last(code: str, expected:
 
 CHECKS = ("client_checks", "file_reads")
 FAILING_RUNNER = """
-import sys
+import json, pathlib, sys
 sys.path.insert(0, {root!r})
-from benchmarks.tpch.harness import naming_failure
-def query():
-    raise ValueError("cannot read {root}/x.parquet")
-with naming_failure("Q02"):
-    query()
+from benchmarks.failures import say_failures
+queries = [{{"query": "Q01", "status": "pass", "median_ms": 7.0}}, {{"query": "Q02", "status": "fail", "error": "ValueError: cannot read {root}/x.parquet"}}]
+pathlib.Path({path!r}).write_text(json.dumps({{"queries": queries}}))
+sys.exit(say_failures(queries))
 """
 
 
@@ -664,7 +663,7 @@ def small_suite(request, tmp_path: Path, monkeypatch):
                   "queries": [{"query": "Q00", "status": "pass", "median_ms": 1.0}],
                   "summary": {"passed": passed, "failed": 0, "total": passed},
                   "settings": {"options": CONFIGURATIONS[engine].options}}
-        code = FAILING_RUNNER.format(root=str(REPO_ROOT)) if engine in broken else \
+        code = FAILING_RUNNER.format(root=str(REPO_ROOT), path=str(path)) if engine in broken else \
             f"import pathlib; pathlib.Path({str(path)!r}).write_text({json.dumps(report)!r})"
         return [sys.executable, "-c", code], {}
 
@@ -695,6 +694,10 @@ def test_an_engine_that_fails_is_recorded_and_the_next_one_runs(small_suite):
         assert len(manifest["runs"]) == 3 and set(runs) == {"chdb", "duckdb", "datafusion"}
         assert runs["chdb"]["status"] == "failed" and "result" not in runs["chdb"]
         assert runs["chdb"]["error"] == "exit code 1: ValueError: cannot read x.parquet Query Q02 failed."
+        # The time of its other query is still there, in a file that nothing takes for a result.
+        kept = (small_suite.out / "chdb-1t-warm-session.failed.json").read_bytes()
+        assert (runs["chdb"]["report"], runs["chdb"]["report_sha256"]) == ("chdb-1t-warm-session.failed.json", hashlib.sha256(kept).hexdigest())
+        assert json.loads(kept)["queries"][0]["median_ms"] == 7.0
         assert sorted(p.name for p in small_suite.out.glob("*t-warm-session.json")) == ["datafusion-1t-warm-session.json", "duckdb-1t-warm-session.json"]
         assert {kind: set(manifest[kind]) for kind in CHECKS} == dict.fromkeys(CHECKS, {"duckdb"})
     assert small_suite.ran == [("chdb", 1)]  # Nothing else was missing the second time.
