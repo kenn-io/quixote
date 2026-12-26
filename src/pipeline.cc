@@ -952,6 +952,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       work.text_bytes = 0;
       work.tested_rows = 0;
       work.cut = false;
+      work.unseen_rows = max_rows;
       const auto each_row = taken.row_factor * texts_->row_bytes;
       while (max_rows > 1 && (!work.Fits(max_rows, 0) || each_row * static_cast<double>(max_rows) > share)) {
         max_rows = (max_rows + 1) / 2;
