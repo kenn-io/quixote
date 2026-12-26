@@ -126,11 +126,16 @@ void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target) {
 
 namespace {
 
+// The text of an expression as it counts when two are compared. Case matters in a string and in the names of the fields
+// of a cast to a nested type.
+std::string ComparedText(const ExprAst& a) {
+  return a.kind == ExprKind::String || a.resolved_type ? a.text : detail::FoldAscii(a.text);
+}
 
 std::string AstSignature(const ExprAst& a) {
   std::ostringstream out;
   out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
-      << (a.kind == ExprKind::String ? a.text : detail::FoldAscii(a.text)) << ":"
+      << ComparedText(a) << ":"
       << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << ":"
       << a.order_flags << "(";
   for (const auto& name : a.arg_names) out << name.size() << ":" << name << ",";
@@ -1039,12 +1044,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
       a.order_flags != b.order_flags || a.arg_names != b.arg_names) {
     return false;
   }
-  if (a.kind == ExprKind::String) {
-    if (a.text != b.text) return false;
-  } else {
-    if (detail::FoldAscii(a.text) != detail::FoldAscii(b.text)) return false;
-    if (detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
-  }
+  if (ComparedText(a) != ComparedText(b)) return false;
+  if (a.kind != ExprKind::String && detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
   if (static_cast<bool>(a.filter) != static_cast<bool>(b.filter)) return false;
   if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter, cols)) return false;
   // Subqueries are not compared structurally; only the same node is equal.
