@@ -190,6 +190,7 @@ enum class Op {
   Split,
   Series,  // the list of the values between two ends, see ExprAccess::Series
   ListConcat,  // the elements of both lists; `value` is 1 if a NULL is as good as no elements
+  MapPack,  // of a list of keys and a list of values
   StructField,
   ListLength,
   ListElement,
@@ -200,6 +201,8 @@ enum class Op {
   // whole value of a column in a projection, never a part of another expression.
   EncodeKey,
   DecodeKey,
+  // Of a Series that only an unnest reads: no list, but what it takes to count. Also a whole column, see PackSeriesParts.
+  SeriesParts,
   MapKeys,
   MapValues,
   MapGet,
@@ -349,9 +352,16 @@ struct ExprAccess {
   // `step` more than the one before it, or for timestamps that many months and then `step` microseconds. A step of zero
   // gives no values. `months` and `step` may not point in different directions.
   static Expr Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop);
+  // The same series, where a step of zero is an error, as it is for the table functions. In the value of the node this is
+  // kStrictStep, beside 1 for `with_stop`.
+  static Expr WithStrictStep(const Expr& series);
+  static constexpr int64_t kStrictStep = 2;
   // The elements of the first list and then those of the second. If one is NULL, so is the result, or else a NULL list
   // has no elements.
   static Expr ListConcat(Expr first, Expr second, bool skips_nulls);
+  // A map of the keys in one list and the values in the other. It is NULL if a list is. A key that is NULL or there twice
+  // fails, as do lists of different lengths.
+  static Expr MapPack(Expr keys, Expr values) { return Make({.op = Op::MapPack, .left = keys.node_, .right = values.node_}); }
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);
