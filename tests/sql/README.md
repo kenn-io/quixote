@@ -45,8 +45,10 @@ build/dev/sqltest --stress tests/sql              # all, with small limits
 ```
 
 Tables in tests are small, and small tables run in one piece on one thread. `--stress` divides even a few rows among all
-threads and all parts of a join. CTest runs each file both ways, as `sql/NAME` and `sql_stress/NAME`. A query has to give the
+threads and all parts of a join, and changes nothing else. CTest runs each file both ways, as `sql/NAME` and `sql_stress/NAME`. A query has to give the
 same answer in both.
+
+If the program crashes, or if you stop a test that hangs, it names all tests that had not ended.
 
 CI also runs the files in DuckDB, which has to give the same answers:
 

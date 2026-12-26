@@ -32,16 +32,25 @@ std::string Print(const char* format, Arguments... arguments) {
   return text;
 }
 
-// The shortest text that reads as this very number, always with a point or an exponent. This is how Python writes numbers.
+// The fewest digits that read as this very number, always with a point or an exponent. This is how Python writes numbers.
 template <class Float>
 std::string FloatText(Float value) {
   if (std::isnan(value)) return "nan";
   if (std::isinf(value)) return value < 0 ? "-inf" : "inf";
   char text[64];
-  const auto size = std::abs(value);
-  const auto format = size == 0 || (size >= Float(1e-4) && size < Float(1e16)) ? std::chars_format::fixed : std::chars_format::scientific;
-  std::string out(text, std::to_chars(text, text + sizeof(text), value, format).ptr);
-  return out.find_first_of(".e") == out.npos ? out + ".0" : out;
+  const std::string shortest(text, std::to_chars(text, text + sizeof(text), value, std::chars_format::scientific).ptr);
+  const auto e = shortest.find('e');
+  const int exponent = std::atoi(shortest.c_str() + e + 1);
+  if (exponent < -4 || exponent >= 16) return shortest;
+  // Without an exponent, zeros fill the places behind these digits.
+  const std::string sign = std::signbit(value) ? "-" : "";
+  std::string digits;
+  for (const char c : shortest.substr(0, e))
+    if (c >= '0' && c <= '9') digits += c;
+  if (exponent < 0) return sign + "0." + std::string(static_cast<std::size_t>(-exponent - 1), '0') + digits;
+  const auto whole = static_cast<std::size_t>(exponent) + 1;
+  if (digits.size() <= whole) return sign + digits + std::string(whole - digits.size(), '0') + ".0";
+  return sign + digits.insert(whole, ".");
 }
 
 std::string DecimalText(Int128 value, int scale) {
@@ -173,7 +182,7 @@ struct Owned : Struct {
 
 std::vector<Row> TableRows(const quixote::Table& table) {
   std::vector<Row> rows(1);
-  for (const auto& field : table.schema().fields) rows[0].push_back(Quote(field.name) + " " + field.type.ToString());
+  for (const auto& field : table.schema().fields) rows[0].push_back(Quote(field.name) + " " + Quote(field.type.ToString()));
   Owned<ArrowArrayStream> stream;
   quixote::ExportTable(table, &stream);
   Owned<ArrowSchema> schema;

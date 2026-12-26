@@ -13,7 +13,14 @@
 
 #include "check.h"
 #include "program.h"
+#include "running.h"
 #include "runtime_factory.h"
+#ifndef _WIN32
+#include <csignal>
+#include <cstdlib>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -199,6 +206,12 @@ a float64  b float64  c float64           d float64  e float64               f f
 0.0001     1e-05      9007199254740992.0  1e+16      1.2345678901234568e+18  16777216.0  1.5e-07
 
 query
+SELECT 100000008::FLOAT AS a, 1e11::FLOAT AS b, 3.4028235e38::FLOAT AS c, -123456.75::FLOAT AS d, 0::DOUBLE AS e, 1000::DOUBLE AS f, 0.05::DOUBLE AS g
+----
+a float32    b float32       c float32      d float32   e float64  f float64  g float64
+100000010.0  100000000000.0  3.4028235e+38  -123456.75  0.0        1000.0     0.05
+
+query
 SELECT 1.50::DECIMAL(5,2) AS a, -0.05::DECIMAL(5,2) AS b, 0::DECIMAL(38,0) AS c, -99999999999999999999999999999999999999::DECIMAL(38,0) AS d
 ----
 a decimal128(5, 2)  b decimal128(5, 2)  c decimal128(38, 0)  d decimal128(38, 0)
@@ -234,6 +247,12 @@ SELECT MAP {'k': 1, 'l': NULL} AS a, 'ab'::BLOB AS b, ''::BLOB AS c, 1 AS "two  
 ----
 a map<utf8, int64>    b binary  c binary  "two  spaces" int64
 {"k" = 1, "l" = NULL}  0x6162    0x        1
+
+query
+SELECT {'a  b': 1, 'c"d': 2} AS a, 'x'::LARGE_VARCHAR AS b, DATE '2024-02-29'::DATE64 AS c
+----
+a "struct<a  b: int64, c\"d: int64>"  b large_utf8  c date64
+{"a  b": 1, "c\"d": 2}                x             2024-02-29
 )");
 }
 
@@ -276,6 +295,8 @@ i int64  name utf8
 1 query and 1 statement in 1 file: 1 failed in 1 file
 )";
   Expect(outcome.code == 1 && outcome.out == expected, "this picture:\n" + expected, outcome);
+  const auto stress = Call({"--stress", path});
+  Expect(Contains(stress.out, path + ":5  the rows differ (with --stress)\n") && Contains(stress.out, "    again: sqltest --stress " + path + ":5\n"), "a failure that says how it ran", stress);
   const auto terminal = Call({path}, true);
   Expect(Contains(terminal.out, "\x1b[31m- 4        for   <- expected\x1b[0m"), "colors at a terminal", terminal);
 
@@ -437,6 +458,9 @@ void TestArguments() {
   Write("folder/two.test", "statement ok\nDROP TABLE nothing\n");
   const auto one = Call({folder});
   Expect(one.code == 1 && Contains(one.out, "1 failed in 1 file"), "one of two files fails", one);
+  // Also if the other one runs after it.
+  const auto first = Call({"-j", "1", (kFolder / "folder/two.test").generic_string(), good});
+  Expect(first.code == 1 && Contains(first.out, "1 failed in 1 file"), "the first of two files fails", first);
 }
 
 // The examples of the page about these files are one file, and it passes.
@@ -454,6 +478,60 @@ void TestPage() {
   Passes(examples);
 }
 
+#ifndef _WIN32
+// Runs `body` in a process of its own and reads what it writes. `end` gets each new piece and can end the process.
+template <class Body, class End>
+std::string InProcess(const Body& body, const End& end, int signal) {
+  int pipes[2];
+  CHECK(pipe(pipes) == 0);
+  const auto child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    dup2(pipes[1], STDOUT_FILENO), dup2(pipes[1], STDERR_FILENO);
+    close(pipes[0]), close(pipes[1]);
+    alarm(40);  // Ends the process if `end` never does. Then this test fails, and nothing is left behind.
+    sqltest::NameRunningAtTheEnd();
+    body();
+    _exit(0);
+  }
+  close(pipes[1]);
+  std::string out;
+  char buffer[4096];
+  for (ssize_t n; (n = read(pipes[0], buffer, sizeof(buffer))) > 0;) end(child, out.append(buffer, static_cast<std::size_t>(n)));
+  close(pipes[0]);
+  int status = 0;
+  CHECK(waitpid(child, &status, 0) == child);
+  Expect(WIFSIGNALED(status) && WTERMSIG(status) == signal, "the process ends with signal " + std::to_string(signal), {status, out, ""});
+  return out;
+}
+
+// All files that run at the time of a crash or an interrupt are named, and none that has ended.
+void TestLastWords() {
+  const auto nothing = [](pid_t, const std::string&) {};
+  const auto crash = InProcess([] {
+    const sqltest::Running a("a.test"), b("folder/b.test");
+    sqltest::Running("ended.test").At(5);
+    sqltest::Running c("c.test");
+    c.At(120);
+    std::abort();
+  }, nothing, SIGABRT);
+  Expect(crash == "\nThese tests had not ended:\n  a.test:0\n  folder/b.test:0\n  c.test:120\n", "three running tests", {0, crash, ""});
+
+  // Two files that would run for hours, and one that ends.
+  const std::string slow = "query\nSELECT 1 AS x\n----\nx int64\n1\n\nquery\nSELECT count(*) AS n FROM range(1000000000000) AS r(i) WHERE i % 7 = 3\n----\nn int64\n1\n";
+  const Words files{Write("hang/one.test", slow), Write("hang/quick.test", "query\nSELECT 1 AS x\n----\nx int64\n1\n"), Write("hang/two.test", slow)};
+  bool stopped = false;
+  const auto hang = InProcess([&] { sqltest::Program("sqltest", {"-j", "3", (kFolder / "hang").generic_string()}, std::cout, std::cerr, true); },
+                              [&](pid_t child, const std::string& out) {
+    // The file that ends has ended, and one of the others is at its second query, which hangs.
+    if (stopped || !Contains(out, "1 of 3 files, ") || (!Contains(out, "one.test:7") && !Contains(out, "two.test:7"))) return;
+    stopped = kill(child, SIGINT) == 0;
+  }, SIGINT);
+  const auto words = hang.substr(std::min(hang.size(), hang.find("These tests had not ended:")));
+  Expect(Contains(words, files[0] + ":") && Contains(words, files[2] + ":") && !Contains(words, files[1]), "the two files that hang", {0, hang, ""});
+}
+#endif
+
 void TestStress() {
   auto& rows = quixote::detail::RowsPerContext();
   const auto usual = rows.load();
@@ -468,6 +546,9 @@ void TestStress() {
 
 int main() {
   fs::remove_all(kFolder);
+#ifndef _WIN32
+  TestLastWords();  // Before there are other threads, which a new process would not have.
+#endif
   TestStress();
   TestAnswers();
   TestOrder();

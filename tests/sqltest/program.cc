@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "run.h"
+#include "running.h"
 #include "show.h"
 
 namespace sqltest {
@@ -57,7 +58,7 @@ std::string Count(std::size_t number, const std::string& what, const std::string
 
 struct Command {
   Settings settings{};
-  std::size_t jobs = std::max(1u, std::thread::hardware_concurrency());
+  std::size_t jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, kMostRunning);
   bool complete = false, list = false, help = false;
   std::vector<Target> targets{};
   std::string again{};  // The command without files.
@@ -73,7 +74,7 @@ struct Command {
       if (word == "--help" || word == "-h") help = true;
       else if (word == "--complete") complete = true;
       else if (word == "--list") list = true;
-      else if (word == "-j") jobs = number();
+      else if (word == "-j") jobs = std::min(number(), kMostRunning);
       else if (word == "--stress") settings.stress = true, again += " --stress";
       else if (word == "--threads") settings.threads = number(), again += " --threads " + arguments[i];
       else if (word.starts_with("-")) throw Usage("no such option: " + word);
@@ -191,10 +192,14 @@ class Run {
   void File(const Target& target) {
     Result result;
     std::string patch;
+    std::optional<Running> running(std::in_place, target.path.c_str());
     if (alone_ && !terminal_ && !command_.complete) out_ << target.path << ":" << std::flush;
     try {
       const auto lines = ReadLines(target.path);
-      result = RunLines(lines, target.line, command_.settings, [&](std::size_t line) { At(target.path, line); });
+      result = RunLines(lines, target.line, command_.settings, [&](std::size_t line) {
+        running->At(line);
+        At(line);
+      });
       if (command_.complete && result.failures.size() == result.unanswered.size()) {
         if (result.unanswered.empty()) throw FormatError(1, "no answer is missing");
         result.failures.clear();
@@ -205,12 +210,15 @@ class Run {
     } catch (const std::exception& error) {
       result.failures.push_back({.line = target.line ? target.line : 1, .message = std::string("the test program failed: ") + error.what()});
     }
+    running.reset();
     const std::lock_guard lock(mutex_);
+    ++ended_;
     Clear();
     if (alone_ && !terminal_ && !command_.complete) out_ << "\n";
     queries_ += result.queries, statements_ += result.statements, failed_ += result.failures.size(), failed_files_ += !result.failures.empty();
     for (std::size_t i = 0; i < std::min(result.failures.size(), kBlocks); ++i) {
       const auto place = target.path + ":" + std::to_string(result.failures[i].line);
+      if (command_.settings.stress) result.failures[i].message += " (with --stress)";
       out_ << (i ? "" : "\n") << Show(place, result.failures[i], command_.again + " " + place, terminal_);
     }
     if (result.failures.size() > kBlocks) out_ << "... and " << result.failures.size() - kBlocks << " more in " << target.path << "\n\n";
@@ -218,15 +226,22 @@ class Run {
       out_ << patch;
       errors_ << "This is what the engine answers, right or wrong. Check each row before you apply the patch with `git apply`.\n";
     }
+    if (terminal_ && !command_.complete) Status();
     out_ << std::flush;
   }
 
-  // A test that crashes or hangs is the last one here.
-  void At(const std::string& path, std::size_t line) {
+  void At(std::size_t line) {
     if (command_.complete || (!terminal_ && !alone_)) return;
     const std::lock_guard lock(mutex_);
-    if (terminal_) out_ << "\r\x1b[K" << path << ":" << line << std::flush;
-    else out_ << " " << line << std::flush;
+    if (terminal_) Status();
+    else out_ << " " << line;
+    out_ << std::flush;
+  }
+  // The test that takes the longest is the one that hangs, if one does.
+  void Status() {
+    Clear();
+    if (!alone_) out_ << ended_ << " of " << command_.targets.size() << " files";
+    if (const auto longest = LongestRunning(); !longest.empty()) out_ << (alone_ ? "" : ", ") << longest;
   }
   void Clear() {
     if (terminal_) out_ << "\r\x1b[K";
@@ -237,7 +252,7 @@ class Run {
   const bool terminal_, alone_;
   std::mutex mutex_;
   std::atomic<std::size_t> next_ = 0;
-  std::size_t queries_ = 0, statements_ = 0, failed_ = 0, failed_files_ = 0;
+  std::size_t ended_ = 0, queries_ = 0, statements_ = 0, failed_ = 0, failed_files_ = 0;
 };
 }  // namespace
 

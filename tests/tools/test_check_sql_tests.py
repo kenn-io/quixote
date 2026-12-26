@@ -54,6 +54,26 @@ def test_a_difference_fails(tmp_path, test, message):
     assert result.returncode == 1 and message in result.stdout, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("engine", ["duckdb", "quixote"])
+def test_values_at_the_limits_and_odd_names(tmp_path, engine):
+    if engine == "quixote":
+        pytest.importorskip("quixote")
+    result = compare(
+        tmp_path,
+        query("SELECT 100000008::FLOAT AS a, 1e11::FLOAT AS b, 3.4028235e38::FLOAT AS c, -3.4028235e38::FLOAT AS d, 1e16::DOUBLE AS e",
+              ("a float32", "b float32", "c float32", "d float32", "e float64"), ("100000010.0", "100000000000.0", "3.4028235e+38", "-3.4028235e+38", "1e+16")),
+        query("SELECT {'a  b': 1, 'c\"d': 2} AS s", ('s "struct<a  b: int64, c\\"d: int64>"',), ('{"a  b": 1, "c\\"d": 2}',)), engine=engine)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_the_package_has_types_that_duckdb_does_not_have(tmp_path):
+    pytest.importorskip("quixote")
+    names, values = ("a large_utf8", "b large_binary", "c date64"), ("x", "0x78", "2024-02-29")
+    sql = "SELECT 'x'::LARGE_VARCHAR AS a, 'x'::LARGE_BINARY AS b, DATE '2024-02-29'::DATE64 AS c"
+    assert compare(tmp_path, query(sql, names, values), engine="quixote").returncode == 0
+    assert compare(tmp_path, query(sql, ("a utf8", "b binary", "c date32"), values), engine="quixote").returncode == 1
+
+
 def test_a_list_that_ends_early_fails(tmp_path):
     good = query("SELECT 1 AS x", ("x int64",), ("1",))
     assert compare(tmp_path, good).returncode == 0

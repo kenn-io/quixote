@@ -25,13 +25,13 @@ UNITS = {"s": 0, "ms": 3, "us": 6, "ns": 9}
 
 def type_name(t):
     if pa.types.is_list(t) or pa.types.is_large_list(t):
-        return f"list<item: {type_name(t.value_type)}>"
+        return f"{'large_' if pa.types.is_large_list(t) else ''}list<item: {type_name(t.value_type)}>"
     if pa.types.is_struct(t):
         return "struct<" + ", ".join(f"{field.name}: {type_name(field.type)}" for field in t) + ">"
     if pa.types.is_map(t):
-        return f"map<{type_name(t.key_type)}, {type_name(t.item_type)}>"
-    names = {pa.string(): "utf8", pa.large_string(): "utf8", pa.bool_(): "boolean", pa.float32(): "float32", pa.float64(): "float64",
-             pa.date32(): "date32", pa.binary(): "binary", pa.large_binary(): "binary"}
+        return f"map<{type_name(t.key_type)}, {type_name(t.item_type)}{', keys_sorted' if t.keys_sorted else ''}>"
+    names = {pa.string(): "utf8", pa.large_string(): "large_utf8", pa.bool_(): "boolean", pa.float32(): "float32", pa.float64(): "float64",
+             pa.date32(): "date32", pa.date64(): "date64", pa.binary(): "binary", pa.large_binary(): "large_binary"}
     return names.get(t) or re.sub(r"(\w+)\[(\w+)(?:, tz=(.*))?\]", lambda m: f"{m[1]}({m[2]}{', ' + m[3] if m[3] else ''})", str(t))
 
 
@@ -44,9 +44,14 @@ def quote(text, always):
 
 
 def float_text(value, single):
-    """The shortest digits that read as this very number."""
+    """The fewest digits that read as this very number."""
+    def reads_as_value(text):
+        try:
+            return struct.pack("f", float(text)) == struct.pack("f", value)
+        except OverflowError:  # The largest numbers, rounded up.
+            return False
     if single and math.isfinite(value):
-        value = next(short for digits in range(1, 10) if struct.pack("f", short := float(f"{value:.{digits}g}")) == struct.pack("f", value))
+        value = float(next(text for digits in range(1, 10) if reads_as_value(text := f"{value:.{digits}g}")))
     return repr(value)
 
 
@@ -87,8 +92,8 @@ def value_text(value, nested=False):
         return float_text(value.as_py(), pa.types.is_float32(t))
     if pa.types.is_decimal(t):
         return format(Decimal(value.as_py()), "f")
-    if pa.types.is_date32(t):
-        return date_text(value.value)
+    if pa.types.is_date(t):
+        return date_text(value.value if t == pa.date32() else value.value // 86_400_000)
     if pa.types.is_timestamp(t):
         days, rest = divmod(value.value, 86400 * 10 ** UNITS[t.unit])
         return f"{date_text(days)} {time_text(rest, t.unit)}" + ("+00" if t.tz else "")
@@ -103,7 +108,7 @@ def value_text(value, nested=False):
 
 def rows_of(table):
     columns = [[value_text(value) for value in column] for column in table.columns]
-    names = [f"{quote(field.name, False)} {type_name(field.type)}" for field in table.schema]
+    names = [f"{quote(field.name, False)} {quote(type_name(field.type), False)}" for field in table.schema]
     return names, [list(row) for row in zip(*columns)]
 
 
@@ -128,8 +133,9 @@ class DuckDB:
         return ""
 
     def same_names(self, ours, theirs):
+        """It has no types with 64-bit offsets. And a number such as 1 is an INTEGER."""
         def words(name):
-            return re.findall(r"\w+|\W", name)
+            return re.findall(r"\w+|\W", re.sub(r"\blarge_(utf8|binary|list)\b", r"\1", name))
         return len(ours) == len(theirs) and all(
             len(words(a)) == len(words(b)) and all(x == y or (x, y) == ("int64", "int32") for x, y in zip(words(a), words(b)))
             for a, b in zip(ours, theirs))
