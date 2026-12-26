@@ -192,7 +192,7 @@ void AbortFreesTheBatches() {
       detail::vortex::FileSink sink(*vortex, dir.File("aborted.vortex"), schema);
       for (int i = 0; i < batches; ++i) {
         auto values = detail::MutableBuffer::Allocate(budget, kRows * sizeof(int64_t));
-        std::ranges::generate(std::span(reinterpret_cast<int64_t*>(values.data()), kRows), [n = int64_t{i}]() mutable { return n = n * 7919 + 1; });
+        std::ranges::generate(std::span(reinterpret_cast<int64_t*>(values.data()), kRows), [n = static_cast<uint64_t>(i)]() mutable { return static_cast<int64_t>(n = n * 7919 + 1); });
         const std::vector<detail::Column> columns{{std::move(values).Freeze()}};
         sink.Push(detail::MakeBatch(budget, schema, kRows, columns));
       }
