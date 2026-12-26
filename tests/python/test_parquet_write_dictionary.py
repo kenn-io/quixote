@@ -218,6 +218,30 @@ def test_more_memory_never_makes_a_write_fail(tmp_path, codec, different):
     assert None not in found and most in found
 
 
+def test_a_dictionary_leaves_no_memory_to_the_next_column(tmp_path):
+    """The limit that is enough for a column alone is also enough after one with a dictionary."""
+    random.seed(3)
+    rows = 1 << 17
+    many = pa.Array.from_buffers(pa.int64(), rows, [None, pa.py_buffer(random.randbytes(8 * rows))])
+    few = pa.array([1.5, 2.5, 3.5, 4.5] * (rows // 4))
+
+    def fits(limit, **columns):
+        with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+            try:
+                session.from_arrow(pa.table(columns)).write_parquet(tmp_path / "t.parquet", compression="uncompressed",
+                                                                    overwrite=True, memory_limit=limit)
+            except qe.ResourceLimitError:
+                return False
+        return True
+
+    low, high = 64 << 10, 16 << 20
+    while high - low > 16 << 10:
+        middle = (low + high) // 2
+        low, high = (low, middle) if fits(middle, many=many) else (middle, high)
+    assert fits(high + (32 << 10), few=few, many=many)
+    assert pq.ParquetFile(tmp_path / "t.parquet").metadata.row_group(0).column(0).has_dictionary_page
+
+
 def test_a_row_group_with_more_rows_than_a_dictionary_numbers(tmp_path):
     """Pages after the first million values use the dictionary as well, but not one with a value that is not in it."""
     rows = 1_100_000

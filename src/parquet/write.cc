@@ -810,12 +810,14 @@ class ColumnEncoder {
     Bytes(raw_.get_allocator()).swap(raw_);
     Bytes(encoded_.get_allocator()).swap(encoded_);
     if (!dictionary_) {
-      std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_);
+      FreeNumbers();
       compressor_.Release();
     }
     column_rows_ = slice_index_ = slice_offset_ = 0;
     return true;
   }
+
+  void FreeNumbers() { std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_); }
 
   // Numbers the values of a page and adds the new ones to the dictionary. The answer is false if the dictionary gets too
   // large, or if the column will probably be smaller without it: `scale` is how many times as many rows it has in all.
@@ -1169,9 +1171,11 @@ class ColumnEncoder {
     page.all_null = !valid_rows;
     null_count += page.nulls;
     column_rows_ += logical_rows ? logical_rows : count;
+    if (column_rows_ < rows) return false;
     // Retire borrowed keys outside the writer lock, before releasing the group.
-    if (column_rows_ == rows) dictionary_.reset();
-    return column_rows_ == rows;
+    dictionary_.reset();
+    FreeNumbers();  // With a small limit, the next column needs this memory.
+    return true;
   }
  public:
   int64_t level_count = 0;

@@ -265,23 +265,28 @@ void DictionaryFallback(const std::filesystem::path& dir) {
   auto runtime = MakeTestRuntime({2, 1, 8 << 20});
   Session session(runtime, 2 << 20);
   const auto path = dir / "fallback.parquet";
-  WriteParquet(session.FromTable(table), path.string(),
-               {.compression=ParquetCompression::Uncompressed, .page_rows=4});
-  {
-    auto file = parquet::ParquetFileReader::OpenFile(path.string());
-    auto pages = file->RowGroup(0)->GetColumnPageReader(0);
-    CHECK(pages->NextPage()->type() == parquet::PageType::DICTIONARY_PAGE);
-    // A single key needs zero ID bits. A miss must still be detected,
-    // and the next page can use the original dictionary again.
-    for (auto expected : {parquet::Encoding::RLE_DICTIONARY, parquet::Encoding::PLAIN,
-                          parquet::Encoding::RLE_DICTIONARY}) {
-      auto page = pages->NextPage();
-      CHECK(page && page->type() == parquet::PageType::DATA_PAGE_V2);
-      CHECK(static_cast<const parquet::DataPageV2&>(*page).encoding() == expected);
+  const auto flat = session.FromTable(table);
+  using parquet::Encoding;
+  // The dictionary of a flat column has the values of the whole row group. Inside a struct it has those of the first page:
+  // a single one, with IDs of zero bits. A page with another value must still be noticed, and the next page can use the
+  // dictionary again.
+  const std::pair<Query, Encoding::type> cases[]{{flat, Encoding::RLE_DICTIONARY},
+                                                {flat.Select({StructPack({{"x", Col("x")}}).Alias("s")}), Encoding::PLAIN}};
+  for (const auto& [query, second] : cases) {
+    WriteParquet(query, path.string(), {.compression=ParquetCompression::Uncompressed, .page_rows=4});
+    {
+      auto file = parquet::ParquetFileReader::OpenFile(path.string());
+      auto pages = file->RowGroup(0)->GetColumnPageReader(0);
+      CHECK(pages->NextPage()->type() == parquet::PageType::DICTIONARY_PAGE);
+      for (auto expected : {Encoding::RLE_DICTIONARY, second, Encoding::RLE_DICTIONARY}) {
+        auto page = pages->NextPage();
+        CHECK(page && page->type() == parquet::PageType::DATA_PAGE_V2);
+        CHECK(static_cast<const parquet::DataPageV2&>(*page).encoding() == expected);
+      }
+      CHECK(!pages->NextPage());
     }
-    CHECK(!pages->NextPage());
+    std::filesystem::remove(path);
   }
-  std::filesystem::remove(path);
 }
 void ByteArraySizeStatistics(const std::filesystem::path& dir) {
   const Schema schema{{{"text", Type::Utf8}, {"raw", Type::Binary()}, {"number", Type::Int64}}};
