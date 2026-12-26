@@ -1521,7 +1521,8 @@ class Parser {
     ref->schema = std::move(s);
     ref->name = std::move(n);
     // AT is also a name: FROM t at, and FROM t at (version) has a name for a column.
-    if (AtKw("at") && AtSym("(", 1) && AtSym("=>", 3)) {
+    const auto parse_version = [&] {
+      if (!ref->at.empty() || !AtKw("at") || !AtSym("(", 1) || !AtSym("=>", 3)) return;
       Advance();
       Advance();
       ref->at_time = AtKw("timestamp");
@@ -1531,9 +1532,11 @@ class Parser {
       ref->at.push_back(ParseExpr());
       SetNesting(*ref);
       ExpectSym(")");
-    }
+    };
+    parse_version();
     ref->alias = ParseOptionalTableAlias();
     if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+    parse_version();  // DuckDB has it here.
     return ref;
   }
 

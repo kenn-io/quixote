@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: MIT
 #include <quixote/interchange.h>
 #include <quixote/sql.h>
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 using namespace quixote;
+
+// SQL names that differ only in case are the same name.
+bool IsPrices(std::string_view table) {
+  return std::ranges::equal(table, std::string_view("prices"), {}, [](unsigned char c) { return std::tolower(c); });
+}
 
 // A catalog whose tables have versions. A real one would ask its server which one is the last.
 class Shop : public Catalog {
@@ -36,7 +44,7 @@ class Shop : public Catalog {
    private:
     // The price goes up by 10 with each version.
     static std::optional<Query> Read(const BindContext& context, const TableName& name, int64_t version) {
-      if (name.table != "prices") return std::nullopt;
+      if (!IsPrices(name.table)) return std::nullopt;
       return context.session().Sql("SELECT 1 AS id, CAST(" + std::to_string(100 + 10 * version) + " AS BIGINT) AS price");
     }
     const int64_t version_;
