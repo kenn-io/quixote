@@ -53,7 +53,7 @@ def test_a_row_that_is_left_out_does_not_fail(table, value):
 
 def test_a_grouping_leaves_the_row_out(table):
     rows = [4 * len([i for i in range(ROWS - 1) if i % 3 == g]) for g in range(3)]
-    for key in ("g", "struct_pack(g := g)"):
+    for key in ("g", "struct_pack(g := g)", "[g]"):
         for total in ("sum(CASE WHEN fits THEN x END)", "sum(x) FILTER (WHERE fits)"):
             sql = f"SELECT min(g) AS g, {total} AS v FROM (SELECT g, {key} AS k, fits, byte_length(s || s) AS x FROM t) GROUP BY k ORDER BY g"
             assert collect(table, sql)["v"].to_pylist() == rows
