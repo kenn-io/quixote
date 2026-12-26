@@ -69,7 +69,8 @@ def test_values_at_the_limits_and_odd_names(tmp_path, engine):
 def test_the_package_has_types_that_duckdb_does_not_have(tmp_path):
     pytest.importorskip("quixote")
     names, values = ("a large_utf8", "b large_binary", "c date64", "d date64"), ("x", "0x78", "2024-02-29", "1969-12-31")
-    sql = "SELECT 'x'::LARGE_VARCHAR AS a, 'x'::LARGE_BINARY AS b, DATE '2024-02-29'::DATE64 AS c, (-1)::DATE64 AS d"
+    # Whole days only: Arrow does not take others.
+    sql = "SELECT 'x'::LARGE_VARCHAR AS a, 'x'::LARGE_BINARY AS b, DATE '2024-02-29'::DATE64 AS c, DATE '1969-12-31'::DATE64 AS d"
     assert compare(tmp_path, query(sql, names, values), engine="quixote").returncode == 0
     assert compare(tmp_path, query(sql, ("a utf8", "b binary", "c date32", "d date32"), values), engine="quixote").returncode == 1
 
