@@ -2090,6 +2090,8 @@ static BoundVal JoinLists(PlannerState& st, std::vector<BoundVal> lists, std::sp
     std::vector<Expr> values;
     for (const auto& list : lists) {
       values.push_back(list.expr);
+      // A parameter is a list if nothing else decides, so that a NULL can be bound to it.
+      RecordParamDefault(st, list, Type::List(Type::Int32));
       CollectUntypedParams(list, none.untyped_params);
       none.has_param |= list.has_param;
     }
