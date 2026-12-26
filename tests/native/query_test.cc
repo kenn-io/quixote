@@ -27,6 +27,7 @@
 #include "runtime.h"
 #include "kernels.h"
 #include "kernels_visit.h"
+#include "nested.h"
 #include "pipeline.h"
 #include "range_selection.h"
 #include "set_ops.h"
@@ -599,6 +600,48 @@ void CastsOfNestedValues() {
   CHECK(fails(Col("l").Cast(Type::Int64), "cannot cast list"));
   CHECK(fails(Col("l").Cast(Type::Map(Type::Utf8, Type::Utf8)), "cannot cast list"));
   CHECK(fails(Col("l").Cast(Type::List({"item", Type::Utf8, false})), "'item' can be null"));
+}
+
+void ListsOfValues() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  const auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2, 3}, {10, {}, 30}})}));
+  const auto pair = ListPack({Col("x"), Col("y")});
+  const auto result = query.Select({pair.ListLength().Alias("n"), pair.ListElement(1).Alias("y"), pair.ListContains(Lit(int64_t{30})).Alias("has"),
+                                    ListPack({pair, ListPack({Col("x")})}).ListElement(-1).ListElement(0).Alias("x"),
+                                    IfElse(Col("x").Less(Lit(int64_t{3})), pair, ListPack({Col("x").Add(Lit(int64_t{5}))})).ListElement(-1).Alias("last")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{2, 2, 2}) && Values(result, 1) == (std::vector<Cell>{10, {}, 30}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{0, 0, 1}) && Values(result, 3) == (std::vector<Cell>{1, 2, 3}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{10, {}, 8}));
+  // Both ends of a slice count, and a slice of a slice starts where that one does.
+  const auto four = ListPack({Col("x"), Col("y"), Lit(int64_t{7}), Lit(int64_t{8})});
+  const auto slices = query.Select({four.Slice(Lit(int64_t{2}), Lit(int64_t{-2})).ListLength(), four.Slice(Col("x")).ListElement(0),
+                                    four.Slice(Lit(int64_t{2})).Slice(Lit(int64_t{2})).ListElement(0),
+                                    four.Slice(Lit(int64_t{4}), Lit(int64_t{3})).ListLength()}).Collect();
+  CHECK(Values(slices, 0) == (std::vector<Cell>{2, 2, 2}) && Values(slices, 1) == (std::vector<Cell>{1, {}, 7}));
+  CHECK(Values(slices, 2) == (std::vector<Cell>{7, 7, 7}) && Values(slices, 3) == (std::vector<Cell>{0, 0, 0}));
+  // No column of the input is a list. An aggregate of lists asks for their type nevertheless.
+  const auto ends = query.Select({pair.Min().Alias("a"), pair.Max().Alias("b")})
+                        .Select({Col("a").ListElement(1), Col("b").ListElement(0)}).Collect();
+  CHECK(Values(ends, 0) == std::vector<Cell>{10} && Values(ends, 1) == std::vector<Cell>{3});
+  // The parts of a string, from a computed one as well.
+  using detail::ExprAccess;
+  const auto text = ExprAccess::Split(Col("x").Cast(Type::Utf8).Concat(LitUtf8(",b,,")), LitUtf8(","));
+  const auto parts = query.Select({text.ListLength(), text.ListElement(0).Cast(Type::Int64), text.ListElement(-1).ByteLength(),
+                                   ExprAccess::Split(LitUtf8("abc"), LitUtf8("")).ListLength()}).Collect();
+  CHECK(Values(parts, 0) == (std::vector<Cell>{4, 4, 4}) && Values(parts, 1) == (std::vector<Cell>{1, 2, 3}));
+  CHECK(Values(parts, 2) == (std::vector<Cell>{0, 0, 0}) && Values(parts, 3) == (std::vector<Cell>{3, 3, 3}));
+  // An error of an element counts only in a row that is read.
+  const auto quotient = ListPack({Lit(int64_t{10}).IntDivide(Col("x").Subtract(Lit(int64_t{1})))}).ListElement(0);
+  CHECK(Values(query.Filter(Lit(int64_t{1}).Less(Col("x"))).Select({quotient}).Collect()) == (std::vector<Cell>{10, 5}));
+  bool threw = false;
+  try { (void)query.Select({quotient}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  // No values give a list of Int32, which a cast makes any other.
+  const auto none = query.Select({ListPack({}).Alias("a"), ListPack({}).Cast(Type::LargeList(Type::Utf8)).Alias("b")});
+  CHECK(none.schema().fields[0].type == Type::List(Type::Int32) && none.schema().fields[1].type == Type::LargeList(Type::Utf8));
+  CHECK(none.Collect().num_rows() == 3);
 }
 
 // The lengths of a foreign list column whose first row is not at the start of a
@@ -2773,6 +2816,32 @@ void CancelEndsALongExpression() {
   CHECK(cancelled);
 }
 
+// A single text can have very many parts.
+void CancelEndsTheSplitOfAText() {
+  using namespace quixote::detail;
+  Session session(Runtime::Make({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 20}), 1 << 20);
+  for (const char* separator : {"", ","}) {
+    const auto plan = BindSelect(BindInput(Schema{{{"s", Type::Utf8}}}), {ExprAccess::Split(Col("s"), LitUtf8(separator)).Alias("p")});
+    uint64_t parts = 0;
+    bool cancelled = false;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+      BudgetResource resource(state.budget());
+      KernelScratch scratch(&resource);
+      scratch.query = &state;
+      const auto text = MakeStrings(state.budget(), 1, 4, [&](size_t) { return StringValue("a,b,c"); });
+      const auto evaluate = [&] { return ListSize(CellAt(plan.values.front()->type, Evaluate(scratch, *plan.values.front(), {&text, 1}, 0, 1, {}), 0).nested); };
+      parts = evaluate();
+      state.Cancel();
+      try { evaluate(); }
+      catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+      return InvokeResult::Finished;
+    });
+    try { query->Wait(); }
+    catch (const EngineError& e) { if (e.code() != ErrorCode::Cancelled) throw; }
+    CHECK(parts == (*separator ? 3 : 5) && cancelled);
+  }
+}
+
 void ConditionalStringScratchAcrossBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
@@ -3676,6 +3745,7 @@ int main() {
     NonfiniteStatisticalPartials();
     RemappedColumnsKeepSharedParts();
     CancelEndsALongExpression();
+  CancelEndsTheSplitOfAText();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();
@@ -3811,6 +3881,7 @@ int main() {
     TryCastTests();
     CastsBetweenTextAndBytes();
     CastsOfNestedValues();
+    ListsOfValues();
     LengthsOfAForeignListColumn();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();

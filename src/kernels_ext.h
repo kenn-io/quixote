@@ -27,6 +27,9 @@ struct Vector {
   const Column* nested_column = nullptr;
   const NestedRow* nested_rows = nullptr;
   const Vector* packed_fields = nullptr;
+  // For a struct with packed_fields, the place of its first row (see KernelScratch). It is where numbers have a
+  // constant, because some windows make a vector for each row, and every byte more costs them.
+  uint64_t place() const { return static_cast<uint64_t>(scalar); }
 };
 Vector ColumnVector(const Type&, const Column&, uint64_t begin = 0);
 inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }
@@ -100,7 +103,8 @@ bool MakeDate(Int128 year, Int128 month, Int128 day, int64_t& days);
 // DOUBLE. False for all others.
 bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
                   Vector& result);
-Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
+// With `most` it copies nothing if there are more bytes, and the column has no offsets then.
+Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>, uint64_t most = UINT64_MAX);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
 // Evaluates an operator on integers or floating-point numbers, or returns false if number_ops.cc does not have it.

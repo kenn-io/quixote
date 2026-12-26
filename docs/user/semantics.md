@@ -47,7 +47,16 @@ order, and it can change between runs. Rows that tie come in any order too.
 `first(order_by=...)` returns the value in the first row of a group, which can
 be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
 the value in the row where `by` is greatest or least, leaving out rows where
-either is null. Where rows tie, the result can be that of any of them.
+either is null.
+
+Where rows tie, these take the one that stands first in the source: files in
+their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
+stands last. So the closing price of a bar is the same in every run, also if
+several trades have its last time. `first()` in descending order gives the first
+of those trades, and not the last one. This holds for a scan, a table or a stream,
+with or without filters, computed columns and a limit. After a join, a
+grouping, a union, a window or a sort, rows have no place of their own, and any
+of those that tie can win. Add another key to the order there.
 
 `y.corr(x)`, `y.covar_pop(x)`, `y.covar_samp(x)` and `y.regr_slope(x)` return a
 Float64 over the rows where both numbers are present, or null if there are none.
@@ -100,11 +109,12 @@ so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
 These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
 where a group has only one row. That holds for plain floating-point keys too.
 
-Sorts, the keys of a window, `min` and `max` order them element by element, and
-structs field by field. A shorter list goes before a longer one that starts the
-same, and a map is a list of its entries. A null inside a value is greater than
-anything else, whatever `NULLS FIRST` says about values that are null as a whole.
-`min` and `max` return 0.0 for -0.0 inside such a value.
+Sorts, the keys of a window, `min` and `max`, `greatest` and `least`, and
+comparisons with `<` or `between` order them element by element, and structs field
+by field. A shorter list goes before a longer one that starts the same, and a map
+is a list of its entries. A null inside a value is greater than anything else,
+whatever `NULLS FIRST` says about values that are null as a whole. `min` and `max`
+return 0.0 for -0.0 inside such a value.
 
 Nested types support up to 32 levels, including the entries struct in a map.
 Join by a scalar key to carry nested data through a query.
@@ -296,7 +306,7 @@ Without a length it returns the rest of the string. Start and length can be
 integer expressions; a negative length from an expression returns the
 characters before the start. `slice(first, last)` returns the code points from
 `first` to `last`, both included. Negative positions count from the end, and
-`last` is the end by default.
+`last` is the end by default. On a list it returns the list of these elements.
 `strpos(needle)` returns the one-based Unicode code-point position of the first
 match as Int64, `1` for an empty needle, or `0` when absent. These operations
 preserve nulls.
@@ -441,8 +451,9 @@ the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
-Partitions run on several threads. Without partitions these do as well:
-`row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
+Partitions run on several threads. Several threads also share one large
+partition, or a window without partitions, if all of its functions are among
+these: `row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,

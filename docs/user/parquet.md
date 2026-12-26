@@ -58,6 +58,9 @@ the files have not changed, and drops the rest.
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
+Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level up to 22,
+for smaller files that take more time and memory to write. In SQL, write
+`COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.
@@ -239,6 +242,7 @@ The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` an
   column: its own ID, then those of the fields inside it. A list of numbers has two IDs: its own and that of its element.
   A map has its own and those of its key and its value.
 - **Disk.** The writer keeps page indexes in a temporary file on the local disk until the end.
+
 ## Supported files
 
 Struct, List, LargeList and Map can contain any supported scalar or nested
@@ -261,6 +265,7 @@ query memory limit. Reduce the row group size when writing very large values.
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
+| Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | Not supported yet. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |

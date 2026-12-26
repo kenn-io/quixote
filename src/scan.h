@@ -27,6 +27,16 @@ struct ScanWork {
   std::size_t decode_bytes = decode_quantum_bytes;
   ProfileSlot* filter_profile = nullptr;
   ProfileSlot* scan_profile = nullptr;
+  // Long texts make fewer rows a batch. A batch has `room` bytes, of which each row takes `row_bytes` and its texts.
+  // The scan sets `text_bytes` to what the texts of a row took on average, or at most.
+  double room = std::numeric_limits<double>::infinity(), row_bytes = 0, text_bytes = 0;
+  // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
+  // rows before them took does not count.
+  double entry_room = std::numeric_limits<double>::infinity();
+  uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
+  bool cut = false;          // Whether there were more rows than fit.
+  // Whether so many rows fit, with more texts of `bytes` together.
+  bool Fits(uint64_t rows, double bytes) const { return (row_bytes + text_bytes) * static_cast<double>(rows) + bytes <= room; }
 };
 // What a scan knows of rows that it has skipped, for the summaries of its projection.
 struct ScanSummary {

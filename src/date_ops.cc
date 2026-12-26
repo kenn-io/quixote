@@ -15,7 +15,12 @@ namespace {
 // One row. The blocks below give the same, and leave to these what they cannot do.
 // Count complete units since the epoch, then wrap into the clock field.
 // Flooring first also handles partial units before 1970 and INT64_MIN.
-int64_t ClockPart(int64_t ticks, Op op, int64_t second) {
+// With `parts`, a second counts as so many, and the seconds of the minute are counted in them.
+int64_t ClockPart(int64_t ticks, Op op, int64_t second, int64_t parts) {
+  if (parts) {
+    const auto minute = 60 * second, since = ticks - FloorQuotient(ticks, minute) * minute;
+    return second < parts ? since * (parts / second) : since / (second / parts);
+  }
   const auto width = op == Op::Hour ? 3600 * second : op == Op::Minute ? 60 * second : second;
   const auto units = FloorQuotient(ticks, width);
   const auto part = op == Op::Hour ? units % 24 : units % 60;
@@ -69,6 +74,17 @@ Int128 DaysFromCivil(Int128 year, int64_t month, int64_t day) {
   const Int128 doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
   const Int128 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
   return era * 146097 + doe - 719468;
+}
+
+// The start of the bucket of so many months. One begins in January 2000.
+bool StartOfMonths(int64_t value, const Type& type, int64_t months, int64_t& output) {
+  const auto ticks_per_day = TicksPerDay(type);
+  const auto [year, month, day] = GregorianDate(FloorQuotient(value, ticks_per_day));
+  const Int128 first = 12 * 2000 + FloorDiv128(12 * (Int128{year} - 2000) + month - 1, months) * months;
+  const Int128 start_year = FloorDiv128(first, 12);
+  const auto start = DaysFromCivil(start_year, static_cast<int64_t>(first - 12 * start_year) + 1, 1) * ticks_per_day;
+  output = static_cast<int64_t>(start);
+  return start >= (type == Type::Date32 ? INT32_MIN : INT64_MIN);
 }
 
 // The ticks of a date or timestamp in one of a coarser type, or of the same one.
@@ -179,9 +195,10 @@ bool DateValue(const BoundExpr& expr, int64_t left, int64_t right, int64_t& outp
   const auto& type = expr.left->type;
   switch (expr.op) {
     case Op::Hour: case Op::Minute: case Op::Second:
-      output = ClockPart(left, expr.op, TicksPerSecond(type.unit()));
+      output = ClockPart(left, expr.op, TicksPerSecond(type.unit()), expr.value);
       return true;
     case Op::DateTrunc: return TruncateDate(left, expr.type, static_cast<DateUnit>(expr.value), output);
+    case Op::TimeBucket: return StartOfMonths(left, expr.type, -expr.value, output);
     case Op::DateAddInterval:
       return AddIntervalValue(left, type, expr.type, static_cast<IntervalUnit>(expr.value), right, output);
     case Op::DateDiff:
@@ -240,6 +257,7 @@ class DateBlocks {
         ForAll(rows.count, [&, seconds = EpochOf(expr_.left->type)](uint64_t i) { to[i] = std::bit_cast<int64_t>(seconds(a_[i])); });
         return true;
       case Op::DateAddInterval: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Month ? AddMonths(rows, to, outside) : AddTicks(rows, to);
+      case Op::TimeBucket: return StartBuckets(rows, to, outside);
       case Op::DateDiff: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Day ? DiffDates(rows, to, outside) : DiffTicks(rows, to);
       default: break;
     }
@@ -275,13 +293,17 @@ class DateBlocks {
   }
 
   void Clock(const LaneRows& rows, int64_t* to) {
-    const auto second = TicksPerSecond(expr_.left->type.unit());
-    const auto width = expr_.op == Op::Hour ? 3600 * second : expr_.op == Op::Minute ? 60 * second : second;
+    const auto second = TicksPerSecond(expr_.left->type.unit()), parts = expr_.value;
+    const auto step = expr_.op == Op::Hour ? 3600 * second : expr_.op == Op::Minute ? 60 * second : second;
+    // Milliseconds or microseconds are narrower than a second, or a tick is several of them.
+    const auto width = !parts ? step : std::max<int64_t>(second / parts, 1);
     // First the ticks since the clock part was zero.
-    const Reciprocal turn(static_cast<uint64_t>(width * (expr_.op == Op::Hour ? 24 : 60)));
+    const Reciprocal turn(static_cast<uint64_t>(step * (expr_.op == Op::Hour ? 24 : 60)));
     const auto since = [&](int64_t ticks) { return static_cast<uint64_t>(ticks) - static_cast<uint64_t>(turn.Floor(ticks)) * turn.divisor; };
     const auto* ticks = LanesOf(left_, rows, a_);
-    if (width == 1) return ForAll(rows.count, [&](uint64_t i) { to[i] = static_cast<int64_t>(since(ticks[i])); });
+    if (width == 1) return ForAll(rows.count, [&, times = std::max<int64_t>(parts / second, 1)](uint64_t i) {
+      to[i] = static_cast<int64_t>(since(ticks[i])) * times;
+    });
     const Reciprocal unit(static_cast<uint64_t>(width));
     ForAll(rows.count, [&](uint64_t i) { to[i] = static_cast<int64_t>(unit.Quotient(since(ticks[i]))); });
   }
@@ -305,6 +327,25 @@ class DateBlocks {
     const auto into = TicksPerDay(expr_.type);
     ForAll(rows.count, [&](uint64_t i) { to[i] = (days_[i] + kLaneDay) * into; });
     if (left_days_.ticks_per_day() > 1) ForAll(rows.count, [&](uint64_t i) { to[i] += a_[i]; });
+    return true;
+  }
+
+  bool StartBuckets(const LaneRows& rows, int64_t* to, Outside& outside) {
+    const auto width = static_cast<uint64_t>(-expr_.value);
+    if (width > kLaneMonths) return false;
+    left_days_.Load(left_, rows, days_, a_, outside);
+    if (outside.All(rows.count)) return true;
+    DateParts(DatePart::MonthNumber, days_, rows.count, others_);
+    // The first start of a bucket from 1900 on. The months before it are outside.
+    const auto first = static_cast<uint32_t>(12 * (2000 - kLaneYear) % width);
+    ForAll(rows.count, [&](uint64_t i) { others_[i] -= first; });
+    outside.Collect(others_, rows.count, kLaneMonths);
+    ForAll(rows.count, [&, turn = Reciprocal(width)](uint64_t i) {
+      others_[i] = first + static_cast<uint32_t>(turn.Quotient(others_[i]) * width);
+    });
+    more_.fill(1);
+    DaysInMonths(others_, more_, rows.count, days_);
+    ForAll(rows.count, [&, ticks = left_days_.ticks_per_day()](uint64_t i) { to[i] = (days_[i] + kLaneDay) * ticks; });
     return true;
   }
 
@@ -427,6 +468,9 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
       // The other units have the same length everywhere.
       if (static_cast<DateUnit>(expr.value) <= DateUnit::Month) break;
       return false;
+    case Op::TimeBucket:
+      if (expr.value < 0) break;
+      return false;
     default: return false;
   }
   if (expr.op == Op::Year && left.kind == Vector::Integers32 && !left.validity && !left.errors && !selection) {
@@ -435,7 +479,7 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
     YearsOfColumn(left, out.values);
     return true;
   }
-  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
+  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::TimeBucket || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
   out.values.resize(count);
   result.kind = Vector::Integers;
   result.values = reinterpret_cast<const std::byte*>(out.values.data());
