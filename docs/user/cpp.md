@@ -443,6 +443,8 @@ The program prints `most=2`.
   makes all calls before it looks at the condition. A call with constant arguments
   alone is an error in a `SELECT` that groups.
 - **Which rows it gets.** The rows that pass `FROM` and `WHERE` of the same `SELECT`.
+  A call that takes an aggregate, such as `acme_score(max(body))`, gets one row for each
+  group that passes `HAVING`.
   `LIMIT 10` alone sends 10 rows, but `ORDER BY ... LIMIT 10` sends all of them. Put
   the `LIMIT` into a subquery and call the function outside it to send fewer.
   A `WITH` query that is read twice makes all its calls before it gives its first row,
@@ -504,8 +506,8 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   with `FILTER`, in `HAVING` and `ORDER BY`, with `ROLLUP`, and without `GROUP BY`.
 - **Where you cannot.** `DISTINCT` or `ORDER BY` inside the call, `OVER`, a stored view, a
   subquery without `GROUP BY` that reads columns of the outer query, and a `SELECT` that also
-  has `count`, `sum` or `avg` with `DISTINCT` report an error. To call one of your scalar
-  functions on the result, group in a subquery first.
+  has `count`, `sum` or `avg` with `DISTINCT` report an error. You can call one of your
+  scalar functions on the result in the same `SELECT`, as in `acme_estimate(acme_sketch(users))`.
 - **Order.** Threads group their rows independently of each other and merge their states at
   the end. Rows and merges come in an order that changes from run to run, so the result
   should not depend on it.

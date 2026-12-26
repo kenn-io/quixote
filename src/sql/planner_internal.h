@@ -385,10 +385,14 @@ struct PlannerState {
 // The calls of host functions in one SELECT list (implemented in host_calls.cc).
 class HostCalls {
  public:
-  HostCalls(PlannerState& st, Relation& rel) : st_(st), rel_(rel) {}
+  // With `groups`, the rows of the relation are groups, whose aggregates are columns by now.
+  HostCalls(PlannerState& st, Relation& rel, bool groups = false) : st_(st), rel_(rel), groups_(groups) {}
   bool In(const std::vector<SelectItemAst>& items) const;
-  // Adds each call to the rows of the relation as a column, which then stands in its place.
+  // Adds each call to the rows of the relation as a column, which then stands in its place. A call that takes an
+  // aggregate stays, because it can only come after the grouping.
   void Take(std::vector<SelectItemAst>& items);
+  // The same for another clause, into which an alias has brought calls of the items.
+  void TakeFrom(ExprAst& clause) { Replace(clause, true); }
   // What GROUP BY or ORDER BY `expr` means: the item as it is now if `expr` repeats one as it
   // was written. Any other call in `expr` fails. ORDER BY can use aliases inside `expr`.
   ExprAst GroupKey(const ExprAst& expr, const std::vector<SelectItemAst>& items) const;
@@ -402,13 +406,13 @@ class HostCalls {
     bool needed;  // Whether the query needs the call for every row.
     bool constant;
   };
-  bool In(const ExprAst& ast) const;
   void Replace(ExprAst& ast, bool needed);
   const ExprAst* Repeated(const ExprAst& expr, const std::vector<SelectItemAst>& items) const;
   ExprAst AddColumn(const std::shared_ptr<const detail::HostFunction>& function, const ExprAst& call, bool needed);
 
   PlannerState& st_;
   Relation& rel_;
+  const bool groups_;
   std::vector<Call> calls_;
   std::vector<SelectItemAst> written_;  // The items before Take.
 };
@@ -428,6 +432,7 @@ void RefuseCorrelated(const GroupEnv& groups);
 std::shared_ptr<const detail::HostFunction> FindHostFunction(const PlannerState& st, const ExprAst& call);
 // Fails when `expr` calls a host function. `place` says where, as in "WHERE".
 void RefuseHostCalls(const PlannerState& st, const ExprAst& expr, std::string_view place);
+bool HasHostCall(const PlannerState& st, const ExprAst& expr);
 // The same for the clauses in which no alias can stand for a call, or which look aliases up later.
 void RefuseHostCallsOutsideItems(const PlannerState& st, const SelectAst& sel);
 

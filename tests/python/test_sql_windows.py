@@ -589,3 +589,16 @@ def test_percent_rank_cume_dist_ntile_matches_duckdb():
         for bad_sql, exc_type, pattern in error_cases:
             with pytest.raises(exc_type, match=pattern):
                 session.sql(bad_sql).collect()
+
+
+def test_windows_that_differ_only_in_the_case_of_a_field_name():
+    # Each order is true for one row, or for none, and the engine must not take one window for the other.
+    is_a = "typeof(NULL::STRUCT({} INT)) = 'STRUCT(a INTEGER)' AND i = 2"
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as session, duckdb.connect() as con:
+        for key, group in (("1", "i"), ("(SELECT 1)", "n, i")):
+            for names in ("aA", "Aa"):
+                for second in ("rank", "dense_rank"):
+                    x, y = (f"{f}() OVER (ORDER BY n, {is_a.format(name)})" for f, name in zip(("rank", second), names))
+                    sql = f"SELECT {key} AS n, i, {x} AS x, {y} AS y FROM (VALUES (1), (2)) t(i) GROUP BY {group} ORDER BY i"
+                    result = [tuple(row.values()) for row in pa.table(session.execute(sql)).to_pylist()]
+                    assert result == con.execute(sql).fetchall(), sql

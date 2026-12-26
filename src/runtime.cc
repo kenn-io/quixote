@@ -1297,6 +1297,21 @@ std::atomic<uint64_t>& QueryState::IoWord(std::size_t index) noexcept {
   return index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
 }
 
+void QueryState::CallerAsks(const std::atomic<bool>& waits) noexcept {
+  caller_waits_.store(&waits, std::memory_order_seq_cst);
+  Wake();
+}
+void QueryState::CallerGotRows() noexcept {
+  if (!HasExtraContexts()) return;
+  begun_parts_.store(0, std::memory_order_seq_cst);
+  Wake();
+}
+void QueryState::WantMore() noexcept {
+  const auto now = WantedContexts();
+  if (now >= context_count_) return;
+  wanted_contexts_.store(now * 2, std::memory_order_release);
+  Wake();
+}
 bool QueryState::IsLastTask() const noexcept {
   std::lock_guard lock(runtime_->mutex);
   return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
@@ -1420,6 +1435,12 @@ std::size_t RuntimeAccess::CpuCapacity(const SessionBinding& binding) {
   return binding.runtime->state_->options.cpu_threads;
 }
 
+std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.queries.size();
+}
+
 uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional<uint64_t> override) {
   return override.value_or(binding.session->limit);
 }
@@ -1452,7 +1473,8 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
-    std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler) {
+    std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
+    std::size_t usual_contexts) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1462,6 +1484,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
   auto query = std::make_shared<QueryState>(runtime, binding.session, limit, grant,
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
+  query->SetExtra(usual_contexts);
   {
     if (runtime->IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
