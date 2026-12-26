@@ -3798,13 +3798,15 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const std::string raw_unit = RequireConstString(ast.args[0], "DATE_PART unit");
         std::string unit = detail::FoldAscii(raw_unit);
         if (unit == "years" || unit == "quarters" || unit == "months" || unit == "weeks" ||
-            unit == "days" || unit == "hours" || unit == "minutes" || unit == "seconds") {
+            unit == "days" || unit == "hours" || unit == "minutes" || unit == "seconds" ||
+            unit == "milliseconds" || unit == "microseconds") {
           unit.pop_back();
         }
         if (unit != "year" && unit != "quarter" && unit != "month" && unit != "week" &&
             unit != "weekofyear" && unit != "day" && unit != "hour" && unit != "minute" &&
-            unit != "second" && unit != "dow" && unit != "dayofweek" && unit != "weekday" &&
-            unit != "isodow" && unit != "doy" && unit != "dayofyear" && unit != "epoch") {
+            unit != "second" && unit != "millisecond" && unit != "microsecond" && unit != "dow" &&
+            unit != "dayofweek" && unit != "weekday" && unit != "isodow" && unit != "doy" &&
+            unit != "dayofyear" && unit != "epoch") {
           Fail(ast.args[0].pos, "unsupported DATE_PART/EXTRACT unit: " + raw_unit);
         }
         ExprAst synthetic = ast;
