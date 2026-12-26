@@ -704,7 +704,6 @@ detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& ca
 // can have registered catalogs meanwhile. One that gives transactions stays the same for a statement that knew it and for
 // all inside of it, because their tables are from one moment. For any other, the host's change counts at once.
 std::shared_ptr<Catalog> HostOf(PlannerState& st, const TableRefAst& ref) {
-  if (st.catalog.only_listed) return {};
   auto now = st.catalog.FindHost(ref.catalog);
   const auto& around = st.statement.reads.hosts;
   const auto known = [&](const auto& hosts) { return detail::FindHost(hosts, ref.catalog); };
@@ -714,8 +713,17 @@ std::shared_ptr<Catalog> HostOf(PlannerState& st, const TableRefAst& ref) {
   return now;
 }
 
-const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, const std::shared_ptr<Catalog>& catalog) {
+const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref) {
+  // Statements that are wrong in any case fail before the first call of the host.
+  const auto unknown = [&] { Fail(ref.pos, "unknown catalog: " + ref.catalog); };
+  if (st.catalog.only_listed ||
+      std::ranges::none_of(st.statement.reads.hosts, [&](const auto& hosts) { return detail::FindHost(hosts, ref.catalog) != nullptr; }))
+    unknown();
+  if (!st.allow_temp_in_view)
+    Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
   const auto version = VersionOf(st, ref);
+  const auto catalog = HostOf(st, ref);
+  if (!catalog) unknown();
   auto& read = ReadOf(st, catalog, ref);
   auto* const transaction = read.transaction.get();
   if (version && !transaction)
@@ -842,11 +850,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     Fail(ref.pos, "unknown temporary table or view: " + ref.name);
   }
   if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
-    const auto host = HostOf(st, ref);
-    if (!host) Fail(ref.pos, "unknown catalog: " + ref.catalog);
-    if (!st.allow_temp_in_view)
-      Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
-    return ExpandStoredObject(st, LookUpHostTable(st, ref, host), true, disp_qual, aliases, ref.pos);
+    return ExpandStoredObject(st, LookUpHostTable(st, ref), true, disp_qual, aliases, ref.pos);
   }
   if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
     return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
