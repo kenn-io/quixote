@@ -70,7 +70,8 @@ def test_files_with_columns_in_another_order(cursor, tmp_path):
         cursor.execute(query, paths)
         assert cursor.fetch_arrow_table().to_pylist() == [{"a": 1, "b": 2}, {"a": 55, "b": 44}, {"a": 1, "b": 2}]
         assert cursor.adbc_execute_schema(query, paths).names == ["a", "b"]
-    for other, text in (({"x": [7], "b": [8]}, "row 2 .* there is no 'a'"), ({"a": [7], "b": [8], "c": [9]}, "row 2 .* 3 and not 2")):
+    for other, text in (({"x": [7], "b": [8]}, "row 2 .* there is no 'a'"), ({"a": [7], "b": [8], "c": [9]}, "row 2 .* 3 and not 2"),
+                        ({"b": [8], "a": ["seven"]}, "type")):
         with pytest.raises(adbc.Error, match=text):
             cursor.execute(query, pa.table({"path": [first, written("other.parquet", other)]}))
 

@@ -333,7 +333,8 @@ its values and none of them is null, and not while another thread is writing
 to the same table.
 
 If you write a registered file again, the key stays with the columns that have
-its names, wherever they are in the new file.
+its names, wherever they are in the new file. If one of them is gone, queries
+fail until you register the file again.
 
 The planner uses the key in `GROUP BY`. When the keys of a `GROUP BY` include a
 table's primary key, the other columns of that table cannot split a group, so

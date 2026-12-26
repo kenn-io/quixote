@@ -565,16 +565,21 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
 }
 
 // The declared primary key of a table, as a dependency over this reference's columns. `cols` are those of `table`
-// in its order. A file can have others than when it was registered, or the same ones in another order.
+// in its order. A file can have others than when it was registered, or the same ones in another order. So the key goes
+// by name, and as when it was declared, each of its columns has to be there.
 std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const Schema& table, const std::vector<ColumnRef>& cols) {
-  const auto& fields = table.fields;
-  if (obj.primary_key.empty() || fields.size() != cols.size()) return {};
-  KeyDependency dependency;
-  for (const auto& name : obj.primary_key) {
-    const auto field = std::ranges::find(fields, name, &Field::name);
-    if (field == fields.end()) return {};
-    dependency.key.push_back(cols[static_cast<size_t>(field - fields.begin())].physical);
+  if (obj.primary_key.empty()) return {};
+  std::vector<std::string> key;
+  try {
+    key = detail::ResolvePrimaryKey(obj.name, table, obj.primary_key);
+  } catch (const EngineError& error) {
+    throw EngineError(error.code(), std::string(error.what()) + ". The file has changed since it was registered with this key; register it again");
   }
+  const auto& fields = table.fields;
+  if (fields.size() != cols.size()) return {};  // Some cannot be read.
+  KeyDependency dependency;
+  for (const auto& name : key)
+    dependency.key.push_back(cols[static_cast<size_t>(std::ranges::find(fields, name, &Field::name) - fields.begin())].physical);
   for (const auto& c : cols) dependency.determined.push_back(c.physical);
   return {std::move(dependency)};
 }

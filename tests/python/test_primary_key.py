@@ -369,10 +369,15 @@ def test_a_key_of_a_file_that_is_written_again(runtime, tmp_path):
         for names in (["id", "city", "since"], ["city", "id", "since"], ["since", "city", "id"], ["city", "id"]):
             pq.write_table(pa.table({name: rows[name] for name in names}), path)
             assert pa.table(session.sql(sql).collect()).to_pydict() == expected
-        # Without the column there is no key, and the other columns do not determine each other.
-        pq.write_table(pa.table({"city": [10, 10, 20], "item": [1, 2, 3], "since": [5, 5, 6]}), path)
-        got = session.sql("SELECT c.city, c.item, count(*) AS n FROM orders JOIN customer AS c ON orders.customer = c.item GROUP BY c.city, c.item ORDER BY 1, 2")
-        assert pa.table(got.collect()).to_pydict() == {"city": [10, 10, 20], "item": [1, 2, 3], "n": [2, 2, 1]}
+        # Its type does not matter, nor the case of its name.
+        pq.write_table(pa.table({"city": rows["city"], "ID": pa.array(rows["id"], pa.float64())}), path)
+        assert pa.table(session.sql(sql).collect()).to_pydict() == {"city": [10, 10, 20], "ID": [1, 2, 3], "n": [2, 2, 1]}
+        # Without the column, the key means nothing. That is an error, as when it is declared.
+        pq.write_table(pa.table({"city": rows["city"], "item": rows["id"], "since": rows["since"]}), path)
+        with pytest.raises(ValueError, match="primary key column not found in customer: id. The file has changed .* register it again"):
+            session.sql("SELECT count(*) FROM customer")
+        session.register("customer", str(path), primary_key=["item"])
+        assert pa.table(session.sql(sql.replace("c.id", "c.item")).collect()).to_pydict() == {"city": [10, 10, 20], "item": [1, 2, 3], "n": [2, 2, 1]}
 
 
 @pytest.mark.parametrize("key,message", [
