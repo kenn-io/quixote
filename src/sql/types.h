@@ -55,6 +55,9 @@ std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_
 // Evaluates a constant scalar expression to a literal or TypedNull; returns nullopt if
 // folding is skipped (nested type, oversized string, or a deferred runtime error).
 std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type);
+// The same for a list, struct or map. Its literal holds the bytes of AppendCell. No expression can read that, only
+// TableOfLiterals.
+std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target_type);
 
 // Converts a BoundParam to a Quixote Expr literal.
 Expr ParamToExpr(const BoundParam& param);

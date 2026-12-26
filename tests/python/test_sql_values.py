@@ -66,10 +66,28 @@ def test_quoted_values_take_the_type_of_the_others(session):
 
 
 def test_rows_keep_their_order_between_other_rows(session):
-    # A row with a struct is not a row of literals and interrupts the others.
-    written = [(k, {"a": k} if k % 7 == 3 or k > 55 else None) for k in range(60)]
-    sql = "VALUES " + ", ".join(f"({k}, struct_pack(a := {k}))" if s else f"({k}, NULL)" for k, s in written)
+    # An element of a list is computed when the row is read, so such a row is not a row of constants and interrupts the others.
+    written = [(k, {"a": k} if k % 3 else None, k) for k in range(60)]
+    sql = "VALUES " + ", ".join(f"({k}, {s or 'NULL'}, {f'([{n}])[1]' if k % 7 == 3 or k > 55 else n})" for k, s, n in written)
     assert rows(collect(session, sql)) == written
+
+
+def test_rows_of_lists_and_structs(session, duck):
+    kinds = {
+        "a INTEGER[], b STRUCT(x DOUBLE, y VARCHAR[]), c DATE[][]": ["([1, NULL], {'x': 1, 'y': ['p', '']}, [['2024-01-02'], [], NULL])", "([], {'y': NULL}, [])", "(NULL, NULL, NULL)",
+                                                                       "([2.4, '7'], {'y': [], 'x': 2.5}, [[NULL]])", "(coalesce([1 + 2], []), {'x': NULL, 'y': ['a' || 'b', NULL]}, [[DATE '2024-02-29' + 1]])"],
+        "a STRUCT(k BIGINT, v STRUCT(d DECIMAL(9,2), b BLOB, t TIMESTAMP))[], b BOOLEAN[]": ["([{'k': 9007199254740993, 'v': {'d': '1.255', 'b': X'00FF', 't': '2024-01-02 03:04:05'}}, NULL], [true, NULL, 1 < 0])", "([{'v': NULL, 'k': 1}, {'k': NULL}], [])"],
+    }
+    for columns, values in kinds.items():
+        values = ", ".join(values[k % len(values)] for k in range(50))
+        for run in (session.execute, duck.execute):
+            run(f"CREATE OR REPLACE TABLE nested ({columns})")
+            run(f"INSERT INTO nested VALUES {values}")
+        got = collect(session, "SELECT * FROM nested")
+        got.validate(full=True)
+        assert got.to_pylist() == duck.sql("SELECT * FROM nested").to_arrow_table().to_pylist()
+    both = "SELECT * FROM (VALUES ([1], {'a': 1}), ([2.5, NULL], {'b': 'x'}), ([], NULL)) v(l, s)"
+    assert collect(session, both).to_pylist() == duck.sql(both).to_arrow_table().to_pylist()
 
 
 def test_only_a_row_that_is_read_can_fail(session):
@@ -79,6 +97,10 @@ def test_only_a_row_that_is_read_can_fail(session):
     assert rows(collect(session, bad + " LIMIT 1")) == [(1, 4)]
     with pytest.raises(ValueError, match="a string cannot be converted to int32"):
         collect(session, bad)
+    lists = "SELECT * FROM (VALUES ([1], 1), ([1 // 0], 2), ([3], 3)) v(l, n)"
+    assert rows(collect(session, lists + " LIMIT 1")) == [([1], 1)]
+    with pytest.raises(ValueError, match="division"):
+        collect(session, lists)
     # The same for what the query computes from the rows.
     computed = "SELECT n, CAST(s AS INTEGER) AS i FROM (VALUES (1, '4'), (2, 'x'), (3, '5')) v(n, s)"
     assert rows(collect(session, computed + " LIMIT 1")) == [(1, 4)]
@@ -110,9 +132,10 @@ def test_insert_takes_the_types_of_the_table(session):
 def test_the_plan_does_not_grow_with_the_rows(session):
     # A branch for each row made a statement take time that grew with the square of their number.
     def plan(count):
-        return session.sql("SELECT * FROM (VALUES " + ", ".join(f"({k}, 'x{k}', -{k}.5)" for k in range(count)) + ") v(a, b, c)").explain()
+        return session.sql("SELECT * FROM (VALUES " + ", ".join(row.replace("K", str(k)) for k in range(count)) + ") v(a, b, c)").explain()
 
-    assert plan(500) == plan(2)
+    for row in ("(K, 'xK', -K.5)", "([K, NULL], {'a': K, 'b': ['K']}, [[K.5], []])"):
+        assert plan(500) == plan(2)
 
 
 def test_parameters(session):
@@ -135,3 +158,5 @@ def test_values_over_the_memory_limit():
             session.execute("INSERT INTO t VALUES " + values)
         # A query that reads the rows one after the other needs less memory than all of them take.
         assert rows(collect(session, f"SELECT count(*) AS c, max(length(a)) AS m FROM (VALUES {values}) v(a)")) == [(300, 1003)]
+        lists = values.replace("('", "(['").replace("')", "'])")
+        assert rows(collect(session, f"SELECT count(*) AS c, max(length(a[1])) AS m FROM (VALUES {lists}) v(a)")) == [(300, 1003)]
