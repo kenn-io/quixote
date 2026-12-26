@@ -138,6 +138,7 @@ Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, ui
       const auto& type = schema.fields[c].type;
       return detail::PackCells(budget, type, end - begin, [&](size_t i) -> detail::CellValue {
         const auto& value = node(begin + i, c);
+        if (type.is_nested()) return value.op == detail::Op::Literal ? detail::DecodeCell(type, value.name) : detail::CellValue{};
         return {value.op == detail::Op::Literal, type.id() == TypeId::Decimal128 ? value.decimal : value.value, value.name, {}};
       });
     }));
@@ -480,9 +481,9 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     parts.push_back(one_row.Select(std::move(row)));
   };
   const auto memory_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(st.session), {});
-  std::vector<std::vector<Expr>> literals;
+  std::vector<std::vector<Expr>> literals, written;  // `written` has the same rows, with lists and the like as expressions
   const auto add_literals = [&] {
-    const auto run = std::exchange(literals, {});
+    const auto run = std::exchange(literals, {}), as_written = std::exchange(written, {});
     if (run.size() > 1) {
       Schema schema;
       for (size_t c = 0; c < ncols; ++c) schema.fields.push_back({phys_names[c], out_cols[c].type, false, {}});
@@ -494,19 +495,33 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
         if (error.code() != ErrorCode::ResourceLimit) throw;
       }
     }
-    std::ranges::for_each(run, add_row);
+    std::ranges::for_each(as_written.empty() ? run : as_written, add_row);
   };
+  const auto nested = [&](size_t c) { return out_cols[c].type.is_nested(); };
+  const bool any_nested = std::ranges::any_of(std::views::iota(size_t{0}, ncols), nested);
   for (size_t r = 0; r < bound_rows.size(); ++r) {
     std::vector<Expr> row;
     row.reserve(ncols);
-    bool literal = true;
+    std::vector<BoundVal> lists;  // and other nested values, which are folded only if all others are literals
+    bool literal = bound_rows.size() > 1 || !any_nested;
     for (size_t c = 0; c < ncols; ++c) {
       auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
                               : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
+      if (any_nested && literal && nested(c)) lists.push_back(value);
       row.push_back(FoldConstantVal(st, std::move(value)).expr);
-      literal = literal && IsLiteralOf(row.back(), out_cols[c].type);
+      literal = literal && (IsLiteralOf(row.back(), out_cols[c].type) || nested(c));
     }
-    if (literal) {
+    auto constants = literal && any_nested ? row : std::vector<Expr>{};
+    for (size_t c = 0, at = 0; literal && c < ncols; ++c) {
+      if (!nested(c)) continue;
+      const auto constant = FoldNestedVal(st, lists[at++]);
+      if (constant) constants[c] = *constant;
+      literal = constant && IsLiteralOf(*constant, out_cols[c].type);
+    }
+    if (literal && any_nested) {
+      literals.push_back(std::move(constants));
+      written.push_back(std::move(row));
+    } else if (literal) {
       literals.push_back(std::move(row));
     } else {
       add_literals();

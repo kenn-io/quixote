@@ -1013,6 +1013,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Literal:
     case Op::TypedNull:
       return true;
+    case Op::ListPack:
+    case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
     case Op::Multiply:
@@ -1157,6 +1159,11 @@ BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   if (node.op == detail::Op::Literal || node.op == detail::Op::TypedNull || !IsFoldableScalar(node)) return val;
   if (auto folded = TryFoldConstant(st.session, val.expr, val.type)) val.expr = std::move(*folded);
   return val;
+}
+
+std::optional<Expr> FoldNestedVal(PlannerState& st, const BoundVal& val) {
+  if ((st.inferred_params && st.params.empty() && val.has_param) || !IsFoldableScalar(detail::ExprAccess::Get(val.expr))) return std::nullopt;
+  return TryFoldNested(st.session, val.expr, val.type);
 }
 
 bool IsSqlIntegerLiteral(const ExprAst* ast) {
