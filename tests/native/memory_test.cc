@@ -261,6 +261,29 @@ void PeakOfOneQueryIsExact() {
   CHECK(ledger->stats().working_live_bytes == 0 && ledger->stats().peak_working_bytes == 100 * 300'001);
 }
 
+// What claims and releases return decides how many pages are kept. It stays exact while the grant becomes smaller.
+void ClaimsAndReleasesSeeAGrantThatShrinks() {
+  constexpr uint64_t kKept = 5000, kSmall = 300, kLess = 1 << 20;
+  constexpr int kTimes = 100000;
+  auto ledger = std::make_shared<MemoryLedger>();
+  QueryBudget budget(ledger, (kTimes + 1) * kLess);
+  const auto state = budget.state();
+  CHECK(state->Reserve(kKept));
+  std::atomic<bool> stop{false};
+  int wrong = 0;
+  std::thread worker([&] {
+    do {
+      if (state->Reserve(kSmall) != kKept + kSmall) ++wrong;
+      if (state->ReleaseWorking(kSmall) != kKept) ++wrong;
+    } while (!stop.load(std::memory_order_relaxed));
+  });
+  for (int i = 0; i < kTimes; ++i) budget.RestrictRemaining(state->Available() - kLess / 2);
+  stop = true;
+  worker.join();
+  state->ReleaseWorking(kKept);
+  CHECK(wrong == 0);
+}
+
 void AvailableNeverExposesWrappedOverdraw() {
   constexpr uint64_t limit = 4096, chunk = 512;
   auto ledger = std::make_shared<MemoryLedger>();
@@ -1012,6 +1035,7 @@ int main() {
   ManyThreadsNearTheLimit();
   AnnouncementsKeepUpWithClaims();
   PeakOfOneQueryIsExact();
+  ClaimsAndReleasesSeeAGrantThatShrinks();
     AvailableNeverExposesWrappedOverdraw();
     CloseDuringAllocation();
     return 0;

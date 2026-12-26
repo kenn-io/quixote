@@ -297,9 +297,13 @@ uint64_t BudgetState::Working(uint64_t used) const noexcept {
 }
 
 uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
+  const auto changes = grant_changes_.load(std::memory_order_seq_cst);
   const auto left = remaining.fetch_add(bytes, std::memory_order_seq_cst) + bytes;
-  // Only a hint while the grant changes or a claim fails. Announce looks again.
-  const auto used = reservation.load(std::memory_order_relaxed) - left;
+  const auto granted = reservation.load(std::memory_order_seq_cst);
+  // As in Used(), but without another look at `remaining`, which all threads want, unless the grant changes or a claim
+  // fails right now.
+  const bool fit = left <= granted && !(changes & 1) && grant_changes_.load(std::memory_order_seq_cst) == changes;
+  const auto used = fit ? granted - left : Used();
   if (announced.load(std::memory_order_seq_cst) - used > used + kSpareSteps * Step(used) ||
       (!used && !active.load(std::memory_order_seq_cst))) Announce();
   return Working(used);
