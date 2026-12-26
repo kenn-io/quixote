@@ -718,16 +718,21 @@ Batch TextResult(size_t rows, size_t length) {
 // The host can give other results when it is asked again, so both sides of a union read the same ones.
 void ACommonPartRunsOnce() {
   Fixture f;
-  const std::string groups = "SELECT g, acme_sum(x) AS s FROM t GROUP BY g";
+  std::atomic<uint64_t> rows{0};
+  auto counted = Summing(f.host);
+  counted.update = [&rows, update = counted.update](const Batch& arguments, AggregateStates<Values64> states) {
+    rows += arguments.num_rows();
+    update(arguments, states);
+  };
+  f.session.RegisterAggregate("acme_counted", counted);
+  const std::string groups = "SELECT g, acme_counted(x) AS s FROM t GROUP BY g";
   for (const size_t contexts : {1, 4}) {
-    const auto finished = [&](const std::string& sql) {
-      f.host.finishes = 0;
+    const auto given = [&](const std::string& sql) {
       (void)f.Run(sql, contexts);
-      return f.host.finishes.load();
+      return rows.exchange(0);
     };
-    detail::host_group_settings = {};
-    const auto once = finished(groups);
-    CHECK(once && finished("WITH q AS (" + groups + ") SELECT s FROM q UNION ALL SELECT g + s FROM q") == once);
+    const auto once = given(groups);
+    CHECK(once && given("WITH q AS (" + groups + ") SELECT s FROM q UNION ALL SELECT g + s FROM q") == once);
   }
 }
 
