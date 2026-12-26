@@ -113,11 +113,13 @@ def test_retirement_replaces_a_read_only_container_receipt(capture_case, manifes
     assert wheel.is_file()
 
 
-def wheel_junit(platform, *, classname_prefix="", extra_skips=(), drop_skips=()):
+def wheel_junit(platform, *, classname_prefix="", extra_skips=(), drop_skips=(), modules=("test_join",)):
+    """The report of a run in which one test of each module passes. The default stands for a run of all tests."""
     expected = _load_manifest_tool().EXPECTED_SKIPS[platform]
-    skips = [entry for entry in sorted(expected) if entry not in set(drop_skips)]
+    skips = [entry for entry in sorted(expected) if entry not in set(drop_skips)
+             and (modules == ("test_join",) or entry[0] in modules)]
     skips.extend(extra_skips)
-    cases = f'<testcase classname="{classname_prefix}test_query" name="test_collect"/>'
+    cases = "".join(f'<testcase classname="{classname_prefix}{module}" name="test_collect"/>' for module in modules)
     for module_name, case_name, reason in skips:
         cases += (
             f'<testcase classname={quoteattr(classname_prefix + module_name)} '
@@ -125,7 +127,7 @@ def wheel_junit(platform, *, classname_prefix="", extra_skips=(), drop_skips=())
             f'<skipped message={quoteattr(reason)}/></testcase>'
         )
     skipped = len(skips)
-    return (f'<testsuites><testsuite tests="{1 + skipped}" errors="0" failures="0" skipped="{skipped}">'
+    return (f'<testsuites><testsuite tests="{len(modules) + skipped}" errors="0" failures="0" skipped="{skipped}">'
             f'{cases}</testsuite></testsuites>').encode()
 
 
@@ -157,6 +159,42 @@ def test_wheel_checks_reject_extra_and_missing_vortex_skips(manifest_tool, tmp_p
     missing_path.write_bytes(wheel_junit("linux", drop_skips=[dropped]))
     with pytest.raises(ValueError, match="unexpected JUnit skips.*test_late_topk_vortex"):
         manifest_tool.validate_checks(missing_path, platform="linux")
+
+
+def test_one_wheel_runs_all_tests_and_the_others_those_of_the_binding(manifest_tool, tmp_path):
+    binding = manifest_tool.BINDING_TESTS
+    assert list(binding) == sorted(set(binding))
+    assert [name for name in binding if not (ROOT / f"tests/python/{name}.py").is_file()] == []
+    path = tmp_path / "checks.xml"
+    for platform in manifest_tool.EXPECTED_SKIPS:
+        path.write_bytes(wheel_junit(platform, classname_prefix="tests.python.", modules=binding))
+        counts = manifest_tool.validate_checks(path, platform=platform, abi="cp315")
+        assert counts["tests"] - counts["skipped"] == len(binding)
+        with pytest.raises(ValueError, match="only the tests of the binding ran"):
+            manifest_tool.validate_checks(path, platform=platform, abi="cp311")
+    path.write_bytes(wheel_junit("linux"))
+    manifest_tool.validate_checks(path, platform="linux", abi="cp311")
+    with pytest.raises(ValueError, match="not the tests of the binding ran.*test_join"):
+        manifest_tool.validate_checks(path, platform="linux", abi="cp312")
+    path.write_bytes(wheel_junit("linux", modules=binding[1:]))
+    with pytest.raises(ValueError, match=f"not the tests of the binding ran.*{binding[0]}"):
+        manifest_tool.validate_checks(path, platform="linux", abi="cp312")
+
+
+def test_the_engine_is_compared_without_the_time_of_the_build(manifest_tool, tmp_path):
+    def digest(name, data):
+        with zipfile.ZipFile(tmp_path / "wheel.zip", "w") as archive:
+            archive.writestr(name, data)
+        with zipfile.ZipFile(tmp_path / "wheel.zip") as archive:
+            return manifest_tool.engine_digest(archive, name)
+
+    def library(stamp, code):
+        header = b"MZ" + bytes(0x3A) + (0x40).to_bytes(4, "little")
+        return header + b"PE\0\0" + bytes(4) + stamp.to_bytes(4, "little") + code
+
+    assert digest("a.dll", library(1, b"engine")) == digest("a.dll", library(2, b"engine"))
+    assert digest("a.dll", library(1, b"engine")) != digest("a.dll", library(1, b"Engine"))
+    assert digest("a.so", library(1, b"engine")) != digest("a.so", library(2, b"engine"))
 
 
 def test_cli_validate_checks(tmp_path):
@@ -432,9 +470,10 @@ def candidates(tmp_path, request):
             else "windows" if platform.startswith("win_")
             else "linux"
         )
-        skipped_count = len(expected_skips[platform_os])
         for minor in range(11, 16):
             abi = f"cp3{minor}"
+            modules = ("test_join",) if minor == 11 else _load_manifest_tool().BINDING_TESTS
+            skipped_count = len([skip for skip in expected_skips[platform_os] if minor == 11 or skip[0] in modules])
             payload = f"native fixture {platform} {abi}".encode()
             wheel = wheels / f"quixote_engine-0.1.0a1-{abi}-{abi}-{platform}.whl"
             module_name = f"_native.{abi}-win_amd64.pyd" if platform_os == "windows" else "_native.so"
@@ -466,7 +505,7 @@ def candidates(tmp_path, request):
                 "CMakeCache.txt": b"CMAKE_CXX_FLAGS:STRING=-O3\n",
                 "build.ninja": b"build _native.so: LINK native.o\n",
                 "rules.ninja": b"rule LINK\n",
-                "checks.xml": wheel_junit(platform_os),
+                "checks.xml": wheel_junit(platform_os, modules=modules),
             }
             for name, data in reports.items():
                 (directory / name).write_bytes(data)
@@ -476,7 +515,7 @@ def candidates(tmp_path, request):
                 reports={name: hashlib.sha256(data).hexdigest() for name, data in reports.items()})))
             records.append(dict(version="0.1.0a1", python=f"3.{minor}.0 fixture",
                                 module_sha256=hashlib.sha256(payload).hexdigest(),
-                                checks=dict(tests=1 + skipped_count, errors=0, failures=0,
+                                checks=dict(tests=len(modules) + skipped_count, errors=0, failures=0,
                                             skipped=skipped_count)))
     source_record = "QUIXOTE_WHEEL_SOURCE " + json.dumps(dict(
         name=source.name, sha256=hashlib.sha256(source.read_bytes()).hexdigest()))
@@ -507,6 +546,23 @@ def test_manifest_connects_all_cells_to_source_and_tested_bytes(candidates, tmp_
 def test_manifest_rejects_wheel_missing_unicode_license(candidates, manifest_tool, tmp_path):
     source, wheels = candidates
     with pytest.raises(ValueError, match="wheel is missing stubs/notices"):
+        manifest_tool.write_manifest(source, wheels, tmp_path / "manifest.json")
+
+
+def test_manifest_rejects_a_wheel_with_another_engine(candidates, manifest_tool, tmp_path):
+    source, wheels = candidates
+    wheel, = wheels.glob("*cp313*manylinux*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        contents = {name: archive.read(name) for name in archive.namelist()}
+    contents["quixote/libquixote_adbc.so"] += b" of another build"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, payload in contents.items():
+            archive.writestr(name, payload)
+    path = wheels / "evidence/cp313-linux/artifact.json"
+    record = json.loads(path.read_text())
+    record["wheel"]["sha256"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="cp313.*another engine"):
         manifest_tool.write_manifest(source, wheels, tmp_path / "manifest.json")
 
 

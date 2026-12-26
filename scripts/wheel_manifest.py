@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tarfile
 import tomllib
@@ -133,7 +134,45 @@ EXPECTED_SKIPS = {
 }
 
 
-def validate_checks(path, *, platform=None, macos=None):
+# All wheels of a platform hold the same engine, and write_manifest() checks that. So one of them runs all tests, and
+# the others only those of the binding. The oldest Python runs all, because other workflows do that with a newer one.
+FULL_SUITE_ABI = EXPECTED_ABIS[0]
+# What can differ between versions of Python: exchange of data, errors, threads, signals, lifetimes and the exit.
+BINDING_TESTS = (
+    "test_adbc",
+    "test_adbc_append_schemas",
+    "test_adbc_bound_slices",
+    "test_adbc_many_rows",
+    "test_arrow_needed_columns",
+    "test_cancellation",
+    "test_capsules",
+    "test_ergonomics",
+    "test_errors",
+    "test_expression_ops",
+    "test_inspection",
+    "test_installed",
+    "test_interchange_batch_perf",
+    "test_large_types",
+    "test_leak_warnings",
+    "test_lifecycle",
+    "test_package",
+    "test_parquet_write",
+    "test_paths",
+    "test_polars",
+    "test_query",
+    "test_retention",
+    "test_runtime_bindings_perf",
+    "test_shutdown",
+    "test_sql",
+    "test_sql_scalar_input",
+    "test_stream_inputs",
+    "test_temporal_units",
+    "test_timestamp_binary",
+    "test_waiting_streams",
+)
+
+
+def validate_checks(path, *, platform=None, macos=None, abi=FULL_SUITE_ABI):
     if platform is None:
         platform = "darwin" if macos else "linux"
     require(platform in EXPECTED_SKIPS, f"unsupported platform: {platform}")
@@ -144,6 +183,14 @@ def validate_checks(path, *, platform=None, macos=None):
     skips = [(case.get("classname", "").rsplit(".", 1)[-1], case.get("name"), skip.get("message"))
              for case in suite.findall("testcase") for skip in case.findall("skipped")]
     expected = EXPECTED_SKIPS[platform]
+    modules = {part for case in suite.findall("testcase") for part in case.get("classname", "").split(".")
+               if part.startswith("test_")}
+    if abi == FULL_SUITE_ABI:
+        require(modules - set(BINDING_TESTS), "only the tests of the binding ran")
+    else:
+        require(modules == set(BINDING_TESTS),
+                f"not the tests of the binding ran: {sorted(modules ^ set(BINDING_TESTS))}")
+        expected = {skip for skip in expected if skip[0] in modules}
     require(counts["failures"] == counts["errors"] == 0 and counts["tests"] > counts["skipped"],
             "JUnit contains failed checks or no passing tests")
     if not (counts["skipped"] == len(skips) == len(expected) and set(skips) == expected):
@@ -173,8 +220,18 @@ def validate_artifacts(wheel, module_name, module_hash):
     for name, expected in record["reports"].items():
         require((directory / name).is_file() and digest(directory / name) == expected,
                 f"wheel report differs: {name}")
-    counts = validate_checks(directory / "checks.xml", platform=wheel_platform_os(wheel.name))
+    counts = validate_checks(directory / "checks.xml", platform=wheel_platform_os(wheel.name),
+                             abi=wheel.name.split("-")[-3])
     return directory, record, counts
+
+
+def engine_digest(archive, driver):
+    """The hash of the ADBC driver, which holds the whole engine and nothing of Python."""
+    data = bytearray(archive.read(driver))
+    if driver.endswith(".dll") and data[:2] == b"MZ":
+        stamp = struct.unpack_from("<I", data, 0x3C)[0] + 8  # The time of the build in the PE header.
+        data[stamp:stamp + 4] = bytes(4)
+    return hashlib.sha256(data).hexdigest()
 
 
 def retire_images(output):
@@ -250,7 +307,7 @@ def write_manifest(source, artifacts, output):
     by_hash = {row["module_sha256"]: row for row in receipts}
     require(len(receipts) == len(by_hash) == len(EXPECTED_CELLS),
             f"expected {len(EXPECTED_CELLS)} distinct execution receipts")
-    cells = []
+    cells, engines = [], {}
     for wheel in wheels:
         name, wheel_version, _, tags = parse_wheel_filename(wheel.name)
         require(name == canonicalize_name(project["name"]) and wheel_version == version,
@@ -299,6 +356,9 @@ def write_manifest(source, artifacts, output):
                 "brotli-LICENSE.txt"])
             required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
+            engine = engine_digest(archive, "quixote/" + driver)
+            require(engines.setdefault(platform, engine) == engine,
+                    f"{wheel.name} holds another engine than the wheel that ran all tests")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,
                           sha256=hashlib.sha256(wheel.read_bytes()).hexdigest(),
                           module_sha256=module_hash, checks=checks))
