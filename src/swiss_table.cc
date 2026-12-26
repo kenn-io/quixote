@@ -450,8 +450,16 @@ int SwissTable::find_one_batch(int count, const uint32_t* hashes, const int64_t*
     matches[row / 8] |= match << (row % 8);
     ids[row] = swiss_util::SafeLoadAs<uint32_t>(block + 8 + slot * (width / 8)) & mask;
   }
+  // The keys of many groups do not fit the nearest cache. Started for a later row, their loads overlap.
+  constexpr uint32_t kLargeTable = 4096;
+  constexpr int kKeyAhead = 24;
+  const bool ahead = num_inserted_ >= kLargeTable;
   int absent = 0;
   for (int row = 0; row < count; ++row) {
+    if (ahead && row + kKeyAhead < count) {
+      __builtin_prefetch(stored_keys + ids[row + kKeyAhead]);
+      __builtin_prefetch(stored_valid + ids[row + kKeyAhead]);
+    }
     if ((matches[row / 8] >> (row % 8)) & 1) {
       auto id = ids[row];
       if (stored_keys[id] == keys[row] && stored_valid[id] == valid[row]) continue;
