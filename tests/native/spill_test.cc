@@ -404,18 +404,23 @@ void CheckLargeLimitOfRowsInOrder() {
 }
 
 // The table holds 4 MiB of texts, which are not part of the query. The output of 50 rows takes 200 KiB of the memory, so
-// there is no room for a second copy of the rows that the sort keeps.
+// there is no room for a second copy of the rows that the sort keeps. A key that the query computes belongs to it, but to
+// free eight bytes for each row is no reason to copy the texts.
 void CheckLargeLimitLeavesRoomForOutput() {
-  SmallLimits limits;
-  sort_step_rows.cut = 16;
-  auto runtime = Runtime::Make({1, 1, 32 << 20});
-  Session session(runtime, 232 << 10);
-  const auto text = Col("id").Cast(Type::Utf8).LPad(Lit(int64_t{4096}), LitUtf8("x"));
-  const auto table = NumberedRows(session, 1024, 16, [](int64_t i) { return i * 5 % 1024; })
-      .Select({Col("k"), text.Alias("s")}).Collect({.memory_limit = 8 << 20});
-  const auto keys = Values(session.FromTable(table).Sort({{"k"}}).Limit(50).Collect({.max_contexts = 1}), 0);
-  CHECK(keys.size() == 50);
-  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+  for (const bool computed : {false, true}) {
+    SmallLimits limits;
+    sort_step_rows.cut = 16;
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, 240 << 10);
+    const auto text = Col("id").Cast(Type::Utf8).LPad(Lit(int64_t{4096}), LitUtf8("x"));
+    const auto table = NumberedRows(session, 1024, 16, [](int64_t i) { return i * 5 % 1024; })
+        .Select({Col("k"), text.Alias("s")}).Collect({.memory_limit = 8 << 20});
+    auto rows = session.FromTable(table);
+    if (computed) rows = rows.Select({Col("k").Add(Lit(int64_t{0})).Alias("k"), Col("s")});
+    const auto keys = Values(rows.Sort({{"k"}}).Limit(50).Collect({.max_contexts = 1}), 0);
+    CHECK(keys.size() == 50);
+    for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+  }
 }
 
 // Each batch takes about 300 bytes besides its rows, so 1,000 batches of one row do not fit. The sort would look for a

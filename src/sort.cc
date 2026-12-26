@@ -1846,7 +1846,7 @@ class SortState {
       std::pmr::vector<SortRow> kept(resource_.get());
       VisitBefore(batch, number, *cut_.bound, [&](uint64_t row) { kept.push_back({0, row}); });
       if (kept.empty()) return false;
-      if (kept.size() <= rows - rows / 4 && (TakesMemory(batch) || HasRoomFor(batch, kept)))
+      if (kept.size() <= rows - rows / 4 && MayCopy(batch, kept))
         batch = GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1),
                            std::span<const SortRow>(kept), true);
     } catch (const EngineError& error) {
@@ -1855,27 +1855,33 @@ class SortState {
     return true;
   }
 
-  // Whether there is room to copy these rows of a table, which take none as long as the sort only refers to them. A heap
-  // may still need 64 bytes for each row of the limit, and the output needs as many rows as wide as these.
-  bool HasRoomFor(const Batch& batch, std::span<const SortRow> rows) const {
+  // Whether to copy these rows and let go of their batch. That frees the columns that the query has made. Others, such as the
+  // texts of a table, take no memory as long as the sort only refers to them, so there has to be room for them.
+  bool MayCopy(const Batch& batch, std::span<const SortRow> rows) const {
     const auto columns = Columns(batch);
-    double bytes = 0;
+    if (std::ranges::all_of(columns, [&](const Column& column) { return column.ChargedTo(*budget_); })) return true;
+    double copied = 0, freed = 0;
     for (size_t c = 0; c < plan_->schema.fields.size(); ++c) {
       const auto type = plan_->schema.fields[c].type;
       const auto& column = columns[c];
+      double bytes = 0;
       if (type.has_byte_offsets()) {
         for (const auto [_, row] : rows) bytes += double(StringOffset(column, column.offset + row + 1) - StringOffset(column, column.offset + row));
         bytes += double(rows.size() * column.offset_width);
       } else if (type.is_nested()) {
         for (const auto [_, row] : rows) bytes += double(ColumnRangeBytes(type, column, row, 1));
       } else {
-        bytes += double(rows.size() * ((ValueBitWidth(type) + 7) / 8));
+        bytes = double(rows.size() * ((ValueBitWidth(type) + 7) / 8));
       }
+      copied += bytes;
+      if (column.ChargedTo(*budget_)) freed += bytes * double(batch.num_rows()) / double(rows.size());
     }
+    if (copied <= freed) return true;
+    // A heap may still need 64 bytes for each row of the limit, and the output needs as many rows as wide as these.
     const auto& state = *budget_->state();
-    const auto used = double(state.used.load(std::memory_order_relaxed)) + bytes, limit = double(state.limit);
+    const auto used = double(state.used.load(std::memory_order_relaxed)) + copied, limit = double(state.limit);
     const auto result = double(*plan_->row_limit);
-    return used + result * 64 < limit / 4 && used + result * (64 + bytes / double(rows.size())) < limit * 3 / 4;
+    return used + result * 64 < limit / 4 && used + result * (64 + copied / double(rows.size())) < limit * 3 / 4;
   }
 
   void MaybeFlush() {
