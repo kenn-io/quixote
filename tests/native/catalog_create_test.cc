@@ -83,6 +83,10 @@ void AsSelect() {
   CHECK(Has(Fails([&] { f.Run("CREATE TABLE store.s.x (a INT, A INT)"); }), "duplicate column name: A"));
   CHECK(Has(Fails([&] { f.Run("CREATE TEMP TABLE store.s.x (a INT)"); }), "temporary objects cannot name a catalog"));
   CHECK(f.store->TakeCalls().empty());
+  // Nothing changes for a table of the session that is there: the list of columns does not matter then.
+  f.session.Execute("CREATE TABLE mine (a INT)");
+  for (const std::string name : {"mine", "main.mine", "quixote.main.mine"})
+    CHECK(f.Run("CREATE TABLE IF NOT EXISTS " + name + " (a INT, A INT)") == 0);
 }
 
 // The host can store other types, in another order, and more columns.
@@ -94,12 +98,32 @@ void WhatTheHostMakesOfIt() {
     schema.fields.push_back({"added", Type::Int64, false, {}});
     return schema;
   };
+  CHECK(Has(Fails([&] { f.Run("CREATE TABLE store.s.n AS SELECT 1 AS a"); }), "CREATE TABLE store.s.n has to name the column added: it is NOT NULL"));
+  CHECK(f.store->TakeCalls().back() == "rollback" && !Exists(f, "n"));
   f.store->change = [](WriteTarget& target) { target.columns_with_default = {2}; };
   CHECK(f.Run("CREATE TABLE store.s.n AS SELECT CAST(1 AS INTEGER) AS a, '2' AS b") == 1);
   CHECK(f.store->TakeCalls() == (Calls{"begin", "create s.n a:int32 b:utf8", "target s.n", "open 0 1", "insert 1", "finish", "commit"}));
   CHECK(f.store->tables.at("n").schema.fields[0].name == "b" && f.Column(0, "n") == Cells{2} && f.Column(1, "n") == Cells{1});
-  // It can also lose one, or the whole table.
+  // It gets the values that the query gives, in its types, and not what the text of the query would be in the other ones.
   f.store->change = [](WriteTarget&) {};
+  f.store->make = [](Schema schema) {
+    schema.fields[0].type = Type::Utf8;
+    return schema;
+  };
+  struct Kept : TableWriter {
+    void Insert(const Batch& rows) override { batches.push_back(rows); }
+    void Finish() override {}
+    void Abandon() noexcept override {}
+    std::vector<Batch> batches;
+  };
+  const auto kept = std::make_shared<Kept>();
+  f.store->instead = kept;
+  CHECK(f.Run("CREATE TABLE store.s.texts AS VALUES (1), ('002')") == 2);
+  f.session.RegisterQuery("texts", f.session.FromTable(Table::FromBatches(kept->batches.at(0).schema(), kept->batches)));
+  CHECK(Values(f.session.Sql("SELECT length(n) FROM (SELECT * FROM texts) AS t(n) WHERE n IN ('1', '2')").Collect()) == (Cells{1, 1}));
+  f.store->instead.reset();
+  f.store->TakeCalls();
+  // It can also lose one, or the whole table.
   f.store->make = [](Schema schema) {
     schema.fields.pop_back();
     return schema;
@@ -182,6 +206,7 @@ void AFailureLeavesNothing() {
 void ACancelFromOutside() {
   for (const auto& [sql, last] : std::vector<std::pair<std::string, std::string>>{
            {"CREATE TABLE store.s.n (a INT)", "create s.n a:int32"}, {"DROP TABLE store.s.t", "drop s.t"},
+           {"CREATE TABLE IF NOT EXISTS store.s.t (a INT)", "create s.t a:int32"}, {"DROP TABLE IF EXISTS store.s.n", "drop s.n"},
            {"CREATE TABLE store.s.n AS SELECT 1 AS a", "finish"}, {"INSERT INTO store.s.t VALUES (1, 2)", "finish"}}) {
     Fixture f;
     bool cancelled = false;
@@ -189,7 +214,9 @@ void ACancelFromOutside() {
     const auto statement = sql::ParseStatement(sql);
     Fails([&] { sql::ExecuteStatement(f.session, statement, {}, {}, {}, [&] { return cancelled; }); }, ErrorCode::Cancelled);
     const auto calls = f.store->TakeCalls();
-    CHECK(calls.back() == "rollback" && calls[calls.size() - 2] == last && f.Empty() && !Exists(f, "n"));
+    // Nothing is staged if the host says no.
+    const bool staged = !Has(sql, "EXISTS");
+    CHECK(calls[calls.size() - 1 - staged] == last && (!staged || calls.back() == "rollback") && f.Empty() && !Exists(f, "n"));
   }
 }
 
@@ -207,8 +234,8 @@ void SomebodyElseIsFaster() {
   }
 }
 
-// CREATE TABLE AS plans its query twice. Both plans have to mean the same.
-void BothPlansReadTheSame() {
+// The host hears of the columns before the rows are read. Both have to come from the same query.
+void AskedOnce() {
   Fixture f;
   int asked = 0;
   f.session.RegisterTableFunction("rows_of", {.parameters = {{"n", Type::Int64}}, .bind = [&](const BindContext& context, const TableFunctionCall& call) {
@@ -337,7 +364,7 @@ int main() {
       {"failures", AFailureLeavesNothing},
       {"cancel from outside", ACancelFromOutside},
       {"somebody else", SomebodyElseIsFaster},
-      {"both plans", BothPlansReadTheSame},
+      {"asked once", AskedOnce},
       {"transactions", EachStatementHasItsOwnTransaction},
       {"in a lookup", InALookup},
       {"catalogs that cannot", CatalogsThatCannot},

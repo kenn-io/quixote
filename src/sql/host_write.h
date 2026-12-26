@@ -35,7 +35,9 @@ class HostWrite {
   // Asks for the table that takes the rows. Only once, however often this is called.
   void Resolve();
   const Schema& schema() const noexcept { return target_->schema; }
-  bool HasDefault(size_t column) const noexcept;
+  // The columns that a statement gives a value: those with one in `source_of`, which has an entry for each column of the
+  // table. Fails if another one needs a value, too.
+  std::vector<size_t> Filled(const std::vector<std::optional<size_t>>& source_of) const;
 
   // Runs `rows` and gives them to the host on this thread, then commits. Returns how many there were. `schema` is
   // theirs and stands for `columns` of the table. From where `error_stands` is set, a cancel does not change the error.

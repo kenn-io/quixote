@@ -128,7 +128,8 @@ class QUIXOTE_EXPORT CatalogTransaction {
   virtual std::optional<Query> ResolveTableAt(const BindContext& context, const TableName& name,
                                               const TableVersion& version);
   // The table that the statement writes to, or nothing if there is no such table. For one that takes no rows, throw an
-  // exception that says so. Also called if the statement is only planned. Unless this is overridden, the statement fails.
+  // exception that says so. An INSERT calls this also if it is only planned, and CREATE TABLE AS only if it runs. Unless
+  // this is overridden, the statement fails.
   virtual std::optional<WriteTarget> ResolveWriteTarget(const BindContext& context, const TableName& name, WriteKind kind);
   // Stages a new table without rows. Returns false if there is one by this name and `request` does not replace it.
   // Quixote then says so, or does nothing for IF NOT EXISTS. If something else has the name, such as a view, throw.

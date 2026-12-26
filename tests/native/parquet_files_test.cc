@@ -3,6 +3,7 @@
 // same rows.
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -177,6 +178,59 @@ void APathIsTakenAsItIs() {
   const auto output = (files.dir / "missing" / "x.parquet").string();
   CHECK(Fails(ErrorCode::IO, [&] { WriteParquet(session.Sql("SELECT 1 AS a"), output); }).ends_with(": '" + output + "'"));
 }
+// CREATE TABLE AS in a catalog of the host reads the files that it had when the host heard of the columns, also if a pattern
+// finds others by the time the rows are read.
+void ANewTableReadsTheFilesOfItsColumns() {
+  const Files files;
+  Session session(MakeTestRuntime());
+  EnableParquetSql(session);
+  const auto file = [&](const char* name) { return (files.dir / name).string(); };
+  WriteParquet(session.Sql("SELECT 1 AS a, 2 AS b"), file("new_1.parquet"));
+  class Lake : public Catalog {
+   public:
+    std::function<void()> on_create;
+    std::vector<std::string> columns, rows;
+
+   private:
+    struct Writer : TableWriter {
+      explicit Writer(Lake& lake) : lake(lake) {}
+      void Insert(const Batch& batch) override { lake.rows = Rows(Table::FromBatches(batch.schema(), {batch})); }
+      void Finish() override {}
+      void Abandon() noexcept override {}
+      Lake& lake;
+    };
+    struct Transaction : CatalogTransaction {
+      explicit Transaction(Lake& lake) : lake(lake) {}
+      std::optional<Query> ResolveTable(const BindContext&, const TableName&) override { return {}; }
+      bool CreateTable(const BindContext&, const TableName&, const CreateTableRequest& request) override {
+        schema = request.schema;
+        for (const auto& field : schema.fields) lake.columns.push_back(field.name);
+        lake.on_create();
+        return true;
+      }
+      std::optional<WriteTarget> ResolveWriteTarget(const BindContext&, const TableName&, WriteKind) override {
+        return WriteTarget{.schema = schema, .open = [this](const WriteRequest&) { return std::make_shared<Writer>(lake); }};
+      }
+      void Commit(const CancelToken&) override {}
+      Lake& lake;
+      Schema schema;
+    };
+    std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override { return std::make_shared<Transaction>(*this); }
+  };
+  const auto lake = std::make_shared<Lake>();
+  lake->on_create = [&] {
+    WriteParquet(session.Sql("SELECT 44 AS b, 55 AS a"), file("new_2.parquet"));
+    std::filesystem::rename(file("new_1.parquet"), file("old.parquet"));
+  };
+  session.RegisterCatalog("lake", lake);
+  try {
+    session.Execute("CREATE TABLE lake.s.t AS SELECT * FROM read_parquet('" + file("new_*.parquet") + "')");
+    CHECK(lake->rows == std::vector<std::string>{"1|2"});
+  } catch (const EngineError&) {
+    CHECK(lake->rows.empty());  // The file is gone.
+  }
+  CHECK(lake->columns == (std::vector<std::string>{"a", "b"}));
+}
 }  // namespace
 
 int main() {
@@ -186,6 +240,7 @@ int main() {
       {"lifetime", AQueryKeepsTheBytes},
       {"mistakes", MistakesAreErrors},
       {"literal paths", APathIsTakenAsItIs},
+      {"a new table", ANewTableReadsTheFilesOfItsColumns},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

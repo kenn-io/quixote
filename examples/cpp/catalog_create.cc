@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <quixote/error.h>
 #include <quixote/sql.h>
+#include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -17,7 +19,14 @@ struct StoredTable {
 };
 using Tables = std::map<std::string, StoredTable>;
 
-// A catalog with one schema that keeps its tables in memory. A real one would tell its server or write files.
+// Names that differ only in ASCII case are the same.
+std::string Key(const TableName& name) {
+  std::string key = std::string(name.schema) + "." + std::string(name.table);
+  std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return key;
+}
+
+// A catalog that keeps its tables in memory. A real one would tell its server or write files.
 class Shop : public Catalog {
  public:
   std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override {
@@ -42,12 +51,12 @@ class Shop : public Catalog {
    public:
     Transaction(Shop& shop, const Tables& tables) : shop_(shop), before_(tables), after_(tables) {}
     std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) override {
-      const auto found = before_.find(std::string(name.table));
+      const auto found = before_.find(Key(name));
       if (found == before_.end()) return std::nullopt;
       return context.session().FromTable(Table::FromBatches(found->second.schema, found->second.batches));
     }
     std::optional<WriteTarget> ResolveWriteTarget(const BindContext&, const TableName& name, WriteKind) override {
-      const auto found = after_.find(std::string(name.table));
+      const auto found = after_.find(Key(name));
       if (found == after_.end()) return std::nullopt;
       auto& table = found->second;
       return WriteTarget{.schema = table.schema, .open = [&table](const WriteRequest& request) -> std::shared_ptr<TableWriter> {
@@ -57,12 +66,11 @@ class Shop : public Catalog {
       }};
     }
     bool CreateTable(const BindContext&, const TableName& name, const CreateTableRequest& request) override {
-      const std::string table(name.table);
-      if (after_.contains(table) && !request.or_replace) return false;
-      after_[table] = {request.schema, {}};
+      if (after_.contains(Key(name)) && !request.or_replace) return false;
+      after_[Key(name)] = {request.schema, {}};
       return true;
     }
-    bool DropTable(const BindContext&, const TableName& name) override { return after_.erase(std::string(name.table)) != 0; }
+    bool DropTable(const BindContext&, const TableName& name) override { return after_.erase(Key(name)) != 0; }
     void Commit(const CancelToken&) override {
       std::lock_guard lock(shop_.mutex_);
       // Another statement may have committed meanwhile. This one would undo that.

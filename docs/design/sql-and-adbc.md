@@ -165,9 +165,8 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   first. The query may be over when the host refuses its last batch, so the exception is
   kept apart and thrown after that. `CREATE TABLE` and `DROP TABLE` stage their change in the
   same object and share its one commit. `CREATE TABLE AS` is an `INSERT` into a table that is
-  only staged. Its query is planned twice, first for the columns and then for rows with the
-  types that the host has chosen. Both plans share the answers of the hosts, the time and the
-  opened files. The host cannot collect another query of the runtime
+  only staged. Its query is planned once. When the host has said what it has made of the
+  columns, a projection on top of that plan casts the rows to its types. The host cannot collect another query of the runtime
   while it takes rows (`RuntimeAccess::GiveRows`), since the first one keeps its memory
   until then. From `Commit` on, an error stays as it is, even if the
   statement was cancelled.

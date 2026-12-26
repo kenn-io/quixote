@@ -93,8 +93,16 @@ HostWrite::~HostWrite() {
   if (staged_ && !ended_) detail::ActiveStatement::OnItsOwn([&] { transaction_->Rollback(); });
 }
 
-bool HostWrite::HasDefault(size_t column) const noexcept {
-  return std::ranges::find(target_->columns_with_default, column) != target_->columns_with_default.end();
+std::vector<size_t> HostWrite::Filled(const std::vector<std::optional<size_t>>& source_of) const {
+  std::vector<size_t> filled;
+  for (size_t i = 0; i < source_of.size(); ++i) {
+    const auto& field = schema().fields[i];
+    if (source_of[i]) filled.push_back(i);
+    // Only the host knows what it puts into the other columns.
+    else if (!field.nullable && std::ranges::find(target_->columns_with_default, i) == target_->columns_with_default.end())
+      Fail(pos_, verb_ + " " + shown_ + " has to name the column " + field.name + ": it is NOT NULL and has no default");
+  }
+  return filled;
 }
 
 int64_t HostWrite::Insert(const Query& rows, const Schema& schema, std::vector<size_t> columns, ExecutionOptions options,
