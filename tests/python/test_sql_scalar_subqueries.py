@@ -120,6 +120,17 @@ def test_second_row_is_an_error_even_where_no_row_needs_the_value(session, db, s
         session.sql(sql).collect()
 
 
+def test_aggregates_over_an_alias_of_a_subquery_stay_apart(session):
+    # Both filters read the subquery of `n` and look alike, but the names of the fields differ. DuckDB has other names.
+    filters = [f"count(*) FILTER (WHERE typeof({{'a': n}}::STRUCT({name} INT)) = 'STRUCT(a INTEGER)')" for name in "aA"]
+    for order, expected in ((filters, [1, 0]), (filters[::-1], [0, 1])):
+        result = rows(session.execute(f"SELECT (SELECT 1) AS n, {order[0]} AS x, {order[1]} AS y"))
+        assert result == [{"n": 1, "x": expected[0], "y": expected[1]}]
+    # A quoted name is a column, and there is none.
+    with pytest.raises(ValueError, match="current_date"):
+        session.sql('SELECT (SELECT 1) AS n, max(n + year(current_date)), min(n + year("current_date"))')
+
+
 def test_deeply_nested_and_or_over_scalar_subqueries(session, db):
     condition = "id = 0"
     for level in range(40):

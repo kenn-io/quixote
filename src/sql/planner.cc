@@ -3193,10 +3193,12 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     }
 
     // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias brings copies of an
-    // item into other clauses. They stay equal, so that the aggregate and the calls above it are computed once.
+    // item into other clauses. They stay equal, so that the aggregate and the calls above it are computed once. Only a
+    // copy has the same place in the text. Two others can look equal here and differ, for example in the name of a field.
     std::vector<std::pair<ExprAst, ExprAst>> decorrelated;  // before and after
     const auto decorrelate = [&](const ExprAst& ast) {
-      for (const auto& [before, after] : decorrelated) if (AstStructurallyEqual(before, ast)) return after;
+      for (const auto& [before, after] : decorrelated)
+        if (before.pos.line == ast.pos.line && before.pos.column == ast.pos.column && AstStructurallyEqual(before, ast)) return after;
       return decorrelated.emplace_back(ast, DecorrelateScalarSubqueries(st, rel, ast)).second;
     };
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
