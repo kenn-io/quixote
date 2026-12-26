@@ -197,7 +197,7 @@ struct KernelScratch {
   explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), aggregate_storage(resource) {}
   struct Slot {
     explicit Slot(std::pmr::memory_resource* resource)
-        : values(resource), decimals(resource), strings(resource), built(resource), building(resource), validity(resource), errors(resource) {}
+        : values(resource), decimals(resource), strings(resource), built(resource), building(resource), validity(resource), errors(resource), rows(resource) {}
     std::pmr::vector<int64_t> values;
     std::pmr::vector<Int128> decimals;
     std::pmr::vector<std::string_view> strings;
@@ -212,13 +212,15 @@ struct KernelScratch {
     }
     std::pmr::vector<uint8_t> validity;
     std::pmr::vector<uint8_t> errors;
+    // The rows for which one side of an expression is computed.
+    std::pmr::vector<uint32_t> rows;
     std::shared_ptr<NestedScratch> nested;
     // Keeps a result alive that whoever uses this slot reads. See KeptResults.
     std::shared_ptr<void> keeps;
     uint64_t Bytes() const {
       return values.capacity() * sizeof(int64_t) + decimals.capacity() * sizeof(Int128) +
              strings.capacity() * sizeof(std::string_view) + built.Bytes() + building.capacity() + validity.capacity() +
-             errors.capacity();
+             errors.capacity() + rows.capacity() * sizeof(uint32_t);
     }
   };
   std::pmr::vector<Slot> slots;
