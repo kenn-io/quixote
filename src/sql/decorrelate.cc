@@ -2074,10 +2074,12 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   if (kind(value.expr) == detail::Op::TypedNull) return unknown();
   // Each row decides whether the value has an equal of the other type. For a constant that is known now, but if several
   // numbers can be equal to it, all have to be compared.
-  if (kind(value.expr) != detail::Op::Literal ||
-      (value.type == Type::Float64 && !type.is_floating() &&
-       !(std::abs(std::bit_cast<double>(detail::ExprAccess::Get(value.expr).value)) < detail::EqualsSeveralFrom(type))))
-    return detail::ExprAccess::FindValue(op, in, value.expr);
+  const auto several = [&] {
+    if (value.type != Type::Float64 || type.is_floating()) return false;
+    const auto number = std::bit_cast<double>(detail::ExprAccess::Get(value.expr).value);
+    return std::abs(number) >= detail::EqualsSeveralFrom(type) && detail::CanBeAsLarge(type, number);
+  };
+  if (kind(value.expr) != detail::Op::Literal || several()) return detail::ExprAccess::FindValue(op, in, value.expr);
   const auto equal_in = [&](const Type& to) {
     auto same = CastTo(st, value, to, pos, true);
     same.expr = IfElse(CastTo(st, same, value.type, pos, true).expr.Equal(value.expr), same.expr, LitNull(to));

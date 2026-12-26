@@ -67,23 +67,24 @@ i int64  part boolean  made boolean  item int64
 
 # A constant and lists from a column.
 query
-SELECT i, list_contains(l, 9007199254740992e0) AS large, list_contains(l, 5e0) AS small, list_contains(l, 5.5e0) AS middle
+SELECT i, list_contains(l, 9007199254740992e0) AS large, list_contains(l, 5e0) AS small, list_contains(l, 5.5e0) AS middle,
+       list_contains(l, 'nan'::DOUBLE) AS no_number, list_contains(l, 1e300) AS too_large
 FROM whole ORDER BY i
 ----
-i int64  large boolean  small boolean  middle boolean
-1        true           true           false
-2        false          false          false
-3        false          false          false
-4        false          true           false
-5        false          true           false
-6        false          false          false
-7        false          false          false
-8        false          false          false
-9        false          false          false
-10       false          false          false
-11       false          false          false
-12       NULL           NULL           NULL
-13       false          false          false
+i int64  large boolean  small boolean  middle boolean  no_number boolean  too_large boolean
+1        true           true           false           false              false
+2        false          false          false           false              false
+3        false          false          false           false              false
+4        false          true           false           false              false
+5        false          true           false           false              false
+6        false          false          false           false              false
+7        false          false          false           false              false
+8        false          false          false           false              false
+9        false          false          false           false              false
+10       false          false          false           false              false
+11       false          false          false           false              false
+12       NULL           NULL           NULL            NULL               NULL
+13       false          false          false           false              false
 
 query
 SELECT list_contains([18446744073709551615::UBIGINT, x], 18446744073709551616e0) AS made, list_contains([18446744073709551615::UBIGINT], x) AS other,
@@ -138,6 +139,24 @@ SELECT i, MAP(l, [i])[2.55] AS none, MAP(l, [i])[2.50] AS half FROM decimals WHE
 i int64  none int64  half int64
 6        NULL        NULL
 7        NULL        7
+
+# The largest numbers of a type have an equal, and those that are larger than all of them, infinite or no number have none.
+query
+SELECT x, list_contains([-9223372036854775808, i], x) AS whole, list_contains([18446744073709551615::UBIGINT, i::UBIGINT], x) AS unsigned,
+       list_contains([99999999999999999999999999999999999999::DECIMAL(38, 0), i::DECIMAL(38, 0)], x) AS decimals,
+       list_contains(['0.99999999999999999999999999999999999999'::DECIMAL(38, 38), 0::DECIMAL(38, 38)], x) AS fractions
+FROM (VALUES (1, -9223372036854775808e0), (1, 18446744073709551616e0), (1, 1e38), (1, 1e0), (1, 1e300), (1, -1e300), (1, 'infinity'::DOUBLE),
+      (1, 'nan'::DOUBLE)) AS t(i, x) ORDER BY x
+----
+x float64               whole boolean  unsigned boolean  decimals boolean  fractions boolean
+-1e+300                 false          false             false             false
+-9.223372036854776e+18  true           false             false             false
+1.0                     true           true              true              true
+1.8446744073709552e+19  false          true              false             false
+1e+38                   false          false             true              false
+1e+300                  false          false             false             false
+inf                     false          false             false             false
+nan                     false          false             false             false
 
 # A FLOAT is looked for as a FLOAT, so that 0.1 is found.
 query
