@@ -113,6 +113,25 @@ void RowsKeepTheirOrder() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+// Elements of other types, which get to the output in other ways: texts, numbers of each width, and bits.
+void ElementsOfAnyType() {
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto table = Lists(session, 300, 13, 9);
+  const auto expect = Expand(300, true, true, 9);
+  const auto list_of = [](const Type& type) { return Type::List(type); };
+  for (const auto& type : {Type::Utf8, Type::LargeUtf8(), Type::Int32, Type::Int16, Type::Float64, Type::Decimal128(20, 0)}) {
+    const auto lists = session.FromTable(table).Select({Col("id"), Col("a").Cast(list_of(type)).Alias("a"), Col("b").Cast(list_of(type)).Alias("b")}).Collect();
+    for (const uint32_t batch_rows : {5U, 70U, 32768U}) {
+      const auto before = std::exchange(detail::unnest_rows, batch_rows);
+      const auto rows = Unnest(session.FromSource(std::make_shared<BatchesSource>(lists)), {"a", "b"}, true)
+                            .Select({Col("id"), Col("a").Cast(Type::Int64).Alias("a"), Col("b").Cast(Type::Int64).Alias("b")}).Collect({.max_contexts = 2});
+      detail::unnest_rows = before;
+      CHECK(Values(rows, 0) == expect.id && Values(rows, 1) == expect.a && Values(rows, 2) == expect.b);
+    }
+  }
+}
+
 // Gives the same batch for ever, or until it is told to stop, and then fails if `error` says so.
 class EndlessSource final : public BatchSource {
  public:
@@ -330,6 +349,7 @@ void Refusals() {
 
 int main() {
   RowsKeepTheirOrder();
+  ElementsOfAnyType();
   ItStopsEarly();
   MemoryIsCharged();
   WideValuesEndABatch();

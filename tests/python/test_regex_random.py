@@ -66,6 +66,38 @@ def test_many_texts_match_duckdb(seed):
     assert found > 40
 
 
+@pytest.mark.parametrize("seed", range(3))
+def test_word_boundaries_match_duckdb(seed):
+    r"""A \b lies between one of A-Z, a-z, 0-9 and _, and anything else. Other letters, such as é, are not part of a word."""
+    state = random.Random(200 + seed)
+    fixed = [r"\b", r"\ba", r"a\b", r"\bab\b", r"\b\w+\b", r"\bé", r"é\b", r"a\bé", r"\b7\b", r"_\b", r"(?i)\bAB\b", r"\b\b", r"(\b)a", r"(?m)^\b", r"\b$",
+             r"^\ba", r"\b^a", r"\bab|\b7", r".*\ba\b.*", r"\W\b\w", r"(\ba| )+\b", r"[a-c]*\b[a-c]", r"(?m)\n\b", r"\b(\w+)\b.*\b\w+$", r"\bcx",
+             r"\b*a", r"(\b){2}a", r"a\b?"]
+    values = [None if state.random() < 0.02 else "".join(state.choices(LETTERS if i % 3 else ["a", "b", " ", "é", "7"], k=state.choice([0, 1, 2, 3, 5, 8, 20, 60])))
+              for i in range(1200)]
+    source = pa.table({"s": pa.array(values, pa.string())})
+    with duckdb.connect() as db, qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        db.register("src", source)
+        session.register("src", source)
+        for case in range(70):
+            if case < len(fixed):
+                pattern = fixed[case]
+            else:
+                parts = [_pattern(state, 1) for _ in range(state.randint(1, 3))]
+                parts = [f"({part})" if "|" in part else part for part in parts]
+                pattern = state.choice(["", "(?i)", "(?m)", "(?s)"]) + r"\b".join([*parts, ""] if state.random() < 0.5 else ["", *parts])
+            for call in ("regexp_matches(s, {})", "regexp_extract(s, {})", "regexp_replace(s, {}, '-')", r"regexp_replace(s, {}, '<\0>', 'g')"):
+                query = f"SELECT {call.format(chr(39) + pattern + chr(39))} AS r FROM src"
+                expected = [row[0] for row in db.execute(query).fetchall()]
+                assert pa.table(session.sql(query).collect())["r"].to_pylist() == expected, query
+
+
+@pytest.mark.parametrize("pattern", [r"\B", r"a\Bb", r"[\b]"])
+def test_what_is_no_word_boundary(pattern):
+    with qe.Session() as session, pytest.raises(ValueError, match="unsupported escape"):
+        session.sql(f"SELECT regexp_matches('ab', '{pattern}')").collect()
+
+
 def test_a_pattern_with_too_many_states():
     # Which of the last 15 letters were an a makes a state each. The table is full at some point, or, with the
     # small limit, there is no memory for more of it. The answers come without it then.

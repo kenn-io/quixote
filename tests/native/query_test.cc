@@ -678,6 +678,42 @@ void ComputedListsAreColumns() {
   }
 }
 
+// Structs and lists of lists that a query makes from stored and computed values, which another query reads.
+void ComputedStructsAreColumns() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  std::vector<Cell> xs, ys;
+  for (int64_t x = 0; x < 100; ++x) xs.push_back(x), ys.push_back(x % 7 ? Cell{x + 1} : Cell{});
+  const auto numbers = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {xs, ys}, 3)}));
+  const auto text = Col("y").Cast(Type::Utf8);
+  const auto pair = StructPack({{"a", Col("y")}, {"b", text}});
+  // First the stored columns: a list, a struct, and a list of such structs.
+  const auto stored = session.FromTable(numbers.Select({Col("x"), Col("y"), ListPack({Col("x"), Col("y"), Col("x")}).Alias("l"), pair.Alias("s"),
+                                                        ListPack({pair, pair}).Alias("p")}).Collect());
+  const auto even = Col("x").Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0}));
+  for (const bool filtered : {false, true}) {
+    const auto rows = filtered ? stored.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : stored;
+    const auto made = rows.Select({
+        StructPack({{"a", Col("x")}, {"l", Col("l").Slice(Lit(int64_t{2}))}, {"s", pair}}).Alias("mixed"),
+        ListPack({Col("l"), ListPack({Col("x").Add(Lit(int64_t{1}))})}).Alias("lists"),
+        IfElse(even, Col("s"), pair).Alias("choice"),
+        IfElse(even, Col("p"), ListPack({pair, Col("s")})).Alias("structs")}).Collect();
+    std::vector<Expr> reads{
+        Col("mixed").StructField("a"), Col("mixed").StructField("l").ListElement(0), Col("mixed").StructField("l").ListElement(1),
+        Col("mixed").StructField("s").StructField("b").Cast(Type::Int64), Col("lists").ListElement(0).ListElement(1),
+        Col("lists").ListElement(1).ListElement(0).Subtract(Lit(int64_t{1})), Col("choice").StructField("a"),
+        Col("choice").StructField("b").Cast(Type::Int64), Col("structs").ListElement(0).StructField("a"),
+        Col("structs").ListElement(1).StructField("b").Cast(Type::Int64)};
+    for (size_t i = 0; i < reads.size(); ++i) reads[i] = reads[i].Alias("c" + std::to_string(i));
+    const auto back = session.FromTable(made).Select(reads).Collect();
+    std::vector<Cell> x, y;
+    for (int64_t i = filtered; i < 100; i += filtered ? 3 : 1) x.push_back(i), y.push_back(ys[i]);
+    const std::vector<bool> is_x{true, false, true, false, false, true, false, false, false, false};
+    for (size_t i = 0; i < is_x.size(); ++i) CHECK(Values(back, i) == (is_x[i] ? x : y));
+  }
+}
+
 // The lengths of a foreign list column whose first row is not at the start of a
 // byte of the bitmap. No buffer has a byte more than its rows need, so a memory
 // checker sees a read behind it, and the offsets are not aligned.
@@ -3917,6 +3953,7 @@ int main() {
     CastsOfNestedValues();
     ListsOfValues();
   ComputedListsAreColumns();
+  ComputedStructsAreColumns();
     LengthsOfAForeignListColumn();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();

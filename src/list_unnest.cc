@@ -6,8 +6,10 @@
 #include "profile.h"
 #include "quixote/error.h"
 #include "range_publisher.h"
+#include "simd_filter.h"
 #include "utf8.h"
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <ranges>
 #include <utility>
@@ -16,15 +18,62 @@ namespace quixote::detail {
 namespace {
 constexpr uint32_t kMissing = UINT32_MAX;
 
-// The elements of the list in `row`, as positions in the child column.
+// The elements of a list, as positions in the child column.
 struct Elements { uint64_t begin = 0, count = 0; };
-Elements ElementsAt(const Column& list, uint64_t row) {
-  const auto at = list.offset + row;
-  // A null list can have elements in storage.
-  if (list.validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(list.validity.data()), at)) return {};
-  const auto begin = StringOffset(list, at);
-  return {static_cast<uint64_t>(begin), static_cast<uint64_t>(StringOffset(list, at + 1) - begin)};
-}
+// The lists of a column, to look up many of them.
+class Lists {
+ public:
+  explicit Lists(const Column& column, uint64_t first = 0)
+      : offsets_(column.offsets.data()), validity_(column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr),
+        first_(column.offset + first), width_(column.offset_width) {}
+  Elements At(uint64_t row) const {
+    const auto at = first_ + row;
+    // A null list can have elements in storage.
+    if (validity_ && !bits::GetBit(validity_, at)) return {};
+    const auto begin = StringOffset(offsets_, at, width_);
+    return {static_cast<uint64_t>(begin), static_cast<uint64_t>(StringOffset(offsets_, at + 1, width_) - begin)};
+  }
+
+ private:
+  const std::byte* offsets_;
+  const uint8_t* validity_;
+  uint64_t first_;
+  uint8_t width_;
+};
+Elements ElementsAt(const Column& list, uint64_t row) { return Lists(list).At(row); }
+
+// Writes a bitmap from its first bit to its last.
+class BitWriter {
+ public:
+  explicit BitWriter(std::byte* out) : out_(out) {}
+  // The lowest `count` bits, up to 64. The others are zero.
+  void Add(uint64_t bits, unsigned count) {
+    word_ |= bits << used_;
+    if (used_ + count < 64) {
+      used_ += count;
+      return;
+    }
+    std::memcpy(out_, &word_, 8);
+    out_ += 8;
+    word_ = used_ ? bits >> (64 - used_) : 0;
+    used_ += count - 64;
+  }
+  void Fill(bool value, uint64_t count) {
+    for (; count > 64; count -= 64) Add(value ? UINT64_MAX : 0, 64);
+    if (count) Add(value ? Lowest(count) : 0, static_cast<unsigned>(count));
+  }
+  void Copy(const uint8_t* from, uint64_t bit, uint64_t count) {
+    for (; count > 64; count -= 64, bit += 64) Add(ValidityMask(from, bit, 64), 64);
+    if (count) Add(ValidityMask(from, bit, static_cast<unsigned>(count)) & Lowest(count), static_cast<unsigned>(count));
+  }
+  void Finish() { std::memcpy(out_, &word_, (used_ + 7) / 8); }
+
+ private:
+  static uint64_t Lowest(uint64_t count) { return UINT64_MAX >> (64 - count); }
+  std::byte* out_;
+  uint64_t word_ = 0;
+  unsigned used_ = 0;
+};
 
 Column Slice(Column column, uint64_t begin) {
   column.offset += begin;
@@ -168,9 +217,9 @@ class UnnestStep {
   }
 
   // The number of elements in the longest list of an input row.
-  uint64_t Longest(std::span<const Column> columns, uint64_t row) const {
+  static uint64_t Longest(std::span<const Lists> lists, uint64_t row) {
     uint64_t longest = 0;
-    for (const auto list : plan_->unnest->lists) longest = std::max(longest, ElementsAt(columns[list], row).count);
+    for (const auto& list : lists) longest = std::max(longest, list.At(row).count);
     return longest;
   }
 
@@ -230,12 +279,14 @@ class UnnestStep {
     const auto& unnest = *plan_->unnest;
     const auto& fields = plan_->schema.fields;
     const auto columns = Columns(*local.rows);
+    std::pmr::vector<Lists> lists(resource_.get());
+    for (const auto list : unnest.lists) lists.emplace_back(columns[list]);
     // The number of output rows for each input row from local.row on that this batch of output reads.
     std::pmr::vector<uint64_t> heights(resource_.get());
     uint64_t count = 0, bytes = 0;
     auto row = local.row, element = local.element;
     while (row < local.end && count < rows_ && bytes < bytes_ && heights.size() < rows_) {
-      const auto height = std::max<uint64_t>(Longest(columns, row), unnest.keep_empty);
+      const auto height = std::max<uint64_t>(Longest(lists, row), unnest.keep_empty);
       auto n = std::min<uint64_t>(height - element, rows_ - count);
       if (n && (repeats_wide_ || local.wide)) {
         // Elements often go on without a copy. But if one list ends before another, or if other elements lie between
@@ -290,33 +341,119 @@ class UnnestStep {
       if (unnest.outputs[i].elements)
         out[i] = GatherElements(fields[i], Slice(columns[unnest.outputs[i].column], begin), count, index, runs);
     if (unnest.position)
-      out.push_back(Positions(count, [&](uint64_t at) { return Longest(columns, begin + at) == 0; }, runs));
+      out.push_back(Positions(count, [&](uint64_t at) { return Longest(lists, begin + at) == 0; }, runs));
     return MakeSinkBatch(budget_, plan_->schema, count, out);
+  }
+
+  // Calls visit(first output row, first element, number of elements, output rows without one) for each run of a batch.
+  template <class Runs, class Visit>
+  static void ForEachPart(const Lists& lists, const Runs& runs, const Visit& visit) {
+    runs([&](uint64_t row, uint64_t place, uint64_t n, uint64_t to) {
+      const auto elements = lists.At(row);
+      const auto present = place < elements.count ? std::min(n, elements.count - place) : 0;
+      visit(to, elements.begin + place, present, n - present);
+    });
   }
 
   template <class Runs>
   Column GatherElements(const Field& field, const Column& list, uint64_t count, std::pmr::vector<uint32_t>& index,
                         const Runs& runs) const {
     const auto& child = list.children->columns.front();
-    std::optional<uint64_t> first;  // The first element that this batch reads.
+    const auto& type = field.type;
+    const Lists lists(list);
+    // Whether the elements that this batch reads lie one after the other, from `first` on, and whether a list ends before
+    // the longest one of its row.
+    std::optional<uint64_t> first;
+    uint64_t next = 0;
     bool together = true, missing = false;
+    ForEachPart(lists, runs, [&](uint64_t, uint64_t begin, uint64_t present, uint64_t absent) {
+      missing |= absent != 0;
+      if (!present) return;
+      if (!first) first = next = begin;
+      together &= begin == next;
+      next = begin + present;
+    });
+    // One piece of the child column needs no copy.
+    if (together && !missing) return Slice(child, first.value_or(0));
+    if (first && !type.is_nested()) {
+      if (type.has_byte_offsets()) {
+        if (together) return TextsWithGaps(child, *first, count, lists, runs);
+      } else if (type != Type::Boolean && !child.value_width) {
+        return CopyParts(field, child, count, missing, lists, runs);
+      }
+    }
     index.resize(count);
-    runs([&](uint64_t row, uint64_t place, uint64_t n, uint64_t to) {
-      const auto elements = ElementsAt(list, row);
-      const auto present = std::min(n, elements.count - std::min(place, elements.count));
-      const auto begin = elements.begin + place;
-      if (present && !first) first = begin;
+    ForEachPart(lists, runs, [&](uint64_t to, uint64_t begin, uint64_t present, uint64_t absent) {
       if (present && begin + present - *first >= kMissing)
         throw EngineError(ErrorCode::ResourceLimit, "the elements of a batch of lists are too far apart");
       for (uint64_t i = 0; i < present; ++i) index[to + i] = static_cast<uint32_t>(begin + i - *first);
-      std::fill_n(index.begin() + to + present, n - present, kMissing);
-      together = together && (!present || begin - *first == to);
-      missing = missing || present < n;
+      std::fill_n(index.begin() + to + present, absent, kMissing);
     });
     const auto values = Slice(child, first.value_or(0));
-    if (missing) return GatherOrNull(budget_, field, values, index);
-    // One piece of the child column needs no copy.
-    return together ? values : GatherColumn(budget_, field, values, index, true);
+    return missing ? GatherOrNull(budget_, field, values, index) : GatherColumn(budget_, field, values, index, true);
+  }
+
+  // The validity of the elements of `child` in a batch, where an output row without one is null.
+  template <class Runs>
+  Buffer ValidityOfParts(const Column& child, uint64_t count, const Lists& lists, const Runs& runs) const {
+    auto out = MutableBuffer::Allocate(budget_, (count + 7) / 8);
+    BitWriter bits(out.data());
+    const auto* valid = child.validity.size() ? reinterpret_cast<const uint8_t*>(child.validity.data()) : nullptr;
+    ForEachPart(lists, runs, [&](uint64_t, uint64_t begin, uint64_t present, uint64_t absent) {
+      if (valid) bits.Copy(valid, child.offset + begin, present);
+      else bits.Fill(true, present);
+      bits.Fill(false, absent);
+    });
+    bits.Finish();
+    return std::move(out).Freeze();
+  }
+
+  // Texts that lie one after the other, and nulls between them. The bytes stay where they are, and get other offsets.
+  template <class Runs>
+  Column TextsWithGaps(const Column& child, uint64_t first, uint64_t count, const Lists& lists, const Runs& runs) const {
+    auto offsets = MutableBuffer::Allocate(budget_, CheckedSize(count + 1, child.offset_width));
+    const auto fill = [&]<class Offset>(Offset) {
+      const auto* from = child.offsets.data() + child.offset * sizeof(Offset);
+      auto* to = reinterpret_cast<Offset*>(offsets.data());
+      auto end = LoadOffset<Offset>(from, first);
+      ForEachPart(lists, runs, [&](uint64_t row, uint64_t begin, uint64_t present, uint64_t absent) {
+        if (present) {
+          std::memcpy(to + row, from + begin * sizeof(Offset), present * sizeof(Offset));
+          end = LoadOffset<Offset>(from, begin + present);
+        }
+        std::fill_n(to + row + present, absent, end);
+      });
+      to[count] = end;
+    };
+    if (child.offset_width == 8) fill(int64_t{});
+    else fill(int32_t{});
+    return {child.values, ValidityOfParts(child, count, lists, runs), 0, 0, std::move(offsets).Freeze(), child.offset_width};
+  }
+
+  // Values of a fixed width, list by list.
+  template <class Runs>
+  Column CopyParts(const Field& field, const Column& child, uint64_t count, bool missing, const Lists& lists, const Runs& runs) const {
+    const auto width = ValueBitWidth(field.type) / 8;
+    auto values = MutableBuffer::Allocate(budget_, CheckedSize(count, width));
+    if (missing) std::memset(values.data(), 0, values.size());
+    const auto copy = [&]<size_t W>() {
+      const auto* from = child.values.data() + child.offset * W;
+      auto* to = values.data();
+      ForEachPart(lists, runs, [&](uint64_t row, uint64_t begin, uint64_t present, uint64_t) {
+        for (uint64_t i = 0; i < present; ++i) std::memcpy(to + (row + i) * W, from + (begin + i) * W, W);
+      });
+    };
+    switch (width) {
+      case 1: copy.template operator()<1>(); break;
+      case 2: copy.template operator()<2>(); break;
+      case 4: copy.template operator()<4>(); break;
+      case 8: copy.template operator()<8>(); break;
+      case 16: copy.template operator()<16>(); break;
+      default: throw EngineError(ErrorCode::Internal, "unsupported width of an element");
+    }
+    Column out(std::move(values).Freeze());
+    if (missing || (field.nullable && child.validity.size())) out.validity = ValidityOfParts(child, count, lists, runs);
+    return out;
   }
 
   template <class IsEmpty, class Runs>

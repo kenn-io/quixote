@@ -361,6 +361,7 @@ struct BatchData {
 struct BatchAccess {
   static Batch Make(std::shared_ptr<const BatchData> data) { return Batch(std::move(data)); }
   static const BatchData& Get(const Batch& batch) { return *batch.data_; }
+  static bool Shared(const Batch& batch) { return batch.data_.use_count() > 1; }
 };
 
 struct TableData {
@@ -505,6 +506,19 @@ bool Column::ChargedTo(const QueryBudget& budget) const { return Charged(*this, 
 bool HasOwnStorage(const Batch& batch, size_t column) {
   const auto& data = BatchAccess::Get(batch);
   return Charged(data.columns[column], *data.resource);
+}
+uint64_t OwnedBytes(const Column& column, const QueryBudget& budget) {
+  uint64_t bytes = 0;
+  for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
+    if (!buffer->shared() && buffer->ChargedTo(budget)) bytes += buffer->capacity();
+  if (column.children.use_count() == 1)
+    for (const auto& child : column.children->columns) bytes += OwnedBytes(child, budget);
+  return bytes;
+}
+uint64_t OwnedBytes(const Batch& batch, const QueryBudget& budget) {
+  uint64_t bytes = 0;
+  if (!BatchAccess::Shared(batch)) for (const auto& column : Columns(batch)) bytes += OwnedBytes(column, budget);
+  return bytes;
 }
 bool IsForeign(const Batch& batch, const QueryBudget& budget) {
   return !std::ranges::all_of(Columns(batch), [&](const Column& c) { return c.ChargedTo(budget); });

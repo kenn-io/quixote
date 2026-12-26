@@ -271,8 +271,9 @@ std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& co
     return ast.text;
   }
   if (ast.kind == ExprKind::Outer) return ast.text;
-  // The field of an outer struct column, which the query wrote as a column name.
-  if (ast.spelling.empty() && ast.kind == ExprKind::Call && ast.text == "struct_field" && ast.args.size() == 2) {
+  // A field that the query wrote as a path, such as t.s.f, or as a column name, if s is a column of the outer query.
+  if (ast.kind == ExprKind::Call && ast.text == "struct_field" && ast.args.size() == 2 &&
+      (ast.spelling.empty() || !ast.args[1].spelling.empty())) {
     return ast.args[1].text;
   }
   if (!ast.spelling.empty()) {
@@ -283,6 +284,11 @@ std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& co
   }
   if (ast.kind == ExprKind::Call) return ast.text;
   return "expr";
+}
+
+std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& cols) {
+  if (!item.alias.empty()) return item.alias;
+  return item.label.empty() ? ExprDefaultName(item.expr, cols) : item.label;
 }
 
 // ============================================================================
@@ -582,6 +588,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   auto outer_ctes = std::exchange(st.cte_stack, {});
   auto outer_scopes = std::exchange(st.outer_scopes, {});
   auto planned_ctes = std::exchange(st.planned_ctes, {});
+  auto outer_reads = std::exchange(st.reads, {});  // the places in it are those of another text
   struct Guard {
     PlannerState& s;
     std::string k;
@@ -589,6 +596,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     decltype(PlannerState::cte_stack) ctes;
     decltype(PlannerState::planned_ctes) planned;
     decltype(PlannerState::outer_scopes) scopes;
+    PlannerState::FailedReads reads;
     ~Guard() {
       s.active_views.erase(k);
       --s.expansion_depth;
@@ -597,8 +605,9 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
       s.cte_stack = std::move(ctes);
       s.planned_ctes = std::move(planned);
       s.outer_scopes = std::move(scopes);
+      s.reads = std::move(reads);
     }
-  } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes), std::move(planned_ctes), std::move(outer_scopes)};
+  } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes), std::move(planned_ctes), std::move(outer_scopes), std::move(outer_reads)};
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
@@ -2769,10 +2778,18 @@ void ShareAggregateInput(Relation& inner, const Relation& outer) {
   inner.query = input.joined.Select(std::move(columns));
 }
 
-Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
-                         const std::vector<OrderAst>& order_by,
-                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent,
-                         DomainRows* rows = nullptr) {
+// Calls `f` for each expression that has a subquery, down to these and not inside them.
+template <class F>
+void ForEachSubquery(const ExprAst& ast, const F& f) {
+  detail::CheckStack(ast.nesting);
+  if (ast.subquery) f(ast);
+  ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
+}
+
+// With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.
+Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
+                        std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows,
+                        bool into_subqueries) {
   PlannedSelect planned(st, sel);
   const UnnestScope no_unnest(st, nullptr);
   st.CountSelect(sel.pos);
@@ -2806,7 +2823,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   std::vector<std::string> raw_names;
   raw_names.reserve(items.size());
   for (const auto& it : items) {
-    raw_names.push_back(!it.alias.empty() ? it.alias : ExprDefaultName(it.expr, rel.columns));
+    raw_names.push_back(OutputName(it, rel.columns));
   }
 
   // 2b. Resolve named WINDOW definitions and expand OVER w / OVER (w ...) references.
@@ -2993,6 +3010,21 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   if (!has_agg) {
     for (const auto& d : eff_distinct_on) if (ContainsAggregate(d)) { has_agg = true; break; }
   }
+  const auto each_subquery = [&](const auto& f) {
+    for (const auto& it : items) ForEachSubquery(it.expr, f);
+    if (sel.having) ForEachSubquery(*sel.having, f);
+    if (qualify_ast) ForEachSubquery(*qualify_ast, f);
+    for (const auto& o : eff_order_by) ForEachSubquery(o.expr, f);
+    for (const auto& d : eff_distinct_on) ForEachSubquery(d, f);
+  };
+  // An aggregate of this SELECT can stand in a subquery alone, and makes groups all the same.
+  if (into_subqueries && !has_agg)
+    each_subquery([&](const ExprAst& ast) {
+      (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+        has_agg = has_agg || IsAggregateCall(part);
+        return std::nullopt;
+      });
+    });
   if (has_agg) host_calls.RefuseConstant();
 
   // Helper to resolve GROUP BY positional integers & SELECT alias references (TPC-H Q15!).
@@ -3204,6 +3236,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     if (qualify_ast) collect_from(collect_from, *qualify_ast);
     for (const auto& o : eff_order_by) collect_from(collect_from, o.expr);
     for (const auto& d : eff_distinct_on) collect_from(collect_from, d);
+    if (into_subqueries)
+      each_subquery([&](const ExprAst& ast) {
+        (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+          if (IsAggregateCall(part)) (void)BindExpr(st, part, rel.columns, &genv);
+          return std::nullopt;
+        });
+      });
 
     // Collect GROUPING(...) calls when grouping sets are present.
     if (has_grouping_sets) {
@@ -3396,10 +3435,31 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       return ast;
     };
+    const auto column_of_group = [](const std::string& physical, const ExprAst& part) {
+      ExprAst col;
+      col.kind = ExprKind::Column;
+      col.pos = part.pos;
+      col.text = part.spelling.empty() ? physical : std::string(part.spelling);  // for errors
+      col.physical = physical;
+      return col;
+    };
+    // The same for what a subquery reads of the groups.
+    const auto rewrite_subquery = [&](const std::shared_ptr<QueryAst>& sub) {
+      auto out = !into_subqueries ? nullptr : ReplaceOuterParts(st, sub, pre_cols, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+        for (const auto& gk : genv.keys)
+          if (gk.ast && AstStructurallyEqual(part, *gk.ast, &pre_cols)) return column_of_group(gk.physical, part);
+        if (!IsAggregateCall(part)) return std::nullopt;
+        return column_of_group(detail::ExprAccess::Get(BindExpr(st, part, pre_cols, &genv).expr).name, part);
+      });
+      return out ? out : sub;
+    };
     auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
       detail::CheckStack(ast.nesting);
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
-        return ast;
+        if (!into_subqueries) return ast;
+        ExprAst out = ast;
+        out.subquery = rewrite_subquery(ast.subquery);
+        return out;
       }
       for (const auto& gk : genv.keys) {
         if (gk.ast && AstStructurallyEqual(ast, *gk.ast, &pre_cols)) {
@@ -3469,6 +3529,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         return field_of_key(ast);
       }
       ExprAst out = ast;
+      if (out.subquery) out.subquery = rewrite_subquery(out.subquery);
       for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
       if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
       if (out.window) {
@@ -3902,6 +3963,41 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   return out;
 }
 
+Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
+                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows = nullptr) {
+  // Few subqueries read an aggregate or a computed key of the SELECT around them, or a query further out, and looking for
+  // that takes time. So a SELECT is planned again if one of its subqueries has failed because of that.
+  const auto keys = rows ? rows->keys : std::vector<std::string>();
+  const bool single = rows && rows->single;
+  struct Innermost {
+    PlannerState& st;
+    const SelectAst* before;
+    ~Innermost() { st.can_plan_again = before; }
+  } const innermost{st, std::exchange(st.can_plan_again, &sel)};
+  const size_t plans = st.cached_uncorr_in.size();
+  for (;;) {
+    std::exception_ptr error;
+    try {
+      return PlanSelectOnce(st, sel, order_by, limit, offset, aggregate_parent, rows, st.reads.aggregates.contains({sel.pos.line, sel.pos.column}));
+    } catch (const EngineError&) {
+      error = std::current_exception();
+    }
+    // Not in the handler, as in WithCleanup.
+    if (st.reads.plan_again != &sel) std::rethrow_exception(std::move(error));
+    st.reads.plan_again = nullptr;
+    st.ForgetPlans(plans);
+    // It can turn out now that something reads an outer query.
+    for (auto& [query, facts] : st.subquery_facts) {
+      if (facts.reads_outer == false) facts.reads_outer.reset();
+      if (facts.parts_read_outer == false) facts.parts_read_outer.reset();
+    }
+    if (rows) {
+      rows->keys = keys;
+      rows->single = single;
+    }
+  }
+}
+
 // Lines up the inputs of UNION BY NAME: the left columns in order, then those only the
 // right has. A column one input lacks becomes an untyped NULL there, which takes the
 // other's type and is never read from the input.
@@ -4167,6 +4263,7 @@ class PlansForGuess {
   ~PlansForGuess() {
     st_.subquery_facts.swap(facts_);
     st_.cached_uncorr_in.swap(subqueries_);
+    st_.reads = std::move(reads_);
   }
   PlansForGuess(const PlansForGuess&) = delete;
   PlansForGuess& operator=(const PlansForGuess&) = delete;
@@ -4175,6 +4272,7 @@ class PlansForGuess {
   PlannerState& st_;
   decltype(PlannerState::subquery_facts) facts_;
   decltype(PlannerState::cached_uncorr_in) subqueries_;
+  PlannerState::FailedReads reads_ = st_.reads;
 };
 
 // The types for the columns of a recursive query that start as a NULL without a type, given the types that its

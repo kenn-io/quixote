@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """unnest(list) in the SELECT list, in GROUP BY and in FROM, compared with DuckDB."""
 
+import datetime
+
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -160,6 +162,86 @@ def test_in_from(session, duck, query):
 @pytest.mark.parametrize(
     "query",
     [
+        "SELECT id, (SELECT sum(x) FROM unnest(l) AS u(x)) FROM t",
+        "SELECT id, (SELECT (SELECT count(*) FROM unnest(l))) FROM t",
+        "SELECT id, (SELECT count(*) FROM unnest(t.l)) FROM t",
+        "SELECT id, (SELECT max(x) FROM unnest(l) AS u(x) WHERE x < n) FROM t",
+        "SELECT id, (SELECT sum(x) FROM unnest(l) AS u(x) WHERE x = id) FROM t",
+        "SELECT id, (SELECT x FROM unnest(l) AS u(x) ORDER BY x DESC LIMIT 1) FROM t",
+        "SELECT id, (SELECT list(x + n ORDER BY o) FROM unnest(l) WITH ORDINALITY AS u(x, o)) FROM t",
+        "SELECT id, (SELECT sum(x) FROM unnest([id, n]) AS u(x)) FROM t",
+        "SELECT id, (SELECT string_agg(upper(x), ',' ORDER BY x) FROM unnest(m) AS u(x)) FROM t",
+        "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM unnest(l) AS u(x) WHERE x = 7)",
+        "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM unnest(l) AS u(x) WHERE x = 7)",
+        "SELECT id FROM t WHERE 7 IN (SELECT x FROM unnest(l) AS u(x))",
+        "SELECT id FROM t WHERE 7 IN (SELECT unnest(l))",
+        "SELECT id FROM t WHERE n NOT IN (SELECT x FROM unnest(l) AS u(x))",
+        "SELECT id FROM t WHERE (SELECT count(*) FROM unnest(m)) = 2",
+        # The alias of the elements can be the name of the list.
+        "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM unnest(l) AS l WHERE l = 1)",
+        # With other tables in the subquery, before it and after it.
+        "SELECT id, (SELECT count(*) FROM t v, unnest(t.l) AS u(x) WHERE v.id = x) FROM t",
+        "SELECT id, (SELECT count(*) FROM t v, unnest(v.l) AS u(x) WHERE x = t.id) FROM t",
+        "SELECT id, (SELECT count(*) FROM unnest(t.l) AS u(x), t v WHERE v.id = x) FROM t",
+        "SELECT id, (SELECT count(v.id) FROM unnest(t.l) AS u(x) LEFT JOIN t v ON v.id = x) FROM t",
+        "SELECT id, (SELECT sum(x + y) FROM unnest(l) AS u(x), unnest([x, 10]) AS w(y)) FROM t",
+        # LATERAL, and LEFT JOIN with a condition.
+        "SELECT id, x FROM t, LATERAL (SELECT x + n FROM unnest(l) AS u(x)) AS v(x)",
+        "SELECT id, x, c FROM t, LATERAL (SELECT x, count(*) FROM unnest(m) AS u(x) GROUP BY x) AS v(x, c)",
+        "SELECT id, x FROM t LEFT JOIN unnest(l) AS u(x) ON x > 1",
+        "SELECT id, x FROM t LEFT JOIN unnest(l) AS u(x) ON id < 3 AND x > 1",
+        "SELECT id, x, o FROM t LEFT JOIN unnest(l) WITH ORDINALITY AS u(x, o) ON o = 1 WHERE id > 1",
+        "SELECT id, x, y FROM t LEFT JOIN unnest(l) AS u(x) ON x > 1 LEFT JOIN unnest(m) AS w(y) ON y = 'x'",
+        "SELECT id, unnest FROM t LEFT JOIN unnest(l) AS u ON u > 1",
+        "SELECT id, x FROM t LEFT JOIN unnest(l) AS u(x) ON 1 = 1",
+        "SELECT id, x FROM t LEFT JOIN unnest((SELECT t.l)) AS u(x) ON x > 1",
+        "SELECT id, count(x) FROM t LEFT JOIN unnest(l) AS u(x) ON x = n GROUP BY id",
+        # The name of a list can exist inside and outside of the subquery. The inner one counts.
+        "SELECT t.id, (SELECT count(x) FROM s2 LEFT JOIN unnest(l) AS u(x) ON x > 15) FROM t",
+        "SELECT id, (SELECT count(x) FROM t LEFT JOIN unnest(t.l) AS u(x) ON x > 1) FROM t",
+        "SELECT id, (SELECT count(x) FROM t v LEFT JOIN unnest(t.l) AS u(x) ON x > 1) FROM t",
+        "SELECT t.id, (SELECT count(x) FROM s, s2 JOIN unnest(l) AS u(x) ON true) FROM t",
+        "SELECT t.id, (SELECT count(x) FROM s CROSS JOIN (s2 CROSS JOIN unnest(s2.l) AS u(x))) FROM t",
+        # Where the outer list stands behind other tables.
+        "SELECT t.id, (SELECT count(x) FROM s JOIN s2 ON k = s2.id, unnest(t.l) AS u(x)) FROM t",
+        "SELECT t.id, (SELECT count(y) FROM s, unnest(t.l) AS u(x) CROSS JOIN unnest(t.m) AS w(y)) FROM t",
+        "SELECT t.id, (SELECT sum(v) FROM unnest(t.l) AS u(k) JOIN s USING (k)) FROM t",
+        "SELECT (SELECT count(*) FROM t a RIGHT JOIN t b ON a.id = b.id, unnest(t.l)) FROM t",
+        "SELECT (SELECT count(*) FROM s, s2 JOIN unnest(t.l) ON true) FROM t",
+        "SELECT (SELECT count(*) FROM s, unnest([1]) CROSS JOIN unnest(t.l)) FROM t",
+        "SELECT (SELECT count(*) FROM s LEFT JOIN (s2 CROSS JOIN unnest(t.l)) ON true) FROM t",
+        "SELECT id, (SELECT count(*) FROM s LEFT JOIN unnest(t.l) AS u(x) ON s.k = x) FROM t",
+        # In a derived table of the subquery, and in a set operation.
+        "SELECT (SELECT count(*) FROM (SELECT unnest(l))) FROM t",
+        "SELECT id, (SELECT max(o) FROM (SELECT * FROM unnest(t.l) WITH ORDINALITY AS u(x, o)) q) FROM t",
+        "SELECT id, (SELECT count(*) FROM (SELECT x FROM unnest(t.l) AS u(x) UNION SELECT 1) q) FROM t",
+        "SELECT a.id, c FROM t a LEFT JOIN LATERAL (SELECT count(*) AS c FROM unnest(a.l) AS u(x) WHERE x > 1) q ON true",
+        "SELECT k, (SELECT sum(x) FROM unnest(z.g) AS u(x)) FROM (SELECT k, list(v) AS g FROM s GROUP BY k) z",
+        # A table to its left hides the list of the outer query, also behind a derived table that reads the outer query.
+        "SELECT id, (SELECT sum(x) FROM s2, unnest(l) AS u(x) WHERE s2.id = t.id) FROM t",
+        "SELECT id, (SELECT sum(x) FROM s2 AS t, unnest(t.l) AS u(x)) FROM t",
+        "SELECT id, (SELECT sum(x) FROM (SELECT t.n AS n) q, s2, unnest(l) AS u(x)) FROM t",
+        "SELECT id, (SELECT sum(x) FROM (SELECT t.n AS n) q, s2, unnest(t.l) AS u(x)) FROM t",
+        # Chains, where a list in between reads a table before it.
+        "SELECT (SELECT count(*) FROM s2 v, unnest(v.l) CROSS JOIN unnest(t.l)) FROM t",
+        "SELECT id, (SELECT sum(x * 100 + y) FROM s2 v, unnest(v.l) AS a(x) CROSS JOIN unnest(t.l) AS b(y)) FROM t",
+        "SELECT id, (SELECT count(y) FROM s2 v, unnest(v.l) AS a(x) LEFT JOIN unnest(t.l) AS b(y) ON y < x CROSS JOIN unnest(t.m) AS c(z)) FROM t",
+        "SELECT id, (SELECT count(y) FROM s2 v CROSS JOIN unnest(l) AS a(x) CROSS JOIN unnest(t.l) AS b(y) CROSS JOIN unnest([x, y]) AS c(z)) FROM t",
+        "SELECT id, (SELECT count(y) FROM s2 v, LATERAL (SELECT v.id + 1 AS n) q LEFT JOIN unnest(t.l) AS b(y) ON y < q.n) FROM t",
+        # The names of its columns, of which one is that of a column in the plan.
+        "SELECT id, (SELECT max(__list) FROM unnest(t.l) AS __list), (SELECT max(__LIST.x) FROM unnest(t.l) AS __LIST(x)) FROM t",
+        "SELECT id, (SELECT max(u) FROM unnest(t.l) AS u), (SELECT max(u.unnest) FROM unnest(t.l) AS u) FROM t",
+        "SELECT id, (SELECT max(unnest) FROM unnest(t.l)), (SELECT max(ordinality) FROM unnest(t.l) WITH ORDINALITY) FROM t",
+        "SELECT id, (SELECT list(x) FROM unnest(t.l) AS u(x)), (SELECT first(x) FROM unnest(t.m) AS u(x)) FROM t",
+    ],
+)
+def test_a_list_of_the_outer_query(session, duck, query):
+    check(session, duck, query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
         # A subquery has as many rows as the elements say, and not one for each row or group.
         "SELECT id, (SELECT unnest(m)) FROM t WHERE id IN (1, 3)",
         "SELECT id, (SELECT unnest(m) LIMIT 1) IS NULL FROM t",
@@ -256,6 +338,8 @@ def test_update_refuses_it(session):
         with pytest.raises(ValueError, match="MERGE cannot use .* or unnest"):
             session.execute(f"MERGE INTO changed c USING rows r ON c.id = r.id {clause}")
     assert pa.table(session.sql("SELECT id FROM changed").collect())["id"].to_pylist() == [1, 2]
+    session.execute("UPDATE changed SET id = (SELECT count(*) + max(x) FROM unnest(l) AS u(x)) WHERE id = 1")
+    assert pa.table(session.sql("SELECT id FROM changed").collect())["id"].to_pylist() == [4, 2]
 
 
 def test_arguments_have_no_names(session):
@@ -292,6 +376,69 @@ def test_names_and_types(session):
         assert pa.table(session.sql(f"SELECT * FROM {source}").collect()).schema.names == names
 
 
+def test_elements_without_a_type_take_that_of_what_they_meet(session, duck):
+    for query in (
+        "SELECT coalesce(unnest([NULL, NULL]), DATE '2024-01-01') AS x",
+        "SELECT id, coalesce(unnest([NULL]), 'none') AS x, unnest(l) AS y FROM t",
+        "SELECT coalesce(unnest([]), DATE '2024-01-01') AS x",
+        "SELECT CASE WHEN n > 7 THEN unnest([NULL]) ELSE 2.5 END AS x FROM t",
+        "SELECT unnest([NULL]) AS x, count(*) AS c FROM t GROUP BY unnest([NULL])",
+    ):
+        check(session, duck, query)
+
+
+def test_parameters():
+    pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc
+
+    day = datetime.date(2020, 1, 2)
+    with quixote.adbc.connect() as conn, conn.cursor() as cur:
+        assert cur.adbc_prepare("SELECT coalesce(unnest([?]), DATE '2024-01-01')").types == [pa.date32()]
+        assert cur.adbc_prepare("SELECT unnest([?, 1::BIGINT])").types == [pa.int64()]
+        assert cur.adbc_prepare("SELECT unnest([?])").types == [pa.int32()]
+        for value, expected in ((day, day), (None, datetime.date(2024, 1, 1))):
+            cur.execute("SELECT coalesce(unnest([?]), DATE '2024-01-01')", (value,))
+            assert cur.fetchall() == [(expected,)]
+
+
+INTS = pa.list_(pa.int32())
+
+
+@pytest.mark.parametrize(
+    ("query", "kind"),
+    [
+        ("SELECT id, unnest(?) FROM p", INTS),
+        ("SELECT * FROM unnest(?) AS u(x)", INTS),
+        ("SELECT id, x FROM p LEFT JOIN unnest(?) AS u(x) ON true", INTS),
+        ("SELECT id, x FROM p LEFT JOIN unnest(?) AS u(x) ON x > 1", INTS),
+        ("SELECT unnest(?) + 1", INTS),
+        ("SELECT id, x FROM p LEFT JOIN unnest(l) AS u(x) ON x > ?", pa.int32()),
+        ("SELECT id, x FROM p LEFT JOIN unnest([?, 1]) AS u(x) ON x = id", pa.int64()),
+        ("SELECT id, (SELECT max(x) FROM unnest([l[1], ?]) AS u(x)) FROM p", pa.int32()),
+        ("SELECT id, (SELECT count(*) FROM unnest(p.l) AS u(x) WHERE x > ?) FROM p", pa.int32()),
+        ("SELECT id, (SELECT max(x) FROM unnest(l[?:]) AS u(x)) FROM p", pa.int64()),
+        ("SELECT id FROM p WHERE ? IN (SELECT x FROM unnest(p.l) AS u(x))", pa.int32()),
+        ("SELECT coalesce(unnest([?]), 5)", pa.int64()),
+    ],
+)
+def test_a_parameter_in_every_place(query, kind):
+    """It is said to have a type that fits, a NULL can be bound to it, and a wrong type fails."""
+    pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc
+
+    with quixote.adbc.connect() as connection, connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE p (id INTEGER, l INTEGER[])")
+        cursor.execute("INSERT INTO p VALUES (1, [1, 2]), (2, NULL), (3, [])")
+        assert cursor.adbc_prepare(query).types == [kind]
+        cursor.execute(query, (None,))
+        cursor.fetchall()
+        if kind != INTS:
+            cursor.execute(query, (2,))
+            cursor.fetchall()
+        with pytest.raises(connection.ProgrammingError):
+            cursor.execute(query, ("a",))
+
+
 def test_a_condition_on_the_table_alone_runs_before_it(session):
     plan = session.sql("SELECT x FROM t, unnest(l) AS u(x) WHERE id = 1 AND x = 2").explain()
     first = plan.index("unnest")
@@ -316,14 +463,21 @@ def test_a_condition_on_the_table_alone_runs_before_it(session):
         ("SELECT * FROM unnest([1]) AS u(x, y)", "2 names, expected 1"),
         ("SELECT * FROM range(3) WITH ORDINALITY", "only after unnest"),
         ("SELECT * FROM t RIGHT JOIN unnest(l) AS u ON true", "INNER or LEFT"),
-        ("SELECT * FROM t LEFT JOIN unnest(l) AS u(x) ON x = id", "only ON true"),
+        ("SELECT * FROM t LEFT JOIN (unnest(l) AS u(x) JOIN t v ON v.id = x) ON true", "starts with unnest"),
         ("SELECT * FROM unnest(l) AS u, t", "unknown column: l"),
+        ("SELECT (SELECT count(*) FROM unnest(zz)) FROM t", "unknown column: zz"),
+        ("SELECT (SELECT count(*) FROM unnest(n)) FROM t", "requires a list, got int32"),
+        ("SELECT (SELECT sum(x) FROM s2, unnest(CASE WHEN s2.id > 1 THEN t.l END) AS u(x)) FROM t", "the outer query and a table to its left at once"),
+        # A list that names a column of both, but reads the inner one, beside another mistake.
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s, s2 LEFT JOIN unnest(l) AS a(x) ON x = s.k)", "'s.k' from a table before the comma"),
+        ("SELECT (SELECT max(v.id) FROM s2 v, s, unnest(v.l) AS a(x) CROSS JOIN unnest(l) AS b(y)) FROM t", "'l' from a table before the comma"),
+        ("SELECT (SELECT count(x) FROM t v LEFT JOIN unnest(v.l) AS u(x) ON x > t.id) FROM t", "cannot read 't.id' in FROM"),
+        ("SELECT (SELECT count(*) FROM s2 v, s JOIN unnest(v.l) ON true) FROM t", "from a table before the comma"),
         ("SELECT * FROM t, unnest(l) AS u(x) JOIN s ON t.id = k", "from a table before the comma; write CROSS JOIN"),
         ("SELECT * FROM t, unnest(l) AS u(x) JOIN s USING (id)", "id"),
         ("SELECT unnest(l) IN (SELECT 1) FROM t", "unnest cannot be compared with a subquery"),
         ("SELECT id FROM t ORDER BY unnest(l) = ANY (SELECT 1)", "unnest cannot be compared with a subquery"),
         ("SELECT * FROM t, other.unnest(l)", "unknown table function: other.unnest"),
-        ("SELECT (SELECT count(*) FROM unnest(l)) FROM t", "cannot read 'l' in FROM"),
     ],
 )
 def test_errors(session, query, message):

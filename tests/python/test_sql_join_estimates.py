@@ -21,6 +21,8 @@ def session(tmp_path_factory):
         "days": {"day": range(DAYS), "year": [day // YEAR for day in range(DAYS)]},
         # Sales of five years out of twenty.
         "sales": {"day": [900 + i * 7 % 500 for i in range(DAYS)], "customer": [i % 150 for i in range(DAYS)]},
+        "web_sales": {"day": [900 + i * 7 % 500 for i in range(1000)], "customer": [i % 150 for i in range(1000)]},
+        "shop_sales": {"day": [1000 + i * 7 % 500 for i in range(1000)], "customer": [i % 150 for i in range(1000)]},
         "customers": {"customer": range(150)},
         "old_sales": {"day": [-1 - i % 50 for i in range(200)], "customer": [i % 150 for i in range(200)]},
         "hundred": {"k": range(100)},
@@ -53,6 +55,14 @@ def session(tmp_path_factory):
 def test_a_calendar_longer_than_the_sales_does_not_hide_how_many_rows_a_year_has(session):
     # The year has 400 sales. Spread over all twenty years it would have 100, fewer than there are customers.
     result = session.sql("""SELECT count(*) AS n FROM sales, days, customers
+        WHERE sales.day = days.day AND sales.customer = customers.customer AND days.year = 10""").collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [400]
+    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [YEAR, 150]
+
+
+def test_sales_of_two_tables_have_the_years_of_both(session):
+    # Again the year has 400 sales, of 2,000. Each table has five years, and four of them are the same.
+    result = session.sql("""SELECT count(*) AS n FROM (SELECT * FROM web_sales UNION ALL SELECT * FROM shop_sales) AS sales, days, customers
         WHERE sales.day = days.day AND sales.customer = customers.customer AND days.year = 10""").collect(profile=True)
     assert pa.table(result)["n"].to_pylist() == [400]
     assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [YEAR, 150]

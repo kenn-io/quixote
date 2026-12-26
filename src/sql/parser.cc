@@ -2600,8 +2600,10 @@ class Parser {
         while (MatchSym(".")) {
           const Position at = Peek().pos;
           CountChain(dot_links, at);
+          const auto last = source_.substr(Peek().begin, Peek().end - Peek().begin);
           std::string field = ParseIdent();
           col = FieldAst(std::move(col), std::move(field), at);
+          col.args[1].spelling = last;  // t.s.f is named after f, unlike (t.s).f
         }
         return col;
       }

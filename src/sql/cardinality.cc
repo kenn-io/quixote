@@ -660,6 +660,28 @@ bool SameColumn(const BoundPlan& plan, size_t first, size_t second) {
   return a && b && a->column == b->column;
 }
 
+// What to expect of a column in the rows of two inputs together. For a grouping its distinct values are their sum at
+// most. For a join it is how many rows each value has, which adds up: an input with one row for each of many values
+// says nothing about the ten rows that each of a few has in the other. This is the geometric mean of both.
+ColumnDomain DomainOfBoth(const QueryStats& left, const QueryStats& right, size_t c) {
+  const auto a = DomainOf(left, c), b = DomainOf(right, c);
+  if (left.rows <= 0.0) return b;
+  if (right.rows <= 0.0) return a;
+  ColumnDomain both;
+  if (a.range && b.range) {
+    // Rows count as evenly spread over their range. If each side covers half of this one, a part of it has at most twice
+    // as many as that says. If a side covers less, its rows can all be in a small part, so there is no range then.
+    const auto width = [](const auto& range) { return range.second - range.first + 1.0; };
+    const std::pair range{std::min(a.range->first, b.range->first), std::max(a.range->second, b.range->second)};
+    if (2.0 * std::min(width(*a.range), width(*b.range)) >= width(range)) both.range = range;
+  }
+  if (!a.ndv || !b.ndv) return both;
+  const double rows_per_value = left.base_rows / std::max(1.0, *a.ndv) + right.base_rows / std::max(1.0, *b.ndv);
+  both.ndv = std::sqrt((left.base_rows + right.base_rows) / std::max(1.0, rows_per_value) * (*a.ndv + *b.ndv));
+  if (both.range) both.ndv = std::min(*both.ndv, both.range->second - both.range->first + 1.0);
+  return both;
+}
+
 QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
                          Columns wanted, EstimateMemo& memo) {
   QueryStats stats;
@@ -814,12 +836,14 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
 
   if (input.set_op) {
     const auto& s = *input.set_op;
-    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, {}, memo);
-    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, {}, memo);
+    const bool union_all = s.kind == detail::SetKind::UnionAll;
+    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, union_all ? wanted : Columns{}, memo);
+    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, union_all ? wanted : Columns{}, memo);
     switch (s.kind) {
       case detail::SetKind::UnionAll:
         stats.rows = left.rows + right.rows;
         stats.base_rows = left.base_rows + right.base_rows;
+        for (size_t c = 0; c < stats.domains.size(); ++c) stats.domains[c] = DomainOfBoth(left, right, c);
         if (stats.rows > 0.0) stats.filtered = stats.rows / (left.rows / left.filtered + right.rows / right.filtered);
         break;
       case detail::SetKind::Intersect:
