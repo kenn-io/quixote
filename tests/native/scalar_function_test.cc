@@ -211,6 +211,10 @@ const std::vector<Accepted> kAccepted{
     {"SELECT g, @(sum(x)) AS s FROM t GROUP BY g ORDER BY s + 1", {-2, 1}, true},
     {"SELECT g, @(sum(x + (SELECT 0))) AS s FROM t GROUP BY g ORDER BY s + 1", {-2, 1}, true},
     {"SELECT @(sum(x + (SELECT 0))) AS s, CASE WHEN g = 1 THEN s END FROM t GROUP BY g", {-2, 1}},
+    {"SELECT (SELECT 1) AS n, @(max(n)) AS s, rank() OVER (PARTITION BY s ORDER BY CASE WHEN n = 1 THEN s END) FROM t GROUP BY n", {1}},
+    // Aggregates that differ only in the case of a field name are two.
+    {"SELECT (SELECT 1) AS n, @(count(*) FILTER (WHERE typeof({'a': n}::STRUCT(a INT)) = 'STRUCT(a INTEGER)')) AS lower, "
+     "@(count(*) FILTER (WHERE typeof({'a': n}::STRUCT(A INT)) = 'STRUCT(a INTEGER)')) AS upper FROM t", {0, 6}},
     {"SELECT DISTINCT ON (s % 2) g, @(min(x)) AS s FROM t GROUP BY g ORDER BY s, g", {-5, -2}, true},
     {"SELECT g, @(sum(x)) AS s, row_number() OVER (ORDER BY s) AS n FROM t GROUP BY g QUALIFY n = 2", {-2, 1}},
     {"SELECT DISTINCT @(count(*)) FROM t GROUP BY g", {3, 3}},

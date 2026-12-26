@@ -131,6 +131,19 @@ def test_aggregates_over_an_alias_of_a_subquery_stay_apart(session):
         session.sql('SELECT (SELECT 1) AS n, max(n + year(current_date)), min(n + year("current_date"))')
 
 
+def test_a_window_reads_a_group_key_that_is_a_subquery(session, db):
+    t = "(VALUES (1, 10), (1, 20), (2, 30), (3, 5)) t(k, x)"
+    n = "(SELECT max(v) FROM (VALUES (1, 100), (2, 100), (3, 50)) u(j, v) WHERE u.j = t.k) AS n"
+    for sql in (
+        f"SELECT {n}, max(x) AS s, rank() OVER (ORDER BY n) AS r FROM {t} GROUP BY n",
+        f"SELECT {n}, max(n) AS s, sum(s) OVER (ORDER BY n + 1) AS r FROM {t} GROUP BY n",
+        f"SELECT {n}, max(x) AS s, rank() OVER (PARTITION BY n ORDER BY max(n)) AS r FROM {t} GROUP BY n",
+        f"SELECT {n}, sum(count(*)) OVER w AS r FROM {t} GROUP BY n WINDOW w AS (ORDER BY n)",
+    ):
+        expected = db.execute(sql + " ORDER BY 1").fetchall()
+        assert [tuple(row.values()) for row in rows(session.execute(sql + " ORDER BY 1"))] == expected, sql
+
+
 def test_deeply_nested_and_or_over_scalar_subqueries(session, db):
     condition = "id = 0"
     for level in range(40):

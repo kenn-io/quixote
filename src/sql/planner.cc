@@ -2786,6 +2786,17 @@ void ForEachSubquery(const ExprAst& ast, const F& f) {
   ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
 }
 
+// Whether an alias made both from the same item: they are equal in everything, their places in the text too. Two others
+// can pass AstStructurallyEqual and still differ, for example in the quotes of "current_date".
+bool IsCopy(const ExprAst& a, const ExprAst& b) {
+  detail::CheckStack(a.nesting);
+  return a.kind == b.kind && a.pos == b.pos && a.text == b.text && a.qualifier == b.qualifier && a.extra == b.extra &&
+         a.flag == b.flag && a.flag2 == b.flag2 && a.param_index == b.param_index && a.order_flags == b.order_flags &&
+         a.arg_names == b.arg_names && a.physical == b.physical && a.resolved_type == b.resolved_type &&
+         a.window == b.window && a.subquery == b.subquery && std::ranges::equal(a.args, b.args, IsCopy) &&
+         (a.filter && b.filter ? IsCopy(*a.filter, *b.filter) : a.filter == b.filter);
+}
+
 // With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.
 Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows,
@@ -3125,6 +3136,11 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
       for (auto& a : ast.args) self(self, a, from, to);
       if (ast.filter) self(self, *ast.filter, from, to);
+      if (ast.window && ContainsSubquery(ast)) {
+        ast.window = std::make_shared<WindowAst>(*ast.window);
+        for (auto& p : ast.window->partition_by) self(self, p, from, to);
+        for (auto& o : ast.window->order_by) self(self, o.expr, from, to);
+      }
     };
     for (auto& g : resolved_group_by) {
       if (!ContainsSubquery(g)) continue;
@@ -3192,13 +3208,14 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
     }
 
-    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias brings copies of an
-    // item into other clauses. They stay equal, so that the aggregate and the calls above it are computed once. Only a
-    // copy has the same place in the text. Two others can look equal here and differ, for example in the name of a field.
+    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias of a call of the
+    // host brings copies of it into other clauses. They stay equal, so that the call runs once for each group.
+    const bool share = HostCalls(st, rel, true).In(items);
     std::vector<std::pair<ExprAst, ExprAst>> decorrelated;  // before and after
     const auto decorrelate = [&](const ExprAst& ast) {
+      if (!share) return DecorrelateScalarSubqueries(st, rel, ast);
       for (const auto& [before, after] : decorrelated)
-        if (before.pos.line == ast.pos.line && before.pos.column == ast.pos.column && AstStructurallyEqual(before, ast)) return after;
+        if (IsCopy(before, ast)) return after;
       return decorrelated.emplace_back(ast, DecorrelateScalarSubqueries(st, rel, ast)).second;
     };
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
