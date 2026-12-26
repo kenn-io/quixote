@@ -110,6 +110,7 @@ jobs:
           uv run --no-sync python scripts/wheel_manifest.py \
             --validate-checks build/parquet/python-checks.xml --platform linux
           uv run --no-sync python scripts/check_sql_tests.py duckdb build/parquet/sqltest tests/sql
+          uv run --no-sync python scripts/check_sql_tests.py quixote build/parquet/sqltest tests/sql
           QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/parquet" \
             uv run --no-sync pytest tests/tools -n 4 --dist loadfile --max-worker-restart 0 -q -rfEs
       - name: Run the ADBC validation suite

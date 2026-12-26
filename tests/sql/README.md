@@ -50,10 +50,12 @@ same answer in both.
 
 If the program crashes, or if you stop a test that hangs, it names all tests that had not ended.
 
-CI also runs the files in DuckDB, which has to give the same answers:
+CI also runs the files in DuckDB, which has to give the same answers, and with the Python package, where Arrow checks that each
+result is valid:
 
 ```sh
 uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
+uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
 ```
 
 ## What a file can say

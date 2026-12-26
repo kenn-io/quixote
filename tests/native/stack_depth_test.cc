@@ -85,7 +85,7 @@ const std::vector<Form>& Forms() {
       {"add in some groups", [](size_t n) { return "SELECT k" + Repeat(" + 1", n) + " AS x, count(*) FROM t GROUP BY 1 LIMIT 1"; }, 150},
       {"concat", [](size_t n) { return "SELECT 'a'" + Repeat(" || 'b'", n); }, 100},
       {"casts", [](size_t n) { return "SELECT k" + Repeat("::INTEGER::BIGINT", n / 2) + " FROM t"; }, 150},
-      {"type of a struct in a struct", [](size_t n) { return "SELECT NULL::" + Repeat("STRUCT(a ", n) + "INTEGER" + Repeat(")", n) + " FROM t"; }, 30, 20'000},
+      {"type of a struct in a struct", [](size_t n) { return "SELECT NULL::" + Repeat("STRUCT(a ", n) + "INTEGER" + Repeat(")", n) + " FROM t"; }, 30},
       {"or", [](size_t n) { return "SELECT k FROM t WHERE " + Join(n + 1, " OR ", [](size_t i) { return "k = " + std::to_string(i); }); }, 5000},
       {"and", [](size_t n) { return "SELECT k FROM t WHERE " + Join(n + 1, " AND ", [](size_t i) { return "k <> " + std::to_string(i + 9); }); }, 900},
       {"case", [](size_t n) { return "SELECT CASE " + Join(n + 1, " ", [](size_t i) { return "WHEN k = " + std::to_string(i) + " THEN 1"; }) + " END FROM t"; }, 200},
@@ -356,6 +356,9 @@ void SessionTest() {
     }
   };
   RunForms("session", Forms(), run);
+  // Far more levels than any stack has room for. The first type is not even complete.
+  const auto levels = Repeat("STRUCT(a ", 20'000);
+  for (const auto& sql : {"SELECT NULL::" + levels, "SELECT NULL::" + levels + "INTEGER" + Repeat(")", 20'000)}) CHECK(IsDepthError(run(sql)));
   RunForms("session", HostForms(), run);
   RunFailing("session", [&](const std::string& sql) -> std::string {
     try { (void)session.Sql(sql); } catch (const EngineError& e) { return e.what(); }

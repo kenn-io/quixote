@@ -144,7 +144,11 @@ std::string CellText(const ArrowSchema& schema, const ArrowArray& array, int64_t
     case 'd': return DecimalText(At<Int128>(array, 1, i), std::atoi(schema.format + format.find(',') + 1));
     case 't':
       if (format == "tdD") return DateText(At<int32_t>(array, 1, i));
-      if (format == "tdm") return DateText(At<int64_t>(array, 1, i) / 86'400'000);
+      if (format == "tdm") {
+        // Milliseconds, which do not have to be whole days.
+        const auto value = At<int64_t>(array, 1, i);
+        return DateText(value / 86'400'000 - (value % 86'400'000 < 0));
+      }
       if (format == "tts" || format == "ttm") return TimeText(At<int32_t>(array, 1, i), format[2]);
       if (format == "ttu" || format == "ttn") return TimeText(At<int64_t>(array, 1, i), format[2]);
       if (format[1] == 's') return TimestampText(At<int64_t>(array, 1, i), format[2], format.size() > 4);

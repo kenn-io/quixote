@@ -249,10 +249,10 @@ a map<utf8, int64>    b binary  c binary  "two  spaces" int64
 {"k" = 1, "l" = NULL}  0x6162    0x        1
 
 query
-SELECT {'a  b': 1, 'c"d': 2} AS a, 'x'::LARGE_VARCHAR AS b, DATE '2024-02-29'::DATE64 AS c
+SELECT {'a  b': 1, 'c"d': 2} AS a, 'x'::LARGE_VARCHAR AS b, DATE '2024-02-29'::DATE64 AS c, (-1)::DATE64 AS d, DATE '1969-12-31'::DATE64 AS e
 ----
-a "struct<a  b: int64, c\"d: int64>"  b large_utf8  c date64
-{"a  b": 1, "c\"d": 2}                x             2024-02-29
+a "struct<a  b: int64, c\"d: int64>"  b large_utf8  c date64    d date64    e date64
+{"a  b": 1, "c\"d": 2}                x             2024-02-29  1969-12-31  1969-12-31
 )");
 }
 

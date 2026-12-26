@@ -153,7 +153,9 @@ class Quixote:
         self.session = quixote.Session(quixote.Runtime(cpu_threads=4))
 
     def query(self, sql):
-        return pa.table(self.session.sql(sql).collect())
+        table = pa.table(self.session.sql(sql).collect())
+        table.validate(full=True)  # The offsets, the counts of NULLs and the texts, which no row shows.
+        return table
 
     def execute(self, sql):
         """Python does not say how many rows changed."""
