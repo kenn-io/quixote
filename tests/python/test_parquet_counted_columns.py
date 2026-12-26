@@ -74,11 +74,11 @@ def test_the_same_column_in_other_places(session):
     assert [column[0].as_py() for column in pa.table(result).columns] == [sum(i > 990 for i in present), sum(i for i in present if i > 990)]
 
 
-def write_damaged(path, some_null):
+def write_damaged(path, some_null=False, statistics=("s",)):
     """Two row groups with texts, of which the second one has a byte that is not UTF-8."""
     texts = [None if some_null and i % 9 == 0 else f"number {i}" for i in range(2000)]
     pq.write_table(pa.table({"i": range(2000), "s": texts}), path, row_group_size=1000, compression="none", use_dictionary=False,
-                   write_statistics=["s"])
+                   write_statistics=list(statistics))
     data = bytearray(path.read_bytes())
     data[data.index(b"number 1501")] = 0xFF
     path.write_bytes(data)
@@ -100,3 +100,15 @@ def test_damage_in_a_counted_column(tmp_path):
             for reads in ("SELECT count(s), max(length(s)) FROM t", "SELECT s, count(s) FROM t GROUP BY s"):
                 with pytest.raises(ValueError, match="UTF-8"):
                     s.sql(reads).collect()
+
+
+def test_statistics_without_a_count_of_nulls(tmp_path):
+    """Then nobody knows whether there is a NULL, and the scan reads the column."""
+    path = tmp_path / "t.parquet"
+    write_damaged(path, statistics=["i"])
+    assert pq.ParquetFile(path).metadata.row_group(1).column(1).statistics is None
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
+        s.register("t", s.scan_parquet(path))
+        for query in ("SELECT count(s) FROM t", "SELECT sum(i), count(s) FROM t", "SELECT i % 2, count(s) FROM t GROUP BY 1"):
+            with pytest.raises(ValueError, match="UTF-8"):
+                s.sql(query).collect()

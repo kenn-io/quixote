@@ -794,6 +794,34 @@ void NestedColumnsAreReadOnce() {
   }
 }
 
+// Without a NULL in it, a column that is only counted costs no request. It lies between two that are read.
+void CountedColumnsAreNotRead() {
+  const auto file = std::make_shared<Recorded>(Pages(
+      "SELECT range AS a, 'text' || CAST(range * 7919 AS VARCHAR) AS s, range * 3 AS b,"
+      " CASE WHEN range <> 70000 THEN 'text' || CAST(range * 7919 AS VARCHAR) END AS n FROM range(90000)", 30'000, 4096));
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  const auto bytes_of = [&](const std::string& sql, const Strings& expected) {
+    file->Take();
+    CHECK(Rows(session.Sql(sql).Collect()) == expected);
+    uint64_t bytes = 0;
+    for (const auto& [begin, end] : file->Take()) bytes += end - begin;
+    return bytes;
+  };
+  for (const auto way : {Way::Groups, Way::Index, Way::Short, Way::Pages}) {
+    const Reads reads_by(way);
+    detail::parquet_scan::HostReadAhead().cheap = 100;  // Not even a small column comes along for free.
+    const auto sums = bytes_of("SELECT sum(a), sum(b) FROM t", {"4049955000|12149865000"});
+    CHECK(bytes_of("SELECT sum(a), count(s), sum(b) FROM t", {"4049955000|90000|12149865000"}) == sums);
+    // One of the three row groups has a NULL. There the scan reads the column, a third of its bytes.
+    const auto all = bytes_of("SELECT sum(a), max(length(n)), sum(b) FROM t", {"4049955000|13|12149865000"}) - sums;
+    const auto third = bytes_of("SELECT sum(a), count(n), sum(b) FROM t", {"4049955000|89999|12149865000"}) - sums;
+    CHECK(third > all / 4 && third < all / 2);
+    bytes_of("SELECT sum(b), count(s), count(n) FROM t WHERE a BETWEEN 69000 AND 70999", {"419997000|2000|1999"});
+    bytes_of("SELECT a % 2, count(s), count(n) FROM t WHERE a % 1000 < 2 GROUP BY 1 ORDER BY 1", {"0|90|89", "1|90|90"});
+  }
+}
+
 // The index of the filter column leaves no row. So nobody needs to know where the pages of the other columns are.
 void NoRowsNeedNoOtherIndex() {
   const auto file = std::make_shared<Recorded>(Pages("SELECT CAST(range AS DOUBLE) AS d, range AS y, range * 2 AS z FROM range(20000)", 20'000, 1));
@@ -973,6 +1001,7 @@ int main(int count, char** names) {
       {"footers", FootersComeTogether},
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
+      {"counted", CountedColumnsAreNotRead},
       {"no rows", NoRowsNeedNoOtherIndex},
       {"one row", OneRowNeedsNoLaterRequest},
       {"token", ATokenAgreesWithItsCallback},
