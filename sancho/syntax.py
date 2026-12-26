@@ -36,7 +36,7 @@ RESERVED = set("and or not if else otherwise is in like from after before throug
 
 TOKEN = re.compile(r'''(?P<space>[ ]+)|(?P<comment>--.*)
 |(?P<instant>\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d))|(?P<date>\d{4}-\d\d-\d\d)
-|(?P<clock>\d\d:\d\d(:\d\d(\.\d+)?)?)|(?P<float>\d[\d_]*(\.\d+)?e-?\d+)|(?P<decimal>\d[\d_]*\.\d+)|(?P<int>\d[\d_]*)
+|(?P<clock>\d\d:\d\d(:\d\d(\.\d+)?)?)|(?P<float>\d[\d_]*(\.\d+)?[eE][-+]?\d+)|(?P<decimal>\d[\d_]*\.\d+)|(?P<int>\d[\d_]*)
 |(?P<text>"([^"\\]|\\["\\n])*")|(?P<name>[A-Za-z_][A-Za-z_0-9]*)|(?P<symbol>==|!=|<=|>=|[-+*/^()\[\],.:=<>?])''', re.X)
 
 

@@ -24,7 +24,7 @@ SIMPLE = {t.name: t for t in (BOOL, INT, FLOAT, TEXT, INSTANT, DURATION, TIME, D
 OTHER_FUNCTIONS = {  # What functions of SQL and Python are called here
     **dict.fromkeys(("avg", "average"), "mean(x)"), **dict.fromkeys(("stddev", "stddev_samp", "stdev"), "std(x)"), "nunique": "count(distinct x)",
     **dict.fromkeys(("countif", "count_if"), "count(where x > 1)"), "percentile_cont": "quantile(x, 0.5)", "first_value": "first(x)", "last_value": "last(x)",
-    **dict.fromkeys(("lag", "shift"), "prior(x)"), "lead": "next(x)", **dict.fromkeys(("row_number", "cumcount"), "count(history of x)"),
+    **dict.fromkeys(("lag", "shift"), "prior(x)"), "lead": "next(x)", "row_number": "count(history of 1)", "cumcount": "count(history of 1) - 1",
     "cumsum": "sum(history of x)", "ewm_mean": "decayed_mean(history of x, span: 12)",
     **dict.fromkeys(("coalesce", "ifnull", "nvl"), "x otherwise 0"), **dict.fromkeys(("case", "iff"), "1 if x > 1 else 0"),
     **dict.fromkeys(("date_trunc", "time_bucket"), "floor(ts, 5 min)` or `floor(ts, 1 month, ZONE)"), "cast": "int(x)`, `float(x)`, `decimal(x, 9, 2)` or `text(x)",
@@ -637,8 +637,7 @@ class TableMaker:
     def no_missing_type(self, value: Expr, node: Node) -> None:
         if value.type.name == "missing":
             self.fail("this is always missing, so its type must be written", node, "for example `x : int? = missing`")
-        if value.type.name == "period":
-            self.fail("a period is no value of a column", node, "add it to a date")
+        self.no_period(value, node)
 
     def line_keep(self, line: Node, local: bool) -> None:
         table = self.table
@@ -729,6 +728,7 @@ class TableMaker:
     def line_sort(self, line: Node, local: bool) -> None:
         for node, down in line.keys:
             value = self.value(node, self.scope(self.place(False)))
+            self.no_period(value, node)
             self.table.sort.append((value, down))
             self.lines[id(value)] = line.line
 
@@ -874,6 +874,9 @@ class TableMaker:
         first = [*(table.key or []), *table.series, *(name for name, _ in table.order)]
         table.result = list(dict.fromkeys([*first, *(name for name, _ in table.keys), *(name for role, name, _, _ in table.roles if role != "inherited"),
                                            *(name for name, _ in table.equations)]))
+        if not table.result:
+            self.fail(f"{table.name} has no columns", self.node.header, "write a line for each column, such as " + (
+                "`n = count()`" if table.is_group else f"`x = {table.aliases[0]}.…`" if table.kind == "pair" else "`paid = price * size`, or `keep all` for those of " + table.sources[0].name))
         if table.having or table.first:
             table.exactly_one = False
         if table.first:
@@ -1125,7 +1128,7 @@ class TableMaker:
 
     def size(self, node: Node, *kinds: str):
         """The value of a number or a length that stands in the text, or behind the name of a constant."""
-        value = self.fold(self.value(node, Scope("constant", {}, frozenset())))
+        value = self.value(node, Scope("constant", {}, frozenset()))
         if any(isinstance(part, Parameter) for part in walk(value)):
             self.fail("the value of a program's parameter is known only when it runs, and this is needed to check it", node,
                       "write a constant, or make this a table or a function with a parameter")
@@ -1137,18 +1140,6 @@ class TableMaker:
         if value.type.name == "duration" and value.value < 0:
             self.fail("this length of time is less than nothing", node)
         return value.value
-
-    @staticmethod
-    def fold(value: Expr) -> Expr:
-        """The value of an expression of constants, such as 2 * 20."""
-        if isinstance(value, Literal) or any(not isinstance(part, (Literal, Call)) for part in walk(value)):
-            return value
-        from .data import RunError
-        from .reference import Current, Reference
-        try:
-            return Literal(Reference(Checked({}, {}, {}), {}).value(value, Current([]), {}), value.type)
-        except RunError:
-            return value
 
     def own_line(self, node: Node, scope: Scope) -> Own:
         """A window over the table that is being made, from a call or from `… of this`."""
@@ -1395,7 +1386,27 @@ class TableMaker:
         return value
 
     def value(self, node: Node, scope: Scope) -> Expr:
-        return getattr(self, "value_" + node.kind)(node, scope)
+        value = getattr(self, "value_" + node.kind)(node, scope)
+        for part in value.parts():
+            self.no_period(part, node)
+        return self.computed(value)
+
+    def no_period(self, value: Expr, node: Node) -> None:
+        if value.type.name == "period":
+            self.fail("a period is no value", node, "add it to a date")
+
+    @staticmethod
+    def computed(value: Expr) -> Expr:
+        """What is made of constants alone, such as 2 * 5 min, is a constant too. An error stays one for the rows that ask for it."""
+        if not isinstance(value, Call) or not value.args or not all(isinstance(arg, Literal) for arg in value.args):
+            return value
+        from .data import RunError
+        from .reference import Current, Reference
+        try:
+            result = Reference(Checked({}, {}, {}), {}).value(value, Current([]), {})
+        except RunError:
+            return value
+        return value if result is None else Literal(result, value.type.may_miss(False))
 
     def value_literal(self, node: Node, scope: Scope) -> Expr:
         kind, text = node.type, node.text.replace("_", "") if node.type in ("int", "decimal", "float") else node.text
@@ -1582,6 +1593,7 @@ class TableMaker:
         if line is not None:
             self.fail("this stands for many rows", node, "write `exists(…)`")
         value = self.value(node.value, scope)
+        self.no_period(value, node)
         missing = Call("is_missing", [value], BOOL)
         return missing if node.kind == "missing" else Call("not", [missing], BOOL)
 

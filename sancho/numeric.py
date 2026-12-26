@@ -15,7 +15,7 @@ from .core import FLOAT, Expr, Literal, Type
 INT64, FLOAT64, BOOLEAN = qe.Type.int64, qe.Type.float64, qe.Type.boolean
 WIDE = qe.Type.decimal128(19, 0)  # Holds every int.
 WHOLE = {"int", "duration", "instant"}  # What is an Int64 in the engine.
-NUMBER = {"to_int": r"^-?\d[\d_]*$", "to_decimal": r"^-?\d[\d_]*(\.\d+)?(e-?\d+)?$", "to_float": r"^-?\d[\d_]*(\.\d+)?(e-?\d+)?$"}
+NUMBER = {"to_int": r"^-?\d[\d_]*$", "to_decimal": r"^-?\d[\d_]*(\.\d+)?([eE][-+]?\d+)?$", "to_float": r"^-?\d[\d_]*(\.\d+)?([eE][-+]?\d+)?$"}
 
 
 def number_type(kind: Type) -> qe.Type:
@@ -232,7 +232,7 @@ def conversion(name: str, a: qe.Expr, have: Type, kind: Type) -> qe.Expr | None:
 
 
 def from_text(name: str, a: qe.Expr, kind: Type) -> qe.Expr:
-    plain, number = a.replace("_", ""), looks_like_a_number(a, name)
+    plain, number = a.replace("_", "").replace("E", "e").replace("e+", "e"), looks_like_a_number(a, name)
     value = plain.try_cast(number_type(kind))
     if name == "to_float":  # The engine has no float for a number beyond them all.
         value = qe.coalesce(value, qe.if_else(plain.starts_with("-"), -math.inf, math.inf))
@@ -242,7 +242,7 @@ def from_text(name: str, a: qe.Expr, kind: Type) -> qe.Expr:
         zeros = plain.regexp_like(rf"^-?\d+(\.\d{{0,{kind.scale}}}0*)?$")
         after, ending = plain.regexp_extract(r"\.(\d+)e", 1), plain.regexp_extract(r"([0.]*)e", 1).replace(".", "")
         places = after.length() - ending.length() - plain.regexp_extract(r"e(-?\d+)$", 1).try_cast(INT64)
-        number = number & qe.if_else(a.contains("e"), plain.regexp_like(r"^-?[0.]+e") | qe.coalesce(places <= kind.scale, False), zeros)
+        number = number & qe.if_else(plain.contains("e"), plain.regexp_like(r"^-?[0.]+e") | qe.coalesce(places <= kind.scale, False), zeros)
     return present(number, value, kind)
 
 

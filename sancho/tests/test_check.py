@@ -58,6 +58,9 @@ ACCEPTED = {
     "a value that was asked for": "table a: each row of E where y is present\n  z = prior(y) otherwise y\n  w : int = y",
 }
 REFUSED = {
+    "a period where a value stands": ("table a: each row of customer\n  x = 1 day is present", "a period is no value"),
+    "a period behind a condition": ("table a: each row of customer\n  x = 2026-01-31 + (1 day if v > 0 else 2 days)", "a period is no value"),
+    "a sort by a period": ("table a: each row of customer\n  sort by 1 day", "a period is no value"),
     "a default that reads a table": ("parameter n : int? = customer[1].v\ntable a: each row of customer\n  x = n", "a constant reads no table"),
     "a constant that reads a table": ("let n = customer[1].v\ntable a: each row of customer\n  x = n", "a constant reads no table"),
     "a constant that counts a table": ("let n = count(customer as c)\ntable a: each row of customer\n  x = n", "count needs rows"),

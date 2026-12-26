@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .core import Checked, TableInfo, Type
-from .zones import FIRST_DAY, LAST_DAY, day_of
+from .zones import DAY, FIRST_DAY, LAST_DAY, SECOND, UNITS, date_of, day_of
 
 
 class RunError(Exception):
@@ -172,6 +172,23 @@ def rows_of(table: TableInfo, data: pa.Table) -> list[dict]:
             raise RunError(f"{table.name}.{column.name} has missing values, and its type {column.type} allows none; write `{column.type}?`")
         columns[column.name] = array.to_pylist()
     return [dict(zip(columns, values)) for values in zip(*columns.values())]
+
+
+def literal_of(value, kind: Type) -> str:
+    """How a program writes a value: a length of time in one unit, and a time with no more digits than it needs."""
+    if kind.name == "duration":
+        unit, size = next((unit, size) for unit, size in UNITS if value % size == 0)
+        return f"{value // size} {unit}" if value else "0 s"
+    if kind.name in ("instant", "time_of_day"):
+        day, rest = divmod(value, DAY)
+        seconds, digits = divmod(rest, SECOND)
+        clock = f"{seconds // 3600:02}:{seconds // 60 % 60:02}"
+        if rest % (60 * SECOND):
+            clock += f":{seconds % 60:02}" + (f".{digits:09}".rstrip("0") if digits else "")
+        return clock if kind.name == "time_of_day" else f"{date_of(day)}T{clock}Z"
+    if kind.name == "decimal":
+        return f"{value:f}"
+    return str(date_of(value)) if kind.name == "date" else str(value).lower() if kind.name == "bool" else str(value)
 
 
 def table_of(table: TableInfo, rows: list[dict]) -> pa.Table:

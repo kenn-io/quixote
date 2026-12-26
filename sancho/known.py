@@ -9,10 +9,9 @@ from __future__ import annotations
 from .core import (INFINITY, OWN, Aggregate, Call, Column, Expr, IsThere, Literal, Members, Own, Pick, Picked, Rows,
                    Shift, TableInfo, Type)
 from .syntax import SanchoError
-from .zones import zone
+from .zones import UNITS, zone
 
 NEVER = -INFINITY
-UNITS = [("h", 3600 * 10**9), ("min", 60 * 10**9), ("s", 10**9), ("ms", 10**6), ("us", 10**3), ("ns", 1)]
 
 
 def show_duration(nanoseconds: float) -> str:

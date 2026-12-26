@@ -15,7 +15,7 @@ import pyarrow as pa
 
 from .core import (Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Line, Literal, Members, Own, Parameter, Pick, Picked,
                    Rows, Shift, TableInfo, Type, fingerprint, walk)
-from .data import RunError, given_values, rows_of, table_of
+from .data import RunError, given_values, literal_of, rows_of, table_of
 from .known import conjuncts
 from .zones import add_period, date_of, floor_date, zone
 
@@ -602,9 +602,9 @@ class Reference:
     @staticmethod
     def conversion(name: str, a, e: Call):
         if name == "to_text":
-            return str(a).lower() if isinstance(a, bool) else str(date_of(a)) if e.args[0].type.name == "date" else str(a)
+            return literal_of(a, e.args[0].type)
         if isinstance(a, str):
-            if not re.fullmatch(r"-?\d[\d_]*(\.\d+)?(e-?\d+)?", a, re.A):
+            if not re.fullmatch(r"-?\d[\d_]*(\.\d+)?([eE][-+]?\d+)?", a, re.A):
                 return None
             number = a.replace("_", "")
             if name == "to_int":

@@ -9,6 +9,8 @@ let NY = "America/New_York"
 input depts
   key id : int
   name : text
+input depts_
+  size : int
 input quotes
   series sym : text
   time ts : instant
@@ -47,6 +49,7 @@ GUESSES = [
     ("table t: each row of trades union quotes\n  keep sym", "`each row of trades or quotes`", "table t: each row of trades or quotes\n  keep sym"),
     ("table t: each group of trades by floor(ts, 5 min)\n  n = count()", "`by sym, start = floor(ts, 5 min)`",
      "table t: each group of trades by sym, start = floor(ts, 5 min)\n  n = count()"),
+    ("table t: each row of depts_ where size > 1", "`keep all` for those of depts_", "table t: each row of depts_ where size > 1\n  keep all"),
     # signs
     (ROW + "  x = sym == 'a'", "in double quotes", ROW + '  x = sym == "a"'),
     (ROW + "  x = size <> 1", "`!=`", ROW + "  x = size != 1"),
@@ -81,6 +84,7 @@ GUESSES = [
     (ROW + "  x = min(size, 5)", "`least(a, b)`", ROW + "  x = least(size, 5)"),
     (ROW + "  x = COALESCE(size, 0)", "`x otherwise 0`", ROW + "  x = prior(size) otherwise 0"),
     (ROW + "  x = date_trunc(ts)", "`floor(ts, 1 month, ZONE)`", ROW + "  x = floor(ts, 1 month, NY)"),
+    (ROW + "  x = row_number()", "`count(history of 1)`", ROW + "  x = count(history of 1)"),
     (GROUP + "  x = AVG(price)", "`mean(x)`", GROUP + "  x = mean(price)"),
     (GROUP + "  x = Sum(price)", "`sum`", GROUP + "  x = sum(price)"),
 ]

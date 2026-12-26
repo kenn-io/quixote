@@ -507,18 +507,62 @@ def test_a_limit_in_time_and_known_by(run):
     assert run(program, data, "x", "y", "z") == [[1, 2, 3], [0, 1, 2], [0, 1, 2]]
 
 
-REFUSED = {
-    "prior(o.size + size)": "a row of another table", "first(r where r.size > 1).size": "with a condition", "single(r).size": "with a condition", "text(ts)": "text", "replace(sym, sym, sym)": "replace",
-    "decayed_mean(history of size, half_life: 500 ns)": "microseconds", "decimal(price, 38, 30)": "decimal",
+REFUSED = {  # With what the message names, and what the interpreter gives for the rows of `trades`
+    "sum((t as o where prior(o.size + size) > 4).size)": ("a row of another table", [0, 9, 12, 0, 15]),
+    "first(r where r.size > 1).size": ("with a condition", [None, 2, 2, 4, 4]), "single(r where r.size == size).price": ("with a condition", [10.0, 30.0, 20.0, 5.0, 5.0]),
+    "text(ts)": ("text", [f"2026-01-05T12:00:0{n}Z" for n in range(1, 6)]), 'text(time_of_day(ts - 1500 ms, "UTC"))': ("text", ["11:59:59.5", "12:00:00.5", "12:00:01.5", "12:00:02.5", "12:00:03.5"]),
+    "text((ts - 2026-01-05T12:00:02Z) * 30)": ("text", ["-30 s", "0 s", "30 s", "1 min", "90 s"]),
+    'replace("CAB", sym, "-")': ("replace", ["C-B"] * 3 + ["CA-"] * 2), "decayed_mean(history of size, half_life: 500 ns)": ("microseconds", [1.0, 2.0, 3.0, 4.0, 5.0]),
+    "decimal(price, 38, 30)": ("decimal", [Decimal(n) for n in (10, 30, 20, 5, 5)]),
+    "mod(decimal(size, 38, 0), 0.00000000000000000000000000000000003)": ("mod", [Decimal(f"{n}e-35") for n in (1, 2, 0, 1, 2)]),
+    'instant(2026-01-31, time_of_day(ts, "UTC"), "UTC")': ("instant", [dt.datetime(2026, 1, 31, 12, 0, n, tzinfo=UTC) for n in range(1, 6)]),
 }
 
 
 @pytest.mark.parametrize("value", REFUSED)
 def test_what_quixote_refuses(value):
-    """The README names all of these. They have to come with a message, and never with other rows."""
-    value_ = f"sum((t as o where {value} > 1).size)" if "o." in value else value
-    with pytest.raises(Unsupported, match=REFUSED[value]):
-        sancho.run(SERIES + f"hindsight table a: each row of t\n  let r = last up to 3 rows of this\n  x = {value_}", {"t": trades()})
+    """The README names all of these. They have to come with a message, and the interpreter runs them."""
+    program, (reason, rows) = SERIES + f"hindsight table a: each row of t\n  let r = last up to 3 rows of this\n  x = {value}", REFUSED[value]
+    with pytest.raises(Unsupported, match=reason):
+        sancho.run(program, {"t": trades()})
+    assert sancho.run(program, {"t": trades()}, reference=True)["x"].to_pylist() == rows
+
+
+def test_the_first_row_of_a_month_back():
+    program = 'input t\n  time day : date in "UTC"\n  v : int\ntable a: each row of t\n  let r = last 1 month of this\n  x = first(r).v'
+    data = {"t": pa.table({"day": pa.array([dt.date(2026, 1, 5), dt.date(2026, 1, 31), dt.date(2026, 2, 5), dt.date(2026, 2, 28), dt.date(2026, 3, 1)]), "v": [1, 2, 3, 4, 5]})}
+    with pytest.raises(Unsupported, match="months"):
+        sancho.run(program, data)
+    assert sancho.run(program, data, reference=True)["x"].to_pylist() == [1, 1, 2, 2, 3]
+
+
+LITERALS = {
+    "2026-01-05T09:30:00.120Z": "2026-01-05T09:30:00.12Z", "2026-01-05T09:30+02:00": "2026-01-05T07:30Z", "1969-12-31T23:59:59.999999999Z": "1969-12-31T23:59:59.999999999Z", "09:30": "09:30", "00:00:07": "00:00:07",
+    "-90 min": "-90 min", "1500 ms": "1500 ms", "120 min": "2 h", "0 h": "0 s", "2026-01-05": "2026-01-05", "1e300": "1e+300", "0.5e0": "0.5", "0.00000001": "0.00000001", "12.50": "12.50", "true": "true", "-7": "-7",
+}
+
+
+@pytest.mark.parametrize("value", LITERALS)
+def test_a_value_as_text_is_a_literal_of_it(run, value):
+    data = pa.table({"id": ids(1)})
+    assert run(ONE + f"table a: each row of t\n  x = text({value})", data) == [LITERALS[value]]
+    assert run(ONE + f"table a: each row of t\n  x = {LITERALS[value]} == {value}", data) == [True]
+
+
+def test_what_is_made_of_constants_is_a_constant(run):
+    program = ("let WIDTH = 2 * 5 min\nlet CITY = \"New_York\"\nlet FAST = false\n" + SERIES + 'table a: each row of t\n  let q = last(t of sym from ts - 2 * 1 s before ts)\n  bar = floor(ts, WIDTH)\n'
+               '  day = date(ts, concat("America/", CITY))\n  most = quantile(history of price, 1 / 1)\n  near = decayed_mean(history of price, span: 3 if FAST else 1 + 0)\n  tenth = round(price / (3 * 1), 3 - 2)\n  last_size = q.size')
+    table = run(program, trades(), "bar", "day", "most", "near", "tenth", "last_size")
+    assert table == [[dt.datetime(2026, 1, 5, 12, tzinfo=UTC)] * 5, [dt.date(2026, 1, 5)] * 5, [10.0, 30.0, 30.0, 5.0, 5.0], [10.0, 30.0, 20.0, 5.0, 5.0], [3.3, 10.0, 6.7, 1.7, 1.7], [None, 1, 2, None, 4]]
+    # A parameter is known only when the program runs.
+    with pytest.raises(SanchoError, match="the length is a constant"):
+        run("parameter n : int = 2\n" + SERIES + "table a: each row of t\n  x = floor(ts, n * 1 min)", trades())
+
+
+def test_the_number_of_a_row_counts_rows_without_a_value(run):
+    data = pa.table({"id": ids(3), "v": pa.array([10, None, 20], pa.int64())})
+    program = "input t\n  order id : int\n  v : int?\ntable a: each row of t\n  x = count(history of 1)\n  y = count(history of v)"
+    assert run(program, data, "x", "y") == [[1, 2, 3], [1, 1, 2]]
 
 
 def test_groups_that_are_the_same_in_series_and_order(run):
@@ -578,6 +622,7 @@ def test_every_type_in_every_form(tmp_path, kind, arrow):
         if kind == "time_of_day" and isinstance(data, str):
             with pytest.raises(Unsupported, match="time of day in the input"):
                 sancho.run(program.replace("table a", "hindsight table a"), {"t": data})
+            assert sancho.run(program.replace("table a", "hindsight table a"), {"t": data}, reference=True).equals(want)
         else:
             assert sancho.run(program.replace("table a", "hindsight table a"), {"t": data}).equals(want)
 

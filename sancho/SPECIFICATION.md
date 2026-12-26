@@ -116,7 +116,7 @@ These numbers are computed from the data for the years 1970 to 2199. A function 
 
 ### 3.1 What a table is
 
-A **table** is a finite *sequence* of rows with the same columns. Its positions keep two rows apart that look the same, so projection never merges rows. Besides its columns the type of a table has:
+A **table** is a finite *sequence* of rows with the same columns, at least one. Its positions keep two rows apart that look the same, so projection never merges rows. Besides its columns the type of a table has:
 
 - the **key** K: a list of columns such that no two rows are the same in all of them; or *hidden*; or *empty*, for a table of at most one row. It is also known whether a table has *exactly* one (5.4);
 - the **series** S: a list of columns;
@@ -133,7 +133,7 @@ The key says who a row is. The series say which rows stand in one line, and the 
       [key | series | time | order] COLUMN : TYPE[?] [down]
       known TIME + DURATION
 
-A parameter is a constant that the caller sets. Its value has the stated type, and is missing only if that has a `?`. If the caller gives none, an error in the default counts, also if nobody asks for the value. Constants, defaults and time zones can only name constants and parameters above them. In an input, `key`, `series` and `order` can stand on several lines, `time` on one. Key and time columns have no `?`. A `time` is an `instant` or a `date in Z`. The sequence of an input is the order of the source. For a set of files that is the files in the order given, and in each file its rows in order, however many threads read them. If the input has series or order it is sorted by S, then O. Two rows with the same key are an error.
+A parameter is a constant that the caller sets. Its value has the stated type, and is missing only if that has a `?`. If the caller gives none, an error in the default counts, also if nobody asks for the value. Constants, defaults and time zones can only name constants and parameters above them. An operation or function whose operands are all literals or constants, such as `2 * 5 min`, is computed when the program is checked and counts as a literal itself, unless it is ⊥ or an error. In an input, `key`, `series` and `order` can stand on several lines, `time` on one. Key and time columns have no `?`. A `time` is an `instant` or a `date in Z`. The sequence of an input is the order of the source. For a set of files that is the files in the order given, and in each file its rows in order, however many threads read them. If the input has series or order it is sorted by S, then O. Two rows with the same key are an error.
 
 `known at + 2 h` declares δ = 2 h, a constant ≥ 0: a row arrives at most two hours after its time. Without the line δ = 0. If arrival is a column of its own, make that column the time.
 
@@ -535,7 +535,7 @@ A program is read line by line. A line in the first column opens a declaration. 
     name    = letter { letter | digit | "_" } ;                  letters are a to z, A to Z and _
     int     = digit { digit | "_" } ;
     decimal = int "." digit { digit } ;                          0.05 is a decimal(2, 2), 12.50 a decimal(4, 2)
-    float   = ( int | decimal ) "e" [ "-" ] digit { digit } ;
+    float   = ( int | decimal ) ( "e" | "E" ) [ "+" | "-" ] digit { digit } ;
     text    = '"' { any character but " and \ | '\"' | '\\' | '\n' } '"' ;
     date    = 4 digits "-" 2 digits "-" 2 digits ;
     clock   = 2 digits ":" 2 digits [ ":" 2 digits [ "." digit { digit } ] ] ;         a time of day
@@ -778,7 +778,7 @@ All are strict (2.3) but `least`, `greatest`. "Round" means to the nearest, halv
 | `floor(x)`, `ceil(x)`, `round(x)`, `round(x, n)` | int, an error if it does not fit; with n digits after the point, n a constant ≥ 0, the type of x |
 | `sqrt`, `exp`, `ln`, `log10`, `x ^ y` | float, within one unit in the last place |
 | `least(a, …)`, `greatest(a, …)` | their common type (5.4) |
-| `float(x)`, `int(x)`, `decimal(x, p, s)`, `text(x)` | a conversion of a number. `int` of a number that is not whole is an error, and so is `decimal` if it would lose digits of an int or decimal. A float is rounded to s digits. `text` writes a value as its literal, a float with the fewest digits that give it back. From a text: the number if the whole text is a literal of one, with an optional minus, else ⊥ |
+| `float(x)`, `int(x)`, `decimal(x, p, s)`, `text(x)` | a conversion of a number. `int` of a number that is not whole is an error, and so is `decimal` if it would lose digits of an int or decimal. A float is rounded to s digits. `text` writes a value of any type but `period` as its literal: a float with the fewest digits that give it back, a duration in the largest unit that gives a whole number, an instant in UTC, and a time without the seconds or the end of a fraction that are 0. NaN and ±∞, which have no literal, are `nan`, `inf` and `-inf`. From a text: the number if the whole text is a literal of one, with an optional minus, else ⊥ |
 | `length(x)`, `lower`, `upper`, `trim` | the number of code points; Unicode default case mapping; without white space at both ends |
 | `left(x, n)`, `right(x, n)`, `substring(x, from, n)`, `replace(x, a, b)`, `concat(a, …)` | text. Places count code points from 1. Places outside of x are left out, and with n ≤ 0 the result is empty |
 | `starts_with(x, a)`, `ends_with`, `contains`, `x like p` | bool. In p, `%` stands for any text, also with new lines, and `_` for one code point, and the whole of x must match. There is no escape: use `contains` |

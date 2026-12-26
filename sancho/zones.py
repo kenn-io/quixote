@@ -13,6 +13,7 @@ import functools
 import zoneinfo
 
 SECOND = 10**9
+UNITS = [("h", 3600 * SECOND), ("min", 60 * SECOND), ("s", SECOND), ("ms", 10**6), ("us", 10**3), ("ns", 1)]
 DAY = 86_400 * SECOND
 EPOCH = datetime.date(1970, 1, 1).toordinal()
 LAST_DATE = datetime.date.max.toordinal()
