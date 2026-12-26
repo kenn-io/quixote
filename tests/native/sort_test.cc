@@ -2619,6 +2619,65 @@ void ParallelTopKWideRowBudgetTests() {
     std::filesystem::remove_all(spill_dir);
   }
 
+  // 2d. Another part of the query, such as a grouping below, holds half of the memory until the end. A top-k of ten small
+  //     rows cannot free any of that. So it must not go to disk for it, although the query uses more than a third.
+  {
+    const auto spill_dir = MakeTestDirectory("quixote-parallel-topk-neighbor");
+    for (bool collect : {true, false}) {
+      constexpr size_t kBatches = 40;
+      constexpr size_t kLimit = 10;
+      auto runtime = MakeTestRuntime({4, 1, 128 << 20, spill_dir});
+      Session session(runtime, 64 << 20);
+      auto channel = std::make_shared<OutputState>();
+      channel->ordered_output = true;
+      channel->internal_sink = true;
+      channel->max_buffered = kBatches + 1;
+      auto output = std::make_shared<OutputState>();
+      auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(str_schema), {{"k", true, false}}));
+      plan->row_limit = kLimit;
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(str_schema, channel), plan, output, collect, 4);
+      std::optional<Buffer> neighbor;
+      std::vector<int64_t> keys;
+      auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+        if (index == 0 && !neighbor) {
+          neighbor = MutableBuffer::Allocate(state.budget(), 32 << 20).Freeze();
+          std::lock_guard lock(channel->mutex);
+          for (size_t b = 0; b < kBatches; ++b)
+            channel->PushBatch(make_charged_string_batch(state.budget(), {int64_t(b), int64_t(100 + b)}, 16), b * 2);
+          channel->finished = true;
+          channel->Notify();
+          state.Wake();
+        }
+        const auto result = invoke(state, index);
+        std::lock_guard lock(output->mutex);
+        if (output->batch) {
+          const auto& column = Columns(*output->batch)[0];
+          keys.resize(output->batch->num_rows());
+          std::memcpy(keys.data(), column.values.data() + column.offset * sizeof(int64_t), keys.size() * sizeof(int64_t));
+          output->batch.reset();
+          state.Wake();
+          return InvokeResult::Ready;
+        }
+        if (!output->table && !output->finished) return result;
+        state.Wake();
+        return InvokeResult::Finished;
+      }, std::nullopt, {}, 4);
+      query->Wait();
+      neighbor.reset();
+      std::vector<int64_t> expected;
+      for (size_t i = 0; i < kLimit; ++i) expected.push_back(int64_t(100 + kBatches - 1 - i));
+      if (collect) {
+        CHECK(output->table.has_value());
+        check_string_results(*output->table, expected, 16);
+        output->table.reset();
+      } else {
+        CHECK(keys == expected);
+      }
+      CHECK(runtime->stats().total_spilled_bytes == 0);
+    }
+    std::filesystem::remove_all(spill_dir);
+  }
+
   // 3. Wide fixed-width schema (64 Int64 columns, ~576 B/row) with K = 1000
   //    (~576 KiB final result) under a 4 MiB budget with 8 contexts: MakeSortPipeline
   //    must account for actual schema row width instead of a fixed 128 B/row guess.
