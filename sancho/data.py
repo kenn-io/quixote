@@ -66,7 +66,12 @@ def check_schema(table: TableInfo, schema: pa.Schema) -> None:
 def to_inside(array: pa.ChunkedArray, kind: Type) -> pa.ChunkedArray:
     if pa.types.is_dictionary(array.type):
         array = pc.cast(array, array.type.value_type)
-    array = array.cast(arrow_type(kind))
+    if kind.name == "decimal" and pa.types.is_integer(array.type):
+        array = array.cast(pa.decimal128(38, 0))  # Arrow asks for room for every int, and not only for those that are there.
+    try:
+        array = array.cast(arrow_type(kind))
+    except pa.ArrowInvalid as error:
+        raise RunError(f"the data have a value that does not fit {kind}: {error}") from None
     return array.cast(pa.int64()) if kind.name in ("instant", "duration", "time_of_day") else array
 
 

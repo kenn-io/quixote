@@ -422,8 +422,11 @@ def settle(known: Known, table: TableInfo, stated: int | None, lines: dict, time
             after = f" ({show_duration(known.delay)} after {time})" if known.delay else f" (at {time})"
             fail(f"{name} is not known yet when its row is{after}: " + known.reason(expr, "time", known.delay), lines.get(id(expr), table.line),
                  f"cut the rows at the time of this row, or write `hindsight {name} = …` if that is meant")
-        if not late and name in known.marked and name not in table.keep_all:
-            fail(f"{name} is known with its row and needs no `hindsight`", lines.get(id(expr), table.line), "remove the mark")
+        if not late and name in known.marked:
+            if name not in table.keep_all:
+                fail(f"{name} is known with its row and needs no `hindsight`", lines.get(id(expr), table.line), "remove the mark")
+            known.marked.discard(name)  # `hindsight keep all` is only for the columns that need it.
+            table.columns[name].marked = False
     for expr in table.having:
         if known.until(expr, "time") > known.delay:
             fail("`having` looks ahead: " + known.reason(expr, "time", known.delay), lines.get(id(expr), table.line), whole[3:].capitalize())

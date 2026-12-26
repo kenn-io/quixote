@@ -15,7 +15,7 @@ from decimal import Decimal
 from . import functions
 from .core import (BOOL, DATE, DURATION, FLOAT, INSTANT, INT, MISSING, OWN, PERIOD, TEXT, TIME, Aggregate, AtRow, Call, Checked,
                    Column, ColumnInfo, Definition, Expr, Grid, IsThere, Line, Literal, Members, Own, Parameter, Pick, Picked, Row, Rows,
-                   Shift, TableInfo, Type, walk)
+                   Shift, TableInfo, Type, rewrite, walk)
 from .known import Known, settle
 from .syntax import Input, Node, SanchoError, Table, parse
 from .zones import day_of, exists
@@ -664,7 +664,7 @@ class TableMaker:
         if line.hindsight:
             self.fail(f"a {line.role} cannot be marked `hindsight`", line, "write `hindsight table` if the rows depend on later data")
         place = "group" if self.table.is_group else "source"
-        value = self.value(line.value or Node("name", line, name=line.name), self.scope(place))
+        value = rewrite(self.value(line.value or Node("name", line, name=line.name), self.scope(place)), self.column_above)
         if line.type is not None:
             value = functions.convert(value, self.checker.type(line.type), line)
         self.no_missing_type(value, line)
@@ -985,12 +985,13 @@ class TableMaker:
             return name.expr if kind == name.expr.type else self.present(name.expr)
         if scope.place in ("source", "split") and not (self.table.kind == "grid" and name.name == self.table.grid.name):
             return name.expr if kind == name.expr.type else self.present(name.expr)
-        if scope.place == "group" and self.making_roles(name):
-            return name.expr
         return Column(OWN, name.name, kind)
 
-    def making_roles(self, name: Name) -> bool:
-        return False
+    def column_above(self, e: Expr) -> Expr | None:
+        """What a column is made of. A role cannot read the column itself, as all roles are computed before all columns."""
+        if isinstance(e, Column) and e.row is OWN and e.name in self.known.equations and e.name not in self.known.roles:
+            return rewrite(self.known.equations[e.name], self.column_above)
+        return None
 
     @staticmethod
     def present(expr: Expr) -> Expr:

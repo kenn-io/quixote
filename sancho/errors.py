@@ -7,11 +7,12 @@ for all its values together. So windows, joins and groups need no rules of their
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 
-from .core import BOOL, INT, Aggregate, AtRow, Call, Expr, IsThere, Line, Literal, Own, Pick, Picked, Row, Rows, Shift, Type, walk
+from .core import BOOL, INT, Aggregate, AtRow, Call, Column, Expr, IsThere, Line, Literal, Own, Pick, Picked, Row, Rows, Shift, Type, walk
 from .known import conjuncts
+from .zones import FIRST, LAST
 
 # The functions that have no result for some values, although all of them are present.
 RISKY = {"add", "subtract", "multiply", "negate", "abs", "to_int", "to_decimal", "convert", "floor", "ceil", "round", "round_to", "add_period", "date_in", "time_of_day",
@@ -26,13 +27,27 @@ def can_fail(e: Expr) -> bool:
         return e.name in RISKY and e.type.name != "float" and not never
     if isinstance(e, (Pick, IsThere)):
         return e.picked.way == "single"
-    return isinstance(e, Aggregate) and e.function == "sum" and e.type.name != "float"
+    if isinstance(e, Rows):  # `known by` asks for the end of a date, and only some years have one.
+        return any(op == "known" for op, _ in e.cut) and e.table.clock.name == "date"
+    return isinstance(e, Aggregate) and (e.function == "sum" and e.type.name != "float" or e.function == "decayed_mean" and e.options["by_time"])
+
+
+FAILURE = {"sum": "overflows", "decayed_mean": "undated"}  # The aggregates that say whether these are an error.
+
+
+def steps(e: Expr) -> Iterator[Expr | Rows]:
+    """All steps of the evaluation: the expressions inside, and the lines of rows that they look at."""
+    for part in walk(e):
+        yield part
+        line = part.line if isinstance(part, Aggregate) else part.picked.line if isinstance(part, (Pick, IsThere)) else None
+        if isinstance(line, Rows):
+            yield line
 
 
 def error(e: Expr, doubtful: Callable[[Expr], bool]) -> Expr | None:
     """The condition that the evaluation of an expression is an error, or None if it cannot be one. It is never missing.
     `doubtful` says of a step that can fail by its form whether it can with the data at hand."""
-    if not any(can_fail(part) and doubtful(part) for part in walk(e)):
+    if not any(can_fail(part) and doubtful(part) for part in steps(e)):
         return None
     inside = lambda part: error(part, doubtful)
     if isinstance(e, Call):
@@ -42,14 +57,14 @@ def error(e: Expr, doubtful: Callable[[Expr], bool]) -> Expr | None:
     if isinstance(e, AtRow):
         return AtRow(e.row, inside(e.value), BOOL)
     if isinstance(e, (Pick, IsThere)):
-        found, value = of_picked(e.picked, inside), inside(e.value) if isinstance(e, Pick) else None
+        found, value = of_picked(e.picked, inside, doubtful), inside(e.value) if isinstance(e, Pick) else None
         return either(found, sure(Pick(e.picked, value, BOOL.may_miss()), False) if value is not None else None)
     if not isinstance(e, Aggregate):
         return None
     # For each step first the condition, and the arguments only if it is true.
-    steps = [*failing(e.condition, inside), both(e.condition, either(*map(inside, e.args)))]
-    too_large = Aggregate("overflows", e.line, e.args, BOOL.may_miss(), e.condition, e.walks, e.distinct) if can_fail(e) and doubtful(e) else None
-    return either(of_line(e.line, inside), *(some(e.line, step, e.walks) for step in steps if step is not None), sure(too_large, False) if too_large is not None else None)
+    parts = [*failing(e.condition, inside), both(e.condition, either(*map(inside, e.args)))]
+    whole = Aggregate(FAILURE[e.function], e.line, e.args, BOOL.may_miss(), e.condition, e.walks, e.distinct) if can_fail(e) and doubtful(e) else None
+    return either(of_line(e.line, inside, doubtful), *(some(e.line, part, e.walks) for part in parts if part is not None), sure(whole, False) if whole is not None else None)
 
 
 def of_condition(condition: Expr, doubtful: Callable[[Expr], bool]) -> Expr | None:
@@ -89,11 +104,11 @@ def of_call(e: Call, inside, itself: bool) -> Expr | None:
     return either(*map(inside, e.args), Call("fails", [e], BOOL) if itself else None)
 
 
-def of_picked(picked: Picked, inside) -> Expr | None:
+def of_picked(picked: Picked, inside, doubtful) -> Expr | None:
     line = all_there(picked.line)
     rows, rest = among(line, picked.condition)
     copies = Call(">", [counted(rows, rest), Literal(1, INT)], BOOL) if picked.way == "single" else None
-    return either(of_line(picked.line, inside), *(some(*among(line, wrong)) for wrong in failing(picked.condition, inside)), copies)
+    return either(of_line(picked.line, inside, doubtful), *(some(*among(line, wrong)) for wrong in failing(picked.condition, inside)), copies)
 
 
 def all_there(line: Line) -> Line:
@@ -103,7 +118,7 @@ def all_there(line: Line) -> Line:
     return replace(line, last=(line.last[0], False)) if isinstance(line, Rows) and line.last is not None else line
 
 
-def of_line(line: Line, inside) -> Expr | None:
+def of_line(line: Line, inside, doubtful) -> Expr | None:
     """An error in what says which rows a line has."""
     if isinstance(line, Own):  # The names after `within` are asked of every row.
         wrong = either(*map(inside, line.within))
@@ -111,11 +126,20 @@ def of_line(line: Line, inside) -> Expr | None:
     if not isinstance(line, Rows):
         return None
     parts, before = [inside(value) for _, value in line.keys], None
-    for _, limit in line.cut:  # A limit that is missing gives no rows, and then nobody asks for the next one.
+    for i, (op, limit) in enumerate(line.cut):  # A limit that is missing gives no rows, and then nobody asks for the next one.
         parts.append(both(before, inside(limit)))
         before = both(before, Call("not", [Call("is_missing", [limit], BOOL)], BOOL))
+        if op == "known" and can_fail(line) and doubtful(line):
+            time = Column(line.row, line.table.time, line.table.clock)
+            parts.append(both(before, some(replace(line, cut=line.cut[:i], condition=undated(time), last=None), None)))
     every = replace(line, condition=None, last=None)
     return either(*parts, *(some(*among(every, wrong)) for wrong in failing(line.condition, inside)))
+
+
+def undated(day: Expr) -> Expr:
+    """Whether a date is outside of the years for which time zones are defined."""
+    first, last = (Literal(second // 86_400, day.type.base) for second in (FIRST, LAST - 1))
+    return Call("or", [Call("<", [day, first], BOOL), Call(">", [day, last], BOOL)], BOOL)
 
 
 def among(line: Line, condition: Expr | None) -> tuple[Line, Expr | None]:
@@ -148,8 +172,10 @@ def sure(e: Expr, answer: bool) -> Expr:
     return Call("otherwise", [e, YES if answer else NO], BOOL)
 
 
-def describe(step: Expr) -> str:
+def describe(step: Expr | Rows) -> str:
     """What is wrong if this step is an error."""
+    if isinstance(step, Rows) or isinstance(step, Aggregate) and step.function == "decayed_mean":
+        return "time zones are defined for the years 1970 to 2199"
     if isinstance(step, (Pick, IsThere)):
         return f"`single` found two rows of {step.picked.line.table.name}"
     if isinstance(step, Aggregate):

@@ -8,6 +8,7 @@ members of a group. Aggregates and picks walk rows of a line and bind each to a 
 from __future__ import annotations
 
 import itertools
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 INFINITY = float("inf")
@@ -334,6 +335,31 @@ def walk(expr: Expr):
     yield expr
     for part in expr.parts():
         yield from walk(part)
+
+
+def rewrite(expr: Expr, change: Callable[[Expr], Expr | None]) -> Expr:
+    """The expression with other parts wherever `change` gives one."""
+    def put(e):
+        if e is None or (new := change(e)) is not None:
+            return new if e is not None else None
+        if isinstance(e, Call):
+            return replace(e, args=[put(arg) for arg in e.args])
+        if isinstance(e, (Shift, AtRow)):
+            return replace(e, value=put(e.value))
+        if isinstance(e, Aggregate):
+            return replace(e, line=put_line(e.line), args=[put(arg) for arg in e.args], condition=put(e.condition))
+        if isinstance(e, (Pick, IsThere)):
+            picked = replace(e.picked, line=put_line(e.picked.line), condition=put(e.picked.condition))
+            return replace(e, picked=picked, value=put(e.value)) if isinstance(e, Pick) else replace(e, picked=picked)
+        return e
+
+    def put_line(line: Line) -> Line:
+        if isinstance(line, Own):
+            return replace(line, within=[put(e) for e in line.within])
+        if isinstance(line, Rows):
+            return replace(line, keys=[(name, put(e)) for name, e in line.keys], cut=[(op, put(e)) for op, e in line.cut], condition=put(line.condition))
+        return line
+    return put(expr)
 
 
 def fingerprint(expr: Expr | Picked | Line, bound: dict[int, int] | None = None) -> str:

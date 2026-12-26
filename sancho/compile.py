@@ -12,26 +12,29 @@ from __future__ import annotations
 import functools
 import itertools
 import math
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import quixote as qe
 
 from . import errors
 from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Literal, Members, Own, Parameter, Pick, Picked,
-                   Rows, Shift, TableInfo, Type, fingerprint, walk)
+                   Rows, Shift, TableInfo, Type, fingerprint, rewrite, walk)
 from .data import RunError, check_dates, check_schema, to_inside, to_outside
 from .known import conjuncts
 from .numeric import INT64, WIDE, as_float, compare, join_keys, looks_like_a_number, summed
 from .reference import Reference
-from .scalar import (DATE32, FIRST_DAY, LAST_DAY, Unsupported, all_of, day_plus, either, engine_type, floor_mod, if_present, insist, literal,
+from .scalar import (DATE32, FIRST_DAY, LAST_DAY, Unsupported, all_of, day_plus, either, engine_type, floor_mod, if_present, literal,
                      reach_of, scalar, surely)
 from .zones import FIRST, LAST, date_of, zone
 
 REACHED = {"instant", "date", "int", "duration", "decimal"}  # The types with a range that the compiler looks for.
 WIDE_TYPE = Type("decimal", 19, 0)
+NANOSECONDS = {"s": 10**9, "ms": 10**6, "us": 1000, "ns": 1}
 IN_ORDER = {"first", "last", "arg_min", "arg_max", "decayed_mean", "place"}  # Their result depends on the order of the rows.
 _numbers = itertools.count()
 
@@ -135,7 +138,7 @@ class Compiler:
                 continue  # Something else fails before it.
         if "already been executed" in str(error):
             return "the query for an input can run only once; give the table itself, or register it in the session"
-        return "a date is outside of the years 1970 to 2199, for which time zones are defined" if "integer division" in str(error) else None
+        return None
 
     def table(self, table: TableInfo) -> Compiled:
         if table not in self.done:
@@ -172,6 +175,7 @@ class Compiler:
             # It belongs to a session of its own, and may run only once.
             there = {f.name for f in source.schema.fields}
             source = (source.select(*table.columns) if there >= set(table.columns) else source.limit(0)).to_arrow()
+        units: dict[str, pa.DataType] = {}
         if isinstance(source, pa.Table):
             check_schema(table, source.schema)
             for column in table.columns.values():
@@ -186,7 +190,8 @@ class Compiler:
             given = query = self.session.sql(f'FROM "{name}"')
         else:
             query = source if isinstance(source, qe.Query) else self.session.scan_parquet(source)
-            given, query = query, self.converted(table, query)
+            units = self.units(table, source)
+            given, query = query, self.converted(table, query, units)
             for column in table.columns.values():
                 if column.type.name == "date":
                     day, first, last = qe.col(column.name), date_of(FIRST_DAY), date_of(LAST_DAY)
@@ -207,7 +212,10 @@ class Compiler:
             limits = given.select(qe.col(name).min().alias("low"), qe.col(name).max().alias("high")).collect().to_arrow()
             ends = limits if isinstance(source, pa.Table) else pa.table({end: to_inside(limits[end], kind) for end in ("low", "high")})
             low, high = (ends[end].cast(pa.int32()) if kind.name == "date" else ends[end] for end in ("low", "high"))
-            return (math.floor(low[0].as_py()), math.ceil(high[0].as_py())) if low[0].is_valid else (0, 0)
+            if not low[0].is_valid:
+                return 0, 0
+            size = NANOSECONDS[units[name].unit] if name in units else 1
+            return math.floor(low[0].as_py()) * size, math.ceil(high[0].as_py()) * size
 
         rows = functools.cache(lambda: given.select(qe.count_rows().alias("rows")).collect().to_arrow()["rows"][0].as_py())
         return Compiled(query, [*((name, False) for name in table.series), *table.order], reach=reach, rows=rows)
@@ -219,8 +227,21 @@ class Compiler:
         return f"{table.name}.{name} has missing values, and its type {kind} allows none; write `{kind}?`"
 
     @staticmethod
-    def converted(table: TableInfo, query: qe.Query) -> qe.Query:
-        check_schema(table, query.limit(0).collect().to_arrow().schema)
+    def units(table: TableInfo, source) -> dict[str, pa.DataType]:
+        """The types of the durations in Parquet files. The engine reads them as ints, and only the files know what they count."""
+        found: dict[str, pa.DataType] = {}
+        wanted = {column.name for column in table.columns.values() if column.type.name == "duration"}
+        for file in ([source] if isinstance(source, (str, os.PathLike)) else source) if wanted and not isinstance(source, qe.Query) else ():
+            for field in pq.read_schema(file):
+                if field.name in wanted and pa.types.is_duration(field.type) and found.setdefault(field.name, field.type) != field.type:
+                    raise RunError(f"the files for {table.name} have {field.name} as {found[field.name]} and as {field.type}")
+        return found
+
+    @staticmethod
+    def converted(table: TableInfo, query: qe.Query, units: dict[str, pa.DataType]) -> qe.Query:
+        schema = query.limit(0).collect().to_arrow().schema
+        schema = pa.schema([field.with_type(units.get(field.name, field.type)) for field in schema])
+        check_schema(table, schema)
         have = {f.name: f.type for f in query.schema.fields}
         columns = []
         for column in table.columns.values():
@@ -229,6 +250,9 @@ class Compiler:
                 value = value.cast(qe.Type.timestamp("ns", have[column.name].tz)).cast(INT64)
             elif kind.name == "time_of_day":
                 raise Unsupported(f"a time of day in the input {table.name}")
+            elif kind.name == "duration":
+                size = NANOSECONDS[units[column.name].unit]
+                value = value if size == 1 else (value.cast(WIDE) * literal(size, WIDE_TYPE)).cast(INT64)
             elif have[column.name] != engine_type(kind):
                 value = value.cast(engine_type(kind))
             columns.append(value.alias(column.name))
@@ -327,6 +351,12 @@ class Ranges:
             except LookupError:
                 self.sizes[key] = None
         return self.sizes[key]
+
+    def dated(self, line) -> bool:
+        """Whether all rows of a line have a time for which time zones are defined."""
+        table = line.table if isinstance(line, Rows) else self.table.sources[0] if isinstance(line, Members) else None
+        clock, found = (table.clock, self.compiler.table(table).reach(table.time)) if table is not None else (self.table.own_clock, self.own(self.table.own_time))
+        return clock.name != "date" or found is not None and FIRST // 86_400 <= found[0] and found[1] < LAST // 86_400
 
     def rows(self, e: Aggregate) -> int | None:
         """How many rows the line of an aggregate can have at most."""
@@ -468,6 +498,8 @@ class Frame:
 
     def doubtful(self, step: Expr) -> bool:
         """Whether a step that can fail can do so with these data."""
+        if isinstance(step, Rows) or isinstance(step, Aggregate) and step.function == "decayed_mean":
+            return not self.ranges.dated(step if isinstance(step, Rows) else step.line)
         return not surely(step, self.reach_of) if isinstance(step, (Call, Aggregate)) else True
 
     def error(self, e: Expr, condition: bool = False) -> Expr | None:
@@ -486,7 +518,7 @@ class Frame:
             """What was wrong, if it was one of these."""
             for what, e, wrong in found:
                 if before.query.filter(before.get(wrong)).limit(1).collect().num_rows:
-                    return f"{what}: {' or '.join(dict.fromkeys(errors.describe(step) for step in walk(e) if errors.can_fail(step) and self.doubtful(step)))}"
+                    return f"{what}: {' or '.join(dict.fromkeys(errors.describe(step) for step in errors.steps(e) if errors.can_fail(step) and self.doubtful(step)))}"
             return None
         self.compiler.reasons.append(reason)
 
@@ -580,6 +612,10 @@ class Frame:
             kind = Type("decimal", 38, kinds[0].scale) if kinds[0].name == "decimal" else kinds[0].base
             parts, total, too_large = summed(first, kind, surely(Aggregate("sum", e.line, e.args, kind), current.reach_of))
             return Piece(parts, total if name == "sum" else too_large)
+        if name == "undated":
+            day = qe.col(current.times or current.order[0][0])
+            outside = (day < date_of(FIRST // 86_400)) | (day > date_of((LAST - 1) // 86_400))
+            return Piece([qe.if_else(outside & first.is_not_null(), 1, qe.lit_null(INT64)).count()], lambda c: qe.coalesce(c[0], 0) > 0)
         if name in ("mean", "std"):
             values = [as_float(arg, kind) for arg, kind in zip(args, kinds)]
             if e.options.get("weighted"):  # The product is missing if one of the two is, so only the weight must know.
@@ -1428,7 +1464,7 @@ class Frame:
         exprs = []
         for i, e in enumerate(nodes):
             value = qe.col(columns[f"agg {i}"])
-            nothing = {"count": 0, "sum": 0, "any": False, "every": True, "overflows": False}.get(e.function) if not full else None
+            nothing = {"count": 0, "sum": 0, "any": False, "every": True, "overflows": False, "undated": False}.get(e.function) if not full else None
             if nothing is not None:
                 value = qe.coalesce(value, literal(float(nothing) if e.type.name == "float" else nothing, e.type.base))
             exprs.append(value)
@@ -1552,11 +1588,8 @@ Frame.where = lambda self, e: e.name if isinstance(e, Held) else _where(self, e)
 
 
 def end_of_day(x: qe.Expr, clock: Type, reach: tuple[int, int] | None) -> qe.Expr:
-    """The end of the date of a row. That its zone has none is an error for every row."""
-    low, high = reach or (FIRST_DAY, LAST_DAY)
-    end = day_plus(x, zone(clock.zone).end, (low, high))
-    first, last = FIRST // 86_400, LAST // 86_400 - 1
-    return end if first <= low and high <= last else insist(end, (x >= date_of(first)) & (x <= date_of(last)), INT64)
+    """The end of a date, missing outside of the years that time zones have."""
+    return day_plus(x, zone(clock.zone).end, reach or (FIRST_DAY, LAST_DAY))
 
 
 def floor_to(x: qe.Expr, size: int) -> qe.Expr:
@@ -1570,31 +1603,9 @@ def walk_all(exprs: Iterable[Expr]) -> Iterable[Expr]:
 
 def rebind(e: Aggregate, line: Rows) -> Aggregate:
     """The same aggregate over the same rows under the number of another one."""
-    old, new = e.line.row, line.row
-
-    def put(x: Expr) -> Expr:
-        if isinstance(x, Column):
-            return Column(new, x.name, x.type) if x.row is old else x
-        if isinstance(x, Call):
-            return Call(x.name, [put(arg) for arg in x.args], x.type, x.detail)
-        if isinstance(x, (Shift, AtRow)):
-            return replace(x, value=put(x.value))
-        if isinstance(x, Aggregate):
-            return replace(x, line=put_line(x.line), args=[put(arg) for arg in x.args], condition=put(x.condition) if x.condition is not None else None)
-        if isinstance(x, (Pick, IsThere)):
-            picked = replace(x.picked, line=put_line(x.picked.line), condition=put(x.picked.condition) if x.picked.condition is not None else None)
-            return replace(x, picked=picked, value=put(x.value)) if isinstance(x, Pick) else replace(x, picked=picked)
-        return x
-
-    def put_line(inner):
-        if isinstance(inner, Own):
-            return replace(inner, within=[put(part) for part in inner.within])
-        if isinstance(inner, Rows):
-            return replace(inner, keys=[(name, put(value)) for name, value in inner.keys], cut=[(op, put(value)) for op, value in inner.cut],
-                           condition=put(inner.condition) if inner.condition is not None else None)
-        return inner
-
-    return replace(e, line=line, args=[put(arg) for arg in e.args], condition=put(e.condition) if e.condition is not None else None)
+    def change(x: Expr) -> Expr | None:
+        return Column(line.row, x.name, x.type) if isinstance(x, Column) and x.row is e.line.row else None
+    return replace(e, line=line, args=[rewrite(arg, change) for arg in e.args], condition=rewrite(e.condition, change) if e.condition is not None else None)
 
 
 def empty_value(kind: qe.Type):

@@ -67,12 +67,6 @@ def floor_mod(x: qe.Expr, size: int, low: int = -1) -> qe.Expr:
     return rest if low >= 0 else qe.if_else(rest < 0, rest + size, rest)
 
 
-def insist(value: qe.Expr, good: qe.Expr, kind: qe.Type) -> qe.Expr:
-    """The value, and an error for a row where the condition is false. Without an answer it counts as true."""
-    one = qe.lit(1).int_divide(qe.if_else(qe.coalesce(good, True), 1, 0))
-    return qe.if_else(one == 1, value, qe.lit_null(kind))
-
-
 def surely(part: Call | Aggregate, reach) -> bool:
     """Whether a step has a result for every row, because the ranges of the data rule out all others; `reach` gives them."""
     name, kind = part.name if isinstance(part, Call) else "sum", part.type
@@ -386,4 +380,4 @@ def reach_inside(e: Expr, column, rows, size) -> tuple[int, int] | None:
     return None
 
 
-__all__ = ["EVER", "FIRST_DAY", "LAST_DAY", "Unsupported", "compare", "either", "insist", "engine_type", "literal", "reach_of", "scalar", "surely"]
+__all__ = ["EVER", "FIRST_DAY", "LAST_DAY", "Unsupported", "compare", "either", "engine_type", "literal", "reach_of", "scalar", "surely"]

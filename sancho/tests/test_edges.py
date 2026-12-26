@@ -516,6 +516,74 @@ def test_the_default_of_a_table_from_another_file():
     assert Compiler(check('use made from "lib"\nlet _by = 7\ntable a = made(1)', None, {"lib": file}.__getitem__), data).run("a")["y"].to_pylist() == [12]
 
 
+FORMS = {  # What can stand in the data for a type of the language
+    "bool": [pa.bool_()], "int": [pa.int8(), pa.int32(), pa.int64(), pa.uint8(), pa.uint32()], "float": [pa.float32(), pa.float64(), pa.int32()], "text": [pa.string(), pa.large_string()],
+    "date": [pa.date32()], "instant": [pa.timestamp(unit, zone) for unit in ("s", "ms", "us", "ns") for zone in ("UTC", "America/New_York")], "duration": [pa.duration(unit) for unit in ("s", "ms", "us", "ns")],
+    "decimal(9, 2)": [pa.decimal128(5, 1), pa.decimal128(9, 2), pa.int8(), pa.int64()], "time_of_day": [pa.time32("s"), pa.time64("us")],
+}
+
+
+@pytest.mark.parametrize("kind, arrow", [(kind, arrow) for kind, forms in FORMS.items() for arrow in forms], ids=str)
+def test_every_type_in_every_form(tmp_path, kind, arrow):
+    """The same rows from an Arrow table and from files, in both backends."""
+    values = [True, False, None] if kind == "bool" else ["a", "b", None] if kind == "text" else [5, 6, None]
+    table = pa.table({"id": ids(3), "c": pa.array([None if v is None else Decimal(v) for v in values], arrow) if pa.types.is_decimal(arrow) else pa.array(values, arrow)})
+    pq.write_table(table.slice(0, 2), tmp_path / "1.parquet")
+    pq.write_table(table.slice(2), tmp_path / "2.parquet")
+    program = ONE + f"  c : {kind}?\ntable a: each row of t\n  x = c\n  y = c == max(c within all)"
+    want = sancho.run(program.replace("table a", "hindsight table a"), {"t": table}, reference=True)
+    assert want["y"].to_pylist() == ([True, False, None] if kind == "bool" else [False, True, None])
+    for data in (table, str(tmp_path / "*.parquet")):
+        if kind == "time_of_day" and isinstance(data, str):
+            with pytest.raises(Unsupported, match="time of day in the input"):
+                sancho.run(program.replace("table a", "hindsight table a"), {"t": data})
+        else:
+            assert sancho.run(program.replace("table a", "hindsight table a"), {"t": data}).equals(want)
+
+
+def test_durations_in_files(run, tmp_path):
+    for n, unit in enumerate(("s", "ms")):
+        pq.write_table(pa.table({"id": pa.array([n], pa.int64()), "d": pa.array([2**32], pa.duration(unit))}), tmp_path / f"{n}.parquet")
+    program = ONE + "  d : duration\ntable a: each row of t\n  x = d * 2 > 1 s"
+    assert sancho.run(program, {"t": str(tmp_path / "0.parquet")})["x"].to_pylist() == [True]
+    with pytest.raises(RunError, match="fit"):  # Its range counts in nanoseconds as well.
+        sancho.run(program.replace("d * 2", "d + d + d"), {"t": pa.table({"id": ids(1), "d": pa.array([2**62], pa.duration("ns"))})})
+    with pytest.raises(RunError, match="fit"):
+        sancho.run(program.replace("d * 2", "d * 1000"), {"t": str(tmp_path / "0.parquet")})
+    with pytest.raises(RunError, match="and as"):
+        sancho.run(program, {"t": str(tmp_path / "*.parquet")})
+
+
+def test_a_role_made_of_a_column_above(run):
+    program = SERIES + "table a: each group of t by sym\n  n = count()\n  order o = n\n  x = prior(n)"
+    assert run(program, trades(), "sym", "o", "x") == [["B", "A"], [2, 3], [None, 2]]
+
+
+def test_a_date_before_the_time_zones(run):
+    days = pa.table({"day": [dt.date(1950, 1, 1), dt.date(2026, 1, 5), dt.date(2026, 1, 6)], "v": [1.0, 0.0, 3.0]})
+    head = 'input q\n  time day : date in "UTC"\n  v : float\n'
+    data = {"q": days, "t": pa.table({"id": ids(1), "ts": at(0)})}
+    assert run(head + "table a: each row of q\n  x = decayed_mean(last 1 rows of v, half_life: 24 h) if v == 3 else 0", {"q": days}) == [0, 0, 3]
+    both = head + "input t\n  key id : int\n  time ts : instant\n"
+    assert run(both + "hindsight table a: each row of t\n  x = count(q as o from date(ts, \"UTC\") - 3 days known by ts)", {**data, "t": pa.table({"id": ids(1), "ts": at(86400)})}) == [1]
+    for program, tables in ((head + "table a: each row of q\n  x = decayed_mean(history of v, half_life: 24 h)", {"q": days}), (both + "hindsight table a: each row of t\n  x = count(q as o known by ts)", data)):
+        with pytest.raises(RunError, match="1970 to 2199"):
+            run(program, tables)
+
+
+def test_marks_only_where_they_are_needed():
+    program = SERIES + "table b: each row of t\n  hindsight keep all\n  y = size\ntable a: each row of b\n  x = size + y"
+    assert sancho.run(program, {"t": trades()})["x"].to_pylist() == [2, 4, 6, 8, 10]
+    with pytest.raises(SanchoError, match="hindsight"):
+        sancho.check(SERIES + "table l: each row of t\n  hindsight z = next(size)\ntable b: each row of l\n  hindsight keep all\ntable a: each row of b\n  x = z")
+
+
+def test_groups_within_that_depend_on_a_row_around():
+    program = SERIES + "hindsight table a: each row of t\n  x = count(t as o where sum(size within (sym == o.sym)) > 7)"
+    data = pa.table({"sym": ["A", "A", "B"], "ts": at(1, 2, 3), "price": [1.0] * 3, "size": [1, 2, 8]})
+    assert sancho.run(program, {"t": data}, reference=True)["x"].to_pylist() == [0, 0, 3]
+
+
 def test_private_tables_of_two_files():
     from sancho.check import check
     files = {name: f"input _t\n  key id : int\n  v : int\ntable {name}: each row of _t\n  x = _t.v" for name in ("one", "two")}

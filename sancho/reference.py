@@ -14,7 +14,7 @@ from fractions import Fraction
 import pyarrow as pa
 
 from .core import (Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Line, Literal, Members, Own, Parameter, Pick, Picked,
-                   Rows, Shift, TableInfo, Type, fingerprint)
+                   Rows, Shift, TableInfo, Type, fingerprint, walk)
 from .data import RunError, given_values, rows_of, table_of
 from .known import conjuncts
 from .zones import add_period, date_of, floor_date, zone
@@ -266,6 +266,10 @@ class Reference:
         before, after = row.line[:row.place + 1], row.line[row.place + 1:]
         if line.way == "history":
             return before
+        if line.way == "within" and any(isinstance(part, Column) and part.row.number in bound for e in line.within for part in walk(e)):
+            # What they have the same can change with a row around.
+            mine = tuple(identity(self.value(e, row, bound)) for e in line.within)
+            return [other for other in row.everything if tuple(identity(self.value(e, other, bound)) for e in line.within) == mine]
         if line.way == "within":
             name = fingerprint(line)
             if name not in self.peers:

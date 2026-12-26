@@ -146,7 +146,7 @@ def aggregate_program(line: str, name: str, columns: tuple[str, ...], option: st
     option = option.replace("{0}", plain.format("du" if "weight" in option else "i"))
     where = f" where {plain.format('w')}" if condition else ""
     del inside
-    used = dict.fromkeys(["w", *columns, *(["du"] if "du" in option else [])])
+    used = dict.fromkeys(["w", *columns, *(["du"] if "du" in option or "weight" in option else [])])
     inputs = "".join(f"  {column} : {COLUMNS[column][0]}?\n" for column in used if column != "w")
     return (f"input e\n  series k : int\n  time s : instant\n  w : bool?\n{inputs}{mark}table a: {header.removeprefix('hindsight ')}\n{before}"
             f"  x = {name}({first}{others}{option}{tail}{where})")
@@ -161,7 +161,7 @@ def aggregates(name: str) -> list[tuple[str, tuple[str, ...]]]:
             for option in OPTIONS.get(name, [""]):
                 for distinct in (False, True) if name in ("count", "sum", "mean", "min", "max", "median", "std", "any") else (False,):
                     for condition in (False, True):
-                        found.append((aggregate_program(line, name, columns, option, distinct, condition), tuple(dict.fromkeys([*columns, *(["du"] if "du" in option else [])]))))
+                        found.append((aggregate_program(line, name, columns, option, distinct, condition), tuple(dict.fromkeys([*columns, *(["du"] if "du" in option or "weight" in option else [])]))))
     return found
 
 
@@ -200,6 +200,7 @@ def answer(backend, checked, data: pa.Table | dict[str, pa.Table]):
     try:
         return results(backend(checked, data if isinstance(data, dict) else {"e": data}).run("a"))
     except RunError as error:
+        assert "no column" not in str(error) and "no data" not in str(error), error  # Then nothing would be compared.
         return error
     except Unsupported as reason:  # Only what the README names may be refused.
         assert REFUSED.match(reason.args[0]), reason
@@ -251,6 +252,9 @@ def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int)
     """How they differ for an aggregate over random rows, or whether rows that come later change a result before them."""
     checked = check(text)
     data = series_for(columns, random.Random(seed), name in ("corr", "std", "mean", "median", "quantile"))
+    if "weight:" in text:  # With negative weights large numbers can cancel each other, and floats lose their digits.
+        weights = [None if value is None else abs(value) for value in data["du"].cast(pa.int64()).to_pylist()]
+        data = data.set_column(data.column_names.index("du"), "du", pa.array(weights, pa.int64()).cast(pa.duration("ns")))
     want, got = answer(Reference, checked, data), answer(Compiler, checked, data)
     if isinstance(want, RunError) or isinstance(got, RunError):
         return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}"
@@ -314,7 +318,7 @@ INSIDE = {
 
 # Groups that are the same in series and order
 TIED_KEYS = ["k, w = mod(v otherwise 0, 3)", "w = mod(v otherwise 0, 3), k", "w = v", "k split when v > prior(v)"]
-TIED_ROLES = ["", "  order o = count()\n", "  series q = 0\n", "  series q = mod(k, 2)\n  order o = count() down\n", "  order o = min(v)\n", "  key one = max(v)\n  key two = count()\n  key three = min(v)\n"]
+TIED_ROLES = ["", "  n = count()\n  order o = n\n", "  n = max(v)\n  let m = n otherwise 0\n  series q = mod(m, 2)\n  order o = n + m\n", "  order o = count()\n", "  series q = 0\n", "  series q = mod(k, 2)\n  order o = count() down\n", "  order o = min(v)\n", "  key one = max(v)\n  key two = count()\n  key three = min(v)\n"]
 TIED = ["x = max(v)", "y = count()\n  x = prior(max(v))", "x = max(v)\n  first 2 rows", "x = count()\n  sort by x", "x = min(v)\n  sort by count() down\n  first 2 rows", "x = sum(last up to 2 rows of count())"]
 
 
@@ -394,7 +398,7 @@ def lookups_differ(text: str, seed: int) -> str | None:
     pick = random.Random(f"{seed} {text}")  # Other data for each program.
     hour = HOUR
     # Around both changes of the clock in New York, and at both ends of what an instant can be.
-    start = pick.choice([1_772_780_400 * 10**9, 1_793_340_000 * 10**9, -2**63, 2**63 - 1 - 80 * hour]) if "date in NY" not in text else pick.choice([1_772_780_400 * 10**9, 1_793_340_000 * 10**9])
+    start = pick.choice([1_772_780_400 * 10**9, 1_793_340_000 * 10**9, -2**63, 2**63 - 1 - 80 * hour]) if "date in NY" not in text else pick.choice([1_772_780_400 * 10**9, 1_793_340_000 * 10**9, -HOUR * 40, 7_258_118_400 * 10**9 - 40 * HOUR])  # And at both ends of the time zones
 
     def moments(count: int) -> list[int]:
         return [start + pick.choice([0, 1, hour, pick.randrange(80) * hour, pick.randrange(80 * hour)]) for _ in range(count)]
