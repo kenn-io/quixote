@@ -39,6 +39,7 @@
 #include <unordered_set>
 #include <numeric>
 #include <ranges>
+#include <shared_mutex>
 #include <variant>
 #include "batch.h"
 #include "iterate.h"
@@ -259,7 +260,8 @@ struct GroupSpill {
         partitions(fanout, resource),
         runs(resource), numeric(resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
-        deferred_bitmaps(contexts, resource), nested_values(resource), input_bytes(limit / contexts / 16),
+        deferred_bitmaps(contexts, resource), expanding(contexts, resource), nested_values(resource),
+        input_bytes(limit / contexts / 16),
         read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
     for (size_t i = 0; i < contexts; ++i) context_memory.emplace_back(&memory);
     distinct_files.reserve(distinct_operands);
@@ -480,6 +482,10 @@ struct GroupSpill {
   // Set by BoundRows for the only context, which clears it before it goes on.
   bool flush_first = false;
   std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
+  // For each context that turns its arrays into a hash table now, the most that it takes. If there is no memory for all of
+  // them, one goes after the other: it holds `expansions` alone.
+  std::pmr::vector<std::atomic<uint64_t>> expanding;
+  std::shared_mutex expansions;
   std::pmr::vector<const BoundExpr*> nested_values;
   const uint64_t input_bytes;
   // A replay read fetches consecutive frames up to this many file bytes, so
@@ -1545,18 +1551,31 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                      groups_.size(), input_rows_ / groups_.size())) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
-            if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
-              auto& bitmap = spill_->deferred_bitmaps[index];
-              auto* mem = &spill_->context_memory[index];
-              bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_),
-                                                         mem, *plan_, mem);
-              group.MoveBitmapTo(*bitmap);
+            // Other contexts can be at the same point, and each sees the same
+            // free memory. So they only go on together if it is enough for all.
+            std::shared_lock<std::shared_mutex> together;
+            std::unique_lock<std::shared_mutex> alone;
+            if (spillable && group.DistinctWords()) {
+              together = std::shared_lock(spill_->expansions);
+              spill_->expanding[index] = group.MaterializePeak();
+              if (!ExpansionsFit()) {
+                spill_->expanding[index] = 0;
+                together.unlock();
+                alone = std::unique_lock(spill_->expansions);
+              }
+              if (MergeWouldExceedShare(group.size())) {
+                auto& bitmap = spill_->deferred_bitmaps[index];
+                auto* mem = &spill_->context_memory[index];
+                bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_), mem, *plan_, mem);
+                group.MoveBitmapTo(*bitmap);
+              }
             }
             if (has_distinct_ ||
                 (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
                      budget_->state()->limit / groups_.size() / 32)) &&
                  (selection || !group.AccumulateNarrowSum(columns, begin, count, SumPredicate() != nullptr))))
               AccumulateGroups(local.scratch, InputPlan(), columns, begin, count, selection, group);
+            if (together) spill_->expanding[index] = 0;
           }
           if (end_of_range && groups_[index].range_begin) {
             group.PruneOrderedRange(*groups_[index].range_begin, *SumPredicate());
@@ -3639,6 +3658,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         radix.FlushLocalGroupState(context, groups_[context], 32768, step);
     if (radix.PartialBytes() > GroupHeadroom() / 4) radix.DrainPartials(context, 2 * step);
     return done;
+  }
+
+  // Whether the contexts that turn their arrays into hash tables now can do so at the same time.
+  bool ExpansionsFit() const {
+    uint64_t missing = 0;
+    for (size_t c = 0; c < groups_.size(); ++c) {
+      const uint64_t most = spill_->expanding[c], has = spill_->context_memory[c].size();
+      missing += most > has ? most - has : 0;
+    }
+    return missing <= GroupHeadroom();
   }
 
   bool GroupMemoryPressure([[maybe_unused]] const GroupState& group,
