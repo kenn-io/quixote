@@ -7,8 +7,11 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
+#include "utf8.h"
 #include <atomic>
 #include <cstring>
+#include <numeric>
+#include <string>
 #include <utility>
 
 using namespace quixote;
@@ -184,6 +187,86 @@ void MemoryIsCharged() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+// Wide values end a batch long before its rows do: those of the elements, and those that repeat beside them. One
+// that is wider than a batch gets a batch of its own.
+void WideValuesEndABatch() {
+  constexpr uint64_t kBatch = 64 << 10;  // the least, which a small limit gives
+  constexpr int64_t kRows = 120;
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto text = [](int64_t seed, size_t size) {
+    auto out = std::to_string(seed) + ":";
+    out.resize(std::max(out.size(), size), static_cast<char>('a' + seed % 26));
+    return out;
+  };
+  std::vector<std::string> names, tags;
+  std::vector<int32_t> ends{0};
+  for (int64_t id = 0; id < kRows; ++id) {
+    names.push_back(text(id, id % 50 == 7 ? kBatch + 5000 : 1500));
+    for (int64_t i = 0; i < id * 7 % 23; ++i) tags.push_back(text(100 * id + i, id == 40 && i == 2 ? kBatch + 9000 : (id * 31 + i * 517) % 3000));
+    ends.push_back(static_cast<int32_t>(tags.size()));
+  }
+  const auto type = Type::List(Type::Utf8);
+  const Schema schema{{{"id", Type::Int64, false}, {"name", Type::Utf8}, {"tags", type}}};
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  std::vector<Batch> batches;
+  for (int64_t begin = 0; begin < kRows; begin += 50) {
+    const auto rows = std::min<int64_t>(50, kRows - begin);
+    std::vector<int64_t> ids(rows);
+    std::iota(ids.begin(), ids.end(), begin);
+    Column id, list;
+    id.values = Buffer::Copy(budget, std::as_bytes(std::span(ids)));
+    list.offsets = Buffer::Copy(budget, std::as_bytes(std::span(ends).subspan(begin, rows + 1)));
+    list.children = NestedColumns::Make(budget, type, tags.size(), [&](size_t) {
+      return MakeStrings(budget, tags.size(), 4, [&](size_t i) -> StringValue { return tags[i]; });
+    });
+    batches.push_back(MakeBatch(budget, schema, rows, std::vector{id, MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return names[begin + i]; }), list}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+
+  for (const bool keep_empty : {false, true}) {
+    struct Row {
+      int64_t id;
+      StringValue tag;
+    };
+    std::vector<Row> expect;
+    uint64_t total = 0;
+    int64_t too_wide = 0;
+    for (int64_t id = 0; id < kRows; ++id) {
+      if (keep_empty && ends[id] == ends[id + 1]) expect.push_back({id, {}});
+      for (auto i = ends[id]; i < ends[id + 1]; ++i) expect.push_back({id, tags[i]});
+    }
+    const auto bytes = [&](const Row& row) { return names[row.id].size() + row.tag.value_or("").size(); };
+    for (const auto& row : expect) total += bytes(row), too_wide += bytes(row) > kBatch;
+    CHECK(too_wide > 20);
+    for (const size_t contexts : {1, 2, 8}) {
+      const auto limit = contexts * 8 * kBatch;
+      auto stream = Unnest(session.FromSource(std::make_shared<BatchesSource>(table)), {"tags"}, keep_empty)
+                        .Stream({.memory_limit = limit, .max_contexts = contexts});
+      size_t at = 0;
+      int64_t made = 0, alone = 0;
+      while (const auto batch = stream.Next()) {
+        const auto& columns = Columns(*batch);
+        CHECK(at + batch->num_rows() <= expect.size());
+        uint64_t size = 0;
+        for (uint64_t row = 0; row < batch->num_rows(); ++row, ++at) {
+          int64_t id;
+          std::memcpy(&id, columns[0].values.data() + (columns[0].offset + row) * sizeof(id), sizeof(id));
+          CHECK(id == expect[at].id && StringAt(columns[1], row) == StringValue(names[id]) && StringAt(columns[2], row) == expect[at].tag);
+          size += bytes(expect[at]);
+        }
+        CHECK(size <= kBatch || batch->num_rows() == 1);
+        alone += size > kBatch;
+        ++made;
+      }
+      CHECK(at == expect.size() && alone == too_wide);
+      // The batches are not much smaller than they can be. All of them together do not fit the limit.
+      CHECK(made < static_cast<int64_t>(3 * total / kBatch) && (contexts == 8 || total > 4 * limit));
+    }
+    CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+  }
+}
+
 // One list is far longer than a batch, so its row goes on for many batches of output.
 void OneLongList() {
   auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
@@ -249,6 +332,7 @@ int main() {
   RowsKeepTheirOrder();
   ItStopsEarly();
   MemoryIsCharged();
+  WideValuesEndABatch();
   OneLongList();
   LongListsAreWorkForManyThreads();
   Refusals();
