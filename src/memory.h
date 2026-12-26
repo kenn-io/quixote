@@ -155,6 +155,9 @@ struct BudgetState {
   std::atomic<uint64_t> reservation;
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
   std::atomic<uint32_t> announcements{0};
+  // In the list of the ledger. A closed query leaves it when it has given all its working memory back, so that results
+  // that somebody keeps do not make the list long.
+  std::atomic<bool> registered{true};
   // Makes `remaining` exact for its holder: no claim is in flight and none
   // starts. Releases still add to it. Hold the ledger mutex first.
   class Exact {
@@ -178,7 +181,6 @@ struct BudgetState {
   // What this query and all others have announced.
   struct Announced { uint64_t own, others; };
   Announced ReadAnnounced() const noexcept;
-  std::atomic<bool> registered_{true};
   std::atomic<uint32_t> grant_changes_{0};  // Odd while `remaining` and `reservation` do not fit together.
   friend class QueryBudget;
   struct Spare {

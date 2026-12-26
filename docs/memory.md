@@ -75,6 +75,41 @@ When a claim returns, that is at least what the query uses and at most about
 twice as much, so it changes rarely. Kept pages make room for the exact memory of
 a thread's own query and for what the others have announced.
 
+### What is read together
+
+These numbers change without a lock. A thread that has read one of them decides
+with a number that another thread may have changed since. This is every place in
+`memory.cc` where that can matter. The case is the one in `memory_orders_test`,
+which runs the code in every order of its steps for two or three threads. If the
+safeguard is taken out, the case fails. In three rows there is none to take out:
+the first look of a claim, what is in use before an announcement, and `stats`.
+The cases that begin with 3 take minutes and only run if they are named.
+
+| Read | Can change meanwhile | Why the decision is right | Case |
+| --- | --- | --- | --- |
+| What is left and the grant, in `Used` and in a release | The grant shrinks | `grant_changes_` is odd meanwhile and another number afterwards. Then they are read again. | release, shrink |
+| The same | A claim that fails has not put its bytes back | What is left is then more than the grant, and is read again. If it is not, the number is too high for an instant, but not above the grant. | only one of two claims fits |
+| What is left, then the grant, in a claim | The grant shrinks | A claim counts itself in `claiming` and does not begin while `settling` is set. A shrinking grant sets `settling` and waits for `claiming`. | claim, shrink |
+| Whether a claim fits, then the subtraction | Any claim | The first look only avoids claims that must fail. What the subtraction returns decides. | a claim that never fits |
+| What is left, in a claim under the mutex | Claims and releases | `settling` keeps other claims away, as above, and releases only add. | claim, release and claim at the limit |
+| What the query has announced, and the sum of all queries | Another thread of the query announces | `announcements` is odd meanwhile and another number afterwards. It is not enough that the first number is the same again. | claim, release and claim |
+| The own claim, then what is announced | An announcement that began before the claim | The claim waits for its end, and announces more if it is too low. | claim, release |
+| The own release, then what is announced | Another release | Each looks after its own change, so the last one announces less. | two releases |
+| What is in use, then the announcement of it | Claims and releases | They look at the announcement themselves, as in the two rows above. | 3: release, small claims |
+| The sum of all queries, after an own claim | A claim of another query | Both announce first and read the sum then. So at least one of them sees both, and makes room. | claims of two queries |
+| The sum of all queries, then held memory | Working memory becomes held | It is added to held memory first, and `MakeRoom` reads that last. It can count twice, but is never missing. | export, claim of another query |
+| The sum of all queries alone, when held memory is freed or a profile is exported | Claims | It is one number, and not less than what all claims that have returned use. A later claim makes room itself. | export, claim of another query |
+| Kept pages, when a block is freed | Other threads make room | The pages count as kept before the bytes are taken off, and room is made after both. | claim, release of another query, with kept pages; releases with much held |
+| Whether the query is open, in a claim | `Close` | The claim looks again after the subtraction. `Close` closes first and then looks at what is in use. | close, claim |
+| Whether a closed query uses nothing any more | The last release | As above. | close, release; close, small release |
+| `BudgetResource`: `closing_` and what is under way | `Export` | Each marks itself before it looks at the other. | resource: export, free; resource: export, allocate |
+| The queries one after the other, in `stats` | Claims | Each number was right when it was read, so with claims under way the sum is one that could have been. Memory that becomes held can count twice, but is never missing. | stats, claim; stats, export |
+| Any of these, in a forked child | The thread that would end the wait does not exist | `WaitForOthers` ends each wait, and `Announce` does nothing. | fork, claim |
+
+Outside of `memory.cc`, the engine subtracts `Used` from the limit or from the
+grant. `Used` is never above the grant, and who reads the grant holds the mutex
+under which it changes. So this cannot wrap.
+
 The runtime also reports logical scheduler metadata, with exclusions defined in
 `runtime.md`. Held-storage release notifies a weak admission observer only after
 unlocking the ledger. It does not retain the runtime through output owners.

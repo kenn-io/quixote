@@ -266,12 +266,13 @@ uint64_t BudgetState::Used() const noexcept {
 // about twice as much. With many threads the memory in use goes up and down all the time, and this must not follow.
 bool BudgetState::AnnouncedFits() const noexcept {
   const auto told = ReadAnnounced().own, used = Used();
-  if (!active.load(std::memory_order_seq_cst)) return told == used && (used || !registered_.load(std::memory_order_relaxed));
+  if (!active.load(std::memory_order_seq_cst)) return told == used && (used || !registered.load(std::memory_order_relaxed));
   return told >= used && told - used <= used + kSpareSteps * Step(used);
 }
 
-// Whoever claims or releases changes `remaining` first and then reads `announced`, and this does it the other way round.
-// So one of the two sees the other. When this returns, what the caller claimed is announced, and stays so while it is held.
+// When this returns, what the caller claimed is announced, and stays so while it is held. Whoever claims or releases changes
+// `remaining` first and looks at `announced` after that, while this looks at them the other way round. So one of the two
+// sees the other, and each thread takes care of its own bytes.
 void BudgetState::Announce() noexcept {
   // A forked child has no other queries, and `budgets_mutex_` can be locked for ever there.
   while (!ledger->IsForkedChild() && !AnnouncedFits()) {
@@ -281,14 +282,14 @@ void BudgetState::Announce() noexcept {
       continue;
     }
     // The others wait until `announcements` is even again. So this must do nothing that can take long.
-    const auto before = announced.load(std::memory_order_relaxed), used = Used();
+    const auto used = Used();
     const bool closed = !active.load(std::memory_order_seq_cst);
     const auto target = closed ? used : std::max(used, std::min(reservation.load(std::memory_order_relaxed), used + Step(used)));
-    const auto all = ledger->working_announced.fetch_add(target - before, std::memory_order_seq_cst) + (target - before);
+    ledger->working_announced.fetch_add(target - announced.load(std::memory_order_relaxed), std::memory_order_seq_cst);
     announced.store(target, std::memory_order_seq_cst);
     announcements.store(version + 2, std::memory_order_seq_cst);
-    if (target > before) ledger->MakeRoom(all - target + used);
-    if (closed && !used && registered_.exchange(false, std::memory_order_seq_cst)) ledger->Unregister(this);
+    if (closed && !used && registered.exchange(false, std::memory_order_seq_cst)) ledger->Unregister(this);
+    return;
   }
 }
 
@@ -444,7 +445,7 @@ BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, u
       metadata(this->ledger, sizeof(BudgetState)) {
   this->ledger->Register(this);
 }
-BudgetState::~BudgetState() { if (registered_ && !ledger->IsForkedChild()) ledger->Unregister(this); }
+BudgetState::~BudgetState() { if (registered && !ledger->IsForkedChild()) ledger->Unregister(this); }
 
 QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
     std::optional<uint64_t> reservation, QueryProfiler* profiler) {
