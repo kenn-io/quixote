@@ -162,7 +162,8 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     };
     encoding = {0, false};
     if (!annotated || is(set.BSON, format::ConvertedType::BSON)) return Type::Binary();
-    if (is(set.STRING, format::ConvertedType::UTF8) || is(set.JSON, format::ConvertedType::JSON)) return Type::Utf8;
+    if (is(set.STRING, format::ConvertedType::UTF8) || is(set.JSON, format::ConvertedType::JSON) ||
+        is(set.ENUM, format::ConvertedType::ENUM)) return Type::Utf8;
   }
   if (field.type == format::Type::INT96 && !field.__isset.logicalType && !field.__isset.converted_type) {
     encoding = {8, false, kInt96Bytes};
