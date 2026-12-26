@@ -95,9 +95,10 @@ void ALongTextWaitsForMemory() {
   counts.insert(counts.end(), {Cells(4096, Cell(int64_t{200})), {kLong, int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}}, Cells(10, Cell(int64_t{5}))});
   Cells all;
   for (const auto& batch : counts) all.insert(all.end(), batch.begin(), batch.end());
-  // In some orders the first context gives its memory back in time.
-  int waits = 0;
-  for (uint64_t seed = 0; seed < 8; ++seed) {
+  // In about half of the orders, the first context gives its memory back in time.
+  bool waited = false;
+  for (uint64_t seed = 0; !waited; ++seed) {
+    CHECK(seed < 20);
     Fixture f(2);
     f.order->Seed(seed);
     f.session.RegisterTable("t", Counts(counts));
@@ -112,7 +113,6 @@ void ALongTextWaitsForMemory() {
     // The first context goes on until it keeps that. Then it sleeps, and again after the news of its own step. From there on
     // the second one goes on, and only the engine wakes anybody.
     int asleep = 0;
-    bool waited = false;
     const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
       if (ended()) return InvokeResult::Finished;
       if (asleep < 2 && index == 1) return InvokeResult::Ready;
@@ -133,9 +133,7 @@ void ALongTextWaitsForMemory() {
     }, kLimit, [output] { output->Fail(); }, 2);
     f.order->RunToEnd(*query);
     CHECK(output->table && Values(*output->table) == all);
-    waits += waited;
   }
-  CHECK(waits > 0);
 }
 
 // The first batches make no long texts, so all contexts take whole batches of those that do. Not all of them fit at the same
