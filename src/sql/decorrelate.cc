@@ -1953,21 +1953,28 @@ static Expr IsOneOf(PlannerState& st, BoundVal probe, std::vector<BoundVal> item
 
 // value = ANY(list) for a list of constants, as the faster value IN (...). They have become elements of the list by now:
 // [1, '1.5'] is [1, 2]. Nothing if there are others, or if the value and the elements have types that a list compares in
-// another way.
-static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, const BoundVal& list, bool with_nulls, Position pos) {
+// another way. With `contains` it is list_contains(list, value), which finds no NULL and does not round.
+static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, const BoundVal& list, bool contains, Position pos) {
   if (list.is_untyped_null || value.is_untyped_null || HasNoType(PartOf(list.untyped_parts, "")) || (st.inferred_params && st.params.empty())) return {};
   const auto& node = detail::ExprAccess::Get(list.expr);
   const Type type = list.type.value_field().type;
   const bool numbers = IsNumeric(value.type) && IsNumeric(type) && (type != Type::Float32 || value.type.is_floating());
   const bool comparable = value.type == type || numbers || (value.type.is_text() && type.is_text()) || (value.type.is_binary() && type.is_binary());
   if (node.op != detail::Op::ListPack || node.fields.empty() || type.is_nested() || !comparable) return {};
+  // FindIn() looks for the exact value of a DOUBLE, but IN makes the constants a DOUBLE. For up to 15 digits it is the same,
+  // but not for a FLOAT, which has fewer: 0.3 as a FLOAT is in [0.3].
+  const bool exact = contains && value.type.is_floating() && !type.is_floating();
+  if (exact && value.type == Type::Float32 && type.id() == TypeId::Decimal128) return {};
+  constexpr detail::Int128 kDigits = 1'000'000'000'000'000;
   std::vector<BoundVal> items;
   bool fit = value.type.integer_bits() && type.integer_bits();
   for (const auto& [_, field] : node.fields) {
     items.push_back(FoldConstantVal(st, {detail::ExprAccess::Share(field), type}));
     const auto& item = detail::ExprAccess::Get(items.back().expr);
-    if (item.op == detail::Op::TypedNull && with_nulls) continue;
+    if (item.op == detail::Op::TypedNull && !contains) continue;
     if (item.op != detail::Op::Literal) return {};
+    const auto number = type.id() == TypeId::Decimal128 ? item.decimal : type == Type::UInt64 ? detail::Int128{static_cast<uint64_t>(item.value)} : detail::Int128{item.value};
+    if (exact && (number <= -kDigits || number >= kDigits)) return {};
     fit = fit && type != Type::UInt64 && detail::FitsInteger(item.value, value.type);
   }
   // Integers get the type of the value, so that a column is compared as it is stored.
@@ -1979,7 +1986,7 @@ static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, 
 // Whether a list contains a value.
 Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
   // IN does not know the answer if there is a NULL, but a list does not contain it.
-  if (auto in = InConstants(st, value, list, false, pos)) return std::move(*in);
+  if (auto in = InConstants(st, value, list, true, pos)) return std::move(*in);
   const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
   if (!open && !list.type.value_field().type.is_nested())
     return FindIn(st, detail::Op::ListContains, list.expr, std::move(value), list.type.value_field().type, pos);
@@ -1992,7 +1999,7 @@ Expr CompareWithElements(PlannerState& st, BoundVal value, const std::string& op
   using enum detail::ExprAccess::Order;
   if (!list.is_untyped_null && !list.type.is_list()) Fail(pos, "ANY, SOME and ALL require a subquery or a list, got " + list.type.ToString(), ErrorCode::Type);
   if (op == (all ? "!=" : "="))
-    if (auto in = InConstants(st, value, list, true, pos)) return all ? in->Not() : std::move(*in);
+    if (auto in = InConstants(st, value, list, false, pos)) return all ? in->Not() : std::move(*in);
   std::tie(list, value) = UnifyWithElements(st, std::move(list), std::move(value), pos);
   const int64_t orders = op == "=" ? kSame : op == "!=" ? kBefore | kAfter : op == "<" ? kBefore : op == "<=" ? kBefore | kSame : op == ">" ? kAfter : kAfter | kSame;
   if (!all) return detail::ExprAccess::ListAny(list.expr, value.expr, orders);
@@ -4292,7 +4299,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "list_length" || fn == "array_length" || fn == "len" || fn == "cardinality") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (v.is_untyped_null) return {CoerceTo(st, std::move(v), Type::Int64, ast.args[0].pos).expr, Type::Int64, false, nullptr};
+        if (v.is_untyped_null) {
+          // A parameter gets a type that the function takes, so that a NULL can be bound to it.
+          (void)CoerceTo(st, std::move(v), fn == "len" ? Type::Utf8 : Type::List(Type::Int32), ast.args[0].pos);
+          return {LitNull(Type::Int64), Type::Int64, false, nullptr};
+        }
         if (v.type.is_list() || (fn == "cardinality" && v.type.id() == TypeId::kMap)) return {v.expr.ListLength(), Type::Int64, false, nullptr};
         if (v.type.is_text() && fn != "cardinality") return {v.expr.Length(), Type::Int64, false, nullptr};
         Fail(ast.pos, fn + " requires a list or " + (fn == "cardinality" ? "map" : "string"), ErrorCode::Type);

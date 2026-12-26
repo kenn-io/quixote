@@ -117,6 +117,30 @@ def test_a_constant_list_answers_like_a_stored_one(value, constant, column):
     assert row["a"] == row["b"] == row["c"]
 
 
+@pytest.mark.parametrize(
+    ("kind", "values", "items"),
+    [
+        # Each of these has a value that is equal to a constant only after one of them is rounded.
+        ("DOUBLE", "9007199254740992, 9007199254740994, 1", "[9007199254740993]"),
+        ("DOUBLE", "9007199254740992, 9007199254740994, 2", "[9007199254740994, 2]"),
+        ("DOUBLE", "18446744073709551616, 3", "[18446744073709551615, 3]"),
+        ("DOUBLE", "0.1, 0.5, 123456789012345680", "[0.1, 0.5, 123456789012345678.5]"),
+        ("FLOAT", "16777216, 16777218, 0.3", "[16777217, 16777218]"),
+        ("FLOAT", "0.1, 0.3, 0.5", "[0.3, 0.5]"),
+        ("BIGINT", "9007199254740992, 9007199254740993, 1", "[9007199254740992e0]"),
+        ("DECIMAL(38,2)", "9007199254740993, 0.3", "[9007199254740992e0, 0.3e0]"),
+    ],
+)
+def test_numbers_that_are_only_nearly_equal(kind, values, items):
+    """A list of constants, the same list in a column and a slice of it give the same answers."""
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+        rows = " UNION ALL ".join(f"SELECT {value}::{kind} AS v" for value in values.split(", "))
+        session.register("v", pa.table(session.sql(f"SELECT v, {items} AS l FROM ({rows}) r").collect()))
+        for form in ("v IN {}", "list_contains({}, v)", "v = ANY({})", "v <> ALL({})", "list_position({}, v)"):
+            answers = [pa.table(session.sql(f"SELECT {form.format(l)} AS x FROM v ORDER BY v").collect()).to_pylist() for l in (items, "l", f"{items}[1:]")]
+            assert answers[0] == answers[1] == answers[2], form
+
+
 def test_decimals_of_any_scale(session, duck):
     big = "99999999999999999999999999999999999999"
     for items, value in [
@@ -188,6 +212,12 @@ def test_parameters():
         cur.execute("CREATE TABLE p (a INTEGER, l SMALLINT[])")
         assert cur.adbc_prepare("SELECT ? = ANY(l) FROM p").types == [pa.int16()]
         assert cur.adbc_prepare("SELECT a = ANY([?, ?]) FROM p").types == [pa.int32(), pa.int32()]
+        # The type that a parameter is said to have is one that the function takes.
+        for call in ("cardinality(?)", "len(?)", "array_length(?)", "list_position(?, 1)", "list_contains(?, 1)", "1 IN ?"):
+            cur.execute(f"SELECT {call}", (None,))
+            assert cur.fetchall() == [(None,)], call
+        cur.execute("SELECT len(?)", ("abc",))
+        assert cur.fetchall() == [(3,)]
         cur.execute("INSERT INTO p VALUES (1, [1, 2]), (2, [])")
         cur.execute("SELECT a FROM p WHERE a = ANY([?, ?]) AND ? = ANY(l)", (1, 7, 2))
         assert cur.fetchall() == [(1,)]
