@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -624,8 +625,17 @@ ReleaseScope::~ReleaseScope() { release_scope = outer_; }
 bool ReleaseScope::Empty() noexcept { return !release_scope || release_scope->kept_.empty(); }
 void ReleaseScope::Keep(std::shared_ptr<void>& owner) noexcept {
   if (!release_scope) return;
+  // How many exceptions were on their way when the code of the application began, or -1 outside of it.
+  if (const int before = release_scope->in_application_; before >= 0 && std::uncaught_exceptions() <= before) return;
   try { release_scope->kept_.push_back(std::move(owner)); }
   catch (const std::bad_alloc&) {}  // Then it goes at once.
+}
+
+ApplicationCall::ApplicationCall(bool application) noexcept
+    : scope_(release_scope),
+      outer_(scope_ ? std::exchange(scope_->in_application_, application ? std::uncaught_exceptions() : -1) : -1) {}
+ApplicationCall::~ApplicationCall() {
+  if (scope_) scope_->in_application_ = outer_;
 }
 
 class Allocation {

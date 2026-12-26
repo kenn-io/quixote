@@ -395,6 +395,7 @@ void HostFile::Request(int64_t offset, std::span<std::byte> to, const CancelToke
   if (cancel.cancelled()) ThrowCancelled();
   const auto read = [&] {
     ProfileScope io(profile, "ParquetScan.IO", ProfilePhase::Read);
+    const ApplicationCall call;
     io.bytes = file_->ReadAt(static_cast<uint64_t>(offset), to, cancel);
     return io.bytes;
   }();
