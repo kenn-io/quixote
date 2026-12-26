@@ -521,7 +521,10 @@ four compilation jobs and baseline x86-64 flags are explicit. The host root is
 not mounted. Container cache writes use the host's group and a writable group
 mask. Each repaired wheel runs `tests/wheel/run.py` outside the source checkout.
 It checks bare Parquet/value/lifetimes before installing locked test consumers,
-then runs the complete runtime suite with PyArrow and Polars. The private native
+then runs the runtime suite with PyArrow and Polars: all of it on the oldest
+Python, and on the others only `BINDING_TESTS` in `scripts/wheel_manifest.py`.
+Add a test file there if its result can depend on the version of Python. All wheels
+of a platform hold the same engine, and the manifest refuses them otherwise. The private native
 test fixture reuses the wheel's build cache, selecting the test environment's
 Ninja after uv removes the isolated build environment. Receipts identify the
 installed module and actual Arrow libraries. The loader audit records the
@@ -564,7 +567,9 @@ For final candidate identity, qualification and eventual publication, follow
 The [CI workflow](../.github/workflows/ci.yml) runs on every pull request and
 every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
-the ADBC validation suite.
+the ADBC validation suite. The native tests also run on the optional TBB executor,
+with the oldest oneTBB that it accepts. The Python module of this job is built
+without TBB, like the wheels.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that

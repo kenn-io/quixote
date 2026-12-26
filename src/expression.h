@@ -300,6 +300,15 @@ enum class MathFunction {
 };
 enum class DateUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second };
 enum class IntervalUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond };
+// How to find the bucket of a date or timestamp of a type.
+struct BucketSteps {
+  Type from;                     // First cast the value to this type.
+  std::optional<DateUnit> unit;  // Then DateTrunc to this unit,
+  int64_t width = 0;             // or Op::TimeBucket with this width. Without either it is the value.
+  Type type;                     // Then cast it to this type.
+};
+// Fails if the width is not positive or too large. It is one of months or one of microseconds, and the other is zero.
+BucketSteps StepsToBucket(const Type& type, Int128 months, Int128 micros);
 struct InList {
   std::optional<Type> element_type;
   std::vector<Int128> integers;
@@ -371,7 +380,7 @@ struct ExprAccess {
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
-  static Expr TimeBucket(Expr value, int64_t width);
+  static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.
   static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);

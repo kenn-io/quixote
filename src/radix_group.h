@@ -84,12 +84,48 @@ struct RadixGroupLayout {
 // query runs.
 std::atomic<size_t>& PartitionedGroupingActivationGroups();
 
+// Counts the groups that all contexts of a grouping have met so far, while each
+// still has a table of its own. If there are many, the partitions can start long
+// before one context holds kActivateGroups of them.
+//
+// One context alone cannot tell. If the keys come in turn, such as one row for each
+// of 40,000 devices every minute, its first rows look as if no key ever repeats. The
+// contexts together have read many times as many rows, and find the same keys.
+//
+// Of one in kSampled hashes, each group sets a bit. The share of bits that no group has
+// set tells how many groups there are, to about 1 percent near kActivateGroups.
+class GroupCensus {
+ public:
+  // Fewer rows for each context do not repay the partitions, which take memory and
+  // time to set up.
+  static constexpr uint64_t kFewestContextRows = 81920;
+
+  explicit GroupCensus(std::pmr::memory_resource* resource) : bits_(kWords, resource) {}
+
+  // Adds the groups that the context has started since its last call. It grouped
+  // `rows` rows since then, and read context.read_rows before the filter.
+  void Add(GroupContext& context, uint64_t rows);
+  // Whether the contexts have met more than `limit` groups, by more than the count can
+  // be wrong, and `contexts` contexts will group enough of the `input_rows` rows if the
+  // filter goes on as it began. It does not guess from the first rows how many groups
+  // will come: that depends on their order.
+  bool ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const;
+  // Whether the rows are so many that the count will hardly change the answer. It
+  // costs each batch a few microseconds, so it ends then.
+  bool Done(size_t limit) const { return rows_.load(std::memory_order_relaxed) >= 8 * uint64_t{limit}; }
+
+ private:
+  static constexpr size_t kSampled = 8, kWords = 256, kBits = 64 * kWords;
+  std::pmr::vector<std::atomic<uint64_t>> bits_;
+  std::atomic<uint64_t> rows_{0}, read_rows_{0};
+};
+
 // High-cardinality hash-partitioned grouping state.
 //
 // Contexts start in ordinary local GroupStates; once any context exceeds
 // kActivateGroups (131,072, or kTightActivateGroups = 16,384 under tight
-// budgets) without hitting a dense/ordered fast path, Pipeline activates
-// RadixGroupState. Each context flushes its initial local groups once,
+// budgets) without hitting a dense/ordered fast path, or a GroupCensus finds
+// more groups than that in all contexts, Pipeline activates RadixGroupState. Each context flushes its initial local groups once,
 // then scatters incoming rows into P hash-disjoint partitions using compact
 // fixed-stride staged chunks. A row whose key is still in the context's chunks
 // joins the row that is there. Partitions drain incrementally via non-blocking try_claim into

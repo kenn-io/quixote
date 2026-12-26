@@ -669,10 +669,10 @@ class State final : public ScanState {
   std::optional<Range> RangeAt(size_t ticket) const;
   // What a reader can take next: the ticket, the one behind it, and the rows. No rows if none are left that the query needs.
   struct Part { size_t ticket, next; std::optional<Range> range; };
-  Part NextPart(bool whole) const;
+  Part NextPart(bool larger) const;
   // Takes exactly this part. False if another reader has done so.
   bool Claim(Context&, const Part&);
-  std::optional<Part> MayRead(Context&, bool whole);
+  std::optional<Part> MayRead(Context&, bool larger);
   // Whether a reader that needs `bytes` can start beside those that need `starting` in all. What the others take goes up
   // and down as they get to the next page. So as much as this one needs has to stay free, and some for the next stages.
   bool HasRoom(uint64_t starting, uint64_t bytes) const;
@@ -1114,7 +1114,9 @@ class Plan final : public ScanPlan {
   // boundary between them, and each part decodes the dictionaries again.
   struct Paging {
     uint64_t pages;         // Of a column, on average weighted by size. One that does not tell counts as one page.
-    uint64_t dictionaries;  // How many bytes the values take for each byte of the dictionaries.
+    uint64_t stored;        // The bytes of all pages, without compression.
+    uint64_t dictionaries;  // The bytes of the dictionaries among them.
+    uint64_t values;        // The bytes of the values once they are decoded.
     bool indexed;           // Whether each reader finds its pages without a walk over the ones before.
   };
   Paging PagingOf(const RowGroup& group, std::span<const size_t> columns) const {
@@ -1142,7 +1144,7 @@ class Plan final : public ScanPlan {
         dictionaries.Add(static_cast<uint64_t>(static_cast<double>(size) * column.dictionary_bytes / std::max<int64_t>(column.length, 1)));
       else if (!known) dictionaries.Add(size);
     }
-    return {stored.bytes() / std::max<uint64_t>(at_boundary.bytes(), 1), values.bytes() / std::max<uint64_t>(dictionaries.bytes(), 1), indexed};
+    return {stored.bytes() / std::max<uint64_t>(at_boundary.bytes(), 1), stored.bytes(), dictionaries.bytes(), values.bytes(), indexed};
   }
   // How many parts to read a row group in if one context may read `part_bytes` ahead. As few as possible, since
   // parts repeat work. All pages at boundaries together may take a third of what the row group takes, if pages are of
@@ -1156,10 +1158,31 @@ class Plan final : public ScanPlan {
     if (group.rows <= range_rows || contexts <= 2) return 1;
     const auto by_bytes = 1 + (DecodedBytes(group, columns) - 1) / part_bytes;
     if (by_bytes == 1) return 1;
-    const auto [pages, dictionaries, indexed] = PagingOf(group, columns);
-    if (dictionaries < 20) return 1;
-    const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + pages / 3, 1 + dictionaries / 8});
-    return indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
+    const auto paging = PagingOf(group, columns);
+    const auto values = paging.values / std::max<uint64_t>(paging.dictionaries, 1);
+    if (values < 20) return 1;
+    const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + paging.pages / 3, 1 + values / 8});
+    return paging.indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
+  }
+  // How many parts contexts may share a row group in. A part has 65,536 rows, or fewer if it still has `part_bytes`,
+  // because few rows can be much work, as with long strings. There are never more of these than the columns have
+  // pages, or each of them would decompress everything. Each part decodes the dictionaries again. So they do not
+  // count for its bytes, and it has at least as many as they. With twice as many, one row group with dictionaries of
+  // 3 MiB kept two parts, and the query waited for these.
+  uint64_t PartsShared(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes) const {
+    const auto by_rows = 1 + (uint64_t(group.rows) - 1) / range_rows;
+    const auto parts = group.indexed ? by_rows : std::min<uint64_t>(by_rows, kUnindexedReaders);
+    if (part_bytes == UINT64_MAX) return parts;
+    const auto paging = PagingOf(group, columns);
+    const auto by_bytes = (paging.stored - std::min(paging.stored, paging.dictionaries)) / std::max(part_bytes, paging.dictionaries);
+    const auto most = std::min<uint64_t>(paging.pages, group.rows);
+    return std::max(parts, std::min({by_bytes, most, paging.indexed ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
+  }
+  // The bytes for PartsShared. Each reader holds whole pages, so with less memory only the rows count. A fetch reads
+  // few rows of each page, whatever the size. An application that reads its files itself gets no further requests.
+  uint64_t SharedPartBytes(uint64_t limit, size_t contexts) const {
+    const bool by_bytes = !positions && !reads_host_files && limit / contexts >= ReadAheadSettings().query_bytes;
+    return by_bytes ? ReadAheadSettings().part_bytes.load() : UINT64_MAX;
   }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
@@ -1169,7 +1192,8 @@ class Plan final : public ScanPlan {
     // The same choice as in State::PlanRanges.
     const bool few = metadata.groups.size() <= contexts / 2;
     const bool may_split = std::ranges::any_of(metadata.groups, [&](const auto& g) {
-      return few ? g.rows > range_rows : g.rows && PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts) > 1;
+      return g.rows && (few ? PartsShared(g, projection.outputs, SharedPartBytes(cap, contexts))
+                            : PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts)) > 1;
     });
     WorkingBound variable(cap);
     for (const auto& group : metadata.groups) {
@@ -1382,9 +1406,10 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
     return total;
   }
-  uint64_t VisibleRows(const RowGroup& group) const {
-    const auto rows = static_cast<uint64_t>(group.rows);
-    return hidden ? rows - hidden->Count(group.ordinal, group.ordinal + rows) : rows;
+  uint64_t VisibleRows(const RowGroup& group) const { return VisibleRows(group, 0, group.rows); }
+  uint64_t VisibleRows(const RowGroup& group, int64_t begin, int64_t end) const {
+    const auto rows = static_cast<uint64_t>(end - begin);
+    return hidden ? rows - hidden->Count(group.ordinal + begin, group.ordinal + end) : rows;
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
   bool HidesRows() const override { return hidden != nullptr; }
@@ -1908,13 +1933,12 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uin
   for (const auto& group : groups)
     if (survives(group) && ++survivors > contexts / 2) return;
   if (!survivors) return;
+  const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   for (size_t g = 0; g < groups.size(); ++g) {
     const auto& group = groups[GroupAt(g)];
-    if (group.rows <= plan_.range_rows || !survives(group)) continue;
-    auto readers = contexts / survivors;
-    if (!group.indexed) readers = std::min(readers, kUnindexedReaders);
-    const auto count = std::min<uint64_t>(1 + (group.rows - 1) / plan_.range_rows, readers);
-    if (boundaries_.empty()) boundaries_.reserve(contexts - survivors);
+    if (!survives(group)) continue;
+    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes), contexts / survivors);
+    if (count > 1 && boundaries_.empty()) boundaries_.reserve(contexts - survivors);
     split(g, count);
   }
 }
@@ -1934,15 +1958,23 @@ std::optional<State::Range> State::RangeAt(size_t ticket) const {
   return range;
 }
 
-// With `whole`, this is all that is left of a row group: one reader does with less work what several do sooner.
-State::Part State::NextPart(bool whole) const {
+// With `larger`, this takes those behind it in its row group as well: all that were made to read ahead, and otherwise about
+// as many rows as a part has whose bytes do not count. One reader does with less work what several do sooner.
+State::Part State::NextPart(bool larger) const {
   const auto ticket = next_ticket_.load(std::memory_order_seq_cst);
   Part part{ticket, ticket + 1, RangeAt(ticket)};
   auto& range = part.range;
   if (range && plan_.metadata.groups[range->group].ordinal + range->begin >= end_row_) range.reset();
-  if (range && whole && range->split) {
-    for (auto more = RangeAt(part.next); more && more->group == range->group; more = RangeAt(++part.next)) range->end = more->end;
-    range->split = range->begin != 0;
+  if (range && larger && range->split) {
+    const auto rows = static_cast<uint64_t>(plan_.metadata.groups[range->group].rows);
+    const auto enough = parts_ahead_ ? rows : rows / (1 + (rows - 1) / plan_.range_rows);
+    while (range->end < rows) {
+      const auto more = RangeAt(part.next);
+      if (range->end - range->begin + (more->end - more->begin) / 2 >= enough) break;
+      range->end = more->end;
+      ++part.next;
+    }
+    range->split = range->begin || range->end < rows;
   }
   return part;
 }
@@ -1975,12 +2007,12 @@ bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
 // The next part if a context may take it. Each one holds the pages and the values that it works on. So a further one
 // starts only if there is room for that beside what the others will still take. The first one always starts, and nobody
 // waits with a part in hand: the parts are taken in the order of their rows, which a stage can need.
-std::optional<State::Part> State::MayRead(Context& context, bool whole) {
+std::optional<State::Part> State::MayRead(Context& context, bool larger) {
   EndRead(context);
   if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
   for (bool noted = false;;) {
     const auto room = room_.load(std::memory_order_seq_cst);
-    const auto part = NextPart(whole);
+    const auto part = NextPart(larger);
     const auto needs = part.range ? Needs(*part.range) : 0;
     context.counted = true;
     context.starting = needs;
@@ -2013,7 +2045,7 @@ void State::EndRead(Context& context) {
 // Wakes the contexts that rest if one of them may go on now, or if there is nothing left for them.
 void State::NoteRoom(QueryState& query) {
   if (!resting_.load(std::memory_order_seq_cst)) return;
-  const auto part = NextPart(parts_ahead_ && query.OthersWork());
+  const auto part = NextPart(query.OthersWork());
   if (part.range && !HasRoom(starting_.load(std::memory_order_seq_cst), Needs(*part.range))) return;
   room_.fetch_add(1, std::memory_order_seq_cst);
   query.Wake();
@@ -2525,9 +2557,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     do {
       std::optional<Part> part;
       do {
-        // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. Where
-        // there are few row groups, each reader needs a part to have work at all.
-        part = MayRead(context, parts_ahead_ && query.OthersWork());
+        // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. The same
+        // holds for parts of few rows with many bytes.
+        part = MayRead(context, query.OthersWork());
         if (!part) return {ScanStatus::Waiting, {}, 0};
       } while (part->range && !Claim(context, *part));
       if (!part->range) {
@@ -2576,11 +2608,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     if (!MatchesKeys(layout, group, selected_, work.runtime_filters)) {
       if (auto* op = ProfileScope::Current()) {
-        ProfileSlot::Add(op->op.row_groups_pruned, 1);
-        ProfileSlot::Add(op->op.runtime_filter_rows_in, plan_.VisibleRows(group));
-        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, plan_.VisibleRows(group));
+        const auto rows = plan_.VisibleRows(group, context.begin, context.end);
+        if (!context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
+        ProfileSlot::Add(op->op.runtime_filter_rows_in, rows);
+        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, rows);
       }
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
     }
     context.row = context.begin;
     if (hidden_) context.hidden_at = hidden_->From(group.ordinal + context.begin);

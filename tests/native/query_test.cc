@@ -286,6 +286,29 @@ void LiteralQueries() {
   CHECK(Values(chained) == (std::vector<Cell>{12, 14}));
 }
 
+// All sizes of a DOUBLE at all scales. The Python tests compare the digits with exact fractions.
+void FloatToDecimalSizes() {
+  using namespace quixote::detail;
+  for (int exponent = 0; exponent < 2047; ++exponent) {
+    for (const uint64_t mantissa : {uint64_t{0}, uint64_t{1}, uint64_t{0x8000000000000}, uint64_t{0xfffffffffffff}}) {
+      const auto number = std::bit_cast<double>(static_cast<uint64_t>(exponent) << 52 | mantissa);
+      for (int scale = 0; scale <= 38; ++scale) {
+        const auto type = Type::Decimal128(38, scale);
+        Int128 cut = 0, rounded = 0, negative = 0;
+        const bool fits = FloatToDecimal(number, type, false, cut);
+        if (!fits || !FloatToDecimal(number, type, true, rounded)) {
+          CHECK(number >= std::pow(10.0, 38 - scale) * 0.999999999999999);
+          continue;
+        }
+        CHECK(number <= std::pow(10.0, 38 - scale));
+        CHECK(rounded - cut == 0 || rounded - cut == 1);
+        CHECK(FloatToDecimal(-number, type, true, negative) && negative == -rounded);
+        if (!scale) CHECK(cut == static_cast<Int128>(number));
+      }
+    }
+  }
+}
+
 void DecimalFloat32Limits() {
   using namespace quixote::detail;
   // Nearest binary32 values for coefficient / 10 and coefficient / 10^38.
@@ -3941,6 +3964,7 @@ int main() {
       expect_type_err(Lit(int64_t{1}).Translate(LitUtf8("a"), LitUtf8("b")));
     }
     FixedWidthIntegers();
+    FloatToDecimalSizes();
     DecimalFloat32Limits();
     DecimalFloat64Limits();
     DecimalQueries();

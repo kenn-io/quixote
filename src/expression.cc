@@ -11,6 +11,7 @@
 #include "query.h"
 #include "sort.h"
 #include "string_search_block.h"
+#include "temporal.h"
 
 #include <algorithm>
 #include <functional>
@@ -220,6 +221,15 @@ Expr Expr::ListAgg(std::vector<SortKey> order_by) const {
 Expr Expr::First(std::vector<SortKey> order_by) const {
   return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "first");
 }
+Expr Expr::Last(std::vector<SortKey> order_by) const {
+  if (order_by.empty()) throw EngineError(ErrorCode::Invalid, "last requires an order, because rows have none of their own");
+  // The last row is the first one in the opposite order.
+  for (auto& key : order_by) {
+    key.descending = !key.descending;
+    key.nulls_first = !key.nulls_first;
+  }
+  return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "last", 0, {}, true);
+}
 Expr Expr::ArgMin(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), false); }
 Expr Expr::ArgMax(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), true); }
 Expr detail::ExprAccess::ArgExtreme(Expr value, Expr by, bool max, std::optional<Expr> condition,
@@ -372,6 +382,47 @@ Expr Expr::DateTrunc(std::string unit) const {
   auto it = std::ranges::find(units, unit);
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_trunc unit: " + unit);
   return detail::ExprAccess::Make({detail::Op::DateTrunc, std::move(unit), it - units, Type::Date32, node_});
+}
+Expr Expr::TimeBucket(int64_t count, std::string unit) const {
+  constexpr int64_t kDay = 86'400'000'000;
+  struct Unit { std::string_view name; int64_t months, micros; };
+  constexpr Unit units[]{{"year", 12, 0}, {"quarter", 3, 0}, {"month", 1, 0}, {"week", 0, 7 * kDay}, {"day", 0, kDay},
+                         {"hour", 0, kDay / 24}, {"minute", 0, kDay / 1440}, {"second", 0, 1'000'000}, {"millisecond", 0, 1000},
+                         {"microsecond", 0, 1}};
+  const auto it = std::ranges::find(units, unit, &Unit::name);
+  if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid time_bucket unit: " + unit);
+  const auto months = detail::Int128{count} * it->months, micros = detail::Int128{count} * it->micros;
+  (void)detail::StepsToBucket(Type::Date32, months, micros);
+  // `length` tells whether these are months.
+  return detail::ExprAccess::Make({.op = detail::Op::TimeBucket, .name = std::to_string(count) + " " + unit,
+                                   .value = static_cast<int64_t>(months + micros), .left = node_, .length = months != 0});
+}
+detail::BucketSteps detail::StepsToBucket(const Type& type, Int128 months, Int128 micros) {
+  constexpr int64_t kDay = 86'400'000'000;
+  if (months < 0 || micros < 0 || months + micros == 0) throw EngineError(ErrorCode::Invalid, "time_bucket requires a positive interval");
+  if (months > INT32_MAX || micros > INT64_MAX / 3) throw EngineError(ErrorCode::Invalid, "time_bucket interval is out of range");
+  const Type source = type.is_date() ? Type::Date32 : type;
+  // One of these units is what DateTrunc computes, faster.
+  if (months == 12 || months == 3 || months == 1)
+    return {source, months == 12 ? DateUnit::Year : months == 3 ? DateUnit::Quarter : DateUnit::Month, 0, source};
+  if (months) return {source, {}, -static_cast<int64_t>(months), source};
+  if (type.is_date()) {
+    // Midnight starts a bucket if the width divides a day.
+    if (kDay % micros == 0) return {source, {}, 0, source};
+    if (micros % kDay == 0) return {source, {}, static_cast<int64_t>(micros / kDay), source};
+  }
+  // Whole seconds or milliseconds cannot hold the start of a bucket that is no multiple of them.
+  Type result = source;
+  if (!type.is_date() && ((type.unit() == TimeUnit::Second && micros % 1'000'000) || (type.unit() == TimeUnit::Milli && micros % 1000)))
+    result = Type::Timestamp(TimeUnit::Micro, type.timezone());
+  // Seconds and milliseconds reach every date. A width that nanoseconds cannot hold is whole microseconds.
+  const Type stamp = type.is_date() ? micros % 1000      ? Type::TimestampUs()
+                                    : micros % 1'000'000 ? Type::Timestamp(TimeUnit::Milli)
+                                                         : Type::Timestamp(TimeUnit::Second)
+                     : result.unit() == TimeUnit::Nano && micros > INT64_MAX / 1000
+                         ? Type::Timestamp(TimeUnit::Micro, type.timezone())
+                         : result;
+  return {stamp, {}, static_cast<int64_t>(micros * TicksPerSecond(stamp.unit()) / 1'000'000), result};
 }
 Expr Expr::DayOfWeek() const { return detail::ExprAccess::Make({detail::Op::DayOfWeek, {}, 0, Type::Int64, node_}); }
 Expr Expr::IsoDayOfWeek() const { return detail::ExprAccess::Make({detail::Op::IsoDayOfWeek, {}, 0, Type::Int64, node_}); }
@@ -1547,6 +1598,25 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = out_type;
     result->nullable = nullable;
     return {result, {"case(" + left.field.name + ")", out_type, nullable}};
+  }();
+  if (node.op == Op::TimeBucket && !node.name.empty()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto type = left.field.type;
+    if (!type.is_date() && type.id() != TypeId::Timestamp)
+      throw EngineError(ErrorCode::Type, "time_bucket requires Date32, Date64 or Timestamp");
+    const auto steps = StepsToBucket(type, node.length ? node.value : 0, node.length ? 0 : node.value);
+    left.field = {"time_bucket(" + left.field.name + ", '" + node.name + "')", type, left.field.nullable, {}};
+    if (type.is_date()) Widen(left, Type::Date32);  // A Date64 can hold a time of day, which does not count.
+    Widen(left, steps.from);
+    if (steps.unit || steps.width) {
+      result->op = steps.unit ? Op::DateTrunc : Op::TimeBucket;
+      result->value = steps.unit ? static_cast<int64_t>(*steps.unit) : steps.width;
+      result->type = steps.from;
+      result->nullable = left.field.nullable;
+      result->left = std::exchange(left.expr, result);
+    }
+    Widen(left, steps.type);
+    if (type.is_date()) Widen(left, type);  // By way of a Date32 again, so that the result is at midnight.
+    return left;
   }();
   if (node.op >= Op::Year) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;

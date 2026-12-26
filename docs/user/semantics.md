@@ -45,13 +45,14 @@ nulls included, into a list. Without `order_by` the values can come in any
 order, and it can change between runs. Rows that tie come in any order too.
 
 `first(order_by=...)` returns the value in the first row of a group, which can
-be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
+be null. Without `order_by` it is any row. `last(order_by=...)` takes the last row
+and needs the order. As in a sort, a null key comes last, so it wins unless you use
+`SortKey("ts", nulls_first=True)`. `arg_max(by)` and `arg_min(by)` return
 the value in the row where `by` is greatest or least, leaving out rows where
 either is null.
 
 Where rows tie, these take the one that stands first in the source: files in
-their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
-stands last. So the closing price of a bar is the same in every run, also if
+their order, and rows in theirs. `last` takes the one that stands last. So the closing price of a bar is the same in every run, also if
 several trades have its last time. `first()` in descending order gives the first
 of those trades, and not the last one. This holds for a scan, a table or a stream,
 with or without filters, computed columns and a limit. The rows that `unnest` makes
@@ -144,7 +145,9 @@ divisions, floating-point sums and averages return Float64. A decimal becomes th
 Float64, in a cast, a comparison, a division and an average. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
-between numeric types; reducing a decimal's scale truncates toward zero. Use
+between numeric types; reducing a decimal's scale truncates toward zero, and so
+does a cast from a floating-point number to a decimal: 0.29 is stored as a little
+less, and becomes 0.28 with two digits. Use
 `try_cast(type)` to return null instead of raising when a conversion or
 overflow fails; errors from the input expression still propagate.
 
@@ -250,6 +253,14 @@ on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
 unrepresentable start raises an overflow error.
+
+`ts.time_bucket(timedelta(minutes=15))` returns the start of the bucket that a date or
+timestamp lies in. The width can also be a pair such as `(3, "month")`, with the units of
+`date_add_interval`. As in SQL and DuckDB, buckets of months count from January 2000 and all
+others from Monday, 3 January 2000, in UTC. A day is always 24 hours. The result has the
+type of the input. Only if a column of whole seconds or milliseconds cannot hold the starts, as with
+a width of 1.5 seconds, they come in microseconds. On a date, a width that divides a day gives the date.
+
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.
@@ -592,6 +603,34 @@ It takes the aggregates of [window functions](#window-functions), and also
 types: a sum of integers is a decimal, and null without rows. A count is then zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
+
+### Missing rows of a series
+
+`bars.fill_gaps("minute", by="sym", every=timedelta(minutes=1), carry="close", zero="volume")`
+adds a row for each minute that is missing between two bars of a symbol. It adds none
+before the first or after the last bar. All rows of the input stay as they are, with
+their nulls.
+
+An added row has the keys and its own time. For the other columns, say what it gets:
+
+- `carry`: the last value of the series that is not null.
+  `within=timedelta(minutes=5)` carries no value for longer than that.
+- `zero`: 0. The column must hold numbers.
+- Any column that you do not name is null.
+
+The times of a series must lie whole steps apart. A time in between is an error that
+names the series. For timestamps, and for dates with a step of whole days, `time_bucket` with the
+width of the step gives times that fit. Its days begin at midnight UTC, also in a column with another time zone. Several rows can have the same
+time. All of them stay, and the last one in the order of the input is carried on. Rows without
+a time stay too and count for nothing. Null in a key is a series of its own.
+
+A step is a fixed length of time: one day is always 24 hours, also in a time zone with
+daylight saving time. For local days, fill a column of dates. Months are not supported.
+The time can be a timestamp, date, time of day or integer, and for an integer the step
+is an integer. As after a window, sort the result if its order matters.
+
+The input is sorted and can [spill to disk](#disk-spilling) like that of a window. The rows that
+are added take no memory of their own until something keeps them.
 
 ## Execution and lifetimes
 
