@@ -113,12 +113,14 @@ class FilteredCollect {
       } else {
         TakeRoom(local);
         try {
-          if (local.batches.size() == local.batches.capacity()) local.batches.reserve(2 * local.batches.size() + 1);
           const auto selection = SelectRows(local.scratch, *plan_, columns, local.begin, count,
                                             local.selection, output_->filter_op);
-          if (!selection.empty())
+          if (!selection.empty()) {
+            // Later it would be too late to take the rows again.
+            if (local.batches.size() == local.batches.capacity()) local.batches.reserve(2 * local.batches.size() + 1);
             result = Project(budget_, resource_.get(), local.scratch,
                 *plan_, columns, local.begin, count, Selection{selection});
+          }
         } catch (const EngineError& error) {
           // Texts that the expressions build can be too large for so many rows. The rows belong to this context, and
           // nothing outside of it has happened yet. So it takes them again, a quarter of them at a time.
