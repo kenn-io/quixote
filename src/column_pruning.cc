@@ -803,6 +803,7 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
     auto bounds = input->allow_join_bounds && table.readers == 1 ? std::make_shared<SourceBounds>() : nullptr;
     auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open, bounds));
     opened->bounds = std::move(bounds);
+    opened->estimated_rows = input->estimated_rows;
     remaps.tables.emplace(input, OpenedTable{std::move(opened), std::move(map)});
   }
   PruneProducers(producers, demand, remaps, analysis);
