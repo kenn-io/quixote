@@ -886,7 +886,7 @@ bool AddNames(PlannerState& st, const QueryAst& query, std::vector<ColumnRef>& o
       continue;
     }
     ColumnRef c;
-    c.name = it.alias.empty() ? ExprDefaultName(it.expr, {}) : it.alias;
+    c.name = OutputName(it, {});
     c.type = Type::Struct({{"field", Type::Int64}});  // it could be one, and then its name can stand before that of a field
     out.push_back(std::move(c));
   }
@@ -1020,10 +1020,10 @@ std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_
   OuterParts parts(outer, *sel, own, replace);
   for (auto& it : sel->items) {
     // The item keeps the name that it has from its text.
-    const auto name = it.alias.empty() && it.expr.kind != ExprKind::Star ? ExprDefaultName(it.expr, outer) : "";
+    auto name = it.expr.kind == ExprKind::Star ? std::string() : OutputName(it, outer);
     if (!parts.Visit(it.expr)) continue;
     changed = true;
-    if (it.alias.empty()) it.alias = name;
+    it.label = std::move(name);
   }
   if (sel->where) changed |= parts.Visit(*sel->where);
   changed |= parts.Visit(sel->group_by);

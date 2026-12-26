@@ -499,6 +499,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// The name of an output, before one that repeats it gets another.
+std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& cols);
 // Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
                                              const std::vector<ColumnRef>& cols);

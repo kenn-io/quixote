@@ -285,6 +285,11 @@ std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& co
   return "expr";
 }
 
+std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& cols) {
+  if (!item.alias.empty()) return item.alias;
+  return item.label.empty() ? ExprDefaultName(item.expr, cols) : item.label;
+}
+
 // ============================================================================
 // Catalog Lookup & Table / FROM Planning
 // ============================================================================
@@ -2814,7 +2819,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   std::vector<std::string> raw_names;
   raw_names.reserve(items.size());
   for (const auto& it : items) {
-    raw_names.push_back(!it.alias.empty() ? it.alias : ExprDefaultName(it.expr, rel.columns));
+    raw_names.push_back(OutputName(it, rel.columns));
   }
 
   // 2b. Resolve named WINDOW definitions and expand OVER w / OVER (w ...) references.

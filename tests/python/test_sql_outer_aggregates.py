@@ -8,6 +8,7 @@ import quixote as qe
 T = pa.table({"id": range(1, 11), "g": [1, 1, 2, 2, 2, None, 3, 3, None, 4], "h": ["a", "b", "a", "a", None, "b", "b", "b", "a", "c"],
               "v": [5, 7, 1, None, 9, 4, None, None, 12, 3]})
 S = pa.table({"s": [{"a": 1, "b": 2}, {"a": 1, "b": 9}, {"a": 2, "b": 4}, {"a": 7, "b": 5}, None], "v": [1, 2, 3, 4, 5]})
+F = pa.table({"s": [{"a": 1}, {"a": 1}, {"a": 10}], "a": [10, 1, 3]})
 U = pa.table({"g": [0, 1, 1, 2, 2, None, 3, 5], "h": ["a", "a", "b", "b", None, "a", "c", "b"], "v": [3, 12, 5, 7, 10, 4, 16, 0]})
 
 
@@ -15,7 +16,7 @@ U = pa.table({"g": [0, 1, 1, 2, 2, None, 3, 5], "h": ["a", "a", "b", "b", None, 
 def connections():
     with qe.Session() as session, duckdb.connect() as duck:
         for connection in (session, duck):
-            for name, table in (("t", T), ("u", U), ("st", S), ("none", T.slice(0, 0))):
+            for name, table in (("t", T), ("u", U), ("st", S), ("f", F), ("none", T.slice(0, 0))):
                 connection.register(name, table)
         yield session, duck
 
@@ -132,9 +133,23 @@ def test_order(connections):
     assert pa.table(session.sql(query).collect())["h"].to_pylist() == [h for h, in duck.execute(query).fetchall()]
 
 
-def test_names_of_columns(connections):
-    query = "SELECT (SELECT max(\"sum(t.v)\") FROM (SELECT sum(t.v) FROM u) q) AS m FROM t"
+@pytest.mark.parametrize("query", [
+    # An output without an alias has the name of the field, but no clause can mean it by that name. The other a is the column.
+    "SELECT s.a, a FROM f GROUP BY s.a, a HAVING EXISTS (SELECT s.a FROM u WHERE a = 10)",
+    "SELECT s.a, a, (SELECT s.a FROM u WHERE a = 10 LIMIT 1) AS r FROM f GROUP BY s.a, a",
+    "SELECT s.a, a, (SELECT s.a FROM u WHERE a > 1 ORDER BY a LIMIT 1) AS r FROM f GROUP BY s.a, a",
+    "SELECT s.a, a, (SELECT max(a) FROM (SELECT s.a FROM u WHERE a = 10) q) AS r FROM f GROUP BY s.a, a",
+    "SELECT s.a, a, (SELECT max(a) FROM (SELECT s.a FROM u WHERE a = 10 UNION ALL SELECT s.a + 5) q) AS r FROM f GROUP BY s.a, a",
+    # One that the query gives can be meant.
+    "SELECT s.a, a, (SELECT s.a AS b FROM u WHERE b = 10 LIMIT 1) AS r FROM f GROUP BY s.a, a",
+])
+def test_names_of_fields(connections, query):
     compare(connections, query)
+
+
+def test_names_of_columns(connections):
+    compare(connections, "SELECT (SELECT max(\"sum(t.v)\") FROM (SELECT sum(t.v) FROM u) q) AS m FROM t")
+    compare(connections, "SELECT s.a, (SELECT max(a) FROM (SELECT s.a FROM u) q) AS m FROM st GROUP BY s.a")
 
 
 @pytest.mark.parametrize("query, kind, message", [
