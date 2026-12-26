@@ -116,6 +116,14 @@ Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, 
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
   return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
 }
+Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
+  auto node = Get(expr);
+  node.type = std::move(type);
+  return Make(std::move(node));
+}
+Expr detail::ExprAccess::SliceAt(Expr value, Expr position) {
+  return Make({Op::Slice, {}, 0, Type::Utf8, value.node_, position.node_});
+}
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -1101,6 +1109,22 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     const auto name = lookup ? "map_get" : node.op == Op::MapKeys ? "map_keys" : "map_values";
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    result->left = left.expr;
+    result->type = left.field.type;
+    result->nullable = left.field.nullable;
+    auto name = "slice(" + left.field.name;
+    const auto position = [&](const TreePtr<const ExprNode>& at) {
+      auto bound = Bind(*at, input, false, extract);
+      if (!bound.field.type.integer_bits()) throw EngineError(ErrorCode::Type, "slice requires integer positions");
+      result->nullable |= bound.field.nullable;
+      name += ", " + bound.field.name;
+      return std::move(bound.expr);
+    };
+    result->right = position(node.right);
+    if (node.otherwise) result->otherwise = position(node.otherwise);
+    return {result, {name + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
