@@ -1084,21 +1084,53 @@ void ASourceReusesItsMemory() {
   }
 }
 
-// A batch does not have the schema that the source had. Its release function waits until the source is cancelled.
-void AChangedSchemaIsToldFirst() {
+// The same within one call, which can be one of a function too.
+void ACallWaitsForItsOwnMemory() {
+  const auto lets_go_and_waits = [] {
+    std::latch gone{1};
+    {
+      const std::shared_ptr<int64_t> value(new int64_t(1), [&](auto* data) { gone.count_down(); delete data; });
+      const auto memory = detail::Buffer::Import(std::make_shared<detail::MemoryLedger>(), value, std::as_bytes(std::span(value.get(), 1)));
+    }
+    gone.wait();
+  };
+  struct Waits final : BatchSource {
+    explicit Waits(std::function<void()> body) : body(std::move(body)) {}
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override {
+      body();
+      if (calls++ == 20) return {};
+      return Row(1);
+    }
+    void RequestCancel() noexcept override {}
+    const std::function<void()> body;
+    int calls = 0;
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  Session session(runtime, 32 * MiB);
+  session.RegisterFunction("acme_waits", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<Function>(lets_go_and_waits); }});
+  session.RegisterQuery("t", From(session, std::make_shared<Waits>(lets_go_and_waits)));
+  CHECK(Values(session.Sql("SELECT CAST(sum(acme_waits(x)) AS BIGINT) AS n FROM t").Collect()) == Cells{20});
+}
+
+// A batch does not have the schema that the source had, or the source throws while it holds one. Its release function waits
+// until the source is cancelled.
+void AnErrorIsToldFirst(bool throws) {
   struct Changing final : BatchSource {
-    Changing(int a) : at(a) {}
+    Changing(int a, bool t) : at(a), throws(t) {}
     const Schema& schema() const override { return kX; }
     std::optional<Batch> Next() override {
       const bool wrong = calls++ == at;
       const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(1, 1), [this, wrong](auto* data) { if (wrong) cancelled.wait(); delete data; });
       std::vector<detail::Column> columns;
       columns.emplace_back(detail::Buffer::Import(ledger, values, std::as_bytes(std::span(*values))));
+      if (wrong && throws) throw EngineError(ErrorCode::Type, "a broken row");
       return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), wrong ? other : kX, 1, columns);
     }
     void RequestCancel() noexcept override { cancelled.count_down(); }
     const Schema other{{{"y", Type::Int64, false, {}}}, {}};
     const int at;
+    const bool throws;
     int calls = 0;
     std::latch cancelled{1};
     std::shared_ptr<detail::MemoryLedger> ledger = std::make_shared<detail::MemoryLedger>();
@@ -1107,7 +1139,7 @@ void AChangedSchemaIsToldFirst() {
   for (const bool all : {false, true}) for (const int at : {0, 1, 5, 30}) {
     const Quick quick(all);
     Session session(runtime, 32 * MiB);
-    CHECK(Fails([&] { (void)session.FromSource(std::make_shared<Changing>(at)).Select({Col("x").Sum()}).Collect(); }).code() == ErrorCode::Type);
+    CHECK(Fails([&] { (void)session.FromSource(std::make_shared<Changing>(at, throws)).Select({Col("x").Sum()}).Collect(); }).code() == ErrorCode::Type);
   }
 }
 
@@ -1132,8 +1164,10 @@ int main(int count, char** names) {
       {"empty", EmptyBatchesCountToo},
       {"large", LargeArraysDoNotPileUp},
       {"no memory", ABatchNeedsNoMemoryToWait},
-      {"changed", AChangedSchemaIsToldFirst},
+      {"changed", [] { AnErrorIsToldFirst(false); }},
+      {"throws", [] { AnErrorIsToldFirst(true); }},
       {"reuses", ASourceReusesItsMemory},
+      {"waits for itself", ACallWaitsForItsOwnMemory},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
       {"calls end", ACancelEndsTheCalls},
       {"released", AStreamIsReleasedOnce},

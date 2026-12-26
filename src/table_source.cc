@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "table_source.h"
 #include "cancel_token.h"
+#include "memory.h"
 #include "pipeline.h"
 #include "scan_predicate.h"
 #include "stack_guard.h"
@@ -252,6 +253,7 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
 }
 
 std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query) {
+  const ApplicationCall call;
   if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query);
   return source.Next();
 }
