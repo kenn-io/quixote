@@ -28,6 +28,7 @@
 #include "executor.h"
 #include "quixote/error.h"
 #include "task_trace.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 
@@ -1728,6 +1729,13 @@ TableVersion::TableVersion(Value value) : value_(std::move(value)) {
   if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
     throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
                                            (value_.is_null() ? "NULL" : value_.type().ToString()));
+  if (id != TypeId::Timestamp || value_.type().unit() == TimeUnit::Micro) return;
+  const auto unit = value_.type().unit();
+  int64_t micros = 0, back = 0;
+  if (!detail::ConvertTicks(value_.as_int64(), unit, TimeUnit::Micro, micros) ||
+      !detail::ConvertTicks(micros, TimeUnit::Micro, unit, back) || back != value_.as_int64())
+    throw EngineError(ErrorCode::Type, "the time of a version has microseconds, which cannot hold " + value_.ToString());
+  value_ = Value::Temporal(Type::Timestamp(TimeUnit::Micro, std::string(value_.type().timezone())), micros);
 }
 
 TableVersion::Kind TableVersion::kind() const noexcept {
