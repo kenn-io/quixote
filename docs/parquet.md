@@ -313,7 +313,8 @@ establish a throughput improvement.
 `query.sink_parquet(path, *, compression="zstd", row_group_rows=131072,
 page_rows=8192, overwrite=False, memory_limit=None, max_contexts=None)` executes
 the query and returns None after footer, close and publication complete. Native
-callers use `WriteParquet(query, path, ParquetWriteOptions, ExecutionOptions)`.
+callers use `WriteParquet(query, path, ParquetWriteOptions, ExecutionOptions)`, or
+pass an `OutputFile` of their own instead of the path.
 Both entry points use the same scheduled sink. `max_contexts` limits producers
 and, independently, column preparation. Preparation is also capped by the number
 of columns and runtime CPU capacity; `max_contexts=1` is a serial encoding control.

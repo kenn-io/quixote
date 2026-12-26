@@ -229,7 +229,7 @@ void WaitsForAReadAfterALimit() {
     Session session(runtime, 32 << 20);
     std::ofstream(path) << "original";
     const auto late = std::make_shared<Late>(Ids(session, 5).Collect(), fails);
-    session.RegisterFunction("acme_pass", {Type::Int64}, Type::Int64, [&] { return std::make_shared<Pass>(*late); });
+    session.RegisterFunction("acme_pass", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<Pass>(*late); }});
     std::optional<ErrorCode> error;
     std::thread writer([&] {
       try { WriteVortex(session.Sql("SELECT acme_pass(id) AS id FROM s LIMIT 3", {{"s", session.FromSource(late)}}), path, {.overwrite = true}); }
