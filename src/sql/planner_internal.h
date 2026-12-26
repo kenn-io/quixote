@@ -264,8 +264,9 @@ struct StatementState {
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
   const detail::CatalogSnapshot catalog;
-  // The wall clock in UTC, for current_date, now() and so on. That of the statement around this one, if any.
-  const int64_t time_us;
+  // The wall clock in UTC, for current_date, now() and so on. That of the statement around this one, if any. Only
+  // ReadAlone() changes it, before anything is planned with it.
+  int64_t time_us;
   // Calls of table functions, and tables of catalogs that do not promise one moment for a statement.
   detail::HostTables host_tables;
   // Shared with a statement around this one. See ActiveStatement::Reads.
@@ -280,6 +281,7 @@ struct StatementState {
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
+  const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;
 };

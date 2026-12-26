@@ -163,9 +163,12 @@ std::vector<std::string> NamesOfReference(std::vector<std::string> names, const 
 }  // namespace
 
 namespace {
-int64_t TimeFor(const detail::ActiveStatement& active) {
-  if (const auto* outer = active.Reads()) return outer->time_us;
+int64_t Now() {
   return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+int64_t TimeFor(const detail::ActiveStatement& active) {
+  const auto* outer = active.Reads();
+  return outer ? outer->time_us : Now();
 }
 }  // namespace
 
@@ -175,7 +178,7 @@ StatementState::StatementState(const detail::ActiveStatement& active, std::optio
 StatementState::StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
     : active(active), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
-      reads(active.Reads() ? active.Reads() : &own_reads_), own_reads_{this->time_us} {
+      reads(active.Reads() ? active.Reads() : &own_reads_), given_time_(time_us.has_value()), own_reads_{this->time_us} {
   reads->hosts.push_back(this->catalog.hosts);
   previous_reads_ = active.SetReads(reads);
 }
@@ -188,6 +191,7 @@ StatementState::~StatementState() {
 void StatementState::ReadAlone() noexcept {
   active.ReadAlone();
   if (reads == &own_reads_) return;
+  if (!given_time_) time_us = own_reads_.time_us = Now();
   own_reads_.hosts.splice(own_reads_.hosts.end(), reads->hosts, std::prev(reads->hosts.end()));
   active.SetReads(reads = &own_reads_);
 }

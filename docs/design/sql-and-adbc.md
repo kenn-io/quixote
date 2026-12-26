@@ -155,7 +155,7 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   that answer on, one `Commit` or `Rollback` follows; the destructor rolls back, so a
   statement that is only planned does too. The object keeps the transaction, while those
   of the other catalogs end with the planning. Such a statement never shares the
-  transaction of a statement around it, because it ends its own
+  transaction or the time of a statement around it, because it ends its own
   (`StatementState::ReadAlone`). The thread of the caller reads the query as a stream and
   gives each batch to the one writer. A stream says that it has ended only when all tasks
   of the query have, so an error behind a `LIMIT` still prevents the commit. While the

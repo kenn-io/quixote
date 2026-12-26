@@ -672,6 +672,19 @@ void StatementsInsideOfCalls() {
   CHECK(f.Column(0, "log") == (Cells{1, 1, 2, 3}) && f.Column(0).size() == 3);
 }
 
+// An INSERT that a lookup runs has a time of its own too, as it has a moment of its own for its tables.
+void AnInsertInALookupHasItsOwnTime() {
+  Fixture f;
+  const std::string now = "date_diff('microsecond', TIMESTAMP '2020-01-01', now()::TIMESTAMP)";
+  f.store->on_read = [&](const BindContext&) {
+    const auto before = std::chrono::system_clock::now();
+    while (std::chrono::system_clock::now() - before < std::chrono::microseconds(2)) std::this_thread::yield();
+    f.session.Execute("INSERT INTO store.s.log SELECT " + now);
+  };
+  const auto around = Values(*f.session.Execute("SELECT " + now + " FROM store.s.view").table, 0).at(0);
+  CHECK(f.Column(0, "log").size() == 1 && f.Column(0, "log").at(0) > around);
+}
+
 // What a call of the writer or the transaction reads is not from the moment of a lookup around the INSERT, which is older.
 // It does not matter which session runs the INSERT.
 void CallsReadTheirOwnMoment() {
@@ -865,6 +878,7 @@ int main() {
       {"more rows than memory", MoreRowsThanMemory},
       {"kept batches", BatchesThatAWriterKeeps},
       {"a moment of their own", CallsReadTheirOwnMoment},
+      {"a time of its own", AnInsertInALookupHasItsOwnTime},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
