@@ -72,6 +72,20 @@ def test_rows_of_a_table_and_of_a_stream(threads):
         assert rows.sort("g").collect().to_arrow().to_pylist() == [{k: r[k] for k in ("g", "a", "c")} for r in expected(ROWS)]
 
 
+@pytest.mark.parametrize("threads", [1, 8])
+def test_groups_that_spill(tmp_path, threads):
+    """Long texts, so that few rows are too many for the limit."""
+    rows = [{"g": n % 60, "t": n // 200, "s": f"{n} " + "x" * 9000} for n in range(400)]
+    table = pa.Table.from_batches(pa.Table.from_pylist(rows).to_batches(max_chunksize=8))
+    runtime = qe.Runtime(cpu_threads=threads, spill_directory=os.path.realpath(tmp_path))
+    session = qe.Session(runtime, query_memory_limit="3 MiB")
+    session.register("t", table)
+    result = session.sql("SELECT g, first(s ORDER BY t) AS a, last(s ORDER BY t) AS b FROM t GROUP BY g").collect().to_arrow().to_pylist()
+    assert {r["g"]: (int(r["a"].split()[0]), int(r["b"].split()[0])) for r in result} == {
+        g: (g, max(n for n in range(400) if n % 60 == g)) for g in range(60)}
+    assert runtime.stats()["total_spilled_bytes"] > 0
+
+
 @needs_parquet
 def test_without_groups(paths):
     session = qe.Session(qe.Runtime(cpu_threads=8))

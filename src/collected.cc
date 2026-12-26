@@ -133,9 +133,8 @@ int CompareEntries(const BoundExpr& expr, const Entry& a, const Entry& b) {
                      [&](size_t k) { return TakeValue(type(k), right); });
 }
 
-// Where the keys of a stored row start. Its fields are the condition, the value and the keys.
+// Where the keys of a row that Op::KeepFirst keeps start. Its fields are the condition, the value and the keys.
 const char* StoredKeys(std::span<const Field> fields, const char* at) {
-  at += sizeof(uint32_t);
   (void)TakeValue(fields[1].type, at);
   return at;
 }
@@ -270,6 +269,29 @@ std::string_view BuildList(const BoundExpr& expr, std::span<const Entry> entries
 }
 }  // namespace
 
+namespace {
+// The fields of a struct after its condition, each a validity byte and, unless null, its bytes.
+void PutFields(const Type& type, const Vector& values, uint64_t row, SmallWriter& writer, std::pmr::memory_resource* resource) {
+  const auto fields = type.fields();
+  for (size_t f = 1; f < fields.size(); ++f) {
+    const auto& field = fields[f].type;
+    const auto& column = values.packed_fields[f];
+    const bool valid = IsValid(column, row);
+    writer.Put(static_cast<uint8_t>(valid));
+    if (!valid) continue;
+    if (field.is_nested()) {
+      std::pmr::string cell(resource);
+      AppendCell(cell, field, CellAt(field, column, row));
+      writer.PutSized(cell);
+    } else if (field.has_byte_offsets()) {
+      writer.PutSized(*ReadString(column, row));
+    } else {
+      StoreNumber(field, ReadLane(column, row), [&](auto value) { writer.Put(value); });
+    }
+  }
+}
+}  // namespace
+
 void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr::string& out) {
   const auto before = out.size();
   try {
@@ -277,23 +299,7 @@ void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr
     if (!type.is_nested()) return StoreNumber(type, ReadLane(values, row), [&](auto value) { AppendBytes(out, value); });
     SmallWriter writer(out);
     writer.Put(uint32_t{0});
-    const auto fields = type.fields();
-    for (size_t f = 1; f < fields.size(); ++f) {
-      const auto& field = fields[f].type;
-      const auto& column = values.packed_fields[f];
-      const bool valid = IsValid(column, row);
-      writer.Put(static_cast<uint8_t>(valid));
-      if (!valid) continue;
-      if (field.is_nested()) {
-        std::pmr::string cell(out.get_allocator());
-        AppendCell(cell, field, CellAt(field, column, row));
-        writer.PutSized(cell);
-      } else if (field.has_byte_offsets()) {
-        writer.PutSized(*ReadString(column, row));
-      } else {
-        StoreNumber(field, ReadLane(column, row), [&](auto value) { writer.Put(value); });
-      }
-    }
+    PutFields(type, values, row, writer, out.get_allocator().resource());
     writer.Flush();
     const auto size = out.size() - before - sizeof(uint32_t);
     if (size > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "value too long to collect");
@@ -306,30 +312,38 @@ void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr
 }
 
 namespace {
-// The bytes of Op::KeepFirst end with the place of the row, if there are keys. Less is better.
+// Row numbers have less than 48 bits. Less is better.
+constexpr size_t kPlaceBytes = 6;
 uint64_t PlaceOf(const BoundExpr& aggregate, const Vector& values, uint64_t row) {
   const auto place = values.place + row;
-  return aggregate.decimal & ExprAccess::kLatestPlace ? ~place : place;
+  return (aggregate.decimal & ExprAccess::kLatestPlace ? ~place : place) & ((uint64_t{1} << 48) - 1);
 }
 uint64_t StoredPlace(std::string_view state) {
-  uint64_t place;
-  std::memcpy(&place, state.data() + state.size() - sizeof(place), sizeof(place));
+  uint64_t place = 0;
+  std::memcpy(&place, state.data() + state.size() - kPlaceBytes, kPlaceBytes);
   return place;
 }
+// The bytes of Op::KeepFirst.
 void StoreRow(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out) {
   const auto before = out.size();
-  CollectValue(aggregate.left->type, values, row, out);
-  if (aggregate.op != Op::KeepFirst || aggregate.left->type.fields().size() == 2) return;
-  try { AppendBytes(out, PlaceOf(aggregate, values, row)); }
-  catch (...) {
-    out.resize(before);
+  try {
+    SmallWriter writer(out);
+    PutFields(aggregate.left->type, values, row, writer, out.get_allocator().resource());
+    const auto place = PlaceOf(aggregate, values, row);
+    std::array<char, kPlaceBytes> bytes;
+    std::memcpy(bytes.data(), &place, kPlaceBytes);
+    writer.Put(bytes);
+    writer.Flush();
+  } catch (...) {
+    out.resize(before);  // All of the row or none of it.
     throw;
   }
 }
 }  // namespace
 
 void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out) {
-  if (aggregate.op != Op::CoMoments) return StoreRow(aggregate, values, row, out);
+  if (aggregate.op == Op::KeepFirst) return StoreRow(aggregate, values, row, out);
+  if (aggregate.op != Op::CoMoments) return CollectValue(aggregate.left->type, values, row, out);
   const auto pair = PairAt(aggregate, values, row);
   out.append(reinterpret_cast<const char*>(&pair), sizeof(pair));
 }
@@ -391,6 +405,8 @@ bool KeepsNumber(std::span<const Field> fields) {
 
 RankedNumbers::RankedNumbers(const BoundExpr& aggregate, const Vector& rows)
     : rows_(rows), value_(rows.packed_fields[1]), type_(Type::Int64), required_(aggregate.value) {
+  const auto& condition = rows.packed_fields[0];
+  all_ = condition.kind == Vector::Scalar && !condition.validity && condition.scalar;
   const auto fields = aggregate.left->type.fields();
   if (fields.size() < 3) return;
   key_ = &rows.packed_fields[2];
@@ -399,26 +415,43 @@ RankedNumbers::RankedNumbers(const BoundExpr& aggregate, const Vector& rows)
   const bool descending = (aggregate.decimal & 1) != 0, nulls_first = (aggregate.decimal & 2) != 0;
   // Signed numbers become unsigned ones in the same order. Floating-point numbers are there already.
   flip_ = (floating_ || type_ == Type::UInt64 ? 0 : uint64_t{1} << 63) ^ (descending ? ~uint64_t{0} : 0);
+  // A place takes the bits from 1 to 62. The last row has the lowest number there if it is the one to keep.
+  const bool latest = (aggregate.decimal & ExprAccess::kLatestPlace) != 0;
+  const uint64_t place = latest ? (uint64_t{1} << 63) - 2 - 2 * rows.place : 2 * rows.place;
+  step_ = latest ? ~uint64_t{1} : 2;  // -2 or 2.
   // Nulls that come last are behind the greatest key, and others before the least one.
-  if (nulls_first) base_ = UInt128{1} << 63;
-  else null_rank_ = ~UInt128{0} << 63;
-  place_ = 2 * rows.place;
-  if (aggregate.decimal & ExprAccess::kLatestPlace) latest_ = (uint64_t{1} << 63) - 2;
+  constexpr uint64_t kBehind = uint64_t{1} << 63;
+  if (!nulls_first) null_half_ = ~uint64_t{0};
+  ranked_low_ = place | (nulls_first ? kBehind : 0);
+  null_low_ = place | (nulls_first ? 0 : kBehind);
 }
 
 void KeepNumbers(const BoundExpr& aggregate, const Vector& values, size_t rows, Selection selection,
                  std::span<const uint32_t> groups, Accumulator* states, size_t stride, std::pair<DecimalSum*, size_t> kept) {
   const RankedNumbers numbers(aggregate, values);
-  const auto add = [&]<bool kDirect>(std::bool_constant<kDirect>) {
+  using Lanes = RankedNumbers::Lanes;
+  const auto add = [&]<Lanes kLanes>(std::integral_constant<Lanes, kLanes>) {
+    // A copy whose address nobody has. Otherwise its members are read again after each row that is written.
+    const RankedNumbers reader = numbers;
+    const bool any_row = kLanes == Lanes::Any && !reader.HasKey();
     for (size_t r = 0; r < rows; ++r) {
-      RankedNumber next;
-      if (!numbers.Read<kDirect>(selection ? (*selection)[r] : r, next)) continue;
+      const uint64_t row = selection ? (*selection)[r] : r;
+      RankedNumbers::Key key;
+      if (!reader.Read<kLanes>(row, key)) continue;
       const size_t group = groups.empty() ? 0 : groups[r];
-      KeepNumber(states[group * stride], kept.first[group * kept.second], next);
+      auto& state = states[group * stride];
+      auto& best = kept.first[group * kept.second];
+      if (state.count++ && (any_row || !reader.Before(row, key, best.high))) continue;
+      Int128 value;
+      state.sum = reader.Value<kLanes>(row, value);
+      best = {static_cast<UInt128>(value), reader.Rank(row, key)};
     }
   };
-  if (numbers.Direct()) add(std::true_type{});
-  else add(std::false_type{});
+  switch (numbers.BestLanes()) {
+    case Lanes::Any: return add(std::integral_constant<Lanes, Lanes::Any>{});
+    case Lanes::Words: return add(std::integral_constant<Lanes, Lanes::Words>{});
+    case Lanes::ValidWords: return add(std::integral_constant<Lanes, Lanes::ValidWords>{});
+  }
 }
 
 void EvaluateCollected(const BoundExpr& expr, const Vector& collected, uint64_t count, Selection selection,
@@ -439,7 +472,7 @@ void EvaluateCollected(const BoundExpr& expr, const Vector& collected, uint64_t 
       continue;
     }
     if (expr.op == Op::FirstKept) {
-      const char* at = bytes->data() + sizeof(uint32_t);
+      const char* at = bytes->data();
       const auto value = TakeField(expr.fields.front()->type, at);
       if (!value.valid) continue;
       if (expr.type.is_nested()) lists[row] = value.nested;

@@ -47,7 +47,15 @@ order, and it can change between runs. Rows that tie come in any order too.
 `first(order_by=...)` returns the value in the first row of a group, which can
 be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
 the value in the row where `by` is greatest or least, leaving out rows where
-either is null. Where rows tie, the result can be that of any of them.
+either is null.
+
+Where rows tie, these take the one that stands first in the source: files in
+their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
+stands last. So the closing price of a bar is the same in every run, also if
+several trades have its last time. This holds for a scan, a table or a stream,
+with or without filters, computed columns and a limit. After a join, a
+grouping, a union, a window or a sort, rows have no place of their own, and any
+of those that tie can win. Add another key to the order there.
 
 `y.corr(x)`, `y.covar_pop(x)`, `y.covar_samp(x)` and `y.regr_slope(x)` return a
 Float64 over the rows where both numbers are present, or null if there are none.

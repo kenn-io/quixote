@@ -625,6 +625,13 @@ struct ParallelGroupMerge {
   size_t sources_done = 0, targets_done = 0;
 };
 
+// Whether an aggregate keeps one of several rows with equal keys by its place in the input. See collected.h.
+bool KeepsRowByPlace(const BoundPlan& plan) {
+  return plan.aggregate && std::ranges::any_of(plan.values, [](const auto& value) {
+    return (value->op == Op::KeepNumber || value->op == Op::KeepFirst) && value->left->type.fields().size() > 2;
+  });
+}
+
 bool AllSampledGroupsOverlap(const ScanPlan& scan, size_t column, const RuntimeFilter& filter) {
   std::array<int64_t, 32> bounds;
   const auto n = scan.SampleKeyBounds(column, bounds);
@@ -687,7 +694,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
-        collected_(collected_resource_.get()), replay_(std::move(replay)) {
+        collected_(collected_resource_.get()), replay_(std::move(replay)), replay_places_(resource_.get()) {
+    if (replay_ && KeepsRowByPlace(*plan_)) {
+      uint64_t rows = 0;
+      for (const auto& batch : replay_->batches()) {
+        replay_places_.push_back(rows);
+        rows += batch.num_rows();
+      }
+    }
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
@@ -1207,7 +1221,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       work.emplace(Work{batch, 0, batch.num_rows()});
       slice_ordinal = ordinal;
       slice_extent = 1;
-      work->place = uint64_t{ordinal} << kBatchPlaces;
+      if (!replay_places_.empty()) work->place = replay_places_[ordinal];
     }
 
     auto& local = locals_[index];
@@ -2160,7 +2174,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t begin, count;
     uint64_t place = 0;  // See KernelScratch.
   };
-  static constexpr int kBatchPlaces = 32;  // The bits for the rows of a batch, if places count batches.
 
   template<bool spillable>
   std::optional<Work> Acquire(QueryState& query, size_t index, size_t remaining, bool& wake_producer) {
@@ -2225,7 +2238,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         received_ready_ = false;
         eof_ = !current_;
       }
-      if (current_ && !(input_->channel && input_->channel->has_places)) place_ = taken_batches_++ << kBatchPlaces;
+      if (current_ && !(input_->channel && input_->channel->has_places))
+        place_ = std::exchange(taken_rows_, taken_rows_ + current_->num_rows());
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
@@ -4548,13 +4562,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<Batch> collected_;
   std::mutex mutex_;
   std::optional<Table> replay_;
+  std::pmr::vector<uint64_t> replay_places_;  // Of the first row of each batch, if the plan needs them.
   std::atomic<size_t> replay_index_{0};
   std::optional<Batch> current_, received_;
   std::size_t table_index_ = 0, active_ = 0;
   std::atomic<std::size_t> finished_inputs_{0};
   uint64_t next_ordinal_ = 0;
   uint64_t position_ = 0;
-  uint64_t place_ = 0, taken_batches_ = 0;  // Of the current batch, and how many there were.
+  uint64_t place_ = 0, taken_rows_ = 0;  // Of the current batch, and how many rows the batches had.
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
@@ -5842,13 +5857,6 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
 bool KeepsRows(const BoundPlan& plan) {
   return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.order.empty() &&
          plan.distinct == BoundPlan::Distinct::None;
-}
-
-// Whether an aggregate keeps one of several rows with equal keys by its place in the input. See collected.h.
-bool KeepsRowByPlace(const BoundPlan& plan) {
-  return plan.aggregate && std::ranges::any_of(plan.values, [](const auto& value) {
-    return (value->op == Op::KeepNumber || value->op == Op::KeepFirst) && value->left->type.fields().size() > 2;
-  });
 }
 
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,

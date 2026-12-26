@@ -239,7 +239,7 @@ struct KernelScratch {
   // What CastPart reads while a nested value is cast.
   const Vector* parts = nullptr;
   // The place of the first row of the batch at hand among all rows of the input. The places of later rows follow, and
-  // those of later batches are all greater. Below 2^62. Only aggregates that keep one of several equal rows read it.
+  // those of later batches are all greater. Below 2^48. Only aggregates that keep one of several equal rows read it.
   uint64_t place = 0;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };

@@ -641,17 +641,21 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
       const RankedNumbers numbers(expr, v);
       const size_t width = slot.input_wide128 ? sizeof(Int128) : sizeof(int64_t);
       for (size_t i = 0; i < runs; ++i) {
-        RankedNumber best, next;
+        RankedNumbers::Key key, next;
+        uint64_t best = 0;
         bool any = false;
-        // Of equal ranks the first row stays, as KeepNumber has it.
         for (size_t r = starts[i]; r < starts[i + 1]; ++r) {
-          if (!numbers.Read(row_at(r), next) || (any && next.rank >= best.rank)) continue;
-          best = next;
+          const uint64_t row = row_at(r);
+          if (!numbers.Read(row, next) || (any && !numbers.Before(row, next, numbers.Rank(best, key)))) continue;
+          key = next;
+          best = row;
           any = true;
         }
         if (!any) continue;
-        put(i, best.rank | (best.valid ? kKeptValid : 0));
-        std::memcpy(to + i * stride + sizeof(UInt128), &best.value, width);
+        Int128 value;
+        const bool valid = numbers.Value(best, value);
+        put(i, numbers.Rank(best, key) | (valid ? kKeptValid : 0));
+        std::memcpy(to + i * stride + sizeof(UInt128), &value, width);
       }
       continue;
     }
@@ -939,13 +943,16 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         const RankedNumbers numbers(expr, v);
         const size_t width = slot.input_wide128 ? sizeof(Int128) : sizeof(int64_t);
         for (size_t r = 0; r < n; ++r) {
-          RankedNumber next;
-          if (!numbers.Read(row_at(r), next)) continue;
+          const uint64_t row = row_at(r);
+          RankedNumbers::Key key;
+          if (!numbers.Read(row, key)) continue;
+          Int128 value;
+          const bool valid = numbers.Value(row, value);
           std::byte* dst = rows_base + r * stride;
           SetValidBit(dst, bit_idx);
-          const auto rank = next.rank | (next.valid ? kKeptValid : 0);
+          const auto rank = numbers.Rank(row, key) | (valid ? kKeptValid : 0);
           std::memcpy(dst + slot.offset, &rank, sizeof(rank));
-          std::memcpy(dst + slot.offset + sizeof(rank), &next.value, width);  // The low bytes come first.
+          std::memcpy(dst + slot.offset + sizeof(rank), &value, width);  // The low bytes come first.
         }
         continue;
       }
