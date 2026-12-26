@@ -36,12 +36,14 @@ struct Size {
   int64_t rows = 100, keys = 10;
   bool texts = false;  // For the keys.
   bool only_keys = false;  // Whether nobody is told when the other column goes. That can be much earlier.
+  int other_schema = -1;   // The batch in which the columns have other names than the source has promised.
 };
 const Schema kSchema{{{"i", Type::Int64, false, {}}, {"k", Type::Int64, false, {}}}, {}};
 // With texts for keys, a join replaces the keys of its build side by copies.
 const Schema kTexts{{{"i", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}}, {}};
 
-// Each column of a batch has memory of its own. `release` gets the number of its batch.
+// Each column of a batch has memory of its own. `release` gets the number of its batch. `read` gets that of the next one,
+// at the end the number of batches, and a larger one when the query cancels the source.
 class ForeignRows final : public BatchSource {
  public:
   explicit ForeignRows(Size size = {}, std::function<void(int)> release = [](int) {}, std::function<void(int)> read = [](int) {})
@@ -72,9 +74,11 @@ class ForeignRows final : public BatchSource {
       }
       columns.back().offsets = detail::Buffer::Import(ledger_, offsets, std::as_bytes(std::span(*offsets)));
     }
-    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), schema_, rows, columns);
+    auto schema = schema_;
+    if (batch == size_.other_schema) schema.fields[0].name = "other";
+    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), std::move(schema), rows, columns);
   }
-  void RequestCancel() noexcept override { read_(size_.batches); }
+  void RequestCancel() noexcept override { read_(size_.batches + 1); }
 
  private:
   const Size size_;
@@ -200,17 +204,21 @@ void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement
 // the join is over. The next stage must know that by then, or there is no result.
 void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size) {
   std::latch received(1);
+  std::atomic<bool> done = false;
+  const auto go_on = [&] { if (!done.exchange(true)) received.count_down(); };
   Session session(runtime, limit);
+  // A query that fails has no result, and cancels its source. Then nobody waits, and the test ends with the error.
   session.RegisterQuery("t", session.FromSource(std::make_shared<ForeignRows>(size,
-      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) received.wait(); })));
+      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) received.wait(); },
+      [&](int batch) { if (batch > size.batches) go_on(); })));
   session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>(size)));
   auto stream = Statement(session, statement).Stream({.max_contexts = 4});
   CHECK(stream.Next()->num_rows() == 1);
-  received.count_down();
+  go_on();
   CHECK(!stream.Next());
 }
 
-// A step fails while it holds rows of the application, because there is not enough memory. The release functions that
+// A step fails while it holds rows of the application, for example because there is not enough memory. The release functions that
 // run then wait until the source has nothing more to do. The query has to know of the error before, or nobody tells the
 // source. Returns whether a release function has waited.
 bool Fails(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size) {
@@ -227,7 +235,7 @@ bool Fails(const std::shared_ptr<Runtime>& runtime, const std::string& statement
   session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>(size)));
   RegisterSeriesJoins(session);
   try { Rows(session, statement); }
-  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+  catch (const EngineError& error) { CHECK(error.code() == (size.other_schema < 0 ? ErrorCode::ResourceLimit : ErrorCode::Type)); }
   return waited;
 }
 
@@ -300,6 +308,12 @@ int main(int argc, char** argv) {
       for (const uint64_t limit : {11'000, 13'500, 17'400, 24'600, 118'000, 230'000})
         waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
     }
+  // The threads that read a source are no workers. When such a read fails, it holds a batch.
+  for (const std::string statement : {"SELECT i FROM t", "WITH c AS (SELECT i, k FROM t) SELECT i FROM c UNION ALL SELECT k FROM c"}) {
+    if (!only.empty() && only != statement) continue;
+    std::cerr << "with another schema: " << statement << "\n";
+    for (int i = 0; i < 20; ++i) CHECK(Fails(runtime, statement, 32 << 20, {.other_schema = i % 5}));
+  }
   std::cerr << waited << " waited\n";
   CHECK(!only.empty() || waited > 0);
   for (const auto& on : {runtime, spilling}) {
