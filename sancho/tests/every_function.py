@@ -46,7 +46,8 @@ COLUMNS = {
 CONSTANTS = ["0", "1", "-1", "2", "4", "38", "9223372036854775807", "200000000000 s", "0.5", "1.5e0", "true", '"a"', '"%b_"', '""', '"b"', "5 min", "24 h", "1 day", "1 week", "1 month", "1 year", "09:30", "02:30", "NY",
              "2026-03-08", "2026-03-08T07:00Z", "missing"]
 OPERATORS = ["+", "-", "*", "/", "^", "==", "!=", "<", "<=", ">", ">=", "same as", "like", "otherwise", "and", "or"]
-SHAPES = ["-{0}", "not {0}", "{0} is missing", "{0} is present", "{0} in ({1}, {2})", "{0} from {1} before {2}", "{0} after {1} through {2}", "{1} if ({0} otherwise false) else {2}"]
+SHAPES = ["-{0}", "not {0}", "{0} is missing", "{0} is present", "{0} in ({1}, {2})", "{0} from {1} before {2}", "{0} after {1} through {2}", "{1} if ({0} otherwise false) else {2}",
+          "substring({0}, {1}, 4 - {1})", "substring({0}, 4 - {1}, {1})"]  # Large numbers that cancel each other
 ARITY = {"concat": (2, 3), "least": (2, 3), "greatest": (2, 3), "decimal": (3,), "substring": (3,), "replace": (3,), "instant": (2, 3), "floor": (1, 2, 3)}
 
 
@@ -75,7 +76,7 @@ def candidates(name: str) -> list[str]:
     if name in OPERATORS:
         return [f"{a} {name} {b}" for a in values for b in values if a in COLUMNS or b in COLUMNS]
     if name in SHAPES:
-        return [name.format(*parts) for parts in itertools.product(COLUMNS, *[few] * (name.count("{") - 1))]
+        return [name.format(*parts) for parts in itertools.product(COLUMNS, *[few] * (len(set(re.findall(r"\{\d", name))) - 1))]
     return [f"{name}({', '.join(arguments)})" for count in ARITY.get(name, (1, 2)) for arguments in itertools.product(COLUMNS, *[values] * (count - 1))
             if len(set(arguments) & set(COLUMNS)) < 3 or arguments[1] in ("i", "t", arguments[0])]
 
@@ -248,6 +249,31 @@ def differs(expression: str) -> str | None:
     return None
 
 
+# The same program in another dress: it reads its inputs by way of tables between them
+
+def dressed(text: str, data: dict[str, pa.Table], way: int) -> tuple[str, dict[str, pa.Table]]:
+    """With 1 every input comes by way of a table that is sorted by its values. With 2 the program is a table with parameters, and
+    each of them is a copy without a name of its own. Neither changes what a row is."""
+    head, mark, main = re.match(r"(.*?)((?:hindsight )?)(table .*)", text, re.S).groups()
+    if way not in (1, 2) or way == 2 and not main.startswith("table a: "):
+        return text, data
+    before, *inputs = re.split(r"^input ", head, flags=re.M)
+    names = [body.split("\n", 1)[0] for body in inputs]
+    head = before
+    for name, body in zip(names, inputs):
+        body = re.sub(rf"\b({'|'.join(names)})\[", r"\1_[", body.split("\n", 1)[1])
+        head += f"input {name}_\n{body}"
+    if way == 1:
+        for name, body in zip(names, inputs):
+            columns = sorted((line.split(" : ")[0].split() for line in body.splitlines() if " : " in line), key=len)  # Those without a role come first.
+            head += f"table {name}: each row of {name}_\n  keep all\n  sort by {columns[0][-1]} down\n"
+        text = head + mark + main
+    else:
+        text = (f"{head}table copy(T): each row of T\n  keep all\n{mark}table made({', '.join(names)}): {main.removeprefix('table a: ')}\n"
+                f"table a = made({', '.join(f'copy({name}_)' for name in names)})")
+    return text, {f"{name}_": rows for name, rows in data.items()}
+
+
 def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int) -> str | None:
     """How they differ for an aggregate over random rows, or whether rows that come later change a result before them."""
     checked = check(text)
@@ -255,6 +281,9 @@ def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int)
     if "weight:" in text:  # With negative weights large numbers can cancel each other, and floats lose their digits.
         weights = [None if value is None else abs(value) for value in data["du"].cast(pa.int64()).to_pylist()]
         data = data.set_column(data.column_names.index("du"), "du", pa.array(weights, pa.int64()).cast(pa.duration("ns")))
+    other, tables = dressed(text, {"e": data}, seed % 3)
+    if other != text and (found := compared(other, tables)):
+        return f"{found} as\n{other}"
     want, got = answer(Reference, checked, data), answer(Compiler, checked, data)
     if isinstance(want, RunError) or isinstance(got, RunError):
         return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}"
@@ -293,12 +322,15 @@ MADE = {
     "grouped": "table m: each group of e by k, time s, part = mod(v otherwise 0, 3)\n  v = sum(v)\n",
     "renamed": "table n: each group of e by k, s\n  v = sum(v)\nhindsight table m: each row of n\n  key old = s\n  key kk = k\n  time s = floor(s, 2 s)\n  v = v\n",
     "looked up": "hindsight table m: each row of e\n  keep v\n  other = first(e as o where o.v > v and o.s <= s).v\n",
+    "sorted": "table m: each row of e\n  keep v\n  sort by v down\n",
     "limited": "hindsight table m: each row of e\n  keep v\n  sort by v down\n  first 4 rows for each k\n",
 }
 GROUPED = ["first(v)", "last(v)", "sum(v)", "sum(distinct v)", "mean(distinct v)", "median(v)", "arg_max(v, s)", "arg_min(v, v)", "decayed_mean(v, half_life: 2 s)", "decayed_mean(v, span: 3)", "count(distinct v)",
            "last(v where v > 0)", "first(v / 2)", "max(v)", "std(v)"]
 SPANS = ["1 s", "2562047 h", "100000 days", "100000 months", "2 h", "300 days", "1 day", "3 days", "1 month", "1 year"]
 SPANNED = ["sum(last {1} of {0})", "sum(next {1} of {0})", "last(last {1} of {0})", "median(last {1} of {0})", "first(next {1} of {0})", "rank(last {1} of {0})", "count(next {1} of {0})", "min(last {1} of {0})"]
+BY_AGE = ["decayed_mean(history of {0}, half_life: 1 h)", "decayed_mean(last 2 rows of {0}, half_life: 36 h)", "decayed_mean(history of {0} where {0} > 0, half_life: 24 h)", "decayed_mean({0} within k, half_life: 24 h)"]
+SPLITS = ["m by k split when s - prior(s) > 1 s", "m by g = mod(v otherwise 0, 2) split when s - prior(s) > 0 s", "m by k split when v > prior(v)"]
 
 
 # Rows of the table itself with a name, and lookups inside of what is made of them
@@ -316,6 +348,9 @@ INSIDE = {
 }
 
 
+# The same lookup in two tables of the same shape
+TWINS = ["count({0} of k)", "last({0} of k before s).v", "first({0} of k from s).v", "first({0} as o where o.v > v).v", "sum(({0} as o where o.v > v).v)", "count({0} as o where o.v == v)", "median(({0} of k through s).v)",
+         "1 if exists({0} as o where o.v > v) else 0", "max(({0} of k from s - 1 s through s).v)", "count({0} as o where o.k == k and o.v < v)", "count({0} as o where exists({0} as p where p.v > o.v + v))"]
 # Groups that are the same in series and order
 TIED_KEYS = ["k, w = mod(v otherwise 0, 3)", "w = mod(v otherwise 0, 3), k", "w = v", "k split when v > prior(v)"]
 TIED_ROLES = ["", "  n = count()\n  order o = n\n", "  n = max(v)\n  let m = n otherwise 0\n  series q = mod(m, 2)\n  order o = n + m\n", "  order o = count()\n", "  series q = 0\n", "  series q = mod(k, 2)\n  order o = count() down\n", "  order o = min(v)\n", "  key one = max(v)\n  key two = count()\n  key three = min(v)\n"]
@@ -325,15 +360,24 @@ TIED = ["x = max(v)", "y = count()\n  x = prior(max(v))", "x = max(v)\n  first 2
 def window_programs() -> list[str]:
     head = "input e\n  series k : int\n  time s : instant\n  v : int?\nhindsight table a: each row of e\n"
     beside = [f"{head}  y = {a.format('v')}\n  x = {b.format('v')}" for a in WINDOWS for b in WINDOWS]
-    inside = [f"{head}  x = {b.format(a.format('v'))}" for a in WINDOWS for b in WINDOWS]
+    # The last digit of a mean that decays can differ, and so can what comes of comparing such means with each other.
+    inside = [f"{head}  x = {b.format(a.format('v'))}" for a in WINDOWS for b in WINDOWS if not ("decayed" in a and b.startswith(("rank", "place", "first(e as o")))]
     spans = [f"{start}  y = rank(v within k)\n  x = {window.format('v', span)}" for start in (head, 'let NY = "America/New_York"\n' + head.replace(": instant", ": date in NY")) for window in SPANNED for span in SPANS]
+    dates = 'let NY = "America/New_York"\n' + head.replace(": instant", ": date in NY")
+    spans += [f"{dates}  x = {value.format('v')}" for value in BY_AGE]
+    spans += [f"{dates.replace('each row of e', 'each group of e by k')}  x = {value}" for value in ("decayed_mean(v, half_life: 24 h)", "decayed_mean(v where v > 0, half_life: 24 h)")]
     plain = head[:head.index("hindsight")]
     over = [f"{plain}{made}hindsight table a: each row of m\n  x = {window.format('v').replace('(e ', '(m ')}" for made in MADE.values() for window in WINDOWS]
     groups = [f"{plain}{before}table a: each group of {source} by k\n  y = {a}\n  x = {b}" for source, before in (("e", ""), ("m", MADE["ranked"])) for a in GROUPED for b in GROUPED]
+    groups += [f"{plain}{made}hindsight table a: each group of {split}\n  x = {value}" for made in MADE.values() for split in ("m by k", *SPLITS) for value in GROUPED]
     named = [f"{head}  let r = {line}\n  x = {value}" for line in NAMED for value in [*OF_NAMED, *(f"{one} + {other}" for one in OF_NAMED[:4] for other in OF_NAMED[4:12])]]
     look = [f"{plain}hindsight table a: {rows}\n  x = {value}" for rows, values in INSIDE.items() for value in values]
     tied = [f"{plain}hindsight table a: each group of e by {keys}\n{role}  {line}" for keys in TIED_KEYS for role in TIED_ROLES for line in TIED]
-    return beside + inside + spans + over + groups + named + look + tied
+    two = plain + plain.replace("input e", "input f")
+    twins = [f"{two}hindsight table a: each row of e\n  x = ({value.format('e')} otherwise -1) * 100 + ({value.format('f')} otherwise -1)" for value in TWINS]
+    twins += [f"{two}table copy(T): each row of T\n  keep all\ntable per(T): each group of T by k\n  v = sum(v)\nhindsight table made(A, B, E): each row of E\n"
+              f"  x = ({value.format('A')} otherwise -1) * 100 + ({value.format('B')} otherwise -1)\ntable a = made({use}(e), {use}(f), e)" for use in ("copy", "per") for value in (TWINS if use == "copy" else ["{0}[k].v", "count({0} as o where o.v > v)"])]
+    return twins + beside + inside + spans + over + groups + named + look + tied
 
 
 def windows_differ(text: str, seed: int) -> str | None:
@@ -341,24 +385,20 @@ def windows_differ(text: str, seed: int) -> str | None:
     pick = random.Random(f"{seed} {text}")  # Other data for each program.
     rows = [(k, s) for k in (1, 2) for s in sorted(pick.randrange(3) for _ in range(pick.randrange(1, 6)))]
     pick.shuffle(rows)
+    early = [False] * len(rows)
     if ": date" in text:
         first = pick.choice([dt.date(2026, 2, 27), dt.date(1, 1, 1), dt.date(9999, 12, 29)])
         times = pa.array([first + dt.timedelta(days=s) for _, s in rows], pa.date32())
+        if pick.random() < .3:  # Some rows lie outside of the years that time zones have, and hardly any of them takes part.
+            early, outside = [pick.random() < .4 for _ in rows], pick.choice([dt.date(1950, 1, 1), dt.date(2230, 1, 1)])
+            times = pa.array([(outside if sooner else dt.date(2026, 2, 27)) + dt.timedelta(days=s) for sooner, (_, s) in zip(early, rows)], pa.date32())
     else:
         first = pick.choice([1_772_442_000 * 10**9, 1_772_442_000 * 10**9, -2**63, 2**63 - 1 - 2 * 10**9])
         times = pa.array([first + s * 10**9 for _, s in rows], pa.timestamp("ns", "UTC"))
     data = pa.table({"k": pa.array([k for k, _ in rows], pa.int64()), "s": times,
-                     "v": pa.array([None if pick.random() < .15 else pick.randrange(-9, 10) for _ in rows], pa.int64())})
-    checked = check(text)
-    want = answer(Reference, checked, data)
-    try:
-        got = answer(Compiler, checked, data)
-    except Unsupported:
-        return None
-    if isinstance(want, RunError) or isinstance(got, RunError):
-        return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}"
-    got, want = map(without_dust, (got, want))
-    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want}"
+                     "v": pa.array([None if pick.random() < (.95 if sooner else .15) else pick.randrange(-9, 10) for sooner in early], pa.int64())})
+    tables = {"e": data, "f": data.set_column(2, "v", pa.array([pick.randrange(-9, 10) for _ in rows], pa.int64()))} if "\ninput f\n" in text else {"e": data}
+    return compared(*dressed(text, tables, seed % 3))
 
 
 # Lookups in another table
@@ -412,14 +452,8 @@ def lookups_differ(text: str, seed: int) -> str | None:
     data = {"e": pa.table({"k": pa.array([pick.randrange(1, 3) for _ in ours], pa.int64()), "ts": pa.array(ours, pa.timestamp("ns", "UTC")), "w": pa.array([pick.randrange(8) for _ in ours], pa.int64())}),
             "u": pa.table({"id": pa.array([1, 2, 4, 5, 7], pa.int64()), "n": pa.array([10, 20, 40, 50, 70], pa.int64())}),
             "q": pa.table({"j": pa.array([pick.randrange(1, 3) for _ in theirs], pa.int64()), "at": pa.array(theirs, kind), "v": pa.array([pick.choice(values) for _ in theirs], pa.int64())})}
-    checked = check(text)
-    try:
-        want, got = answer(Reference, checked, data), answer(Compiler, checked, data)
-    except Unsupported:
-        return None
-    if isinstance(want, RunError) or isinstance(got, RunError):
-        return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}; the other gives {got if isinstance(want, RunError) else want}"
-    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want} for {shown(data['e'])} and {shown(data['q'])}"
+    found = compared(*dressed(text, data, seed % 3))
+    return f"{found} for {shown(data['e'])} and {shown(data['q'])}" if found else None
 
 
 # Errors: every place of a program where a value can stand, with values that are an error for some rows
@@ -484,7 +518,7 @@ def errors_differ(text: str, seed: int) -> str | None:
         "b": pa.array([pick.random() < .6 for _ in rows]), "w": pa.array([pick.choice([True, True, False, None]) for _ in rows], pa.bool_()),
         "day": pa.array([one([dt.date(2026, 1, 31), dt.date(2026, 2, 1)], [dt.date(9999, 12, 5)]) for _ in rows], pa.date32())}),
         "u": pa.table({"id": pa.array([1, 2, 3, 7], pa.int64()), "v": pa.array([10, 20, 30, 70], pa.int64())})}
-    return compared(text, data)
+    return compared(*dressed(text, data, seed % 3))
 
 
 def compared(text: str, data: dict[str, pa.Table]) -> str | None:
@@ -532,8 +566,9 @@ def keys_differ(text: str, seed: int) -> str | None:
     own = list(dict.fromkeys(KEYS[kinds[1]][1]))
     data = {"e": pa.table({"id": ids(6), "x": column(kinds[0], 6)}), "q": pa.table({"id": ids(8), "y": column(kinds[1], 8)}),
             "u": pa.table({"y": pa.array(own, KEYS[kinds[1]][0]), "id2": ids(len(own))}), "p": pa.table({"y": column(kinds[1], 8, True), "id": ids(8)})}
+    text, tables = dressed(text, data, seed % 3)
     checked = check(text)
-    want, got = (backend(checked, data).run("a")["r"].to_pylist() for backend in (Reference, Compiler))
+    want, got = (backend(checked, tables).run("a")["r"].to_pylist() for backend in (Reference, Compiler))
     return None if want == got else f"Quixote gives {got} and the interpreter {want} for {data['e']['x'].to_pylist()} and {data['q']['y'].to_pylist()}"
 
 

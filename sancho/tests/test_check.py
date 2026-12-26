@@ -58,6 +58,9 @@ ACCEPTED = {
     "a value that was asked for": "table a: each row of E where y is present\n  z = prior(y) otherwise y\n  w : int = y",
 }
 REFUSED = {
+    "a default that reads a table": ("parameter n : int? = customer[1].v\ntable a: each row of customer\n  x = n", "a constant reads no table"),
+    "a constant that reads a table": ("let n = customer[1].v\ntable a: each row of customer\n  x = n", "a constant reads no table"),
+    "a constant that counts a table": ("let n = count(customer as c)\ntable a: each row of customer\n  x = n", "count needs rows"),
     "the close of the same day": ("table a: each row of trades\n  x = last(daily of sym through date(ts, NY)).close", "known up to 25 h after"),
     "a date that can come back": ("table a: each row of trades\n  x = last(newfoundland of sym before date(ts, JOHNS)).close", "not known yet"),
     "bars that are not over": (BARS + "table a: each row of trades\n  x = last(bars of sym through ts).close", "known up to 5 min after"),

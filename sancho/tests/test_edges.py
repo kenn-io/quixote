@@ -48,6 +48,35 @@ def test_an_int_and_a_float_compare_by_what_they_are(run):
     assert run(ONE + "  n : int\n  f : float\ntable a: each pair of t as a, t as b where a.n == b.f\n  x = a.id", data) == [1, 1, 3]
 
 
+def test_sessions_follow_the_time_and_not_how_their_source_is_sorted(run):
+    data = pa.table({"sym": ["A"] * 4, "ts": at(0, 10, 60, 5), "price": [1.0, 3.0, 2.0, 9.0], "size": [1, 1, 1, 1]})
+    program = SERIES + "table m: each row of t\n  keep all\n  sort by price down\nhindsight table a: each group of m by sym split when ts - prior(ts) > 30 s\n"
+    assert run(program + "  n = count()\n  x = first(price)\n  y = last(price)", data, "n", "x", "y") == [[3, 1], [1.0, 2.0], [3.0, 2.0]]
+    # Without `split when` the members keep the order of their source.
+    assert run(program.replace(" split when ts - prior(ts) > 30 s", "") + "  x = first(price)\n  y = last(price)", data, "x", "y") == [[9.0], [1.0]]
+
+
+def test_two_copies_of_a_table_are_two_tables(run):
+    program = ("input t\n  key id : int\n  v : int\ninput u\n  key id : int\n  v : int\ntable copy(T): each row of T\n  keep all\n"
+               "table both(A, B): each row of A\n  x = A[id].v * 1000 + B[id].v\n  y = count(A as o where o.v > v) * 10 + count(B as o where o.v > v)\ntable a = both(copy(t), copy(u))")
+    assert run(program, {"t": pa.table({"id": ids(2), "v": [1, 2]}), "u": pa.table({"id": ids(2), "v": [7, 2]})}, "x", "y") == [[1007, 2002], [12, 1]]
+
+
+def test_a_part_of_a_text_with_numbers_of_any_size(run):
+    first, size = [-2**40, 2, 2, 0, -2**63, 1, 2**63 - 1, 3], [2**40 + 6, 2**63 - 1, 2, 2**63 - 1, 2**63 - 1, -2**63, 2**63 - 1, 0]
+    data = pa.table({"id": ids(8), "i": first, "n": size})
+    assert run(ONE + '  i : int\n  n : int\ntable a: each row of t\n  x = substring("hello", i, n)', data) == ["hello", "ello", "el", "hello", "", "", "", ""]
+
+
+def test_a_day_without_a_value_can_lie_outside_of_the_years_of_zones(run):
+    """It takes no part in a mean that decays, before the other rows or after them."""
+    days = [dt.date(1950, 1, 1), dt.date(2026, 1, 1), dt.date(2026, 1, 2), dt.date(2230, 1, 1)]
+    data = pa.table({"day": pa.array(days, pa.date32()), "v": pa.array([None, 1, 4, None], pa.int64())})
+    program = 'input t\n  time day : date in "UTC"\n  v : int?\n'
+    assert run(program + "table a: each row of t\n  x = decayed_mean(history of v, half_life: 24 h)", data) == [None, 1.0, 3.0, 3.0]
+    assert run(program + "table a: one group of t\n  x = decayed_mean(v, half_life: 24 h)", data) == [3.0]
+
+
 def test_the_share_of_a_group_in_all_rows(run):
     program = SERIES + "hindsight table a: each group of t by sym\n  n = count()\n  share = n / sum(n within all)\n  both = sum(n + size)\n  some = sum(size where n > 2)"
     assert run(program, trades(), "sym", "share", "both", "some") == [["A", "B"], [0.6, 0.4], [15, 13], [6, 0]]
@@ -528,6 +557,9 @@ FORMS = {  # What can stand in the data for a type of the language
 }
 
 
+SIZES = {"s": 10**9, "ms": 10**6, "us": 1000, "ns": 1}
+
+
 @pytest.mark.parametrize("kind, arrow", [(kind, arrow) for kind, forms in FORMS.items() for arrow in forms], ids=str)
 def test_every_type_in_every_form(tmp_path, kind, arrow):
     """The same rows from an Arrow table and from files, in both backends."""
@@ -538,12 +570,42 @@ def test_every_type_in_every_form(tmp_path, kind, arrow):
     program = ONE + f"  c : {kind}?\ntable a: each row of t\n  x = c\n  y = c == max(c within all)"
     want = sancho.run(program.replace("table a", "hindsight table a"), {"t": table}, reference=True)
     assert want["y"].to_pylist() == ([True, False, None] if kind == "bool" else [False, True, None])
+    if kind in ("instant", "duration", "time_of_day"):  # In nanoseconds, whatever the data count.
+        assert want["x"].cast(pa.int64()).to_pylist() == [5 * SIZES[arrow.unit], 6 * SIZES[arrow.unit], None]
+    else:
+        assert want["x"].to_pylist() == ([dt.date(1970, 1, 6), dt.date(1970, 1, 7), None] if kind == "date" else values)
     for data in (table, str(tmp_path / "*.parquet")):
         if kind == "time_of_day" and isinstance(data, str):
             with pytest.raises(Unsupported, match="time of day in the input"):
                 sancho.run(program.replace("table a", "hindsight table a"), {"t": data})
         else:
             assert sancho.run(program.replace("table a", "hindsight table a"), {"t": data}).equals(want)
+
+
+@pytest.mark.parametrize("kind, one, other", [
+    ("duration", pa.duration("s"), pa.int64()), ("duration", pa.duration("s"), pa.duration("ms")), ("int", pa.int64(), pa.duration("s")), ("int", pa.int32(), pa.int64()),
+    ("instant", pa.timestamp("us", "UTC"), pa.timestamp("us")), ("instant", pa.timestamp("ms", "UTC"), pa.timestamp("ns", "UTC")), ("date", pa.date32(), pa.int32()),
+], ids=str)
+def test_the_files_of_an_input_agree_on_its_types(run, tmp_path, kind, one, other):
+    """What a number counts stands in the file, and another file could count something else."""
+    for name, types in (("ab", (one, other)), ("ba", (other, one))):
+        for n, arrow in enumerate(types):
+            pq.write_table(pa.table({"id": pa.array([n], pa.int64()), "c": pa.array([7], arrow)}), tmp_path / f"{name}{n}.parquet")
+        with pytest.raises(RunError, match="the files for t have c as .* and as .*; write them with one type"):
+            run(ONE + f"  c : {kind}\ntable a: each row of t\n  x = c", str(tmp_path / f"{name}*.parquet"))
+
+
+def test_files_with_different_columns(run, tmp_path, request):
+    pq.write_table(pa.table({"id": pa.array([1], pa.int64()), "c": [5]}), tmp_path / "1.parquet")
+    pq.write_table(pa.table({"c": [6], "more": ["m"], "id": pa.array([2], pa.int64())}), tmp_path / "2.parquet")
+    program = ONE + "  c : int\ntable a: each row of t\n  x = c"
+    if "quixote" in request.node.name:
+        with pytest.raises(Unsupported, match="some for t have no column 'more'"):
+            run(program, str(tmp_path / "*.parquet"))
+    else:
+        assert run(program, str(tmp_path / "*.parquet")) == [5, 6]
+    with pytest.raises(RunError, match="the file 1.parquet for t has no column 'more'"):
+        run(program.replace("  c : int\n", "  c : int\n  more : text?\n"), str(tmp_path / "*.parquet"))
 
 
 def test_durations_in_files(run, tmp_path):

@@ -202,7 +202,7 @@ class Reference:
         """Puts the rows into their order and into the lines of their series."""
         order = [*((name, False) for name in table.own_series), *table.own_order]
         if table.kind == "group":
-            order += [(name, False) for name in table.own_key or []]
+            order += [(name, False) for name in table.own_key or [name for name, _ in table.keys]]
         if order:
             rows = sort_rows(rows, [(lambda row, name=name: row.own[name], down) for name, down in order])
         lines: dict[tuple, list[Current]] = {}
@@ -376,14 +376,14 @@ class Reference:
             return None
         if e.options["by_time"]:
             if isinstance(e.line, Own):
-                clock, times = self.table.own_clock, [other.own[self.table.own_time] for other in rows]
+                clock, times = self.table.own_clock, [rows[place].own[self.table.own_time] for place, _, _ in steps]
             else:
                 source = e.line.table if isinstance(e.line, Rows) else self.table.sources[0]
-                clock, times = source.clock, [other[source.time] for other in rows]
+                clock, times = source.clock, [rows[place][source.time] for place, _, _ in steps]
             if clock.name == "date":
                 times = [end_of_day(day, clock) for day in times]  # A day is over at its end, and not all are equally long.
-            latest = max(times[place] for place, _, _ in steps)  # Members of several series do not come in the order of time.
-            ages = [latest - times[place] for place, _, _ in steps]
+            latest = max(times)  # Members of several series do not come in the order of time.
+            ages = [latest - time for time in times]
             weights = [2.0 ** (-age / e.options["half_life"]) for age in ages]
         else:
             ages = [steps[-1][0] - place for place, _, _ in steps]

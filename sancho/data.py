@@ -6,10 +6,12 @@ number of days since 1970-01-01. Both backends use the same form.
 from __future__ import annotations
 
 import datetime
+import os
 from decimal import Context, Decimal
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from .core import Checked, TableInfo, Type
 from .zones import FIRST_DAY, LAST_DAY, day_of
@@ -51,16 +53,36 @@ def fits(have: pa.DataType, want: Type) -> bool:
     }[want.name]
 
 
+def check_columns(table: TableInfo, schema: pa.Schema, what: str) -> None:
+    for name in table.columns:
+        if len(schema.get_all_field_indices(name)) != 1:
+            raise RunError(f"{what} for {table.name} has {'no' if name not in schema.names else 'more than one'} column {name!r}; it has {', '.join(schema.names)}")
+
+
 def check_schema(table: TableInfo, schema: pa.Schema) -> None:
     """Whether the data of an input have its columns, with types that fit."""
+    check_columns(table, schema, "the table")
     for column in table.columns.values():
-        index = schema.get_field_index(column.name)
-        if index < 0:
-            raise RunError(f"the data for {table.name} have no column {column.name!r}; they have {', '.join(schema.names)}")
-        have = schema.field(index).type
+        have = schema.field(column.name).type
         if not fits(have, column.type.base):
             hint = "; an instant needs a time zone, such as UTC" if column.type.name == "instant" and pa.types.is_timestamp(have) else ""
             raise RunError(f"{table.name}.{column.name} is {column.type.base}, and the data have {have}{hint}")
+
+
+def types_in_files(table: TableInfo, files: list) -> tuple[dict[str, pa.DataType], set[str]]:
+    """The types of the columns of an input, and the columns that only some of its files have. All files must have the columns that the
+    program names, with the same types: where one counts seconds, another could count milliseconds."""
+    schemas = [pq.read_schema(file) for file in files]
+    found: dict[str, pa.DataType] = {}
+    for file, schema in zip(files, schemas):
+        check_columns(table, schema, f"the file {os.path.basename(file)}")
+        for name in table.columns:
+            kind = schema.field(name).type
+            kind = kind.value_type if pa.types.is_dictionary(kind) else kind
+            kind = pa.timestamp(kind.unit, "UTC") if pa.types.is_timestamp(kind) and kind.tz is not None else kind
+            if found.setdefault(name, kind) != kind:
+                raise RunError(f"the files for {table.name} have {name} as {found[name]} and as {kind}; write them with one type")
+    return found, set().union(*(schema.names for schema in schemas)) - set.intersection(*(set(schema.names) for schema in schemas))
 
 
 def to_inside(array: pa.ChunkedArray, kind: Type) -> pa.ChunkedArray:

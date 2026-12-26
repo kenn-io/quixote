@@ -270,7 +270,11 @@ class Checker:
         return table
 
     def constant(self, node: Node) -> Expr:
-        return TableMaker(self, None).value(self.expand(node), Scope("constant", {}, frozenset()))
+        value = TableMaker(self, None).value(self.expand(node), Scope("constant", {}, frozenset()))
+        if not all(isinstance(part, (Literal, Parameter, Call)) for part in walk(value)):
+            raise SanchoError("a constant reads no table, only constants and parameters above it", node,
+                              "write this in the lines of a table, where every row can look into other tables")
+        return value
 
     def type(self, node: Node) -> Type:
         if node.name == "decimal":

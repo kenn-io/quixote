@@ -18,19 +18,18 @@ from dataclasses import dataclass, field, replace
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 import quixote as qe
 
 from . import errors
 from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Literal, Members, Own, Parameter, Pick, Picked,
                    Rows, Shift, TableInfo, Type, fingerprint, rewrite, walk)
-from .data import RunError, check_dates, check_schema, to_inside, to_outside
+from .data import RunError, check_dates, check_schema, to_inside, to_outside, types_in_files
 from .known import conjuncts
 from .numeric import INT64, WIDE, as_float, compare, join_keys, looks_like_a_number, summed
 from .reference import Reference
 from .scalar import (DATE32, FIRST_DAY, LAST_DAY, Unsupported, all_of, day_plus, either, engine_type, floor_mod, if_present, literal,
                      reach_of, scalar, surely)
-from .zones import FIRST, LAST, date_of, zone
+from .zones import FIRST, LAST, SECOND, date_of, zone
 
 REACHED = {"instant", "date", "int", "duration", "decimal"}  # The types with a range that the compiler looks for.
 WIDE_TYPE = Type("decimal", 19, 0)
@@ -189,8 +188,11 @@ class Compiler:
             self.session.register(name, inside)
             given = query = self.session.sql(f'FROM "{name}"')
         else:
+            types, uneven = ({}, set()) if isinstance(source, qe.Query) else types_in_files(table, [source] if isinstance(source, (str, os.PathLike)) else source)
+            if uneven:
+                raise Unsupported(f"files of one input with different columns: some for {table.name} have no column {', '.join(map(repr, sorted(uneven)))}")
             query = source if isinstance(source, qe.Query) else self.session.scan_parquet(source)
-            units = self.units(table, source)
+            units = {name: kind for name, kind in types.items() if pa.types.is_duration(kind)}  # The engine reads durations as ints.
             given, query = query, self.converted(table, query, units)
             for column in table.columns.values():
                 if column.type.name == "date":
@@ -225,17 +227,6 @@ class Compiler:
         name = next(name for name in table.columns if name in row and row[name] is None)
         kind = table.columns[name].type
         return f"{table.name}.{name} has missing values, and its type {kind} allows none; write `{kind}?`"
-
-    @staticmethod
-    def units(table: TableInfo, source) -> dict[str, pa.DataType]:
-        """The types of the durations in Parquet files. The engine reads them as ints, and only the files know what they count."""
-        found: dict[str, pa.DataType] = {}
-        wanted = {column.name for column in table.columns.values() if column.type.name == "duration"}
-        for file in ([source] if isinstance(source, (str, os.PathLike)) else source) if wanted and not isinstance(source, qe.Query) else ():
-            for field in pq.read_schema(file):
-                if field.name in wanted and pa.types.is_duration(field.type) and found.setdefault(field.name, field.type) != field.type:
-                    raise RunError(f"the files for {table.name} have {field.name} as {found[field.name]} and as {field.type}")
-        return found
 
     @staticmethod
     def converted(table: TableInfo, query: qe.Query, units: dict[str, pa.DataType]) -> qe.Query:
@@ -801,10 +792,12 @@ class Frame:
         return Piece(parts, result)
 
     def moments(self, column: str) -> str:
-        """The times of a column as the engine's timestamps. A day is over at its end, and not all are equally long."""
+        """The times of a column as the engine's timestamps, for means that decay. A day is over at its end, and not all are equally long.
+        One outside of the years of its zone is an error if its row takes part. Any other row only needs a place on the right side of them."""
         time = qe.col(column)
         if self.clock is not None and self.clock.name == "date":
-            time = end_of_day(time, self.clock, self.span())
+            sides = qe.if_else(time < date_of(FIRST // 86_400), FIRST * SECOND, LAST * SECOND)
+            time = qe.coalesce(end_of_day(time, self.clock, self.span()), sides)
         return self.add(time.cast(qe.Type.timestamp("ns")))
 
     @staticmethod
@@ -1894,7 +1887,10 @@ class Maker:
         if table.sources[0].time:
             source = table.sources[0]
             members.times, members.clock, members.span = members.sources[0][source.time], source.clock, lambda: self.compiler.table(source).reach(source.time)
-        if table.split is not None:
+        if table.split is not None:  # Here the members follow the series and order of the source, however it is sorted.
+            names = members.sources[0]
+            stated = [*((names[name], False) for name in table.sources[0].series), *((names[name], down) for name, down in table.sources[0].order)]
+            members.order = [*stated, *(key for key in members.order if key[0] not in dict(stated))]
             members.series = members.group
             members.demand([(f"{table.name}, `split when`", table.split)], condition=True)
             begins = members.add(qe.if_else(qe.coalesce(members.get(table.split), False), 1, 0))

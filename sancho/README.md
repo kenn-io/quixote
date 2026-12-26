@@ -112,7 +112,7 @@ moment and looks whether something changed that was known before.
   digits there. `std` and `corr` need the squares of numbers, which floats hold only for sizes between about 10^-150 and
   10^150. The interpreter does all of this exactly.
 - The last digits of a sum of floats can differ from run to run on Quixote, because it adds in parallel. The interpreter
-  adds exactly.
+  adds exactly. The last digit of a `decayed_mean` can differ between the two, so a comparison with `==` or `rank` can too.
 - `upper` and `lower` change only the letters A to Z on Quixote.
 - Quixote refuses these forms so far, with an `Unsupported` that says why. `sancho.run(…, reference=True)` runs them all on
   the interpreter:
@@ -125,4 +125,5 @@ moment and looks whether something changed that was known before.
   - `replace` with a text that is not constant, and `instant(…)` with a time of day that is not constant
   - a half-life that is not a whole number of microseconds
   - a column with a time of day in a Parquet file or a Quixote query. In an Arrow table it works.
+  - an input with several files of which only some have a column, also if the program does not use it
 - An input that comes sorted is sorted again for windows.

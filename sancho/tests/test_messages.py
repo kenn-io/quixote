@@ -74,6 +74,7 @@ GUESSES = [
     (ROW + "  x = last(quotes of sym as of ts).bid", "`before ts`", ROW + "  x = last(quotes of sym before ts).bid"),
     (ROW + "  x = ts + 5 minutes", "`5 min`", ROW + "  x = ts + 5 min"),
     (ROW + '  x = ts > "2026-01-31"', "without quotes", ROW + "  x = ts > 2026-01-31T09:30Z"),
+    (ROW + "  x : decimal(5, 1) = decimal(size, 9, 2)", "`decimal(round(x, 1), 5, 1)`", ROW + "  x : decimal(5, 1) = decimal(round(decimal(size, 9, 2), 1), 5, 1)"),
     # functions
     (ROW + "  x = sum(size) over (partition by sym order by ts)", "`sum(history of size)`", ROW + "  x = sum(history of size)"),
     (ROW + "  x = lag(size)", "`prior(x)`", ROW + "  x = prior(size)"),

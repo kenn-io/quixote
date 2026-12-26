@@ -203,12 +203,12 @@ def text(name: str, e: Call, args: list[qe.Expr]) -> qe.Expr:
         # `right` of nothing must be empty, and the engine takes 0 characters from the end as such.
         return a.left(count) if name == "left" else a.right(count)
     if name == "substring":
-        # The end cannot overflow: a place beyond every text is as good as any other.
-        first, size = (qe.if_else(x > FAR, FAR, qe.if_else(x < -FAR, -FAR, x)) for x in args[1:])
-        start = at_least(first, 1, e.args[1].type)
+        # Only a text that begins before its first character loses some of its size, and that sum cannot overflow.
         # A size that is missing makes the result missing, though the engine would choose the second branch for it.
-        count = qe.if_else(size.is_null(), qe.lit_null(INT64), qe.if_else(size > 0, first + size - start, 0))
-        return a.substr(start, at_least(count, 0, INT64_TYPE))
+        first, size = args[1:]
+        count = qe.if_else(size.is_null(), qe.lit_null(INT64), qe.if_else(size <= 0, 0, qe.if_else(first > 0, size, first + (size - 1))))
+        start, count = (qe.if_else(x > FAR, FAR, x) for x in (at_least(first, 1, e.args[1].type), at_least(count, 0, INT64_TYPE)))  # A place after every text
+        return a.substr(start, count)
     if name == "length":
         return a.length()
     if name in ("lower", "upper"):

@@ -195,7 +195,7 @@ at the first, and at each one where c is true. In c, `prior(x)` is x in the memb
 Role lines are computed in the order of the text, and can use local names above them. A stated `series`, `time` or `order` in a table that had neither series nor order puts all rows in one line, but for the stated series. A stated `order` alone, in a table with a time, comes after the time. To leave the time out, use `keep only`.
 A stated key is checked here, and two rows with the same key are an error. A stated time has no `?`.
 
-Then the rows are sorted by S and O. In a group table its keys decide between rows that are the same in them, or sort it alone if there are none. Rows that are still the same stay in the order that they had. **[D8]** Key, series and order columns are always in the result, unless `keep only` leaves them out.
+Then the rows are sorted by S and O. In a group table its keys, or the group keys if its key is hidden, decide between rows that are the same in them, or sort it alone if there are none. Rows that are still the same stay in the order that they had. **[D8]** Key, series and order columns are always in the result, unless `keep only` leaves them out.
 
 **5. Columns.** The equations are computed in the order of the text, each for all rows before the next. `expect` is checked here.
 

@@ -93,6 +93,7 @@ class TableInfo:
     # What its own rows go along, if `keep only` hides the columns from the tables below.
     walked: tuple[list[str], list[tuple[str, bool]], Type | None] | None = None
     hidden_key: list[str] | None = None
+    number: int = field(default_factory=lambda: next(_numbers))  # What tells tables apart: copies of a table with parameters share a name.
 
     def __repr__(self) -> str:
         return f"<{self.name} {id(self):x}>"
@@ -381,7 +382,7 @@ def fingerprint(expr: Expr | Picked | Line, bound: dict[int, int] | None = None)
         keys = ",".join(f"{column}={fingerprint(value, bound)}" for column, value in expr.keys)
         cut = ",".join(f"{op} {fingerprint(value, bound)}" for op, value in expr.cut)
         condition = fingerprint(expr.condition, inner) if expr.condition else ""
-        return f"rows({expr.table.name};{keys};{cut};{condition};{expr.last})"
+        return f"rows({expr.table.number};{keys};{cut};{condition};{expr.last})"
     if isinstance(expr, Picked):
         inner = {**bound, expr.line.row.number: -len(bound) - 1}
         condition = fingerprint(expr.condition, inner) if expr.condition else ""

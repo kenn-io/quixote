@@ -85,7 +85,7 @@ def convert(value: Expr, wanted: Type, node: Node) -> Expr:
     if not widens:
         fail(f"this is {kind.base}, not {wanted.base}", node, "convert it with a function such as int(…), float(…) or decimal(…, p, s)" if kind.is_number and wanted.is_number else None)
     if wanted.name == "decimal" and kind.scale > wanted.scale:
-        fail(f"{kind.base} has more digits after the point than {wanted.base}", node, "round it first, with decimal(round(…), p, s)")
+        fail(f"{kind.base} has more digits after the point than {wanted.base}", node, f"round it first: `decimal(round(x, {wanted.scale}), {wanted.precision}, {wanted.scale})`")
     return Call("convert", [value], result)
 
 

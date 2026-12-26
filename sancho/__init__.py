@@ -11,7 +11,7 @@ import glob
 import os
 
 from .check import check
-from .data import RunError, Unsupported
+from .data import RunError, Unsupported, types_in_files
 from .syntax import SanchoError
 
 __all__ = ["RunError", "SanchoError", "Unsupported", "check", "run"]
@@ -50,6 +50,9 @@ def run(program, data: dict[str, object], table: str | None = None, *, parameter
 
         from .reference import Reference
         import quixote as qe
+        for source in checked.inputs:
+            if isinstance(data.get(source.name), list):
+                types_in_files(source, data[source.name])
         tables = {name: pq.read_table(source) if isinstance(source, list) else source.to_arrow() if isinstance(source, qe.Query) else source
                   for name, source in data.items()}
         return Reference(checked, tables, parameters).run(table)
