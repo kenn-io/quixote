@@ -34,9 +34,20 @@ struct Reader {
   ScanResult Next(QueryState& query, size_t index) {
     ScanWork work;
     const auto result = scan->Next(query, index, 8'000, work);
-    if (result.status == ScanStatus::Ready) rows += result.rows;
+    if (result.status == ScanStatus::Ready) {
+      rows += result.rows;
+      if (!first) first = index;
+    }
+    if (result.status == ScanStatus::Waiting && scan->HasToRest(query, index)) {
+      CHECK(index != first);
+      if (std::ranges::find(resting, index) == resting.end()) resting.push_back(index);
+      if (resting.size() == 3) query.Wake();
+    }
     return result;
   }
+  // If the file is in the cache, no read has to wait, and the only thread could go through all of it with one context. So
+  // the first one that has a batch stops there until the others have asked for a part and rest.
+  bool OthersHaveToCome(size_t index) const { return index == first && resting.size() < 3; }
   // Takes memory that the query then does not have for its readers.
   void Fill(QueryState& query, uint64_t rest) {
     filled = MutableBuffer::Allocate(query.budget(), query.budget()->state()->Available() - rest).Freeze();
@@ -46,6 +57,8 @@ struct Reader {
   std::shared_ptr<ScanPlan> plan;
   std::unique_ptr<ScanState> scan;
   std::optional<Buffer> filled;
+  std::optional<size_t> first;
+  std::vector<size_t> resting;  // All that have ever done so.
   uint64_t rows = 0;
   size_t finished = 0;
 };
@@ -58,50 +71,39 @@ InvokeResult Finish(Reader& reader) {
 // One reads and the others rest. When it takes the last part, they find out that nothing is left. This is also so if the
 // query needs only the rows before `end_row`.
 void OneAlwaysReads(const std::string& path, uint64_t end_row, uint64_t rows) {
-  size_t rested = 0;
-  std::optional<size_t> reads;
   Reader reader(path, end_row, [&](Reader& self, QueryState& query, size_t index) {
     if (!self.filled) self.Fill(query, 600 << 10);
-    if (self.scan->HasToRest(query, index)) return InvokeResult::Waiting;
+    if (self.scan->HasToRest(query, index) || self.OthersHaveToCome(index)) return InvokeResult::Waiting;
     const auto result = self.Next(query, index);
     if (result.status == ScanStatus::Finished) return Finish(self);
-    if (result.status == ScanStatus::Waiting) {
-      rested += self.scan->HasToRest(query, index);  // or it reads
-      return InvokeResult::Waiting;
-    }
-    if (!reads) reads = index;
-    CHECK(reads == index);
+    if (result.status == ScanStatus::Waiting) return InvokeResult::Waiting;
+    CHECK(self.first == index);
     return InvokeResult::Ready;
   });
-  CHECK(reader.rows == rows && rested >= 3);
+  CHECK(reader.rows == rows);
 }
 
 // Memory that something else in the query gives back counts at the next batch, and not only at the next part.
 void RoomCountsAtTheNextBatch(const std::string& path) {
-  std::optional<size_t> first;
-  std::vector<size_t> resting;
   bool freed = false, went_on = false;
   Reader reader(path, UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
     if (!self.filled && !freed) self.Fill(query, 600 << 10);
-    if (self.scan->HasToRest(query, index)) return InvokeResult::Waiting;
-    const auto result = self.Next(query, index);
-    if (result.status == ScanStatus::Finished) return Finish(self);
-    if (result.status == ScanStatus::Waiting) {
-      if (self.scan->HasToRest(query, index)) resting.push_back(index);
-      return InvokeResult::Waiting;
-    }
-    if (!first) first = index;
-    if (index != first || resting.size() < 3) return InvokeResult::Ready;
+    if (self.scan->HasToRest(query, index) || self.OthersHaveToCome(index)) return InvokeResult::Waiting;
     const auto rests = [&](size_t other) { return self.scan->HasToRest(query, other); };
-    if (!freed) {
-      CHECK(self.rows < kGroupRows && std::ranges::all_of(resting, rests));
+    const bool frees = index == self.first && !freed;
+    if (frees) {
+      CHECK(self.rows < kGroupRows && std::ranges::all_of(self.resting, rests));
       self.filled.reset();
       freed = true;
-    } else if (!went_on) {
-      CHECK(self.rows < kGroupRows && std::ranges::none_of(resting, rests));
+    }
+    const auto result = self.Next(query, index);
+    if (frees) {
+      // The rest of the page is in memory.
+      CHECK(result.status == ScanStatus::Ready && self.rows < kGroupRows && std::ranges::none_of(self.resting, rests));
       went_on = true;
     }
-    return InvokeResult::Ready;
+    if (result.status == ScanStatus::Finished) return Finish(self);
+    return result.status == ScanStatus::Waiting ? InvokeResult::Waiting : InvokeResult::Ready;
   });
   CHECK(reader.rows == kGroups * kGroupRows && went_on);
 }
