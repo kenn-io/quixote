@@ -1415,6 +1415,35 @@ void AnotherQueryWorksWhileItHoldsAThread() {
   CHECK(!before && beside && !others());
 }
 
+// The thread of a host call has no CPU task, and neither has its query here: the other query holds the only worker.
+void AHostCallSeesOneOtherQuery() {
+  auto runtime = MakeTestRuntime({1, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  ControlledCall held;
+  std::latch asked{1};
+  bool alone = true, beside = false;
+  auto query = RuntimeAccess::Start(session, [&, first = true](QueryState& state, std::size_t) mutable {
+    if (!std::exchange(first, false)) return InvokeResult::Finished;
+    state.StartHostCall([&] {
+      alone = !state.OthersWork();
+      asked.count_down();
+      held.entered.wait();
+      beside = state.OthersWork();
+      held.release.count_down();
+      state.Wake();
+    });
+    return InvokeResult::Waiting;
+  });
+  asked.wait();
+  auto other = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    held();
+    return InvokeResult::Finished;
+  });
+  query->Wait();
+  other->Wait();
+  CHECK(alone && beside);
+}
+
 // The contexts of one query begin and end all the time. None may take another one for a different query.
 void AQueryAloneSeesNoOthers() {
   auto runtime = MakeTestRuntime({4, 1, 8 * MiB});
@@ -1878,6 +1907,7 @@ int main() {
     CompetingCPUReadiness();
     OwnReadyContextsDoNotCompete();
     AnotherQueryWorksWhileItHoldsAThread();
+    AHostCallSeesOneOtherQuery();
     AQueryAloneSeesNoOthers();
     AssignedQueryWithReadyContextCompetes();
     HeldResultsAndRetry();

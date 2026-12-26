@@ -476,12 +476,12 @@ struct RuntimeState : MemoryObserver {
   void AddRunning(QueryState& query) noexcept {
     if (query.cpu_running_++) return;
     query.works_.store(true, std::memory_order_relaxed);
-    cpu_queries.fetch_add(1, std::memory_order_relaxed);
+    cpu_queries.fetch_add(1, std::memory_order_release);
   }
   void DropRunning(QueryState& query) noexcept {
     if (--query.cpu_running_) return;
-    query.works_.store(false, std::memory_order_relaxed);
     cpu_queries.fetch_sub(1, std::memory_order_relaxed);
+    query.works_.store(false, std::memory_order_release);
   }
 
   void LaunchLocked(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
@@ -1082,8 +1082,11 @@ void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
 
 bool QueryState::OthersWork() const noexcept {
   const auto owner = runtime_->runnable.load(std::memory_order_acquire);
-  return (owner && owner != reinterpret_cast<uintptr_t>(this)) ||
-      runtime_->cpu_queries.load(std::memory_order_relaxed) > (works_.load(std::memory_order_relaxed) ? 1 : 0);
+  if (owner && owner != reinterpret_cast<uintptr_t>(this)) return true;
+  // This query can start or end a task meanwhile. The count includes it only while `works_` is set.
+  const bool before = works_.load(std::memory_order_acquire);
+  const auto queries = runtime_->cpu_queries.load(std::memory_order_acquire);
+  return queries > (before || works_.load(std::memory_order_relaxed) ? 1 : 0);
 }
 
 bool QueryState::ShouldYield() const {

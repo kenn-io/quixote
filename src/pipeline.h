@@ -175,7 +175,7 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
   std::atomic<int64_t> quick_call{50'000};
-  // And only if other queries are at work. Otherwise a CPU worker waits for each batch, and has nothing else to do.
+  // And only if other queries are at work. Otherwise a CPU worker waits for each batch and has nothing else to do.
   std::atomic<bool> beside_others{true};
 };
 ReadAheadLimits& ReadAheadSettings();
