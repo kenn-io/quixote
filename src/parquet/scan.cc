@@ -2399,7 +2399,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   auto& context = contexts_[index];
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
   if (result.status != ScanStatus::Finished) CheckUnopened(context);
-  if (plan_.hidden && work.scan_profile) result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
+  if (plan_.hidden && work.count_hidden) result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
   return result;
 }
 

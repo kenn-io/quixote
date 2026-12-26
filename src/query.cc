@@ -3,6 +3,7 @@
 #include "iterate.h"
 #include "kernels_ext.h"
 #include "host_function.h"
+#include "list_unnest.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
 #include "utf8.h"
@@ -142,7 +143,7 @@ class RowLimits {
     uint64_t above = UINT64_MAX;
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-      if (stage->call || stage->host_groups) return {};
+      if (stage->call || stage->host_groups || stage->unnest) return {};
       sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
@@ -243,7 +244,7 @@ class UnionThreads {
     std::vector<const BoundPlan*> stages;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
     for (const auto* stage : std::views::reverse(stages)) {
-      if (stage->window || stage->call) return {};
+      if (stage->ExtendsRows()) return {};
       size_t parts = 0;
       for (const auto* exprs : {&stage->values, &stage->predicates, &stage->keys})
         for (const auto& e : *exprs) if (!IsPlain(*e, parts)) return {};
@@ -310,7 +311,10 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   const auto enough = [&](uint64_t rows, uint64_t rows_per_context) {
     return std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / rows_per_context + (rows % rows_per_context != 0)));
   };
-  if (data.input->table) return enough(data.input->table->num_rows(), kRowsPerContext);
+  if (data.input->table) {
+    const auto rows = MostRows(*data.plan, *data.input->table);
+    return rows ? enough(*rows, kRowsPerContext) : contexts;
+  }
   if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();
     // Tests want contexts that race, also those that find nothing to do.
@@ -616,6 +620,11 @@ Query detail::QueryAccess::Call(const Query& query, std::shared_ptr<const HostFu
     return BindCall(plan, function, arguments, name);
   }));
 }
+Query detail::QueryAccess::Unnest(const Query& query, std::vector<std::string> columns, bool keep_empty, std::string position) {
+  return Query(QueryData::Derive(query.data_, [columns = std::move(columns), keep_empty, position = std::move(position)](const auto& plan) {
+    return BindUnnest(plan, columns, keep_empty, position);
+  }));
+}
 Query Query::Sort(std::vector<SortKey> keys) const {
   return Query(detail::QueryData::Derive(data_, [keys = std::move(keys)](const auto& plan) {
     return detail::BindSort(plan, keys);
@@ -715,6 +724,12 @@ void PlanText::Write(const Part& part) {
     }
     if (stage.call) {
       text_ += " -> call " + stage.call->function->name;
+      continue;
+    }
+    if (stage.unnest) {
+      std::string names;
+      for (const auto list : stage.unnest->lists) names += (names.empty() ? "" : ", ") + stage.upstream->schema.fields[list].name;
+      text_ += " -> unnest " + names;
       continue;
     }
     if (stage.host_groups) {

@@ -58,7 +58,8 @@ class QueryState {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
   bool IsTerminal() const noexcept;
-  // A different query has a CPU task, or is ready for one. A thread that idles now will soon be needed then.
+  // A different query has a CPU task, or is ready for one. A thread that idles now will soon be needed then. Any thread
+  // can ask, also one that has no CPU task.
   bool OthersWork() const noexcept;
   // A different query has runnable CPU work without an I/O dependency, and the time slice of the
   // context on this thread is over.
@@ -137,6 +138,7 @@ class QueryState {
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
+  std::atomic<bool> works_{false};  // Whether any CPU task runs, for a look without the lock.
   std::size_t publisher_ = SIZE_MAX;  // the context whose I/O waits for all other tasks
   std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
