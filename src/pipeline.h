@@ -275,6 +275,15 @@ class OrderedBatches {
     reserved.extent = extent;
     ++count_;
   }
+  // The batch in this slot gets only the first `extent` rows. The others come in another one.
+  void Shorten(std::size_t slot, uint64_t extent) { At(slot).extent = extent; }
+  // There is no batch for this slot yet after all.
+  void Cancel(std::size_t slot) {
+    At(slot) = {};
+    --count_;
+  }
+  // Whether the batch in this slot is ready and cannot go out before the one with this ordinal.
+  bool WaitsFor(std::size_t slot, uint64_t ordinal) const { return ordered_ && At(slot).ready && At(slot).ordinal > ordinal; }
   // `bytes` is what the batch takes, for waiting_bytes().
   void Publish(std::size_t slot, std::optional<Batch> batch, uint64_t bytes = 0) {
     auto& target = At(slot);

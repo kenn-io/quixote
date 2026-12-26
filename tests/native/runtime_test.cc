@@ -3,11 +3,13 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <latch>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -15,6 +17,7 @@
 #include "runtime_factory.h"
 #include "controlled_source.h"
 #include "host_defaults.h"
+#include "memory.h"
 #include "runtime.h"
 #include "profile.h"
 #include "quixote/error.h"
@@ -1051,6 +1054,54 @@ void HostCallLeavesItsContextFree() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+// An I/O step can be the last one that holds memory of the application. The release function may then wait for whatever
+// the query does next, even in the context of that step. The query ends after it.
+void ReleaseAfterIoLeavesTheContextFree() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto foreign = [&](std::function<void()> release) {
+    const std::shared_ptr<std::byte> memory(new std::byte{}, [release = std::move(release)](std::byte* data) {
+      release();
+      delete data;
+    });
+    return Buffer::Import(ledger, memory, {memory.get(), 1});
+  };
+  std::latch called_again{1};
+  bool released = false;
+  int calls = 0;
+  RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    if (++calls == 1) {
+      state.StartIO(index, [memory = foreign([&] { called_again.wait(); released = true; })] {});
+      return InvokeResult::Ready;
+    }
+    called_again.count_down();
+    return InvokeResult::Finished;
+  })->Wait();
+  CHECK(released && calls == 2);
+
+  ControlledCall release;
+  bool started = false;
+  auto finished = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    if (std::exchange(started, true)) return InvokeResult::Finished;
+    state.StartIO(index, [memory = foreign([&] { release(); })] {});
+    return InvokeResult::Ready;
+  });
+  release.entered.wait();
+  CHECK(!finished->WaitFor(0ms));
+  release.release.count_down();
+  finished->Wait();
+
+  // After an error, the sources are cancelled first.
+  std::latch cancelled{1};
+  auto failed = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    state.StartIO(index, [memory = foreign([&] { cancelled.wait(); })] { throw EngineError(ErrorCode::IO, "the disk is full"); });
+    return InvokeResult::Waiting;
+  }, {}, [&] { cancelled.count_down(); });
+  CHECK(Failed(failed, ErrorCode::IO));
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
 void PendingIOCancellationAndSessionClose() {
   auto runtime = MakeTestRuntime({1, 1, MiB});
   Session first(runtime, 4096), second(runtime, 4096);
@@ -1937,6 +1988,7 @@ int main() {
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
     HostCallLeavesItsContextFree();
+    ReleaseAfterIoLeavesTheContextFree();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();
