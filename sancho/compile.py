@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
@@ -21,10 +22,13 @@ from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, 
                    Rows, Shift, TableInfo, Type, fingerprint, walk)
 from .data import RunError, check_schema, to_inside, to_outside
 from .known import conjuncts
-from .scalar import (BOOLEAN, DATE32, FIRST_DAY, INT64, LAST_DAY, Unsupported, alike, all_of, as_float, compare, either, engine_type, floor_mod, if_present,
-                     insist, literal, reach_of, scalar)
+from .scalar import (BOOLEAN, DATE32, FIRST_DAY, INT64, LAST_DAY, WIDE, Unsupported, alike, all_of, as_float, compare, day_plus, either, engine_type, floor_mod,
+                     if_present, insist, literal, reach_of, scalar)
 from .zones import date_of, zone
 
+SUM = Type("decimal", 38, 0)
+REACHED = {"instant", "date", "int", "duration"}  # The types with a range that the compiler looks for.
+WIDE_TYPE = Type("decimal", 19, 0)
 IN_ORDER = {"first", "last", "arg_min", "arg_max", "decayed_mean", "place"}  # Their result depends on the order of the rows.
 _numbers = itertools.count()
 
@@ -70,7 +74,8 @@ class Compiled:
     sort: list[tuple[str, bool]] = field(default_factory=list)
     unique: bool = False  # No two rows are the same in series and order.
     steady: bool = True  # Whether the rows come in the same order on every run.
-    reach: Callable[[str], tuple[int, int] | None] = lambda name: None  # The least and largest value of an instant or a date.
+    reach: Callable[[str], tuple[int, int] | None] = lambda name: None  # The least and largest value of an int or a time.
+    rows: Callable[[], int | None] = lambda: None  # How many rows it has at most.
 
 
 @dataclass
@@ -78,6 +83,7 @@ class Piece:
     """An aggregate in terms of the engine: what it computes, and what to make of these columns."""
     parts: list[qe.Expr]
     finish: Callable[[list[qe.Expr]], qe.Expr]
+    wide: Type | None = None  # The type of what `finish` makes, if a row that needs the result has to see first whether it fits.
 
 
 class Compiler:
@@ -167,7 +173,7 @@ class Compiler:
             inside = pa.table({name: to_inside(source.column(name), column.type.base) for name, column in table.columns.items()})
             name = new_name(table.name)
             self.session.register(name, inside)
-            query = self.session.sql(f'FROM "{name}"')
+            given = query = self.session.sql(f'FROM "{name}"')
         else:
             query = source if isinstance(source, qe.Query) else self.session.scan_parquet(source)
             given, query = query, self.converted(table, query)
@@ -180,16 +186,17 @@ class Compiler:
 
         @functools.cache
         def reach(name: str) -> tuple[int, int] | None:
-            """Reads the column once, and only if a time zone asks for it."""
-            if table.columns[name].type.name not in ("instant", "date"):
+            """The least and largest value of a column. It is asked of the data as they are, as the statistics of a file can answer then."""
+            kind = table.columns[name].type.base
+            if kind.name not in REACHED:
                 return None
-            limits = query.select(qe.col(name).min().alias("low"), qe.col(name).max().alias("high")).collect().to_arrow()
-            low, high = (limits.column(end)[0] for end in ("low", "high"))
-            if not low.is_valid:
-                return 0, 0
-            return tuple(value.cast(pa.int32()).as_py() if pa.types.is_date32(value.type) else value.as_py() for value in (low, high))
+            limits = given.select(qe.col(name).min().alias("low"), qe.col(name).max().alias("high")).collect().to_arrow()
+            ends = limits if isinstance(source, pa.Table) else pa.table({end: to_inside(limits[end], kind) for end in ("low", "high")})
+            low, high = (ends[end].cast(pa.int32()) if kind.name == "date" else ends[end] for end in ("low", "high"))
+            return (low[0].as_py(), high[0].as_py()) if low[0].is_valid else (0, 0)
 
-        return Compiled(query, [*((name, False) for name in table.series), *table.order], reach=reach)
+        rows = functools.cache(lambda: given.select(qe.count_rows().alias("rows")).collect().to_arrow()["rows"][0].as_py())
+        return Compiled(query, [*((name, False) for name in table.series), *table.order], reach=reach, rows=rows)
 
     @staticmethod
     def missing(table: TableInfo, row: dict) -> str:
@@ -233,7 +240,11 @@ class Compiler:
             found = [compiled.reach(name) for compiled in made]
             return None if None in found else (min(low for low, _ in found), max(high for _, high in found))
 
-        return Compiled(qe.union_all(parts), [*((name, False) for name in table.series), *table.order], reach=reach)
+        def rows() -> int | None:
+            found = [compiled.rows() for compiled in made]
+            return None if None in found else sum(found)
+
+        return Compiled(qe.union_all(parts), [*((name, False) for name in table.series), *table.order], reach=reach, rows=rows)
 
     @staticmethod
     def further(table: TableInfo, compiled: Compiled) -> list[tuple[str, bool]]:
@@ -252,10 +263,14 @@ class Frame:
         self.bound: dict[int, dict[str, str]] = {}
         self.equations: dict[str, Expr] = {}
         self.finished: dict[str, str] = {}  # Fingerprints of windows and aggregates, and their columns.
+        self.wide: dict[str, Type] = {}  # Such columns that hold a number in a wider type, and the type of the result.
+        self.clock: Type | None = None  # Of the first order column.
+        self.table: TableInfo | None = None  # The table that is being made of these rows.
+        self.most: Callable[[], int | None] = lambda: None  # How many rows it can have.
         self.rows: dict[str, tuple[dict[str, str], str | None]] = {}  # Picked rows: their columns, and whether they are there.
         self.copies: dict[str, str] = {}  # How many rows `single` has found.
         self.times: str | None = None  # The time of the rows, if it is not the first column of their order.
-        self.reach: dict[str, Callable[[], tuple[int, int] | None]] = {}  # By column; asked only if a time zone needs it.
+        self.reach: dict[str, Callable[[], tuple[int, int] | None]] = {}  # By column; asked only if something depends on it.
         self.series: list[str] = []
         self.order: list[tuple[str, bool]] = []
         self.further: list[tuple[str, bool]] | None = None  # What decides between such rows before their number does.
@@ -302,9 +317,19 @@ class Frame:
             name = self.finished.get(key)
             if name is None:
                 value = self.get(e)
-                name = self.finished.get(key) or self.add(value)
+                name = self.finished.get(key)
+                if name is None or name in self.wide:
+                    name = self.add(value)
                 self.finished[key] = name
-        return name
+        return self.settled(name)
+
+    def settled(self, name: str) -> str:
+        """The column of a finished result in its own type."""
+        return self.add(self.result(name)) if name in self.wide else name
+
+    def result(self, name: str) -> qe.Expr:
+        """A finished result. A sum that does not fit is an error only here, where a row needs it."""
+        return qe.col(name).cast(engine_type(self.wide[name])) if name in self.wide else qe.col(name)
 
     def number(self, order: list[tuple[str, bool]]) -> str:
         """A column that counts the rows from 1, in an order that is the same on every run."""
@@ -329,8 +354,16 @@ class Frame:
         return reach_of(e, column)
 
     def remember_reach(self, column: str, e: Expr) -> None:
-        if e.type.name in ("instant", "date") and column not in self.reach:
+        if e.type.name in REACHED and column not in self.reach:
             self.reach[column] = functools.cache(lambda: self.reach_of(e))
+
+    def sum_fits(self, e: Aggregate) -> bool:
+        """Whether no sum of these values can leave its type: if all rows together, each with the largest value, stay in it."""
+        line = e.line
+        table = line.table if isinstance(line, Rows) else line.row.table if isinstance(line, Members) else self.table
+        rows = self.compiler.table(table).rows() if table is not None and table in self.compiler.done else self.most() if table is self.table else None
+        limits = self.reach_of(e.args[0]) if rows is not None else None
+        return limits is not None and max(-limits[0], limits[1], 0) * rows < 2**63
 
     # Expressions
 
@@ -346,13 +379,13 @@ class Frame:
                 found = self.reach_of(part)
                 every = (-2**63, 2**63 - 1)
                 return found or (every if part.type.name == "instant" else (-10**7, 10**7))
-            return scalar(e, [self.get(arg) for arg in e.args], reach)
+            return scalar(e, [self.get(arg) for arg in e.args], reach, lambda: self.reach_of(e))
         if isinstance(e, (Pick, IsThere)):
             return self.picked(e)
         key = fingerprint(e)
         if key not in self.finished:
             self.compute(e)
-        return qe.col(self.finished[key])
+        return self.result(self.finished[key])
 
     def parameter(self, e: Parameter) -> qe.Expr:
         kind, default = self.compiler.program.parameters[e.name]
@@ -444,6 +477,8 @@ class Frame:
                 return Piece([some], lambda c: qe.coalesce(c[0], 0))
             return Piece([first.count()], lambda c: qe.coalesce(c[0], 0))
         if name == "sum":
+            if e.type.name in ("int", "duration") and not current.sum_fits(e):  # The engine adds an Int64 without a look at what no longer fits.
+                return Piece([first.cast(WIDE).sum()], lambda c: qe.coalesce(c[0].cast(engine_type(SUM)), literal(0, SUM)), SUM)
             zero = literal(0 if e.type.name != "float" else 0.0, e.type.base)
             return Piece([first.sum()], lambda c: qe.coalesce(c[0].cast(engine_type(e.type)), zero))
         if name in ("mean", "std"):
@@ -474,18 +509,22 @@ class Frame:
             ends = [x.min(), x.max(), y.min(), y.max()]
             if way == "group":
                 return Piece([*ends, x.corr(y)], lambda c: if_present(varies(c), c[4], e.type))
-            # The variance of the sum has the covariance in it. One side is scaled so that both count alike.
             if way != "window":
                 return None
-            sizes = self.add_window([x.stddev_samp(), y.stddev_samp()], partition, [], None)
-            scale = qe.coalesce(qe.col(sizes[1]) / qe.null_if(qe.col(sizes[0]), 0.0), 1.0)
-            x = x * scale
-            both = (x + y).stddev_samp()
+            # The variance of the sum has the covariance in it, if both sides count about alike. One side is taken at a few
+            # scales, and each row chooses the one that suits its own window. Nothing outside of that window can matter.
+            scales = [2.0**k for k in range(-60, 61, 20)]
 
             def correlation(c: list[qe.Expr]) -> qe.Expr:
-                value = (c[6] * c[6] - c[4] * c[4] - c[5] * c[5]) / (c[4] * c[5] * 2.0)
+                sx, sy, sums = c[4], c[5], c[6:]
+                wanted, scale, both = sy / sx, qe.lit(scales[-1]), sums[-1]
+                for k in reversed(range(len(scales) - 1)):
+                    near = wanted < scales[k] * 2.0**10
+                    scale, both = qe.if_else(near, scales[k], scale), qe.if_else(near, sums[k], both)
+                a = sx * scale
+                value = (both * both - a * a - sy * sy) / (a * sy * 2.0)
                 return if_present(varies(c), qe.if_else(value.is_nan(), value, qe.greatest(qe.least(value, 1.0), -1.0)), e.type)
-            return Piece([*ends, x.stddev_samp(), y.stddev_samp(), both], correlation)
+            return Piece([*ends, x.stddev_samp(), y.stddev_samp(), *((x * scale + y).stddev_samp() for scale in scales)], correlation)
         return None
 
     def finish(self, items: list[tuple[Aggregate, Piece, list[str], qe.Expr | None]]) -> None:
@@ -493,9 +532,11 @@ class Frame:
         exprs = []
         for e, piece, names, full in items:
             value = piece.finish([qe.col(name) for name in names])
-            exprs.append(value if full is None else if_present(full, value, e.type))
-        for (e, *_), name in zip(items, self.add_all(exprs, "agg")):
+            exprs.append(value if full is None else if_present(full, value, piece.wide or e.type))
+        for (e, piece, *_), name in zip(items, self.add_all(exprs, "agg")):
             self.finished[fingerprint(e)] = name
+            if piece.wide:
+                self.wide[name] = e.type
 
     # Windows over the rows of this table
 
@@ -505,7 +546,7 @@ class Frame:
         self.replace(self.query.window(*(expr.alias(name) for expr, name in zip(exprs, names)), partition_by=partition or None,
                                        order_by=keys or None, frame=frame), names)
         self.moved = True
-        if partition != self.series:
+        if partition != self.series or order[:len(self.order)] != self.order:  # Rows with the same time stay as they are only along the series.
             self.mixed = True
         return names
 
@@ -588,7 +629,7 @@ class Frame:
             if size % 1000:
                 return None
             self.settle_ties()
-            stamp = self.add(qe.col(self.order[0][0]).cast(qe.Type.timestamp("ns")))
+            stamp = self.moments(self.order[0][0])
             return (partition, [(stamp, False)], None, "none"), Piece([value.ewm_mean(half_life=(size // 1000, "microsecond"))], lambda c: c[0]), None
         try:
             frame = self.frame_of(line)
@@ -609,6 +650,14 @@ class Frame:
             if gap is not None:
                 full.append(qe.if_else(gap, 1, qe.lit_null(INT64)).count())
         return (partition, order, frame, how), piece, full
+
+    def moments(self, column: str) -> str:
+        """The times of a column as the engine's timestamps. A day is over at its end, and not all are equally long."""
+        time = qe.col(column)
+        if self.clock is not None and self.clock.name == "date":
+            found = self.reach.get(column)
+            time = day_plus(time, zone(self.clock.zone).end, found() if found and found() else (FIRST_DAY, LAST_DAY))
+        return self.add(time.cast(qe.Type.timestamp("ns")))
 
     def settle_ties(self) -> None:
         """Puts the rows where their place alone decides between those with the same time."""
@@ -692,7 +741,9 @@ class Frame:
             there = qe.col(value).is_not_null()
             return there if condition is None else there & qe.coalesce(qe.col(condition), False)
 
-        mine, other = qe.col(value), qe.col(right[value])
+        # The engine has no order for booleans.
+        kind = e.args[0].type
+        mine, other = (qe.col(name).cast(INT64) if kind.name == "bool" else qe.col(name) for name in (value, right[value]))
         theirs = right[condition] if condition is not None else None
         before = other > mine if e.down else other < mine
         if e.function == "place":
@@ -732,9 +783,9 @@ class Frame:
         return self.finished["number"]
 
     def inherit(self, other: Frame) -> None:
-        for name in ("sources", "own", "equations", "finished", "rows", "copies", "reach", "series"):
+        for name in ("sources", "own", "equations", "finished", "wide", "rows", "copies", "reach", "series"):
             setattr(self, name, getattr(other, name).copy())
-        self.times = other.times
+        self.times, self.clock, self.table, self.most = other.times, other.clock, other.table, other.most
         self.bound = dict(other.bound)
 
     # Joins
@@ -842,7 +893,7 @@ class Frame:
     def group_decayed_mean(self, e: Aggregate, value: qe.Expr, sequence: list[tuple[str, bool]]) -> Piece:
         value = as_float(value, e.args[0].type)
         if e.options["by_time"]:
-            stamp = self.add(qe.col(self.times or self.order[0][0]).cast(qe.Type.timestamp("ns")))
+            stamp = self.moments(self.times or self.order[0][0])
             if e.options["half_life"] % 1000:
                 raise Unsupported("a half-life that is not a whole number of microseconds")
             along, option = [(stamp, False)], {"half_life": (e.options["half_life"] // 1000, "microsecond")}
@@ -886,6 +937,7 @@ class Frame:
         table = line.table
         frame, names = open_table(self.compiler, table)
         frame.bound = {**self.bound, line.row.number: names}
+        frame.clock, frame.table, frame.most = table.clock, table, self.compiler.table(table).rows
         frame.order = [(names[name], down) for name, down in table.order]
         frame.ties = [key for key in frame.before if key[0] not in {name for name, _ in frame.order}]
         if frame.ties:  # Their physical order says nothing about rows with the same time.
@@ -1012,7 +1064,6 @@ class Frame:
         """When a row of a table is known."""
         time = qe.col(names[table.time])
         if table.clock.name == "date":
-            from .scalar import day_plus
             low, high = self.compiler.table(table).reach(table.time) or (-10**6, 10**6)
             time = day_plus(time, zone(table.clock.zone).end, (low, high))
         return time + table.delay
@@ -1257,16 +1308,19 @@ class Frame:
             walked.append(copy)
         other.windows(walked)
         columns = {f"agg {i}": other.finished[fingerprint(copy)] for i, copy in enumerate(walked)}
+        kinds = [SUM if columns[f"agg {i}"] in other.wide else e.type for i, e in enumerate(nodes)]
         rows, there = self.find_asof(found, {**names}, False)
         exprs = []
         for i, e in enumerate(nodes):
             value = qe.col(columns[f"agg {i}"])
             nothing = {"count": 0, "sum": 0, "any": False, "every": True}.get(e.function) if not full else None
             if nothing is not None:
-                value = qe.coalesce(value, literal(float(nothing) if e.type.name == "float" else nothing, e.type.base))
+                value = qe.coalesce(value, literal(float(nothing) if e.type.name == "float" else nothing, kinds[i].base))
             exprs.append(value)
-        for e, name in zip(nodes, self.add_all(exprs, "agg")):
+        for e, kind, name in zip(nodes, kinds, self.add_all(exprs, "agg")):
             self.finished[fingerprint(e)] = name
+            if kind is SUM:
+                self.wide[name] = e.type
         return True
 
     def of_pairs(self, found: Lookup, names: dict[str, str], nodes: list[Aggregate], full: int | None) -> None:
@@ -1441,7 +1495,7 @@ def open_table(compiler: Compiler, table: TableInfo) -> tuple[Frame, dict[str, s
     hidden = [name for name, _ in compiled.sort if name not in table.columns]
     names = {name: new_name(name) for name in [*table.columns, *hidden]}
     frame = Frame(compiler, compiled.query.select(*(qe.col(name).alias(new) for name, new in names.items())), names.values())
-    frame.reach = {names[name]: functools.partial(compiled.reach, name) for name, column in table.columns.items() if column.type.name in ("instant", "date")}
+    frame.reach = {names[name]: functools.partial(compiled.reach, name) for name, column in table.columns.items() if column.type.name in REACHED}
     frame.before = [(names[name], down) for name, down in compiled.sort]
     frame.identity = compiler.opened, [] if compiled.steady else list(frame.before)
     if compiler.opened in compiler.numbered:
@@ -1476,6 +1530,7 @@ class Maker:
             self.compiler.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.own_key)})", twice))
         frame.series = [frame.own[name] for name in table.own_series]
         frame.order = [(frame.own[name], down) for name, down in table.own_order]
+        frame.clock, frame.table, frame.most = table.own_clock, table, self.most_rows
         if table.kind == "row":
             source = table.sources[0]
             same = (source.series, source.order) == (table.own_series, table.own_order)
@@ -1496,6 +1551,12 @@ class Maker:
         for condition in table.having:
             frame.filter(frame.get(condition))
         return self.publish(frame)
+
+    def most_rows(self) -> int | None:
+        found = [self.compiler.table(source).rows() for source in self.table.sources]
+        if self.table.kind == "grid" or None in found:
+            return None
+        return 1 if self.table.kind == "one" else math.prod(found)
 
     def follows(self, table: TableInfo) -> bool:
         """Whether a stated key needs no check: if it tells the rows of every source apart, it tells apart what is made of them."""
@@ -1568,7 +1629,7 @@ class Maker:
             found = reaches.get(own[name])
             return found() if found else None
 
-        return Compiled(query, [(names.get(column, column), down) for column, down in keys], unique and not sort, steady, reach)
+        return Compiled(query, [(names.get(column, column), down) for column, down in keys], unique and not sort, steady, reach, self.most_rows)
 
     # Steps 1 and 2
 
@@ -1591,7 +1652,7 @@ class Maker:
     def semi_join(frame: Frame, part: Expr) -> bool:
         """`where exists(…)` keeps rows with a partner, without looking for all of them."""
         found = part.args[0] if isinstance(part, Call) and part.name == "not" else part
-        if not isinstance(found, IsThere) or not isinstance(found.picked.line, Rows) or found.picked.way == "key":
+        if not isinstance(found, IsThere) or not isinstance(found.picked.line, Rows) or found.picked.way in ("key", "single"):
             return False
         line = found.picked.line
         if line.cut or line.last is not None:
@@ -1659,7 +1720,9 @@ class Maker:
         begin, stop = frame.column(grid.begin), frame.column(grid.stop)
         a, b = qe.col(begin), qe.col(stop)
         if isinstance(grid.step, int):
-            length, step = b - a, grid.step
+            # In steps, as two instants can lie further apart than an Int64 holds. This can be one point too many.
+            step = grid.step
+            length = qe.if_else(b < a, -1, (b.int_divide(step).cast(WIDE) - a.int_divide(step).cast(WIDE)).cast(INT64) + 1)
         else:
             months, step = grid.step
             if months:
@@ -1667,16 +1730,20 @@ class Maker:
             else:
                 length = b.date_diff_days(a)
         # One point more than needed, and then the test of the last one.
-        count = frame.add(qe.if_else(length < 0, 0, length.int_divide(step) + 1), "count")
+        count = frame.add(qe.if_else(length < 0, 0, (length if isinstance(grid.step, int) else length.int_divide(step)) + 1), "count")
         most = frame.query.select(qe.col(count).max().alias("most")).collect().to_arrow().column("most")[0].as_py() or 0
         number = new_name("i")
         steps = self.compiler.session.sql(f'SELECT i AS "{number}" FROM range({most}) r(i)')
         query = frame.query.join(steps, how="inner", filter=qe.col(number) < qe.col(count))
         frame.replace(query.select(*frame.columns, number), [number])
         i = qe.col(number)
-        point = a + i * grid.step if isinstance(grid.step, int) else a.date_add_interval("month", i * step) if grid.step[0] else a.date_add_days(i * step)
+        point = a.cast(WIDE) + i.cast(WIDE) * literal(grid.step, WIDE_TYPE) if isinstance(grid.step, int) else a.date_add_interval("month", i * step) if grid.step[0] else a.date_add_days(i * step)
         name = frame.add(point, grid.name)
-        frame.filter(qe.col(name) <= b if grid.closed else qe.col(name) < b)
+        if isinstance(grid.step, int):  # The one point too many can be no instant any more.
+            frame.filter(qe.col(name) <= b.cast(WIDE) if grid.closed else qe.col(name) < b.cast(WIDE))
+            name = frame.add(qe.col(name).cast(INT64), grid.name)
+        else:
+            frame.filter(qe.col(name) <= b if grid.closed else qe.col(name) < b)
         frame.own[grid.name] = name
         ends = Call("least", [grid.begin, grid.stop], grid.begin.type)
         frame.reach[name] = functools.cache(lambda: members_reach(frame, ends))
@@ -1696,7 +1763,7 @@ class Maker:
         members.own = dict(keys)
         members.group = list(dict.fromkeys(keys.values()))
         if table.sources[0].time:
-            members.times = members.sources[0][table.sources[0].time]
+            members.times, members.clock = members.sources[0][table.sources[0].time], table.sources[0].clock
         if table.split is not None:
             members.series, members.mixed = members.group, True
             begins = members.add(qe.if_else(qe.coalesce(members.get(table.split), False), 1, 0))
@@ -1736,6 +1803,6 @@ class Maker:
         frame.reach = {name: reach for name, reach in members.reach.items() if name in names}
         frame.finish([(e, pieces[key], columns[key], None) for key, e in nodes.items()])
         for key, e in nodes.items():
-            if e.type.name in ("instant", "date"):
+            if e.type.name in REACHED:
                 frame.reach[frame.finished[key]] = functools.cache(lambda e=e: members.reach_of(e))
         return frame

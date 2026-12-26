@@ -99,19 +99,22 @@ table by_region: each group of lineitem by region = order.buyer.nation.region.na
 | `bench/` | made-up ticks, ten questions about them, and the comparison with DuckDB |
 
 The tests run every example on the interpreter and on Quixote, and compare both with DuckDB. Random programs compare the
-two with each other. Another test changes all data after a random moment and looks whether something changed that was
+two with each other, and so does a sample of every function and aggregate with every combination of types.
+`python -m sancho.tests.every_function` runs all of those. Another test changes all data after a random moment and looks whether something changed that was
 known before.
 
 ## Not yet
 
-- Quixote divides, and computes `mean`, `std`, `corr` and the like, after it has turned whole numbers and decimals into
-  floats. Whole numbers beyond 2^53 and decimals with more than 15 digits lose their last digits there. A comparison of
-  a decimal with a float goes by floats too. The interpreter does all of this exactly.
-- An instant after the year 2262 wraps around on Quixote.
+- Quixote divides, computes `mean`, `std`, `corr` and the like, and multiplies a duration by a float, after it has turned
+  whole numbers and decimals into floats. Whole numbers beyond 2^53 and decimals with more than 15 digits lose their last
+  digits there. A comparison of a decimal with a float goes by floats too. The interpreter does all of this exactly.
+- An error inside an argument of an aggregate, such as `sum(int(x))`, counts on Quixote for every row, also if the
+  aggregate stands in a branch that is not taken.
 - Quixote does not compute a column that nobody reads, so it does not report an error in it. The interpreter does.
 - The last digits of a sum of floats can differ from run to run on Quixote, because it adds in parallel. The interpreter
   adds exactly.
 - `upper` and `lower` change only the letters A to Z on Quixote.
-- Quixote cannot yet run `text(…)` of an instant or a duration, `replace` with a text that is not constant, `instant(…)`
+- Quixote cannot yet run `mod` of decimals that together need more than 38 digits, `decimal(…)` of a float with more than
+  21 digits after the point, `text(…)` of an instant or a duration, `replace` with a text that is not constant, `instant(…)`
   with a time of day that is not constant, and a row of the table itself that is picked with a condition.
 - An input that comes sorted is sorted again for windows.

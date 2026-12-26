@@ -8,6 +8,7 @@ import pytest
 import quixote as qe
 from sancho.check import check
 from sancho.compile import Compiler, Unsupported
+from sancho.core import Column, walk
 from sancho.data import RunError
 from sancho.reference import Reference
 from sancho.syntax import SanchoError
@@ -32,28 +33,60 @@ def assert_same(left: list[dict], right: list[dict]) -> None:
             assert x == y or isinstance(x, float) and isinstance(y, float) and (x != x and y != y or math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-9)), (name, a, b)
 
 
-def hides_columns(program) -> bool:
-    """Whether some column is computed that the result does not show. Quixote leaves it out, and so misses an error in it."""
-    made = [table for table in program.tables.values() if table.kind != "input"]
-    return len(made) > 1 or any(name not in table.columns for table in made for name, _ in table.equations)
+def needed(program, name: str) -> dict:
+    """The columns of each table that the result depends on. Quixote computes no others, so it misses an error in them."""
+    found: dict = {}
+
+    def ask(table, names) -> None:
+        new = set(names) - found.setdefault(table, set())
+        first = not found[table] and table not in asked
+        asked.add(table)
+        found[table] |= new
+        if table.kind == "union":
+            for source in table.sources:
+                ask(source, new)
+        elif table.kind != "input":
+            always = [*table.where, *(e for _, e in table.keys), table.split, *(e for _, _, e, _ in table.roles), *table.having, *(e for e, _ in table.sort),
+                      *(e for e, _ in table.expects), *((table.grid.begin, table.grid.stop) if table.grid else ())] if first else []
+            if first:
+                ask(table, table.first[1] if table.first else [])
+                for source in table.sources:
+                    ask(source, [])
+            for value in [*always, *(value for column, value in table.equations if column in new)]:
+                for part in walk(value) if value is not None else ():
+                    line = getattr(part, "line", None) or getattr(getattr(part, "picked", None), "line", None)
+                    if getattr(line, "table", None) is not None:
+                        ask(line.table, [column for column, _ in line.keys])
+                    if isinstance(part, Column):
+                        row = part.row
+                        ask(table if row.kind == "own" else table.sources[row.index] if row.kind == "source" else row.table, [part.name])
+
+    asked: set = set()
+    ask(program.names[name], program.names[name].result)
+    return found
 
 
 def compare(program, tables, given=None, session=None) -> None:
-    """Both backends give the same rows in the same order, or both fail. Only what is known to be missing is skipped."""
+    """Both backends give the same rows in the same order, or both fail. Only what the compiler says it cannot do is skipped."""
     name = list(program.names)[-1]
-    try:
-        want = Reference(program, tables).run(name)
-    except RunError as error:
-        want = error
+
+    def interpret(**options):
+        try:
+            return Reference(program, tables, **options).run(name)
+        except RunError as error:
+            return error
+
+    want = interpret()
     try:
         got = Compiler(program, given or tables, session=session).run(name)
     except Unsupported:
         return
     except RunError as error:
-        assert isinstance(want, RunError), f"only Quixote fails: {error}"
-        return
-    if isinstance(want, RunError):
-        assert hides_columns(program), f"only the interpreter fails: {want}"
+        got = error
+    if isinstance(want, RunError) and not isinstance(got, RunError):
+        want = interpret(only=needed(program, name))
+    if isinstance(want, RunError) or isinstance(got, RunError):
+        assert isinstance(want, RunError) and isinstance(got, RunError), f"only one fails: {want if isinstance(want, RunError) else got}"
         return
     assert got.schema == want.schema
     assert_same(got.to_pylist(), want.to_pylist())

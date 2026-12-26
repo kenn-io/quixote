@@ -163,12 +163,110 @@ def test_large_and_missing_floats(run):
     assert repr(run(ONE + "  f : float\ntable a: each row of t\n  x = exp(f)", floats)) == "[nan, inf, 0.0]"
 
 
+def test_a_slice_of_text_is_missing_if_its_place_is(run):
+    data = pa.table({"id": ids(3), "t": ["hello"] * 3, "n": pa.array([2, None, -1], pa.int64())})
+    program = ONE + "  t : text\n  n : int?\ntable a: each row of t\n  l = left(t, n)\n  r = right(t, n)\n  s = substring(t, 2, n)\n  f = substring(t, n, 3)"
+    assert run(program, data, "l", "r", "s", "f") == [["he", None, ""], ["lo", None, ""], ["el", None, ""], ["ell", None, "h"]]
+
+
+def test_a_day_is_over_at_its_end(run):
+    # From the end of the 7th to that of the 8th March 2026 there are only 23 hours in New York.
+    days = pa.table({"id": ids(3), "day": [dt.date(2026, 3, 6), dt.date(2026, 3, 7), dt.date(2026, 3, 8)], "x": [0.0, 0.0, 10.0]})
+    program = 'input t\n  key id : int\n  time day : date in "America/New_York"\n  x : float\n'
+    want = 10 / (1 + 0.5 ** (23 / 24) + 0.5 ** (47 / 24))
+    assert run(program + "table a: each row of t\n  x = decayed_mean(history of x, half_life: 24 h)", days)[2] == pytest.approx(want)
+    assert run(program + "table a: one group of t\n  x = decayed_mean(x, half_life: 24 h)", days) == [pytest.approx(want)]
+
+
+def test_single_counts_where_rows_are_chosen(run):
+    data = {"t": pa.table({"id": ids(2)}), "u": pa.table({"id": ids(3), "k": [1, 1, 0]})}
+    program = ONE + "input u\n  key id : int\n  k : int\ntable a: each row of t where single(u as r where r.k == {0}) is present\n  x = id"
+    assert run(program.format("0"), data) == [0, 1]
+    with pytest.raises(RunError, match="two rows"):
+        run(program.format("1"), data)
+
+
+def test_a_rolling_correlation_does_not_look_ahead(run):
+    program = SERIES.replace("size : int", "size : float") + "table a: each row of t\n  x = corr(history of price, size)\n  y = corr(last up to 2 rows of price, size)"
+    data = pa.table({"sym": ["A"] * 4, "ts": at(1, 2, 3, 4), "price": [1.0, 2.0, 3.0, 1e150], "size": [1.0, 2.0, 1.0, 3.0]})
+    x, y = run(program, data, "x", "y")
+    assert x[:3] == [None, pytest.approx(1), pytest.approx(0, abs=1e-12)] and y[:3] == [None, pytest.approx(1), pytest.approx(-1)]
+    # Sides that differ a million times in size.
+    small = pa.table({"sym": ["A"] * 3, "ts": at(1, 2, 3), "price": [1e9, 3e9, 2e9], "size": [1e-9, 3e-9, 2e-9]})
+    assert run(program, small, "x")[0] == [None, pytest.approx(1, abs=1e-11), pytest.approx(1, abs=1e-11)]
+
+
+def test_points_over_centuries(run):
+    ends = {"a": dt.datetime(1700, 1, 1, tzinfo=UTC), "b": dt.datetime(2200, 1, 1, tzinfo=UTC)}
+    data = pa.table({"id": ids(1), **{name: pa.array([time], pa.timestamp("us", "UTC")) for name, time in ends.items()}})
+    program = "input t\n  key id : int\n  a : instant\n  b : instant\ntable g: each row of t, at from a through b every 876000 h\n  x = 1"
+    assert run(program, data) == [1] * 6  # 500 years in steps of 36,500 days
+
+
+def test_sums_that_do_not_fit(run):
+    data = pa.table({"sym": ["A"] * 3, "ts": at(1, 2, 3), "price": [1.0, 2.0, 3.0], "size": [2**63 - 1, 1, -1]})
+    group = SERIES + "table a: each group of t by sym\n  x = "
+    assert run(group + "sum(size)", data) == [2**63 - 1]  # Only the result has to fit.
+    with pytest.raises(RunError):
+        run(group + "sum(size where price < 3)", data)
+    line = SERIES + "table a: each row of t\n  x = "
+    assert run(line + "0 if price == 2 else sum(history of size)", data) == [2**63 - 1, 0, 2**63 - 1]
+    with pytest.raises(RunError):
+        run(line + "sum(history of size)", data)
+
+
+def test_decimals_from_text_and_from_large_floats(run):
+    program = ONE + "  n : text\ntable a: each row of t\n  x = decimal(n, 4, 1)"
+    assert run(program, pa.table({"id": ids(5), "n": ["1.2", "1.200", "12e-1", "x", "-3"]})) == [Decimal("1.2")] * 3 + [None, Decimal("-3.0")]
+    for text in ("1.25", "125e-2", "12345"):
+        with pytest.raises(RunError):
+            run(program, pa.table({"id": ids(1), "n": [text]}))
+    assert run(ONE + "  f : float\ntable a: each row of t\n  x = decimal(f, 38, 0)", pa.table({"id": ids(2), "f": [2e37, 2.5]})) == [Decimal(int(2e37)), Decimal(3)]
+
+
+def test_an_int_beside_a_decimal_without_room_for_it(run):
+    data = pa.table({"id": ids(2), "d": pa.array([Decimal("0.5"), Decimal("0.1")], pa.decimal128(38, 38))})
+    assert run(ONE + "  d : decimal(38, 38)\ntable a: each row of t\n  x = id < d\n  y = d in (1, 0.5)", data, "x", "y") == [[True, False], [True, False]]
+
+
+def test_true_is_more_than_false(run):
+    data = pa.table({"id": ids(3), "b": [True, False, True], "c": [False, False, True]})
+    program = ONE + "  b : bool\n  c : bool\ntable a: each row of t\n  order o = id\n  x = b > c\n  y = rank(history of b)\n  z = rank(b within c)"
+    assert run(program, data, "x", "y", "z") == [[True, False, False], [1, 1, 2], [2, 1, 1]]
+
+
+def test_a_rank_leaves_the_rows_where_they_are(run):
+    data = pa.table({"sym": ["A"] * 4, "ts": at(1, 1, 1, 2), "price": [3.0, 1.0, 2.0, 0.0], "size": [1, 2, 3, 4]})
+    assert run(SERIES + "table a: each row of t\n  r = rank(price within (sym, ts))\n  x = size", data, "r", "x") == [[3, 1, 2, 1], [1, 2, 3, 4]]
+    assert run(SERIES + "hindsight table a: each row of t\n  r = rank(price within sym)\n  x = size", data, "r", "x") == [[4, 2, 3, 1], [1, 2, 3, 4]]
+
+
+def test_private_parameters_of_two_files():
+    files = {name: f"parameter _n : int = {n}\nfunction {name}(x) = x * _n" for name, n in (("one", 1), ("two", 2))}
+    program = 'use one from "one"\nuse two from "two"\nparameter _n : int = 10\ninput t\n  key id : int\ntable a: each row of t\n  x = one(id) + two(id) + _n'
+    from sancho.check import check
+    from sancho.compile import Compiler
+    from sancho.reference import Reference
+    checked, data = check(program, None, files.__getitem__), {"t": pa.table({"id": [5]})}
+    assert [backend(checked, data, {"_n": 100}).run("a")["x"].to_pylist() for backend in (Reference, Compiler)] == [[115], [115]]
+    public = {name: text.replace("_n", "n") for name, text in files.items()}
+    with pytest.raises(SanchoError, match="two files have a parameter"):
+        check('use one from "one"\nuse two from "two"\ninput t\n  key id : int', None, public.__getitem__)
+
+
+def test_the_least_int(run):
+    assert run(ONE + "table a: each row of t\n  x = -9223372036854775808", pa.table({"id": ids(1)})) == [-2**63]
+
+
 @pytest.mark.parametrize("line, reason", [
     ("table a: each row of t, at from ts before ts + 1 h every back\n  x = size", "less than nothing"),
     ("table a: each row of t\n  x = sum(last back of size)", "less than nothing"),
     ("parameter n : int = 2\ntable a: each row of t\n  x = sum(last n rows of size)", "known only when it runs"),
     ("table a: each row of t\n  keep all\n  measure m = m + sum(size)", "made from itself"),
     ("input u\n  key id : int\n  n : int\ntable a: each row of u\n  x = id + 1\n  key n", "no column of this table"),
+    ("input u\n  key id : int\n  v : float\ntable a: one group of u\n  x = decayed_mean(v, half_life: 1 min)", "needs the time of the rows"),
+    ("input u\n  key id : int\n  at : instant?\ntable a: each group of u by time d = date(at, \"UTC\")\n  x = count()", "a time cannot be missing"),
+    ("table a: each row of t\n  x = 9223372036854775808", "does not fit an int"),
 ])
 def test_refused(line, reason):
     with pytest.raises(SanchoError, match=reason):

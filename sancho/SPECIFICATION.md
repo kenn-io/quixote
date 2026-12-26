@@ -315,7 +315,7 @@ All skip ⊥: a step takes part if `where` is true there and all arguments are p
 | `any(c)`, `every(c)` | false, true | whether c is true in a step, whether c is false in none |
 | `rank(x)`, `rank(x down)` | ⊥ also if the current row does not take part | 1 + the number of steps with x before that of the current row. The current row has the x of its own step. Only along rows of this table that hold the current row, also named with a `let` |
 | `place(x)`, `place(x down)` | the same | the same, and equal values in rows before the current one count too. So no two rows share a place |
-| `decayed_mean(x, span: n)`, `(x, half_life: h)` | ⊥ | Σwᵢxᵢ / Σwᵢ with wᵢ = (1 − 2/(n + 1))^a, or ½^(a/h). The age a of a step counts all rows of the line after it, or for a duration h is the time from it to the last row |
+| `decayed_mean(x, span: n)`, `(x, half_life: h)` | ⊥ | Σwᵢxᵢ / Σwᵢ with wᵢ = (1 − 2/(n + 1))^a, or ½^(a/h). The age a of a step counts all rows of the line after it, or for a duration h is the time from it to the latest step. A date counts from its end (2.5). A duration h needs rows with a time |
 
 `f(distinct x)` uses each value once, in its first step. It is for one argument, and not for `rank` and `place`, which rank rows and not values. `down` is for these two only. `first(r)`, `last(r)`, `single(r)` give a row, and with `exists(r)` they take the rows that are there. `count(r)` is an aggregate like the others: along a full window that is too short it is ⊥ (6.4). `single` is an error if there are two. n and h of `decayed_mean` are constants > 0, and q of `quantile` is a constant from 0 to 1.
 
@@ -697,7 +697,7 @@ Where a number of rows or a length stands, a constant or a parameter of a functi
 
 ### 12.4 Files
 
-`use "market.sancho"` takes the names of another file, `use bars, zscore from "library/bars.sancho"` only those listed. It stands above everything else, and a path starts from the file that it stands in. A name that begins with `_` stays in its file. Names that a file has taken from others are not passed on. A name that comes from two files is refused, and so are files that use each other in a circle.
+`use "market.sancho"` takes the names of another file, `use bars, zscore from "library/bars.sancho"` only those listed. It stands above everything else, and a path starts from the file that it stands in. A name that begins with `_` stays in its file. Names that a file has taken from others are not passed on. A name that comes from two files is refused, and so are files that use each other in a circle. All files of a program share its `parameter`s, because a value is given by name: the same name in two files is refused. A private one belongs to its file, and only that of the main file can be given a value.
 
 ## Appendix A. The core
 

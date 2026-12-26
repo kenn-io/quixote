@@ -69,7 +69,9 @@ class Measured:
 
 def check(text: str, file: str | None = None, load: Callable[[str], str] | None = None) -> Checked:
     """Checks a program. `load` reads the files that it uses, by default from the disk, next to `file`."""
-    return Checker(text, file, Shared(load or read_file)).run()
+    shared = Shared(load or read_file)
+    shared.main = Checker(text, file, shared)
+    return shared.main.run()
 
 
 def read_file(path: str) -> str:
@@ -85,6 +87,7 @@ class Shared:
     tables: dict[str, TableInfo] = field(default_factory=dict)
     parameters: dict[str, tuple[Type, Expr | None]] = field(default_factory=dict)
     applied: dict[str, TableInfo] = field(default_factory=dict)
+    main: Checker | None = None
 
 
 @dataclass
@@ -132,8 +135,12 @@ class Checker:
             elif item.kind == "parameter":
                 stated = self.type(item.type)
                 default = functions.convert(self.constant(item.value), stated, item.value) if item.value else None
-                self.shared.parameters[item.name] = (stated, default)
-                self.constants[item.name] = Parameter(item.name, stated)
+                # The main file has no path here. A private name of another file is no other file's, and nobody can set it from outside.
+                name = f"{item.name} of {self.file}" if item.name.startswith("_") and self.shared.main is not self else item.name
+                if name in self.shared.parameters:
+                    raise SanchoError(f"two files have a parameter {name!r}", item, "a value that is given for it would mean both; rename one")
+                self.shared.parameters[name] = (stated, default)
+                self.constants[item.name] = Parameter(name, stated)
             elif item.kind == "function":
                 self.function(item)
 
@@ -424,6 +431,7 @@ class TableMaker:
         self.used: list[TableInfo] = []
         self.expanding: set[tuple[int, str]] = set()  # The measures that are being written out.
         self.leaned: dict[str, Node] = {}  # The first use of each column that the table has only from its source.
+        self.by_time: list[tuple[Node, Line]] = []  # What decays by the time of its rows.
 
     # The table
 
@@ -802,6 +810,8 @@ class TableMaker:
             return
         time = chosen[0]
         value = dict(table.keys)[time]
+        if self.stated_times and value.type.optional:
+            self.fail("a time cannot be missing", self.node.header, "ask `where … is present`, or write `otherwise`")
         table.series = [name for name in names if name != time]
         table.order = [(time, False)]
         if source.clock and time in times:
@@ -813,6 +823,10 @@ class TableMaker:
     def finish(self) -> None:
         table, known = self.table, self.known
         self.settle_roles()
+        for node, line in self.by_time:
+            walked = line.table if isinstance(line, Rows) else table if isinstance(line, Own) else self.source
+            if not walked.clock:
+                self.fail(f"a half-life in time needs the time of the rows, and {walked.name} has none", node, "write a line `time …`, or a half-life as a number of rows")
         for node, looked in self.looks_along:
             if isinstance(looked, Own) and looked.way == "within":
                 continue
@@ -1571,6 +1585,8 @@ class TableMaker:
         return Call("otherwise", [left, right], left.type.may_miss(right.type.optional))
 
     def value_minus(self, node: Node, scope: Scope) -> Expr:
+        if node.value.kind == "literal" and node.value.type == "int" and int(node.value.text.replace("_", "")) == 2**63:
+            return Literal(-2**63, INT)  # The least int, whose counterpart is none.
         value = self.value(node.value, scope)
         if value.type.name == "period":
             self.fail("a period cannot be negative", node, "subtract it from a date")
@@ -1742,9 +1758,8 @@ class TableMaker:
             holds = isinstance(result.line, Own) and result.walks and result.line.way != "next"
             if not holds:
                 self.fail(f"{name} says where this row stands among rows of this table", node, f"for example {name}(gain within date)")
-        if name == "decayed_mean" and isinstance(options.get("half_life"), tuple):
-            clock = self.table.clock if isinstance(line, Own) else None
-            del clock
+        if name == "decayed_mean" and options["by_time"]:
+            self.by_time.append((node, line))
         if node.distinct and (len(args) != 1 or name in ("rank", "place", "first", "last", "decayed_mean")):
             self.fail(f"`distinct` does not go with {name}" if len(args) == 1 else "`distinct` is for one argument", node)
         return result

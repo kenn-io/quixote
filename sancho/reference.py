@@ -63,8 +63,10 @@ class Current:
 
 
 class Reference:
-    def __init__(self, program: Checked, inputs: dict[str, pa.Table | list[dict]], parameters: dict[str, object] | None = None):
-        self.program, self.inputs = program, inputs
+    def __init__(self, program: Checked, inputs: dict[str, pa.Table | list[dict]], parameters: dict[str, object] | None = None,
+                 only: dict[TableInfo, set[str]] | None = None):
+        """`only` names the columns to compute of each table. By default they are all computed, and an error in any of them counts."""
+        self.program, self.inputs, self.only = program, inputs, only
         self.parameters = {}
         for name, (_, default) in program.parameters.items():
             if parameters and name in parameters:
@@ -115,7 +117,7 @@ class Reference:
         rows = []
         for source in table.sources:
             for row in self.rows(source):
-                rows.append({name: self.convert(row[name], column.type) for name, column in table.columns.items()})
+                rows.append({name: self.convert(row[name], column.type) for name, column in table.columns.items() if name in row})
         return self.in_order(table, rows)
 
     # Making a table (section 4)
@@ -132,6 +134,8 @@ class Reference:
             self.check_key(table, [row.own for row in rows], table.own_key)
         self.arrange(table, rows)
         for name, value in table.equations:
+            if self.only is not None and name not in self.only.get(table, ()):
+                continue
             values = [self.value(value, row, {}) for row in self.ordered]
             for row, result in zip(self.ordered, values):
                 row.own[name] = result
@@ -361,13 +365,15 @@ class Reference:
         if not steps:
             return None
         if e.options["by_time"]:
-            time = self.table.own_time
             if isinstance(e.line, Own):
-                times = [other.own[time] for other in rows]
+                clock, times = self.table.own_clock, [other.own[self.table.own_time] for other in rows]
             else:
-                name = (e.line.table if isinstance(e.line, Rows) else self.table.sources[0]).time
-                times = [other[name] for other in rows]
-            ages = [times[steps[-1][0]] - times[place] for place, _, _ in steps]
+                source = e.line.table if isinstance(e.line, Rows) else self.table.sources[0]
+                clock, times = source.clock, [other[source.time] for other in rows]
+            if clock.name == "date":
+                times = [zone(clock.zone).end(day) for day in times]  # A day is over at its end, and not all are equally long.
+            latest = max(times[place] for place, _, _ in steps)  # Members of several series do not come in the order of time.
+            ages = [latest - times[place] for place, _, _ in steps]
             weights = [2.0 ** (-age / e.options["half_life"]) for age in ages]
         else:
             ages = [steps[-1][0] - place for place, _, _ in steps]
@@ -424,13 +430,15 @@ class Reference:
             mean = sum(map(Fraction, first)) / len(first)
             return root(sum((Fraction(v) - mean) ** 2 for v in first) / (len(first) - 1))
         assert name == "corr"
+        if any(all(compare(step[i], steps[0][i]) == 0 for step in steps) for i in (0, 1)):
+            return None  # A value that does not vary goes with nothing, whatever the other one is.
         pairs = [(Fraction(x), Fraction(y)) for x, y in steps if math.isfinite(x) and math.isfinite(y)]
         if len(pairs) < len(steps):
             return math.nan
         mx, my = (sum(p[i] for p in pairs) / len(pairs) for i in (0, 1))
         sx, sy = sum((x - mx) ** 2 for x, _ in pairs), sum((y - my) ** 2 for _, y in pairs)
         both = sum((x - mx) * (y - my) for x, y in pairs)
-        return math.copysign(root(both * both / (sx * sy)), both) if sx and sy else None
+        return root(both * both / (sx * sy)) * (-1.0 if both < 0 else 1.0) if sx and sy else None
 
     @staticmethod
     def add_decimals(values: list, kind: Type) -> Decimal:

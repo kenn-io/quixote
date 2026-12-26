@@ -114,8 +114,12 @@ class TableInfo:
         return self.walked[1] if self.walked else self.order
 
     @property
+    def own_clock(self) -> Type | None:
+        return self.walked[2] if self.walked else self.clock
+
+    @property
     def own_time(self) -> str | None:
-        return self.own_order[0][0] if (self.walked[2] if self.walked else self.clock) else None
+        return self.own_order[0][0] if self.own_clock else None
 
     @property
     def is_group(self) -> bool:

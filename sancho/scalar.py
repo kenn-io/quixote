@@ -7,6 +7,7 @@ range of times that the data have.
 from __future__ import annotations
 
 import datetime
+import math
 from decimal import Decimal
 
 import quixote as qe
@@ -102,6 +103,8 @@ def compare(op: str, a: qe.Expr, b: qe.Expr, one: Expr, other: Expr) -> qe.Expr:
     if {left.name, right.name} == {"int", "float"} and not small:
         return compare_exactly(op, a, b, left) if left.name == "int" else compare_exactly(MIRRORED[op], b, a, right)
     a, b = alike(a, b, left, right)
+    if left.name == right.name == "bool" and op not in ("==", "!="):
+        a, b = a.cast(INT64), b.cast(INT64)  # The engine has no order for booleans.
     return {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
 
 
@@ -124,13 +127,12 @@ def alike(a: qe.Expr, b: qe.Expr, left: Type, right: Type) -> tuple[qe.Expr, qe.
         return as_float(a, left), as_float(b, right)
     if left.name == right.name == "decimal":
         return a, b
-    wide = left if left.name == "decimal" else right
-    kind = qe.Type.decimal128(38, wide.scale)
-    return a.cast(kind), b.cast(kind)
+    return tuple(x.cast(WIDE) if kind.name == "int" else x for x, kind in ((a, left), (b, right)))  # Decimals compare whatever their scale is.
 
 
-def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
-    """The expression of a call. `reach` gives the least and the largest value of an instant or a date."""
+def scalar(e: Call, args: list[qe.Expr], reach, known=lambda: None) -> qe.Expr:
+    """The expression of a call. `reach` gives the least and the largest value of an instant or a date, and `known` those of
+    the result, or None."""
     name, kinds = e.name, [arg.type for arg in e.args]
     a, b = args[0], args[1] if len(args) > 1 else None
     kind = e.type
@@ -172,7 +174,8 @@ def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
     if name in ("least", "greatest"):
         return (qe.least if name == "least" else qe.greatest)(*args)
     if name in ("add", "subtract", "multiply"):
-        return arithmetic(name, a, b, kinds, kind)
+        limits = known() if kind.name in ("int", "duration", "instant") else None
+        return arithmetic(name, a, b, kinds, kind, limits is not None and limits[0] >= -2**63 and limits[1] < 2**63)
     if name == "divide":
         top, bottom = as_float(a, kinds[0]), as_float(b, kinds[1])
         sure = isinstance(e.args[1], Literal) and e.args[1].value
@@ -192,10 +195,15 @@ def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
         if kind.name == "float":
             a, b = as_float(a, kinds[0]), as_float(b, kinds[1])
         elif kind.name == "decimal":
-            a, b = a.cast(engine_type(kind)), b.cast(engine_type(kind))
+            scale = max(k.scale for k in kinds)
+            digits = scale + max(19 if k.name == "int" else k.precision - k.scale for k in kinds)
+            if digits > 38:
+                raise Unsupported("mod(…) of numbers that together have more than 38 digits")
+            a, b = a.cast(qe.Type.decimal128(digits, scale)), b.cast(qe.Type.decimal128(digits, scale))
         zero = {"float": 0.0, "decimal": Decimal(0), "int": 0}[kind.name]
         rest = a % qe.null_if(b, zero)  # Has the sign of a. The result has that of b.
-        return qe.if_else((rest != zero) & ((rest < zero) != (b < zero)), rest + b, rest).cast(engine_type(kind))
+        rest = qe.if_else((rest != zero) & ((rest < zero) != (b < zero)), rest + b, rest).cast(engine_type(kind))
+        return qe.if_else(b.is_infinite() & a.is_not_null(), math.nan, rest) if kind.name == "float" else rest  # Infinity times nothing is no number.
     if name in ("floor", "ceil", "round"):
         if kinds[0].name == "int":
             return a
@@ -214,7 +222,8 @@ def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
     return time(name, e, args, reach)
 
 
-def arithmetic(name: str, a: qe.Expr, b: qe.Expr, kinds: list[Type], kind: Type) -> qe.Expr:
+def arithmetic(name: str, a: qe.Expr, b: qe.Expr, kinds: list[Type], kind: Type, fits: bool = False) -> qe.Expr:
+    """`fits` says that every result fits its type."""
     def apply(x, y):
         return x + y if name == "add" else x - y if name == "subtract" else x * y
 
@@ -228,7 +237,7 @@ def arithmetic(name: str, a: qe.Expr, b: qe.Expr, kinds: list[Type], kind: Type)
         return a.date_diff_days(b)
     if name == "multiply" and "float" in (kinds[0].name, kinds[1].name):
         return (as_float(a, kinds[0]) * as_float(b, kinds[1])).round().cast(INT64)
-    if kind.name in ("int", "duration") and "instant" not in (kinds[0].name, kinds[1].name):
+    if kind.name in ("int", "duration", "instant") and not fits:
         return apply(a.cast(WIDE), b.cast(WIDE)).cast(INT64)  # The engine wraps around where a result does not fit an Int64.
     return apply(a, b)
 
@@ -240,7 +249,15 @@ def conversion(name: str, a: qe.Expr, have: Type, kind: Type) -> qe.Expr:
         return a.cast(UTF8)
     if have.name == "text":
         number = r"^-?\d[\d_]*$" if name == "to_int" else r"^-?\d[\d_]*(\.\d+)?(e-?\d+)?$"
-        value = a.replace("_", "").try_cast(engine_type(kind))
+        plain = a.replace("_", "")
+        value = plain.try_cast(engine_type(kind))
+        if name == "to_decimal":
+            # The engine rounds, and gives nothing for what is too large. Digits that would be lost are zeros. Of a number with
+            # an exponent nobody sees them in the text, so it is compared with one that has room for more.
+            zeros = plain.regexp_like(rf"^-?\d+(\.\d{{0,{kind.scale}}}0*)?$")
+            more = plain.try_cast(qe.Type.decimal128(38, min(37, kind.scale + 12)))
+            exact = qe.if_else(a.contains("e"), qe.coalesce(more == value, value.is_not_null()), zeros)
+            value = insist(value, value.is_not_null() & exact, engine_type(kind))
         return if_present(a.regexp_like(number), value, kind)
     if name == "to_float":
         return as_float(a, have)
@@ -249,12 +266,26 @@ def conversion(name: str, a: qe.Expr, have: Type, kind: Type) -> qe.Expr:
             return a
         return require(a.trunc().cast(INT64), a == a.trunc())
     if have.name == "float":
+        if kind.scale > 21:  # The engine multiplies by a power of ten that a float cannot hold from here on.
+            raise Unsupported("decimal(…) of a float with more than 21 digits after the point")
         # The cast cuts off. One digit more is enough to round what the float really is.
         wide = qe.Type.decimal128(min(38, kind.precision + 1), kind.scale + 1) if kind.scale < 38 else engine_type(kind)
-        return a.cast(wide).round(kind.scale).cast(engine_type(kind))
+        rounded = a.cast(wide).round(kind.scale).cast(engine_type(kind))
+        # From 2^53 on a float is a whole number, and needs no digit more, for which there might be no room.
+        return rounded if kind.precision < 38 else qe.if_else(a.abs() < 2.0**53, rounded, a.cast(engine_type(kind)))
     if have.name == "int" or have.scale <= kind.scale:
         return a.cast(engine_type(kind))
     return insist(a.round(kind.scale).cast(engine_type(kind)), a == a.round(kind.scale), engine_type(kind))
+
+
+FAR = 2**40
+INT64_TYPE = Type("int", optional=True)
+
+
+def at_least(x: qe.Expr, low: int, kind: Type) -> qe.Expr:
+    """The larger one of the two, and missing if x is. The engine's `greatest` passes over what is missing."""
+    larger = qe.greatest(x, low)
+    return qe.if_else(x.is_null(), qe.lit_null(INT64), larger) if kind.optional else larger
 
 
 def text(name: str, e: Call, args: list[qe.Expr]) -> qe.Expr:
@@ -262,13 +293,16 @@ def text(name: str, e: Call, args: list[qe.Expr]) -> qe.Expr:
     if name == "like":
         return a.like(args[1])
     if name in ("left", "right"):
-        count = qe.greatest(args[1], 0)
+        count = at_least(args[1], 0, e.args[1].type)
         # `right` of nothing must be empty, and the engine takes 0 characters from the end as such.
         return a.left(count) if name == "left" else a.right(count)
     if name == "substring":
-        start = qe.greatest(args[1], 1)
-        count = qe.greatest(args[1] + args[2] - start, 0)
-        return a.substr(start, qe.if_else(args[2] > 0, count, 0))
+        # The end cannot overflow: a place beyond every text is as good as any other.
+        first, size = (qe.if_else(x > FAR, FAR, qe.if_else(x < -FAR, -FAR, x)) for x in args[1:])
+        start = at_least(first, 1, e.args[1].type)
+        # A size that is missing makes the result missing, though the engine would choose the second branch for it.
+        count = qe.if_else(size.is_null(), qe.lit_null(INT64), qe.if_else(size > 0, first + size - start, 0))
+        return a.substr(start, at_least(count, 0, INT64_TYPE))
     if name == "length":
         return a.length()
     if name in ("lower", "upper"):
@@ -308,7 +342,7 @@ def by_steps(x: qe.Expr, steps: list[tuple[object, qe.Expr | int]]) -> qe.Expr:
 def local(x: qe.Expr, name: str, reach: tuple[int, int]) -> qe.Expr:
     if reach[0] < EVER[0] or reach[1] > EVER[1]:
         x = require(x, (x >= EVER[0]) & (x <= EVER[1]))
-    low, high = max(reach[0], EVER[0]), min(reach[1], EVER[1])
+    low, high = min(max(reach[0], EVER[0]), EVER[1]), max(min(reach[1], EVER[1]), EVER[0])
     return x + by_steps(x, zone(name).changes(low, max(low, high)))
 
 
@@ -327,9 +361,10 @@ def begin_of_day(x: qe.Expr, name: str, reach: tuple[int, int]) -> qe.Expr:
 
 def day_plus(x: qe.Expr, instant, reach: tuple[int, int]) -> qe.Expr:
     """An instant that lies in each date at the same distance from midnight, but for a few dates."""
-    first, last = max(reach[0], FIRST // 86_400), min(reach[1], LAST // 86_400 - 1)
-    if first > reach[0] or last < reach[1]:
-        x = insist(x, (x >= date_of(FIRST // 86_400)) & (x <= date_of(LAST // 86_400 - 1)), DATE32)
+    least, most = FIRST // 86_400, LAST // 86_400 - 1
+    if reach[0] < least or reach[1] > most:
+        x = insist(x, (x >= date_of(least)) & (x <= date_of(most)), DATE32)
+    first, last = min(max(reach[0], least), most), max(min(reach[1], most), least)
     steps: list[tuple[object, int]] = []
     for day in range(first, max(first, last) + 1):
         shift = instant(day) - day * DAY
@@ -397,6 +432,9 @@ def reach_of(e: Expr, column) -> tuple[int, int] | None:
     if name in ("add", "subtract"):
         (a, b), (c, d) = inside
         return (a + c, b + d) if name == "add" else (a - d, b - c)
+    if name == "multiply":
+        corners = [x * y for x in inside[0] for y in inside[1]]
+        return min(corners), max(corners)
     low, high = inside[0]
     if name == "floor_instant":
         return low - e.detail, high
