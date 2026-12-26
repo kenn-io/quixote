@@ -602,9 +602,6 @@ Query detail::QueryAccess::Unnest(const Query& query, std::vector<std::string> c
     return BindUnnest(plan, columns, keep_empty, position);
   }));
 }
-Query Query::Unnest(std::vector<std::string> columns, UnnestOptions options) const {
-  return detail::QueryAccess::Unnest(*this, std::move(columns), options.keep_empty, std::move(options.position));
-}
 Query Query::Sort(std::vector<SortKey> keys) const {
   return Query(detail::QueryData::Derive(data_, [keys = std::move(keys)](const auto& plan) {
     return detail::BindSort(plan, keys);

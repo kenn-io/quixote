@@ -234,9 +234,6 @@ void Refusals() {
   };
   CHECK(!code({"a"}) && !code({"a", "b"}, "n"));
   CHECK(code({}) == ErrorCode::Invalid && code({"x"}) == ErrorCode::Invalid && code({"a", "a"}) == ErrorCode::Invalid);
-  // The public method.
-  const auto kept = query.Unnest({"a"}, {.keep_empty = true, .position = "n"});
-  CHECK(kept.schema().fields.back().name == "n" && kept.Collect().num_rows() > query.Unnest({"a"}).Collect().num_rows());
   CHECK(code({"id"}) == ErrorCode::Type && code({"a"}, "id") == ErrorCode::Invalid);
 }
 }  // namespace

@@ -140,12 +140,6 @@ struct WindowFrame {
   FrameBound start, end = 0;
   Exclude exclude = Exclude::None;
 };
-struct UnnestOptions {
-  // Keep a row whose lists are all empty or null, once, with nulls for the elements.
-  bool keep_empty = false;
-  // If not empty, the name of an Int64 column to add: the place of each element in its list, from 1.
-  std::string position;
-};
 // How Query::AsofJoin picks one row of the other query for each row.
 struct AsofOptions {
   // Take the first row at or after the time instead of the last one at or before it.
@@ -211,10 +205,6 @@ class QUIXOTE_EXPORT Query {
                    std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                std::vector<Expr> expressions, WindowFrame frame = {}) const;
-  // A row for each element of a list. Each named column, a list, holds the elements instead, and the other
-  // columns repeat. With more than one, the lists of a row go side by side and the shorter ones end with
-  // nulls. A row whose lists are all empty or null gives no rows. The order of rows and elements stays.
-  Query Unnest(std::vector<std::string> columns, UnnestOptions options = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;
   Query Sort(std::vector<SortKey> keys) const;
   const Schema& schema() const noexcept;

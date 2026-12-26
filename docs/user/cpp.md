@@ -592,11 +592,6 @@ on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
 constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
 makes a list of these values in each row. They need a common type.
 
-`query.Unnest({"items"})` gives a row for each element of a list column, which
-then holds the elements. With more than one column, the lists of a row go side by
-side. `{.keep_empty = true}` keeps a row without elements once, with nulls, and
-`{.position = "n"}` adds the place of each element in its list, from 1.
-
 Build a map with `Type::Map(key_type, item_type)`. The overload taking two
 fields preserves their names, nullability and metadata. The key field must
 be required. Pass `true` as the third argument for sorted keys. Use
