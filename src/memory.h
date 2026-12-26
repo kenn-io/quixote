@@ -186,6 +186,8 @@ class BudgetResource : public std::pmr::memory_resource {
       std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
   uint64_t Export();  // as for a Buffer
   bool SameBudget(const BudgetResource& other) const noexcept { return state_ == other.state_; }
+  // What is allocated through this resource right now.
+  uint64_t live() const noexcept { return live_bytes_.load(std::memory_order_relaxed); }
   const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
  private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;

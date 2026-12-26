@@ -17,6 +17,7 @@
 #include <memory>
 #include <memory_resource>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <semaphore>
 #include <utility>
@@ -210,9 +211,49 @@ void NobodyGoesOnWithAHalfBuiltTable() {
   }
   CHECK(failed > 0);
 }
+
+// The next stage leaves what the join holds out of account when it asks whether memory is short. So the join must not say
+// this before its build side is complete, nor when it has freed it.
+void SaysWhatItHoldsUntilThatIsFree() {
+  constexpr size_t kRows = 20'000;
+  std::vector<int64_t> numbers(kRows);
+  std::iota(numbers.begin(), numbers.end(), 0);
+  std::vector<Cell> probe(kRows);
+  for (size_t i = 0; i < kRows; ++i) probe[i] = i;
+  const auto runtime = MakeTestRuntime({1, 1, 4 * kLimit});
+  Session session(runtime, kLimit);
+  const auto table = [&](const Schema& schema) {
+    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, std::vector<std::vector<Cell>>(schema.fields.size()))}));
+  };
+  const auto plan = QueryAccess::Data(table(kLeft).Join(table(kRight), {"k"}, {"id"})).input->join;
+  const auto right = Channel(), output = Channel();
+  const auto built = std::make_shared<std::atomic<bool>>(false);
+  uint64_t most = 0, last = UINT64_MAX;
+  const auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(plan, Channel(FixtureBatch(kLeft, {probe})), right, output, built, 1, nullptr)](
+                                                       QueryState& state, size_t index) {
+    if (!right->finished) {
+      const Column column(Buffer::Copy(state.budget(), std::as_bytes(std::span(numbers))));
+      std::lock_guard lock(right->mutex);
+      right->PushBatch(MakeBatch(state.budget(), kRight, kRows, std::array{column, column}));
+      right->finished = true;
+      right->Notify();
+    }
+    if (!*built) CHECK(output->Held() == 0);
+    join(state, index);
+    std::lock_guard lock(output->mutex);
+    if (output->batch) most = std::max(most, output->Held());
+    while (output->TakeBatch()) {}
+    if (!output->finished) return InvokeResult::Ready;
+    last = output->Held();
+    return InvokeResult::Finished;
+  }, {}, [&] { output->Fail(); }, 1);
+  query->Wait();
+  CHECK(most >= kRows * 2 * sizeof(int64_t) && last < most / 10);
+}
 }
 
 int main() {
+  SaysWhatItHoldsUntilThatIsFree();
   NobodyGoesOnWithAHalfBuiltTable();
   TheNextStageBeginsIfThereIsMemoryForBoth();
   NobodyWaitsForTheLock();

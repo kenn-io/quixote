@@ -1760,43 +1760,24 @@ struct HeapEntry {
   uint64_t ordinal;
 };
 
-// The memory that a column of the query keeps alive. Storage of somebody else counts as nothing.
-uint64_t ChargedCapacity(const Column& column, const QueryBudget& budget) {
-  uint64_t bytes = 0;
-  for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
-    if (buffer->size() && buffer->ChargedTo(budget)) bytes += buffer->capacity();
-  if (column.children) for (const auto& child : column.children->columns) bytes += ChargedCapacity(child, budget);
-  return bytes;
-}
-
-uint64_t ChargedCapacity(const Batch& batch, const QueryBudget& budget) {
-  uint64_t bytes = 0;
-  for (const auto& column : Columns(batch)) bytes += ChargedCapacity(column, budget);
-  return bytes;
-}
-
-// What all heaps of a top-k keep alive. A grouping or a join below it can hold most of the memory of the query until the
-// end, and there is nothing that the top-k can do about that. So it is only short of memory if its own part is large
-// against what is still free. A heap compacts itself early enough that this does not happen as long as the rows fit.
+// Whether a top-k has to make do with less. A grouping or the build side of a join below it can hold most of the memory of
+// the query, and there is nothing that the top-k can do about that. So it looks only at the rest. Scans count in full: the
+// faster the top-k takes their rows, the more of them are under way.
 struct TopKMemory {
-  TopKMemory(const QueryBudget& budget, size_t heaps) : budget(budget), heaps(heaps) {}
-  bool Short() const { return Short(bytes.load(std::memory_order_relaxed), 4); }
-  bool ShortForHeap(uint64_t own) const { return Short(own * heaps, 8); }
-
-  const QueryBudget& budget;
-  const size_t heaps;
-  std::atomic<uint64_t> bytes{0};
-
- private:
-  bool Short(uint64_t own, uint64_t part) const {
-    auto& state = *budget.state();
-    return state.used.load(std::memory_order_relaxed) >= state.limit / 3 && own >= state.Available() / part;
+  bool Short() const {
+    const auto& state = *budget.state();
+    const auto used = state.used.load(std::memory_order_relaxed);
+    if (used < state.limit / 3) return false;
+    const auto held = std::min(input->Held(), used);
+    return used - held >= (state.limit - held) / 3;
   }
+  const QueryBudget& budget;
+  const OutputState* input;
 };
 
 struct LocalTopKHeap {
   std::shared_ptr<BudgetResource> resource;
-  TopKMemory* memory;
+  const TopKMemory* memory;
   std::pmr::vector<Batch> batches;
   std::pmr::vector<HeapEntry> heap;
   std::optional<Batch> pending;
@@ -1804,35 +1785,9 @@ struct LocalTopKHeap {
   bool from_end = false;  // The rows of the pending batch are taken from its end.
   uint32_t pending_batch_id = UINT32_MAX;
   uint32_t batches_since_compact = 0;
-  uint64_t batch_bytes = 0, counted = 0;  // Of the batches, and with the heap what `memory` has of it.
 
-  LocalTopKHeap(std::shared_ptr<BudgetResource> res, TopKMemory& memory)
+  LocalTopKHeap(std::shared_ptr<BudgetResource> res, const TopKMemory& memory)
       : resource(std::move(res)), memory(&memory), batches(resource.get()), heap(resource.get()) {}
-
-  void Count() {
-    const auto bytes = batch_bytes + heap.capacity() * sizeof(HeapEntry);
-    memory->bytes.fetch_add(bytes - counted, std::memory_order_relaxed);
-    counted = bytes;
-  }
-
-  void AddBatch(const Batch& batch) {
-    batches.push_back(batch);
-    batch_bytes += ChargedCapacity(batch, memory->budget);
-    ++batches_since_compact;
-  }
-
-  // After each batch and each merge.
-  void CompactIfDue(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget) {
-    Count();
-    if (batches_since_compact >= 16 || (batches_since_compact && memory->ShortForHeap(counted))) CompactNow(plan, budget);
-  }
-
-  void CompactNow(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget) {
-    Compact(plan, budget);
-    batch_bytes = 0;
-    for (const auto& batch : batches) batch_bytes += ChargedCapacity(batch, memory->budget);
-    Count();
-  }
 
   void Reset() {
     pending.reset();
@@ -1842,8 +1797,6 @@ struct LocalTopKHeap {
     std::pmr::vector<HeapEntry>(resource.get()).swap(heap);
     batches.clear();
     std::pmr::vector<Batch>(resource.get()).swap(batches);
-    batch_bytes = 0;
-    Count();
   }
 
   void DropUnreferenced() {
@@ -1882,7 +1835,7 @@ struct LocalTopKHeap {
       const auto used = st.used.load(std::memory_order_relaxed);
       return st.limit > used ? st.limit - used : 0;
     };
-    const bool pressure = memory->ShortForHeap(counted);
+    const bool pressure = memory->Short();
 
     std::pmr::vector<uint8_t> mode(kept, 0, resource.get());  // 0=keep, 1=sparse, 2=dense-charged
     std::pmr::vector<uint64_t> live_bytes(kept, 0, resource.get());
@@ -2014,7 +1967,8 @@ struct LocalTopKHeap {
     auto ensure_batch = [&]() -> uint32_t {
       if (pending_batch_id == UINT32_MAX) {
         pending_batch_id = static_cast<uint32_t>(batches.size());
-        AddBatch(batch);
+        batches.push_back(batch);
+        ++batches_since_compact;
       }
       return pending_batch_id;
     };
@@ -2131,7 +2085,7 @@ struct LocalTopKHeap {
     pending.reset();
     next_row = 0;
     pending_batch_id = UINT32_MAX;
-    CompactIfDue(plan, budget);
+    if (batches_since_compact >= 16 || (batches_since_compact && memory->Short())) Compact(plan, budget);
     return true;
   }
 };
@@ -2147,7 +2101,7 @@ class ParallelTopKState {
         spill_enabled_(resource_->ledger()->spill != nullptr),
         limit_(*plan_->row_limit), position_(plan_->row_offset),
         active_workers_(workers),
-        memory_(*budget_, workers),
+        memory_{*budget_, input_->channel.get()},
         locals_(resource_.get()),
         merge_src_bids_(resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
@@ -2308,7 +2262,7 @@ class ParallelTopKState {
       }
       if (StepMerge(active_workers_.load(std::memory_order_relaxed))) {
         auto& dst = locals_[0];
-        if (dst.batches_since_compact >= 1) dst.CompactNow(*plan_, budget_);
+        if (dst.batches_since_compact >= 1) dst.Compact(*plan_, budget_);
         merge_started_ = false;
         merge_idx_ = 0;
         merge_pos_ = 0;
@@ -2456,7 +2410,8 @@ class ParallelTopKState {
       auto& mapped = merge_src_bids_[src_batch_id];
       if (mapped == UINT32_MAX) {
         mapped = static_cast<uint32_t>(dst.batches.size());
-        dst.AddBatch(src.batches[src_batch_id]);
+        dst.batches.push_back(src.batches[src_batch_id]);
+        ++dst.batches_since_compact;
       }
       return mapped;
     };
@@ -2505,7 +2460,7 @@ class ParallelTopKState {
       ++merge_idx_;
       merge_pos_ = 0;
       merge_src_bids_.clear();
-      dst.CompactIfDue(*plan_, budget_);
+      if (dst.batches_since_compact >= 16 || (dst.batches_since_compact && memory_.Short())) dst.Compact(*plan_, budget_);
     }
     return false;
   }
