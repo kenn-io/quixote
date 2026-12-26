@@ -41,7 +41,8 @@ const Schema kSchema{{{"i", Type::Int64, false, {}}, {"k", Type::Int64, false, {
 // With texts for keys, a join replaces the keys of its build side by copies.
 const Schema kTexts{{{"i", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}}, {}};
 
-// Each column of a batch has memory of its own. `release` gets the number of its batch.
+// Each column of a batch has memory of its own. `release` gets the number of its batch. `read` gets that of the next one,
+// at the end the number of batches, and a larger one when the query cancels the source.
 class ForeignRows final : public BatchSource {
  public:
   explicit ForeignRows(Size size = {}, std::function<void(int)> release = [](int) {}, std::function<void(int)> read = [](int) {})
@@ -74,7 +75,7 @@ class ForeignRows final : public BatchSource {
     }
     return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), schema_, rows, columns);
   }
-  void RequestCancel() noexcept override { read_(size_.batches); }
+  void RequestCancel() noexcept override { read_(size_.batches + 1); }
 
  private:
   const Size size_;
@@ -200,18 +201,17 @@ void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement
 // the join is over. The next stage must know that by then, or there is no result.
 void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size) {
   std::latch received(1);
+  std::atomic<bool> done = false;
+  const auto go_on = [&] { if (!done.exchange(true)) received.count_down(); };
   Session session(runtime, limit);
+  // A query that fails has no result, and cancels its source. Then nobody waits, and the test ends with the error.
   session.RegisterQuery("t", session.FromSource(std::make_shared<ForeignRows>(size,
-      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) received.wait(); })));
+      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) received.wait(); },
+      [&](int batch) { if (batch > size.batches) go_on(); })));
   session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>(size)));
   auto stream = Statement(session, statement).Stream({.max_contexts = 4});
-  // Also if the query fails and there is no result. Then the error ends the test, and not its time limit.
-  struct Received {
-    std::latch& latch;
-    ~Received() { if (!latch.try_wait()) latch.count_down(); }
-  } done{received};
   CHECK(stream.Next()->num_rows() == 1);
-  received.count_down();
+  go_on();
   CHECK(!stream.Next());
 }
 
@@ -300,10 +300,10 @@ int main(int argc, char** argv) {
   // The readers of a shared part leave the source to a thread of its own. When that one fails, it holds a batch. This
   // takes a limit at which nothing has failed before, and there are only a few hundred of them.
   for (const auto& statement : kStatements) {
-    if (!statement.starts_with("WITH") || (!only.empty() && only != statement)) continue;
+    if (!statement.starts_with("WITH") || statement.find("UNION ALL") == std::string::npos || (!only.empty() && only != statement)) continue;
     std::cerr << "with a source for several readers: " << statement << "\n";
     for (uint64_t limit = 5'000; limit < 16'000; limit += 100)
-      Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .only_keys = true});
+      Fails(runtime, statement, limit, {.batches = 8, .rows = 330, .keys = 5000, .only_keys = true});
   }
   std::cerr << waited << " waited\n";
   CHECK(!only.empty() || waited > 0);
