@@ -2072,6 +2072,13 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         }
         if (c.unreadable && expanded.expr.physical == c.physical)
           Fail(it.expr.pos, *c.unreadable + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
+        // Stop while expanding, not after the whole list is built, so a star over a wide input or
+        // stars multiplied through nested views cannot allocate an unbounded SELECT list. Each level's
+        // output feeds the next as input, so capping every expansion bounds the whole chain.
+        if (out.size() >= sql_max_expanded_columns)
+          Fail(it.expr.pos, "SELECT * expands to more than " + std::to_string(sql_max_expanded_columns) +
+                                " columns; name the columns to read, or select from fewer or narrower inputs",
+               ErrorCode::ResourceLimit);
         out.push_back(std::move(expanded));
       }
       if (matched == 0) {

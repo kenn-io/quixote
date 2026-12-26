@@ -33,6 +33,14 @@ namespace quixote::sql {
 constexpr size_t kMaxExpansionDepth = 32;
 // Each use of a view or an alias plans the subquery it stands for, so nesting such uses multiplies them.
 constexpr size_t kMaxPlannedSelects = 20'000;
+// Expanding `*` yields one output item per visible column, and nested views multiply columns, so a
+// small statement (many stars over a wide input, or stars through nested views) can build an enormous
+// SELECT list before binding and allocate it outside the query's memory budget. Cap the columns a
+// single star expansion may yield; each level's output feeds the next as input, so this bounds the
+// whole chain. The limit is generous for any real schema. Tests lower sql_max_expanded_columns on the
+// planning thread to reach the cap with tiny inputs.
+constexpr size_t kMaxExpandedColumns = size_t{1} << 20;
+inline thread_local size_t sql_max_expanded_columns = kMaxExpandedColumns;
 
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
@@ -546,7 +554,9 @@ bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<C
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // The name of an output, before one that repeats it gets another.
 std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& cols);
-// Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
+// Replaces each star with the columns it selects, after EXCLUDE and REPLACE. Fails with ResourceLimit
+// once the columns it would yield pass sql_max_expanded_columns, so a star over a wide input (or stars
+// multiplied through nested views) cannot build an unbounded SELECT list outside the memory budget.
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
                                              const std::vector<ColumnRef>& cols);
 
