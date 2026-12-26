@@ -82,6 +82,12 @@ def test_in_other_clauses(session, duck):
         assert column(session.sql(query).collect()) == column(duck.sql(query).to_arrow_table())
 
 
+def test_positions_in_positions(session):
+    # Each position is computed once. This would not end if the work doubled with every level.
+    query = f"SELECT {'list_element([1, 2, 3], ' * 40}i{')' * 40} AS a, {'length(repeat(s[' * 25}i{'], 2)) - 1' * 25} AS b FROM (SELECT 1 AS i, 'xyz' AS s)"
+    assert pa.table(session.sql(query).collect()).to_pylist() == [{"a": 1, "b": 1}]
+
+
 def test_from_python(session):
     query = session.sql("SELECT i, l FROM t").select(
         qe.col("l").slice(2, -1).alias("rest"), qe.col("l").slice(qe.col("i"), qe.col("i")).list_element(0).alias("at")

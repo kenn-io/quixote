@@ -1508,8 +1508,9 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
     case detail::Op::Slice: {
       // The elements outside of the slice stay as they are. One of them may not fit the type.
       const auto known = ResolveUntyped(from, untyped, type);
-      const auto slice = CastUntyped(detail::ExprAccess::Make(*node.left), from, untyped, known, try_cast)
-                             .Slice(detail::ExprAccess::Make(*node.right), detail::ExprAccess::Make(*node.otherwise));
+      auto typed = node;
+      typed.left = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*node.left), from, untyped, known, try_cast));
+      const auto slice = detail::ExprAccess::Make(std::move(typed));
       return known == type ? slice : cast(slice);
     }
     case detail::Op::ListElement: {
@@ -2683,7 +2684,7 @@ BoundVal BindListElement(PlannerState& st, const BoundVal& list, const ExprAst& 
   const auto& node = detail::ExprAccess::Get(at);
   if (node.op == detail::Op::Literal && node.type != Type::UInt64) return ListItem(list, node.value);
   auto one = list;
-  one.expr = list.expr.Slice(at, at);
+  one.expr = detail::ExprAccess::SliceAt(list.expr, at);
   return ListItem(one, 1);
 }
 
@@ -3469,7 +3470,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (container.type.is_list()) return BindListElement(st, container, ast.args[1], cols, group_env, windows);
       if (container.type.is_text()) {
         const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
-        return {container.expr.Slice(at, at), container.type, false, nullptr};
+        return {detail::ExprAccess::SliceAt(container.expr, at), container.type, false, nullptr};
       }
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
@@ -4195,7 +4196,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (l.is_untyped_null && fn == "array_extract") l = CoerceTo(st, std::move(l), Type::Utf8, ast.args[0].pos);
         if (l.type.is_text() && fn == "array_extract") {
           const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
-          return {l.expr.Slice(at, at), l.type, false, nullptr};
+          return {detail::ExprAccess::SliceAt(l.expr, at), l.type, false, nullptr};
         }
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
         return BindListElement(st, l, ast.args[1], cols, group_env, windows);

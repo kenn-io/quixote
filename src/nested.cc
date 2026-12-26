@@ -1048,7 +1048,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         failed = error(b) || error(c);
         if (!failed && IsValid(b, row) && IsValid(c, row)) {
           value = left;
-          Narrow(value.nested, ReadLane(b, row), ReadLane(c, row));
+          Narrow(value.nested, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
         }
       } else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
       else if (expr.op == Op::ListElement) {
