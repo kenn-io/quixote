@@ -388,11 +388,11 @@ void AHookComesBeforeAClaimedContext() {
       if (!IsWorker() && external.exchange(false)) {
         submitting.count_down();
         submitted.wait();
-      } else if (std::exchange(*holds, false)) {
+      } else if (holds.exchange(false)) {
         held = std::move(body);  // The cleanup, for another worker. This one is to take it.
         return true;
       } else if (IsWorker() && worker.exchange(false)) {
-        *holds = true;
+        holds = true;
         cancel();
       }
       return pool->Submit(std::move(body));
@@ -405,8 +405,7 @@ void AHookComesBeforeAClaimedContext() {
     void Close() override { pool->Close(); }
     std::unique_ptr<Executor> pool;
     std::latch submitting{1}, submitted{1};
-    std::atomic<bool> external = false, worker = false;
-    const std::unique_ptr<bool> holds = std::make_unique<bool>(false);
+    std::atomic<bool> external = false, worker = false, holds = false;
     std::function<void()> cancel, held;
   };
   static Interrupted* executor;
