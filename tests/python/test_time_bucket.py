@@ -52,6 +52,13 @@ def test_dates(kind):
         assert got.type == kind and got.to_pylist() == [*starts, None], width
 
 
+@pytest.mark.parametrize("kind, midnight", [(pa.date32(), 10_960), (pa.date64(), 10_960 * 86_400_000)], ids=str)
+def test_a_bucket_that_starts_at_noon_is_the_date_of_that_day(kind, midnight):
+    # Buckets of 36 hours start on 3 January 2000, on the 4th at noon, and on the 6th.
+    got = buckets(pa.array([date(2000, 1, 5)], kind), (36, "hour"))
+    assert got.type == kind and got.cast(pa.int32() if kind == pa.date32() else pa.int64()).to_pylist() == [midnight]
+
+
 def test_a_bucket_of_a_bucket_is_bound_once():
     # This would not end if every level bound its input twice.
     bucket = qe.col("t")

@@ -1604,7 +1604,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->nullable = left.field.nullable;
       result->left = std::exchange(left.expr, result);
     }
-    Widen(left, type.is_date() ? type : steps.type);
+    Widen(left, steps.type);
+    if (type.is_date()) Widen(left, type);  // By way of a Date32, so that a Date64 stays at midnight.
     return left;
   }();
   if (node.op >= Op::Year) return [&]() QUIXOTE_OWN_FRAME -> Binding {
