@@ -212,6 +212,14 @@ struct RuntimeState : MemoryObserver {
   bool WakeComes(const QueryState& query, uint64_t generation) const {
     const auto time = std::chrono::nanoseconds(LookTime().load(std::memory_order_relaxed));
     if (time <= time.zero()) return false;
+    // Whoever looks goes for the next batch at once. If many do, they are in each other's way.
+    struct Place {
+      explicit Place(std::atomic<int>* looking) : looking(looking), before(looking ? looking->fetch_add(1, std::memory_order_relaxed) : 0) {}
+      ~Place() { if (looking) looking->fetch_sub(1, std::memory_order_relaxed); }
+      std::atomic<int>* const looking;
+      const int before;
+    } const place(few_look ? &looking : nullptr);
+    if (place.before >= kMostLook) return false;
     const auto self = reinterpret_cast<uintptr_t>(&query);
     for (const auto end = std::chrono::steady_clock::now() + time;;) {
       const auto owner = runnable.load(std::memory_order_acquire);
@@ -1142,6 +1150,12 @@ struct RuntimeState : MemoryObserver {
   // Queries with a CPU task that is queued or runs. Changes under the mutex.
   std::atomic<std::size_t> cpu_queries{0};
   alignas(64) std::atomic<std::size_t> cpu_queued_total{0};
+  // How many threads may look for a wake at the same time, see WakeComes(). Chosen by measurement: for a source that
+  // answers at once, a limit of 4 cost part of the gain with 16 threads, but without one the query was slower than
+  // without any look with 32 and 64. Nothing between 16 and 32 was measured.
+  static constexpr int kMostLook = 4;
+  const bool few_look = cpu->capacity() > 16;
+  alignas(64) mutable std::atomic<int> looking{0};
   alignas(64) mutable std::mutex mutex;
   std::size_t runnable_count = 0;
   uintptr_t runnable_xor = 0;
