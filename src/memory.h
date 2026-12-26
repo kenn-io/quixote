@@ -239,6 +239,8 @@ class ReleaseScope {
   ~ReleaseScope();
   ReleaseScope(const ReleaseScope&) = delete;
   ReleaseScope& operator=(const ReleaseScope&) = delete;
+  // Whether this thread keeps nothing.
+  static bool Empty() noexcept;
   // Hands `owner` to the scope of this thread, if there is one.
   static void Keep(std::shared_ptr<void>& owner) noexcept;
 

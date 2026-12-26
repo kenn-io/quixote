@@ -80,7 +80,7 @@ if(QUIXOTE_TASK_TRACE)
   target_compile_definitions(quixote_thread_pool PUBLIC $<BUILD_INTERFACE:QUIXOTE_TASK_TRACE=1>)
 endif()
 
-add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
+add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/semi_joins.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc
@@ -953,9 +953,9 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME table_function COMMAND table_function_test)
   set_tests_properties(table_function PROPERTIES LABELS core TIMEOUT 20)
-  add_executable(host_call_test tests/native/host_call_test.cc tests/support/failing_new.cc)
+  add_executable(host_call_test tests/native/host_call_test.cc tests/support/c_producer.cc tests/support/failing_new.cc)
   target_include_directories(host_call_test PRIVATE src tests/support)
-  target_link_libraries(host_call_test PRIVATE Quixote::core)
+  target_link_libraries(host_call_test PRIVATE Quixote::core Quixote::interchange)
   add_test(NAME host_call COMMAND host_call_test)
   set_tests_properties(host_call PROPERTIES LABELS core TIMEOUT 20)
   add_executable(host_cancel_test tests/native/host_cancel_test.cc)
