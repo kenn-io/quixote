@@ -1050,7 +1050,9 @@ class Plan final : public ScanPlan {
   // boundary between them, and each part decodes the dictionaries again.
   struct Paging {
     uint64_t pages;         // Of a column, on average weighted by size. One that does not tell counts as one page.
-    uint64_t dictionaries;  // How many bytes the values take for each byte of the dictionaries.
+    uint64_t stored;        // The bytes of all pages, without compression.
+    uint64_t dictionaries;  // The bytes of the dictionaries among them.
+    uint64_t values;        // The bytes of the values once they are decoded.
     bool indexed;           // Whether each reader finds its pages without a walk over the ones before.
   };
   Paging PagingOf(const RowGroup& group, std::span<const size_t> columns) const {
@@ -1078,7 +1080,7 @@ class Plan final : public ScanPlan {
         dictionaries.Add(static_cast<uint64_t>(static_cast<double>(size) * column.dictionary_bytes / std::max<int64_t>(column.length, 1)));
       else if (!known) dictionaries.Add(size);
     }
-    return {stored.bytes() / std::max<uint64_t>(at_boundary.bytes(), 1), values.bytes() / std::max<uint64_t>(dictionaries.bytes(), 1), indexed};
+    return {stored.bytes() / std::max<uint64_t>(at_boundary.bytes(), 1), stored.bytes(), dictionaries.bytes(), values.bytes(), indexed};
   }
   // How many parts to read a row group in if one context may read `part_bytes` ahead. As few as possible, since
   // parts repeat work. All pages at boundaries together may take a third of what the row group takes, if pages are of
@@ -1092,24 +1094,25 @@ class Plan final : public ScanPlan {
     if (group.rows <= range_rows || contexts <= 2) return 1;
     const auto by_bytes = 1 + (DecodedBytes(group, columns) - 1) / part_bytes;
     if (by_bytes == 1) return 1;
-    const auto [pages, dictionaries, indexed] = PagingOf(group, columns);
-    if (dictionaries < 20) return 1;
-    const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + pages / 3, 1 + dictionaries / 8});
-    return indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
+    const auto paging = PagingOf(group, columns);
+    const auto values = paging.values / std::max<uint64_t>(paging.dictionaries, 1);
+    if (values < 20) return 1;
+    const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + paging.pages / 3, 1 + values / 8});
+    return paging.indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
   }
   // How many parts contexts may share a row group in. A part has 65,536 rows, or fewer if it still has `part_bytes`,
   // because few rows can be much work, as with long strings. There are never more of these than the columns have
-  // pages, or each of them would decompress everything. For dictionaries the same holds as in PartsAhead.
+  // pages, or each of them would decompress everything. Each part decodes the dictionaries again. So they do not
+  // count for its bytes, and it has at least twice as many as they. With as many, it took a quarter more CPU time
+  // to be a tenth faster.
   uint64_t PartsShared(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes) const {
     const auto by_rows = 1 + (uint64_t(group.rows) - 1) / range_rows;
     const auto parts = group.indexed ? by_rows : std::min<uint64_t>(by_rows, kUnindexedReaders);
-    WorkingBound stored(UINT64_MAX);
-    for (auto c : columns) stored.Add(static_cast<uint64_t>(std::max<int64_t>(group.Column(c).uncompressed_bytes, 0)));
-    const auto by_bytes = std::min<uint64_t>(stored.bytes() / part_bytes, group.rows);
-    if (by_bytes <= by_rows) return parts;
-    const auto [pages, dictionaries, indexed] = PagingOf(group, columns);
-    if (dictionaries < 20) return parts;
-    return std::max(parts, std::min({by_bytes, pages, 1 + dictionaries / 8, indexed ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
+    if (part_bytes == UINT64_MAX) return parts;
+    const auto paging = PagingOf(group, columns);
+    const auto by_bytes = (paging.stored - std::min(paging.stored, paging.dictionaries)) / std::max(part_bytes, 2 * paging.dictionaries);
+    const auto most = std::min<uint64_t>(paging.pages, group.rows);
+    return std::max(parts, std::min({by_bytes, most, paging.indexed ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
   }
   // The bytes for PartsShared. Each reader holds whole pages, so with less memory only the rows count. A fetch reads
   // few rows of each page, whatever the size. An application that reads its files itself gets no further requests.
