@@ -1636,16 +1636,10 @@ class Maker:
         return True
 
     def unique(self) -> bool:
-        """Whether series and order tell all rows apart."""
+        """Whether series and order tell all rows apart. Said only of groups, whose keys do that and keep their values here."""
         table = self.table
         names = {*table.own_series, *(name for name, _ in table.own_order)}
-        if table.kind == "group" and table.split is None:
-            return names >= {name for name, _ in table.keys} and bool(names)
-        if table.kind == "row":
-            source = table.sources[0]
-            same = (source.series, source.order) == (table.own_series, table.own_order)
-            return same and not source.walked and self.compiler.table(source).unique
-        return False
+        return table.kind == "group" and table.split is None and names >= {name for name, _ in table.keys} and bool(names)
 
     def publish(self, frame: Frame) -> Compiled:
         table, unique = self.table, self.unique()

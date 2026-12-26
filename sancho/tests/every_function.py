@@ -273,6 +273,7 @@ MADE = {
     "spread": "table m: each row of e, at from s through s + 1 s every 1 s\n  keep k, v\n  series k\n  time s = at\n",
     "paired": "table m: each pair of e as a, e as b where a.k == b.k and b.s <= a.s\n  series k = a.k\n  time s = a.s\n  v = b.v\n",
     "grouped": "table m: each group of e by k, time s, part = mod(v otherwise 0, 3)\n  v = sum(v)\n",
+    "renamed": "table n: each group of e by k, s\n  v = sum(v)\nhindsight table m: each row of n\n  key old = s\n  key kk = k\n  time s = floor(s, 2 s)\n  v = v\n",
     "looked up": "hindsight table m: each row of e\n  keep v\n  other = first(e as o where o.v > v and o.s <= s).v\n",
     "limited": "hindsight table m: each row of e\n  keep v\n  sort by v down\n  first 4 rows for each k\n",
 }
