@@ -519,8 +519,8 @@ bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
-// A text to find an expression among many. Equal ones have the same, except for l[1].a and l[1]['a']. Others can have it too,
-// so AstStructurallyEqual has to decide on each hit.
+// A text to find an expression among many. Equal ones have the same. Others can have it too, so AstStructurallyEqual has
+// to decide on each hit.
 std::string AstSignature(const ExprAst& a);
 // How much of a signature counts. A test sets it to zero, so that all are the same.
 inline std::atomic<size_t> signature_length{SIZE_MAX};

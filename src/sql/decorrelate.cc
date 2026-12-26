@@ -1038,6 +1038,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
 namespace {
 void WriteSignature(std::ostream& out, const ExprAst& a) {
   detail::CheckStack(a.nesting);
+  // l[1].a is the same as l[1]['a'].
+  if (IsFieldAccess(a)) return WriteSignature(out << "." << a.args[1].text << ":", a.args[0]);
   const bool cast = a.kind == ExprKind::Cast;
   out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
       << (cast ? ParseSqlType(a).ToString() : ComparedText(a)) << ":" << a.physical << ":"

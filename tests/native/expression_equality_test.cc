@@ -22,7 +22,6 @@ namespace {
 struct Pair {
   const char *a, *b;
   bool same;
-  bool found = same;  // by its signature
 };
 
 const Pair kPairs[]{
@@ -68,7 +67,8 @@ const Pair kPairs[]{
     {"sum(x) FILTER (WHERE y > 1)", "sum(x)", false}, {"list(x ORDER BY y)", "list(x order by y)", true}, {"list(x ORDER BY y)", "list(x ORDER BY y DESC)", false},
     {"list(x ORDER BY y)", "list(x ORDER BY y NULLS FIRST)", false}, {"list(x ORDER BY y)", "list(x, y)", false},
     {"struct_pack(a := x)", "struct_pack(a := X)", true}, {"struct_pack(a := x)", "struct_pack(A := x)", false},
-    {"struct_pack('ab0:1:x')", "struct_pack(\"7:ab\" := x)", false}, {"{'a': x}", "{'A': x}", false},
+    {"struct_pack('ab0:1:x')", "struct_pack(\"7:ab\" := x)", false},
+    {"struct_pack('ab4:1:x')", "{'7:ab': 'x'}", false}, {"{'a': x}", "{'A': x}", false},
     {"rank() OVER (ORDER BY x)", "RANK() over (order by X)", true}, {"rank() OVER (ORDER BY x)", "rank() OVER (ORDER BY x DESC)", false},
     {"rank() OVER (ORDER BY x)", "rank() OVER (ORDER BY x NULLS FIRST)", false}, {"rank() OVER (ORDER BY x)", "rank() OVER (PARTITION BY y ORDER BY x)", false},
     {"rank() OVER w", "rank() OVER W", true}, {"rank() OVER w", "rank() OVER v", false},
@@ -81,7 +81,7 @@ const Pair kPairs[]{
     {"lag(x) OVER (ORDER BY y)", "lag(x IGNORE NULLS) OVER (ORDER BY y)", false},
     // Elements. The type of the value is not known, and the keys of a map have a case.
     {"l[1]", "L[1]", true}, {"l[1]", "l[2]", false}, {"l[1:2]", "l[1:2]", true}, {"l[1:2]", "l[1:3]", false}, {"m['a']", "m['A']", false},
-    {"l[1].a", "l[1]['a']", true, false}, {"l[1].a", "l[1].A", false},
+    {"l[1].a", "l[1]['a']", true}, {"l[1].a", "l[1].A", false},
     // Each subquery is its own, because nobody looks inside.
     {"(SELECT 1)", "(SELECT 1)", false}, {"EXISTS (SELECT 1)", "EXISTS (SELECT 1)", false}, {"x IN (SELECT 1)", "x IN (SELECT 1)", false},
     {"x > ALL (SELECT 1)", "x > ALL (SELECT 1)", false},
@@ -121,6 +121,7 @@ void ASignatureOnlyFindsCandidates() {
       "SELECT max(\"a:b\".c) AS a, max(a.\"b:c\") AS b FROM (VALUES (1)) \"a:b\"(c), (VALUES (2)) a(\"b:c\")",
       "SELECT length(typeof(any_value(struct_pack('ab0:1:x')))) AS a, length(typeof(any_value(struct_pack(\"7:ab\" := x)))) AS b FROM t",
       "SELECT x::INT % 2 AS a, sum(y::BIGINT) AS b, sum(y::INT) AS c, max(y::DECIMAL(10, 2))::INT AS d FROM t GROUP BY x::INTEGER % 2 ORDER BY a",
+      "SELECT DISTINCT max(l[1].a) AS a FROM (SELECT [{'a': x}] AS l FROM t) ORDER BY max(l[1]['a'])",
       "SELECT DISTINCT ON (g) g, max(y) AS a, min(y) AS b FROM t GROUP BY g, x ORDER BY g, max(y) + min(y) DESC",
   };
   Session session(MakeTestRuntime({2, 1, 64 << 20}), 16 << 20);
@@ -161,7 +162,7 @@ int main() {
       const auto &a = parsed.at(0), &b = parsed.at(1);
       Expect(AstStructurallyEqual(a, b) == pair.same && AstStructurallyEqual(b, a) == pair.same, shown + (pair.same ? ": not the same" : ": the same"));
       // Others can have the same signature too.
-      Expect(!pair.found || AstSignature(a) == AstSignature(b), shown + ": the signatures differ");
+      Expect(!pair.same || AstSignature(a) == AstSignature(b), shown + ": the signatures differ");
       for (const auto& one : parsed) {
         const auto copy = one;  // what an alias makes
         Expect(AstStructurallyEqual(one, copy) && AstSignature(one) == AstSignature(copy), shown + ": a copy is not the same");
