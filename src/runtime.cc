@@ -471,6 +471,8 @@ struct RuntimeState : MemoryObserver {
                 const ReleaseScope scope(completion.released);
                 completion.result = context.invoke(*query, index);
               }
+              // Those that sleep look for work again. Otherwise fewer threads work on many small batches.
+              if (!completion.released.empty()) query->Wake();
               if (query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed)) break;
               if (completion.result == InvokeResult::Waiting ||
                   completion.result == InvokeResult::OutputBlocked) {
