@@ -921,6 +921,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return next;
   }
 
+  // So many rows of the input are behind this context, before any filter and also if nothing of them is left. An estimate of
+  // what the filter leaves over needs this number: a scan can hand on what passed without the rows between.
+  void CountInput(std::size_t index, uint64_t rows) {
+    if (distinct_) distinct_->CountInput(index, rows);
+  }
+
   // Select once per invocation so the in-memory loop has no per-batch spill
   // accounting, scan-tail handling, or coordination checks.
   template<bool spillable>
@@ -1233,7 +1239,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
-      if (distinct_ && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) distinct_->CountInput(index, next.rows);
+      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -1381,7 +1387,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       columns = Columns(work->input);
       begin = work->begin;
       count = filter_input = work->count;
-      if (distinct_) distinct_->CountInput(index, count);
+      CountInput(index, count);
       if (output_->scan_op) {
         output_->scan_op->Input(count);
         output_->scan_op->Output(count);
