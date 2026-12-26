@@ -4155,14 +4155,16 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
 }
 
 void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
-                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
+                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now(),
+                             const std::vector<std::string>& primary_key = {}) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
   const auto scan = OpenParquet(session, expanded, std::nullopt, Reader::Sql);
   const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
   detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), plan.schema(), false);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), plan.schema(), false,
+                                           primary_key);
 }
 
 }  // namespace
@@ -4288,6 +4290,11 @@ void RegisterParquet(Session& session, std::string name, const std::string& path
 }
 
 void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
+  detail::parquet_scan::RegisterParquetWithKey(session, std::move(name), paths, {});
+}
+
+void detail::parquet_scan::RegisterParquetWithKey(Session& session, std::string name, const std::vector<std::string>& paths,
+                                                  const std::vector<std::string>& primary_key) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   std::vector<std::string> expanded;
   expanded.reserve(paths.size());
@@ -4295,6 +4302,6 @@ void RegisterParquet(Session& session, std::string name, const std::vector<std::
     auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  RegisterExpandedParquet(session, std::move(name), std::move(expanded));
+  RegisterExpandedParquet(session, std::move(name), std::move(expanded), std::chrono::system_clock::now(), primary_key);
 }
 }  // namespace quixote

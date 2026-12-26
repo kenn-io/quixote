@@ -316,6 +316,13 @@ def test_sql_tables_accept_vortex_directories(session, tmp_path):
     session.register("listed", [folder, folder / "a.vortex"])
     listed = pa.table(session.sql("SELECT id FROM listed").collect())
     assert listed.column("id").to_pylist() == [0, 1, 2, 3, 0, 1]
+    # A wrong key leaves the name as it was.
+    with pytest.raises(ValueError, match="primary key column not found in listed: no"):
+        session.register("listed", folder, primary_key="no")
+    assert session.sql("SELECT id FROM listed").collect().num_rows == 6
+    session.register("listed", folder, primary_key="id")
+    described = pa.table(session.sql("DESCRIBE listed").collect()).to_pylist()
+    assert [row["key"] for row in described] == ["PRI"]
 
 
 @requires_vortex

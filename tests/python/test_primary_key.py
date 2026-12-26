@@ -359,17 +359,42 @@ def test_declared_key_lasts_until_the_table_changes(runtime, tmp_path):
     (["missing"], "primary key column not found"), (["id", "ID"], "listed twice"), ([], "at least one column"),
     # Two columns differ only by case, and SQL could not tell which one a query means either.
     (["city"], "ambiguous")])
-def test_rejected_key_leaves_the_table_without_one(runtime, key, message):
+@pytest.mark.parametrize("source", ["table", "batch", "result", "query", "file", "files"])
+def test_rejected_key_changes_nothing(runtime, tmp_path, source, key, message):
+    data = CUSTOMER.append_column("CITY", CUSTOMER.column("id"))
     with qe.Session(runtime) as session:
-        session.register("customer", CUSTOMER.slice(0, 1), primary_key=["id"])
+        session.from_arrow(data).write_parquet(tmp_path / "data.parquet")
+        sources = {"table": data, "batch": data.to_batches()[0], "result": session.from_arrow(data).collect(), "query": session.from_arrow(data.to_batches()[0]),
+                   "file": tmp_path / "data.parquet", "files": [tmp_path / "data.parquet"] * 2}
+        before = CUSTOMER.slice(0, 1)
+        session.register("customer", before, primary_key=["id"])
         with pytest.raises(ValueError, match=message):
-            session.register("customer", CUSTOMER.append_column("CITY", CUSTOMER.column("id")), primary_key=key)
-        # The new rows replaced the old ones, and no key from either call describes them.
-        assert keyed(session, "customer") == []
-        assert pa.table(session.sql("SELECT count(*) AS n FROM customer").collect()).to_pylist() == [{"n": 4}]
-        with pytest.raises(TypeError):
-            session.register("other", CUSTOMER, primary_key=7)
+            session.register("customer", sources[source], primary_key=key)
+        assert pa.table(session.sql("FROM customer").collect()).equals(before)
+        assert keyed(session, "customer") == ["id"]
+        # A name that was free stays free.
+        for wrong, error in ((key, ValueError), (7, TypeError)):
+            with pytest.raises(error):
+                session.register("other", sources[source], primary_key=wrong)
         assert session.tables() == ["customer"]
+        # The right key declares it for the new rows, and no key drops it.
+        session.register("customer", sources[source], primary_key="ID" if source == "batch" else ["id"])
+        assert keyed(session, "customer") == ["id"]
+        assert session.sql("FROM customer").collect().num_rows == (8 if source == "files" else 4)
+        session.register("customer", sources[source])
+        assert keyed(session, "customer") == []
+
+
+def test_rejected_key_leaves_a_stream_unread(runtime):
+    # A stream can be read only once, so the key is checked before that.
+    reader = pa.RecordBatchReader.from_batches(ORDERS.schema, ORDERS.to_batches(max_chunksize=2))
+    with qe.Session(runtime) as session:
+        with pytest.raises(ValueError, match="primary key column not found in orders: id"):
+            session.register("orders", reader, primary_key="id")
+        assert session.tables() == []
+        session.register("orders", reader, primary_key="oid")
+        assert keyed(session, "orders") == ["oid"]
+        assert pa.table(session.sql("FROM orders").collect()).equals(ORDERS)
 
 
 def test_alter_table_declares_a_key(runtime):
