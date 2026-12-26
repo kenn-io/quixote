@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
 #include "column_pruning.h"
+#include "filter_pushdown.h"
 #include "host_function.h"
 #include "iterate.h"
 #include "scan_predicate.h"
@@ -706,6 +707,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   auto [root, producers] = BuildPlan(data, collect, contexts);
+  PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);

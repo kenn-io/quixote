@@ -15,8 +15,10 @@
 
 namespace quixote::detail {
 struct RegexProgram;
+// Where the rest of a text only has to be free of one ASCII character, a look at whole blocks takes over after the first
+// `decoded_first` characters that are not ASCII. Tests let it begin at once.
 std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
-    std::optional<std::string_view> replacement = std::nullopt);
+    std::optional<std::string_view> replacement = std::nullopt, int decoded_first = 4);
 
 // A pattern that is only text, perhaps bound to the beginning or the end of the input. None of the
 // operations on text needs both, so that is not one.
