@@ -1064,6 +1064,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::TypedNull:
       return true;
     case Op::ListPack:
+    case Op::ListConcat:
     case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
@@ -1581,6 +1582,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       return known == type ? value : cast(value);
     }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
+    case detail::Op::ListConcat: return detail::ExprAccess::ListConcat(child(node.left), child(node.right), node.value != 0);
     case detail::Op::Slice: {
       // The elements outside of the slice stay as they are. One of them may not fit the type.
       const auto known = ResolveUntyped(from, untyped, type);
@@ -2049,6 +2051,61 @@ Expr CompareWithElements(PlannerState& st, BoundVal value, const std::string& op
   if (!all) return detail::ExprAccess::ListAny(list.expr, value.expr, orders);
   // All are in the order if none is in another one.
   return detail::ExprAccess::ListAny(list.expr, value.expr, (kBefore | kSame | kAfter) & ~orders).Not();
+}
+
+// A list of these values.
+static BoundVal ListOf(PlannerState& st, std::vector<BoundVal> values, std::span<const Position> at) {
+  std::vector<std::pair<const BoundVal*, Position>> refs;
+  for (size_t i = 0; i < values.size(); ++i) refs.emplace_back(&values[i], at[i]);
+  std::shared_ptr<const Untyped> item_parts;
+  const auto common = CommonResultType(refs, &item_parts);
+  auto untyped = std::make_shared<Untyped>();
+  if (!common)
+    for (const auto& value : values) CollectUntypedParams(value, untyped->params);
+  const Type item = common.value_or(untyped->params.empty() ? Type::Int32 : PlaceholderType(st));
+  std::vector<Expr> items;
+  bool has_param = false;
+  for (size_t i = 0; i < values.size(); ++i) {
+    has_param |= values[i].has_param;
+    if (!common) RecordParamDefault(st, values[i], Type::Int32);
+    items.push_back(common ? CoerceTo(st, std::move(values[i]), item, at[i]).expr
+                           : RewriteUntypedNullExpr(std::move(values[i].expr), item));
+  }
+  if (!common) item_parts = std::move(untyped);
+  return {ListPack(std::move(items)), Type::List(item), false, nullptr, {}, has_param, UntypedPart("", std::move(item_parts))};
+}
+
+// The elements of lists, one list after the other. A NULL list makes the result NULL, or has no elements.
+static BoundVal JoinLists(PlannerState& st, std::vector<BoundVal> lists, std::span<const Position> at, const std::string& fn, bool skips_nulls) {
+  std::vector<std::pair<const BoundVal*, Position>> values;
+  for (size_t i = 0; i < lists.size(); ++i) {
+    if (!lists[i].is_untyped_null && !lists[i].type.is_list()) Fail(at[i], fn + " joins lists only with lists, got " + lists[i].type.ToString(), ErrorCode::Type);
+    values.emplace_back(&lists[i], at[i]);
+  }
+  std::shared_ptr<const Untyped> untyped;
+  const auto type = CommonResultType(values, &untyped);
+  if (!type) {
+    // All are NULL without a type, and so is the result. But each one can still fail.
+    BoundVal none = lists.front();
+    std::vector<Expr> values;
+    for (const auto& list : lists) {
+      values.push_back(list.expr);
+      CollectUntypedParams(list, none.untyped_params);
+      none.has_param |= list.has_param;
+    }
+    if (values.size() > 1) none.expr = Coalesce(std::move(values));
+    none.literal_ast = nullptr;
+    return none;
+  }
+  std::optional<Expr> joined;
+  bool has_param = false;
+  for (size_t i = 0; i < lists.size(); ++i) {
+    has_param |= lists[i].has_param;
+    auto list = CoerceTo(st, std::move(lists[i]), *type, at[i]).expr;
+    joined = joined ? detail::ExprAccess::ListConcat(std::move(*joined), std::move(list), skips_nulls) : std::move(list);
+  }
+  if (lists.size() == 1) joined = detail::ExprAccess::ListConcat(std::move(*joined), LitNull(*type), skips_nulls);
+  return {std::move(*joined), *type, false, nullptr, {}, has_param, std::move(untyped)};
 }
 
 namespace {
@@ -3096,8 +3153,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {op == "and" ? l.expr.And(r.expr) : l.expr.Or(r.expr), Type::Boolean, false, nullptr};
       }();
       if (op == "||") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        auto l = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
-        auto r = CoerceTo(st, BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
+        // A NULL can be a list or a text.
+        auto l = BindExpr(st, ast.args[0], cols, group_env, windows), r = BindExpr(st, ast.args[1], cols, group_env, windows);
+        const auto is_list = [](const BoundVal& value) { return !value.is_untyped_null && value.type.is_list(); };
+        if (is_list(l) || is_list(r)) {
+          const Position at[] = {ast.args[0].pos, ast.args[1].pos};
+          std::vector<BoundVal> lists;
+          lists.push_back(std::move(l));
+          lists.push_back(std::move(r));
+          return JoinLists(st, std::move(lists), at, op, false);
+        }
+        l = CoerceTo(st, std::move(l), Type::Utf8, ast.pos);
+        r = CoerceTo(st, std::move(r), Type::Utf8, ast.pos);
         return {l.expr.Concat(r.expr), Type::Utf8, false, nullptr};
       }();
       if (op == "~" || op == "!~" || op == "~*" || op == "!~*" ||
@@ -4113,12 +4180,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "concat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         // SQL CONCAT ignores NULL arguments (unlike || which propagates NULL).
         if (ast.args.empty()) return {LitUtf8(""), Type::Utf8, false, nullptr};
-        std::vector<Expr> parts;
-        parts.reserve(ast.args.size());
+        std::vector<BoundVal> values;
+        std::vector<Position> at;
         for (const auto& a : ast.args) {
-          auto v = CoerceTo(st, BindExpr(st, a, cols, group_env, windows, Type::Utf8), Type::Utf8, a.pos);
-          parts.push_back(Coalesce({std::move(v.expr), LitUtf8("")}));
+          values.push_back(BindExpr(st, a, cols, group_env, windows));
+          at.push_back(a.pos);
         }
+        if (std::ranges::any_of(values, [](const BoundVal& value) { return !value.is_untyped_null && value.type.is_list(); }))
+          return JoinLists(st, std::move(values), at, fn, true);
+        std::vector<Expr> parts;
+        for (size_t i = 0; i < values.size(); ++i)
+          parts.push_back(Coalesce({CoerceTo(st, std::move(values[i]), Type::Utf8, at[i]).expr, LitUtf8("")}));
         return {FoldBalanced(std::move(parts), &Expr::Concat), Type::Utf8, false, nullptr};
       }();
       if (fn == "concat_ws") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4300,26 +4372,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       // Nested functions
       if (fn == "__list_literal" || fn == "list_value" || fn == "list_pack") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         std::vector<BoundVal> values;
-        values.reserve(ast.args.size());
-        for (const auto& a : ast.args) values.push_back(BindExpr(st, a, cols, group_env, windows));
-        std::vector<std::pair<const BoundVal*, Position>> refs;
-        for (size_t i = 0; i < values.size(); ++i) refs.emplace_back(&values[i], ast.args[i].pos);
-        std::shared_ptr<const Untyped> item_parts;
-        const auto common = CommonResultType(refs, &item_parts);
-        auto untyped = std::make_shared<Untyped>();
-        if (!common)
-          for (const auto& value : values) CollectUntypedParams(value, untyped->params);
-        const Type item = common.value_or(untyped->params.empty() ? Type::Int32 : PlaceholderType(st));
-        std::vector<Expr> items;
-        bool has_param = false;
-        for (size_t i = 0; i < values.size(); ++i) {
-          has_param |= values[i].has_param;
-          if (!common) RecordParamDefault(st, values[i], Type::Int32);
-          items.push_back(common ? CoerceTo(st, std::move(values[i]), item, ast.args[i].pos).expr
-                                 : RewriteUntypedNullExpr(std::move(values[i].expr), item));
+        std::vector<Position> at;
+        for (const auto& a : ast.args) {
+          values.push_back(BindExpr(st, a, cols, group_env, windows));
+          at.push_back(a.pos);
         }
-        if (!common) item_parts = std::move(untyped);
-        return {ListPack(std::move(items)), Type::List(item), false, nullptr, {}, has_param, UntypedPart("", std::move(item_parts))};
+        return ListOf(st, std::move(values), at);
       }();
       if (fn == "struct_pack") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, "STRUCT_PACK requires at least 1 field");
@@ -4380,6 +4438,29 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (contains) return {FindInList(st, std::move(l), std::move(value), pos), Type::Boolean, false, nullptr};
         const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
         return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int64, false, nullptr};
+      }();
+      if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");
+        std::vector<BoundVal> lists;
+        std::vector<Position> at;
+        for (const auto& a : ast.args) {
+          lists.push_back(BindExpr(st, a, cols, group_env, windows));
+          at.push_back(a.pos);
+        }
+        return JoinLists(st, std::move(lists), at, fn, true);
+      }();
+      const bool prepends = fn == "list_prepend" || fn == "array_prepend" || fn == "array_push_front";
+      if (prepends || fn == "list_append" || fn == "array_append" || fn == "array_push_back") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        const size_t list = fn == "list_prepend" || fn == "array_prepend";  // The value comes first.
+        const Position at[] = {ast.args[0].pos, ast.args[1].pos};
+        std::vector<BoundVal> parts;
+        for (const auto& a : ast.args) parts.push_back(BindExpr(st, a, cols, group_env, windows));
+        std::vector<BoundVal> value;
+        value.push_back(std::move(parts[1 - list]));
+        parts[1 - list] = ListOf(st, std::move(value), {&at[1 - list], 1});
+        if (prepends && !list) std::swap(parts[0], parts[1]);
+        return JoinLists(st, std::move(parts), at, fn, true);
       }();
       if ((fn == "__compare_any" || fn == "__compare_all") && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);

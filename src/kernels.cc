@@ -2,6 +2,7 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "expression_reuse.h"
+#include "list_join.h"
 #include "list_search.h"
 #include "nested.h"
 #include "runtime.h"
@@ -541,6 +542,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     if (!string) scratch.next = slot + 1;
     return result;
   }
+  if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ComparesNested(expr))

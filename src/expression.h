@@ -188,6 +188,7 @@ enum class Op {
   StructPack,
   ListPack,
   Split,
+  ListConcat,  // the elements of both lists; `value` is 1 if a NULL is as good as no elements
   StructField,
   ListLength,
   ListElement,
@@ -343,6 +344,9 @@ struct ExprAccess {
   static Expr WithType(const Expr& expr, Type type);
   // The list of the parts between the separators. An empty separator gives the characters, and a null one the whole string.
   static Expr Split(Expr text, Expr separator);
+  // The elements of the first list and then those of the second. If one is NULL, so is the result, or else a NULL list
+  // has no elements.
+  static Expr ListConcat(Expr first, Expr second, bool skips_nulls);
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);
