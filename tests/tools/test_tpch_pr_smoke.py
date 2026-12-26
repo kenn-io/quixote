@@ -2490,6 +2490,91 @@ def test_labeled_prs_go_first_and_keep_their_order(tmp_path: Path, labeled: set[
     assert compared == order
 
 
+def test_other_benchmarks_are_asked_to_wait_while_a_pr_waits(tmp_path: Path) -> None:
+    go_first = tmp_path / "go-first"
+    during_runs: list[float] = []
+    statuses = ["no_regression", "busy", "no_regression", "no_regression"]
+    rate_limit: list[float] = []
+
+    class Client(_PrHeads):
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return [_make_pr(1, "first"), _make_pr(2, "second"), _make_pr(3, "just-pushed"), _make_pr(4, "pushed-later")]
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            if rate_limit:
+                raise pr_smoke.GitHubAPIError(403, "rate limited", rate_limit_reset=rate_limit[0])
+            return number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        during_runs.append(float(go_first.read_text()))
+        return pr_smoke.SmokeResult(
+            status=statuses.pop(0), base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    pr_smoke.PollerState(
+        prs={
+            str(number): pr_smoke.PRRecord(last_seen_sha=sha, sha_first_seen_at=seen, last_seen_base_ref="main")
+            for number, sha, seen in (
+                (1, "first", 100.0), (2, "second", 200.0), (3, "just-pushed", 9_950.0), (4, "pushed-later", 9_960.0)
+            )
+        }
+    ).save(state_path)
+
+    def tick(now: float, **kwargs: Any) -> float:
+        pr_smoke.poll_once(
+            Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=state_path, settle_seconds=300, max_runs=1, go_first_file=go_first,
+            now_fn=lambda: now, compare_fn=fake_compare,
+            fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None, **kwargs,
+        )
+        return float(go_first.read_text())
+
+    assert tick(10_000) > 10_000, "the second PR still waits"
+    assert tick(10_010) > 10_010, "the machine was too busy for it"
+    assert tick(10_020) <= 10_020, "nobody waits, and the pushes have not settled"
+    assert tick(10_030) <= 10_030
+    rate_limit.append(11_000.0)
+    assert tick(10_300) <= 10_300, "one more PR waits, but GitHub does not answer"
+    assert tick(10_310) <= 10_310
+    assert [until > now for until, now in zip(during_runs, (10_000, 10_010, 10_020, 10_300), strict=True)] == [True] * 4
+    rate_limit.clear()
+    tick(12_000, dry_run=True)
+    assert float(go_first.read_text()) <= 12_000, "a dry run asks for nothing"
+
+
+def test_a_poll_that_fails_lets_other_benchmarks_go_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    go_first = tmp_path / "go-first"
+    go_first.write_text(f"{int(time.time()) + 3600}\n")
+
+    class Client:
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            raise pr_smoke.GitHubAPIError(503, "unavailable")
+
+    monkeypatch.setattr(pr_smoke, "_build_github_client", lambda args: Client())
+    with pytest.raises(pr_smoke.GitHubAPIError):
+        pr_smoke.main([
+            "poll", "--repo", "acme/quixote", "--data-dir", str(tmp_path), "--work-dir", str(tmp_path / "work"),
+            "--go-first-file", str(go_first),
+        ])
+    assert float(go_first.read_text()) <= time.time()
+
+
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
     monkeypatch.setenv("QUIXOTE_BENCH_GITHUB_APP_PRIVATE_KEY_FILE", "/secret/key.pem")

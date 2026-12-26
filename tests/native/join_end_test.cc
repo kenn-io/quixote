@@ -70,6 +70,7 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
     std::once_flag begun;
     std::vector<std::atomic<bool>> through(contexts);
     std::atomic<size_t> left = contexts;
+    bool heard = false;  // One wake said both that a batch is there and that the join has ended.
     std::shared_ptr<BudgetState> budget;
     const auto query = RuntimeAccess::Start(session, [&, join = std::move(join)](QueryState& state, size_t index) {
       std::call_once(begun, [&] {
@@ -80,7 +81,7 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
       const auto result = join(state, index);
       {
         std::lock_guard lock(output->mutex);
-        if (output->batch) output->sink_wake = false;
+        if (output->batch && output->sink_wake.exchange(false) && output->finished) heard = true;
         while (const auto batch = output->TakeBatch())
           for (const auto& value : Values(Table::FromBatches(batch->schema(), {*batch}), 2)) values.push_back(value);
       }
@@ -93,7 +94,7 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
     catch (...) { error = std::current_exception(); }
     budget->ReleaseWorking(used);
     CHECK((values == std::vector<Cell>{30, 10}));
-    CHECK(error || (output->finished && output->sink_wake));
+    CHECK(error || (output->finished && (output->sink_wake || heard)));
   }
   CHECK(calls == 1);
   CHECK(runtime->stats().working_live_bytes == 0);
@@ -130,9 +131,51 @@ void AnErrorMeanwhileLeavesNothingBehind() {
       CHECK(code == expected);
     }
 }
+
+// A join runs out of memory while it builds its table. Until the runtime has the error, other contexts still come. They
+// must not go on with a table that is half built. This runs the steps of two contexts by itself, one after the other. So
+// it can take one for the other context in exactly that moment.
+void NobodyGoesOnWithAHalfBuiltTable() {
+  const auto key = Type::Decimal128(30, 0);
+  const Schema left{{{"k", key, false, {}}}, {}}, right{{{"id", key, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys(20'000);
+  for (size_t i = 0; i < keys.size(); ++i) keys[i] = i;
+  const auto rows = FixtureBatch(right, {keys, keys}), probe = FixtureBatch(left, {{7}});
+  const auto runtime = MakeTestRuntime({1, 1, 4 * kLimit});
+  int failed = 0;
+  for (uint64_t limit = 64 << 10; limit < (8 << 20); limit += limit / 8) {
+    Session session(runtime, kLimit);
+    const auto table = [&](const Schema& schema) {
+      return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, std::vector<std::vector<Cell>>(schema.fields.size()))}));
+    };
+    const auto plan = QueryAccess::Data(table(left).Join(table(right), {"k"}, {"id"})).input->join;
+    const auto output = Channel();
+    const auto built = std::make_shared<std::atomic<bool>>(false);
+    size_t context = 0;
+    const auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(plan, Channel(probe), Channel(rows), output, built, 2, nullptr)](
+                                                         QueryState& state, size_t) {
+      context = 1 - context;
+      try { join(state, context); }
+      catch (const EngineError&) {
+        if (!*built) {
+          ++failed;
+          CHECK(join(state, 1 - context) == InvokeResult::Waiting);
+        }
+        throw;
+      }
+      std::lock_guard lock(output->mutex);
+      while (output->TakeBatch()) {}
+      return output->finished ? InvokeResult::Finished : InvokeResult::Ready;
+    }, limit, [&] { output->Fail(); }, 1);
+    try { query->Wait(); }
+    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+  }
+  CHECK(failed > 0);
+}
 }
 
 int main() {
+  NobodyGoesOnWithAHalfBuiltTable();
   TheNextStageBeginsIfThereIsMemoryForBoth();
   NobodyWaitsForTheLock();
   AnErrorMeanwhileLeavesNothingBehind();

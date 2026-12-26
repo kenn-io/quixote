@@ -210,8 +210,6 @@ struct TableRefAst {
   bool natural = false;  // USING every column name both inputs have, known once they are planned
   uint32_t ast_depth = 1;
   uint32_t nesting = 1;
-  // Set only by the planner: reads PlannerState::rewrite_source, never a catalog name.
-  bool rewrite_source = false;
   // Set only by the planner: rows that are planned already.
   std::shared_ptr<const Relation> planned;
 };

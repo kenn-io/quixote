@@ -7,8 +7,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -33,6 +35,27 @@ inline std::shared_ptr<const Bytes> Load(const std::filesystem::path& path) {
 inline ParquetFile InMemory(const std::shared_ptr<const Bytes>& bytes, std::string name = {}) {
   return {.file = MemoryFile(*bytes, bytes, std::move(name))};
 }
+
+// A file that the application reads. The test can look at each read before it gets its bytes, wait there, or throw.
+class Remote : public RandomAccessFile {
+ public:
+  using Look = std::function<void(const CancelToken&)>;
+  explicit Remote(std::shared_ptr<const Bytes> bytes, Look look = [](const CancelToken&) {}, std::string name = "object 7")
+      : bytes_(std::move(bytes)), look_(std::move(look)), name_(std::move(name)) {}
+  uint64_t size() const override { return bytes_->size(); }
+  std::string name() const override { return name_; }
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken& cancel) override {
+    CHECK(!to.empty() && offset <= bytes_->size() && to.size() <= bytes_->size() - offset);
+    look_(cancel);
+    std::memcpy(to.data(), bytes_->data() + offset, to.size());
+    return to.size();
+  }
+
+ private:
+  const std::shared_ptr<const Bytes> bytes_;
+  const Look look_;
+  const std::string name_;
+};
 
 // The rows as text. Columns are BIGINT, DOUBLE or VARCHAR.
 inline std::vector<std::string> Rows(const Table& table) {
