@@ -190,22 +190,41 @@ std::vector<ResolvedCgroupTarget> ResolveWithFallback(const std::vector<CgroupMo
 }
 
 #ifdef __linux__
-std::optional<std::size_t> AffinityCpuCount() {
+std::vector<std::size_t> AffinityCpus() {
   for (std::size_t max_cpus = 1024; max_cpus <= 65536; max_cpus *= 2) {
     cpu_set_t* set = CPU_ALLOC(max_cpus);
-    if (!set) return std::nullopt;
+    if (!set) return {};
     const std::size_t size = CPU_ALLOC_SIZE(max_cpus);
     CPU_ZERO_S(size, set);
     const int rc = sched_getaffinity(0, size, set);
     const int err = errno;
-    const int count = rc == 0 ? CPU_COUNT_S(size, set) : 0;
+    std::vector<std::size_t> cpus;
+    for (std::size_t cpu = 0; rc == 0 && cpu < max_cpus; ++cpu) if (CPU_ISSET_S(cpu, size, set)) cpus.push_back(cpu);
     CPU_FREE(set);
-    if (rc == 0) {
-      return count > 0 ? std::optional<std::size_t>(static_cast<std::size_t>(count)) : std::nullopt;
-    }
-    if (err != EINVAL) return std::nullopt;
+    if (rc == 0 || err != EINVAL) return cpus;
   }
-  return std::nullopt;
+  return {};
+}
+
+// The bytes of each last cache that some allowed CPU uses.
+std::vector<std::size_t> DetectLastCaches() {
+  std::vector<std::size_t> caches, covered;
+  for (const auto cpu : AffinityCpus()) {
+    if (std::ranges::binary_search(covered, cpu)) continue;
+    for (const char* index : {"index3", "index2"}) {
+      const auto base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/" + index + "/";
+      std::size_t kib = 0;
+      std::string shared;
+      if (!(std::ifstream(base + "size") >> kib) || !kib || !(std::ifstream(base + "shared_cpu_list") >> shared)) continue;
+      const auto cpus = ParseCpuList(shared);
+      if (cpus.empty()) continue;
+      caches.push_back(kib << 10);
+      covered.insert(covered.end(), cpus.begin(), cpus.end());
+      std::ranges::sort(covered);
+      break;
+    }
+  }
+  return caches;
 }
 #endif
 
@@ -216,7 +235,7 @@ std::size_t DetectHostCpuThreads(
 ) {
   std::size_t cpus = std::thread::hardware_concurrency();
 #ifdef __linux__
-  if (auto affinity = AffinityCpuCount()) cpus = *affinity;
+  if (const auto affinity = AffinityCpus(); !affinity.empty()) cpus = affinity.size();
   if (auto cgroup = ReadCgroupCpuLimit(cgroups, mounts, have_mountinfo)) {
     cpus = cpus ? std::min(cpus, *cgroup) : *cgroup;
   }
@@ -268,6 +287,59 @@ std::size_t ThreadCacheBytes() {
     return bytes ? static_cast<std::size_t>(std::clamp<uint64_t>(bytes, 256 << 10, 4 << 20)) : std::size_t{1} << 20;
   }();
   return known;
+}
+
+std::vector<std::size_t> ParseCpuList(std::string_view text) {
+  std::vector<std::size_t> cpus;
+  while (!text.empty()) {
+    const auto comma = text.find(',');
+    const auto part = text.substr(0, comma);
+    std::size_t first = 0, last = 0;
+    auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), first);
+    if (error != std::errc()) return {};
+    last = first;
+    if (end != part.data() + part.size()) {
+      if (*end != '-') return {};
+      const auto tail = std::from_chars(end + 1, part.data() + part.size(), last);
+      if (tail.ec != std::errc() || tail.ptr != part.data() + part.size()) return {};
+    }
+    if (last < first || last - first > 65536) return {};
+    for (auto cpu = first; cpu <= last; ++cpu) cpus.push_back(cpu);
+    text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1);
+  }
+  return cpus;
+}
+
+std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> caches) {
+  std::size_t all = 0, largest = 0;
+  for (const auto bytes : caches) {
+    all += bytes;
+    largest = std::max(largest, bytes);
+  }
+  return all ? std::min(largest, all / std::max<std::size_t>(1, threads)) : std::size_t{4} << 20;
+}
+
+std::size_t LastCacheBytes(std::size_t threads) {
+  static const std::vector<std::size_t> caches = [] {
+#ifdef __linux__
+    return DetectLastCaches();
+#else
+    std::vector<std::size_t> found;
+#ifdef __APPLE__
+    // Fast cores first, then the others. Each cluster shares an L2 cache.
+    for (const std::string level : {"hw.perflevel0.", "hw.perflevel1."}) {
+      uint64_t bytes = 0, sharing = 0, cores = 0;
+      std::size_t bytes_size = sizeof(bytes), sharing_size = sizeof(sharing), cores_size = sizeof(cores);
+      if (sysctlbyname((level + "l2cachesize").c_str(), &bytes, &bytes_size, nullptr, 0) ||
+          sysctlbyname((level + "cpusperl2").c_str(), &sharing, &sharing_size, nullptr, 0) ||
+          sysctlbyname((level + "physicalcpu").c_str(), &cores, &cores_size, nullptr, 0) || !sharing) break;
+      found.insert(found.end(), static_cast<std::size_t>(cores / sharing), static_cast<std::size_t>(bytes));
+    }
+#endif
+    return found;
+#endif
+  }();
+  return LastCacheBytes(threads, caches);
 }
 
 CgroupPaths ParseProcSelfCgroup(std::string_view content) {

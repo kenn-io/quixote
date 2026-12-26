@@ -721,11 +721,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_plan_->input = std::move(plan);
     }
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)  // That grouping makes no partitions.
+    if (!groups_.empty()) partition_limit_ = PartitionLimit(groups_.size());
     // With little memory the limit is low already. Tests that set it want no other reason for partitions.
     if (contexts > 1 && groups_.size() == contexts && input_rows_known_ && input_rows_ / contexts >= GroupCensus::kFewestContextRows &&
-        !has_distinct_ && PartitionLimit() > RadixGroupState::kTightActivateGroups &&
+        !has_distinct_ && partition_limit_ > RadixGroupState::kTightActivateGroups &&
         !PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
-      census_.emplace(resource_.get());
+      census_.emplace(resource_.get(), RadixGroupState::UsualLimit(contexts), partition_limit_);
 #endif
     repeated_ = RepeatedParts::Find(InputPlan());
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
@@ -990,12 +991,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (census_) groups_[index].read_rows += rows;
   }
 
-  // From so many groups in a context on, the grouping makes partitions. The more contexts, the more often each group
-  // would be in a table.
-  size_t PartitionLimit() const {
-    if (budget_->state()->limit / groups_.size() < (64ULL << 20)) return RadixGroupState::kTightActivateGroups;
-    return std::clamp<size_t>(RadixGroupState::kActivateGroups * 8 / groups_.size(),
-                              RadixGroupState::kTightActivateGroups, RadixGroupState::kActivateGroups);
+  // From so many groups in a context on, the grouping makes partitions.
+  size_t PartitionLimit(size_t contexts) const {
+    const auto memory = budget_->state()->limit;
+    if (memory / contexts < (64ULL << 20)) return RadixGroupState::kTightActivateGroups;
+    const auto usual = RadixGroupState::UsualLimit(contexts);
+    if (!input_rows_known_) return usual;
+    // More only if groups can repeat often enough.
+    return std::clamp<uint64_t>(input_rows_ / contexts / GroupCensus::kFewestMeets, usual,
+                                RadixGroupState::TableLimit(*plan_, contexts, LastCacheBytes(contexts), memory));
   }
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -1003,13 +1007,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // wait for a context to reach its limit. Call it without the lock: it hashes the groups.
   bool CountGroups(std::size_t index, uint64_t rows) {
     auto& context = groups_[index];
-    const auto limit = PartitionLimit();
-    if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done(limit)) return false;
+    context.kept_rows += rows;
+    if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done()) return false;
     const auto& state = *context.state;
     if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords() || !state.KeyRanges().empty() ||
         !state.OrderedKeys().empty()) return false;
-    census_->Add(context, rows);
-    return census_->ManyGroups(limit, input_rows_, groups_.size());
+    census_->Add(context);
+    return census_->ManyGroups(input_rows_, groups_.size());
   }
 #endif
 
@@ -1673,7 +1677,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         groups_[index].input_rows += selection ? selection->size() : count;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
-        size_t threshold = PartitionLimit();
+        size_t threshold = partition_limit_;
         if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
           threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
@@ -4823,6 +4827,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   bool input_rows_known_ = false;
+  size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
