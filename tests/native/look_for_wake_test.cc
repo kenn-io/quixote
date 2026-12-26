@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "check.h"
 #include "executor.h"
@@ -226,7 +227,7 @@ void MemoryOfTheApplicationGoesFirst() {
 struct Running {
   std::mutex mutex;
   std::condition_variable changed;
-  int tasks = 0, turns = 0;
+  int tasks = 0;
 } running;
 class CountsTasks final : public Executor {
  public:
@@ -254,23 +255,25 @@ class CountsTasks final : public Executor {
   const std::unique_ptr<Executor> inner_;
 };
 
-// With many threads, only four look. All others sleep, although the look takes an hour.
+// With many threads, only four look. All others sleep, although the look takes an hour. All contexts begin to look
+// together: one that looks while another has yet to begin would give way to it, and then sleep.
 void FewOfManyLook() {
   constexpr int kThreads = 20;
-  running.turns = 0;
   auto runtime = RuntimeAccess::Make({kThreads, 1, 16 << 20},
       [](std::size_t threads) -> std::unique_ptr<Executor> { return std::make_unique<CountsTasks>(MakeThreadPool(threads)); });
   Session session(runtime, 1 << 20);
   std::atomic<bool> news{false};
-  const auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+  std::latch all{kThreads};
+  bool began[kThreads]{};
+  const auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t index) {
     if (news) return InvokeResult::Finished;
-    std::lock_guard lock(running.mutex);
-    ++running.turns;
+    if (!std::exchange(began[index], true)) all.arrive_and_wait();
     return InvokeResult::Waiting;
   }, {}, {}, kThreads);
+  all.wait();
   {
     std::unique_lock lock(running.mutex);
-    running.changed.wait(lock, [] { return running.turns >= kThreads && running.tasks == 4; });
+    running.changed.wait(lock, [] { return running.tasks == 4; });
   }
   news = true;
   query->Wake();
