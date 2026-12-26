@@ -42,6 +42,9 @@ inline bool ComparesNested(const BoundExpr& e) {
   return (e.op == Op::Equal || e.op == Op::NotEqual || e.op == Op::Less || e.op == Op::LessEqual) && e.left->type.is_nested();
 }
 bool CellsEqual(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
+// The DOUBLE from which on several numbers of a type can be equal to the same one, as = compares them. It tells numbers
+// of up to 15 digits apart, so that only the number of the same value is equal to a smaller one.
+double EqualsSeveralFrom(const Type&);
 // Which one goes first, as a negative or positive number or zero, in the order of the keys in nested_key.h.
 int CompareCells(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
 // `query` as in CopyRuns.
