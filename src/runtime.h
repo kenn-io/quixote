@@ -85,6 +85,14 @@ class QueryState {
   // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
   // itself, without StartPublish.
   bool IsLastTask() const noexcept;
+  // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
+  // gains nothing. Comes before the query starts.
+  void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
+  std::size_t UsualContexts() const noexcept { return usual_contexts_; }
+  // How many may read for a caller that takes the rows as they come, and may want only the first ones.
+  std::size_t WantedContexts() const noexcept { return wanted_contexts_.load(std::memory_order_acquire); }
+  // Twice as many as before, because the caller goes on taking rows. Only one thread at a time calls this.
+  void WantMore() noexcept;
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
@@ -123,6 +131,8 @@ class QueryState {
   std::optional<std::pmr::vector<ExecutionContext>> contexts_;
   mutable RegexTables regexes_;
   std::size_t context_count_, next_context_ = 0, finished_contexts_ = 0;
+  std::size_t usual_contexts_ = context_count_;
+  std::atomic<std::size_t> wanted_contexts_{context_count_};
   std::exception_ptr error_;
   std::size_t pending_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
@@ -172,6 +182,8 @@ struct RuntimeAccess {
   static void CheckExternal(const SessionBinding& binding);
   static std::size_t IoCapacity(const SessionBinding&);
   static std::size_t CpuCapacity(const SessionBinding& binding);
+  // How many queries the runtime has now, those that wait for memory included.
+  static std::size_t Queries(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
   static std::shared_ptr<QueryState> Start(Session& session, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
@@ -179,7 +191,7 @@ struct RuntimeAccess {
   static std::shared_ptr<QueryState> Start(const SessionBinding& binding, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
-      std::shared_ptr<QueryProfiler> profiler = {});
+      std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

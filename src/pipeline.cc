@@ -833,7 +833,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ahead_->end = RowsEnd();
       ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
       // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
-      if (output_->may_stop && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;
+      if ((output_->may_stop & OutputState::kLimit) && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;
       if (!output_->internal_sink && !collect_) {
         // Many batches can be complete when the turn of their row group comes. The caller need not wake
         // the contexts for each of them.
@@ -866,6 +866,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.end_row = RowsEnd();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
+      if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       if (host) scan_->SetOwner(*this);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
@@ -1149,6 +1150,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // It gave up its place in this stage when the read began. If it took one again, it would wake contexts that wait
       // for room, although there is none, and they would wake it, for as long as the read takes.
       if (scan_ && scan_->IsReading(index) && !(held_ && (*held_)[index].due)) return InvokeResult::Waiting;
+      // The same for one that rests. If it holds rows back, others hand them on when their turn comes.
+      if (scan_ && scan_->HasToRest(query, index)) return InvokeResult::Waiting;
       // A context that has not taken a batch yet may miss this. It is then the
       // same as before the first batch, and its slot is free.
       const bool pass = PassesGroups();
@@ -2199,7 +2202,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   };
 
   // Whether a source may be asked for more rows than the steps need now. Not if the query can end early for a limit.
-  bool ReadsAhead() const { return !output_->may_stop && !plan_->row_limit && !Page(); }
+  bool ReadsAhead() const { return !(output_->may_stop & OutputState::kLimit) && !plan_->row_limit && !Page(); }
   // About how much memory a batch keeps alive that the one before it does not. A few rows can hold a large allocation of
   // the application, and many batches are often slices of the same one. The batch is not checked yet, so nothing here
   // follows an offset.
@@ -6129,8 +6132,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   // unnest keeps it if its consumer asks for it.
   bool ordered = output->ordered_output;
   // A limit stops its input early, unless a step in between needs all rows first.
-  bool stops = output->may_stop;
-  std::vector<bool> stage_order, stage_stops;
+  auto stops = output->may_stop;
+  std::vector<bool> stage_order;
+  std::vector<uint8_t> stage_stops;
   // Only the rows of a scan, a table or a stream have places that mean something. Others come in any order. What
   // several parts of the query share is kept in the order of its own input.
   const bool has_places = input->scan || input->table || input->source || input->shared;
@@ -6138,8 +6142,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const auto& stage = plans[p];
     stage_order.push_back(ordered);
     stage_stops.push_back(stops);
-    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty()) stops = false;
-    else if (stage->row_limit) stops = true;
+    // So does a window, for example with the number of all rows. If it has keys, the sort below it needs them anyway.
+    const auto& below = p + 1 < plans.size() ? plans[p + 1]->schema : input->schema;
+    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty() ||
+        (stage->window && !RunsOnRanges(below, *stage->window, false)))
+      stops = 0;
+    else if (stage->row_limit) stops |= OutputState::kLimit;
     if (stage->aggregate || stage->host_groups)
       ordered = has_places && KeepsRowByPlace(*stage) &&
                 std::all_of(plans.begin() + p + 1, plans.end(), [](const auto& below) { return KeepsRows(*below); });
@@ -6181,7 +6189,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       auto& branch = branches.emplace_back(output->profiler);
       const auto first = stages.size();
       auto child = projection ? Channel(output->profiler) : branch.channel;
-      child->may_stop = stops || quota;
+      child->may_stop = stops | (quota ? OutputState::kLimit : 0);
       AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, spill_enabled);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
@@ -6247,7 +6255,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->ordered_output = ordered;
     joined->may_stop = stops;
     // These need all probe rows before their first result.
-    left->may_stop = stops && join->type != JoinType::RightSemi && join->type != JoinType::RightAnti;
+    left->may_stop = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti ? 0 : stops;
     // Among rows with the same time, the order decides which one an as-of join takes. It keeps all of them until
     // it has the last, so a scan can hand over its batches as they come: they carry their place in the source.
     const auto& rows = *join->right.plan;

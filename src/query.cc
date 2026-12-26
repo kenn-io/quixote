@@ -85,7 +85,7 @@ struct StreamData {
   std::shared_ptr<QueryState> query;
   std::shared_ptr<OutputState> output;
   Schema schema;
-  bool closed = false, eof = false;
+  bool closed = false, eof = false, took_one = false;
   std::shared_ptr<CancelTarget> cancel = std::make_shared<CancelTarget>();
 };
 
@@ -333,15 +333,37 @@ std::atomic<uint64_t>& RowsPerContext() {
   return rows;
 }
 
+// `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
+// whether the others get anything to do.
+struct Contexts { std::size_t usual, all; };
+Contexts QueryContexts(const QueryData& data, ExecutionOptions options) {
+  const auto usual = InputContexts(data, options);
+  if (!host_files_seen.load(std::memory_order_relaxed)) return {usual, usual};
+  // A context that waits for the application holds no thread. With one for each thread, a slow store would mostly
+  // have nothing to do. But each needs memory for what it decodes and for its part of the result.
+  constexpr uint64_t kMostReads = 32, kContextBytes = 32 << 20;
+  const auto most = std::min(kMostReads, RuntimeAccess::MemoryLimit(data.binding, options.memory_limit) / kContextBytes);
+  if (options.max_contexts || usual >= most) return {usual, usual};
+  const auto reads = HostReads(data, most);
+  if (reads <= usual) return {usual, usual};
+  // Each read that waits keeps a thread waiting. With many queries, the store and the CPU have enough to do anyway.
+  constexpr std::size_t kMostWaiting = 256;
+  return {usual, std::max(usual, std::min(reads, kMostWaiting / (RuntimeAccess::Queries(data.binding) + 1)))};
+}
+
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
                                            bool collect) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto contexts = InputContexts(data, options);
+  const auto counts = QueryContexts(data, options);
+  const auto contexts = counts.all;
   auto execution = std::make_unique<StreamData>();
   execution->runtime = data.binding.runtime;
   execution->output = std::make_shared<OutputState>();
-  if (!collect) execution->schema = data.plan->schema;
+  if (!collect) {
+    execution->schema = data.plan->schema;
+    execution->output->may_stop = OutputState::kCaller;
+  }
   if (options.profile) execution->StartProfile(data.binding);
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
@@ -351,7 +373,8 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
     if (sources) sources();
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
-      options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler);
+      options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
+      counts.usual);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -804,6 +827,7 @@ std::optional<Batch> ResultStream::Next() {
     }
     if (result) {
       if (wake) data_->query->Wake();
+      if (std::exchange(data_->took_one, true)) data_->query->WantMore();
     } else {
       data_->query->Wait();
       data_->eof = true;
@@ -842,7 +866,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto producers = InputContexts(data, options);
+  const auto counts = QueryContexts(data, options);
+  const auto producers = counts.all;
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
   if (!factory || !preparations || preparations == std::numeric_limits<std::size_t>::max() ||
@@ -915,7 +940,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         if (!sink) throw EngineError(ErrorCode::Internal, "missing query sink");
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
-      }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler);
+      }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
+      counts.usual);
   return SinkExecution(std::move(execution));
 }
 

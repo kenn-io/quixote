@@ -106,9 +106,12 @@ class StoredObject final : public quixote::RandomAccessFile {
 - **One version.** The bytes must never change. If the store can replace the object, ask for the
   version that you opened, and throw if the store has another one.
 - **Threads.** Quixote calls `ReadAt` on several threads at once: up to 32 for each scan, or one for
-  each context of the query if that is more. By default a query has one context for each CPU thread.
-  `ReadAt` can take as long as it needs, and other queries go on meanwhile. `size()` and `name()`
-  must not wait.
+  each CPU thread if that is more. If the requests take 1 ms or longer, a query that reads many row
+  groups waits for up to 32 of them at a time, also with few CPU threads. It needs 32 MiB of its
+  memory limit for each, and with many queries at once each waits for fewer. A stream that can give
+  its first rows early begins with one for each CPU thread and gets to more as you take batches.
+  With `max_contexts` you set the number yourself. `ReadAt` can take as long as it needs, and other
+  queries go on meanwhile. `size()` and `name()` must not wait.
 - **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
   error too.
 - **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has

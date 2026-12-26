@@ -32,7 +32,28 @@ all the same, so that it can hand on finished rows. `State::Next` therefore look
 branch of a `UNION ALL` that a `LIMIT` ends. So it holds the stage (`ScanOwner`).
 A stage cancels the token of its reads when its own `LIMIT` has enough rows, when a later
 stage stops it and when the query ends. What the application throws after that counts
-for nothing. A footer is read while a query is planned, on the thread that plans it and on waiting
+for nothing. A context that waits for the application holds no thread. With one context for each CPU
+thread, a slow store would mostly have nothing to do. So a query that reads such files gets
+up to 32 contexts (`QueryContexts`), but no more than there are row groups to read
+(`HostReads`), and 32 MiB of its limit for each. A query keeps its usual number if a `LIMIT`
+can stop any part of it early. With more than 8 queries in a runtime, each gets fewer, because
+every read that waits keeps a thread waiting.
+
+Those beyond the usual number are only there to wait, and they rest (`HasToRest`) while
+waiting gains nothing. All files of a table share a `RequestTimes`, the mean of how long
+about 16 requests waited, without what their threads computed. The footers already count.
+From 1 ms on, the others take part. If the requests get fast, each finishes its row group
+and rests again. They only read and decode for a top 10: each context finds best rows of its
+own first, so `ParallelTopKState` has no more than the usual number. A caller that takes the
+rows of a stream as they come may not want all of them. So a scan that it can stop early
+(`OutputState::kCaller`) begins with the usual number, and the number doubles with each
+batch that the caller takes after the first (`WantMore`). A scan behind a sort, a grouping
+or a window such as `count(*) OVER ()`, or on the build side of a join, has to be read in
+full for the first row, and does not begin small. A context that rests looks again after each
+wake of the query. It has to be woken when the last row group is taken, because a scan ends
+when all its contexts have.
+
+A footer is read while a query is planned, on the thread that plans it and on waiting
 threads beside it. A scan that is planned without SQL is an `ActiveStatement` for this, or
 `Session::Cancel()` would not find it.
 
