@@ -29,6 +29,15 @@
 #include "sql/planner_internal.h"
 
 namespace quixote::sql {
+// `ref` with its first table replaced.
+std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table) {
+  if (ref.kind != TableRefKind::Join) return table;
+  auto out = std::make_shared<TableRefAst>(ref);
+  out->left = WithFirstTable(*ref.left, std::move(table));
+  SetNesting(*out);
+  return out;
+}
+
 namespace {
 
 ExprAst PhysicalColumn(const std::string& physical, Position pos) {
@@ -42,13 +51,6 @@ ExprAst PhysicalColumn(const std::string& physical, Position pos) {
 
 ColumnRef HiddenColumn(const std::string& physical, Type type, bool nullable) {
   return {"", "", physical, detail::FoldAscii(physical), physical, type, nullable, true};
-}
-
-std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos) {
-  auto out = std::make_shared<TableRefAst>();
-  out->pos = pos;
-  out->planned = std::make_shared<const Relation>(std::move(rel));
-  return out;
 }
 
 // ============================================================================
@@ -394,15 +396,6 @@ const TableRefAst& FirstTable(const TableRefAst& ref) {
   return *first;
 }
 
-// `ref` with its first table replaced.
-std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table) {
-  if (ref.kind != TableRefKind::Join) return table;
-  auto out = std::make_shared<TableRefAst>(ref);
-  out->left = WithFirstTable(*ref.left, std::move(table));
-  SetNesting(*out);
-  return out;
-}
-
 // The column that `ast` names in `cols`, or the struct column it reads a field of. Null if there is
 // none or more than one.
 const ColumnRef* NamedColumn(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
@@ -552,7 +545,8 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   const auto& lateral = FirstTable(*join.right);
   // A condition on `left` alone removes rows before the subquery is planned for them. Whether it
   // is one is certain only once the names of both sides are known. If it was not, plan again.
-  bool& may_push = st.FactsOf(lateral.subquery).push_conditions;
+  bool unnest_may_push = true;
+  bool& may_push = IsUnnest(lateral) ? unnest_may_push : st.FactsOf(lateral.subquery).push_conditions;
   for (;;) {
     const bool push = may_push;
     std::vector<ExprAst> below;
@@ -564,7 +558,7 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
     std::vector<ExprAst> above;
     std::optional<KeyedTable> table;
     std::shared_ptr<TableRefAst> right;
-    {
+    if (!IsUnnest(lateral)) {
       OuterScope scope(st, left_names, *lateral.subquery, true);
       table = PlanKeyedTable(st, lateral, left, scope);
       TableRefAst derived = lateral;
@@ -572,6 +566,7 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
       right = WithFirstTable(*join.right, PlannedTable(table ? table->rel : PlanFromClause(st, &derived), lateral.pos));
     }
     Relation out = [&] {
+      if (IsUnnest(lateral)) return PlanUnnestJoin(st, join, lateral, std::move(left), above);
       if (table) return JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above);
       TableRefAst plain = join;
       plain.left = PlannedTable(std::move(left), join.pos);

@@ -3,6 +3,7 @@
 #include "window.h"
 #include "host_aggregate.h"
 #include "host_function.h"
+#include "list_unnest.h"
 #include "sort.h"
 #include "timeseries/asof_join.h"
 #include "timeseries/window_join.h"
@@ -4691,6 +4692,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
+  if (plan->unnest) return MakeUnnestPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (plan->host_groups) return MakeHostGroupPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
@@ -4858,7 +4860,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
       Connect(previous, output->filter_op);
       previous = output->filter_op;
     }
-    const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
+    const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->unnest ? "Unnest" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
         !plan->order.empty() ? (plan->row_limit ? "TopK" : "Sort") : plan->row_limit ? "Limit" :
         plan->aggregate || plan->host_groups ? "GroupBy" : "Project";
     std::string detail;
@@ -5838,7 +5840,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   LimitBeforeSelect(plans, input->schema);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
-  // and limit and window operations can observe input order. A call keeps it.
+  // and limit and window operations can observe input order. A call keeps it. An
+  // unnest keeps it if its consumer asks for it.
   bool ordered = output->ordered_output;
   // A limit stops its input early, unless a step in between needs all rows first.
   bool stops = output->may_stop;

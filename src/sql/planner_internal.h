@@ -195,6 +195,14 @@ struct WindowBinding {
   bool untyped_null = false;
 };
 
+// A call of unnest in an expression. Until ApplyUnnestCalls() no relation has its column.
+struct UnnestCall {
+  ExprAst written;
+  std::string physical;  // the column with the elements
+  Expr list;             // under that name
+  Type element;
+};
+
 struct GroupEnv {
   // Maps normalized AST key of a GROUP BY expression to its physical column & type.
   struct GroupKeyEntry {
@@ -307,6 +315,8 @@ struct PlannerState {
   bool allow_temp_in_view = true;
   // The table that an UPDATE, DELETE or MERGE changes, at the version it read (ReadTarget in rewrite.h).
   std::optional<Query> rewrite_source;
+  // Where a call of unnest goes while an expression is bound that can have one; see UnnestScope.
+  std::vector<UnnestCall>* unnest_calls = nullptr;
   // INSERT ... VALUES: this VALUES list binds each value with its column's type, as CAST
   // would, so an untyped NULL or a string converts directly.
   const ValuesAst* insert_values = nullptr;
@@ -451,6 +461,10 @@ ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos)
 bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
+// Whether an expression calls unnest, outside of its subqueries. A SELECT with such an item does not
+// have one row for each row or group that it reads.
+bool ContainsUnnest(const ExprAst& ast);
+bool ContainsUnnest(const SelectAst& sel, const std::vector<OrderAst>& order_by);
 // Whether a call by this lowercase name without OVER is an aggregate.
 bool IsAggregateName(std::string_view fn);
 // The frame of a window, or the default one. `order_type` is the type of its first order key.
@@ -750,6 +764,37 @@ using WhereConjuncts = std::function<std::vector<ExprAst>(const std::vector<Colu
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
 // Plans FROM and its WHERE.
 Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where);
+
+// Fails if a function in FROM is written with a schema that is not the session's own.
+void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref);
+// While it lives, the expressions that are bound can call unnest, and the calls go to `calls`. With null
+// they cannot. (These are in unnest_calls.cc.)
+class UnnestScope {
+ public:
+  UnnestScope(PlannerState& st, std::vector<UnnestCall>* calls)
+      : st_(st), before_(std::exchange(st.unnest_calls, calls)) {}
+  ~UnnestScope() { st_.unnest_calls = before_; }
+  UnnestScope(const UnnestScope&) = delete;
+  UnnestScope& operator=(const UnnestScope&) = delete;
+
+ private:
+  PlannerState& st_;
+  std::vector<UnnestCall>* before_;
+};
+BoundVal BindUnnestCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                        std::vector<WindowBinding>* windows);
+// Gives `rel` a row for each element of the lists, side by side, and the columns of the calls.
+void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls);
+// Whether this is unnest(...) in FROM.
+bool IsUnnest(const TableRefAst& ref);
+// The rows of `left` with the columns of unnest(...) beside them. `keep_empty` is for a LEFT JOIN.
+Relation PlanUnnest(PlannerState& st, const TableRefAst& ref, Relation left, bool keep_empty);
+// Plans a join whose right side is, or starts with, `unnest`. Conditions for the result go to `above`.
+Relation PlanUnnestJoin(PlannerState& st, const TableRefAst& join, const TableRefAst& unnest, Relation left,
+                        std::vector<ExprAst>& above);
+// A table that is planned already, and `ref` with its first table replaced by another one.
+std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
+std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table);
 
 // range and generate_series, or nullopt for another table function (series.cc).
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
