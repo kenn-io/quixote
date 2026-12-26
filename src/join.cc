@@ -3,6 +3,7 @@
 #include "partitioned_keys.h"
 #include "nested.h"
 #include "nested_copy.h"
+#include "pair_filter.h"
 #include "join_lookup.h"
 #include "range_publisher.h"
 #include "runtime_filter.h"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <numeric>
+#include <utility>
 
 namespace quixote::detail {
 namespace {
@@ -152,6 +154,9 @@ std::size_t KeyIndex(const Schema& schema, const std::string& name) {
 constexpr uint32_t kLookup = 1024;
 constexpr uint32_t kPairs = 4096;
 constexpr uint64_t kRangePairs = 1 << 20;
+// The same if such a join tests runs of rows, and the pairs that one step of it tests. A run also takes time to begin.
+constexpr uint32_t kRunRows = 1 << 14;
+constexpr uint32_t kStepPairs = 1 << 16;
 constexpr size_t kPrefetchRows = 1u << 20;
 constexpr uint32_t missing = UINT32_MAX;
 template <class F>
@@ -1766,6 +1771,9 @@ class BuildStore {
   }
 
   size_t row_count() const { return rows_.size(); }
+  size_t batch_count() const { return rows_.batches(); }
+  Row RowOf(uint32_t id) const { return rows_[id]; }
+  const Batch& BatchAt(uint32_t batch) const { return batches_[batch]; }
 
   // The bytes of these columns in all build rows.
   uint64_t AllBytes(std::span<const uint32_t> columns) const {
@@ -2494,7 +2502,7 @@ size_t FitPairs(const Copied& batch, const BuildStore& store, const Batch& left,
 
 struct ProbeContext {
   explicit ProbeContext(BudgetResource* r)
-      : lookup(r), candidates(r), result(r), selection(r), scratch(r) {}
+      : lookup(r), candidates(r), result(r), selection(r), scratch(r), places(r) {}
   Lookup lookup;
   std::pmr::vector<Pair> candidates, result;
   std::pmr::vector<uint32_t> selection;
@@ -2514,6 +2522,11 @@ struct ProbeContext {
   bool tail = false;
   size_t tail_begin = 0, tail_end = 0;
   uint64_t tail_bytes = 0;
+  // Of a join without keys: its filter for one row of the left side and for one build row, the most rows for its next block, and
+  // where the pairs of each of them go.
+  std::optional<PairFilter> for_left, for_build;
+  uint32_t step = kRunRows;
+  std::pmr::vector<uint32_t> places;
 };
 
 // One frame fits both gather and decode scratch. A partition that still exceeds
@@ -3447,6 +3460,7 @@ class JoinState {
         store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
         filter_non_throwing_(plan.filter && std::ranges::all_of(
             plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
+        tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
         publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()), copied_(resource_.get()),
         emitted_(plan, resource_.get()) {
     copied_.AddMatches(plan);
@@ -3921,7 +3935,7 @@ class JoinState {
         // Without keys, each probe row meets every build row. Bound the pairs in a
         // range, so that a few probe rows still spread over the contexts.
         if (plan_.filter && plan_.right_keys.empty())
-          quantum = std::clamp<uint64_t>(kRangePairs / std::max<size_t>(1, store_->row_count()), 1, kLookup);
+          quantum = std::clamp<uint64_t>(kRangePairs / std::max<size_t>(1, store_->row_count()), 1, InRuns() ? kRunRows : kLookup);
         if (membership) quantum = most_;
         local.count = std::min<uint64_t>(quantum, current_->num_rows() - position_);
         if (membership) {
@@ -3965,7 +3979,13 @@ class JoinState {
       ExpandUnfiltered(local, query);
       return InvokeResult::Ready;
     }
-    if (local.count && local.lane == 0 && local.next == missing) {
+    const bool start = local.lane == 0 && local.next == missing;
+    if (InRuns()) {
+      if (start) local.next = 0;
+      ExpandRuns(local, query);
+      return InvokeResult::Ready;
+    }
+    if (local.count && start) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
       local.next = local.lookup.groups[0];
     }
@@ -4206,13 +4226,120 @@ class JoinState {
     Emit(p, query);
   }
 
-  // Makes a batch of the first rows in `result`. The others wait for the next call.
-  void Emit(ProbeContext& p, const QueryState& query) {
+  // Makes a batch of the first rows in `result`, at most of so many. The others wait for the next call.
+  void Emit(ProbeContext& p, const QueryState& query, size_t most = SIZE_MAX) {
     if (p.result.empty()) return;
-    std::span<const Pair> pairs = p.result;
+    auto pairs = std::span<const Pair>(p.result).first(std::min(most, p.result.size()));
     p.pending = GatherFit(p, pairs, plan_.schema, true, query);
     MarkMatched(pairs);
     p.result.erase(p.result.begin(), p.result.begin() + pairs.size());
+  }
+
+  // Whether a finished build side has runs of rows that are worth it. A run costs about as much as copying three pairs.
+  bool InRuns() const {
+    const auto rows = store_->row_count();
+    return tests_runs_ && rows && (rows <= 64 || rows / 8 >= store_->batch_count());
+  }
+
+  // Does what Expand does for a join without keys, but copies no row before the filter has kept its pair. One row of a side at a
+  // time meets a run of rows of the other side. Goes on until there is a whole batch or many pairs were tested, because the
+  // threads meet after each call.
+  void ExpandRuns(ProbeContext& p, const QueryState& query) {
+    const auto build = static_cast<uint32_t>(store_->row_count());
+    for (uint64_t tested = 0; p.lane < p.count && p.result.size() < p.most && tested < kRangePairs;) {
+      const auto lanes = std::min(p.count - p.lane, kStepPairs / build);
+      if (p.next == 0 && lanes >= build) tested += uint64_t{TestBuildRows(p, build, std::min({lanes, p.step, p.most * 4}))} * build;
+      else tested += TestLeftRow(p, build);
+    }
+    Emit(p, query, p.most);
+  }
+
+  template <class Make>
+  static void AppendPairs(std::pmr::vector<Pair>& pairs, std::span<const uint32_t> rows, const Make& make) {
+    const auto count = pairs.size();
+    pairs.resize(count + rows.size());
+    std::ranges::transform(rows, pairs.data() + count, make);
+  }
+
+  // Tests a block of left rows against each build row, and returns how many. The pairs come in the order of the build rows,
+  // and go to `result` in that of the left rows.
+  uint32_t TestBuildRows(ProbeContext& p, uint32_t build, uint32_t lanes) {
+    if (!p.for_build) p.for_build.emplace(*plan_.filter, plan_.left.plan->schema.fields.size(), false);
+    const auto begin = p.begin + p.lane;
+    const auto input = Columns(*p.left);
+    const bool left_only = LeftOnly(plan_.type), right_only = RightOnly(plan_.type);
+    p.candidates.clear();
+    p.places.assign(lanes, 0);
+    auto* const places = p.places.data();
+    uint32_t open = lanes;
+    bool shrunk = false;
+    for (uint32_t id = 0; id < build && open; ++id) {
+      if (right_only && matched_build_.Test(id, std::memory_order_relaxed)) continue;
+      const auto [batch, row] = store_->RowOf(id);
+      p.for_build->SetRow(Columns(store_->BatchAt(batch)), row);
+      const auto selected = p.for_build->Select(p.scratch, input, begin, lanes, p.selection);
+      if (right_only) {
+        if (!selected.empty()) matched_build_.Set(id, std::memory_order_relaxed);
+        continue;
+      }
+      if (left_only) {
+        for (const auto lane : selected) open -= places[lane]++ == 0;
+        continue;
+      }
+      for (const auto lane : selected) ++places[lane];
+      AppendPairs(p.candidates, selected, [&](uint32_t lane) { return Pair{lane, id}; });
+      // If too many pairs fit, the later rows of the block wait for the next one. So these take little memory.
+      while (p.candidates.size() > size_t{p.most} * 2 && lanes > 1) {
+        lanes /= 2;
+        shrunk = true;
+        std::erase_if(p.candidates, [&](Pair pair) { return pair.left >= lanes; });
+      }
+    }
+    p.lane += lanes;
+    if (shrunk) p.step = lanes;
+    else if (lanes == p.step && p.candidates.size() <= p.most) p.step = std::min(lanes * 2, kRunRows);
+    if (right_only) return lanes;
+    if (left_only) {
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        if ((places[lane] != 0) == (plan_.type == JoinType::LeftSemi)) p.result.push_back({begin + lane, missing});
+      return lanes;
+    }
+    const bool keep_left = KeepUnmatchedLeft(plan_.type);
+    const auto kept = p.result.size();
+    p.result.resize(kept + p.candidates.size() + (keep_left ? std::count(places, places + lanes, 0u) : 0));
+    auto* const result = p.result.data() + kept;
+    uint32_t place = 0;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const auto matches = std::exchange(places[lane], place);
+      if (!matches && keep_left) result[place++] = {begin + lane, missing};
+      place += matches;
+    }
+    for (const auto pair : p.candidates) result[places[pair.left]++] = {begin + pair.left, pair.right};
+    return lanes;
+  }
+
+  // Tests the next run of build rows against one left row, and returns how many.
+  uint32_t TestLeftRow(ProbeContext& p, uint32_t build) {
+    if (!p.for_left) p.for_left.emplace(*plan_.filter, plan_.left.plan->schema.fields.size(), true);
+    const auto left = p.begin + p.lane;
+    const auto [batch, row] = store_->RowOf(p.next);
+    const auto& rows = store_->BatchAt(batch);
+    const auto count = std::min({static_cast<uint32_t>(rows.num_rows()) - row, p.most, kPairs});
+    p.for_left->SetRow(Columns(*p.left), left);
+    const auto selected = p.for_left->Select(p.scratch, Columns(rows), row, count, p.selection);
+    p.matched |= !selected.empty();
+    const bool left_only = LeftOnly(plan_.type);
+    if (RightOnly(plan_.type)) for (const auto i : selected) matched_build_.Set(p.next + i, std::memory_order_relaxed);
+    else if (!left_only) AppendPairs(p.result, selected, [&, next = p.next](uint32_t i) { return Pair{left, next + i}; });
+    p.next += count;
+    // A match settles a row of a semi or anti join.
+    if (p.next < build && !(left_only && p.matched)) return count;
+    if (p.matched ? plan_.type == JoinType::LeftSemi : KeepUnmatchedLeft(plan_.type) || plan_.type == JoinType::LeftAnti)
+      p.result.push_back({left, missing});
+    p.matched = false;
+    p.next = 0;
+    ++p.lane;
+    return count;
   }
 
   void Expand(ProbeContext& p, const QueryState& query) {
@@ -4299,6 +4426,7 @@ class JoinState {
   bool ended_ = false;
   std::atomic<bool> broken_{false};  // After an error, see StateLock.
   bool filter_non_throwing_ = false;
+  bool tests_runs_ = false;  // whether the filter allows ExpandRuns in place of Expand
   enum class BuildPhase : uint8_t {
     Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
   };

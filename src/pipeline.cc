@@ -952,6 +952,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       work.text_bytes = 0;
       work.tested_rows = 0;
       work.cut = false;
+      work.unseen_rows = max_rows;
       const auto each_row = taken.row_factor * texts_->row_bytes;
       while (max_rows > 1 && (!work.Fits(max_rows, 0) || each_row * static_cast<double>(max_rows) > share)) {
         max_rows = (max_rows + 1) / 2;
@@ -985,7 +986,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ScanWork scan_work;
     scan_work.filter_profile = output_->filter_op;
     scan_work.scan_profile = output_->scan_op;
-    scan_work.count_hidden = output_->scan_op || distinct_;
+    // Not `distinct_`: another context can let go of that at the end, and this one does not hold the lock yet.
+    scan_work.count_hidden = output_->scan_op || has_distinct_;
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);

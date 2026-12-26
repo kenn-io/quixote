@@ -35,6 +35,8 @@ struct ScanWork {
   double entry_room = std::numeric_limits<double>::infinity();
   uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
   bool cut = false;          // Whether there were more rows than fit.
+  // Rows that leave unseen take no room. A call can pass so many of them, if that is more than it may take.
+  uint64_t unseen_rows = 0;
   // Whether so many rows fit, with more texts of `bytes` together.
   bool Fits(uint64_t rows, double bytes) const { return (row_bytes + text_bytes) * static_cast<double>(rows) + bytes <= room; }
 };
