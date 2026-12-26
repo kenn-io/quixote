@@ -122,7 +122,6 @@ struct TargetRows {
 };
 TargetRows ReadTarget(PlannerState& st, const std::string& name, bool places);
 ExprAst PhysicalColumn(const std::string& physical, Position pos);
-std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
 // One change for each of `rows`: at `place`, or a new row without one. `values` are those of the changed columns.
 Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, bool removes, std::vector<ExprAst> values,
                     const PreparedChanges& prepared, Position pos);
