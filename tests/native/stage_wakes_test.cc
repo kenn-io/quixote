@@ -84,7 +84,6 @@ void NothingStandsStill(size_t contexts) {
   }
 }
 
-<<<<<<< HEAD
 // If only one certain context could do a step, all others would wait until its thread has got up, in every small join and
 // grouping. So these end without any work of the first context.
 void TheOthersDoNotWaitForTheFirst() {
@@ -113,8 +112,6 @@ void TheOthersDoNotWaitForTheFirst() {
   }
 }
 
-||||||| 314bb869c
-=======
 Table Counts(const std::vector<Cells>& counts) {
   const Schema schema{{{"c", Type::Int64, false, {}}}, {}};
   std::vector<Batch> batches;
@@ -189,7 +186,6 @@ void LongTextsAfterAQuietStretch() {
       }
 }
 
->>>>>>> origin/main
 // A thread can take a batch that nobody else has heard of, since it has made it itself. If the batch is too large for one
 // step, the others get a part. With little memory and a place to spill, a step takes less than 100 rows.
 void OthersTakeTheRestOfABatch() {
@@ -328,14 +324,8 @@ int main() {
       {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
-<<<<<<< HEAD
-      {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}};
-||||||| 314bb869c
-      {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}};
-=======
-      {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
+      {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
       {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
->>>>>>> origin/main
   int failed = 0;
   for (const auto& [name, test] : tests) {
     try { test(); }
