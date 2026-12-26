@@ -171,6 +171,12 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
   Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
   no element, `l[i]` is NULL and a slice is empty.
+- `x IN l` is true if the list has the value, as `list_contains(l, x)` and `array_has(l, x)`
+  are, and `list_position(l, x)` says where: from 1, or NULL if it is not there.
+- `x = ANY(l)` and `x < ALL(l)` compare with the elements as with the rows of a subquery, so
+  the result is NULL if a NULL among them could change it. Without elements `ANY` is false and
+  `ALL` is true.
+- `len(l)` and `cardinality(l)` count the elements.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
