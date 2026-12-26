@@ -2202,11 +2202,12 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // The arrays have a place for each key of their range, and whole words without a group are passed over. A frame of only a
   // few groups costs far more than their places. So it goes on after the first `max_rows` places, but then it takes no more
-  // than an eighth of the free memory.
+  // than an eighth of the memory that is free beside the cache of the reader.
   const bool dense = !distinct_bits_.empty();
   const auto pass_over = [&](size_t row) { return dense && row % 64 == 0 && !distinct_bits_[row / 64]; };
   const size_t places = dense ? std::max(max_rows, 64 * kDenseStepWords) : max_rows;
-  const size_t room = std::min<uint64_t>(byte_target, budget->state()->Available() / 8);
+  const uint64_t cache = dense_counts_.size() > 1 ? kBlockKeys * sizeof(uint16_t) : 0, free = budget->state()->Available();
+  const size_t room = std::min<uint64_t>(byte_target, free > cache ? (free - cache) / 8 : 0);
 #else
   const auto pass_over = [](size_t) { return false; };
   const size_t places = max_rows, room = byte_target;

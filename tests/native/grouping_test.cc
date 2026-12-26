@@ -1367,6 +1367,35 @@ void DensePartialsFollowTheKeys() {
   CHECK(few >= 33 && few < 200);
 }
 
+// With many contexts the arrays list the repeats of a block, and to read them takes a cache of 128 KiB. If hardly more is
+// left, a frame must stay small beside it.
+void DensePartialsBesideTheCache() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  BudgetResource resource(budget);
+  std::vector<Cell> keys;
+  Rows expected;
+  for (int64_t i = 0; i < 12'000; ++i) keys.push_back(i % 6000 * 500);
+  for (int64_t k = 0; k < 6000; ++k) expected.push_back({k * 500, 2});
+  const auto batch = FixtureBatch(schema, {keys});
+  auto column = Columns(batch)[0];
+  column.validity = {};
+  GroupState groups(&resource, plan, &resource);
+  CHECK(groups.AccumulateDense({&column, 1}, 0, batch.num_rows(), {}, 16 << 20, 64));
+  auto replay_budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  BudgetResource replay_resource(replay_budget);
+  for (const size_t left : {134, 138, 142, 146, 150, 160, 200, 400}) {
+    const auto held = MutableBuffer::Allocate(budget, budget->state()->Available() - (left << 10));
+    GroupState replay(&replay_resource, plan, &replay_resource);
+    for (size_t position = 0; position < groups.SpillExtent();)
+      replay.MergePartials(groups.EncodePartials(budget, GroupState::SpillSchema(plan), position, 16384, 1 << 20));
+    const auto rows = ReduceGroups(replay_budget, &replay_resource, plan, replay, 0, replay.size());
+    CHECK(SortedRows(Table::FromBatches(rows.schema(), {rows})) == expected);
+  }
+}
+
 void GrowthStreamingAndBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   std::vector<Batch> input;
@@ -5042,6 +5071,7 @@ int main(int argc, char** argv) {
     DenseDistinctAcrossWideBatches();
     DenseBatchesFollowTheKeys();
     DensePartialsFollowTheKeys();
+    DensePartialsBesideTheCache();
     LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
