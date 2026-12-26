@@ -94,8 +94,8 @@ SELECT * FROM generate_series(10, 1, -4) AS n;  -- 10, 6, 2
 ```
 
 The column is a `BIGINT` with the name of the function, or of the alias if you give
-one. The arguments must be constants, parameters or expressions of them, such as
-`current_date - 7`, not columns of another table.
+one. The arguments are constants, parameters or expressions of them, such as
+`current_date - 7`.
 
 With dates or timestamps, the step is an interval and the column is a `TIMESTAMP`:
 
@@ -116,7 +116,12 @@ SELECT id, unnest(generate_series(first_day, last_day, INTERVAL 1 DAY)) AS day F
 ```
 
 If an argument is NULL, so is the list. A step of zero gives an empty list, as in DuckDB, while it
-is an error in `FROM`. All lists of a batch of rows are in memory at the same time, also below `unnest`.
+is an error in `FROM`.
+
+In `FROM` the arguments can also be columns of the tables to the left:
+`FROM trips t, generate_series(t.first_day, t.last_day, INTERVAL 1 DAY) AS d(day)`. This and
+`unnest(range(...))` count without a list, so that a long series needs no memory. Only with steps of months
+is there a list for each row.
 
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
@@ -193,6 +198,10 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
   `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
   `list_concat(l || NULL)` is NULL and not an empty list.
+- `MAP {'a': 1, k: 2}` is a map. Unlike the names in a struct, its keys are expressions, so `k` is a column
+  here. `MAP(keys, values)` makes one of two lists. A key that is NULL or there twice is an error, also
+  `1` beside `1.0`. The entries keep their order, and two maps are equal only if it is the same.
+- `m[k]` is the value of a key, or NULL. `map_keys(m)`, `map_values(m)` and `cardinality(m)` read the whole map.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -627,10 +636,8 @@ specification under `QUALIFY`.
   not supported inside correlated subqueries.
 
 Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
-`GROUPING(...)` on the left of `IN (SELECT ...)`, where `= ANY (SELECT ...)` works;
-`GROUPING(...)` of the outer query's groups inside a subquery; and subqueries in
-grouping-set keys.
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
+subqueries in grouping-set keys.
 
 ### Subqueries
 

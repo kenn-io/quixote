@@ -53,6 +53,9 @@ CONDITIONS = [
     # In the FILTER of an aggregate of the subquery.
     "(SELECT count(*) FILTER (WHERE u.v < sum(t.v)) FROM u) > 3",
     "(SELECT max(u.g) FILTER (WHERE u.v < max(t.v)) FROM u WHERE u.g >= count(t.v)) > 1",
+    # Without parentheses, the time looks like a column.
+    "(SELECT count(*) FILTER (WHERE DATE '2020-01-01' + t.v::INTEGER < current_date)) > 1",
+    "EXISTS (SELECT 1 FROM u WHERE u.g = max(CASE WHEN t.v < 8 AND CURRENT_TIMESTAMP > TIMESTAMP '2020-01-01' THEN 1 ELSE 5 END))",
     # A derived table has a column with a name that the outer query has too.
     "EXISTS (SELECT 1 FROM (SELECT sum(t.v) AS v, u.g FROM u) q WHERE v > 9 AND q.g = count(t.id))",
     "(SELECT max(v) FROM (SELECT sum(t.v) + u.g AS v FROM u UNION ALL SELECT 7) q) > 8",

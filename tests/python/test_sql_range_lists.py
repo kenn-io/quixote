@@ -107,6 +107,13 @@ def test_errors(engines, arguments, error, message):
         engines[0].sql(f"SELECT range({arguments}) FROM t").collect()
 
 
+def test_a_name_with_many_underscores(engines):
+    # The planner gives range another name in FROM, with two of them in front.
+    for count in (1, 3, 4, 400_000):
+        with pytest.raises(NotImplementedError, match="unknown SQL function"):
+            engines[0].sql(f"SELECT {'_' * count}range(3)").collect()
+
+
 def test_a_value_that_fails(engines):
     assert rows(engines[0], "SELECT range(TRY_CAST('x' AS BIGINT)) AS r") == [(None,)]
     with pytest.raises(ValueError, match="a string cannot be converted to int64"):

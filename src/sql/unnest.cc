@@ -406,7 +406,7 @@ std::shared_ptr<TableRefAst> CrossJoin(detail::TreePtr<TableRefAst> left, detail
 // unnest(list) in FROM as a derived table, (SELECT names FROM (SELECT list AS l) s, unnest(s.l) AS u). As one, it can read
 // the outer query. The list cannot read the tables to its left there.
 std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
-  const std::string name = unnest.alias.empty() ? "unnest" : unnest.alias;
+  const std::string function = UnnestName(unnest), name = unnest.alias.empty() ? function : unnest.alias;
   const std::string list = detail::FoldAscii(name) == "__list" ? "__list_" : "__list";
   const auto column = [&](const std::string& qualifier, const std::string& text) {
     ExprAst out;
@@ -435,7 +435,7 @@ std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
   if (names.empty()) names.push_back(name);
   if (unnest.with_ordinality && names.size() < 2) names.push_back("ordinality");
   // The name of the function is a second name for the elements then, see PlanUnnest.
-  if (unnest.column_aliases.empty() && detail::FoldAscii(name) != "unnest") names.push_back("unnest");
+  if (unnest.column_aliases.empty() && detail::FoldAscii(name) != function) names.push_back(function);
   for (const auto& n : names) all.items.push_back({column(name, n), n, {}, {}});
   all.from = CrossJoin(derived(std::move(one), list), std::move(taken));
   return derived(std::move(all), name);
@@ -716,8 +716,8 @@ KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAs
     const auto hidden = before ? PlanFromClause(st, before.get()).columns : std::vector<ColumnRef>();
     if (!ListReadsOuter(*ref, hidden, outer.columns)) return {ref, {}};
     auto table = PlanKeyedTable(st, *UnnestAsTable(*ref), outer, domains, true);
-    if (ref->column_aliases.empty() && !ref->alias.empty() && detail::FoldAscii(ref->alias) != "unnest")
-      for (auto& c : table.rel.columns) c.second_name = c.second_name || c.folded_name == "unnest";
+    if (const auto function = UnnestName(*ref); ref->column_aliases.empty() && !ref->alias.empty() && detail::FoldAscii(ref->alias) != function)
+      for (auto& c : table.rel.columns) c.second_name = c.second_name || c.folded_name == function;
     return {PlannedTable(std::move(table.rel), ref->pos), {{std::move(table.domain), std::move(table.keys)}}};
   }
   if (ref->kind != TableRefKind::Join) {
@@ -969,9 +969,9 @@ bool AddNames(PlannerState& st, const TableRefAst& ref, std::vector<ColumnRef>& 
   std::vector<ColumnRef> columns;
   if (IsUnnest(ref)) {
     std::vector<std::string> names = ref.column_aliases;
-    names.insert(names.end(), {"unnest", "ordinality"});
+    names.insert(names.end(), {UnnestName(ref), "ordinality"});
     if (!ref.alias.empty()) names.push_back(ref.alias);
-    for (const auto& name : names) columns.push_back(NamedColumnOf(ref.alias.empty() ? "unnest" : ref.alias, name));
+    for (const auto& name : names) columns.push_back(NamedColumnOf(ref.alias.empty() ? UnnestName(ref) : ref.alias, name));
   } else if (ref.kind != TableRefKind::Subquery || ref.planned) {
     columns = PlanFromClause(st, &ref).columns;
   } else {
@@ -1007,14 +1007,20 @@ bool AddNames(PlannerState& st, const QueryAst& query, std::vector<ColumnRef>& o
 // The walk behind ReplaceOuterParts.
 class OuterParts {
  public:
-  OuterParts(PlannerState& st, const std::vector<ColumnRef>& outer, const ReplaceOuter& replace) : st_(st), outer_(outer), replace_(replace) {}
+  OuterParts(PlannerState& st, const std::vector<ColumnRef>& outer, const ReplaceOuter& replace, const NoteUnclear& unclear)
+      : st_(st), outer_(outer), replace_(replace), unclear_(unclear) {}
 
   std::shared_ptr<QueryAst> Query(const std::shared_ptr<QueryAst>& query) {
     detail::CheckStack(query->nesting);
     OuterScope scope(st_, outer_, *query, true);
     const CteScope ctes = scope.PlanCtes(*query);
-    Select select{query, scope, {}, {}};
-    auto out = MapQuery(*query, outer_, [&](const auto& part) { return Query(part); }, [&](ExprAst& e) { return Visit(e, select); });
+    Select select{.query = query, .scope = scope};
+    auto out = MapQuery(*query, outer_, [&](const auto& part) { return Query(part); }, [&](ExprAst& e) {
+      // An item can use the aliases of those before it, and the other clauses, which come later, all of them.
+      const bool changed = Visit(e, select);
+      ++select.aliases;
+      return changed;
+    });
     return out;
   }
 
@@ -1023,8 +1029,9 @@ class OuterParts {
   struct Select {
     const std::shared_ptr<QueryAst>& query;
     OuterScope& scope;
-    std::optional<const std::vector<ColumnRef>*> columns;
-    std::vector<ColumnRef> names;  // for a FROM that cannot be planned alone
+    std::optional<const std::vector<ColumnRef>*> columns = {};
+    std::vector<ColumnRef> names = {};  // for a FROM that cannot be planned alone
+    size_t aliases = 0;  // how many items have a name that the current expression can use
   };
 
   bool Visit(ExprAst& ast, Select& select) {
@@ -1064,21 +1071,25 @@ class OuterParts {
     if ((ast.kind == ExprKind::Column && around_.empty() && !NamesField(outer_, ast)) || ContainsSubquery(ast) || ContainsWindow(ast)) return false;
     bool some = false, all = true;
     ForEachColumn(ast, [&](const ExprAst& c) {
-      some = true;
-      all = all && c.physical.empty() && ScopeHas(outer_, c);
+      if (c.physical.empty() && ScopeHas(outer_, c)) some = true;
+      else all = all && IsCurrentDateOrTimestamp(c);  // the time, unless a query further in has such a column
     });
     if (!some || !all) return false;
-    if (!Columns(select)) return false;
+    if (!Columns(select)) {
+      if (unclear_) unclear_(ast);
+      return false;
+    }
     ForEachColumn(ast, [&](const ExprAst& c) {
-      const auto has = [&](const Select* s) {
-        return ScopeHas(**s->columns, c) || (c.qualifier.empty() && NamesItem(std::get<SelectAst>(s->query->body), c.text));
-      };
+      const auto has = [&](const Select* s) { return ScopeHas(**s->columns, c) || (c.qualifier.empty() && NamesItem(*s, c.text)); };
       all = all && !has(&select) && std::ranges::none_of(around_, has);
     });
     return all;
   }
-  static bool NamesItem(const SelectAst& sel, const std::string& name) {
-    return std::ranges::any_of(sel.items, [&](const auto& it) { return !it.alias.empty() && detail::FoldAscii(it.alias) == detail::FoldAscii(name); });
+  static bool NamesItem(const Select& select, const std::string& name) {
+    const std::span items(std::get<SelectAst>(select.query->body).items);
+    return std::ranges::any_of(items.first(std::min(select.aliases, items.size())), [&](const auto& it) {
+      return !it.alias.empty() && detail::FoldAscii(it.alias) == detail::FoldAscii(name);
+    });
   }
 
   const std::vector<ColumnRef>* Columns(Select& select) {
@@ -1103,14 +1114,15 @@ class OuterParts {
   PlannerState& st_;
   const std::vector<ColumnRef>& outer_;
   const ReplaceOuter& replace_;
+  const NoteUnclear& unclear_;
   std::vector<const Select*> around_;  // the SELECTs around the one that is walked, up to the subquery itself
 };
 
 }  // namespace
 
 std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
-                                            const ReplaceOuter& replace) {
-  return OuterParts(st, outer, replace).Query(sub);
+                                            const ReplaceOuter& replace, const NoteUnclear& unclear) {
+  return OuterParts(st, outer, replace, unclear).Query(sub);
 }
 
 bool MapColumnsFurtherIn(ExprAst& ast, const ReplaceColumn& f) {

@@ -132,6 +132,52 @@ void ElementsOfAnyType() {
   }
 }
 
+// The elements of a series are counted, also from the middle of one on, beside a list and with nulls behind the shorter one.
+void ElementsOfASeries() {
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto table = Lists(session, 90, 13);
+  const auto id = Col("id");
+  // From id down to -id, or nothing where id is a multiple of 5.
+  const auto start = IfElse(id.Modulo(Lit(int64_t{5})).Equal(Lit(int64_t{0})), LitNull(Type::Int64), id);
+  const auto series = ExprAccess::Series(start, id.Negate(), Lit(int64_t{-3}), 0, true);
+  std::vector<Cell> ids, counted, listed, places;
+  for (int64_t i = 0; i < 90; ++i) {
+    if (i % 3 != 1) continue;
+    const int64_t size = i % 5 ? 2 * i / 3 + 1 : 0;
+    const auto list = ListOf(i, 0, 4).value_or(std::vector<Cell>{});
+    const auto height = std::max<int64_t>(size, std::ssize(list));
+    for (int64_t k = 0; k < std::max<int64_t>(height, 1); ++k) {
+      ids.push_back(i);
+      counted.push_back(k < size ? Cell{i - 3 * k} : Cell{});
+      listed.push_back(k < std::ssize(list) ? list[k] : Cell{});
+      places.push_back(height ? Cell{k + 1} : Cell{});
+    }
+  }
+  for (const uint32_t batch_rows : {1U, 7U, 64U, 32768U}) {
+    const auto before = std::exchange(detail::unnest_rows, batch_rows);
+    const auto lists = session.FromSource(std::make_shared<BatchesSource>(table)).Filter(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1})))
+                           .Select({id, series.Alias("s"), Col("a")});
+    const auto rows = Unnest(lists, {"s", "a"}, true, "place").Collect({.max_contexts = 2});
+    detail::unnest_rows = before;
+    CHECK(Values(rows, 0) == ids && Values(rows, 1) == counted && Values(rows, 2) == listed && Values(rows, 3) == places);
+  }
+  // Nothing is made of a series that is far too long for a list, and a limit ends it.
+  const auto up_to = [&](Expr stop) { return ExprAccess::Series(id, std::move(stop), Lit(int64_t{1}), 0, false); };
+  for (const size_t contexts : {1, 8}) {
+    const ExecutionOptions options{.max_contexts = contexts};
+    const auto first = [&](const Query& lists, std::vector<std::string> columns) { return Unnest(lists, std::move(columns)).Limit(3).Collect(options); };
+    const auto rows = session.FromTable(table);
+    CHECK(Values(first(rows.Select({up_to(id.Add(Lit(int64_t{1} << 40))).Alias("s")}), {"s"}), 0) == (std::vector<Cell>{0, 1, 2}));
+    // The lengths of three series together do not fit 64 bits.
+    const auto one = rows.Filter(id.Equal(Lit(int64_t{0}))).Select({up_to(Lit(INT64_MAX)).Alias("s"), up_to(Lit(INT64_MAX)).Alias("t"), up_to(Lit(INT64_MAX)).Alias("u")});
+    CHECK(Values(first(one, {"s", "t", "u"}), 2) == (std::vector<Cell>{0, 1, 2}));
+    bool refused = false;
+    try { (void)first(rows.Select({up_to(Lit(INT64_MAX)).Alias("s")}), {"s"}); } catch (const EngineError& e) { refused = e.code() == ErrorCode::Invalid; }
+    CHECK(refused);  // The rows of one batch together have more elements than can be counted.
+  }
+}
+
 // Gives the same batch for ever, or until it is told to stop, and then fails if `error` says so.
 class EndlessSource final : public BatchSource {
  public:
@@ -350,6 +396,7 @@ void Refusals() {
 int main() {
   RowsKeepTheirOrder();
   ElementsOfAnyType();
+  ElementsOfASeries();
   ItStopsEarly();
   MemoryIsCharged();
   WideValuesEndABatch();

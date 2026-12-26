@@ -5,6 +5,7 @@
 #include "list_join.h"
 #include "list_search.h"
 #include "list_series.h"
+#include "map_pack.h"
 #include "nested.h"
 #include "runtime.h"
 
@@ -251,6 +252,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     }
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
+      if (failed->op == Op::MapPack) throw EngineError(ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
       const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace;
       throw EngineError(too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
@@ -546,6 +548,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.op == Op::Series) return MakeSeriesLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.type.is_nested() && (expr.op == Op::IfElse || expr.op == Op::Coalesce) && MakesSeries(expr))
     return ChooseSeriesLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::MapPack) return MakeMaps(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
