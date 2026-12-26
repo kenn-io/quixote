@@ -378,60 +378,62 @@ void CompletedQueryDoesNotWaitForForeignSubmit() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Stops a caller while it submits a task. And when a worker submits one, it calls `cancel` first, and keeps the task that
+// this starts on the same thread.
+struct InterruptedSubmission final : Executor {
+  explicit InterruptedSubmission(std::size_t count) : pool(MakeTestExecutor(count)) {}
+  bool Submit(std::function<void()> body) override {
+    if (!IsWorker() && external.exchange(false)) {
+      submitting.count_down();
+      submitted.wait();
+    } else if (std::exchange(cancels, false)) {
+      held = std::move(body);
+      return true;
+    } else if (IsWorker() && worker.exchange(false)) {
+      cancels = true;
+      cancel();
+      cancels = false;
+    }
+    return pool->Submit(std::move(body));
+  }
+  std::size_t capacity() const noexcept override { return pool->capacity(); }
+  std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool->metadata_bytes(); }
+  bool CanContinueInPlace(std::size_t) const noexcept override { return true; }
+  bool IsWorker() const noexcept override { return pool->IsWorker(); }
+  void Drain() override { pool->Drain(); }
+  void Close() override { pool->Close(); }
+  static inline thread_local bool cancels = false;
+  std::unique_ptr<Executor> pool;
+  std::latch submitting{1}, submitted{1};
+  std::atomic<bool> external = false, worker = false;
+  std::function<void()> cancel, held;
+};
+
 // A worker ends a step, claims the next context, and starts a task for another one. Right then a query is cancelled, so the
 // worker runs its hook first. It has to give back what it has claimed: the hook waits for a release function, which waits
 // for its context, and that one gets free only if no worker is active.
 void AHookComesBeforeAClaimedContext() {
-  struct Interrupted final : Executor {
-    explicit Interrupted(std::size_t count) : pool(MakeTestExecutor(count)) {}
-    bool Submit(std::function<void()> body) override {
-      if (!IsWorker() && external.exchange(false)) {
-        submitting.count_down();
-        submitted.wait();
-      } else if (holds.exchange(false)) {
-        held = std::move(body);  // The cleanup, for another worker. This one is to take it.
-        return true;
-      } else if (IsWorker() && worker.exchange(false)) {
-        holds = true;
-        cancel();
-      }
-      return pool->Submit(std::move(body));
-    }
-    std::size_t capacity() const noexcept override { return pool->capacity(); }
-    std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool->metadata_bytes(); }
-    bool CanContinueInPlace(std::size_t) const noexcept override { return true; }
-    bool IsWorker() const noexcept override { return pool->IsWorker(); }
-    void Drain() override { pool->Drain(); }
-    void Close() override { pool->Close(); }
-    std::unique_ptr<Executor> pool;
-    std::latch submitting{1}, submitted{1};
-    std::atomic<bool> external = false, worker = false, holds = false;
-    std::function<void()> cancel, held;
-  };
-  static Interrupted* executor;
+  static InterruptedSubmission* executor;
   // One worker releases, one runs the hook, and the task of the caller takes the place of a third.
   auto runtime = RuntimeAccess::Make({5, 1, 1 << 20}, [](std::size_t count) -> std::unique_ptr<Executor> {
-    auto made = std::make_unique<Interrupted>(count);
+    auto made = std::make_unique<InterruptedSubmission>(count);
     executor = made.get();
     return made;
   });
   Session session(runtime, 4096);
-  std::latch hooking{1}, called_again{1}, busy{1}, parked{2}, releasing{1}, go_on{1};
+  std::latch hooking{1}, called_again{1}, busy{1}, releasing{1}, go_on{1};
   const auto cancelled = RuntimeAccess::Start(session, [](QueryState&, std::size_t) { return InvokeResult::Waiting; }, {},
                                               [&] { hooking.count_down(); called_again.wait(); });
-  std::array<std::atomic<bool>, 3> seen{};
-  const auto work = RuntimeAccess::Start(session, [&](QueryState&, std::size_t index) {
-    if (seen[index].exchange(true)) return InvokeResult::Finished;
-    if (index) {
-      parked.count_down();
-      return InvokeResult::Waiting;
+  executor->Drain();  // Or the worker that ends this step could run the hook.
+  // The other two contexts sleep from the start.
+  const auto work = RuntimeAccess::Start(RuntimeAccess::Bind(session), [&](QueryState&, std::size_t index) {
+    if (!index) {
+      busy.count_down();
+      go_on.wait();
     }
-    busy.count_down();
-    go_on.wait();
     return InvokeResult::Finished;
-  }, {}, {}, 3);
+  }, {}, {}, 3, {}, true);
   busy.wait();
-  parked.wait();
   const auto release = RuntimeAccess::Start(session, [&, started = false](QueryState&, std::size_t) mutable {
     if (std::exchange(started, true)) {
       called_again.count_down();
