@@ -143,6 +143,13 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {4, false, 2};
     return Type::Float32;
   }
+  // Without an annotation or with that of a UUID. Everything else with a fixed length, like an INTERVAL, is not known here.
+  if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY && !field.__isset.converted_type &&
+      (field.__isset.logicalType ? set.UUID && field.type_length == int32_t{kUuidBytes} : field.type_length > 0)) {
+    const bool uuid = field.__isset.logicalType;
+    encoding = {.bytes = 0, .big_endian = false, .fixed = static_cast<uint32_t>(field.type_length), .uuid = uuid};
+    return uuid ? Type(Type::Utf8) : Type::Binary();
+  }
   // A column of a program that has a type for NULL alone. An untyped NULL is an INTEGER in SQL too.
   if (field.type == format::Type::INT32 && field.__isset.logicalType && set.UNKNOWN && !field.__isset.converted_type) {
     encoding = {4, false};
@@ -568,6 +575,19 @@ float FromHalf(Half half) {
 }
 }  // namespace
 
+void WriteUuid(const std::byte* from, std::byte* to) {
+  static constexpr auto digits = [] {
+    std::array<std::array<char, 2>, 256> pairs{};
+    for (size_t i = 0; i < pairs.size(); ++i) pairs[i] = {"0123456789abcdef"[i / 16], "0123456789abcdef"[i % 16]};
+    return pairs;
+  }();
+  for (size_t i = 0; i < kUuidBytes; ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) *to++ = std::byte{'-'};
+    std::memcpy(to, digits[std::to_integer<uint8_t>(from[i])].data(), 2);
+    to += 2;
+  }
+}
+
 bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to) {
   if (to_type.id() == TypeId::Timestamp) return ConvertInt96(to_type.unit(), from, to);
   const auto widen = [&]<class Narrow, class Wide>(Narrow, Wide) {
@@ -731,22 +751,28 @@ bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndex
 
 namespace {
 struct FilterIndex {
-  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), wide(resource), stats(resource) {}
+  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), converted(resource), stats(resource) {}
   WireBytes bytes; // owns the strings referenced by stats
-  std::pmr::vector<int64_t> wide; // or these numbers, if the file has narrower ones
+  std::pmr::vector<char> converted; // or these values, if those of the column are not as in the file
   std::pmr::vector<PageStats> stats;
   size_t page = 0;
   PageStats segment; // Bounds and null counts for the current row interval.
 };
 
-// The bytes of a number of a wide type, which stands at the beginning of `number`.
-std::string_view WideBytes(Type type, const int64_t& number) {
-  return {reinterpret_cast<const char*>(&number), type == Type::Float32 ? sizeof(float) : sizeof(number)};
+// How many bytes a bound has in the file and in the column. Zeros if it is the same in both.
+struct BoundSizes { size_t stored, converted; };
+BoundSizes SizesOfBound(Type type, const ValueEncoding& encoding) {
+  if (encoding.uuid) return {kUuidBytes, encoding.fixed_length()};
+  if (!encoding.stored) return {0, 0};
+  return {encoding.stored, type == Type::Float32 ? sizeof(float) : sizeof(int64_t)};
 }
 
-std::string_view WideBound(Type type, std::string_view bound, int64_t& to) {
-  ConvertNumbers(type, static_cast<uint8_t>(bound.size()), std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
-  return WideBytes(type, to);
+std::string_view ConvertBound(Type type, const ValueEncoding& encoding, std::string_view bound, char* to) {
+  const auto from = std::as_bytes(std::span(bound));
+  auto* const bytes = reinterpret_cast<std::byte*>(to);
+  if (encoding.uuid) WriteUuid(from.data(), bytes);
+  else ConvertNumbers(type, encoding.stored, from, bytes);
+  return {to, SizesOfBound(type, encoding).converted};
 }
 
 bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
@@ -787,8 +813,9 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
     return true;
   });
   if (!valid || (fields & 30) != 30) return false;
-  const size_t width = encoding.stored ? encoding.stored : encoding.bytes;
-  if (encoding.stored) dest.wide.resize(2 * pages.size());
+  const auto [stored, converted] = SizesOfBound(type, encoding);
+  const size_t width = stored ? stored : encoding.bytes;  // Zero if it can be any.
+  dest.converted.resize(2 * pages.size() * converted);
   for (size_t i = 0; i < pages.size(); ++i) {
     auto& s = dest.stats[i];
     if (s.null_count > pages[i].rows ||
@@ -797,13 +824,13 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
       if (!s.lower->empty() || !s.upper->empty()) return false;
       s.lower.reset();
       s.upper.reset();
-    } else if (type.has_byte_offsets()) {
-      if (*s.lower > *s.upper) return false;
     } else {
-      if (s.lower->size() != width || s.upper->size() != width) return false;
-      if (encoding.stored) {
-        s.lower = WideBound(type, *s.lower, dest.wide[2 * i]);
-        s.upper = WideBound(type, *s.upper, dest.wide[2 * i + 1]);
+      if (width && (s.lower->size() != width || s.upper->size() != width)) return false;
+      if (type.has_byte_offsets() && *s.lower > *s.upper) return false;
+      if (stored) {
+        auto* const to = dest.converted.data() + 2 * i * converted;
+        s.lower = ConvertBound(type, encoding, *s.lower, to);
+        s.upper = ConvertBound(type, encoding, *s.upper, to + converted);
       }
       if (type == Type::Boolean && (uint8_t(s.lower->front()) > 1 || uint8_t(s.upper->front()) > 1 ||
                                     *s.lower > *s.upper)) return false;
@@ -1601,9 +1628,13 @@ class GroupDecoder {
         chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY,
                                           E::BYTE_STREAM_SPLIT, E::DELTA_BINARY_PACKED});
         break;
-      case format::Type::FLOAT: case format::Type::DOUBLE: case format::Type::FIXED_LEN_BYTE_ARRAY:
+      case format::Type::FLOAT: case format::Type::DOUBLE:
         chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY,
                                           E::BYTE_STREAM_SPLIT});
+        break;
+      case format::Type::FIXED_LEN_BYTE_ARRAY:
+        chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY,
+                                          E::BYTE_STREAM_SPLIT, E::DELTA_BYTE_ARRAY});
         break;
       default:
         chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY});
@@ -1829,6 +1860,11 @@ struct FooterSchema {
 // the file than the eight in the table, `encoding` says so then. INT96 says neither the unit nor the zone of its timestamps,
 // so there the table decides.
 bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
+  // The 16 bytes of a UUID are there for who asks for them.
+  if (encoding.uuid && want == Type::Binary()) {
+    encoding.uuid = false;
+    return true;
+  }
   if (encoding.stored == kInt96Bytes) return want.id() == TypeId::Timestamp;
   if (type.id() == TypeId::Decimal128) return want.id() == type.id() && want.scale() == type.scale() && want.precision() > type.precision();
   const bool integers = type.integer_bits() && want.integer_bits() > type.integer_bits() &&
@@ -2023,7 +2059,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
       continue;
     }
     auto& source = sources->emplace_back(field.type);
-    if (!field.type.is_nested()) source.stored = encodings.front().stored;
+    if (!field.type.is_nested()) source.encoding = encodings.front();
     result.schema.fields.push_back(field);
     result.encodings.push_back(encodings.front());
     auto& nested = result.leaves.emplace_back();
@@ -2282,24 +2318,28 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
       rows_(std::move(rows)), positions_(std::move(positions)), constants_(std::move(constants)),
       slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
-  size_t wide_bytes = 0;
+  size_t bound_bytes = 0;
   for (size_t c = 0; c < sources_->size(); ++c) {
     const auto& source = (*sources_)[c];
-    if (!source.stored) continue;
-    wide_bounds_.resize(sources_->size());
-    auto& wide = wide_bounds_[c];
-    wide.resize(rows_.size());
-    wide_bytes += wide.capacity() * sizeof(wide[0]);
+    const auto [stored, converted] = SizesOfBound(source.type, source.encoding);
+    if (!stored) continue;
+    converted_bounds_.resize(sources_->size());
+    auto& bounds = converted_bounds_[c];
+    bounds.resize(2 * rows_.size() * converted);
+    bound_bytes += bounds.capacity();
     for (size_t group = 0; group < rows_.size(); ++group) {
       const auto range = ReadStoredRange(source, group);
-      if (range.lower && range.lower->size() == source.stored) WideBound(source.type, *range.lower, wide[group][0]);
-      if (range.upper && range.upper->size() == source.stored) WideBound(source.type, *range.upper, wide[group][1]);
+      auto* to = bounds.data() + 2 * group * converted;
+      for (const auto& bound : {range.lower, range.upper}) {
+        if (bound && bound->size() == stored) ConvertBound(source.type, source.encoding, *bound, to);
+        to += converted;
+      }
     }
   }
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t) +
                                             constants_.capacity() * sizeof(constants_[0]) +
-                                            wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
+                                            converted_bounds_.capacity() * sizeof(converted_bounds_[0]) + bound_bytes);
 }
 
 bool FooterColumns::IsFooterOf(const File& file) const {
@@ -2333,15 +2373,14 @@ ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
   const auto& source = (*sources_)[c];
   if (source.type.is_nested()) return {};
   auto range = ReadStoredRange(source, group);
-  if (source.stored) {
-    const auto& wide = wide_bounds_[c][group];
-    // A bound of another size says nothing. It must not pass for one that was widened.
-    const auto bound = [&](auto& stored, const int64_t& number) {
-      if (stored && stored->size() == source.stored) stored = WideBytes(source.type, number);
-      else stored.reset(), range.exact_bounds = range.extremes = false;
-    };
-    bound(range.lower, wide[0]);
-    bound(range.upper, wide[1]);
+  if (const auto [stored, converted] = SizesOfBound(source.type, source.encoding); stored) {
+    const auto* from = converted_bounds_[c].data() + 2 * group * converted;
+    // A bound of another size says nothing. It must not pass for one that was converted.
+    for (auto* bound : {&range.lower, &range.upper}) {
+      if (*bound && (*bound)->size() == stored) *bound = std::string_view(from, converted);
+      else bound->reset(), range.exact_bounds = range.extremes = false;
+      from += converted;
+    }
   }
   return range;
 }
@@ -2351,6 +2390,10 @@ ColumnRange FooterColumns::ReadStoredRange(const Source& source, size_t group) c
   const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
   auto range = MakeRange(chunk);
   ReadStatistics(chunk, rows_[group], source.type, leaf.type_order, range);
+  if (const int64_t each = source.encoding.fixed_length()) {
+    const auto values = std::max<int64_t>(chunk.num_values - std::max<int64_t>(range.null_count, 0), 0);
+    range.logical_string_bytes = values > INT64_MAX / each ? -1 : values * each;
+  }
   return range;
 }
 
@@ -2387,6 +2430,8 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
     double most = 0;
     if (!text) {
       decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
+    } else if (const auto each = (*sources_)[c].encoding.fixed_length()) {
+      decoded += values * each;
     } else if (chunk.string_bytes) {
       decoded += static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
     } else if (chunk.literal_strings) {

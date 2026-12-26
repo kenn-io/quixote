@@ -259,7 +259,7 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as UUID.
+A file can also have columns of a type that is not in this table, such as JSON.
 SQL reads the other columns, and a query that needs such a column fails and names
 it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
 name the columns that you want. In Python and C++, pass the columns to read to the scan.
@@ -269,7 +269,8 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Boolean, all signed and unsigned integer widths, Float32, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
 | FLOAT16 | Reads as Float32 | Not written |
 | INT32 with UNKNOWN annotation, for columns that are NULL in every row | Reads as Int32, the type of an untyped `NULL` in SQL | Not written |
-| Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
+| Binary, LargeBinary | Unannotated BYTE_ARRAY, and unannotated FIXED_LEN_BYTE_ARRAY as Binary | BYTE_ARRAY |
+| UUID | FIXED_LEN_BYTE_ARRAY(16) with UUID annotation, as text: see below | Not written. The text is a string column. |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as microseconds without a time zone. Further digits, which files of Impala and Hive can have, are cut off. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
@@ -277,11 +278,16 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller |
-| BYTE_STREAM_SPLIT | FLOAT, DOUBLE, FLOAT16, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
+| BYTE_STREAM_SPLIT | FLOAT, DOUBLE, FLOAT16, INT32, INT64 and fixed-length bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta when that is smaller than PLAIN: integers, Date32, Date64 and Timestamp, also inside lists, structs and maps, and top-level decimals with up to 18 digits. With little memory left, a page can stay PLAIN |
-| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |
+| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes. Bytes of a fixed length and UUIDs with DELTA_BYTE_ARRAY only | Can choose either |
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |
+
+A UUID column reads as text in lower case with hyphens, such as
+`12345678-90ab-cdef-1234-567890abcdef`. Write UUIDs in a query in the same way, because
+upper case, braces or a UUID without hyphens match nothing. Use `lower` for a column of
+another table that has them in upper case.
 
 A string column must hold valid UTF-8, also inside lists and structs. Quixote
 checks every string that a query takes from the file, and raises an error that

@@ -185,6 +185,8 @@ class ColumnReader {
   void FinishPage(Page);
   uint32_t CountPresent(uint32_t rows) const;
   void Convert(std::span<const std::byte> from, std::byte* to) const;
+  // Writes values of a fixed length as those of a BYTE_ARRAY, and UUIDs as their texts.
+  void AddLengths(std::span<const uint8_t> values, std::byte* to) const;
   template <class Word> void ReadValues(Word* out, int count);
   template <class Word> void CheckDecimals(const Word* values, size_t count) const;
   template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels,

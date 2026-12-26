@@ -1045,8 +1045,8 @@ class Plan final : public ScanPlan {
     if (column.external || column.encrypted || !column.supported_encoding ||
         column.values != group.rows || column.length < 0 || column.uncompressed_bytes < 0 ||
         column.codec == Codec::Unsupported) return false;
-    // A page takes more room once its numbers are widened, and how much depends on its encoding.
-    if (Layout(group).encodings[c].stored) return false;
+    // A page takes more room once its values are converted, and how much depends on its encoding.
+    if (const auto& encoding = Layout(group).encodings[c]; encoding.stored || encoding.fixed) return false;
     // A dictionary, current page, read-ahead window and pending replacement
     // can coexist. A published batch can also lease its entire input page.
     pages.Add(column.length, 4);
@@ -1077,7 +1077,10 @@ class Plan final : public ScanPlan {
     for (auto c : columns) {
       if (group.Constant(c)) continue;  // All rows share its value.
       const auto& type = metadata.schema.fields[c].type;
-      if (type.has_byte_offsets()) bytes.Add(static_cast<uint64_t>(std::max<int64_t>(group.Column(c).uncompressed_bytes, 0)));
+      if (type.has_byte_offsets()) {
+        const auto column = group.Column(c);
+        bytes.Add(static_cast<uint64_t>(std::max<int64_t>(Layout(group).encodings[c].fixed ? column.logical_string_bytes : column.uncompressed_bytes, 0)));
+      }
       bytes.Add(group.rows, type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
     }
     return bytes.bytes();
@@ -1088,8 +1091,9 @@ class Plan final : public ScanPlan {
     double bytes = 0, largest = 0;
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1)), batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
-    const auto add = [&](const ColumnRange& column, double width, bool text) {
-      const auto stored = positive(column.length), size = std::max(stored, positive(column.uncompressed_bytes));
+    // `growth` is how many times as much a page takes once its values are converted.
+    const auto add = [&](const ColumnRange& column, double width, bool text, double growth = 1) {
+      const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
       const auto pages = std::max(positive(column.data_pages), 1.0);
       const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
       const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
@@ -1105,7 +1109,9 @@ class Plan final : public ScanPlan {
       if (type.is_nested()) {
         for (const auto& leaf : group.Nested(c)) add(leaf, 2 * sizeof(int64_t), false);
       } else {
-        add(group.Column(c), type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8, type.has_byte_offsets());
+        const auto& encoding = Layout(group).encodings[c];
+        const auto growth = encoding.fixed ? (sizeof(uint32_t) + double(encoding.fixed_length())) / encoding.fixed : 1;
+        add(group.Column(c), type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8, type.has_byte_offsets(), growth);
       }
     }
     return static_cast<uint64_t>(std::min(bytes + largest, 1e15));  // A damaged footer can say anything.
