@@ -596,13 +596,14 @@ struct RuntimeState : MemoryObserver {
     std::exception_ptr error;
     try {
       const Frame frame(*this);
-      // It ends before the query can: it holds rows, and what they belong to.
-      std::function<void()> body;
-      body.swap(call);
-      if (!query->IsTerminal()) {
+      RunStep(*query, [&] {
+        // It ends before the query can: it holds rows, and what they belong to.
+        std::function<void()> body;
+        body.swap(call);
+        if (query->IsTerminal()) return;
         ProfileScope io(profile);
         body();
-      }
+      });
     } catch (...) {
       error = std::current_exception();
     }
