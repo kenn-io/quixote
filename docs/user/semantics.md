@@ -52,7 +52,8 @@ either is null.
 Where rows tie, these take the one that stands first in the source: files in
 their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
 stands last. So the closing price of a bar is the same in every run, also if
-several trades have its last time. This holds for a scan, a table or a stream,
+several trades have its last time. `first()` in descending order gives the first
+of those trades, and not the last one. This holds for a scan, a table or a stream,
 with or without filters, computed columns and a limit. After a join, a
 grouping, a union, a window or a sort, rows have no place of their own, and any
 of those that tie can win. Add another key to the order there.
