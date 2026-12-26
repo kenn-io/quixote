@@ -36,8 +36,6 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
-// From this many groups on, a grouping no longer fits the nearest caches.
-constexpr size_t kLargeGrouping = 4096;
 }  // namespace
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

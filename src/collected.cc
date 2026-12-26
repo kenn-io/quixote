@@ -374,6 +374,64 @@ void AddToStored(const BoundExpr& aggregate, const Vector& values, uint64_t row,
   state.swap(next);
 }
 
+void AddPairs(const BoundExpr& aggregate, const Vector& values, uint64_t rows, Selection selection, const RowStates& to) {
+  const auto fields = aggregate.left->type.fields();
+  auto& stored = to.storage.strings;
+  const auto store = [](const PairMoments& moments, std::pmr::string& bytes) { std::memcpy(bytes.data(), &moments, sizeof(moments)); };
+  Doubles y, x;
+  for (uint64_t at = 0; at < rows; at += kLaneBlock) {
+    const LaneRows block{at, std::min(kLaneBlock, rows - at), selection ? selection->data() + at : nullptr};
+    LoadDoubles(values.packed_fields[1], fields[1].type, block, y);
+    LoadDoubles(values.packed_fields[2], fields[2].type, block, x);
+    if (!to.ids) {
+      // All rows wait for the row before them, so the state stays in registers.
+      auto& state = *to.states;
+      PairMoments moments;
+      if (state.count) moments = LoadMoments(stored[state.sum]);
+      const auto before = state.count;
+      uint64_t count = before;
+      for (uint64_t i = 0; i < block.count; ++i) {
+        if (!Collects(values, block[i])) continue;
+        const auto pair = PairMoments::Of(y[i], x[i]);
+        if (count++) moments.Merge(pair);
+        else moments = pair;
+      }
+      if (count == before) continue;
+      if (before) {
+        store(moments, stored[state.sum]);
+      } else {
+        state.sum = stored.size();
+        StoreMoments(moments, stored.emplace_back());
+      }
+      // Last, as growing the storage can exceed the budget.
+      state.count = count;
+      continue;
+    }
+    const auto* ids = to.ids + at;
+    if (stored.size() >= kLargeGrouping) {
+      for (uint64_t i = 0; i < block.count; ++i) __builtin_prefetch(&to.states[size_t{ids[i]} * to.stride], 1);
+      for (uint64_t i = 0; i < block.count; ++i)
+        if (const auto& state = to.states[size_t{ids[i]} * to.stride]; state.count) __builtin_prefetch(&stored[state.sum]);
+      for (uint64_t i = 0; i < block.count; ++i)
+        if (const auto& state = to.states[size_t{ids[i]} * to.stride]; state.count) __builtin_prefetch(stored[state.sum].data(), 1);
+    }
+    for (uint64_t i = 0; i < block.count; ++i) {
+      if (!Collects(values, block[i])) continue;
+      auto& state = to.states[size_t{ids[i]} * to.stride];
+      const auto pair = PairMoments::Of(y[i], x[i]);
+      if (state.count) {
+        auto moments = LoadMoments(stored[state.sum]);
+        moments.Merge(pair);
+        store(moments, stored[state.sum]);
+      } else {
+        state.sum = stored.size();
+        StoreMoments(pair, stored.emplace_back());
+      }
+      ++state.count;
+    }
+  }
+}
+
 void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::string& state) {
   if (aggregate.op == Op::Collect) {
     state.append(other);

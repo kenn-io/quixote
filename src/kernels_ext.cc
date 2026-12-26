@@ -497,7 +497,68 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   ++a.count;
 }
+namespace {
+// One step of Welford's method for a state that has `count` values.
+inline void AddToMoments(double& mean, double& m2, uint64_t count, double x) {
+  const double delta = x - mean, next = mean + delta / static_cast<double>(count + 1), sum = m2 + delta * (x - next);
+  const bool finite = std::isfinite(next) && std::isfinite(sum);
+  // Two stores and no copy of a Moments. A load of both halves at once would wait for the stores of the row before.
+  mean = finite ? next : kNaN;
+  m2 = finite ? sum : kNaN;
+}
+
+void AccumulateMoments(const Type& type, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  auto& numbers = to.storage.numbers;
+  const auto valid = [bits = v.validity, offset = v.offset](uint64_t row) { return !bits || bits::GetBit(bits, offset + row); };
+  Doubles values;
+  for (uint64_t at = 0; at < rows; at += kLaneBlock) {
+    const LaneRows block{at, std::min(kLaneBlock, rows - at), selection ? selection->data() + at : nullptr};
+    LoadDoubles(v, type, block, values);
+    if (!to.ids) {
+      // All rows wait for the row before them, so the state stays in registers.
+      auto& state = *to.states;
+      uint64_t i = 0;
+      while (!state.count && i < block.count) {
+        if (valid(block[i])) {
+          state.sum = to.storage.Keep({.moments = {values[i], 0.}});
+          state.count = 1;
+        }
+        ++i;
+      }
+      if (i == block.count) continue;
+      auto& kept = numbers[state.sum].moments;
+      double mean = kept.mean, m2 = kept.m2;
+      uint64_t count = state.count;
+      for (; i < block.count; ++i)
+        if (valid(block[i])) AddToMoments(mean, m2, count++, values[i]);
+      kept = {mean, m2};
+      state.count = count;
+      continue;
+    }
+    const auto* ids = to.ids + at;
+    if (numbers.size() >= kLargeGrouping) {
+      for (uint64_t i = 0; i < block.count; ++i) __builtin_prefetch(&to.states[size_t{ids[i]} * to.stride], 1);
+      for (uint64_t i = 0; i < block.count; ++i)
+        if (const auto& state = to.states[size_t{ids[i]} * to.stride]; state.count) __builtin_prefetch(&numbers[state.sum], 1);
+    }
+    for (uint64_t i = 0; i < block.count; ++i) {
+      if (!valid(block[i])) continue;
+      auto& state = to.states[size_t{ids[i]} * to.stride];
+      if (state.count) {
+        auto& kept = numbers[state.sum].moments;
+        AddToMoments(kept.mean, kept.m2, state.count, values[i]);
+      } else {
+        state.sum = to.storage.Keep({.moments = {values[i], 0.}});
+      }
+      ++state.count;
+    }
+  }
+}
+}  // namespace
+
 bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  if (e.op == Op::CoMoments) return AddPairs(e, v, rows, selection, to), true;
+  if (IsVariance(e.op)) return AccumulateMoments(e.left->type, v, rows, selection, to), true;
   // By value, here and below: the loops write to memory that a compiler cannot tell from what is behind a reference.
   const auto type = e.left->type;
   const auto* ids = to.ids;
