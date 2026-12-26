@@ -613,6 +613,10 @@ void ListsOfValues() {
   CHECK(Values(result, 0) == (std::vector<Cell>{2, 2, 2}) && Values(result, 1) == (std::vector<Cell>{10, {}, 30}));
   CHECK(Values(result, 2) == (std::vector<Cell>{0, 0, 1}) && Values(result, 3) == (std::vector<Cell>{1, 2, 3}));
   CHECK(Values(result, 4) == (std::vector<Cell>{10, {}, 8}));
+  // No column of the input is a list. An aggregate of lists asks for their type nevertheless.
+  const auto ends = query.Select({pair.Min().Alias("a"), pair.Max().Alias("b")})
+                        .Select({Col("a").ListElement(1), Col("b").ListElement(0)}).Collect();
+  CHECK(Values(ends, 0) == std::vector<Cell>{10} && Values(ends, 1) == std::vector<Cell>{3});
   // An error of an element counts only in a row that is read.
   const auto quotient = ListPack({Lit(int64_t{10}).IntDivide(Col("x").Subtract(Lit(int64_t{1})))}).ListElement(0);
   CHECK(Values(query.Filter(Lit(int64_t{1}).Less(Col("x"))).Select({quotient}).Collect()) == (std::vector<Cell>{10, 5}));

@@ -930,6 +930,11 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   const auto a = operand(*expr.left);
   const auto b = expr.right ? operand(*expr.right) : Vector{};
   const auto c = expr.otherwise ? operand(*expr.otherwise) : Vector{};
+  // NULLIF keeps the first value but can need another type to compare it.
+  std::pmr::vector<Vector> compared(resource);
+  if (expr.op == Op::NullIf && !expr.part_casts.empty()) EvaluateParts(scratch, expr, &a, count, selection, compared);
+  const Vector* const converted = compared.empty() ? nullptr : compared.data();
+  const auto* const compared_type = expr.right ? &expr.right->type : nullptr;
   auto& out = scratch.slots[slot];
   if (expr.op == Op::ListLength && IsNestedColumn(a))
     return ListLengths(a, count, selection, out);
@@ -1039,10 +1044,16 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         }
       } else {
         failed = error(b);
-        if (!failed) {
-          const auto right = CellAt(type,b,row);
-          const bool equal = right.valid && CellsEqual(type, left, right, &stop);
-          value = equal ? CellValue{} : left;  // NullIf
+        if (!failed) {  // NullIf
+          const auto right = CellAt(*compared_type, b, row);
+          bool equal = false;
+          if (right.valid && converted) {
+            failed = error(*converted);
+            equal = failed || CellsEqual(*compared_type, CellAt(*compared_type, *converted, row), right, &stop);
+          } else if (right.valid) {
+            equal = CellsEqual(type, left, right, &stop);
+          }
+          if (!equal) value = left;
         }
       }
     }

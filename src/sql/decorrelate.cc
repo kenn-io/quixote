@@ -1508,6 +1508,13 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       // These compare the values. So the parts that have a type keep it until then: 9 is less than 10, but '9' is not.
       const auto known = ResolveUntyped(from, untyped, type);
       const auto side = [&](const auto& of) { return CastUntyped(detail::ExprAccess::Make(*of), from, untyped, known, try_cast); };
+      // This one compares in the type of its second value. The first has its own, also if a cast has followed.
+      if (node.op == detail::Op::NullIf && node.value) {
+        const auto own = ResolveUntyped(node.type, untyped, type);
+        const auto value = detail::ExprAccess::NullIfNested(CastUntyped(detail::ExprAccess::Make(*node.left), node.type, untyped, own, try_cast),
+                                                            own, detail::ExprAccess::Make(*node.right), true);
+        return own == type ? value : cast(value);
+      }
       const auto value = node.op == detail::Op::Greatest ? Greatest({side(node.left), side(node.right)})
                        : node.op == detail::Op::Least    ? Least({side(node.left), side(node.right)})
                                                          : NullIf(side(node.left), side(node.right));
@@ -3602,9 +3609,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto keep = [&](Expr value) -> BoundVal { return {std::move(value), a.type, false, nullptr}; };
         NarrowComparisonLiterals(a, {&b, 1});
         if ((a.type.is_nested() || b.type.is_nested()) && (a.type != b.type || a.untyped_parts || b.untyped_parts)) {
-          // A part without a type can get one from what is around this. The comparison must not change then.
-          const auto [au, bu] = UnifyForCompare(st, a, b, ast.pos);
-          return {IfElse(au.expr.Equal(bu.expr), LitNull(a.type), a.expr), a.type, false, nullptr, {}, false, a.untyped_parts};
+          const auto value = UnifyForCompare(st, a, std::move(b), ast.pos).second.expr;
+          const bool open = a.untyped_parts != nullptr;
+          return {detail::ExprAccess::NullIfNested(a.expr, a.type, value, open), a.type, false, nullptr, {}, false, a.untyped_parts};
         }
         if (a.type == b.type) return keep(NullIf(a.expr, b.expr));
         if (IsQuotedStringLiteral(a)) {

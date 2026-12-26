@@ -68,6 +68,7 @@ def expect_duckdb(session, duck, sql):
     "nullif([NULL], [])::DATE[]", "coalesce(nullif([], []), ['x'])", "coalesce(nullif([], [NULL]), ['x'])", "coalesce([[]][1], ['x'])", "coalesce(list_element([[NULL]], -1), ['x'])", "coalesce([NULL, NULL][2], ['x'])", "coalesce([][1], 'x')",
     # The result has the first type. A part without a type can get one later, and the comparison stays the same.
     "nullif({'a': 1}, {'a': 1.0})", "nullif({'a': 1}, {'a': 1.5})", "nullif([1, 2], [1.0, 2.5])", "nullif([1.5], [1])", "nullif([], [1])", "nullif([NULL], ['a'])", "nullif({'a': NULL}, {'a': 1})",
+    "coalesce(nullif([NULL], [1]), [DATE '2024-01-01'])", "coalesce(nullif({'a': 1, 'b': NULL}, {'a': 1.5, 'b': 7}), {'a': 2, 'b': 'x'})", "coalesce(nullif([[NULL], []], [[1.5], []]), [[X'00']])", "nullif([[], [1]], [[NULL], [1.0]])",
     "coalesce(nullif({'a': 9007199254740993, 'b': NULL}, {'a': 9007199254740992, 'b': NULL}), {'a': 0::DOUBLE, 'b': NULL})::STRUCT(a DOUBLE, b INTEGER)",
     "list_contains([1, 2], 2.5)", "list_contains([1.5, 2], 2)", "list_contains([1], 99999999999)", "[1, 2, 2.5][3]",
     "list_contains([], 'x')", "list_contains([NULL], 'x')", "list_contains([], DATE '2024-01-01')", "list_contains([1], 1.0)", "list_contains([], NULL)",
@@ -94,6 +95,7 @@ def test_sql_list_and_struct_values_of_rows(session, duck, value, rows):
 @pytest.mark.parametrize("sql", [
     "SELECT * FROM (VALUES ([1]), ([]), (NULL), ([2.5])) v(x)", "SELECT * FROM (VALUES ([]), (['a'])) v(x)", "SELECT * FROM (VALUES ({'a': 1}), ({'a': NULL}), (NULL)) v(x)",
     "SELECT * FROM (VALUES ({'a': 1}), ({'a': NULL::BIGINT})) v(x)", "SELECT {'a': 1} AS x UNION ALL SELECT {'a': NULL::INTEGER}", "SELECT l FROM t UNION ALL SELECT [7]", "SELECT [1] AS x UNION ALL SELECT [2.5]",
+    "SELECT min([i, 5]) AS a, max([-i]) AS b FROM (SELECT i FROM t) q", "SELECT i % 2 AS k, min([i, 5]) AS a FROM (SELECT i FROM t) q GROUP BY k ORDER BY k",
     "SELECT list([i, i] ORDER BY i) AS x FROM t", "SELECT list({'a': i} ORDER BY i) AS x FROM t", "SELECT any_value([1]) AS x, count([NULL]) AS n FROM t", "SELECT arg_min([i, 0], f) AS x FROM t",
     "SELECT [i, count(*)] AS x FROM t GROUP BY i ORDER BY i", "SELECT [max(i) OVER ()] AS x FROM t", "SELECT first_value([i]) OVER (ORDER BY i DESC) AS x FROM t",
     "SELECT count(*) AS n FROM t WHERE l = [1, 2] OR [s] = ['z']", "SELECT x[1] AS y FROM (SELECT [i, 2] AS x FROM t) q ORDER BY y", "SELECT (SELECT [max(i)] FROM t) AS x", "WITH c AS (SELECT [1, 2] AS x) SELECT x FROM c",
@@ -101,6 +103,12 @@ def test_sql_list_and_struct_values_of_rows(session, duck, value, rows):
 ])
 def test_sql_list_and_struct_values_in_statements(session, duck, sql):
     expect_duckdb(session, duck, sql)
+
+
+def test_a_long_chain_of_nullif(session):
+    # Each computes its first argument once. Otherwise the work doubles with every level, as it does in DuckDB.
+    sql = f"SELECT {'nullif(' * 40}[i]{', [2.0])' * 40} AS x FROM t ORDER BY i"
+    assert pa.table(session.sql(sql).collect())["x"].to_pylist() == [[1], None, [3]]
 
 
 def test_sql_insert_list_and_struct_values(session, duck):
@@ -201,6 +209,9 @@ def test_python_list_values(session):
     for value, to in ((qe.list_(9007199254740993, 0.0), t.int64), (qe.list_(1, 2.5), t.utf8), (qe.list_(9007199254740993, qe.lit_null(t.float64)), t.int64), (qe.list_(qe.lit_null(t.float64), 1), t.utf8)):
         both = [query.select(value.cast(t.list_(to)).alias("v")), query.select(value.alias("v")).select(qe.col("v").cast(t.list_(to)).alias("v"))]
         assert pa.table(both[0].collect()).to_pydict() == pa.table(both[1].collect()).to_pydict()
+    # An aggregate of them does not need a list among the columns.
+    plain = query.select(qe.col("i"))
+    assert pa.table(plain.select(qe.list_(qe.col("i"), 5).min().alias("a"), qe.list_(qe.col("i"), 5).max().alias("b")).collect()).to_pylist() == [{"a": [1, 5], "b": [3, 5]}]
     days = qe.list_(datetime.date(1970, 1, 2), qe.lit_null(t.date64())).cast(t.list_(t.int64))
     assert pa.table(query.limit(1).select(days.alias("v")).collect())["v"].to_pylist() == [[86_400_000, None]]
     lists = qe.list_(qe.list_(1), qe.list_(2.5), qe.list_()).cast(t.list_(t.list_(t.utf8)))

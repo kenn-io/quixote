@@ -113,6 +113,9 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
+Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
+  return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
+}
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -761,11 +764,12 @@ const Field* SameField(std::span<const Field> fields, std::string_view name, int
 }
 
 Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
-  return mode & 1 ? ExprAccess::RoundingCast(value, type, (mode & 2) != 0) : mode & 2 ? value.TryCast(type) : value.Cast(type);
+  return ExprAccess::Make({Op::Cast, {}, mode, type, ExprAccess::Node(value)});
 }
 
 // What becomes of the parts of a nested value in a cast to `to`: the elements of a list, the
-// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast.
+// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast. With kOnlyNulls it
+// allows parts of types that cannot be cast, since these are NULL in every row.
 std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to, int64_t mode) {
   CheckStack();
   const auto fail = [&](const std::string& why = {}) {
@@ -790,8 +794,16 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   bool found = false;
   for (size_t i = 0; i < target.size(); ++i) {
     const auto* part = structs ? SameField(source, target[i].name, mode) : &source[i];
-    const auto value = part ? Col(part->name) : LitNull(target[i].type);
-    auto bound = Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false);
+    const auto bind = [&](const Expr& value) { return Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false); };
+    const auto cast = [&] {
+      try {
+        return bind(Col(part->name));
+      } catch (const EngineError& error) {
+        if (!(mode & ExprAccess::kOnlyNulls) || error.code() != ErrorCode::Type) throw;
+        return bind(LitNull(target[i].type));
+      }
+    };
+    auto bound = part ? cast() : bind(LitNull(target[i].type));
     found |= part != nullptr;
     // TRY_CAST makes a map null if it cannot convert one of its keys.
     if (!target[i].nullable && bound.field.nullable && !(maps && i == 0 && !source[i].nullable))
@@ -1090,7 +1102,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     auto right = Bind(*node.right, input, false, extract);
     const auto &a = left.field.type, &b = right.field.type;
     // The kernel compares two numbers, two points in time, or two texts with offsets of two widths.
-    const bool mixed = node.value && a != b && (CanBeEqual(a, b) || (a.is_text() && b.is_text()) || (a.is_binary() && b.is_binary()));
+    const bool nested = node.value && a != b && a.is_nested() && b.is_nested();
+    const bool mixed = nested || (node.value && a != b && (CanBeEqual(a, b) || (a.is_text() && b.is_text()) || (a.is_binary() && b.is_binary())));
+    // It converts nested values itself, only to compare them. So the first argument is computed once.
+    if (nested) {
+      BoundPlan value;
+      value.schema.fields.push_back({"value", a});
+      value.values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, a, true}));
+      result->part_casts.push_back(Bind(ExprAccess::Get(CastAs(Col("value"), b, node.value)), value, false).expr);
+    }
     result->type = mixed ? a : ConditionalType(left, right);
     result->nullable = true;
     result->left = left.expr;
@@ -2469,7 +2489,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });
