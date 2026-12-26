@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <functional>
@@ -27,9 +26,9 @@ class WriteFile {
 // The first ones stay in memory. Most files have no more, and need no temporary file then.
 class IndexSpool {
  public:
-  // `limit` is that of the query. With a small one, the memory is needed elsewhere.
+  // `limit` is that of the query. A small one can be just enough without this, so then all goes to the file.
   IndexSpool(std::pmr::memory_resource* resource, std::size_t limit) : most_(MostMemory(limit)), memory_(resource) {}
-  static constexpr std::size_t MostMemory(std::size_t limit) { return std::min<std::size_t>(64 << 10, limit / 128); }
+  static constexpr std::size_t MostMemory(std::size_t limit) { return limit < (64 << 20) ? 0 : 64 << 10; }
   void Append(std::span<const std::byte>);
   void CopyTo(WriteFile&);
  private:

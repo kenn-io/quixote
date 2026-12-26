@@ -3,6 +3,7 @@
 #include "write_file.h"
 #include "write_metadata.h"
 #include "quixote/error.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>

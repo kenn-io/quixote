@@ -98,10 +98,10 @@ void IndexesStayInMemoryUpToALimit() {
     void RequestCancel() noexcept override {}
     std::string text;
   };
-  constexpr size_t limit = 1 << 20, most = IndexSpool::MostMemory(limit);
-  static_assert(most == 8192 && IndexSpool::MostMemory(size_t{1} << 40) == 65536);
-  for (const size_t part : {size_t{1}, size_t{100}, size_t{3000}, most, most + 1})
-    for (const size_t total : {size_t{0}, size_t{100}, most, most + 1, 10 * most}) for (const size_t memory : {size_t{1} << 20, size_t{3000}, size_t{0}}) {
+  constexpr size_t limit = 64 << 20, most = IndexSpool::MostMemory(limit);
+  static_assert(most == 65536 && !IndexSpool::MostMemory(limit - 1));
+  for (const size_t part : {size_t{100}, size_t{3000}, most, most + 1})
+    for (const size_t total : {size_t{0}, size_t{100}, most, most + 1, 3 * most}) for (const size_t memory : {size_t{1} << 20, size_t{3000}, size_t{0}}) {
       Limited resource(memory);
       std::string expected;
       for (size_t i = 0; i < total; ++i) expected += static_cast<char>('a' + i * i % 23);
@@ -115,6 +115,13 @@ void IndexesStayInMemoryUpToALimit() {
       }
       CHECK(!resource.live && resource.peak <= 2 * most);
     }
+  // With a small limit, it takes nothing from it.
+  Limited none(0);
+  IndexSpool spool(&none, limit - 1);
+  spool.Append(std::as_bytes(std::span("index", 5)));
+  Collect out;
+  spool.CopyTo(out);
+  CHECK(out.text == "index");
 }
 
 // The release function of the first rows waits until the source is asked for more. The writer has to take the rows that
