@@ -107,6 +107,10 @@ bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uin
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>, uint64_t most = UINT64_MAX);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
+// BETWEEN in blocks, for numbers, dates and times of up to 64 bits. Returns false, and leaves the rows to a slower loop, for
+// all else.
+bool EvaluateBetween(const BoundExpr&, const Vector& value, const Vector& low, const Vector& high, uint64_t count, Selection,
+                     KernelScratch::Slot& out, Vector& result);
 // Evaluates an operator on integers or floating-point numbers, or returns false if number_ops.cc does not have it.
 // `validity` has a bit for each row, or is null if no operand has nulls. So has `errors`, where bits are only
 // set, or it is null for an operator that cannot fail.

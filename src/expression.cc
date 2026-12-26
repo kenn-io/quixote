@@ -33,7 +33,13 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop) {
+  return Make({.op = Op::Series, .value = with_stop, .left = start.node_, .right = stop.node_, .otherwise = step.node_, .length = months});
+}
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
+Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
+  return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
+}
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -1086,6 +1092,29 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::List(item);
     return {result, {name + ")", result->type, false}};
   }();
+  if (node.op == Op::ListConcat) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    // a || b || c is one step, so that it copies each element once.
+    std::vector<const ExprNode*> terms;
+    const auto* first = &node;
+    for (; first->op == node.op && first->value == node.value; first = first->left.get()) terms.push_back(first->right.get());
+    terms.push_back(first);
+    std::vector<Binding> values;
+    values.reserve(terms.size());
+    for (const auto* term : std::views::reverse(terms)) {
+      values.push_back(Bind(*term, input, false, extract));
+      if (!values.back().field.type.is_list()) throw EngineError(ErrorCode::Type, "list_concat requires lists");
+    }
+    result->type = UnifyTerms(values, node.op);
+    result->value = node.value;
+    result->nullable = !node.value && std::ranges::any_of(values, [](const Binding& value) { return value.field.nullable; });
+    std::string name = "list_concat(";
+    for (auto& value : values) {
+      if (!result->fields.empty()) name += ", ";
+      name += value.field.name;
+      result->fields.push_back(std::move(value.expr));
+    }
+    return {result, {name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
   if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct) ||
@@ -1134,6 +1163,22 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::List(left.field.type);
     result->nullable = left.field.nullable;
     return {result, {"split(" + left.field.name + ", " + separator.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::Series) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto stop = Bind(*node.right, input, false, extract), step = Bind(*node.otherwise, input, false, extract);
+    const auto& type = left.field.type;
+    const bool micros = type == Type::TimestampUs() || type == Type::TimestampUtc();
+    if (stop.field.type != type || step.field.type != Type::Int64 || !(micros || (type == Type::Int64 && !node.length)))
+      throw EngineError(ErrorCode::Type, "a series requires two integers or two timestamps, and a step");
+    result->left = left.expr;
+    result->right = stop.expr;
+    result->otherwise = step.expr;
+    result->value = node.value;
+    result->length = node.length;
+    result->type = Type::List(type);
+    result->nullable = left.field.nullable || stop.field.nullable || step.field.nullable;
+    return {result, {std::string(node.value ? "generate_series(" : "range(") + left.field.name + ", " + stop.field.name + ", " + step.field.name + ")",
+                     result->type, result->nullable}};
   }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
@@ -1996,7 +2041,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 }
 
 const char* TermsName(Op op) {
-  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : "a list";
+  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : op == Op::ListConcat ? "list_concat" : "a list";
 }
 
 // Gives all terms the one type that they have in common, but for what is nullable in a nested one.
@@ -2240,6 +2285,17 @@ bool CanFailOnAnyRow(const BoundExpr& e) {
   return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
          (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
          std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+}
+
+bool MakesSeries(const BoundExpr& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field); });
+}
+bool MakesSeries(const ExprNode& e) {
+  CheckStack();
+  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field.second); });
 }
 
 namespace {
@@ -2597,7 +2653,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });
@@ -3515,6 +3571,19 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
       value = std::move(column);
     }
   }
+}
+
+void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
+  if (!plan.aggregate) return;
+  std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
+  for (const auto& key : plan.keys) reads(*key);
+  for (const auto& value : plan.values) {
+    if (value->op == Op::Count && value->left->op == Op::Column) counted[value->left->column] = true;
+    else reads(*value);
+  }
+  for (size_t slot = 0; slot < counted.size(); ++slot)
+    if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {

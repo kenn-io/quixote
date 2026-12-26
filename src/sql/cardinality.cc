@@ -640,6 +640,19 @@ Columns NeededFromInput(const BoundPlan& stage, const Columns& wanted) {
   return needed;
 }
 
+// How many distinct values to expect of a column in the rows of two inputs together. For a grouping it is their sum at
+// most. For a join it is how many rows each value has, which adds up: an input with one row for each of many values
+// says nothing about the ten rows that each of a few has in the other. This is the geometric mean of both.
+std::optional<double> NdvOfBoth(const QueryStats& left, const QueryStats& right, size_t c) {
+  const auto of = [&](const QueryStats& side) { return c < side.col_ndv.size() ? side.col_ndv[c] : std::nullopt; };
+  const auto a = of(left), b = of(right);
+  if (left.rows <= 0.0) return b;
+  if (right.rows <= 0.0) return a;
+  if (!a || !b) return {};
+  const double rows_per_value = left.base_rows / std::max(1.0, *a) + right.base_rows / std::max(1.0, *b);
+  return std::sqrt((left.base_rows + right.base_rows) / std::max(1.0, rows_per_value) * (*a + *b));
+}
+
 QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
                          Columns wanted, EstimateMemo& memo) {
   QueryStats stats;
@@ -784,12 +797,14 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
 
   if (input.set_op) {
     const auto& s = *input.set_op;
-    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, {}, memo);
-    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, {}, memo);
+    const bool union_all = s.kind == detail::SetKind::UnionAll;
+    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, union_all ? wanted : Columns{}, memo);
+    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, union_all ? wanted : Columns{}, memo);
     switch (s.kind) {
       case detail::SetKind::UnionAll:
         stats.rows = left.rows + right.rows;
         stats.base_rows = left.base_rows + right.base_rows;
+        for (size_t c = 0; c < stats.col_ndv.size(); ++c) stats.col_ndv[c] = NdvOfBoth(left, right, c);
         break;
       case detail::SetKind::Intersect:
       case detail::SetKind::IntersectAll:

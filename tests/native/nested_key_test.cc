@@ -341,8 +341,8 @@ void ResultsStopWithTheirQuery() {
   CHECK(built == 2 && stopped == 2);
 }
 
-// A search in lists stops on every way that it can take, also if there is nothing to compare.
-void SearchesStopWithTheirQuery() {
+// A search in lists stops on every way that it can take, also if there is nothing to compare. So does joining them.
+void SearchesAndJoinsStopWithTheirQuery() {
   Fixture f;
   Random random(1);
   const auto numbers = Type::List(Type::Int32), texts = Type::List(Type::Utf8);
@@ -356,6 +356,9 @@ void SearchesStopWithTheirQuery() {
     searches.push_back(ExprAccess::ListPosition(list, value).Alias("c" + std::to_string(searches.size())));
     searches.push_back(ExprAccess::ListAny(list, value, ExprAccess::kBefore).Alias("c" + std::to_string(searches.size())));
   }
+  const auto nested = ListPack({n, n});
+  for (const auto& list : {n, t, n.Slice(Lit(int64_t{1})), ListPack({one}), nested})
+    searches.push_back(ExprAccess::ListConcat(list, list, true).Alias("c" + std::to_string(searches.size())));
   const auto plan = BindSelect(input, searches);
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
@@ -365,7 +368,7 @@ void SearchesStopWithTheirQuery() {
     const auto search = [&](const BoundExpr& expr) {
       KernelScratch scratch(&resource);
       scratch.query = &query;
-      return Evaluate(scratch, expr, columns, 0, 20, {}).kind == Vector::Integers;
+      return Evaluate(scratch, expr, columns, 0, 20, {}).validity != nullptr;
     };
     for (const auto& expr : plan.values) found += search(*expr);
     query.Cancel();
@@ -393,7 +396,7 @@ int main() {
     LongText();
     StopWithTheirQuery();
     ResultsStopWithTheirQuery();
-    SearchesStopWithTheirQuery();
+    SearchesAndJoinsStopWithTheirQuery();
     DamagedKeys();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

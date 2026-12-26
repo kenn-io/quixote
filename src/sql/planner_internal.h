@@ -204,7 +204,7 @@ struct UnnestCall {
   ExprAst written;
   std::string physical;  // the column with the elements
   Expr list;             // under that name
-  Type element;
+  BoundVal element;      // what the call is in its expression
 };
 
 struct GroupEnv {
@@ -294,9 +294,14 @@ struct PlannerState {
     std::string_view reader;
     const PlannedSelect* select = nullptr;
     bool beside = false;
+    // The place of the subquery, and the SELECT to plan again if one inside it reads these columns. Null if nothing does.
+    Position subquery{};
+    const SelectAst* part_of = nullptr;
+    bool only_from = false;  // no clause of the subquery itself names them, so its FROM is at fault
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
+  const SelectAst* can_plan_again = nullptr;  // the innermost one that PlanSelectQuery plans
   size_t planned_selects = 0;  // how many so far, each time one is planned
   void CountSelect(Position pos);  // fails for one too many
   // What the planner learned about a subquery the first time it planned it. Finding this out again
@@ -316,7 +321,16 @@ struct PlannerState {
   std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
-  bool outer_read = false;        // the same, for a column that is out of reach
+  // What a subquery has failed to read of the queries around it, set before the error says so. Whoever goes on after such
+  // an error puts back what was here before.
+  struct FailedReads {
+    using Places = std::set<std::pair<size_t, size_t>>;
+    bool outer = false;                    // a column that is out of reach
+    const SelectAst* plan_again = nullptr;  // the SELECT to plan once more, now that there is a new entry below
+    Places aggregates;  // where the SELECTs begin whose subqueries read their aggregates or computed group keys
+    Places further_in;  // where the subqueries begin that have another one inside which reads the query around them
+  };
+  FailedReads reads;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
@@ -351,6 +365,10 @@ struct PlannerState {
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
   // deferred (not selective or throwing probe cast) so DecorrelateInSubquery reuses them.
   std::vector<std::pair<const QueryAst*, Relation>> cached_uncorr_in;
+  // Keeps the first ones, after planning has failed. Another syntax tree can get the address of one that is gone.
+  void ForgetPlans(size_t keep) {
+    if (cached_uncorr_in.size() > keep) cached_uncorr_in.erase(cached_uncorr_in.begin() + static_cast<ptrdiff_t>(keep), cached_uncorr_in.end());
+  }
   // current_date, today(), current_timestamp and now() all read the time of the statement.
   std::chrono::sys_days StatementDate() const {
     constexpr int64_t kDayUs = 86400LL * 1000000LL;
@@ -495,6 +513,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// The name of an output, before one that repeats it gets another.
+std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& cols);
 // Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
                                              const std::vector<ColumnRef>& cols);
@@ -635,6 +655,10 @@ class CteScope {
 // supported, are reported when they are bound there.
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
+// Whether `ast`, which names something in `cols`, is a field of a struct column there and not a column. As a group key
+// it is a computed one.
+bool NamesField(const std::vector<ColumnRef>& cols, const ExprAst& ast);
+
 // Settles the names in one condition of the ON of a join, before the tables after it are collected.
 // `starts` holds the first leaf of the join, and before it those of the joins around it that have it on
 // their right side. As in DuckDB, a name that no table of the join has belongs to the nearest table
@@ -647,12 +671,32 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 // Fails if an aggregate reads only columns of queries around this one. SQL evaluates it there.
-void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
+void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
+// The same for each aggregate in an expression of a subquery with the tables `own`, once FindOuterReads has settled its
+// names: an outer column has a physical name.
+void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 // Fails if a call cannot work whatever its columns are, because the function is unknown or not
 // supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Reports a name in a grouped SELECT that is no group key.
 [[noreturn]] void FailUngrouped(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
+
+// Planning that can fail while the statement goes on. Undo takes back what it has left behind.
+class PlanAttempt {
+ public:
+  explicit PlanAttempt(PlannerState& st) : st_(st), before_(st.reads), plans_(st.cached_uncorr_in.size()) { st.reads.outer = false; }
+  bool ReadOuter() const { return st_.reads.outer; }
+  void Succeed() { st_.reads.outer = before_.outer; }
+  void Undo() {
+    st_.reads = before_;
+    st_.ForgetPlans(plans_);
+  }
+
+ private:
+  PlannerState& st_;
+  const PlannerState::FailedReads before_;
+  const size_t plans_;
+};
 
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
@@ -697,6 +741,25 @@ class WithoutTablesBeside {
   std::vector<PlannerState::OuterColumns> hidden_;
 };
 
+template <class Visit>
+void ForEachPart(const WindowAst& window, const Visit& visit) {
+  for (const auto& p : window.partition_by) visit(p);
+  for (const auto& o : window.order_by) visit(o.expr);
+  if (const auto& frame = window.frame) {
+    if (frame->start.offset) visit(*frame->start.offset);
+    if (frame->end.offset) visit(*frame->end.offset);
+  }
+}
+
+// Calls `visit` for each expression in `ast` that `ast` evaluates itself. Subqueries are
+// planned on their own, but what IN or ANY compares with one belongs to `ast`.
+template <class Visit>
+void ForEachPart(const ExprAst& ast, const Visit& visit) {
+  for (const auto& arg : ast.args) visit(arg);
+  if (ast.filter) visit(*ast.filter);
+  if (ast.window) ForEachPart(*ast.window, visit);
+}
+
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except
 // for the left side of IN, ANY and ALL.
 template <class Expr, class F>
@@ -725,6 +788,7 @@ struct OuterReads {
   std::vector<OrderAst> order_by;
   std::vector<size_t> columns;  // the outer columns it reads, in ascending order
   std::vector<ColumnRef> own;   // the columns of its own tables
+  bool further_in = false;      // whether one of its subqueries reads outer columns
   bool uses_window = false;     // one of its WINDOW definitions
 };
 OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& own,
@@ -781,6 +845,32 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
 // only if they are `ordered`.
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right, const std::vector<OrderAst>& order_by,
                       std::optional<uint64_t> limit, uint64_t offset, const std::vector<std::string>& keys = {}, bool ordered = true);
+// Calls `replace` for the expressions in a subquery that read only the query with the columns `outer` around it, the
+// largest ones first, also in derived tables, set operations and subqueries further in. A name belongs to the nearest
+// query that has it. `further_in` says how many subqueries are around the expression inside this one. Returns the
+// subquery with what `replace` gives, or null if that is nothing.
+using ReplaceOuter = std::function<std::optional<ExprAst>(const ExprAst&, size_t further_in)>;
+std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
+                                            const ReplaceOuter& replace);
+// A subquery whose subqueries read the query with the columns `outer` around it: these columns have their physical names
+// in there now. Without such reads it is the same one. Fails for an aggregate that belongs to that query. `lateral` is as
+// for OuterScope.
+std::shared_ptr<QueryAst> SettleReadsFurtherIn(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer, bool lateral);
+// Calls `f` for each column with a physical name in the subqueries of an expression, and puts what it gives in its place.
+// Returns whether it gave anything.
+using ReplaceColumn = std::function<std::optional<ExprAst>(const ExprAst&)>;
+bool MapColumnsFurtherIn(ExprAst& ast, const ReplaceColumn& f);
+// Calls `f` for each expression in the clauses of a SELECT that a subquery can stand in, apart from its FROM.
+template <class Select, class Orders, class F>
+void ForEachClause(Select& sel, Orders& order_by, const F& f) {
+  for (auto& it : sel.items) f(it.expr);
+  if (sel.where) f(*sel.where);
+  for (auto& e : sel.group_by) f(e);
+  if (sel.having) f(*sel.having);
+  if (sel.qualify) f(*sel.qualify);
+  for (auto& e : sel.distinct_on) f(e);
+  for (auto& o : order_by) f(o.expr);
+}
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
@@ -830,11 +920,15 @@ Relation PlanUnnestJoin(PlannerState& st, const TableRefAst& join, const TableRe
 std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
 std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table);
 
-// range and generate_series, or nullopt for another table function (series.cc).
+// range and generate_series in FROM, or nullopt for another table function (series.cc).
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
+// The same two as functions that make a list, or nullopt for another one.
+std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                                       GroupEnv* group_env, std::vector<WindowBinding>* windows);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+BoundVal ElementOf(const BoundVal& list, Expr value);
 // The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
 // The literal of a nested value that is constant, for TableOfLiterals.

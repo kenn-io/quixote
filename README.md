@@ -61,7 +61,7 @@ maintainer reviews and merges the work.
 
 The open question is how far that process can go. The
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-show what is left. Current priorities are closing the remaining 1.25x gap
+show what is left. Current priorities are closing the remaining gap
 between the SQL planner and hand-written TPC-H plans
 ([#119](https://github.com/kenn-io/quixote/issues/119),
 [#148](https://github.com/kenn-io/quixote/issues/148)) and improving scaling
