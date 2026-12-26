@@ -297,7 +297,7 @@ Without a length it returns the rest of the string. Start and length can be
 integer expressions; a negative length from an expression returns the
 characters before the start. `slice(first, last)` returns the code points from
 `first` to `last`, both included. Negative positions count from the end, and
-`last` is the end by default.
+`last` is the end by default. On a list it returns the list of these elements.
 `strpos(needle)` returns the one-based Unicode code-point position of the first
 match as Int64, `1` for an empty needle, or `0` when absent. These operations
 preserve nulls.

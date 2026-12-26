@@ -2095,16 +2095,16 @@ class RowWindows : public WindowRanges {
       held_.push_back(OwnSharedBuffers(budget_, resource_.get(), std::move(*batch)));
       Wait(held_.back());
     }
+    Settle();
     const auto first = next_;
     if (Arrived()) {
-      const auto arrived = ended_ ? received_ : received_ - reach_.after;
       const auto want = Wanted();
-      auto stop = std::min(first + want, arrived);
+      auto stop = std::min(first + want, settled_);
       const auto& keys = plan_.window->keys;
       if (needs_.peers && stop < received_) stop = GroupStart(first, stop, keys);
       if (stop == first && stop < received_) {
         // One group fills the range, so it needs more rows, perhaps of those that are there.
-        least_ = first + want < arrived ? 2 * want : arrived + 1 - first;
+        least_ = first + want < settled_ ? 2 * want : settled_ + 1 - first;
         if (rows_ <= least_) rows_ += chunk_;
       } else {
         next_ = stop;
@@ -2120,7 +2120,7 @@ class RowWindows : public WindowRanges {
             place.tail = GroupStart(first, next_ - 1, parts);
             partition_ = place.tail > first ? place.tail : place.start;
           }
-          Release(first - std::min(first, reach_.before));
+          Release(std::max(place.start, first - std::min(first, reach_.before)));
           const auto held = size_t(std::ranges::lower_bound(starts_, next_ + reach_.after) - starts_.begin());
           job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
           job.state->Assign(std::span(held_).first(held), std::span(starts_).first(held), place,
@@ -2162,7 +2162,15 @@ class RowWindows : public WindowRanges {
   }
 
   // Whether the next range has all rows that it needs.
-  bool Arrived() const { return ended_ || received_ >= next_ + (Heavy() ? least_ : rows_) + reach_.after; }
+  bool Arrived() const { return ended_ || settled_ >= next_ + (Heavy() ? least_ : rows_); }
+
+  // Finds the rows for which all rows after them that functions read are there. Those can be many, such as for
+  // lead(x, 1000), but they end with the partition.
+  void Settle() {
+    settled_ = ended_ ? received_ : std::max(settled_, received_ - std::min(received_, reach_.after));
+    if (partitioned_ && settled_ < received_)
+      settled_ = GroupStart(settled_, received_ - 1, std::span(plan_.window->keys).first(plan_.window->partition_keys));
+  }
 
   // Whether the rows that are in no range yet take much of the memory. Then a range goes ahead with
   // some of those that are there. Its functions can write as much text again as it has. The sort
@@ -2278,6 +2286,7 @@ class RowWindows : public WindowRanges {
   std::pmr::vector<Batch> held_;
   std::pmr::vector<size_t> starts_;  // The first row of each held batch.
   size_t received_ = 0, next_ = 0;   // Rows taken from the input, and the start of the next range.
+  size_t settled_ = 0;               // The rows whose functions read nothing that is not there yet.
   size_t partition_ = 0;             // Where the partition of the row before the next range starts.
   bool ended_ = false;
 

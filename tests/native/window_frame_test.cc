@@ -530,8 +530,9 @@ void PartitionsAcrossRowRanges() {
 }
 
 // Rows with so much text that a range of the usual length would not fit the budget. A sort that may
-// spill then gives small batches, and ranges have to be as small.
-void WideRowsInShortMemory() {
+// spill then gives small batches, and ranges have to be as small. If an offset is longer than each partition,
+// the ranges must not wait for so many rows, or keep them.
+void WideRowsInShortMemory(int64_t offset, bool lead) {
   using namespace quixote::detail;
   Scoped steps(sort_step_rows, SortStepRows{.output = 100});
   const auto spill_dir = MakeTestDirectory("quixote-wide-windows-spill");
@@ -559,14 +560,14 @@ void WideRowsInShortMemory() {
     auto runtime = MakeTestRuntime({4, 1, 512 << 20, spill_dir});
     Session session(runtime, kLimit);
     auto stream = session.FromSource(std::make_shared<BatchesSource>(input))
-        .Window({"p"}, {{"o"}}, {RowNumber().Alias("n"), Col("t").Lag().Alias("before")})
-        .Select({Col("o"), Col("n"), Col("before").IsNull().Cast(Type::Int64).Alias("first")}).Stream();
+        .Window({"p"}, {{"o"}}, {RowNumber().Alias("n"), (lead ? Col("t").Lead(offset) : Col("t").Lag(offset)).Alias("other")})
+        .Select({Col("o"), Col("n"), Col("other").IsNull().Cast(Type::Int64).Alias("none")}).Stream();
     size_t row = 0;
     while (const auto batch = stream.Next()) {
       const auto table = Table::FromBatches(stream.schema(), {*batch});
-      const auto order = Values(table, 0), number = Values(table, 1), first = Values(table, 2);
+      const auto order = Values(table, 0), number = Values(table, 1), none = Values(table, 2);
       for (size_t i = 0; i < order.size(); ++i, ++row)
-        CHECK(order[i] == int64_t(row) && number[i] == int64_t(row % 4 + 1) && first[i] == int64_t(row % 4 == 0));
+        CHECK(order[i] == int64_t(row) && number[i] == int64_t(row % 4 + 1) && none[i] == int64_t((lead ? 3 - row % 4 : row % 4) < size_t(offset)));
     }
     CHECK(row == kRows);
   }
@@ -954,7 +955,7 @@ int main() {
   RunningTotalsAcrossRowRanges();
   FirstAndLastValuesAcrossRowRanges();
   PartitionsAcrossRowRanges();
-  WideRowsInShortMemory();
+  for (const int64_t offset : {1, 50}) for (const bool lead : {false, true}) WideRowsInShortMemory(offset, lead);
   TotalsOfAllRowsAcrossRowRanges();
   TotalsOfAllRowsBehindASpillingSort();
   TotalsOnlyForWindowsThatReadThem();
