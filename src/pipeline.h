@@ -159,7 +159,7 @@ struct OutputState {
   std::atomic<bool> stopped{false}, limit_reached{false};
 };
 
-// When and how far an ordered scan reads ahead. A test can lower the numbers.
+// When and how far an ordered scan reads ahead, and how far a scan divides row groups. A test can lower the numbers.
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
@@ -168,6 +168,10 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> ahead_bytes{16 << 20};
   // A query with less memory for each context does not read ahead. It needs all of it to get by.
   std::atomic<uint64_t> query_bytes{64 << 20};
+  // A row group that several contexts share has parts of 65,536 rows, or smaller ones if each of them still has
+  // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
+  // up to a quarter more CPU time.
+  std::atomic<uint64_t> part_bytes{4 << 20};
 };
 ReadAheadLimits& ReadAheadSettings();
 // What an ordered scan may read ahead, in bytes.

@@ -1097,6 +1097,26 @@ class Plan final : public ScanPlan {
     const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + pages / 3, 1 + dictionaries / 8});
     return indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
   }
+  // How many parts contexts may share a row group in. A part has 65,536 rows, or fewer if it still has `part_bytes`,
+  // because few rows can be much work, as with long strings. There are never more of these than the columns have
+  // pages, or each of them would decompress everything. For dictionaries the same holds as in PartsAhead.
+  uint64_t PartsShared(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes) const {
+    const auto by_rows = 1 + (uint64_t(group.rows) - 1) / range_rows;
+    const auto parts = group.indexed ? by_rows : std::min<uint64_t>(by_rows, kUnindexedReaders);
+    WorkingBound stored(UINT64_MAX);
+    for (auto c : columns) stored.Add(static_cast<uint64_t>(std::max<int64_t>(group.Column(c).uncompressed_bytes, 0)));
+    const auto by_bytes = std::min<uint64_t>(stored.bytes() / part_bytes, group.rows);
+    if (by_bytes <= by_rows) return parts;
+    const auto [pages, dictionaries, indexed] = PagingOf(group, columns);
+    if (dictionaries < 20) return parts;
+    return std::max(parts, std::min({by_bytes, pages, 1 + dictionaries / 8, indexed ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
+  }
+  // The bytes for PartsShared. Each reader holds whole pages, so with less memory only the rows count. A fetch reads
+  // few rows of each page, whatever the size. An application that reads its files itself gets no further requests.
+  uint64_t SharedPartBytes(uint64_t limit, size_t contexts) const {
+    const bool by_bytes = !positions && !reads_host_files && limit / contexts >= ReadAheadSettings().query_bytes;
+    return by_bytes ? ReadAheadSettings().part_bytes.load() : UINT64_MAX;
+  }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
     if (positions || hidden || projection.filtering || !projection.byte_lengths.empty() || coverage || reuse || std::ranges::any_of(projection.outputs,
@@ -1105,7 +1125,8 @@ class Plan final : public ScanPlan {
     // The same choice as in State::PlanRanges.
     const bool few = metadata.groups.size() <= contexts / 2;
     const bool may_split = std::ranges::any_of(metadata.groups, [&](const auto& g) {
-      return few ? g.rows > range_rows : g.rows && PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts) > 1;
+      return g.rows && (few ? PartsShared(g, projection.outputs, SharedPartBytes(cap, contexts))
+                            : PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts)) > 1;
     });
     WorkingBound variable(cap);
     for (const auto& group : metadata.groups) {
@@ -1318,9 +1339,10 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
     return total;
   }
-  uint64_t VisibleRows(const RowGroup& group) const {
-    const auto rows = static_cast<uint64_t>(group.rows);
-    return hidden ? rows - hidden->Count(group.ordinal, group.ordinal + rows) : rows;
+  uint64_t VisibleRows(const RowGroup& group) const { return VisibleRows(group, 0, group.rows); }
+  uint64_t VisibleRows(const RowGroup& group, int64_t begin, int64_t end) const {
+    const auto rows = static_cast<uint64_t>(end - begin);
+    return hidden ? rows - hidden->Count(group.ordinal + begin, group.ordinal + end) : rows;
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
   bool HidesRows() const override { return hidden != nullptr; }
@@ -1834,13 +1856,12 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uin
   for (const auto& group : groups)
     if (survives(group) && ++survivors > contexts / 2) return;
   if (!survivors) return;
+  const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   for (size_t g = 0; g < groups.size(); ++g) {
     const auto& group = groups[GroupAt(g)];
-    if (group.rows <= plan_.range_rows || !survives(group)) continue;
-    auto readers = contexts / survivors;
-    if (!group.indexed) readers = std::min(readers, kUnindexedReaders);
-    const auto count = std::min<uint64_t>(1 + (group.rows - 1) / plan_.range_rows, readers);
-    if (boundaries_.empty()) boundaries_.reserve(contexts - survivors);
+    if (!survives(group)) continue;
+    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes), contexts / survivors);
+    if (count > 1 && boundaries_.empty()) boundaries_.reserve(contexts - survivors);
     split(g, count);
   }
 }
@@ -2429,11 +2450,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     if (!MatchesKeys(layout, group, selected_, work.runtime_filters)) {
       if (auto* op = ProfileScope::Current()) {
-        ProfileSlot::Add(op->op.row_groups_pruned, 1);
-        ProfileSlot::Add(op->op.runtime_filter_rows_in, plan_.VisibleRows(group));
-        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, plan_.VisibleRows(group));
+        const auto rows = plan_.VisibleRows(group, context.begin, context.end);
+        if (!context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
+        ProfileSlot::Add(op->op.runtime_filter_rows_in, rows);
+        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, rows);
       }
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
     }
     context.row = context.begin;
     if (hidden_) context.hidden_at = hidden_->From(group.ordinal + context.begin);
