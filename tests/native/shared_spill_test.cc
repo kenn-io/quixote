@@ -257,6 +257,45 @@ void RowsThatFitStayInMemory() {
   CHECK(!runtime->stats().total_spilled_bytes);
 }
 
+// There is no room to copy this batch of the host as a whole, so it does not count yet. If it stayed in the channel until
+// memory is short, any number of them could pile up. So there is one at most, and the store copies it at once, by parts.
+void ALargeBatchDoesNotWait() {
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session host(runtime, 48 << 20);
+  const auto texts = [&](const char* length) {
+    return host.Sql(std::string("SELECT lpad('', ") + length + ", 'x') AS t FROM n LIMIT 5", {{"n", Numbers(host)}}).Collect();
+  };
+  const Table small = texts("1000"), large = texts("1000000");
+  const auto bytes = large.batches().front().num_rows() * 1'000'000;
+  Session session(runtime, bytes / 4 * 7);
+  const auto rows = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  rows->keeps_rows = true;
+  rows->max_buffered = 64;
+  const auto store = StoreRows(rows, part, large.schema(), 1);
+  bool counted = false, full = false, waits = false, stops = false, taken = false;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto& budget = state.budget();
+    BudgetResource resource(budget);
+    const auto add = [&](const Table& table) {
+      auto batch = OwnIfRoom(budget, &resource, table.batches().front(), *rows);
+      counted = Columns(batch).front().ChargedTo(*budget);
+      std::lock_guard lock(rows->mutex);
+      rows->PushBatch(std::move(batch));
+      full = rows->Full();
+    };
+    add(small);
+    waits = counted && !full && store(state, index) == InvokeResult::Waiting && rows->Count() == 1;
+    add(large);
+    stops = !counted && full;
+    while (rows->Count() && store(state, index) == InvokeResult::Ready) {}
+    taken = !rows->Count() && budget->state()->used >= bytes;
+    return InvokeResult::Finished;
+  }, {}, {}, 1);
+  query->Wait();
+  CHECK(waits && stops && taken);
+}
+
 // A thread adds rows and then asks the store to take them. If another one is in there, which may have looked before, the
 // first one goes on. So the other one has to look again, or nobody takes these rows.
 void AMissedContextIsMadeUpFor() {
@@ -316,6 +355,7 @@ int main() {
   HalfOfTheRoomIsForOthers();
   RowsOfAHostFunctionCount();
   RowsThatFitStayInMemory();
+  ALargeBatchDoesNotWait();
   AMissedContextIsMadeUpFor();
   AReaderLetsGoOfItsLastRows();
   TheLastReaderFreesTheRows();

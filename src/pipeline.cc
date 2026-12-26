@@ -1496,7 +1496,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (collect_ && output_->internal_sink)
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
         else if (output_->keeps_rows)
-          result = OwnIfRoom(budget_, resource_.get(), std::move(*result), output_->copying);
+          result = OwnIfRoom(budget_, resource_.get(), std::move(*result), *output_);
       }
     }
     if (held_) {

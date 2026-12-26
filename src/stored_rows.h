@@ -25,10 +25,9 @@ struct StoredRows {
 Invocation StoreRows(std::shared_ptr<OutputState> from, std::shared_ptr<SharedResult> part, Schema schema, size_t contexts);
 
 // Copies the columns of a batch for StoreRows that this query is not charged for. Several contexts do so with their
-// own batches, side by side, and `copying` counts the bytes. If the copies would take much of the memory, StoreRows
-// makes this one later, a part of the batch at a time.
-Batch OwnIfRoom(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch,
-                std::atomic<uint64_t>& copying);
+// own batches, side by side. If the copies would take much of the memory, StoreRows makes this one later, a part of the
+// batch at a time. Until then nothing shows how much memory it takes.
+Batch OwnIfRoom(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch, OutputState& output);
 
 std::shared_ptr<ScanPlan> ScanStoredRows(Schema schema, std::shared_ptr<const StoredRows> rows);
 }  // namespace quixote::detail

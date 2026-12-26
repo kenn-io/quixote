@@ -80,7 +80,7 @@ struct OutputState {
   size_t Unread() const noexcept { return keeps_rows ? 0 : Count(); }
   bool Full() const noexcept {
     if (!batch) return false;
-    return one_at_a_time || Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
+    return one_at_a_time || uncounted || Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
   }
   InvokeResult BlockProducer() noexcept {
     producer_blocked = true;
@@ -140,9 +140,11 @@ struct OutputState {
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
-  // The next stage keeps all batches. See OwnIfRoom, which counts in `copying` the bytes that contexts copy now.
+  // The next stage keeps all batches. See OwnIfRoom, which counts in `copying` the bytes that contexts copy now, and
+  // sets `uncounted` for good once it leaves a batch as it is.
   bool keeps_rows = false;
   std::atomic<uint64_t> copying{0};
+  std::atomic<bool> uncounted{false};
   // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
   bool one_at_a_time = false;
   // Internal set counts materialize one group per distinct input row.

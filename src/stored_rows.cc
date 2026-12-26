@@ -48,8 +48,8 @@ class RowStore {
 
   InvokeResult Invoke(QueryState& query, size_t index) {
     // With enough memory the rows can wait in the channel until it is full. So the steps of a thread do not take
-    // turns for each batch.
-    if (collecting_.load(std::memory_order_acquire) && !Short(*query.budget()->state())) {
+    // turns for each batch. But a batch that does not count yet is copied at once, or nobody sees that memory is short.
+    if (collecting_.load(std::memory_order_acquire) && !from_->uncounted && !Short(*query.budget()->state())) {
       std::lock_guard from_lock(from_->mutex);
       if (!from_->Full() && !from_->producer_blocked && !from_->finished) return InvokeResult::Waiting;
     }
@@ -82,8 +82,10 @@ class RowStore {
     }
     const uint64_t frame_bytes = std::min<uint64_t>(kFrameBytes, budget->state()->limit / 32);
     bool wake_producer = false, took = false;
-    // While a write runs, only as much more as the next one takes.
-    while (!eof_ && (!writing_ || waiting_bytes_ < 2 * frame_bytes)) {
+    // Once rows go to disk, only take as much as the next write needs. The rows of a large batch stay in memory until all
+    // of them are written, so what comes in with each write would add up.
+    const auto enough = [&] { return waiting_bytes_ >= (writing_ ? 2 : 1) * frame_bytes; };
+    while (!eof_ && !((writing_ || (to_disk_ && !no_room_)) && enough())) {
       if (!source_) {
         std::lock_guard from_lock(from_->mutex);
         source_ = from_->TakeBatch(&wake_producer);
@@ -110,7 +112,6 @@ class RowStore {
       }
       if (copied && !Charged(*copied, *budget)) break;
       copied.reset();
-      if (to_disk_ && !no_room_ && waiting_bytes_ >= frame_bytes) break;
     }
     if (wake_producer) query.Wake();
     if (to_disk_ && !no_room_ && !writing_ && !batches_->empty() && (eof_ || waiting_bytes_ >= frame_bytes)) {
@@ -370,16 +371,18 @@ Invocation StoreRows(std::shared_ptr<OutputState> from, std::shared_ptr<SharedRe
   return [store = std::move(store)](QueryState& query, size_t index) { return store->Invoke(query, index); };
 }
 
-Batch OwnIfRoom(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch,
-                std::atomic<uint64_t>& copying) {
+Batch OwnIfRoom(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch, OutputState& output) {
   if (Charged(batch, *budget)) return batch;
   struct Share {
     Share(std::atomic<uint64_t>& a, uint64_t b) : all(a), bytes(b), before(a.fetch_add(b, std::memory_order_relaxed)) {}
     ~Share() { all.fetch_sub(bytes, std::memory_order_relaxed); }
     std::atomic<uint64_t>& all;
     const uint64_t bytes, before;
-  } const share(copying, RangeBytes(batch, 0, batch.num_rows()));
-  if (share.before + share.bytes > budget->state()->Available() / 2) return batch;
+  } const share(output.copying, RangeBytes(batch, 0, batch.num_rows()));
+  if (share.before + share.bytes > budget->state()->Available() / 2) {
+    output.uncounted = true;
+    return batch;
+  }
   return OwnSharedBuffers(budget, resource, std::move(batch));
 }
 

@@ -85,6 +85,16 @@ def test_a_batch_larger_than_the_limit(tmp_path):
     assert result.to_pylist() == [{"n": 18_999, "s": 19_000 * 300}] and spilled > 19_000 * 300
 
 
+@pytest.mark.parametrize("mib", [11, 12, 15, 16])
+def test_large_batches_are_written_before_more_come_in(tmp_path, mib):
+    # A batch of 4 MiB stays in memory until the last of its 8 rows is on disk. If a new row came in with each write,
+    # these would need as much again.
+    batch = pa.record_batch({"text": [letter * (512 << 10) for letter in "abcdefgh"]})
+    query = "WITH p AS (SELECT text FROM t LIMIT 1000) SELECT count(*) AS n FROM p WHERE text < 'c' UNION ALL SELECT sum(length(text)) FROM p"
+    result, spilled = run(pa.Table.from_batches([batch] * 10), query, tmp_path, 1, f"{mib} MiB")
+    assert result.to_pylist() == [{"n": 20}, {"n": 80 * (512 << 10)}] and spilled
+
+
 def test_metadata_of_the_columns(rows, tmp_path):
     named = rows.replace_schema_metadata({"origin": "test"}).cast(pa.schema(
         [field.with_metadata({"unit": field.name}) for field in rows.schema], metadata={"origin": "test"}))
