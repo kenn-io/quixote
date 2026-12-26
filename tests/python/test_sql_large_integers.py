@@ -57,6 +57,17 @@ def test_values(session, duck, value):
     assert pa.table(session.sql(sql).collect())["v"].to_pylist() == duck.sql(sql).to_arrow_table()["v"].to_pylist()
 
 
+@pytest.mark.parametrize("divisor", ["4", "-3", "(b + 1)", f"{2**63}::UBIGINT", "i"])
+def test_quotients_are_whole(session, duck, divisor):
+    sql = f"SELECT u // {divisor} AS q, {divisor} // u AS other, u % {divisor} AS r FROM t WHERE u > 0 AND {divisor} <> 0 ORDER BY k"
+    assert pa.table(session.sql(sql).collect()).to_pylist() == duck.sql(sql).to_arrow_table().to_pylist()
+
+
+def test_a_quotient_by_zero_is_an_error(session):
+    with pytest.raises(ValueError, match="invalid integer division"):
+        session.sql("SELECT u // i FROM t").collect()
+
+
 def test_types(session):
     row = pa.table(session.sql(f"SELECT {2**63 - 1} AS a, {2**63} AS b, -{2**63} AS c, -{2**63 + 1} AS d, 0000000000000000000000001 AS e").collect())
     assert row.schema.types == [pa.int64(), pa.decimal128(19, 0), pa.int64(), pa.decimal128(19, 0), pa.int64()]

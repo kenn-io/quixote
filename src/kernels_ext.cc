@@ -344,7 +344,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
         const double y = FloatValue(b, type);
         if (y == 0.0) ok = false;
         else v = std::bit_cast<int64_t>(FloatValue(a, type) / y);
-      } else if (b == 0 || (!type.is_unsigned_integer() && a == IntegerMinimum(type) && b == -1)) {
+      } else if (b == 0 || (b == -1 && type.integer_bits() && a == IntegerMinimum(type))) {
         ok = false;
       } else {
         v = a / b;

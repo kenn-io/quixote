@@ -377,6 +377,10 @@ struct ExprAccess {
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
+  // IntDivide() for whole numbers that only DECIMAL(20, 0) can both hold, as a UBIGINT and a BIGINT. Other decimals divide as Float64.
+  static Expr WholeQuotient(Expr left, Expr right) {
+    return Make({Op::IntDivide, {}, 0, Type::Decimal128(20, 0), std::move(left.node_), std::move(right.node_)});
+  }
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);

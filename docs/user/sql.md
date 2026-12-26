@@ -411,7 +411,8 @@ is special about some of them.
   integers are not supported.
 - `/` returns a floating-point result. `//` performs truncating integer division
   on integers (raising on zero or signed-minimum overflow) and floating-point
-  division with a zero check on floats and decimals, matching DuckDB.
+  division with a zero check on floats and decimals, matching DuckDB. `//` and `%`
+  of a `UBIGINT` and a signed number, such as `id // 10`, return a `DECIMAL(20, 0)`.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.

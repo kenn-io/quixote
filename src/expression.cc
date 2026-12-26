@@ -2053,7 +2053,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   // Both operands are bound: nothing below calls this function again.
   return [&]() QUIXOTE_OWN_FRAME -> Binding {
     const bool arithmetic = node.op == Op::Modulo || node.op == Op::IntDivide || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
-    if (node.op == Op::IntDivide && Numeric(left.field.type) && Numeric(right.field.type) &&
+    if (node.op == Op::IntDivide && node.type.id() != TypeId::Decimal128 && Numeric(left.field.type) && Numeric(right.field.type) &&
         (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
       Widen(left, Type::Float64);
       Widen(right, Type::Float64);
@@ -2107,7 +2107,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->right = right.expr;
     result->type = binding.field.type =
         node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
-    if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
+    if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo && node.op != Op::IntDivide) {
       const auto lhs = left.field.type, rhs = right.field.type;
       const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
       if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");

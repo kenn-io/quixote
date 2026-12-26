@@ -3521,10 +3521,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         if (op == "/") return {lu.expr.Divide(ru.expr), lu.type == Type::Float32 ? Type::Float32 : Type::Float64, false, nullptr};
         if (op == "//") {
-          if (lu.type.id() == TypeId::Decimal128) {
-            lu = CoerceTo(st, std::move(lu), Type::Float64, ast.pos);
-            ru = CoerceTo(st, std::move(ru), Type::Float64, ast.pos);
-          }
+          // Two whole numbers, as the types that are DECIMAL themselves were divided above.
+          if (lu.type.id() == TypeId::Decimal128)
+            return {detail::ExprAccess::WholeQuotient(std::move(lu.expr), std::move(ru.expr)), lu.type, false, nullptr};
           return {lu.expr.IntDivide(ru.expr), lu.type, false, nullptr};
         }
         return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
