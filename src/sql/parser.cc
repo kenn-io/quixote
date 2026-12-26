@@ -1516,6 +1516,18 @@ class Parser {
     ref->catalog = std::move(c);
     ref->schema = std::move(s);
     ref->name = std::move(n);
+    // AT is also a name: FROM t at, and FROM t at (version) has a name for a column.
+    if (AtKw("at") && AtSym("(", 1) && AtSym("=>", 3)) {
+      Advance();
+      Advance();
+      ref->at_time = AtKw("timestamp");
+      if (!ref->at_time && !AtKw("version")) Fail(Peek().pos, "AT takes VERSION => or TIMESTAMP =>, not " + Peek().text);
+      Advance();
+      Advance();
+      ref->at.push_back(ParseExpr());
+      SetNesting(*ref);
+      ExpectSym(")");
+    }
     ref->alias = ParseOptionalTableAlias();
     if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
     return ref;
@@ -2940,6 +2952,7 @@ void SetNesting(TableRefAst& table) {
   parts.Add(table.subquery);
   parts.Add(table.values_rows);
   parts.Add(table.func_args);
+  parts.Add(table.at);
   SetFrom(table, parts);
 }
 

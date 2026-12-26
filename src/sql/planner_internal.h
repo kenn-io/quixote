@@ -253,6 +253,7 @@ struct StatementState {
       : StatementState(active, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
+  ~StatementState();
   void Check() const { active.Check(); }
 
   const detail::ActiveStatement& active;  // for calls to the host
@@ -260,14 +261,18 @@ struct StatementState {
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
   const detail::CatalogSnapshot catalog;
-  // The wall clock in UTC, for current_date, now() and so on.
+  // The wall clock in UTC, for current_date, now() and so on. That of the statement around this one, if any.
   const int64_t time_us;
-  detail::HostTables host_tables;
+  detail::HostTables function_tables;  // calls of table functions
+  // Shared with a statement around this one. See ActiveStatement::Reads.
+  detail::StatementReads& reads;
   // What registering files has left for the first statement that reads any.
   std::unique_ptr<detail::OpenedFilesMap> left_open;
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
+  detail::StatementReads own_reads_;
+  detail::StatementReads* const previous_reads_;
 };
 
 struct PlannerState {
@@ -443,6 +448,8 @@ std::shared_ptr<const detail::HostTableFunction> FindTableFunction(const Planner
 // whose type is then recorded.
 std::optional<detail::TableFunctionArguments> ArgumentsOfCall(PlannerState& st, const std::string& name,
                                                               const TableFunction& function, const TableRefAst& ref);
+// What stands in AT (...) behind the name of a table, if anything.
+std::optional<TableVersion> VersionOf(PlannerState& st, const TableRefAst& ref);
 
 // A SELECT while it is planned, for the subqueries in it.
 struct PlannedSelect {

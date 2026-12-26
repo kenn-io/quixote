@@ -120,6 +120,7 @@ void RefuseInFrom(const PlannerState& st, const TableRefAst& ref) {
   detail::CheckStack(ref.nesting);
   if (ref.on) RefuseHostCalls(st, *ref.on, "ON");
   for (const auto& arg : ref.func_args) RefuseHostCalls(st, arg, "a table function");
+  for (const auto& value : ref.at) RefuseHostCalls(st, value, "AT");
   if (ref.left) RefuseInFrom(st, *ref.left);
   if (ref.right) RefuseInFrom(st, *ref.right);
 }

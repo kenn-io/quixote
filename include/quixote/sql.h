@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -9,6 +10,7 @@
 
 #include "quixote/query.h"
 #include "quixote/bind_context.h"
+#include "quixote/value.h"
 
 namespace quixote {
 
@@ -26,10 +28,47 @@ struct CatalogEntry {
   Schema table_schema;
 };
 
+// The name of a table in a host's catalog, spelled as in the statement. Valid during the call that gets it.
+struct TableName {
+  std::string_view schema, table;
+};
+
+// Which version of a table a statement asks for.
+struct TableVersion {
+  // Number: AT (VERSION => 3), a BIGINT. Name: AT (VERSION => 'monday'), a VARCHAR, such as a tag or a branch.
+  // Time: AT (TIMESTAMP => TIMESTAMP '2026-01-01 12:00:00'), a TIMESTAMP, with a time zone if it was written with one.
+  enum class Kind : uint8_t { Number, Name, Time };
+  Kind kind;
+  Value value;
+};
+
+// EXPERIMENTAL: this can still change. What a catalog gives to one statement, so that all tables of the statement
+// are from one moment. All calls come on the thread that plans the statement, without a lock of Quixote. One can
+// come inside another: if an answer needs SQL, such as that of a view, the tables in it are looked up here before
+// the first call has returned. So do not hold a lock of your own for that time, and take the token from the
+// context of each call.
+// Quixote releases the object when the statement is planned, or cannot be, and before it reads any row. So a query
+// must keep what it needs itself, such as a pin of the snapshot. It can be dropped without a run, or run several times.
+class QUIXOTE_EXPORT CatalogTransaction {
+ public:
+  virtual ~CatalogTransaction() = default;
+  // As Catalog::ResolveTable.
+  virtual std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) = 0;
+  // The table as it was at `version`. If it is gone or never was, say so with an exception. Unless this is
+  // overridden, a statement that asks for a version fails.
+  virtual std::optional<Query> ResolveTableAt(const BindContext& context, const TableName& name,
+                                              const TableVersion& version);
+};
+
 // Tables that the host looks up when SQL names them (Session::RegisterCatalog).
 class QUIXOTE_EXPORT Catalog {
  public:
   virtual ~Catalog() = default;
+  // EXPERIMENTAL: this can still change. Comes before the first table of this catalog that a statement names. All
+  // tables of the statement come from what it returns, also those of statements that the host plans or runs on the
+  // same thread and session to find a table, such as a view. Statements can overlap, so each has its own.
+  // Unless this is overridden, or if it returns nothing, Quixote asks ResolveTable() below.
+  virtual std::shared_ptr<CatalogTransaction> Begin(const BindContext& context);
   // Returns the table as a query of `context.session()`, or nothing if there is no such table. Quixote calls
   // this while it plans a statement, once for each table that the statement names, on the thread that plans
   // it and without a lock. Several threads can call it at once. `schema` and `table` are spelled as in the

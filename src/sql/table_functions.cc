@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Functions of the host in FROM (Session::RegisterTableFunction). The planner evaluates the
 // arguments of a call, which are constants, and asks the host for a query with their values.
+// The version in FROM t AT (VERSION => 3) is such a constant too.
 #include "table_function.h"
 
 #include <algorithm>
@@ -270,5 +271,38 @@ std::optional<detail::TableFunctionArguments> ArgumentsOfCall(PlannerState& st, 
   }
   if (!all_known) return std::nullopt;
   return values;
+}
+
+std::optional<TableVersion> VersionOf(PlannerState& st, const TableRefAst& ref) {
+  if (ref.at.empty()) return {};
+  const auto& ast = ref.at.front();
+  const auto pos = ast.pos;
+  const std::string what = ref.at_time ? "AT (TIMESTAMP => ...)" : "AT (VERSION => ...)";
+  if (!IsStandaloneExpr(ast, true))
+    Fail(pos, what + " requires a constant, not a column, a subquery, an aggregate or a window function", ErrorCode::NotImplemented);
+  const auto refs_before = st.param_refs_seen;
+  auto value = BindExpr(st, ast, {});
+  if (st.param_refs_seen != refs_before) Fail(pos, what + " needs a value for each parameter of the statement in it");
+  const auto refuse = [&](const std::string& got) {
+    Fail(pos, what + (ref.at_time ? " takes a timestamp or a date, not " : " takes a whole number or a text, not ") + got, ErrorCode::Type);
+  };
+  if (value.is_untyped_null) refuse("NULL");
+  if (value.type.is_nested()) refuse(value.type.ToString());
+  value.expr = Evaluate(st, what, value, pos);
+  const auto given = ValueOf(value.expr);
+  if (given.is_null()) refuse("NULL");
+  if (ref.at_time) {
+    if (value.type.id() == TypeId::Timestamp) return TableVersion{TableVersion::Kind::Time, given};
+    if (!value.type.is_date() && !(value.type.is_text() && value.literal_ast)) refuse(value.type.ToString());
+    const auto type = Type::Timestamp(TimeUnit::Micro);
+    const auto time = Convert(st, value, type, what + " takes " + type.ToString() + ", ", pos);
+    if (!time) refuse("'" + given.ToString() + "'; write TIMESTAMP '...' with its time zone");
+    return TableVersion{TableVersion::Kind::Time, *time};
+  }
+  if (value.type.is_text()) return TableVersion{TableVersion::Kind::Name, Value::Utf8(given.as_string())};
+  if (!IsNumeric(value.type) || value.type.is_floating()) refuse(value.type.ToString());
+  const auto number = Convert(st, value, Type::Int64, what + " takes a whole number, ", pos);
+  if (!number) refuse(given.ToString());
+  return TableVersion{TableVersion::Kind::Number, *number};
 }
 }  // namespace quixote::sql
