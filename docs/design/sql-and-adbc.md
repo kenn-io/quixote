@@ -140,15 +140,33 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
   `Query`. Every planner state of a statement shares the answers. Looking up a name that
-  the thread is already looking up is an error, as a cyclic view is.
-  `Catalog::BeginStatement` can return an object for the statement that answers instead, so that all tables come
-  from one snapshot. `StatementReads` has these objects and their answers until the last
-  planning ends, and with them the registered catalogs and the time of the statement. A
+  the thread is already looking up is an error, as a cyclic view is, unless a lookup has
+  put another catalog with transactions in its place. `Catalog::BeginStatement` can return
+  an object for the statement that answers instead, so that all tables come from one
+  snapshot. `StatementReads` has these objects and their answers until the last planning
+  ends, and with them the registered catalogs and the time of the statement. A
   statement that the host plans to find an answer uses those of the statement around it,
   which it finds through `ActiveStatement::Reads`. A version in `AT (...)` is part of
   the key of an answer, like the arguments of a table function. A list of tables
   (`ListTables`, ADBC `GetObjects`) plans views without host catalogs, so it never asks
   one.
+- **Writes to a host's table** (`HostWrite`): `INSERT` into a name of a host catalog asks
+  `CatalogTransaction::ResolveWriteTarget` once, however often the statement is planned. From
+  that answer on, one `Commit` or `Rollback` follows; the destructor rolls back, so a
+  statement that is only planned does too. The object keeps the transaction, while those
+  of the other catalogs end with the planning. Such a statement never shares the
+  transaction or the time of a statement around it, because it ends its own
+  (`StatementState::ReadAlone`). The thread of the caller reads the query as a stream and
+  gives each batch to the one writer. A stream says that it has ended only when all tasks
+  of the query have, so an error behind a `LIMIT` still prevents the commit. While the
+  thread is in the host, nobody looks at the query. So the cancel hook of the query, which
+  also runs when it fails, cancels the token of the writer. An exception of the host ends
+  the query through `QueryAccess::End`, which throws the query's own error if that came
+  first. The query may be over when the host refuses its last batch, so the exception is
+  kept apart and thrown after that. The host cannot collect another query of the runtime
+  while it takes rows (`RuntimeAccess::GiveRows`), since the first one keeps its memory
+  until then. From `Commit` on, an error stays as it is, even if the
+  statement was cancelled.
 - **Active statements** (`ActiveStatement`): the runtime lists each statement from
   before it is parsed until it ends, so that a cancel finds it while it is planned and
   has no query yet. `Session::Cancel()`, both `Close()` and the shutdown at the end of a

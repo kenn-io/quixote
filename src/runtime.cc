@@ -28,6 +28,7 @@
 #include "executor.h"
 #include "quixote/error.h"
 #include "task_trace.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 
@@ -100,9 +101,10 @@ struct RuntimeState : MemoryObserver {
     }
   };
 
-  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> waiting_threads)
+  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> io_executor,
+               std::unique_ptr<Executor> waiting_threads)
       : options(options), ledger(std::make_shared<MemoryLedger>()),
-        cpu(std::move(cpu_executor)), io(MakeThreadPool(options.io_threads)), waiting(std::move(waiting_threads)),
+        cpu(std::move(cpu_executor)), io(std::move(io_executor)), waiting(std::move(waiting_threads)),
         metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes() + waiting->metadata_bytes()) {
     (void)QueryCancelled();  // before it is needed
   }
@@ -119,13 +121,13 @@ struct RuntimeState : MemoryObserver {
     return (cpu && cpu->IsWorker()) || (io && io->IsWorker()) || (waiting && waiting->IsWorker());
   }
 
-  // This thread runs the body of a task, a cancel hook or the cleanup of a query. The runtime pumps when
-  // that is over. Code of the host can run in there, on a worker or on a thread that called the runtime.
-  // A TBB worker can run one task inside another.
+  // This thread runs the body of a task, a cancel hook or the cleanup of a query, or code of the host that takes the
+  // rows of a query (`takes_rows`). The runtime pumps when that is over. Code of the host can run in there, on a worker
+  // or on a thread that called the runtime. A TBB worker can run one task inside another.
   class Frame {
    public:
-    explicit Frame(const RuntimeState& runtime, bool cpu_task = false) noexcept
-        : runtime_(&runtime), outer_(std::exchange(current_, this)), cpu_task_(cpu_task) {}
+    explicit Frame(const RuntimeState& runtime, bool cpu_task = false, bool takes_rows = false) noexcept
+        : runtime_(&runtime), outer_(std::exchange(current_, this)), cpu_task_(cpu_task), takes_rows_(takes_rows) {}
     ~Frame() { current_ = outer_; }
     Frame(const Frame&) = delete;
     Frame& operator=(const Frame&) = delete;
@@ -139,12 +141,17 @@ struct RuntimeState : MemoryObserver {
         if (frame->runtime_ == &runtime && frame->cpu_task_) return true;
       return false;
     }
+    static bool TakesRows(const RuntimeState& runtime) noexcept {
+      for (auto* frame = current_; frame; frame = frame->outer_)
+        if (frame->runtime_ == &runtime) return frame->takes_rows_;
+      return false;
+    }
 
    private:
     static thread_local const Frame* current_;
     const RuntimeState* runtime_;
     const Frame* outer_;
-    bool cpu_task_;
+    bool cpu_task_, takes_rows_;
   };
 
   // Whether this thread may wait for queries. In a frame, or on a worker, they can wait for this very thread.
@@ -183,6 +190,10 @@ struct RuntimeState : MemoryObserver {
   void CheckExternal() const {
     if (IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+    }
+    if (Frame::TakesRows(*this)) {
+      throw EngineError(ErrorCode::Invalid, "code that takes the rows of a query, such as TableWriter::Insert(), cannot wait for "
+                                            "another query of the same runtime or close it");
     }
     if (!MayWait()) {
       throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread, and this one runs a query of "
@@ -1456,6 +1467,11 @@ void RuntimeAccess::CheckExternal(const SessionBinding& binding) {
   binding.runtime->state_->CheckExternal();
 }
 
+void RuntimeAccess::GiveRows(const Session& session, const std::function<void()>& call) {
+  const RuntimeState::Frame frame(*Bind(session).runtime->state_, false, true);
+  call();
+}
+
 std::shared_ptr<MemoryLedger> RuntimeAccess::Ledger(const SessionBinding& binding) {
   return binding.runtime->state_->ledger;
 }
@@ -1609,11 +1625,13 @@ Runtime::~Runtime() {
   else detail::RuntimeState::CloseElsewhere(state_);
 }
 std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
-    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)()) {
+    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)(),
+    std::unique_ptr<Executor> (*make_io)(std::size_t)) {
   if (options.cpu_threads == 0 || options.io_threads == 0 || options.memory_limit == 0) {
     throw EngineError(ErrorCode::Invalid, "runtime capacities must be positive");
   }
-  auto state = std::make_shared<RuntimeState>(options, make_cpu(options.cpu_threads), make_waiting());
+  auto cpu = make_cpu(options.cpu_threads);  // First, because a test can make the other one of it.
+  auto state = std::make_shared<RuntimeState>(options, std::move(cpu), make_io(options.io_threads), make_waiting());
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
@@ -1728,6 +1746,13 @@ TableVersion::TableVersion(Value value) : value_(std::move(value)) {
   if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
     throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
                                            (value_.is_null() ? "NULL" : value_.type().ToString()));
+  if (id != TypeId::Timestamp || value_.type().unit() == TimeUnit::Micro) return;
+  const auto unit = value_.type().unit();
+  int64_t micros = 0, back = 0;
+  if (!detail::ConvertTicks(value_.as_int64(), unit, TimeUnit::Micro, micros) ||
+      !detail::ConvertTicks(micros, TimeUnit::Micro, unit, back) || back != value_.as_int64())
+    throw EngineError(ErrorCode::Type, "the time of a version has microseconds, which cannot hold " + value_.ToString());
+  value_ = Value::Temporal(Type::Timestamp(TimeUnit::Micro, std::string(value_.type().timezone())), micros);
 }
 
 TableVersion::Kind TableVersion::kind() const noexcept {

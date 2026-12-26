@@ -194,13 +194,17 @@ struct RuntimeAccess {
   static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
-      std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)() = MakeWaitingThreads);
+      std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)() = MakeWaitingThreads,
+      std::unique_ptr<Executor> (*make_io)(std::size_t) = MakeThreadPool);
   // Cancels the queries that run now and waits for them, but not longer than `wait`. Returns how many
   // tasks are left, at least one for each query. The runtime stays open.
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);
   static SessionBinding Bind(const Session& session);
   static void CheckProcess(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);
+  // Runs `call`, code of the host that takes rows of a query which has not ended. Until the call returns, the query
+  // keeps its memory. Another query that waits for that would never begin, so CheckExternal() fails inside.
+  static void GiveRows(const Session& session, const std::function<void()>& call);
   static std::size_t IoCapacity(const SessionBinding&);
   static std::size_t CpuCapacity(const SessionBinding& binding);
   // How many queries the runtime has now, those that wait for memory included.

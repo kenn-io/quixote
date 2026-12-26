@@ -3,6 +3,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
+#include "host_defaults.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/query.h"
@@ -23,12 +24,13 @@ constexpr uint64_t kMany = 1'000'000'000;
 // Whether contexts that read `rows` rows in all find more groups than the limit. `key` gives the key of a row. The
 // contexts take slices of the input in turn. One of so many rows passes a filter.
 template<class Key>
-bool FindsMany(uint64_t rows, Key key, uint64_t input_rows = kMany, size_t contexts = 4, uint64_t sparse = 1) {
+bool FindsMany(uint64_t rows, Key key, uint64_t input_rows = kMany, size_t contexts = 4, uint64_t sparse = 1,
+               size_t usual = kLimit) {
   constexpr uint64_t slice = 32'768;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
   std::pmr::monotonic_buffer_resource memory;
-  GroupCensus census(&memory);
+  GroupCensus census(&memory, usual, kLimit);
   std::vector<GroupContext> groups(contexts);
   for (auto& context : groups) context.Init(&memory, plan);
   for (uint64_t first = 0; first < rows; first += slice) {
@@ -40,9 +42,10 @@ bool FindsMany(uint64_t rows, Key key, uint64_t input_rows = kMany, size_t conte
       context.state->FindOrInsert({&k, 1}, {&valid, 1}, HashGroupKey(0, k, true));
     }
     context.read_rows += (end - first) * sparse;
-    census.Add(context, end - first);
+    context.kept_rows += end - first;
+    census.Add(context);
   }
-  return census.ManyGroups(kLimit, input_rows, contexts);
+  return census.ManyGroups(input_rows, contexts);
 }
 
 int64_t Scattered(uint64_t row, uint64_t groups) {
@@ -66,6 +69,77 @@ void AllContextsTogetherCountTheGroups() {
   for (uint64_t rows = 32'768; rows < enough; rows += 32'768) CHECK(!FindsMany(rows, in_turn(125'000)));
   // Groups that repeat do not look like more after more rows.
   CHECK(!FindsMany(4 * enough, scattered(100'000)));
+}
+
+void GroupsThatRepeatStayInTheirTable() {
+  const auto many = [](uint64_t groups, uint64_t input_rows, uint64_t sparse = 1) {
+    return FindsMany(4 * kLimit, [=](uint64_t row) { return int64_t(row % groups); }, input_rows, 4, sparse, 32'768);
+  };
+  // Of 1.6 million rows, each of four contexts gets 400,000. It meets 90,000 groups four times, but not 110,000.
+  CHECK(!many(90'000, 1'600'000) && many(110'000, 1'600'000));
+  // The same if a filter leaves so many.
+  CHECK(!many(90'000, 12'800'000, 8) && many(110'000, 12'800'000, 8));
+  // The usual number may stay in any case, and more than the limit never.
+  CHECK(!many(30'000, 400'000) && many(40'000, 400'000));
+  CHECK(many(150'000, kMany));
+}
+
+// Keys that come in turn and ascend are first kept as ranges, which nobody counts. These rows are not lost to a filter.
+void RowsBeforeTheCountAreKept() {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  std::pmr::monotonic_buffer_resource memory;
+  GroupCensus census(&memory, 32'768, kLimit);
+  GroupContext context;
+  context.Init(&memory, plan);
+  for (int64_t k = 0; k < 100'000; ++k) {
+    const uint8_t valid = 1;
+    context.state->FindOrInsert({&k, 1}, {&valid, 1}, HashGroupKey(0, k, true));
+  }
+  // Three of four batches were not added when they came.
+  context.read_rows = context.kept_rows = 400'000;
+  census.Add(context);
+  CHECK(!census.ManyGroups(450'000, 1) && census.ManyGroups(350'000, 1));
+}
+
+void TablesMayFillTheCache() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto limit = [&](std::vector<Expr> keys, std::vector<Expr> values, size_t cache, size_t contexts = 8,
+                         uint64_t memory = uint64_t{64} << 30) {
+    return RadixGroupState::TableLimit(BindGroupBy(BindInput(schema), std::move(keys), std::move(values)), contexts, cache, memory);
+  };
+  constexpr size_t cache = 16 << 20;
+  const auto one = limit({Col("k")}, {CountRows()}, cache);
+  // A group of a number and a count takes 40 to 60 bytes.
+  CHECK(one > cache / 60 && one < cache / 40);
+  CHECK(limit({Col("k")}, {CountRows()}, cache / 2) == one / 2);
+  // Larger groups fill it sooner.
+  CHECK(limit({Col("k")}, {CountRows(), Col("v").Sum(), Col("v").Max()}, cache) < one);
+  CHECK(limit({Col("t")}, {CountRows()}, cache) < one && limit({Col("k"), Col("v")}, {CountRows()}, cache) < one);
+  // The tables of all contexts take 128 MiB at most, so 16 MiB for each of eight, or an eighth of the memory.
+  CHECK(limit({Col("k")}, {CountRows()}, 2 * cache) == one && limit({Col("k")}, {CountRows()}, 2 * cache, 4) == 2 * one);
+  CHECK(limit({Col("k")}, {CountRows()}, cache, 8, 512 << 20) == one / 2);
+  // Never less than without a cache: that depends on the contexts.
+  CHECK(limit({Col("k")}, {CountRows()}, 1) == 131'072 && limit({Col("k")}, {CountRows()}, 1, 32) == 32'768);
+}
+
+void ThreadsShareTheLastCaches() {
+  using Caches = std::vector<size_t>;
+  constexpr size_t mib = 1 << 20;
+  const Caches eight(8, 32 * mib);
+  // No thread has more than one cache. If there are more threads than caches, they share.
+  CHECK(LastCacheBytes(1, eight) == 32 * mib && LastCacheBytes(8, eight) == 32 * mib);
+  CHECK(LastCacheBytes(16, eight) == 16 * mib && LastCacheBytes(64, eight) == 4 * mib);
+  CHECK(LastCacheBytes(8, Caches{32 * mib}) == 4 * mib);
+  // Two kinds of cores.
+  CHECK(LastCacheBytes(4, Caches{16 * mib, 4 * mib}) == 5 * mib && LastCacheBytes(1, Caches{16 * mib, 4 * mib}) == 16 * mib);
+  // The system does not say.
+  CHECK(LastCacheBytes(8, Caches{}) == 4 * mib);
+  CHECK(LastCacheBytes(1) >= 256 << 10 && LastCacheBytes(1 << 20) <= LastCacheBytes(1));
+
+  using Cpus = std::vector<size_t>;
+  CHECK((ParseCpuList("0-3,8,10-11") == Cpus{0, 1, 2, 3, 8, 10, 11}) && ParseCpuList("5") == Cpus{5});
+  for (const char* wrong : {"", "a", "3-", "3-1", "1,,2", "1 2", "0-99999999"}) CHECK(ParseCpuList(wrong).empty());
 }
 
 void SmallInputsDoNotRepayPartitions() {
@@ -114,7 +188,7 @@ bool Partitions(int64_t groups, bool in_turn = false, bool source = false) {
 
 void QueriesPartitionWhenItPays() {
   CHECK(Partitions(400'000));
-  // The limit of two contexts is 131,072 groups.
+  // The limit of two contexts is 131,072 groups, or more.
   CHECK(!Partitions(40'000) && !Partitions(125'000, true));
 }
 
@@ -180,6 +254,10 @@ void RowsThatAScanDropsDoNotCount() {
 
 int main() try {
   AllContextsTogetherCountTheGroups();
+  GroupsThatRepeatStayInTheirTable();
+  RowsBeforeTheCountAreKept();
+  TablesMayFillTheCache();
+  ThreadsShareTheLastCaches();
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
   RowsThatAScanDropsDoNotCount();

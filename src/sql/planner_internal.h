@@ -18,6 +18,7 @@
 #include "active_statement.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
+#include "sql/host_write.h"
 #include "sql/types.h"
 #include "stack_guard.h"
 #include "quixote/table_function.h"
@@ -263,17 +264,24 @@ struct StatementState {
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
   const detail::CatalogSnapshot catalog;
-  // The wall clock in UTC, for current_date, now() and so on. That of the statement around this one, if any.
-  const int64_t time_us;
+  // The wall clock in UTC, for current_date, now() and so on. That of the statement around this one, if any. Only
+  // ReadAlone() changes it, before anything is planned with it.
+  int64_t time_us;
   // Calls of table functions, and tables of catalogs that do not promise one moment for a statement.
   detail::HostTables host_tables;
   // Shared with a statement around this one. See ActiveStatement::Reads.
-  detail::StatementReads& reads;
+  detail::StatementReads* reads;
+  // The table of a host that the statement writes to. It is asked for once, however often the statement is planned.
+  std::unique_ptr<HostWrite> write;
+  // For a statement that writes to a catalog of the host. It ends the transaction, so it cannot share the one of a
+  // statement around it. Comes before it reads anything.
+  void ReadAlone() noexcept;
   // What registering files has left for the first statement that reads any.
   std::unique_ptr<detail::OpenedFilesMap> left_open;
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
+  const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;
 };
