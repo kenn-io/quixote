@@ -4,7 +4,7 @@ from adbc_driver_manager import dbapi
 
 orders = pa.table({"region": ["east", "west", "east"], "amount": [120, 75, 30]})
 
-with dbapi.connect(driver="quixote") as conn, conn.cursor() as cur:
+with dbapi.connect(driver="quixote", autocommit=True) as conn, conn.cursor() as cur:
     cur.adbc_ingest("orders", orders, mode="create")
     cur.execute(
         """
