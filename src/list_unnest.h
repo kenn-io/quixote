@@ -17,10 +17,17 @@ struct UnnestPlan {
   bool keep_empty = false;       // a row without elements stays once, with nulls
   bool position = false;         // a last output column: the place of the element, from 1
 };
+// What one context works on: the rows of an input batch from `row` on, before `end`.
+struct UnnestPart {
+  // Where the next batch of output starts: an input row, and a place in its lists.
+  uint64_t row = 0, element = 0, end = 0;
+  uint64_t bytes = 0;  // of the last batch of output, if it has wide rows
+  // For a gap, the number of output rows for each row of the part from `first` on, once they are counted.
+  std::optional<std::pmr::vector<uint64_t>> counts;
+  uint64_t first = 0;
+};
 // See QueryAccess::Unnest.
 BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& columns, bool keep_empty, const std::string& position);
-// Gives each row as often as CountGapRows says. The time of the rows after the first one goes on in steps.
-BoundPlan BindGap(const BoundPlan& input, Gap gap, const std::string& position);
 
 // The most rows that a step of `plan` over this table can have, to choose the number of threads. An unnest gives more
 // than it reads. Nothing if a list is computed in a way that does not say how long it is.

@@ -177,21 +177,16 @@ class UnnestStep {
     lock.unlock();
     if (wake || consumed) query.Wake();
     used.reset();
-    local.pending = Expand(local);
+    local.pending = plan_->unnest->gap ? ExpandGap(*plan_, input_->schema, *local.rows, local, rows_, bytes_, budget_, resource_.get())
+                                       : Expand(local);
     return InvokeResult::Ready;
   }
 
  private:
   // What one context works on. It belongs to that context without the lock.
-  struct Local {
+  struct Local : UnnestPart {
     std::optional<Batch> rows, pending;
     uint64_t ordinal = 0;
-    // Where the next batch of output starts: an input row, and a place in its lists. The part ends before row `end`.
-    uint64_t row = 0, element = 0, end = 0;
-    uint64_t bytes = 0;  // of `pending`, if it has wide rows
-    // The number of output rows for each row of the part from `first` on, once they are counted, if the plan has a gap.
-    std::optional<std::pmr::vector<uint64_t>> counts;
-    uint64_t first = 0;
     // Whether the elements of `rows` have more bytes than a batch of output. If not, nobody has to count them.
     bool wide = false;
   };
@@ -211,13 +206,7 @@ class UnnestStep {
   uint64_t EndOfPart(const Batch& batch, uint64_t begin) const {
     const auto most = uint64_t{rows_} * 4;
     const auto columns = Columns(batch);
-    if (plan_->unnest->gap) {
-      // To count all of them is work for the part, without the lock. A few rows tell about how many rows this batch gives.
-      const auto rest = batch.num_rows() - begin, samples = std::min<uint64_t>(rest, 16);
-      uint64_t seen = 0;
-      for (uint64_t i = 0, count; i < samples; ++i, seen += count) CountGaps(columns, begin + i * rest / samples, {&count, 1});
-      return begin + std::min(rest, std::max<uint64_t>(most * samples / std::max<uint64_t>(seen, 1), 1));
-    }
+    if (plan_->unnest->gap) return EndOfGapPart(*plan_->unnest->gap, input_->schema, batch, begin, most, budget_, resource_.get());
     if (begin == batch.num_rows() || Elements(columns, begin, batch.num_rows()) <= most) return batch.num_rows();
     auto end = begin + 1;
     for (auto beyond = batch.num_rows(); end + 1 < beyond;) {
@@ -225,10 +214,6 @@ class UnnestStep {
       (Elements(columns, begin, middle) <= most ? end : beyond) = middle;
     }
     return end;
-  }
-
-  void CountGaps(std::span<const Column> columns, uint64_t begin, std::span<uint64_t> counts) const {
-    CountGapRows(*plan_->unnest->gap, input_->schema, columns, begin, counts, budget_, resource_.get());
   }
 
   // The number of elements in the longest list of an input row.
@@ -291,31 +276,17 @@ class UnnestStep {
 
   // The next batch of output, or nothing if the rows that are left have no elements.
   std::optional<Batch> Expand(Local& local) const {
-    const auto columns = Columns(*local.rows);
-    if (plan_->unnest->gap) {
-      if (!local.counts) {
-        local.counts.emplace(local.end - local.row, resource_.get());
-        local.first = local.row;
-        CountGaps(columns, local.row, *local.counts);
-      }
-      return Expand(local, columns, [&counts = *local.counts, first = local.first](uint64_t row) { return counts[row - first]; });
-    }
-    std::pmr::vector<Lists> lists(resource_.get());
-    for (const auto list : plan_->unnest->lists) lists.emplace_back(columns[list]);
-    return Expand(local, columns, [&](uint64_t row) { return Longest(lists, row); });
-  }
-
-  // `elements(row)` tells how many an input row has.
-  template <class ElementsOf>
-  std::optional<Batch> Expand(Local& local, std::span<const Column> columns, const ElementsOf& elements) const {
     const auto& unnest = *plan_->unnest;
     const auto& fields = plan_->schema.fields;
+    const auto columns = Columns(*local.rows);
+    std::pmr::vector<Lists> lists(resource_.get());
+    for (const auto list : unnest.lists) lists.emplace_back(columns[list]);
     // The number of output rows for each input row from local.row on that this batch of output reads.
     std::pmr::vector<uint64_t> heights(resource_.get());
     uint64_t count = 0, bytes = 0;
     auto row = local.row, element = local.element;
     while (row < local.end && count < rows_ && bytes < bytes_ && heights.size() < rows_) {
-      const auto height = std::max<uint64_t>(elements(row), unnest.keep_empty);
+      const auto height = std::max<uint64_t>(Longest(lists, row), unnest.keep_empty);
       auto n = std::min<uint64_t>(height - element, rows_ - count);
       if (n && (repeats_wide_ || local.wide)) {
         // Elements often go on without a copy. But if one list ends before another, or if other elements lie between
@@ -364,14 +335,13 @@ class UnnestStep {
         continue;
       }
       const auto values = Slice(columns[unnest.outputs[i].column], begin);
-      if (!once && unnest.gap && unnest.outputs[i].column == unnest.gap->time) out.push_back(Times(fields[i], values, count, runs));
-      else out.push_back(once ? values : GatherColumn(budget_, fields[i], values, index, true));
+      out.push_back(once ? values : GatherColumn(budget_, fields[i], values, index, true));
     }
     for (size_t i = 0; i < unnest.outputs.size(); ++i)
       if (unnest.outputs[i].elements)
         out[i] = GatherElements(fields[i], Slice(columns[unnest.outputs[i].column], begin), count, index, runs);
     if (unnest.position)
-      out.push_back(Positions(count, [&](uint64_t at) { return elements(begin + at) == 0; }, runs));
+      out.push_back(Positions(count, [&](uint64_t at) { return Longest(lists, begin + at) == 0; }, runs));
     return MakeSinkBatch(budget_, plan_->schema, count, out);
   }
 
@@ -486,34 +456,6 @@ class UnnestStep {
     return out;
   }
 
-  // The time of each input row, and for the rows after the first one that of so many steps later.
-  template <class Runs>
-  Column Times(const Field& field, const Column& from, uint64_t count, const Runs& runs) const {
-    OutputColumn out(budget_, field, count);
-    const auto every = plan_->unnest->gap->every;
-    const auto* valid = from.validity.size() ? reinterpret_cast<const uint8_t*>(from.validity.data()) : nullptr;
-    const auto write = [&]<class T>() {
-      const auto* times = from.values.data() + from.offset * sizeof(T);
-      runs([&](uint64_t row, uint64_t place, uint64_t n, uint64_t to) {
-        T time;
-        std::memcpy(&time, times + row * sizeof(T), sizeof(T));
-        time = static_cast<T>(time + place * every);
-        const bool is_valid = !valid || bits::GetBit(valid, from.offset + row);
-        for (uint64_t i = 0; i < n; ++i, time = static_cast<T>(time + every)) {
-          std::memcpy(out.data + (to + i) * sizeof(T), &time, sizeof(T));
-          if (out.valid && is_valid) bits::SetBitTo(out.valid, to + i, true);
-        }
-      });
-    };
-    switch (ValueBitWidth(field.type)) {
-      case 8: write.template operator()<uint8_t>(); break;
-      case 16: write.template operator()<uint16_t>(); break;
-      case 32: write.template operator()<uint32_t>(); break;
-      default: write.template operator()<uint64_t>();
-    }
-    return out.Finish();
-  }
-
   template <class IsEmpty, class Runs>
   Column Positions(uint64_t count, const IsEmpty& is_empty, const Runs& runs) const {
     OutputColumn out(budget_, plan_->schema.fields.back(), count);
@@ -545,21 +487,6 @@ class UnnestStep {
 };
 }  // namespace
 
-namespace {
-BoundPlan FinishUnnest(const BoundPlan& input, BoundPlan plan, std::shared_ptr<UnnestPlan> unnest, bool keep_empty,
-                       const std::string& position) {
-  unnest->keep_empty = keep_empty;
-  unnest->position = !position.empty();
-  if (unnest->position) plan.schema.fields.push_back({position, Type::Int64, keep_empty, {}});
-  plan.unnest = std::move(unnest);
-  plan.upstream = std::make_shared<BoundPlan>(input);
-  // The projection after it hands the output over, and finds a name that is there twice.
-  auto out = BindInput(plan.schema);
-  out.upstream = std::make_shared<BoundPlan>(std::move(plan));
-  return out;
-}
-}  // namespace
-
 BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& columns, bool keep_empty, const std::string& position) {
   if (columns.empty()) throw EngineError(ErrorCode::Invalid, "unnest needs at least one list column");
   BoundPlan plan;
@@ -578,16 +505,15 @@ BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& col
     const auto item = found->type.value_field();
     plan.schema.fields[c] = {name, item.type, item.nullable || columns.size() > 1 || keep_empty, {}};
   }
-  return FinishUnnest(input, std::move(plan), std::move(unnest), keep_empty, position);
-}
-
-BoundPlan BindGap(const BoundPlan& input, Gap gap, const std::string& position) {
-  BoundPlan plan;
-  plan.schema = input.schema;
-  auto unnest = std::make_shared<UnnestPlan>();
-  for (size_t i = 0; i < input.schema.fields.size(); ++i) unnest->outputs.push_back({i, false});
-  unnest->gap = std::move(gap);
-  return FinishUnnest(input, std::move(plan), std::move(unnest), false, position);
+  unnest->keep_empty = keep_empty;
+  unnest->position = !position.empty();
+  if (unnest->position) plan.schema.fields.push_back({position, Type::Int64, keep_empty, {}});
+  plan.unnest = std::move(unnest);
+  plan.upstream = std::make_shared<BoundPlan>(input);
+  // The projection after it hands the output over, and finds a name that is there twice.
+  auto out = BindInput(plan.schema);
+  out.upstream = std::make_shared<BoundPlan>(std::move(plan));
+  return out;
 }
 
 namespace {
