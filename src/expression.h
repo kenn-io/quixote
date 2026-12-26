@@ -46,6 +46,9 @@ enum class Op {
   Between,
   InExprs,
   Assert,
+  // A column that the files have and that cannot be read. The query fails if it computes this. Until then nothing can go
+  // wrong with it, so it is pruned like any other column, and filters pass it.
+  Unreadable,
   ConcatWs,
   IsDistinctFrom,
   SimpleCase,
@@ -338,6 +341,7 @@ struct ExprAccess {
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
   static Expr Assert(Expr condition, std::string message);
+  static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
