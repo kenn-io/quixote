@@ -271,8 +271,9 @@ std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& co
     return ast.text;
   }
   if (ast.kind == ExprKind::Outer) return ast.text;
-  // The field of an outer struct column, which the query wrote as a column name.
-  if (ast.spelling.empty() && ast.kind == ExprKind::Call && ast.text == "struct_field" && ast.args.size() == 2) {
+  // A field that the query wrote as a path, such as t.s.f, or as a column name, if s is a column of the outer query.
+  if (ast.kind == ExprKind::Call && ast.text == "struct_field" && ast.args.size() == 2 &&
+      (ast.spelling.empty() || !ast.args[1].spelling.empty())) {
     return ast.args[1].text;
   }
   if (!ast.spelling.empty()) {

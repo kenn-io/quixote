@@ -232,6 +232,20 @@ def test_sql_struct_pack_keeps_its_field_names(session, duck, sql, want):
     check(session, duck, sql, want)
 
 
+def test_sql_a_path_to_a_field_is_named_after_its_last_part(session, duck):
+    r = pa.table({"g": [1, 1, 2], "v": [5, 6, 1], "s": [{"v": 3, "Big": 4, "n": {"w": 7}}] * 3})
+    session.register("r", r)
+    duck.register("r", r)
+    for item in ("r.s.v", "R.S.V", "r . s . v", "(r.s.v)", 'r.s."Big"', "s.n.w", "r.s.n.w", "(r.s).v", "(s.n).w", "r.s['v']"):
+        assert pa.table(session.sql(f"SELECT {item} FROM r").collect()).column_names == [column[0] for column in duck.execute(f"SELECT {item} FROM r").description]
+    for sql in (
+        "SELECT q.v FROM (SELECT r.s.v FROM r) q",
+        # Without the name in the derived table, the outer v would be meant.
+        "SELECT g FROM r GROUP BY g HAVING sum(r.v) > (SELECT max(v) + 1 FROM (SELECT r.s.v FROM r) q)",
+    ):
+        assert rows(session, sql) == duck.execute(sql).fetchall()
+
+
 @pytest.mark.parametrize("sql, want", [
     ("SELECT k, v FROM t ORDER BY ALL", [(1, 10), (1, 20), (2, 30), (2, None), (3, 50), (None, 60)]),
     ("SELECT k, v FROM t ORDER BY ALL DESC", [(3, 50), (2, 30), (2, None), (1, 20), (1, 10), (None, 60)]),
