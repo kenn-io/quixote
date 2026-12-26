@@ -101,6 +101,10 @@ class Compiler:
         self.shared = session is not None  # Whether the queries that are given can take part in a larger one.
         self.sources = sources
         self.parameters = Reference(program, {}, parameters).parameters
+        self.moves = False  # Whether a join by keys can give its rows in another order than that of its left side.
+        self.start()
+
+    def start(self) -> None:
         self.done: dict[TableInfo, Compiled] = {}
         # A message, or what makes one of a wrong row, and a query that finds rows only if something is wrong.
         self.checks: list[tuple[str | Callable[[dict], str], qe.Query]] = []
@@ -120,7 +124,28 @@ class Compiler:
             query = query.sort(*(column for column, _ in compiled.sort), descending=[down for _, down in compiled.sort])
         return query.select(*table.result)
 
+    def written(self) -> int:
+        """The bytes that queries of this runtime have written to disk."""
+        return self.session.runtime.stats()["total_spilled_bytes"] if self.shared else 0
+
     def run(self, name: str, **options) -> pa.Table:
+        """A table. A join that needs more memory than there is goes to disk, and does not keep the order of its rows. Numbers would keep
+        it, but they take time. So they are used only after something was written, and the table is made again if that was for this one."""
+        before = self.written()
+        self.moves = before > 0
+        try:
+            result = self.collected(name, **options)
+        except RunError:
+            if self.moves or self.written() == before:
+                raise
+            result = None
+        if result is None or not self.moves and self.written() != before:
+            self.moves = True
+            self.start()
+            result = self.collected(name, **options)
+        return result
+
+    def collected(self, name: str, **options) -> pa.Table:
         try:
             query = self.query(name)
             for message, check in self.checks:
@@ -988,9 +1013,8 @@ class Frame:
         return joined.select(*names), names
 
     def matched(self, query: qe.Query, left_on: list[str], right_on: list[str], how: str, near: qe.Expr | None = None) -> qe.Query:
-        """A join by keys. One that needs more memory than there is goes to disk, and then the rows leave their places. Only a session
-        that the caller gives can do that, as others have no folder for it."""
-        if self.compiler.shared:
+        """A join by keys."""
+        if self.compiler.moves:
             self.moved = self.joined = True
         return join_rows(self.query, query, left_on, right_on, how, near)
 

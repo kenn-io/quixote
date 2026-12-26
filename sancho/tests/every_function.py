@@ -530,8 +530,11 @@ def turned(left: qe.Query, right: qe.Query, left_on: list[str], right_on: list[s
     return joined.window(qe.row_number().alias("turned#")).sort("turned#", descending=True).select(*(f.name for f in joined.schema.fields))
 
 
-def on_a_given_session(checked, data: dict[str, pa.Table]) -> Compiler:
-    return Compiler(checked, data, session=qe.Session())
+class Moving(Compiler):
+    """On a session that has written to disk before, so that it expects joins to move rows."""
+
+    def written(self) -> int:
+        return 1
 
 
 def compared(text: str, data: dict[str, pa.Table], turn: bool = False) -> str | None:
@@ -539,7 +542,7 @@ def compared(text: str, data: dict[str, pa.Table], turn: bool = False) -> str | 
     checked = check(text)
     try:
         with unittest.mock.patch("sancho.compile.join_rows", turned) if turn else contextlib.nullcontext():
-            got = answer(on_a_given_session if turn else Compiler, checked, data)
+            got = answer(Moving if turn else Compiler, checked, data)
         want = answer(Reference, checked, data)
     except Unsupported:
         return None
@@ -585,7 +588,7 @@ def keys_differ(text: str, seed: int) -> str | None:
     text, tables = dressed(text, data, seed % 4)
     checked = check(text)
     with unittest.mock.patch("sancho.compile.join_rows", turned) if seed % 4 == 3 else contextlib.nullcontext():
-        want, got = (backend(checked, tables).run("a")["r"].to_pylist() for backend in (Reference, on_a_given_session))
+        want, got = (backend(checked, tables).run("a")["r"].to_pylist() for backend in (Reference, Moving))
     return None if want == got else f"Quixote gives {got} and the interpreter {want} for {data['e']['x'].to_pylist()} and {data['q']['y'].to_pylist()}"
 
 

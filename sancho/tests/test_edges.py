@@ -1,5 +1,6 @@
 """Results that are written out by hand, for programs at the edges of the language. Both backends must give them."""
 import datetime as dt
+import itertools
 import math
 from decimal import Decimal
 
@@ -83,8 +84,9 @@ def test_a_day_without_a_value_can_lie_outside_of_the_years_of_zones(run):
 
 
 def test_a_join_that_moves_rows(monkeypatch):
-    """A join that goes to disk gives its rows in another order. A session with a folder for that can only come from the caller."""
+    """A join that goes to disk gives its rows in another order. The first try of each program finds that out."""
     monkeypatch.setattr("sancho.compile.join_rows", turned)
+    monkeypatch.setattr("sancho.compile.Compiler.written", lambda self, counts=itertools.cycle([0, 4096]): next(counts))
     head = "input t\n  id : int\n  k : int\ninput u\n  key k : int\n  w : int\n"
     data = {"t": pa.table({"id": ids(4), "k": [2, 1, 2, 3]}), "u": pa.table({"k": [1, 2], "w": [10, 20]})}
 
