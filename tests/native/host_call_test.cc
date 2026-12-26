@@ -348,12 +348,20 @@ struct Quick {
 // While the calls are quick, a thread makes as many of them as the query has already taken. Otherwise each may wait, and
 // has a hand-over of its own.
 void QuickCallsStayOnOneThread() {
-  for (const bool all : {true, false}) {
+  for (const bool all : {true, false}) for (const bool stream : {false, true}) {
     const Quick quick(all);
     auto runtime = Observed::Make({2, 1, 64 * MiB});
     Session session(runtime, 32 * MiB);
-    const auto query = From(session, std::make_shared<Source>(Cells(100, Cell(1)), [] {})).Select({Col("x").Sum()});
-    CHECK(Values(query.Collect()) == Cells{100});
+    const auto source = From(session, std::make_shared<Source>(Cells(100, Cell(1)), [] {}));
+    if (stream) {
+      // The caller could stop this one early. It only gets no further ahead than the caller has got.
+      auto rows = source.Select({Col("x").Add(Lit(int64_t{1}))}).Stream();
+      int count = 0;
+      while (rows.Next()) ++count;
+      CHECK(count == 100);
+    } else {
+      CHECK(Values(source.Select({Col("x").Sum()}).Collect()) == Cells{100});
+    }
     // One, one, two, four and so on, so it is mostly 8. Each time that a thread is held up at the wrong moment, it is one more.
     if (all) CHECK(Observed::calls < 50);
     else CHECK(Observed::calls == 101);

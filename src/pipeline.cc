@@ -2196,7 +2196,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   };
 
   // Whether a source may be asked for more rows than the steps need now. Not if the query can end early for a limit.
-  bool ReadsAhead() const { return !output_->may_stop && !plan_->row_limit && !Page(); }
+  bool ReadsAhead() const { return !(output_->may_stop & OutputState::kLimit) && !plan_->row_limit && !Page(); }
   // About how much memory a batch keeps alive that the one before it does not. A few rows can hold a large allocation of
   // the application, and many batches are often slices of the same one. The batch is not checked yet, so nothing here
   // follows an offset.
