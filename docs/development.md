@@ -86,6 +86,9 @@ times. Leave all three out to stop in a debugger.
 The `check` stops you before a build that the disk has no room for. See
 [workspace upkeep](#workspace-upkeep) for the limits and how to make room.
 
+Test what a SQL statement answers in [tests/sql](../tests/sql/README.md), which needs neither
+Python nor C++. `build/dev/sqltest FILE` runs one file, and `FILE:LINE` one query.
+
 After a change to how the SQL planner looks up names, also run
 `uv run --no-sync python scripts/compare_name_lookup.py`. It compares about 260,000
 statements with DuckDB in one or two minutes, and fails if Quixote gives an answer that

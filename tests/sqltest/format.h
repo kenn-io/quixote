@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT
+// What a file in tests/sql says. README.md there explains the words.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace sqltest {
+using Lines = std::vector<std::string>;
+using Row = std::vector<std::string>;  // One text for each column.
+
+// A mistake in a file, with its line.
+struct FormatError : std::runtime_error {
+  FormatError(std::size_t line, const std::string& message) : runtime_error(message), line(line) {}
+  std::size_t line;
+};
+
+// One statement or query. A loop has become one record for each of its values.
+struct Record {
+  bool query = false;
+  std::size_t first = 0, line = 0, end = 0;  // Counted from 1: where its comment begins, its first word, and its last line.
+  std::string sql{};
+  std::string loop{};  // Such as "x = 3, y = a".
+
+  // A statement has to fail like this, or to change so many rows.
+  std::string error_kind{}, error_text{};
+  std::optional<int64_t> count{};
+
+  // A query. `answer` is the number of lines before the first one of the answer. The first row has the names and types.
+  bool rowsort = false, nosort = false;
+  std::size_t answer = 0;
+  std::vector<Row> expected{};
+
+  std::string duckdb_differs{};  // The comment that says why, or nothing.
+};
+
+Lines ReadLines(const std::filesystem::path& path);
+// Refuses all that would leave something unchecked.
+std::vector<Record> Parse(const Lines& lines);
+
+// A line has two spaces or more, or a tab, between two values.
+Row SplitRow(std::string_view line);
+// Lines that SplitRow reads, with the columns below each other.
+Lines AlignRows(const std::vector<Row>& rows);
+// Text as it is, or in quotes where SplitRow or a reader could take it for something else.
+std::string Quote(std::string_view text, bool always = false);
+std::size_t Width(std::string_view text);  // In characters.
+
+inline constexpr const char* kNoOrder =
+    "the query has several rows and no ORDER BY. Write `query rowsort` if they can come in any order, or `query nosort` if this order is promised";
+
+// Whether ORDER BY applies to all of a query. One in parentheses, such as that of a window, does not.
+bool OrdersRows(std::string_view sql);
+Lines Split(std::string_view text, char separator);
+std::string Join(const Lines& lines, std::string_view separator);
+}  // namespace sqltest

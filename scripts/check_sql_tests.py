@@ -1,0 +1,221 @@
+#!/usr/bin/env -S uv run --no-sync python
+"""Run the tests in tests/sql with DuckDB, or with the installed quixote package, and compare the answers with those in the files.
+
+    uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
+    uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
+
+The second argument is the test program, which reads the files. The names, types and values of a result have to be the same,
+and a statement that fails in the file has to fail. Where DuckDB has another answer, a comment above `skipif duckdb` says why.
+Such a mark that is not needed is an error. One difference needs no mark: a number such as 1 is a BIGINT in Quixote and an
+INTEGER in DuckDB.
+"""
+import argparse
+from decimal import Decimal
+import json
+import math
+import re
+import struct
+import subprocess
+import sys
+
+import pyarrow as pa
+
+UNITS = {"s": 0, "ms": 3, "us": 6, "ns": 9}
+
+
+def type_name(t):
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        return f"list<item: {type_name(t.value_type)}>"
+    if pa.types.is_struct(t):
+        return "struct<" + ", ".join(f"{field.name}: {type_name(field.type)}" for field in t) + ">"
+    if pa.types.is_map(t):
+        return f"map<{type_name(t.key_type)}, {type_name(t.item_type)}>"
+    names = {pa.string(): "utf8", pa.large_string(): "utf8", pa.bool_(): "boolean", pa.float32(): "float32", pa.float64(): "float64",
+             pa.date32(): "date32", pa.binary(): "binary", pa.large_binary(): "binary"}
+    return names.get(t) or re.sub(r"(\w+)\[(\w+)(?:, tz=(.*))?\]", lambda m: f"{m[1]}({m[2]}{', ' + m[3] if m[3] else ''})", str(t))
+
+
+def quote(text, always):
+    plain = not always and text not in ("", "NULL") and text == text.strip(" ") and "  " not in text and '"' not in text
+    if plain and all(ord(c) >= 32 and ord(c) != 127 for c in text):
+        return text
+    known = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t"}
+    return '"' + "".join(known.get(c) or (f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 else c) for c in text) + '"'
+
+
+def float_text(value, single):
+    """The shortest digits that read as this very number."""
+    if single and math.isfinite(value):
+        value = next(short for digits in range(1, 10) if struct.pack("f", short := float(f"{value:.{digits}g}")) == struct.pack("f", value))
+    return repr(value)
+
+
+def date_text(days):
+    """Python's own dates begin with the year 1 and end with 9999."""
+    era, day = divmod(days + 719468, 146097)
+    year = (day - day // 1460 + day // 36524 - day // 146096) // 365
+    day -= 365 * year + year // 4 - year // 100
+    month = (5 * day + 2) // 153
+    day -= (153 * month + 2) // 5 - 1
+    year += era * 400 + (month >= 10)
+    month += 3 if month < 10 else -9
+    return f"{year:04d}-{month:02d}-{day:02d}" if year > 0 else f"{1 - year:04d}-{month:02d}-{day:02d} (BC)"
+
+
+def time_text(ticks, unit):
+    seconds, fraction = divmod(ticks, 10 ** UNITS[unit])
+    text = f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+    return f"{text}.{fraction:0{UNITS[unit]}d}".rstrip("0") if fraction else text
+
+
+def value_text(value, nested=False):
+    """A value as the test program writes it. This does not share code with it, so each checks the other."""
+    t = value.type
+    if not value.is_valid:
+        return "NULL"
+    if pa.types.is_map(t):
+        entries = value.values
+        pairs = zip(*(entries.field(i) for i in (0, 1))) if len(entries) else ()
+        return "{" + ", ".join(f"{value_text(key, True)} = {value_text(item, True)}" for key, item in pairs) + "}"
+    if pa.types.is_struct(t):
+        return "{" + ", ".join(f"{quote(field.name, False)}: {value_text(value[i], True)}" for i, field in enumerate(t)) + "}"
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        return "[" + ", ".join(value_text(item, True) for item in value.values) + "]"
+    if pa.types.is_boolean(t):
+        return "true" if value.as_py() else "false"
+    if pa.types.is_floating(t):
+        return float_text(value.as_py(), pa.types.is_float32(t))
+    if pa.types.is_decimal(t):
+        return format(Decimal(value.as_py()), "f")
+    if pa.types.is_date32(t):
+        return date_text(value.value)
+    if pa.types.is_timestamp(t):
+        days, rest = divmod(value.value, 86400 * 10 ** UNITS[t.unit])
+        return f"{date_text(days)} {time_text(rest, t.unit)}" + ("+00" if t.tz else "")
+    if pa.types.is_time(t):
+        return time_text(value.value, t.unit)
+    if pa.types.is_binary(t) or pa.types.is_large_binary(t):
+        return "0x" + value.as_py().hex()
+    if pa.types.is_string(t) or pa.types.is_large_string(t):
+        return quote(value.as_py(), nested)
+    return str(value.as_py())
+
+
+def rows_of(table):
+    columns = [[value_text(value) for value in column] for column in table.columns]
+    names = [f"{quote(field.name, False)} {type_name(field.type)}" for field in table.schema]
+    return names, [list(row) for row in zip(*columns)]
+
+
+class DuckDB:
+    name = "DuckDB"
+
+    def __init__(self):
+        import duckdb
+        self.errors, self.fault = duckdb.Error, duckdb.InternalException
+        self.connection = duckdb.connect()
+        self.connection.execute("SET TimeZone = 'UTC'")
+
+    def query(self, sql):
+        return self.connection.sql(sql).to_arrow_table()
+
+    def execute(self, sql):
+        """How many rows changed, or nothing if the statement has no such number."""
+        rows = self.connection.execute(sql).fetchall()
+        return rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 else None
+
+    def differs(self, test, error):
+        return ""
+
+    def same_names(self, ours, theirs):
+        def words(name):
+            return re.findall(r"\w+|\W", name)
+        return len(ours) == len(theirs) and all(
+            len(words(a)) == len(words(b)) and all(x == y or (x, y) == ("int64", "int32") for x, y in zip(words(a), words(b)))
+            for a, b in zip(ours, theirs))
+
+
+class Quixote:
+    """The package that Python finds, such as that of an installed wheel."""
+    name = "The package"
+
+    def __init__(self):
+        import quixote
+        self.errors, self.fault = Exception, ()
+        self.kinds = {"Invalid": ValueError, "Type": TypeError, "NotImplemented": NotImplementedError,
+                      "ResourceLimit": quixote.ResourceLimitError, "IO": OSError}
+        self.session = quixote.Session(quixote.Runtime(cpu_threads=4))
+
+    def query(self, sql):
+        return pa.table(self.session.sql(sql).collect())
+
+    def execute(self, sql):
+        """Python does not say how many rows changed."""
+        self.session.execute(sql)
+
+    def differs(self, test, error):
+        """Whether this is another error than the one in the file."""
+        kind = self.kinds[test["kind"]]
+        return "" if isinstance(error, kind) and test["error"] in str(error) else f"another error: {error!r}"
+
+    def same_names(self, ours, theirs):
+        return ours == theirs
+
+
+def difference(engine, test):
+    """What the engine does otherwise, or nothing."""
+    try:
+        if "answer" in test:
+            names, rows = rows_of(engine.query(test["sql"]))
+        else:
+            count = engine.execute(test["sql"])
+    except engine.fault:
+        raise
+    except engine.errors as error:
+        return engine.differs(test, error) if "error" in test else f"{engine.name} fails: {str(error).splitlines()[0]}"
+    if "error" in test:
+        return f"{engine.name} does not fail"
+    if "answer" not in test:
+        return "" if count is None or test.get("count", count) == count else f"{engine.name} changes {count} rows and not {test['count']}"
+    expected_names, *expected = test["answer"] or [[]]
+    if not engine.same_names(expected_names, names):
+        return f"other names or types\n    file:   {'  '.join(expected_names)}\n    engine: {'  '.join(names)}"
+    if test["rowsort"]:
+        expected, rows = sorted(expected), sorted(rows)
+    if expected == rows:
+        return ""
+    at = next((i for i, (a, b) in enumerate(zip(expected, rows)) if a != b), min(len(expected), len(rows)))
+    show = [("  ".join(some[at]) if at < len(some) else "no such row") for some in (expected, rows)]
+    return f"{len(rows)} rows, and {len(expected)} in the file. Row {at + 1} is the first other one\n    file:   {show[0]}\n    engine: {show[1]}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("engine", choices=["duckdb", "quixote"])
+    parser.add_argument("sqltest", help="the test program")
+    parser.add_argument("paths", nargs="+", help="files or folders")
+    arguments = parser.parse_args()
+    listed = subprocess.run([arguments.sqltest, "--list", *arguments.paths], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    files = {}
+    for line in listed.stdout.splitlines():
+        test = json.loads(line)
+        files.setdefault(test["file"], []).append(test)
+    make = DuckDB if arguments.engine == "duckdb" else Quixote
+    same = explained = wrong = 0
+    for path, tests in files.items():
+        engine = make()
+        for test in tests:
+            found, reason = difference(engine, test), test["duckdb_differs"] if make is DuckDB else ""
+            if bool(found) == bool(reason):
+                same, explained = same + (not found), explained + bool(found)
+                continue
+            wrong += 1
+            where = f" with {test['loop']}" if test["loop"] else ""
+            print(f"{path}:{test['line']}{where}: {found or 'DuckDB agrees, so leave out `skipif duckdb`'}\n    {test['sql'][:500]}\n")
+    print(f"{make.name} agrees with {same} tests in {len(files)} files" + (f", differs in {explained} that say why" if explained else "") +
+          (f", and differs in {wrong}" if wrong else ""))
+    return 1 if wrong or not files else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

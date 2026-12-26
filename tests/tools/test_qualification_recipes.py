@@ -39,7 +39,8 @@ def test_a_recipe_names_the_native_tests_that_cmake_registers(registered, recipe
     only = re.compile(ctest.get("include_regex", "").replace("$$", "$"))
     expected = {test: target for test, target in registered.items() if only.search(test)}
     named = {test for tests in ctest["targets"].values() for test in tests}
-    missing = [f'{target} = ["{test}"]' for test, target in expected.items() if test not in named]
+    groups = tuple(name[:-1] for name in named if name.endswith("*"))
+    missing = [f'{target} = ["{test}"]' for test, target in expected.items() if test not in named and not (groups and test.startswith(groups))]
     assert not missing, f"add to [ctest.targets] of {path.relative_to(ROOT)}"
-    gone = sorted(named - set(expected))
+    gone = sorted(name for name in named if name not in expected and not (name.endswith("*") and any(test.startswith(name[:-1]) for test in expected)))
     assert not gone, f"remove from [ctest.targets] of {path.relative_to(ROOT)}, or register again"

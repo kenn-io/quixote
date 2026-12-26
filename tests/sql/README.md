@@ -1,0 +1,141 @@
+---
+type: Guide
+title: "SQL tests"
+description: "Write and run a test of what a SQL statement answers."
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-26T19:00:00Z" }
+---
+
+# SQL tests
+
+The files here say what Quixote answers to SQL. A C++ program, `sqltest`, runs them. The format is that of
+[sqllogictest](https://sqlite.org/sqllogictest/doc/trunk/about.wiki), with a few changes.
+
+## A new test in two minutes
+
+1. Write the query into a file that fits, or into a new file such as `tests/sql/joins/using.test`. An empty line ends a test.
+
+   ```text
+   # The key of USING is there once.
+   query
+   SELECT * FROM (VALUES (1, 'a')) AS l(k, x) JOIN (VALUES (1, 'b')) AS r(k, y) USING (k)
+   ----
+   ```
+
+2. Run the file. The test fails, because its answer is missing, and shows what Quixote answers.
+
+   ```sh
+   cmake --build --preset dev --target sqltest
+   build/dev/sqltest tests/sql/joins/using.test
+   ```
+
+3. Work out yourself what the answer has to be. If Quixote is right, add its answer to the file:
+
+   ```sh
+   build/dev/sqltest --complete tests/sql/joins/using.test | git apply
+   ```
+
+A new file needs no other change. CTest finds it as `sql/joins/using`.
+
+## Run tests
+
+```sh
+build/dev/sqltest tests/sql                       # all files
+build/dev/sqltest tests/sql/joins/using.test:3    # the test on line 3, after all statements before it
+build/dev/sqltest --stress tests/sql              # all, with small limits
+```
+
+Tables in tests are small, and small tables run in one piece on one thread. `--stress` divides even a few rows among all
+threads and all parts of a join. CTest runs each file both ways, as `sql/NAME` and `sql_stress/NAME`. A query has to give the
+same answer in both.
+
+CI also runs the files in DuckDB, which has to give the same answers:
+
+```sh
+uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
+```
+
+## What a file can say
+
+Each file starts with an empty database. A line that begins with `#` is a comment.
+
+**`statement ok`** is for a statement without rows. It has to work.
+
+```text
+statement ok
+CREATE TABLE t (i BIGINT, s VARCHAR)
+```
+
+**`statement count`** also checks how many rows changed.
+
+```text
+statement count 2
+INSERT INTO t VALUES (1, 'one'), (2, NULL)
+```
+
+**`statement error`** is for a statement or a query that has to fail. It names the kind of the error, which is `Invalid`, `Type`,
+`NotImplemented`, `ResourceLimit` or `IO`, and a part of its message. Choose a part that no other mistake has.
+
+```text
+statement error Invalid
+SELECT CAST(s AS INTEGER) FROM t
+----
+a string cannot be converted to int32
+```
+
+**`query`** has the names and types of the columns below `----`, and then the rows. Two spaces or more separate two values.
+
+```text
+query
+SELECT i, s FROM t ORDER BY i
+----
+i int64  s utf8
+1        one
+2        NULL
+```
+
+Everything is compared exactly. A text stands in quotes if it is empty, is `NULL`, has quotes, special characters or two spaces
+in a row, or begins or ends with a space. Texts in a list, a struct or a map always stand in quotes.
+
+**The order of the rows** counts if the query has an `ORDER BY`, which then has to decide between any two different rows. A query
+with several rows and without `ORDER BY` needs one more word. `query rowsort` accepts the rows in any order.
+`query nosort` wants them in this order, for a query that promises one without `ORDER BY`.
+
+```text
+query rowsort
+SELECT s IS NULL AS missing, count(*) AS n FROM t GROUP BY 1
+----
+missing boolean  n int64
+false            1
+true             1
+```
+
+**`foreach`** repeats the tests up to `endloop`, once with each value in the place of `${name}`. A value with spaces stands in
+quotes.
+
+```text
+foreach type SMALLINT INTEGER "DOUBLE PRECISION"
+
+query
+SELECT CAST('7' AS ${type}) = 7 AS same
+----
+same boolean
+true
+
+endloop
+```
+
+**`skipif duckdb`** marks a test to which DuckDB gives another answer. The comment above it says why.
+
+```text
+# DuckDB has arrays of a fixed length.
+skipif duckdb
+statement error Invalid
+SELECT NULL::INTEGER[2]
+----
+only empty brackets
+```
+
+## What belongs elsewhere
+
+- What a Python program relies on, such as arguments, exceptions and streams: `tests/python`.
+- What rows cannot show, such as memory, spilling, the layout of an array or a file, and the plan: `tests/native`.

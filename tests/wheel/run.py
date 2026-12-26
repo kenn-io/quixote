@@ -70,7 +70,7 @@ def main():
         run("cmake", "-S", ROOT, "-B", build, "-DBUILD_TESTING=ON",
             f"-DPython_EXECUTABLE={Path(sys.executable).as_posix()}",
             f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}")
-        run("cmake", "--build", build, "--target", "_quixote_test", "-j4")
+        run("cmake", "--build", build, "--target", "_quixote_test", "sqltest", "-j4")
         shutil.copytree(ROOT / "tests/python", "tests/python")
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
         os.environ["QUIXOTE_TEST_EXTENSION_DIR"] = str(build)
@@ -79,6 +79,7 @@ def main():
         tests = (["tests/python"] if abi == manifest["FULL_SUITE_ABI"] else
                  [f"tests/python/{name}.py" for name in manifest["BINDING_TESTS"]])
         run(*python, "-m", "pytest", *tests, "-q", "--junitxml=checks.xml")
+        run(*python, ROOT / "scripts/check_sql_tests.py", "quixote", build / ("sqltest.exe" if sys.platform == "win32" else "sqltest"), ROOT / "tests/sql")
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
         run(*python, ROOT / "examples/sql.py")

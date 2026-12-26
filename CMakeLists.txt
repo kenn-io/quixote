@@ -1191,6 +1191,7 @@ if(BUILD_TESTING)
   target_link_libraries(sql_recursive_test PRIVATE Quixote::core)
   add_test(NAME sql_recursive COMMAND sql_recursive_test)
   set_tests_properties(sql_recursive PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
+  add_subdirectory(tests/sqltest)
   add_subdirectory(tests/consumer)
 endif()
 
