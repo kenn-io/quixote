@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from . import RunError, SanchoError, load, run
+from . import RunError, SanchoError, Unsupported, load, run
 from .core import Checked, TableInfo
 from .known import show_duration
 
@@ -114,7 +114,7 @@ def main(arguments: list[str] | None = None) -> int:
             import pyarrow.parquet as pq
             pq.write_table(result, options.out)
         return 0
-    except (SanchoError, RunError, OSError) as error:
+    except (SanchoError, RunError, Unsupported, OSError) as error:
         print(error, file=sys.stderr)
         return 1
 

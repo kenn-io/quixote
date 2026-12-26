@@ -17,6 +17,7 @@ from fractions import Fraction
 import quixote as qe
 
 from .core import Aggregate, Call, Expr, Literal, Pick, Type
+from .data import Unsupported
 from .numeric import FLOAT64, INT64, arithmetic, as_float, compare, conversion, modulo, rounded, without_sign
 from .zones import DAY, FIRST, FIRST_DAY, LAST, LAST_DAY, SECOND, date_of, zone
 
@@ -24,10 +25,6 @@ UTF8, DATE32, BOOLEAN = qe.Type.utf8, qe.Type.date32, qe.Type.boolean
 STAMP = qe.Type.timestamp("ns")
 EVER = (FIRST * SECOND, LAST * SECOND - 1)  # The instants for which zones are defined.
 SPACE = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-
-
-class Unsupported(Exception):
-    """A program that is right but that the compiler cannot run yet."""
 
 
 def engine_type(kind: Type) -> qe.Type:

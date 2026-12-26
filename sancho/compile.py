@@ -13,7 +13,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -362,6 +362,7 @@ class Frame:
         self.further: list[tuple[str, bool]] | None = None  # What decides between such rows before their number does.
         self._ties: list[tuple[str, bool]] = []
         self.group: list[str] | None = None  # The columns of the group keys.
+        self.apart: list[tuple[str, bool]] | None = None  # Columns that tell pairs of rows apart.
         self.before: list[tuple[str, bool]] = []
         self.identity: tuple[int, list] | None = None  # The number of an opened table.
         self.untouched: qe.Query | None = None  # The rows of an opened table, before anything is done to them.
@@ -830,7 +831,7 @@ class Frame:
             query = flags
             pairs = Frame(self.compiler, *self.join(query, left_on, right_on, near, [*self.columns, *right.values()]))
             pairs.inherit(self)
-            pairs.group = [me]
+            pairs.beside(me, right[me])
             if e.function in ("rank", "place"):
                 self.rank_by_pairs(e, pairs, me, walked[0], condition, place, right)
                 continue
@@ -894,7 +895,7 @@ class Frame:
         if "number" not in self.finished:
             if self.identity is not None:
                 raise NeedsNumbers(self.identity[0])
-            self.finished["number"] = self.number(self.ties if self.group is None else [(name, False) for name in self.group])
+            self.finished["number"] = self.number(self.apart or (self.ties if self.group is None else [(name, False) for name in self.group]))
         return self.finished["number"]
 
     def inherit(self, other: Frame) -> None:
@@ -902,6 +903,11 @@ class Frame:
             setattr(self, name, getattr(other, name).copy())
         self.times, self.span, self.clock, self.ranges, self.kept = other.times, other.span, other.clock, other.ranges, other.kept
         self.bound = dict(other.bound)
+
+    def beside(self, me: str, other: str) -> None:
+        """Each row now stands beside others, so its number is no longer one of a row."""
+        self.finished.pop("number", None)
+        self.group, self.apart = [me], [(me, False), (other, False)]
 
     # Joins
 
@@ -1041,7 +1047,7 @@ class Frame:
     def copy(self) -> Frame:
         frame = Frame(self.compiler, self.query, self.columns)
         frame.inherit(self)
-        frame.order, frame.group, frame.moved, frame.identity = self.order, self.group, self.moved, self.identity
+        frame.order, frame.group, frame.apart, frame.moved, frame.identity = self.order, self.group, self.apart, self.moved, self.identity
         frame._ties, frame.further = self._ties, self.further
         return frame
 
@@ -1106,9 +1112,9 @@ class Frame:
 
     def picked(self, e: Pick | IsThere) -> qe.Expr:
         picked, line = e.picked, e.picked.line
-        if isinstance(line, Own):
+        if isinstance(line, Own) and (isinstance(e, Pick) or picked.way == "single"):
             return self.picked_own(e)
-        if isinstance(e, IsThere) and picked.way in ("first", "last") and not line.cut:
+        if isinstance(e, IsThere) and picked.way in ("first", "last") and (isinstance(line, Own) or not line.cut):
             count = Aggregate("count", errors.all_there(line), [], Type("int"), picked.condition)
             return self.get(count) > 0
         key = fingerprint(picked)
@@ -1192,6 +1198,9 @@ class Frame:
         if kind.optional and not found.cut:
             return False  # Rows without a time come last, and only a cut leaves them out.
         same = all(value.type.base == kind.base for _, value in found.cut)
+        sides = [op in ("from", "after", "at") for op, _ in found.cut] + [False] * len(found.known)
+        if (sides.count(True) > 1 or sides.count(False) > 1) and any(op in ("after", "before") for op, _ in found.cut):
+            return False  # Two limits on one side are one limit only if both count themselves.
         return same and kind.name in ("instant", "date", "int", "duration", "time_of_day") and not (found.known and table.clock.name == "date")
 
     def limits(self, found: Lookup) -> tuple[list, list]:
@@ -1213,12 +1222,10 @@ class Frame:
         kind = table.columns[table.order[0][0]].type
         lower, upper = self.limits(found)
         near, far = (lower, upper) if first else (upper, lower)
-        if near:
-            limit, included = near[0]
-            far = [*far, *near[1:]] if first else far
-            extra = near[1:]
-        else:
-            limit, included, extra = self.extreme(kind, -1 if first else 1), True, []
+        limit, included = near[0] if near else (self.extreme(kind, -1 if first else 1), True)
+        if len(near) > 1:  # They all count themselves, so the nearest one is the limit. One that is missing finds no row.
+            limits = [limit for limit, _ in near]
+            limit = if_present(all_of(*(limit.is_not_null() for limit in limits)), qe.greatest(*limits) if first else qe.least(*limits), kind)
         on = self.add(limit.cast(engine_type(kind)) if kind.name != "date" else limit, "on")
         other.in_place([right for _, right, _ in found.equal])
         left_on, right_on, query = self.key_columns(found)
@@ -1237,10 +1244,8 @@ class Frame:
             columns = [*self.columns, *names.values()]
         self.query, self.columns = joined.select(*columns), columns
         there = qe.col(time).is_not_null()
-        if not far and not extra:
+        if not far:
             return names, self.add(there, "there")
-        if extra and not first:
-            raise Unsupported("two limits on the same side of a lookup in time")
         tests = [(qe.col(time) <= limit if included else qe.col(time) < limit) if first else
                  (qe.col(time) >= limit if included else qe.col(time) > limit) for limit, included in far]
         return self.masked_row(names, there & qe.coalesce(all_of(*tests), False), table)
@@ -1298,7 +1303,7 @@ class Frame:
         pairs = Frame(self.compiler, *left.join(query, left_on, right_on, near, [*self.columns, *other.columns]))
         pairs.inherit(self)
         pairs.bound[line.row.number] = names
-        pairs.group = [self.numbered()]
+        pairs.beside(self.numbered(), other.numbered())
         for part in found.after:
             pairs.filter(pairs.get(part))
         return pairs
@@ -1572,14 +1577,24 @@ def rebind(e: Aggregate, line: Rows) -> Aggregate:
             return Column(new, x.name, x.type) if x.row is old else x
         if isinstance(x, Call):
             return Call(x.name, [put(arg) for arg in x.args], x.type, x.detail)
-        if isinstance(x, Shift):
-            return Shift(put(x.value), x.count, x.type)
-        if old.number in reads(x):
-            raise Unsupported("an aggregate with a lookup inside, next to another over the same rows")
+        if isinstance(x, (Shift, AtRow)):
+            return replace(x, value=put(x.value))
+        if isinstance(x, Aggregate):
+            return replace(x, line=put_line(x.line), args=[put(arg) for arg in x.args], condition=put(x.condition) if x.condition is not None else None)
+        if isinstance(x, (Pick, IsThere)):
+            picked = replace(x.picked, line=put_line(x.picked.line), condition=put(x.picked.condition) if x.picked.condition is not None else None)
+            return replace(x, picked=picked, value=put(x.value)) if isinstance(x, Pick) else replace(x, picked=picked)
         return x
 
-    return Aggregate(e.function, line, [put(arg) for arg in e.args], e.type, put(e.condition) if e.condition is not None else None,
-                     e.walks, e.distinct, e.down, e.options)
+    def put_line(inner):
+        if isinstance(inner, Own):
+            return replace(inner, within=[put(part) for part in inner.within])
+        if isinstance(inner, Rows):
+            return replace(inner, keys=[(name, put(value)) for name, value in inner.keys], cut=[(op, put(value)) for op, value in inner.cut],
+                           condition=put(inner.condition) if inner.condition is not None else None)
+        return inner
+
+    return replace(e, line=line, args=[put(arg) for arg in e.args], condition=put(e.condition) if e.condition is not None else None)
 
 
 def empty_value(kind: qe.Type):

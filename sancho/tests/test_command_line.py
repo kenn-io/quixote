@@ -52,3 +52,11 @@ def test_data_that_do_not_fit(folder, capsys):
     assert "no Parquet files" in capsys.readouterr().err
     with pytest.raises(sancho.RunError, match="no column 'price'"):
         sancho.run(PROGRAM, {"trades": pq.read_table(folder / "trades.parquet").drop(["price"])})
+
+
+def test_a_program_that_quixote_cannot_run_yet(folder, capsys):
+    (folder / "refused.sancho").write_text(PROGRAM + "table t: each row of trades\n  x = text(ts)\n")
+    call = ["run", str(folder / "refused.sancho"), "--data", str(folder)]
+    assert main(call) == 1
+    assert "Quixote cannot run this yet: text(…) of instant" in capsys.readouterr().err
+    assert main([*call, "--reference"]) == 0

@@ -12,6 +12,7 @@ import functools
 import itertools
 import math
 import random
+import re
 from decimal import Decimal
 
 import pyarrow as pa
@@ -56,7 +57,6 @@ def program(expression: str) -> str:
 
 
 def names_in(expression: str) -> set[str]:
-    import re
     return set(re.findall(r"[a-z]+", re.sub(r'"[^"]*"|\d[\d_.:]* ?(min|h|day|week|month|year)\b', " ", expression))) & set(COLUMNS)
 
 
@@ -191,6 +191,8 @@ def series_for(columns: tuple[str, ...], pick, moderate: bool = False) -> pa.Tab
 
 # What Quixote is known to do in another way. The README lists it.
 
+REFUSED = re.compile(r"mod\(…\)|decimal\(x, 38, n\)|text\(…\)|replace\(…\)|instant\(…\)|a time of day in the input|a half-life|a window of months back|"
+                     r"a row of this table picked with a condition|prior, next or a window over a value that reads a row of another table")
 LIMITS = {"upper(t)": "only the letters A to Z", "f * du": "goes by way of floats", "du * f": "goes by way of floats"}
 
 
@@ -199,6 +201,9 @@ def answer(backend, checked, data: pa.Table | dict[str, pa.Table]):
         return results(backend(checked, data if isinstance(data, dict) else {"e": data}).run("a"))
     except RunError as error:
         return error
+    except Unsupported as reason:  # Only what the README names may be refused.
+        assert REFUSED.match(reason.args[0]), reason
+        raise
 
 
 def differs(expression: str) -> str | None:
@@ -292,6 +297,21 @@ SPANS = ["1 s", "2562047 h", "100000 days", "100000 months", "2 h", "300 days", 
 SPANNED = ["sum(last {1} of {0})", "sum(next {1} of {0})", "last(last {1} of {0})", "median(last {1} of {0})", "first(next {1} of {0})", "rank(last {1} of {0})", "count(next {1} of {0})", "min(last {1} of {0})"]
 
 
+# Rows of the table itself with a name, and lookups inside of what is made of them
+NAMED = ["last 3 rows of this", "last up to 2 rows of this", "history of this", "next 2 rows of this", "this within k", "last 1 s of this", "next 2 s of this"]
+OF_NAMED = ["sum(r.v)", "count(r where r.v > v)", "count(r)", "max(r.v - (v otherwise 0))", "sum(r.v * count(e as o where o.v > r.v))", "count(r where exists(e as o where o.v > r.v and o.k == k))",
+            "sum(last(e of k before r.s).v)", "max(sum((e as o where o.v < r.v).v))", "count(r where r.v > prior(v))", "sum(first(e of k from r.s).v + r.v)", "count(r where not exists(e of k before r.s))", "median(r.v + count(e of k through r.s))",
+            "1 if exists(r) else 0", "1 if exists(r where r.v > 1) else 0", "first(r).v", "last(r).v", "last(r.v)", "single(r).v"]
+INSIDE = {
+    "each group of e by k": ["sum(v * count(e as o where o.v > v))", "sum(v) + count(v where exists(e as o where o.v > v))", "max(last(e of k before s).v)", "sum(first(e as o where o.v == v).v)", "sum(distinct count(e as o where o.v < v))"],
+    "one group of e": ["sum(v * count(e as o where o.v > v))", "max(sum((e as o where o.v < v).v))", "last(count(e of k through s))"],
+    "each pair of e as a, e as b where a.k == b.k": ["count(e as o where o.v > a.v + b.v)", "last(e of (a.k) before b.s).v", "sum((e as o where o.v < a.v and o.v > b.v).v)", "a.v * count(e as o where exists(e as p where p.v > o.v + b.v))"],
+    "each row of e, at from s through s + 1 s every 1 s": ["count(e as o where o.v > v and o.s <= at)", "sum((e of k through at).v)"],
+    "each row of e": ["sum((e as o where o.k == k).v * count(e as p where p.v > v))", "sum(last(e as p where p.v > o.v).v)", "count(e as o where count(e as p where p.v > o.v) > 1)", "sum(count(e as o where o.v > v) within k)",
+                      "max((e as o where last(e of (o.k) before o.s).v > 0).v)", "count(e as o where single(e as p where p.v == o.v and p.s == o.s) is present)", "prior(count(e as o where o.v > v))", "sum(last 2 rows of last(e of k before s).v)"],
+}
+
+
 def window_programs() -> list[str]:
     head = "input e\n  series k : int\n  time s : instant\n  v : int?\nhindsight table a: each row of e\n"
     beside = [f"{head}  y = {a.format('v')}\n  x = {b.format('v')}" for a in WINDOWS for b in WINDOWS]
@@ -300,7 +320,9 @@ def window_programs() -> list[str]:
     plain = head[:head.index("hindsight")]
     over = [f"{plain}{made}hindsight table a: each row of m\n  x = {window.format('v').replace('(e ', '(m ')}" for made in MADE.values() for window in WINDOWS]
     groups = [f"{plain}{before}table a: each group of {source} by k\n  y = {a}\n  x = {b}" for source, before in (("e", ""), ("m", MADE["ranked"])) for a in GROUPED for b in GROUPED]
-    return beside + inside + spans + over + groups
+    named = [f"{head}  let r = {line}\n  x = {value}" for line in NAMED for value in [*OF_NAMED, *(f"{one} + {other}" for one in OF_NAMED[:4] for other in OF_NAMED[4:12])]]
+    look = [f"{plain}hindsight table a: {rows}\n  x = {value}" for rows, values in INSIDE.items() for value in values]
+    return beside + inside + spans + over + groups + named + look
 
 
 def windows_differ(text: str, seed: int) -> str | None:
@@ -330,9 +352,10 @@ def windows_differ(text: str, seed: int) -> str | None:
 
 # Lookups in another table
 
-CUTS = ["", " through {0}", " before {0}", " from {0}", " from {0} - 1 h through {0}", " from {0} - 24 h before {0}", " after {0} before {0} + 2 h", " known by ts", " from {0} - 48 h known by ts", " known by ts last 2 rows", " through {0} last up to 2 rows", " last 3 rows", " last up to 2 rows", f" last up to {MOST} rows", " from {0} - 2562047 h"]
+CUTS = ["", " through {0}", " before {0}", " from {0}", " from {0} - 1 h through {0}", " from {0} - 24 h before {0}", " after {0} before {0} + 2 h", " known by ts", " from {0} - 48 h known by ts", " through {0} - 1 h known by ts", " before {0} known by ts", " from {0} - 24 h before {0} known by ts", " known by ts last 2 rows", " through {0} last up to 2 rows", " last 3 rows", " last up to 2 rows", f" last up to {MOST} rows", " from {0} - 2562047 h"]
 FOUND = ["count({0})", "sum({0}.v)", "first({0}.v)", "last({0}.v)", "max({0}.v)", "decayed_mean({0}.v, half_life: 3 h)", "decayed_mean({0}.v, span: 3)", "median({0}.v)", "last({0}).v", "first({0}).v", "max({0}.v + 1)", "last({0}.v * 2)", "count({0} where {0}.v + 1 > 3)",
-         "1 if exists({0}) else 0", "single({0}).v", "1 if single({0}) is present else 0", "sum({0}.v + prior(w))", "sum(prior({0}.v + w))", "count({0} where prior({0}.v) > 2)", "sum({0}.v * count(last 2 rows of w))"]
+         "1 if exists({0}) else 0", "single({0}).v", "1 if single({0}) is present else 0", "sum({0}.v + prior(w))", "sum(prior({0}.v + w))", "count({0} where prior({0}.v) > 2)", "sum({0}.v * count(last 2 rows of w))",
+         "sum({0}.v) + sum({0}.z)", "sum({0}.v) + count({0} where {0}.z > 40)", "last({0}).z", "sum({0}.v) + count({0} where exists(u as p where p.id > {0}.v))"]
 TESTS = ["", " where o.v != 3", " where o.v > w", " where o.j == k and o.v < 5", " where o.v + 1 > 3", " where o.v * w > 3", " where o.v < 9 and o.v + w > 3"]
 
 
@@ -344,8 +367,8 @@ def lookup_programs() -> list[str]:
             me = "ts" if time == "instant" else "date(ts, NY)"
             if time != "instant":
                 cut = cut.replace("1 h", "1 day").replace("24 h", "2 days").replace("48 h", "2 days").replace("2 h", "1 day")
-            head = (f'let NY = "America/New_York"\ninput e\n  series k : int\n  time ts : instant\n  w : int\ninput q\n  series j : int\n  time at : {time}\n'
-                    f"{f'  known at + {delay}' + chr(10) if delay else ''}  v : int\nhindsight table a: each row of e\n  let r = {rows}{cut.format(me)}{test}\n  x = ")
+            head = (f'let NY = "America/New_York"\ninput e\n  series k : int\n  time ts : instant\n  w : int\ninput u\n  key id : int\n  n : int\ninput q\n  series j : int\n  time at : {time}\n'
+                    f"{f'  known at + {delay}' + chr(10) if delay else ''}  v : int\n  define z = u[v].n\nhindsight table a: each row of e\n  let r = {rows}{cut.format(me)}{test}\n  x = ")
             # The README names one limit: an argument that fails counts on Quixote also in a window that is not full.
             found += [head + function.format("r") for function in FOUND if not (cut.endswith("last 2 rows") and any(sign in function for sign in "+*"))]
             wide = head[:head.index("  let r = ")].removesuffix("\n")
@@ -376,6 +399,7 @@ def lookups_differ(text: str, seed: int) -> str | None:
     else:
         kind = pa.timestamp("ns", "UTC")
     data = {"e": pa.table({"k": pa.array([pick.randrange(1, 3) for _ in ours], pa.int64()), "ts": pa.array(ours, pa.timestamp("ns", "UTC")), "w": pa.array([pick.randrange(8) for _ in ours], pa.int64())}),
+            "u": pa.table({"id": pa.array([1, 2, 4, 5, 7], pa.int64()), "n": pa.array([10, 20, 40, 50, 70], pa.int64())}),
             "q": pa.table({"j": pa.array([pick.randrange(1, 3) for _ in theirs], pa.int64()), "at": pa.array(theirs, kind), "v": pa.array([pick.choice(values) for _ in theirs], pa.int64())})}
     checked = check(text)
     try:

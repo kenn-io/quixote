@@ -114,8 +114,15 @@ moment and looks whether something changed that was known before.
 - The last digits of a sum of floats can differ from run to run on Quixote, because it adds in parallel. The interpreter
   adds exactly.
 - `upper` and `lower` change only the letters A to Z on Quixote.
-- Quixote cannot yet run `mod` of decimals that together need more than 38 digits, `decimal(x, 38, n)` of a float with n
-  above 21, `text(…)` of an instant or a duration, `replace` with a text that is not constant, `instant(…)` with a time of
-  day that is not constant, a row of the table itself that is picked with a condition, and `prior`, `next` or a window over
-  a value that also reads a row of another table, such as `sum(prior(q.x + y))`.
+- Quixote refuses these forms so far, with an `Unsupported` that says why. `sancho.run(…, reference=True)` runs them all on
+  the interpreter:
+  - `prior`, `next` or a window over a value that also reads a row of another table, such as `sum(prior(q.x + y))`
+  - a row of the table itself that is picked with a condition or with `single`, such as `first(r where r.x > 1).y` for
+    `let r = last 5 rows of this`. `exists` and all aggregates work.
+  - the first or last row of a window of months back. Aggregates of such a window work.
+  - `mod` of decimals that together need more than 38 digits, and `decimal(x, 38, n)` of a float with n above 21
+  - `text(…)` of an instant, a duration or a time of day
+  - `replace` with a text that is not constant, and `instant(…)` with a time of day that is not constant
+  - a half-life that is not a whole number of microseconds
+  - a column with a time of day in a Parquet file or a Quixote query. In an Arrow table it works.
 - An input that comes sorted is sorted again for windows.

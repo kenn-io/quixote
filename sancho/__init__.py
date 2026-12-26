@@ -11,10 +11,10 @@ import glob
 import os
 
 from .check import check
-from .data import RunError
+from .data import RunError, Unsupported
 from .syntax import SanchoError
 
-__all__ = ["RunError", "SanchoError", "check", "run"]
+__all__ = ["RunError", "SanchoError", "Unsupported", "check", "run"]
 
 
 def load(program: str | os.PathLike):

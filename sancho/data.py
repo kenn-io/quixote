@@ -19,6 +19,13 @@ class RunError(Exception):
     """A program that cannot go on: an error of section 6.6, or data that do not fit an input."""
 
 
+class Unsupported(Exception):
+    """A program that is right, but that Quixote cannot run yet. The interpreter can."""
+
+    def __str__(self) -> str:
+        return f"Quixote cannot run this yet: {self.args[0]}"
+
+
 OUTSIDE = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "date": pa.date32(),
            "instant": pa.timestamp("ns", "UTC"), "duration": pa.duration("ns"), "time_of_day": pa.time64("ns")}
 INSIDE = {**OUTSIDE, "instant": pa.int64(), "duration": pa.int64(), "time_of_day": pa.int64()}

@@ -9,7 +9,7 @@ import pytest
 
 import quixote as qe
 import sancho
-from sancho import RunError, SanchoError
+from sancho import RunError, SanchoError, Unsupported
 
 ONE = "input t\n  key id : int\n"
 SERIES = "input t\n  series sym : text\n  time ts : instant\n  price : float\n  size : int\n"
@@ -457,6 +457,34 @@ def test_a_product_of_two_rows(run):
     assert run(head + "table a: each pair of t as a, t as b where a.id == b.id and a.p * b.q > 5\n  x = a.id", data) == [0, 1]
     with pytest.raises(RunError, match="fit"):
         run(head + "table a: each row of t\n  x = count(t as o where o.q * p > 5)", data)
+
+
+def test_a_lookup_inside_what_is_made_of_other_rows(run):
+    data = {"t": pa.table({"sym": ["A"] * 3, "ts": at(1, 2, 3), "price": [1.0] * 3, "size": [1, 2, 3]}), "u": pa.table({"key": [1, 2, 3], "n": [10, 20, 30]})}
+    program = "input u\n  key key : int\n  n : int\n" + SERIES + "  define n = u[size].n\ntable a: each row of t\n"
+    assert run(program + "  let r = t of sym through ts\n  x = sum(r.size) + count(r where exists(u as p where p.key > r.size))\n  y = sum(r.size) + sum(r.n)", data, "x", "y") == [[2, 5, 8], [11, 33, 66]]
+    assert run(program + "  let r = last 2 rows of this\n  x = sum(r.size * count(u as p where p.key > r.size))", data) == [None, 4, 2]
+
+
+def test_a_limit_in_time_and_known_by(run):
+    program = SERIES + "input q\n  series s : text\n  time at : instant\n  known at + 2 s\n  v : int\ntable a: each row of t\n"
+    program += "".join(f"  {name} = last(q of sym {cut} known by ts).v\n" for name, cut in (("x", "through ts - 1 s"), ("y", "through ts - 3 s"), ("z", "before ts - 2 s")))
+    data = {"t": pa.table({"sym": ["A"] * 3, "ts": at(3, 4, 5), "price": [1.0] * 3, "size": [1, 2, 3]}), "q": pa.table({"s": ["A"] * 4, "at": at(0, 1, 2, 3), "v": [0, 1, 2, 3]})}
+    assert run(program, data, "x", "y", "z") == [[1, 2, 3], [0, 1, 2], [0, 1, 2]]
+
+
+REFUSED = {
+    "prior(o.size + size)": "a row of another table", "first(r where r.size > 1).size": "with a condition", "single(r).size": "with a condition", "text(ts)": "text", "replace(sym, sym, sym)": "replace",
+    "decayed_mean(history of size, half_life: 500 ns)": "microseconds", "decimal(price, 38, 30)": "decimal",
+}
+
+
+@pytest.mark.parametrize("value", REFUSED)
+def test_what_quixote_refuses(value):
+    """The README names all of these. They have to come with a message, and never with other rows."""
+    value_ = f"sum((t as o where {value} > 1).size)" if "o." in value else value
+    with pytest.raises(Unsupported, match=REFUSED[value]):
+        sancho.run(SERIES + f"hindsight table a: each row of t\n  let r = last up to 3 rows of this\n  x = {value_}", {"t": trades()})
 
 
 def test_private_tables_of_two_files():
