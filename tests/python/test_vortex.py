@@ -278,8 +278,13 @@ def test_overwrite_rule(session, tmp_path):
     source = sample()
     query = session.from_arrow(session.from_arrow(source).collect())
     query.sink_vortex(path)
-    with pytest.raises(OSError, match="already exists"):
+    with pytest.raises(FileExistsError, match="already exists") as error:
         query.sink_vortex(path)
+    assert error.value.filename == str(path)
+    missing = tmp_path / "missing" / "once.vortex"
+    with pytest.raises(FileNotFoundError) as error:
+        query.sink_vortex(missing)
+    assert error.value.filename == str(missing)
     profile = query.select(qe.col("id")).write_vortex(path, overwrite=True, profile=True)
     writer, = [op for op in profile.operators if op["name"] == "VortexWrite"]
     assert writer["rows_in"] == writer["rows_out"] == source.num_rows

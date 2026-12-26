@@ -4399,10 +4399,12 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     };
     std::optional<std::vector<Type>> types;
     std::optional<EngineError> error;
+    std::exception_ptr as_thrown;
     try {
       types = TypesOfNulls(st, nulls.size(), plan);
     } catch (const EngineError& e) {
       error = e;
+      as_thrown = std::current_exception();
     }
     st.statement.active.CheckHost();
     // Not in the handler, because one recursion can stand inside another. On Windows a handler runs on top of the
@@ -4415,7 +4417,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
         return folded.find("unknown column: " + detail::FoldAscii(names[i]) + ".") != std::string::npos;
       });
       const bool said = message.find(" as a NULL without a type") != std::string::npos;  // by a recursion inside this one
-      if (said || (field == nulls.end() && error->code() != ErrorCode::Type)) throw EngineError(*error);
+      if (said || (field == nulls.end() && error->code() != ErrorCode::Type)) std::rethrow_exception(as_thrown);
       std::string columns;
       for (const auto i : nulls)
         if (field == nulls.end() || i == *field) columns += (columns.empty() ? "'" : ", '") + names[i] + "'";
@@ -4621,7 +4623,7 @@ Query PlanAs(const detail::ActiveStatement& active, const Session& session, cons
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
     if (ex->analyze) {
-      Fail(ex->pos, "EXPLAIN ANALYZE executes the query; use Session::Execute()", ErrorCode::Invalid);
+      Fail(ex->pos, "sql() plans a query and does not run it. Pass EXPLAIN ANALYZE to execute()", ErrorCode::Invalid);
     }
     Query planned = PlanQuery(st, *ex->query).query;
     Table t = MakeUtf8Table({"plan"}, {{planned.Explain()}});
@@ -4645,7 +4647,7 @@ Query PlanAs(const detail::ActiveStatement& active, const Session& session, cons
       return session.FromTable(BuildDescribe(table, table.keys.empty() ? std::vector<std::string>{} : table.keys[0].key));
     }
   }
-  throw EngineError(ErrorCode::Invalid, "DDL/COPY statements must be run through Session::Execute()");
+  throw EngineError(ErrorCode::Invalid, "sql() plans a query and does not run it. Pass statements such as CREATE, INSERT and COPY to execute()");
 }
 }  // namespace
 

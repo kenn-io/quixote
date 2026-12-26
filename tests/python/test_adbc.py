@@ -710,3 +710,5 @@ def test_read_parquet_parameters_and_globs(conn, tmp_path):
             cur.execute("SELECT * FROM read_parquet(?)", (123,))
         with pytest.raises(Exception, match="no files matched"):
             cur.execute("SELECT * FROM read_parquet(?)", (str(tmp_path / "nope-*.parquet"),))
+        with pytest.raises(Exception, match="nope.parquet"):
+            cur.execute("SELECT * FROM read_parquet(?)", (str(tmp_path / "nope.parquet"),))
