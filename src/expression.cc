@@ -841,21 +841,30 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     return !value || (*value)->op == Op::TypedNull ? LitNull(to) : CastAs(ExprAccess::Share(*value), to, mode);
   };
   ExprNode cast{pack.op};
-  if (pack.op == Op::ListPack) {
+  // Elements whose types must be known first. The cast reads them from here, because binding them once more would double
+  // the work with every level.
+  BoundPlan elements;
+  const auto packs = [](const auto& field) { return field.second->op == Op::ListPack || field.second->op == Op::StructPack; };
+  if (pack.op == Op::ListPack && pack.fields.size() > 1 && std::ranges::none_of(pack.fields, packs)) {
     // Numbers of different types take their common one first, as in a list that is not cast at once: 1 beside 2.5 is
     // '1.0'. Nested elements of different types have no common one.
     std::vector<Binding> values;
-    if (pack.fields.size() > 1)
-      for (const auto& [_, value] : pack.fields)
-        values.push_back(Bind(*value, input, false, extract));
+    for (const auto& [_, value] : pack.fields) {
+      values.push_back(Bind(*value, input, false, extract));
+      elements.values.push_back(values.back().expr);
+      elements.schema.fields.push_back(values.back().field);
+    }
     std::optional<Type> common;
     const auto differs = [&](const Binding& value) { return value.field.type != values.front().field.type; };
-    if (!values.empty() && !values.front().field.type.is_nested() && std::ranges::any_of(values, differs))
-      common = UnifyTerms(values, pack.op);
-    for (const auto& [_, value] : pack.fields) {
-      const auto unified = common && value->op != Op::TypedNull ? ExprAccess::Node(CastAs(ExprAccess::Share(value), *common, mode)) : value;
+    if (!values.front().field.type.is_nested() && std::ranges::any_of(values, differs)) common = UnifyTerms(values, pack.op);
+    for (size_t i = 0; i < pack.fields.size(); ++i) {
+      const auto element = ExprAccess::ColumnAt(i);
+      const auto unified = pack.fields[i].second->op == Op::TypedNull ? pack.fields[i].second
+                                                                      : ExprAccess::Node(common ? CastAs(element, *common, mode) : element);
       ExprAccess::AddField(cast, {}, cast_to(&unified, type.value_field().type));
     }
+  } else if (pack.op == Op::ListPack) {
+    for (const auto& [_, value] : pack.fields) ExprAccess::AddField(cast, {}, cast_to(&value, type.value_field().type));
   } else {
     std::vector<Field> given;
     for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
@@ -867,7 +876,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     }
     if (taken != given.size()) return std::nullopt;
   }
-  auto bound = Bind(cast, input, false, extract);
+  auto bound = elements.values.empty() ? Bind(cast, input, false, extract) : Bind(cast, elements, false);
   // The type says that each part can be null, even if none of these values can.
   for (size_t i = 0; i < cast.fields.size(); ++i)
     if (bound.expr->fields[i]->nullable && !type.fields()[pack.op == Op::ListPack ? 0 : i].nullable) return std::nullopt;
