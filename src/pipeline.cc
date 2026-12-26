@@ -5856,9 +5856,10 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
   }
 }
 
-// Whether a stage hands on some of its input rows, with other columns perhaps.
+// Whether a stage hands on some of its input rows as they are, with other columns perhaps. A call of the application
+// computes such a column.
 bool KeepsRows(const BoundPlan& plan) {
-  return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.order.empty() &&
+  return !plan.aggregate && !plan.host_groups && !plan.window && !plan.single_row && plan.order.empty() &&
          plan.distinct == BoundPlan::Distinct::None;
 }
 
