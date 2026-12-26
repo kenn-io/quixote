@@ -10,7 +10,11 @@
 #include <vector>
 
 #include "check.h"
+#include "expression.h"
+#include "grouping.h"
+#include "kernels.h"
 #include "memory.h"
+#include "nested_copy.h"
 #include "nested_key.h"
 #include "quixote/error.h"
 #include "runtime.h"
@@ -133,12 +137,18 @@ void KeysOrderAndDecode() {
     const auto vector = ColumnVector(type, column, 3);
     const auto same = [](size_t i) { return uint64_t{i}; };
     const auto keys = EncodeKeys(f.budget, type, vector, kRows, same);
+    const NestedOrder order(type, column, column, std::pmr::get_default_resource());
     for (uint64_t a = 0; a < kRows; ++a) {
       const auto left = CellAt(type, vector, a);
       CHECK(StringAt(keys, a).has_value() == left.valid);
       for (uint64_t b = 0; left.valid && b < kRows; ++b) {
         const auto right = CellAt(type, vector, b);
         if (right.valid) CHECK(Sign(StringAt(keys, a)->compare(*StringAt(keys, b))) == Sign(Compare(type, left, right)));
+        CHECK(Sign(CompareCells(type, left, right)) == (right.valid ? Sign(Compare(type, left, right)) : -1));
+        if (right.valid) {
+          CHECK(Sign(order.Compare(vector.offset + a, vector.offset + b)) == Sign(Compare(type, left, right)));
+          CHECK(order.Equal(vector.offset + a, vector.offset + b) == CellsEqual(type, left, right));
+        }
       }
     }
     // The values come back, a NaN or a zero as the one that stands for all.
@@ -215,6 +225,21 @@ void StopWithTheirQuery() {
   list.offsets = std::move(offsets).Freeze();
   const auto long_vector = ColumnVector(type, list);
   const auto long_keys = EncodeKeys(f.budget, type, long_vector, 1, same);
+  // Two long texts that are equal.
+  const auto texts_type = Type::List(Type::Utf8);
+  constexpr int32_t kText = 5 << 20;
+  std::vector<Column> texts(1);
+  const auto bytes_of = [&](const auto& values) {
+    auto buffer = MutableBuffer::Allocate(f.budget, std::span(values).size_bytes());
+    std::memcpy(buffer.data(), std::data(values), buffer.size());
+    return std::move(buffer).Freeze();
+  };
+  texts[0].values = bytes_of(std::string(2 * kText, 'a'));
+  texts[0].offsets = bytes_of(std::array<int32_t, 3>{0, kText, 2 * kText});
+  Column text_list;
+  text_list.children = NestedColumns::Make(f.budget, texts_type, 2, [&](size_t) { return texts[0]; });
+  text_list.offsets = bytes_of(std::array<int32_t, 2>{0, 2});
+  const auto text_vector = ColumnVector(texts_type, text_list);
   const auto text_key = "\1" + std::string(6 << 20, 'a') + std::string(2, '\0');
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
@@ -222,6 +247,15 @@ void StopWithTheirQuery() {
     int stopped = 0;
     auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
       CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
+      // Both have looked for a cancel before there is one. So they can notice it only within the list.
+      const NestedOrder order(type, list, list, std::pmr::get_default_resource(), &query);
+      StopCheck stop(&query, "comparison cancelled"), text_stop(&query, "comparison cancelled"), equal_stop(&query, "comparison cancelled");
+      const auto long_cell = CellAt(type, long_vector, 0);
+      const NestedOrder text_order(texts_type, text_list, text_list, std::pmr::get_default_resource(), &query);
+      const auto text_cell = CellAt(texts_type, text_vector, 0);
+      CHECK(order.Compare(0, 0) == 0 && CompareCells(type, long_cell, long_cell, &stop) == 0);
+      CHECK(text_order.Compare(0, 0) == 0 && CompareCells(texts_type, text_cell, text_cell, &text_stop) == 0);
+      CHECK(CellsEqual(type, long_cell, long_cell, &equal_stop));
       const std::function<void()> calls[]{
           // The cancel comes when the key is read.
           [&] {
@@ -233,6 +267,11 @@ void StopWithTheirQuery() {
           [&] { EncodeKeys(query.budget(), type, vector, 20, same, &query); },
           [&] { DecodeKeys(query.budget(), type, 20, key, &query); },
           [&] { EncodeKeys(query.budget(), type, long_vector, 1, same, &query); },
+          [&] { order.Compare(0, 0); },
+          [&] { CompareCells(type, long_cell, long_cell, &stop); },
+          [&] { text_order.Compare(0, 0); },
+          [&] { CompareCells(texts_type, text_cell, text_cell, &text_stop); },
+          [&] { CellsEqual(type, long_cell, long_cell, &equal_stop); },
       };
       for (const auto& call : calls) {
         try {
@@ -248,8 +287,57 @@ void StopWithTheirQuery() {
     } catch (const EngineError& error) {
       stopped += error.code() == ErrorCode::Cancelled;
     }
-    CHECK(stopped == 5);
+    CHECK(stopped == 10);
   }
+}
+
+// The greatest list of a table or a group is built from its key at the end. That stops as well.
+void ResultsStopWithTheirQuery() {
+  Fixture f;
+  Random random(1);
+  const auto type = Type::List(Type::Int32);
+  const auto lists = Make(f, random, type, 20);
+  const auto keys = EncodeKeys(f.budget, type, ColumnVector(type, lists), 20, [](size_t i) { return uint64_t{i}; });
+  const auto greatest = {Col("l").Max().Alias("m")};
+  const auto input = BindInput(Schema{{{"l", type}}});
+  const auto one = BindSelect(input, greatest), grouped = BindGroupBy(input, {Lit(true).Alias("k")}, greatest);
+  // The projection below the aggregate makes the key.
+  const auto columns_of = [&](const BoundPlan& plan) {
+    std::vector<Column> columns;
+    for (const auto& field : plan.upstream->schema.fields) columns.push_back(field.type == type ? lists : keys);
+    return columns;
+  };
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  int built = 0, stopped = 0;
+  auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    BudgetResource resource(query.budget());
+    KernelScratch scratch(&resource), group_scratch(&resource);
+    std::vector<Accumulator> state(1);
+    Accumulate(scratch, one, columns_of(one), 0, 20, {}, state, {});
+    GroupState groups(&resource, grouped, &resource);
+    AccumulateGroups(group_scratch, grouped, columns_of(grouped), 0, 20, {}, groups);
+    const std::function<Batch()> calls[]{
+        [&] { return Reduce(query.budget(), one, state, {}, scratch.aggregate_storage, &query); },
+        [&] { return ReduceGroups(query.budget(), &resource, grouped, groups, 0, groups.size(), &query); },
+    };
+    for (const auto& call : calls) built += call().num_rows() == 1;
+    query.Cancel();
+    for (const auto& call : calls) {
+      try {
+        call();
+      } catch (const EngineError& error) {
+        stopped += error.code() == ErrorCode::Cancelled;
+      }
+    }
+    return InvokeResult::Finished;
+  });
+  try {
+    run->Wait();
+  } catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::Cancelled);
+  }
+  CHECK(built == 2 && stopped == 2);
 }
 }  // namespace
 
@@ -258,6 +346,7 @@ int main() {
     KeysOrderAndDecode();
     LongText();
     StopWithTheirQuery();
+    ResultsStopWithTheirQuery();
     DamagedKeys();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

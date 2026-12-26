@@ -58,6 +58,9 @@ the files have not changed, and drops the rest.
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
+Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level up to 22,
+for smaller files that take more time and memory to write. In SQL, write
+`COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.
@@ -79,6 +82,51 @@ The second argument of `MemoryFile` owns the bytes, and each query made from the
 it alive. The bytes do not count toward `memory_limit` and appear in
 `MemoryStats::imported_logical_bytes`. The third argument is a name for error messages. A path in this list is one file, taken as
 it is written: no directory and no pattern.
+
+If a file is in an object store, your program can read only the parts that a query needs. Derive a
+class from `RandomAccessFile` and pass an object of it as `.file`:
+
+```cpp
+class StoredObject final : public quixote::RandomAccessFile {
+ public:
+  explicit StoredObject(Version version) : version_(std::move(version)) {}
+  uint64_t size() const override { return version_.size; }
+  std::string name() const override { return version_.url; }  // For error messages.
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const quixote::CancelToken& cancel) override {
+    auto request = Get(version_, offset, to);  // Of your client for the store.
+    const auto stop = cancel.OnCancel([&] { request.Abort(); });
+    return request.Wait();  // How many bytes it got.
+  }
+
+ private:
+  const Version version_;
+};
+```
+
+- **One version.** The bytes must never change. If the store can replace the object, ask for the
+  version that you opened, and throw if the store has another one.
+- **Threads.** Quixote calls `ReadAt` on several threads at once: up to 32 for each scan, or one for
+  each context of the query if that is more. By default a query has one context for each CPU thread.
+  `ReadAt` can take as long as it needs, and other queries go on meanwhile. `size()` and `name()`
+  must not wait.
+- **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
+  error too.
+- **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
+  enough rows. Return or throw soon, because the query waits for that. See
+  [Cancel a lookup that waits](cpp.md#cancel-a-lookup-that-waits) for the callback.
+- **Footers.** `ScanParquet` reads the footers of all files before it returns, up to 16 at the same
+  time. Mostly the last 64 KiB of a file are enough for that. Quixote does not look at the start of a
+  longer file, so damage there can stay unnoticed. `Session::Cancel()` and `Session::Close()` end
+  these reads as well.
+- **Large requests.** Quixote asks for all that a query needs of a row group in few requests of up to
+  8 MiB, or of one page if that is longer. Columns that lie close to each other share a request, which then also brings what is between
+  them: at most 1 MiB, and in requests of more than 128 KiB never more than what is needed. A column
+  that is only needed for rows that pass a filter comes later, unless it is small and lies close by.
+- **Memory.** What was read ahead counts toward the memory limit of the query. It takes at most
+  16 MiB for each context, and all contexts together take at most a quarter of the memory that the
+  query has left at that time. The query gives it up when it needs the memory for something else,
+  except for a call of `ReadAt` that still runs. With too little memory, Quixote asks for one page at
+  a time.
 
 An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
 write a file again when they delete a few of its rows. They keep the positions of these rows:
@@ -161,6 +209,36 @@ This holds for the fields of a struct, list or map too. Any other type is an err
 date where the table has a timestamp. Scan such files on their own and cast the column.
 
 This part of the interface is experimental.
+
+### Write to your own storage
+
+A C++ program can take the bytes itself, for example to upload them. Derive a class from `OutputFile` and give an
+object of it to `WriteParquet` instead of a path. You get back what a catalog wants to know about the file.
+
+```cpp
+--8<-- "examples/cpp/parquet_upload.cc"
+```
+
+The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` and
+`price: id=2 nulls=1 from 7.25 to 20.50`. This interface is new and can still change.
+
+- **Calls.** `Write` and `Finish` run on an I/O thread, one after the other. If one is slow, the query waits, and its
+  memory does not grow. But other queries need I/O threads too: give the runtime one more than you have uploads at the
+  same time (`RuntimeOptions::io_threads`). Neither call may wait for another query of the same runtime.
+- **Errors.** Every write ends with one call of `Finish` or one of `Abandon`, also if it fails before the first byte.
+  The caller of `WriteParquet` gets the first error. If that is an exception of yours, it arrives unchanged. If `Finish`
+  throws, the caller always gets that exception, and `Abandon` is not called: only you can find out whether the file is
+  there.
+- **Cancel.** The token tells when nobody needs the file any more. Stop waiting then. Once `Finish` has returned, the
+  file counts as written, even if a cancel came at the same time.
+- **Skip files.** No value lies outside `min` and `max`, so a query for larger values can skip the file. There is one
+  exception. The limits do not count NaN, and `price > 5` is true for NaN, so look at `nans` first. Without a limit you
+  know nothing. `min_exact` and `max_exact` say whether the column has this very value: texts of more than 256 bytes
+  have a shorter limit, and limits of floating-point numbers are never exact.
+- **Field IDs.** `field_ids` numbers the columns, so that a lake finds them after a rename. Give one list for each
+  column: its own ID, then those of the fields inside it. A list of numbers has two IDs: its own and that of its element.
+  A map has its own and those of its key and its value.
+- **Disk.** The writer keeps page indexes in a temporary file on the local disk until the end.
 
 ## Supported files
 

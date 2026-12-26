@@ -77,34 +77,66 @@ void AppendBytes(std::string_view value, Bytes& out) {
 
 // A dictionary can only grow while scanning the first page. Stop as soon
 // as its payload plus the minimum packed run cannot beat the other encoding.
-bool TryDictionary(Type type, std::span<const std::string_view> values, bool first_page,
+// Values of a fixed width come as the words of a PLAIN page.
+bool TryDictionary(std::span<const std::string_view> values, bool first_page,
                    std::shared_ptr<WriteDictionary>& dict, Bytes& dictionary_page, size_t limit, Bytes& ids,
                    std::span<const std::byte> plain = {}) {
-  if (first_page) dict = std::allocate_shared<WriteDictionary>(ids.get_allocator());
+  constexpr auto kBatch = WriteDictionary::kBatch;
+  auto* resource = ids.get_allocator().resource();
+  if (first_page) dict = std::allocate_shared<WriteDictionary>(ids.get_allocator(), resource);
   if (!dict) return false;
+  const bool texts = plain.empty();
+  const size_t lane = texts ? 0 : plain.size() / values.size();
   const auto groups = (values.size() + 7) / 8;
   const auto header = groups * 2 + 1;
   const auto prefix = 1 + (std::bit_width(header) + 6) / 7;  // bit width and varint run length
-  auto width = [&] { return std::bit_width(static_cast<uint32_t>(dict->size() - 1)); };
-  if (first_page) {
-    size_t bytes = 0;
-    for (auto value : values) {
-      if (dict->try_emplace(value, dict->size()).second) {
-        bytes += type.integer_bits() ? std::max<size_t>(4, value.size())
-                                     : value.size() + (type.has_byte_offsets() ? 4 : 0);
-        if (bytes + prefix + groups * width() >= limit) {
-          dict.reset();
-          return false;
-        }
+  const auto width = [&] { return std::bit_width(static_cast<uint32_t>(dict->size() - 1)); };
+  if (!first_page && prefix + groups * width() >= limit) return false;
+
+  std::pmr::vector<uint32_t> numbers(values.size(), resource);
+  std::array<int64_t, kBatch> words;
+  size_t bytes = 0;
+  // Many dictionaries lose with their first few values, so the first batches are small.
+  for (size_t begin = 0, count, step = 16; begin < values.size(); begin += count, step = std::min(4 * step, kBatch)) {
+    count = std::min(step, values.size() - begin);
+    const auto known = dict->size();
+    if (texts) {
+      if (!dict->Number(values.subspan(begin, count), first_page, numbers.data() + begin)) return false;
+    } else {
+      const auto* at = plain.data() + begin * lane;
+      for (size_t i = 0; i < count; ++i) {
+        if (lane == 4) {
+          uint32_t word;
+          std::memcpy(&word, at + i * 4, 4);
+          words[i] = word;
+        } else std::memcpy(&words[i], at + i * 8, 8);
       }
+      if (!dict->Number(std::span(words).first(count), first_page, numbers.data() + begin)) return false;
     }
-    dictionary_page.reserve(bytes);
+    if (!first_page) continue;
+    if (texts) for (const auto value : dict->texts().subspan(known)) bytes += value.size() + 4;
+    else bytes += (dict->size() - known) * lane;
+    if (bytes + prefix + groups * width() >= limit) {
+      dict.reset();
+      return false;
+    }
   }
+  if (first_page) {
+    dictionary_page.reserve(bytes);
+    for (const auto value : dict->texts()) AppendBytes(value, dictionary_page);
+    for (const auto word : dict->words()) {
+      std::array<std::byte, 8> stored;
+      if (lane == 4) {
+        const auto half = static_cast<uint32_t>(word);
+        std::memcpy(stored.data(), &half, 4);
+      } else std::memcpy(stored.data(), &word, 8);
+      dictionary_page.insert(dictionary_page.end(), stored.begin(), stored.begin() + lane);
+    }
+  }
+
   const auto bits = width();
-  const auto size = prefix + groups * bits;
-  if (size >= limit) return false;
   ids.clear();
-  ids.reserve(size);
+  ids.reserve(prefix + groups * bits);
   ids.push_back(std::byte(bits));
   auto h = header;
   while (h >= 128) {
@@ -112,28 +144,10 @@ bool TryDictionary(Type type, std::span<const std::string_view> values, bool fir
     h >>= 7;
   }
   ids.push_back(std::byte(h));
-  ids.resize(size);
-  uint32_t next = 0;
-  std::array<uint32_t, 256> batch;
-  for (size_t offset = 0; offset < values.size(); offset += batch.size()) {
-    const auto count = std::min(batch.size(), values.size() - offset);
-    for (size_t i = 0; i < count; ++i) {
-      const auto value = values[offset + i];
-      const auto it = dict->find(value);
-      if (it == dict->end()) return false;
-      batch[i] = it->second;
-      if (first_page && it->second == next) {
-        if (type.has_byte_offsets()) AppendBytes(value, dictionary_page);
-        else {
-          const size_t lane = plain.size() / values.size();
-          const auto word = plain.subspan((offset + i) * lane, lane);
-          dictionary_page.insert(dictionary_page.end(), word.begin(), word.end());
-        }
-        ++next;
-      }
-    }
-    PackIds(std::span(batch).first(count), bits, std::span(ids).subspan(prefix + offset / 8 * bits));
-  }
+  ids.resize(prefix + groups * bits);
+  for (size_t begin = 0; begin < numbers.size(); begin += kBatch)
+    PackIds(std::span(numbers).subspan(begin, std::min(kBatch, numbers.size() - begin)), bits,
+            std::span(ids).subspan(prefix + begin / 8 * bits));
   return true;
 }
 }  // namespace
@@ -150,7 +164,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
         best = Delta;
     }
     const auto limit = best == Delta ? delta.size() : output.size();
-    if (TryDictionary(type, values, first_page, dictionary, dictionary_page, limit, ids, output)) {
+    if (TryDictionary(values, first_page, dictionary, dictionary_page, limit, ids, output)) {
       output.swap(ids);
       return Dictionary;
     }
@@ -190,7 +204,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
       best_size = suffix_size;
     }
     Bytes ids(resource);
-    if (TryDictionary(type, values, first_page, dictionary, dictionary_page, best_size, ids)) {
+    if (TryDictionary(values, first_page, dictionary, dictionary_page, best_size, ids)) {
       output.swap(ids);
       return Dictionary;
     }
