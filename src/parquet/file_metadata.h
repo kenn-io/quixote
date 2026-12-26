@@ -25,9 +25,9 @@ struct ValueEncoding {
 };
 // The width of an INT96, which only holds timestamps, of files from before there was a type for them.
 constexpr uint8_t kInt96Bytes = 12;
-// Turns INT32 into INT64, FLOAT into DOUBLE, or INT96 into a timestamp, for a column of type `to_type`. False if a
-// timestamp does not fit.
-bool ConvertNumbers(Type to_type, std::span<const std::byte> from, std::byte* to);
+// Turns INT32 into INT64, FLOAT into DOUBLE, FLOAT16 into either of FLOAT and DOUBLE, or INT96 into a timestamp, for a
+// column of type `to_type`. `stored` is the width of the numbers in the file. False if a timestamp does not fit.
+bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;

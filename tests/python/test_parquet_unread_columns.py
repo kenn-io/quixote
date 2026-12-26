@@ -16,8 +16,6 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
 UNREAD = {
     "fixed bytes": (pa.array([b"abcde", None, b"fghij"], pa.binary(5)), r"FIXED_LEN_BYTE_ARRAY\(5\)"),
     "uuid": (pa.array([uuid.UUID(int=i).bytes for i in range(3)], pa.uuid()), r"FIXED_LEN_BYTE_ARRAY\(16\) with the annotation UUID"),
-    "half": (pa.array([1.5, None, 2.5], pa.float16()), r"FIXED_LEN_BYTE_ARRAY\(2\) with the annotation FLOAT16"),
-    "null": (pa.nulls(3), "INT32 with the annotation UNKNOWN"),
     "wide decimal": (pa.array([decimal.Decimal(10) ** 60] * 3, pa.decimal256(70, 0)), "byte widths above 16"),
 }
 
@@ -191,7 +189,7 @@ def test_all_files_have_the_same_columns(tmp_path, path):
     without = str(tmp_path / "without.parquet")
     pq.write_table(pq.read_table(path).drop_columns("x"), without)
     another = write(tmp_path / "another.parquet", pa.array([1, 2, 3]))
-    more = write(tmp_path / "more.parquet", UNREAD["uuid"][0], y=UNREAD["half"][0])
+    more = write(tmp_path / "more.parquet", UNREAD["uuid"][0], y=UNREAD["fixed bytes"][0])
     files = lambda *paths: "read_parquet([" + ", ".join(f"'{p}'" for p in paths) + "])"
     with qe.Session() as session:
         assert sql(session, f"SELECT sum(i) AS n FROM {files(path, same)}") == [{"n": 12}]

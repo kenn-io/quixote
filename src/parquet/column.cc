@@ -723,7 +723,7 @@ void ColumnReader::FinishPage(Page page) {
 }
 
 void ColumnReader::Convert(std::span<const std::byte> from, std::byte* to) const {
-  if (ConvertNumbers(type_, from, to)) return;
+  if (ConvertNumbers(type_, physical_.stored, from, to)) return;
   throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has an INT96 timestamp outside of the range of its type " +
                                         type_.ToString() + ", in file \"" + std::string(file_) + "\"");
 }

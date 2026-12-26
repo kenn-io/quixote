@@ -294,6 +294,41 @@ void TheTableDecidesAboutInt96() {
     CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(type); }), "is timestamp(us)"));
 }
 
+// FLOAT16 reads as FLOAT, and a table can have DOUBLE by now.
+void HalfFloats() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  namespace format = quixote::detail::parquet_format;
+  format::SchemaElement half;
+  half.__set_type(format::Type::FIXED_LEN_BYTE_ARRAY);
+  half.__set_type_length(2);
+  format::LogicalType logical;
+  logical.__set_FLOAT16({});
+  half.__set_logicalType(logical);
+  // 1.5, -2, the smallest number above zero, and the largest one.
+  const uint16_t values[]{0x3E00, 0xC000, 0x0001, 0x7BFF};
+  const auto bytes = [&](size_t first, size_t count) { return std::string(reinterpret_cast<const char*>(values + first), 2 * count); };
+  const auto old = InMemory(WithLastColumn(*Load(folder.Write(session, "SELECT range AS id, 0 AS h FROM range(0, 4)")), half, bytes(0, 4), bytes(1, 1), bytes(3, 1)));
+  const auto now = ParquetFile{.path = folder.Write(session, "SELECT 4 AS id, 0.1::DOUBLE AS h")};
+  const auto table = [&](const Type& type, std::vector<ParquetFile> files) {
+    session.RegisterQuery("t", ScanParquet(session, files, {.columns = {{.name = "id", .type = Type::Int64}, {.name = "h", .type = type}}}));
+  };
+  using Lines = std::vector<std::string>;
+  table(Type::Float64, {old, now});
+  CHECK(Ask(session, "SELECT id FROM t WHERE h = 1.5 OR h = -2 OR h = 65504 OR h = 5.9604644775390625e-8 OR h = 0.1 ORDER BY id") == (Lines{"0", "1", "2", "3", "4"}));
+  CHECK(Ask(session, "SELECT min(h), max(h) FROM t") == Lines{"-2.000000|65504.000000"});
+  table(Type::Float32, {old});
+  CHECK(Ask(session, "SELECT id FROM t WHERE h > 1 ORDER BY id") == (Lines{"0", "3"}));
+  // The bounds count, with either type: nothing is below the smallest number.
+  for (const auto& type : {Type(Type::Float32), Type(Type::Float64)}) {
+    table(type, {old});
+    const auto result = session.Sql("SELECT count(*) FROM t WHERE h < -2").Collect({.profile = true});
+    const auto profile = *result.profile();
+    for (const auto& op : profile.operators) if (op.name == "ParquetScan") CHECK(op.row_groups_pruned == 1);
+  }
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(Type::Decimal128(5, 2), {old}); }), "is float"));
+}
+
 void OtherTypesAreErrors() {
   Folder folder;
   Session session(MakeTestRuntime());
@@ -320,6 +355,7 @@ int main(int argc, char** argv) {
       {"large page", ALargePageIsWidenedInPlace},
       {"damage", [&] { DamageDoesNotPass(fixtures); }},
       {"int96", TheTableDecidesAboutInt96},
+      {"half floats", HalfFloats},
       {"other types", OtherTypesAreErrors},
   };
   int failed = 0;
