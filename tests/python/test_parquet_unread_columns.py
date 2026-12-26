@@ -16,8 +16,6 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
 TIMES = pa.array([datetime.datetime(2020, 1, 1), None, datetime.datetime(1900, 5, 5)], pa.timestamp("ns"))
 # The column, and what the error says about its type.
 UNREAD = {
-    "time": (pa.array([datetime.time(1, 2), None, datetime.time(3, 4)], pa.time64("us")), "INT64 with the annotation TIME"),
-    "time in ms": (pa.array([1, None, 3], pa.time32("ms")), "INT32 with the annotation TIME"),
     "int96": (TIMES, "INT96"),
     "fixed bytes": (pa.array([b"abcde", None, b"fghij"], pa.binary(5)), r"FIXED_LEN_BYTE_ARRAY\(5\)"),
     "uuid": (pa.array([uuid.UUID(int=i).bytes for i in range(3)], pa.uuid()), r"FIXED_LEN_BYTE_ARRAY\(16\) with the annotation UUID"),
@@ -35,7 +33,7 @@ def write(path, column, **others):
 
 @pytest.fixture
 def path(tmp_path):
-    return write(tmp_path / "t.parquet", UNREAD["time"][0])
+    return write(tmp_path / "t.parquet", UNREAD["uuid"][0])
 
 
 def rows(query):
@@ -79,7 +77,7 @@ def test_other_columns_can_be_read(tmp_path, name, nested):
 
 
 def test_a_file_without_any_column_that_can_be_read(tmp_path):
-    pq.write_table(pa.table({"x": UNREAD["time"][0]}), tmp_path / "t.parquet")
+    pq.write_table(pa.table({"x": UNREAD["uuid"][0]}), tmp_path / "t.parquet")
     with qe.Session() as session, pytest.raises(NotImplementedError, match="cannot read the Parquet column 'x'"):
         sql(session, "SELECT count(*) AS n FROM {f}", f=tmp_path / "t.parquet")
 
@@ -140,11 +138,11 @@ def test_no_other_column_stands_in_for_it(path):
 
 def test_all_files_have_the_same_columns(tmp_path, path):
     """Also those that cannot be read."""
-    same = write(tmp_path / "same.parquet", UNREAD["time"][0])
+    same = write(tmp_path / "same.parquet", UNREAD["uuid"][0])
     without = str(tmp_path / "without.parquet")
     pq.write_table(pq.read_table(path).drop_columns("x"), without)
     another = write(tmp_path / "another.parquet", pa.array([1, 2, 3]))
-    more = write(tmp_path / "more.parquet", UNREAD["time"][0], y=UNREAD["half"][0])
+    more = write(tmp_path / "more.parquet", UNREAD["uuid"][0], y=UNREAD["half"][0])
     files = lambda *paths: "read_parquet([" + ", ".join(f"'{p}'" for p in paths) + "])"
     with qe.Session() as session:
         assert sql(session, f"SELECT sum(i) AS n FROM {files(path, same)}") == [{"n": 12}]

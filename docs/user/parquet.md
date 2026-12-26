@@ -251,8 +251,8 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as TIME, INT96
-or UUID. SQL reads the other columns, and a query that needs such a column fails and names
+A file can also have columns of a type that is not in this table, such as INT96 or
+UUID. SQL reads the other columns, and a query that needs such a column fails and names
 it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
 name the columns that you want. In Python and C++, pass the columns to read to the scan.
 
