@@ -808,8 +808,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         bytes && scan_ahead_ && !input_->scan->IsPositionFetch()) {
       ahead_ = std::make_unique<ReadAhead>();
       ahead_->max_bytes = std::min(bytes, output_->ahead_bytes);
-      // Without a filter, the rows that a limit takes are the first ones of the file.
-      if (!filtered_ && plan_->distinct == BoundPlan::Distinct::None) ahead_->end = output_->wanted_rows;
+      ahead_->end = RowsEnd();
       ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
       // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
       if ((output_->may_stop & OutputState::kLimit) && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;
@@ -839,9 +838,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (input_->scan && !eof_) {
       ProfileScope open(output_->scan_op);
       scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
-      scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
+      auto parts = projection;
+      const bool host = input_->scan->ReadsHostFiles();
+      // The application would have to read the dictionaries again for each part.
+      if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
+      parts.end_row = RowsEnd();
+      scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
-      if (input_->scan->ReadsHostFiles()) scan_->SetOwner(*this);
+      if (host) scan_->SetOwner(*this);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
         const auto key = projection.outputs[plan_->keys.front()->column];
@@ -2423,6 +2427,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // The rows and the size of the batches so far.
     uint64_t seen_rows = 0, seen_bytes = 0;
   };
+
+  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
+  // ones of the file.
+  uint64_t RowsEnd() const {
+    const bool plain = input_->scan && !filtered_ && !plan_->aggregate && !plan_->row_limit &&
+        plan_->distinct == BoundPlan::Distinct::None;
+    return plain && output_->ordered_output ? output_->wanted_rows : UINT64_MAX;
+  }
 
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
   bool HasRoom() const {
