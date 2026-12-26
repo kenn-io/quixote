@@ -2405,7 +2405,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     if (eof_) return {};
-    auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
+    auto count = std::min<uint64_t>(spillable ? remaining : ReadAheadSettings().step_rows.load(std::memory_order_relaxed),
+                                    current_->num_rows() - position_);
     if (count && KeepsRows()) {
       count = texts_->alone ? 0 : RowsWithRoom(index, *current_, position_, count, next_ordinal_);
       if (!count) return {};
