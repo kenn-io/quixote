@@ -158,12 +158,18 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
 
 A source or a call step makes one call at a time. To hand rows from one thread to
 another costs more than many sources need to give them. So while the calls of a source
-take less than 50 µs, the thread makes the next one itself (`ReadOne` in
-`src/pipeline.cc`). It stops when about as many rows wait as one step takes, 32,768, or
-a sixteenth of the memory limit. Every batch can be taken as soon as it is there,
-whatever the next call does, but only a context that has come in vain is woken for it.
-Steps, and the release functions of the application after them, stay on the CPU workers.
-If a `LIMIT` can end the query early, the source is asked for one batch at a time.
+take less than 50 µs and other queries are at work, the thread makes the next one itself
+(`ReadOne` in `src/pipeline.cc`). It stops when about as many rows wait as one step
+takes, 32,768, or a sixteenth of the memory limit. Every batch can be taken as soon as it
+is there, whatever the next call does, but only a context that has come in vain is woken
+for it. Steps, and the release functions of the application after them, stay on the CPU
+workers. If a `LIMIT` can end the query early, the source is asked for one batch at a
+time.
+
+The CPU workers of a query alone wait for each batch anyway. When they got several at
+once, they fell asleep in between, and the query took up to a quarter longer. Even a
+little more work before the hand-over does that, so the thread looks at the other queries
+only after it, for the next call.
 
 A source or a call step mostly needs one thread, and for moments two, because the next
 call can begin before the thread of the last one sleeps. On a busy machine it can be
