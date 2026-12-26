@@ -9,9 +9,12 @@
 #include "block_codec.h"
 #include "brotli_codec.h"
 #include "gzip_codec.h"
+#include <atomic>
 #include <unordered_map>
 
 namespace quixote::detail::parquet_scan {
+// How many bytes a page may have once its values are converted: as many as one in a file. A test can set less.
+std::atomic<uint64_t>& LargestConvertedPage();
 // Retain successful decompressions only. An exact comparison of compressed
 // bytes also detects an in-place edit between the two reads.
 class DecodedPages {

@@ -468,6 +468,20 @@ int32_t PageLevels::Decode(const Page& page, std::span<const uint8_t> bytes, boo
   return static_cast<int32_t>(size - bytes.size());
 }
 
+// A page in a file has less than 2 GiB, and what reads one counts on that: the offsets of texts have 32 bits. Values can
+// need more room once they are converted.
+static size_t ConvertedPageBytes(uint32_t levels, uint32_t values, size_t each) {
+  const auto bytes = uint64_t{levels} + uint64_t{values} * each;
+  if (bytes > LargestConvertedPage())
+    throw EngineError(ErrorCode::ResourceLimit, "a Parquet page is too large to convert its values");
+  return bytes;
+}
+
+std::atomic<uint64_t>& LargestConvertedPage() {
+  static std::atomic<uint64_t> bytes{INT32_MAX};
+  return bytes;
+}
+
 void ColumnReader::FinishPage(Page page) {
   const bool dictionary = page.type == format::PageType::DICTIONARY_PAGE;
   const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
@@ -481,7 +495,7 @@ void ColumnReader::FinishPage(Page page) {
     if (type_.has_byte_offsets()) {
       if (physical_.fixed) {
         if (uint64_t(page.num_values) * physical_.fixed != page_.size()) Invalid("the values of a Parquet page do not fit its size");
-        auto entries = MutableBuffer::Allocate(budget_, CheckedSize(page.num_values, sizeof(uint32_t) + physical_.fixed_length()));
+        auto entries = MutableBuffer::Allocate(budget_, ConvertedPageBytes(0, page.num_values, sizeof(uint32_t) + physical_.fixed_length()));
         AddLengths({data, page_.size()}, entries.data());
         page_ = std::move(entries).Freeze();
       }
@@ -625,8 +639,7 @@ void ColumnReader::FinishPage(Page page) {
   }
   // Puts other values behind the levels, on one lease. So a nullable page can release its input at once.
   const auto replace = [&](uint32_t present, size_t bytes_each, const auto& fill) {
-    const auto size = uint64_t(levels_bytes) + uint64_t{present} * bytes_each;
-    if (size > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "a Parquet page is too large to convert its values");
+    const auto size = ConvertedPageBytes(levels_bytes, present, bytes_each);
     auto words = MutableBuffer::Allocate(budget_, size);
     if (levels_bytes) std::memcpy(words.data(), data, levels_bytes);
     fill(words.data() + levels_bytes);
