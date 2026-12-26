@@ -892,6 +892,7 @@ struct BoundMetadata {
       auto& part = decoded[f];
       if (parts.empty() && !table) {
         data.schema = part.schema;
+        data.unread = part.unread;
       } else {
         for (size_t c = 0; c < data.schema.fields.size(); ++c) {
           auto& field = data.schema.fields[c];
@@ -1000,6 +1001,7 @@ class Plan final : public ScanPlan {
     return observed;
   }
   const Schema& schema() const override { return metadata.schema; }
+  std::shared_ptr<const UnreadColumns> unread() const override { return metadata.unread; }
   const char* ProfileName() const override { return "ParquetScan"; }
   bool ReadsHostFiles() const override { return reads_host_files; }
   // Adds the most that a reader holds for one column of a row group, other than
@@ -3882,9 +3884,13 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
   return std::make_shared<Plan>(nullptr, kept.bound);
 }
 
+// Who reads all columns of the files. SQL has names for them, and says so where a query needs one that cannot be read. For
+// others, these are an error at once.
+enum class Reader { Sql, Other };
+
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<detail::parquet_scan::ScanFile>& files,
                                               std::optional<std::vector<std::string>> columns,
-                                              const detail::parquet_scan::TableColumns* table = nullptr) {
+                                              const detail::parquet_scan::TableColumns* table = nullptr, Reader reader = Reader::Other) {
   if (files.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one file");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
@@ -3896,28 +3902,31 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
   share.run_waiting = [&](size_t helpers, const std::function<void()>& work) {
     detail::RuntimeAccess::ShareWaiting(binding, helpers, work);
   };
-  return detail::parquet_scan::MakeScan(files, std::move(ledger), std::move(columns), detail::parquet_scan::kRangeRows, share, table);
+  auto scan = detail::parquet_scan::MakeScan(files, std::move(ledger), std::move(columns), detail::parquet_scan::kRangeRows, share, table);
+  if (const auto unread = scan->unread(); unread && reader != Reader::Sql)
+    throw EngineError(ErrorCode::NotImplemented, unread->front().why + ". Choose the columns to read, without this one");
+  return scan;
 }
 
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& paths,
-                                              std::optional<std::vector<std::string>> columns) {
+                                              std::optional<std::vector<std::string>> columns, Reader reader = Reader::Other) {
   std::vector<detail::parquet_scan::ScanFile> files;
   files.reserve(paths.size());
   for (const auto& path : paths) files.push_back({.path = path});
-  return OpenParquet(session, files, std::move(columns));
+  return OpenParquet(session, files, std::move(columns), nullptr, reader);
 }
 
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
-                          std::optional<std::vector<std::string>> columns) {
+                          std::optional<std::vector<std::string>> columns, Reader reader = Reader::Other) {
   return detail::QueryAccess::Make(
-      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns))));
+      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), reader)));
 }
 
 void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
                              std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
-  const auto scan = OpenParquet(session, expanded, std::nullopt);
+  const auto scan = OpenParquet(session, expanded, std::nullopt, Reader::Sql);
   const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
   detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
@@ -4020,10 +4029,10 @@ void EnableParquetSql(Session& session) {
     if (opened)
       if (auto scan = UseFooters(static_cast<const OpenedParquet&>(*opened), paths))
         return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
-    return ScanExpandedParquet(s, paths, std::nullopt);
+    return ScanExpandedParquet(s, paths, std::nullopt, Reader::Sql);
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanExpandedParquet(s, paths, std::nullopt).schema();
+    return ScanExpandedParquet(s, paths, std::nullopt, Reader::Sql).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
                    bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {

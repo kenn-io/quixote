@@ -23,6 +23,7 @@
 
 namespace quixote::detail {
 class ScanPlan;
+struct UnreadColumn;
 }
 
 namespace quixote::sql {
@@ -51,6 +52,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
+  // For a column that comes straight from files: the columns that these have besides and that cannot be read, or null if
+  // there are none. A query that needs one of them, also by a star, has to fail.
+  std::shared_ptr<const std::vector<detail::UnreadColumn>> unread;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
@@ -432,6 +436,10 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
 // The error for a list of names after an alias, a WITH query or a view.
 std::string TooManyNames(size_t names, size_t columns);
 
+// The column with this name that the files behind these columns have and that cannot be read, or null. Both names are
+// folded, and the first can be empty. Whoever looks for a name in a scope has to ask this too. Otherwise a column of
+// another table, or an alias, could stand in for it.
+const detail::UnreadColumn* FindUnread(const std::vector<ColumnRef>& cols, std::string_view qualifier, std::string_view name);
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
 

@@ -11,6 +11,7 @@
 #include "query.h"
 #include "regex_engine.h"
 #include "temporal.h"
+#include "scan.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <charconv>
@@ -474,6 +475,7 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   for (const auto& c : cols) {
     if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) return true;
   }
+  if (FindUnread(cols, fq, fn) || (!fq.empty() && FindUnread(cols, "", fq))) return true;
   for (const auto& c : cols) {
     if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq && c.type.id() == TypeId::kStruct) return true;
   }
@@ -766,6 +768,7 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
     const size_t end = level + 1 < starts.size() ? starts[level + 1] : leaves.size();
     std::vector<ColumnRef> columns, parents;  // for s.f: f of the table s, or else each column s; for n: the table n
     for (size_t i = starts[level]; i < end; ++i) {
+      if (const auto* unread = FindUnread(leaves[i].columns, fq, fn)) Fail(name.pos, unread->why, ErrorCode::NotImplemented);
       for (const auto& c : leaves[i].columns) {
         if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) columns.push_back(c);
         else if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq) parents.push_back(c);

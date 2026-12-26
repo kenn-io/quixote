@@ -135,6 +135,7 @@ std::optional<ResolvedLeafCol> ResolveUniqueLeafColumn(const ExprAst& ast,
   const auto fn = detail::FoldAscii(ast.text);
   std::optional<ResolvedLeafCol> found;
   for (size_t i = 0; i < leaves.size(); ++i) {
+    if (FindUnread(leaves[i].columns, fq, fn)) return std::nullopt;
     for (size_t j = 0; j < leaves[i].columns.size(); ++j) {
       const auto& c = leaves[i].columns[j];
       if (c.hidden && fq.empty()) continue;
