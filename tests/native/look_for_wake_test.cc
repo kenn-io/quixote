@@ -162,6 +162,19 @@ void AReadEndsIt() {
   CHECK(reads == 2);
 }
 
+// The read ends before the context says that it waits for it.
+void AReadThatIsOverEndsIt() {
+  Fixture f(1);
+  bool started = false;
+  RuntimeAccess::Start(f.session, [&](QueryState& state, std::size_t index) {
+    if (started) return InvokeResult::Finished;
+    started = true;
+    state.StartIO(index, [] {});
+    while (state.HasOutstandingIO(index)) std::this_thread::yield();
+    return InvokeResult::Waiting;
+  })->Wait();
+}
+
 void TheRuntimeCloses() {
   Fixture f(2);
   Looker looker;
@@ -176,7 +189,7 @@ int main() {
   const std::pair<const char*, void (*)()> tests[]{{"AWakeEndsIt", AWakeEndsIt}, {"AnotherContextGetsTheThread", AnotherContextGetsTheThread},
       {"AnotherQueryGetsTheThread", AnotherQueryGetsTheThread}, {"ACleanupGetsTheThread", ACleanupGetsTheThread},
       {"AHelperGetsTheThread", AHelperGetsTheThread}, {"ACancelEndsIt", ACancelEndsIt}, {"ACancelKeepsItsHook", ACancelKeepsItsHook}, {"AnErrorEndsIt", AnErrorEndsIt},
-      {"AReadEndsIt", AReadEndsIt}, {"TheRuntimeCloses", TheRuntimeCloses}};
+      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"TheRuntimeCloses", TheRuntimeCloses}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     std::cerr << name << std::endl;  // At once, so that the log of a run that hangs ends with it.

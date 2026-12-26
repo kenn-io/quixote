@@ -465,7 +465,9 @@ struct RuntimeState : MemoryObserver {
                     turn < 4) {
                   continue;
                 }
-                if (!query->HasOutstandingIO(index) && WakeComes(*query, gen)) continue;
+                // The end of its own read is no wake, but Complete() lets it go on at once.
+                if (!query->HasOutstandingIO(index) &&
+                    !std::atomic_ref(context.io_wake).load(std::memory_order_acquire) && WakeComes(*query, gen)) continue;
                 break;
               }
               if (completion.result != InvokeResult::Ready ||
