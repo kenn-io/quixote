@@ -2243,7 +2243,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     bool quick = false;
     if (ahead && !error && next.front().batch) {
-      // What the source itself has let go of is released when this thread is done here, and its next call can wait for that.
+      // What the source has let go of while it caught an exception is released when this thread is done here, and its next
+      // call can wait for that.
       quick = (std::chrono::steady_clock::now() - began).count() < limits.quick_call && ReleaseScope::Empty();
       next.front().bytes = BatchBytes(*next.front().batch, source.last_buffers);
     }

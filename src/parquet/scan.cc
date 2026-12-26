@@ -399,6 +399,7 @@ void HostFile::Request(int64_t offset, std::span<std::byte> to, const CancelToke
     // What the thread computes meanwhile, such as a copy from memory, is no waiting. More threads would not help it.
     const auto began = std::chrono::steady_clock::now();
     const auto cpu = QueryProfiler::ThreadCpu();
+    const ApplicationCall call;
     io.bytes = file_->ReadAt(static_cast<uint64_t>(offset), to, cancel);
     const auto took = std::chrono::nanoseconds(std::chrono::steady_clock::now() - began).count();
     times_->Note(std::max<int64_t>(0, took - static_cast<int64_t>(QueryProfiler::ThreadCpu() - cpu)));

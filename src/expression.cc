@@ -34,6 +34,9 @@ Expr ListPack(std::vector<Expr> values) {
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
+Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
+  return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
+}
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -1086,6 +1089,29 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::List(item);
     return {result, {name + ")", result->type, false}};
   }();
+  if (node.op == Op::ListConcat) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    // a || b || c is one step, so that it copies each element once.
+    std::vector<const ExprNode*> terms;
+    const auto* first = &node;
+    for (; first->op == node.op && first->value == node.value; first = first->left.get()) terms.push_back(first->right.get());
+    terms.push_back(first);
+    std::vector<Binding> values;
+    values.reserve(terms.size());
+    for (const auto* term : std::views::reverse(terms)) {
+      values.push_back(Bind(*term, input, false, extract));
+      if (!values.back().field.type.is_list()) throw EngineError(ErrorCode::Type, "list_concat requires lists");
+    }
+    result->type = UnifyTerms(values, node.op);
+    result->value = node.value;
+    result->nullable = !node.value && std::ranges::any_of(values, [](const Binding& value) { return value.field.nullable; });
+    std::string name = "list_concat(";
+    for (auto& value : values) {
+      if (!result->fields.empty()) name += ", ";
+      name += value.field.name;
+      result->fields.push_back(std::move(value.expr));
+    }
+    return {result, {name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
   if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct) ||
@@ -1996,7 +2022,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 }
 
 const char* TermsName(Op op) {
-  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : "a list";
+  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : op == Op::ListConcat ? "list_concat" : "a list";
 }
 
 // Gives all terms the one type that they have in common, but for what is nullable in a nested one.
