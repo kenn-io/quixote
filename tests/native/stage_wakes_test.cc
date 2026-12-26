@@ -170,6 +170,30 @@ void LongTextsWaitForRoom() {
     });
     CHECK(turn == std::size(turns));
   }
+  // The query is cancelled, or the first context fails, while the second one waits for memory. Then it ends.
+  for (const auto code : {ErrorCode::Cancelled, ErrorCode::Type}) {
+    Fixture f(2);
+    size_t turn = 0;
+    try {
+      run(f, counts, 1, [&](QueryState& state, size_t index, const auto& step) {
+        if (index != turn % 2) return InvokeResult::Waiting;
+        if (turn == 2) {  // The second context sleeps.
+          if (code == ErrorCode::Type) throw EngineError(code, "another step failed");
+          state.Cancel();
+          return InvokeResult::Waiting;
+        }
+        const auto result = step();
+        if (turn == 1 && result == InvokeResult::Ready) return result;
+        CHECK(result == (turn ? InvokeResult::Waiting : InvokeResult::Ready));
+        ++turn;
+        state.Wake();
+        return InvokeResult::Waiting;
+      });
+      CHECK(!"an error is missing");
+    } catch (const EngineError& error) {
+      CHECK(turn == 2 && error.code() == code);
+    }
+  }
   // In any order, also if both have a long text, for which there is never room at the same time.
   for (const bool both : {false, true}) {
     if (both) counts[0] = kLong;
