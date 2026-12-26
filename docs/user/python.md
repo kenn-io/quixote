@@ -239,7 +239,9 @@ otherwise fails with the memory limit error.
 Use `qe.col("order").struct_field("items")` to select a struct field.
 List expressions support `list_length()`, `list_element(index)` and
 `list_contains(value)`. Build a struct with ordered keyword arguments, such as
-`qe.struct_(id=qe.col("id"), items=qe.col("items"))`.
+`qe.struct_(id=qe.col("id"), items=qe.col("items"))`, and a list of values in each
+row with `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
+int32; cast it to another list type.
 
 Inspect child descriptors through `type.fields`, `list_type.value_field` and
 `list_type.value_type`. Construct them with `qe.Type.struct([qe.Field("id", qe.Type.int64)])`,

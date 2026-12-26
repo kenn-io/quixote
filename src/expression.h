@@ -183,6 +183,7 @@ enum class Op {
   Lag,
   Lead,
   StructPack,
+  ListPack,
   StructField,
   ListLength,
   ListElement,
@@ -324,6 +325,10 @@ struct ExprAccess {
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
   static Expr NullIfEqual(Expr a, Expr b);
+  // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
+  // of `a` that has no cast to that one is NULL in every row.
+  static constexpr int64_t kOnlyNulls = 4;  // in the value of the node, beside the mode of the cast
+  static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);

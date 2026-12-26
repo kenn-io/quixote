@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <unordered_set>
 #include "c_locale.h"
 
 namespace quixote::sql {
@@ -334,6 +335,13 @@ std::optional<Type> IntegerAsDecimal(Type t) {
   return Type::Decimal128(digits, 0);
 }
 
+void RequireDistinctFields(const Type& type, Position pos) {
+  std::unordered_set<std::string> names;
+  for (const auto& field : type.fields())
+    if (!names.insert(detail::FoldAscii(field.name)).second)
+      Fail(pos, "two fields of the struct have the name '" + field.name + "', so it cannot be combined with another", ErrorCode::Type);
+}
+
 bool DecimalCommonFits(Type a, Type b) {
   if (a.id() != TypeId::Decimal128 && b.id() != TypeId::Decimal128) return true;
   const int ap = a.id() == TypeId::Decimal128 ? a.precision() : IntegerDecimalDigits(a);
@@ -363,6 +371,26 @@ Type CommonSqlType(Type a, Type b, Position pos) {
                       : b.timezone().empty()       ? a.timezone()
                                                    : std::string_view("UTC");
     return Type::Timestamp(unit, zone);
+  }
+  if (a.is_list() && b.is_list()) {
+    const auto item = CommonSqlType(a.value_field().type, b.value_field().type, pos);
+    return a.offset_width() == 8 || b.offset_width() == 8 ? Type::LargeList(item) : Type::List(item);
+  }
+  if (a.id() == TypeId::kMap && b.id() == TypeId::kMap)
+    return Type::Map(CommonSqlType(a.key_field().type, b.key_field().type, pos),
+                     CommonSqlType(a.item_field().type, b.item_field().type, pos));
+  if (a.id() == TypeId::kStruct && b.id() == TypeId::kStruct) {
+    // All fields of both, by name. A value has NULL where it has no such field.
+    std::vector<Field> fields;
+    for (const auto& type : {a, b}) {
+      RequireDistinctFields(type, pos);
+      for (const auto& f : type.fields()) {
+        const auto same = std::ranges::find(fields, detail::FoldAscii(f.name), [](const Field& g) { return detail::FoldAscii(g.name); });
+        if (same == fields.end()) fields.push_back({f.name, f.type});
+        else same->type = CommonSqlType(same->type, f.type, pos);
+      }
+    }
+    return Type::Struct(std::move(fields));
   }
   if (a.is_time() && b.is_time())
     return Type::Time(detail::TicksPerSecond(a.unit()) >= detail::TicksPerSecond(b.unit()) ? a.unit() : b.unit());
