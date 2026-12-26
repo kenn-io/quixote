@@ -2,6 +2,7 @@
 #include "spill.h"
 #include "array_fixture.h"
 #include "grouping.h"
+#include "nested.h"
 #include "pipeline.h"
 #include "quixote/query.h"
 #include "radix_group.h"
@@ -1165,6 +1166,45 @@ void CheckFixedWidths(const std::shared_ptr<MemoryLedger>& ledger,
     CHECK((uint8_t(column.validity.data()[0]) & 7) == 3);
   }
 }
+// What is written of a batch can begin anywhere in it. Texts, truth values and lists do not begin at a full byte or at their own first
+// element then.
+void CheckPartsOfBatches(const std::shared_ptr<MemoryLedger>& ledger, const std::shared_ptr<QueryBudget>& budget) {
+  constexpr uint64_t kRows = 40;
+  std::string bytes;
+  std::vector<int32_t> ends{0}, list_ends{0};
+  std::vector<int64_t> large_ends{0};
+  std::array<uint8_t, kRows / 8> some{}, truth{};
+  for (uint64_t i = 0; i < kRows; ++i) {
+    bytes += std::string(i % 5, static_cast<char>('a' + i % 26));
+    ends.push_back(static_cast<int32_t>(bytes.size())), large_ends.push_back(ends.back());
+    list_ends.push_back(list_ends.back() + static_cast<int32_t>(i % 3));
+    some[i / 8] |= static_cast<uint8_t>((i % 7 != 3) << i % 8);
+    truth[i / 8] |= static_cast<uint8_t>((i * i % 5 < 2) << i % 8);
+  }
+  const auto copy = [&](const auto& values) { return Buffer::Copy(budget, std::as_bytes(std::span(values))); };
+  const auto list = Type::List(Type::Utf8), pair = Type::Struct({{"text", Type::Utf8}, {"truth", Type::Boolean}});
+  const Schema schema{{{"text", Type::Utf8}, {"large_text", Type::LargeUtf8()}, {"truth", Type::Boolean}, {"list", list}, {"pair", pair}}};
+  std::array<Column, 5> columns{Column(copy(bytes), copy(some), 0, 0, copy(ends)), Column(copy(bytes), copy(some), 0, 0, copy(large_ends), 8),
+                                Column(copy(truth), copy(some)), Column({}, copy(some), 0, 0, copy(list_ends)), Column({}, copy(some))};
+  columns[3].children = NestedColumns::Make(budget, list, kRows, [&](size_t) { return columns[0]; });
+  columns[4].children = NestedColumns::Make(budget, pair, kRows, [&](size_t field) { return columns[field ? 2 : 0]; });
+  for (const uint64_t begin : {0, 1, 7, 8, 13}) {
+    for (const uint64_t rows : {1, 9, 27}) {
+      auto part = columns;
+      for (auto& column : part) column.offset = begin;
+      SpillFile file(ledger);
+      SpillWriter::Write(file, MakeSinkBatch(budget, schema, rows, part), budget);
+      const auto output = SpillReader{}.Next(file, schema, budget);
+      CHECK(output && output->num_rows() == rows);
+      for (size_t c = 0; c < columns.size(); ++c) {
+        const auto& type = schema.fields[c].type;
+        for (uint64_t row = 0; row < rows; ++row)
+          CHECK(CellsEqual(type, CellAt(type, Columns(*output)[c], row), CellAt(type, columns[c], begin + row)));
+      }
+    }
+  }
+}
+
 // Assigning over a file closes it, and its bytes no longer count as spilled.
 void CheckMoveAssignment(const std::shared_ptr<MemoryLedger>& ledger, const std::shared_ptr<QueryBudget>& budget) {
   Schema schema{{{"value", Type::Int64}}};
@@ -1284,6 +1324,7 @@ int main(int argc, char** argv) {
     CHECK(argc == 1);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     RUN(CheckFixedWidths(ledger, budget));
+    RUN(CheckPartsOfBatches(ledger, budget));
     RUN(CheckMoveAssignment(ledger, budget));
     RUN(CheckNarrowOperands(ledger));
     RUN(CheckLargeAveragePartials(ledger));
