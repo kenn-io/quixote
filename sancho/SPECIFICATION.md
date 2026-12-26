@@ -239,7 +239,7 @@ An aggregate evaluates its arguments once for each row of *one* line, and then c
 
 1. With a window or `within`: rows of this table (6.4). The walked row becomes the current row. So names, `prior` and further aggregates in the arguments mean what they mean there.
 2. Else, if the arguments name columns of a `rows` value r: the rows of r. `r.x` is x of the walked row, and everything else belongs to the current row, which stays. That is so for rows of other tables and of this one. So with `let w = last 20 rows of this`, `count(w.close where w.close > close)` counts the days above today's close. All arguments must name the same r. A name in an inner aggregate belongs to that one.
-3. Else, in a group table: the members of the group. Names are resolved as in the table above. An aggregate in the arguments walks the members again.
+3. Else, in a group table: the members of the group. Names are resolved as in the table above. An aggregate in the arguments walks the members again. An argument or option that reads something, but nothing of the member, is refused, and so is `count(where c)` with such a c: `sum(n)` for a column `n = count()` of the same table would be n · n. For all groups together there is `sum(n within all)`. **[D16]**
 4. Else the program is refused: *mean needs many rows*.
 
 `count(r)`, `first(r)`, `last(r)`, `single(r)` and `exists(r)` take the rows themselves. `count()` counts members, and `count(where c)` those with c.
@@ -643,6 +643,7 @@ name, a number or a bracket follows. `at` and `known by` are cuts directly after
 | D13 | A report without a time needs no mark | mark every table that sums up all the data |
 | D14 | A table with a time, but without a provable delay, must be marked. Sessions too | accept it without a promise |
 | D15 | Brackets give one row, `of` gives many, and `as x where` names the picked row | `T[x]` for both, and `its` for the picked row |
+| D16 | An aggregate over the members of a group reads the members. A value of the new row is the same for all of them, and `n / sum(n)` looks like a share | add n up once for each member, which gives 1 / n in every row |
 
 Not in this version: a value that builds on its own earlier value (`scan`, for positions and stop losses); lists and structs; an outer join on any condition in one step; arrival times that differ from row to row while another column is the time; a pivot whose columns depend on the data; streams with late data; functions written in
 another language.
@@ -819,6 +820,9 @@ E has `series s`, `time t : instant`, `x : int`; daily has `series sym`, `time d
 | `each group of clicks by user split when at - prior(at) > 30 min`, `time start = first(at)` | refused without `hindsight table` | nothing says when it is over |
 | `prev = prior(close)` above `where close != 20` | refused | D7 |
 | `volume = sum(volume)`, then `max(volume)` in a group table | refused | D9 |
+| `n = count()`, then `n / sum(n)` in a group table | refused | D16 |
+| the same with `n / sum(n within all)` | the share of the group in all rows | 6.4 |
+| the same with `sum(n + size)`, `sum(size where n > 1)`, `sum(1)` | accepted | they read the member, or nothing |
 | `"low" if salary < 40 else "mid"` with `salary : int?` | refused | D4 |
 | `big[2e0].v` with `key id : int` | refused | a float is no int |
 | `mean(last 20 rows of price, weight: size)` | accepted, ⊥ in the first 19 rows | |

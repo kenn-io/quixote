@@ -48,6 +48,11 @@ def test_an_int_and_a_float_compare_by_what_they_are(run):
     assert run(ONE + "  n : int\n  f : float\ntable a: each pair of t as a, t as b where a.n == b.f\n  x = a.id", data) == [1, 1, 3]
 
 
+def test_the_share_of_a_group_in_all_rows(run):
+    program = SERIES + "hindsight table a: each group of t by sym\n  n = count()\n  share = n / sum(n within all)\n  both = sum(n + size)\n  some = sum(size where n > 2)"
+    assert run(program, trades(), "sym", "share", "both", "some") == [["A", "B"], [0.6, 0.4], [15, 13], [6, 0]]
+
+
 def test_a_conversion_does_not_lose_digits(run):
     program = ONE + "  d : decimal(6, 2)\ntable a: each row of t\n  x = decimal(d, 5, 1)"
     assert run(program, pa.table({"id": ids(2), "d": pa.array([Decimal("1.20"), Decimal("-3.50")], pa.decimal128(6, 2))})) == [Decimal("1.2"), Decimal("-3.5")]

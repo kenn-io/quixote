@@ -149,5 +149,5 @@ def test_the_name_of_the_source_stays_usable_below_a_column_of_that_name():
 def test_messages_say_what_to_write():
     with pytest.raises(SanchoError, match="did you mean 'price'"):
         check(INPUTS + "table a: each row of trades\n  z = prices * 2")
-    with pytest.raises(SanchoError, match="write mean"):
+    with pytest.raises(SanchoError, match=r"write `mean\(x\)`"):
         check(INPUTS + "table a: each row of trades\n  z = avg(price)")

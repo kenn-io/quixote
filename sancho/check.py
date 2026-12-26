@@ -17,10 +17,20 @@ from .core import (BOOL, DATE, DURATION, FLOAT, INSTANT, INT, MISSING, OWN, PERI
                    Column, ColumnInfo, Definition, Expr, Grid, IsThere, Line, Literal, Members, Own, Parameter, Pick, Picked, Row, Rows,
                    Shift, TableInfo, Type, rewrite, walk)
 from .known import Known, settle
-from .syntax import Input, Node, SanchoError, Table, parse
+from .syntax import VALUES, Input, Node, SanchoError, Table, parse
 from .zones import day_of, exists
 
 SIMPLE = {t.name: t for t in (BOOL, INT, FLOAT, TEXT, INSTANT, DURATION, TIME, DATE)}
+OTHER_FUNCTIONS = {  # What functions of SQL and Python are called here
+    **dict.fromkeys(("avg", "average"), "mean(x)"), **dict.fromkeys(("stddev", "stddev_samp", "stdev"), "std(x)"), "nunique": "count(distinct x)",
+    **dict.fromkeys(("countif", "count_if"), "count(where x > 1)"), "percentile_cont": "quantile(x, 0.5)", "first_value": "first(x)", "last_value": "last(x)",
+    **dict.fromkeys(("lag", "shift"), "prior(x)"), "lead": "next(x)", **dict.fromkeys(("row_number", "cumcount"), "count(history of x)"),
+    "cumsum": "sum(history of x)", "ewm_mean": "decayed_mean(history of x, span: 12)",
+    **dict.fromkeys(("coalesce", "ifnull", "nvl"), "x otherwise 0"), **dict.fromkeys(("case", "iff"), "1 if x > 1 else 0"),
+    **dict.fromkeys(("date_trunc", "time_bucket"), "floor(ts, 5 min)` or `floor(ts, 1 month, ZONE)"), "cast": "int(x)`, `float(x)`, `decimal(x, 9, 2)` or `text(x)",
+    **dict.fromkeys(("pow", "power"), "x ^ 2"), "ceiling": "ceil(x)", "log": "ln(x)` or `log10(x)",
+    **dict.fromkeys(("len", "char_length"), "length(name)"), "substr": "substring(name, 1, 3)", **dict.fromkeys(("str", "string"), "text(x)"),
+}
 TURNED = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
 
 
@@ -970,7 +980,7 @@ class TableMaker:
         known = {**scope.names, **self.checker.constants}
         if len(table.sources) == 1:
             known |= {**self.source.columns, **self.source.definitions}
-        self.fail(f"there is no {name!r} here", node, self.similar(name, known))
+        self.fail(f"there is no {name!r} here", node, VALUES.get(name.lower()) or self.similar(name, known))
 
     def is_source_key(self, name: str) -> bool:
         """Whether a group key is just the column of the source with this name."""
@@ -1636,10 +1646,9 @@ class TableMaker:
                 self.fail(f"{name} is a measure and takes only `where`", node, f"for example {name}(where …)")
             return self.members_measure(name, node, scope, node.condition)
         if name not in functions.FUNCTIONS:
-            hints = {"avg": "write mean", "average": "write mean", "stddev": "write std", "coalesce": "write `x otherwise y`", "lag": "write prior(x)",
-                     "lead": "write next(x)", "row_number": "write count(history of x)", "date_trunc": "write floor(ts, 1 day, ZONE)",
-                     "ewm_mean": "write decayed_mean(history of x, span: 12)", "substr": "write substring", "last_value": "write last(…)"}
-            self.fail(f"there is no function {name!r}", node, hints.get(name) or self.similar(name, functions.ALL))
+            word = name.lower()
+            hint = OTHER_FUNCTIONS.get(word) or (word if word in functions.ALL or word == "not" else None)
+            self.fail(f"there is no function {name!r}", node, f"write `{hint}`" if hint else self.similar(word, functions.ALL))
         if node.window or node.within is not None or node.condition or node.distinct or node.down:
             self.fail(f"{name} takes values, not many rows", node)
         if node.options:
@@ -1731,6 +1740,8 @@ class TableMaker:
                 self.fail(f"{name} needs many rows, and a `define` is for one", node, "write `measure` instead of `define`" if scope.measure is None else None)
             hint = {"source": f"compare with rows of another table, or make a table of its own with {name}",
                     }.get(scope.place, f"for example {name}(last 20 rows of …), {name}(history of …), {name}(… within …) or {name}(trades of sym …)")
+            if name in ("min", "max") and len(arguments) > 1:
+                hint = f"for values of one row write `{'least' if name == 'min' else 'greatest'}(a, b)`"
             if len(arguments) == 1 and arguments[0].kind == "name" and arguments[0].name in self.tables:
                 hint = f"write `{arguments[0].name} of …` for a series, or `{arguments[0].name} as r where …`"
             self.fail(f"{name} needs many rows", node, hint)
@@ -1743,7 +1754,25 @@ class TableMaker:
             condition = guard if condition is None else Call("and", [guard, condition], BOOL.may_miss(guard.type.optional or condition.type.optional))
         args = [self.value(argument, inner) for argument in arguments]
         options = {key: self.value(value, inner) for key, value in node.options.items()}
+        if isinstance(line, Members):
+            self.differs(node, line, args, options, condition)
         return self.make_aggregate(node, line, args, options, condition, walks)
+
+    def differs(self, node: Node, line: Members, args: list[Expr], options: dict[str, Expr], condition: Expr | None) -> None:
+        """Refuses an aggregate of a value that is the same for all members of the group: `n / sum(n)` would be 1 / n. [D16]"""
+        def one_value(e: Expr) -> bool:
+            read = [part for part in walk(e) if not isinstance(part, (Literal, Parameter, Call))]
+            return bool(read) and not any(isinstance(part, Column) and part.row is line.row for part in read)
+
+        for given, e in [*zip(node.arguments, args), *((node.options[key], e) for key, e in options.items())]:
+            if one_value(e):
+                named = given.kind == "name"
+                here, all_groups = f"write {f'`{given.name}`' if named else 'the value itself'}", f"`{node.function}({given.name if named else '…'} within all)`"
+                self.fail(f"{given.name if named else 'this'} has one value for the whole group, and {node.function} takes a value of each of its rows", given,
+                          f"{here}: there is only one group" if self.table.kind == "one" else f"for this group {here}, and for all groups together {all_groups}")
+        if condition is not None and not args and one_value(condition):
+            self.fail("this is the same for all rows of the group, so either all of them count or none", node.condition,
+                      "to count groups, make a second table: `table c: one group of …` with `count(where …)`")
 
     def of_rows(self, node: Node, line: Line, names: dict[str, Name] | None, scope: Scope) -> Expr:
         """count, exists, first, last and single of rows, and not of values."""

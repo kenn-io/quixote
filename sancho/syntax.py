@@ -40,6 +40,42 @@ TOKEN = re.compile(r'''(?P<space>[ ]+)|(?P<comment>--.*)
 |(?P<text>"([^"\\]|\\["\\n])*")|(?P<name>[A-Za-z_][A-Za-z_0-9]*)|(?P<symbol>==|!=|<=|>=|[-+*/^()\[\],.:=<>?])''', re.X)
 
 
+# What somebody writes who knows SQL or Python, and what to write here. `a b` is one sign or word after another.
+CHOICE = "write `a if condition else b`"
+GUESSES = {
+    **dict.fromkeys(("desc", "descending"), "write `sort by size down`"), **dict.fromkeys(("asc", "ascending"), "upward needs no word: `sort by size`"),
+    "< >": "unequal is `!=`", "!": "write `not`; unequal is `!=`", "&": "write `and`", "|": "write `or`; texts are joined by `concat(a, b)`",
+    "* *": "a power is `x ^ 2`", "%": "write `mod(a, b)`", "/ /": "write `floor(a / b)`", "( *": "write `count()`", ": :": "a type is a function, as in `float(x)`",
+    "'": "a text stands in double quotes", "“": "a text stands in plain double quotes", "`": "names need no quotes",
+    ";": "a line ends without a mark", "#": "a comment begins with `--`", "in [": "write `x in (1, 2)`",
+    **dict.fromkeys(("when", "then", "if", "?"), CHOICE), "between": "write `x from 1 through 2`", "is not": "write `x is present`",
+    "as of": "write `through ts`, or `before ts` without that instant", "until": "write `before ts`, or `through ts` with that instant",
+    "as": "a name stands first, as in `name = value`, and a type is a function, as in `float(x)`",
+    "over": "write `sum(size within sym)`, `sum(history of size)` or `sum(last 20 rows of size)`", "filter": "the condition stands inside: `count(where size > 1)`",
+    "join": "a row looks into other tables by itself: `customers[id].name`, or `last(quotes of sym through ts)`",
+    "union": "write `each row of trades or quotes`", "where": "a condition of a table stands on a line of its own",
+    **dict.fromkeys(("second", "seconds", "sec", "minute", "minutes", "hour", "hours"), "write `5 s`, `5 min` or `5 h`"),
+}
+VALUES = {**dict.fromkeys(("null", "none", "nan", "na"), "write `missing`"), "true": "write `true`", "false": "write `false`"}
+STARTS = {  # The first words of a line below a table
+    "order by": "for the order of the result write `sort by size`; `order size` says how the rows follow each other", "sort": "write `sort by size`",
+    "group by": "groups stand in the first line of a table: `table t: each group of trades by sym`", "limit": "for the first rows write `first 5 rows`",
+    "select": "write a line for each column, such as `paid = price * size`, or `keep price, size`",
+    **dict.fromkeys(("drop", "exclude"), "write `keep all except size`"),
+}
+LINES = "where keep having sort first define measure known expect key series time order".split()
+PROGRAM = "a program is made of tables, such as `table t: each row of trades`, and indented lines below that give each row its values"
+HEADER = "a table says first what one row of it is: `each row of trades`, `each group of trades by sym` or `one group of trades`"
+
+
+def guess(found: str, before: str = "", after: str = "", hint: str | None = None) -> str | None:
+    """What to write instead of a sign or a word, unless there is a hint of its own."""
+    word = found.lower()
+    if found != word and (word in RESERVED or word in LINES):
+        return f"write `{word}` in small letters"
+    return GUESSES.get(f"{before} {word}") or GUESSES.get(f"{word} {after}") or hint or GUESSES.get(word) or VALUES.get(word)
+
+
 @dataclass
 class Token:
     kind: str
@@ -106,7 +142,7 @@ def tokenize(text: str, line: int) -> list[Token]:
             place = Token("", "", line, at + 1)
             if text[at] == '"':
                 raise SanchoError("this text does not end on its line", place, 'inside a text write \\" for a quotation mark')
-            raise SanchoError(f"unexpected character {text[at]!r}", place)
+            raise SanchoError(f"unexpected character {text[at]!r}", place, guess(text[at]))
         if match.lastgroup not in ("space", "comment"):
             tokens.append(Token(match.lastgroup, match.group(), line, at + 1))
         at = match.end()
@@ -159,20 +195,19 @@ class Parser:
         self.at += 1
         return self.tokens[self.at - 1]
 
-    def need(self, *texts: str) -> Token:
-        return self.take(*texts) or self.fail(f"expected {' or '.join(map(repr, texts))}, found {self.found()}")
+    def need(self, *texts: str, hint: str | None = None) -> Token:
+        return self.take(*texts) or self.fail(f"expected {' or '.join(map(repr, texts))}, found {self.found()}", hint)
 
     def found(self) -> str:
         return repr(self.token.text) if self.token.kind != "end" else "the end of the line"
 
     def fail(self, message: str, hint: str | None = None):
-        raise SanchoError(message, self.token, hint)
+        before = self.tokens[self.at - 1].text if self.at else ""
+        raise SanchoError(message, self.token, guess(self.token.text, before, self.ahead().text, hint))
 
     def end(self) -> None:
         if self.token.kind != "end":
-            hints = {"=": "compare with '=='", "until": "write `before` if the end is left out, `through` if it is included",
-                     "where": "a condition of a table stands on a line of its own"}
-            self.fail(f"unexpected {self.found()}", hints.get(self.token.text))
+            self.fail(f"unexpected {self.found()}", "compare with `==`" if self.sees("=") else None)
 
     def is_name(self, count: int = 0) -> bool:
         token = self.ahead(count)
@@ -198,7 +233,7 @@ class Parser:
         start, value = self.token, self.either()
         if self.take("if"):
             condition = self.either()
-            self.need("else")
+            self.need("else", hint="without another value write `else missing`")
             return Node("if", start, condition=condition, yes=value, no=self.expression())
         return value
 
@@ -330,8 +365,7 @@ class Parser:
                 self.fail(f"there is no table {token.text!r} above", "a table can only look into tables above it")
             self.at += 1
             return Node("name", token, name=token.text)
-        hints = {"null": "write missing", "None": "write missing", "this": "`this` stands after `of`, or in `this within k`"}
-        self.fail(f"expected a value, found {self.found()}", hints.get(token.text))
+        self.fail(f"expected a value, found {self.found()}", "`this` stands after `of`, or in `this within k`" if self.sees("this") else None)
 
     def quantity(self) -> Node:
         token, unit = self.token, self.ahead().text
@@ -541,7 +575,7 @@ class Parser:
             self.need("of")
             header = Node("one", start, sources=self.source())
         else:
-            self.need("each")
+            self.take("each") or self.fail(f"expected 'each' or 'one', found {self.found()}", HEADER)
             kind = self.need("row", "group", "pair").text
             self.need("of")
             header = {"pair": self.pair, "group": self.group, "row": self.row}[kind](start)
@@ -566,6 +600,8 @@ class Parser:
         while True:
             is_time = self.sees("time") and self.is_name(1) and bool(self.take("time"))
             token, name = self.token, self.name("a group key")
+            if self.sees("("):
+                self.fail("a group key that is calculated has a name", "write `by sym, start = floor(ts, 5 min)`")
             value = self.expression() if self.take("=") else None
             header.keys.append(Node("key", token, name=name, value=value, time=is_time))
             if not self.take(","):
@@ -624,6 +660,8 @@ class Parser:
         start, plain = self.token, self.ahead().text not in ("=", ":")
         if plain and self.take("keep"):
             return self.keep(start, hindsight)
+        if plain and (hint := STARTS.get(f"{start.text} {self.ahead().text}".lower()) or STARTS.get(start.text.lower())):
+            raise SanchoError(f"a table has no line {start.text!r}", start, hint)
         role = None
         if plain and self.sees("key", "series", "time", "order") and self.is_name(1):
             role = self.need("key", "series", "time", "order").text
@@ -634,7 +672,7 @@ class Parser:
             return Node("role", token, role=role, name=name, type=stated, value=value, down=bool(self.take("down")),
                         hindsight=hindsight)
         if not self.sees("="):
-            self.fail(f"expected '=' after {name!r}, found {self.found()}", "a line of a table is `name = value`")
+            raise SanchoError(f"expected '=' after {name!r}, found {self.found()}", self.token, guess(name, hint="a line of a table is `name = value`"))
         self.need("=")
         return Node("equation", token, name=name, type=stated, value=self.expression(), hindsight=hindsight)
 
@@ -719,7 +757,9 @@ def use_line(parser: Parser) -> Node:
 
 def declaration(parser: Parser, program: Program, names: dict[str, int]) -> Input | Table | None:
     hindsight = bool(parser.take("hindsight"))
-    word = parser.need("table") if hindsight else parser.need("let", "parameter", "function", "input", "table")
+    kinds = ("table",) if hindsight else ("let", "parameter", "function", "input", "table")
+    of_table = parser.token.text in LINES or parser.follows("=")
+    word = parser.need(*kinds, hint="the lines of a table are indented by two spaces" if of_table else PROGRAM)
     token, name = parser.token, parser.name()
     if name in names:
         raise SanchoError(f"{name!r} is already defined in line {names[name]}", token, "choose another name")
@@ -742,6 +782,8 @@ def declaration(parser: Parser, program: Program, names: dict[str, int]) -> Inpu
         result = current = program.inputs[name] = Input(name, token)
     elif parser.take("="):  # table minutes = bars(trades, 1 min)
         source = parser.token
+        if parser.sees("each", "one") and not parser.follows("("):
+            parser.fail("a colon stands before the rows of a table", f"write `table {name}: {source.text} …`")
         made = parser.table_name()
         if not isinstance(made, Node):
             raise SanchoError("this gives a table a second name", source, "write `table NAME: each row of …`, or use a table with parameters")

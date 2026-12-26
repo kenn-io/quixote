@@ -36,6 +36,8 @@ def need_comparable(left: Type, right: Type, node: Node) -> None:
         hint = "write time_of_day(…, ZONE)"
     elif left.name == right.name == "date":
         hint = "they are days of two time zones; date(d) is d without its zone"
+    elif {left.name, right.name} in ({"instant", "text"}, {"date", "text"}):
+        hint = "times stand without quotes: `2026-01-31` is a date and `2026-01-31T09:30Z` an instant"
     fail(f"{left.base} and {right.base} cannot be compared", node, hint)
 
 
