@@ -317,6 +317,10 @@ struct PlannerState {
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
   bool outer_read = false;        // the same, for a column that is out of reach
+  // The same, for a subquery that reads an aggregate or a computed group key of this SELECT around it.
+  const SelectAst* grouped_read = nullptr;
+  // Where the SELECTs begin for which that has happened. They are planned with a look into their subqueries at once.
+  std::set<std::pair<size_t, size_t>> read_by_subqueries;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
@@ -647,7 +651,10 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 // Fails if an aggregate reads only columns of queries around this one. SQL evaluates it there.
-void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
+void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
+// The same for each aggregate in an expression of a subquery with the tables `own`, once FindOuterReads has settled its
+// names: an outer column has a physical name.
+void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 // Fails if a call cannot work whatever its columns are, because the function is unknown or not
 // supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
@@ -781,6 +788,12 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
 // only if they are `ordered`.
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right, const std::vector<OrderAst>& order_by,
                       std::optional<uint64_t> limit, uint64_t offset, const std::vector<std::string>& keys = {}, bool ordered = true);
+// Calls `replace` for the expressions in a subquery that read only the query with the columns `outer` around it, the
+// largest ones first, also in derived tables and set operations but not in subqueries further in. Returns the subquery
+// with what it gives for them, or null if it gives nothing.
+using ReplaceOuter = std::function<std::optional<ExprAst>(const ExprAst&)>;
+std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
+                                            const ReplaceOuter& replace);
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);

@@ -199,25 +199,7 @@ ExprAst KeysEqual(const std::vector<std::string>& left, const std::vector<std::s
   return CombineTerms("and", std::move(terms));
 }
 
-// An aggregate that reads only outer columns is one of the outer query, which SQL evaluates there.
-void RefuseOuterAggregates(const ExprAst& ast, const OuterReads& reads, const Domain& domain) {
-  if (!IsAggregateCall(ast)) {
-    for (const auto& a : ast.args) RefuseOuterAggregates(a, reads, domain);
-    return;
-  }
-  bool own = false;
-  const ExprAst* outer = nullptr;
-  ForEachColumn(ast, [&](const ExprAst& c) {
-    if (domain.names.contains(c.physical)) outer = &c;
-    own = own || ScopeHas(reads.own, c);  // current_date without parentheses is neither
-  });
-  if (outer && !own) {
-    Fail(ast.pos, "an aggregate that reads only columns of the outer query, such as '" + outer->text +
-                      "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
-  }
-}
-
-void RefuseForms(const OuterReads& reads, const Domain& domain) {
+void RefuseForms(PlannerState& st, const OuterReads& reads, const Domain& domain) {
   const auto& s = reads.sel;
   auto refuse = [&](const std::string& form) {
     Fail(s.pos, form + " is not supported in this correlated subquery", ErrorCode::NotImplemented);
@@ -228,9 +210,10 @@ void RefuseForms(const OuterReads& reads, const Domain& domain) {
   if (!s.grouping_sets.empty()) refuse("GROUPING SETS, ROLLUP or CUBE");
   auto check = [&](const ExprAst& e) {
     if (ContainsWindow(e)) refuse("a window function");
-    RefuseOuterAggregates(e, reads, domain);
+    RefuseOuterAggregates(st, e, reads.own);
   };
   for (const auto& it : s.items) check(it.expr);
+  if (s.where) RefuseOuterAggregates(st, *s.where, reads.own);
   if (s.having) {
     check(*s.having);
     // DuckDB groups by such a column too, and then finds no group where there are no rows.
@@ -242,7 +225,7 @@ void RefuseForms(const OuterReads& reads, const Domain& domain) {
 }
 
 Rows PlanRows(PlannerState& st, const QueryAst& q, const OuterReads& reads, const Domain& domain, bool ordered = false) {
-  RefuseForms(reads, domain);
+  RefuseForms(st, reads, domain);
   SelectAst sel = reads.sel;
   std::vector<OrderAst> order_by = reads.order_by;
   std::map<std::string, std::string> texts;  // the outer columns as they were declared
@@ -766,6 +749,136 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
   sel.where = CombineTerms("and", std::move(conditions));
   SetNesting(out);
   return out;
+}
+
+// ============================================================================
+// Aggregates and group keys of the outer query
+// ============================================================================
+
+namespace {
+
+// The walk behind ReplaceOuterParts over the clauses of one SELECT.
+class OuterParts {
+ public:
+  // `own` gives the columns of the tables of the SELECT, or null if they are not known. That takes some planning, so it
+  // is asked only for a name that the outer query has.
+  OuterParts(const std::vector<ColumnRef>& outer, std::function<const std::vector<ColumnRef>*()> own, const ReplaceOuter& replace)
+      : outer_(outer), own_(std::move(own)), replace_(replace) {}
+
+  bool Visit(ExprAst& ast) {
+    detail::CheckStack(ast.nesting);
+    if (IsOuter(ast)) {
+      if (auto with = replace_(ast)) {
+        ast = std::move(*with);
+        return true;
+      }
+    }
+    bool changed = false;
+    for (auto& a : ast.args) changed |= Visit(a);  // for IN, ANY and ALL this is their left side
+    if (ast.filter) {
+      auto filter = std::make_shared<ExprAst>(*ast.filter);
+      if (Visit(*filter)) ast.filter = std::move(filter), changed = true;
+    }
+    if (ast.window) {
+      auto window = std::make_shared<WindowAst>(*ast.window);
+      bool inside = false;
+      for (auto& p : window->partition_by) inside |= Visit(p);
+      for (auto& o : window->order_by) inside |= Visit(o.expr);
+      if (inside) ast.window = std::move(window), changed = true;
+    }
+    return changed;
+  }
+  bool Visit(std::vector<ExprAst>& list) {
+    bool changed = false;
+    for (auto& e : list) changed |= Visit(e);
+    return changed;
+  }
+
+ private:
+  bool IsOuter(const ExprAst& ast) {
+    if (ast.kind == ExprKind::Column || ContainsSubquery(ast) || ContainsWindow(ast)) return false;
+    bool some = false, all = true;
+    ForEachColumn(ast, [&](const ExprAst& c) {
+      some = true;
+      all = all && c.physical.empty() && ScopeHas(outer_, c);
+    });
+    if (!some || !all) return false;
+    const auto* own = own_();
+    if (!own) return false;
+    ForEachColumn(ast, [&](const ExprAst& c) { all = all && !ScopeHas(*own, c); });
+    return all;
+  }
+
+  const std::vector<ColumnRef>& outer_;
+  const std::function<const std::vector<ColumnRef>*()> own_;
+  const ReplaceOuter& replace_;
+};
+
+// The same for the derived tables of a FROM. Null if nothing changes.
+std::shared_ptr<TableRefAst> ReplaceInTables(PlannerState& st, const TableRefAst& ref, const std::vector<ColumnRef>& outer,
+                                             const ReplaceOuter& replace) {
+  detail::CheckStack(ref.nesting);
+  if (ref.kind == TableRefKind::Join) {
+    auto left = ReplaceInTables(st, *ref.left, outer, replace), right = ReplaceInTables(st, *ref.right, outer, replace);
+    if (!left && !right) return nullptr;
+    auto out = std::make_shared<TableRefAst>(ref);
+    if (left) out->left = std::move(left);
+    if (right) out->right = std::move(right);
+    return out;
+  }
+  if (ref.kind != TableRefKind::Subquery || ref.lateral || ref.planned) return nullptr;
+  auto sub = ReplaceOuterParts(st, ref.subquery, outer, replace);
+  if (!sub) return nullptr;
+  auto out = std::make_shared<TableRefAst>(ref);
+  out->subquery = std::move(sub);
+  return out;
+}
+
+}  // namespace
+
+std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
+                                            const ReplaceOuter& replace) {
+  detail::CheckStack(sub->nesting);
+  OuterScope scope(st, outer, *sub, true);
+  const CteScope ctes = scope.PlanCtes(*sub);
+  auto out = std::make_shared<QueryAst>(*sub);
+  if (auto* op = std::get_if<SetOpAst>(&out->body)) {
+    auto left = ReplaceOuterParts(st, op->left, outer, replace), right = ReplaceOuterParts(st, op->right, outer, replace);
+    if (!left && !right) return nullptr;
+    if (left) op->left = std::move(left);
+    if (right) op->right = std::move(right);
+    return out;
+  }
+  auto* sel = std::get_if<SelectAst>(&out->body);
+  if (!sel) return nullptr;
+  bool changed = false;
+  if (sel->from)
+    if (auto from = ReplaceInTables(st, *sel->from, outer, replace)) sel->from = std::move(from), changed = true;
+
+  const auto own = [&]() -> const std::vector<ColumnRef>* {
+    auto& from = st.FactsOf(sub).from;
+    if (!from) {
+      auto planned = scope.PlanFromAlone(sub);
+      if (!planned) return nullptr;
+      from = std::move(planned->columns);
+    }
+    return &*from;
+  };
+  OuterParts parts(outer, own, replace);
+  for (auto& it : sel->items) {
+    // The item keeps the name that it has from its text.
+    const auto name = it.alias.empty() && it.expr.kind != ExprKind::Star ? ExprDefaultName(it.expr, outer) : "";
+    if (!parts.Visit(it.expr)) continue;
+    changed = true;
+    if (it.alias.empty()) it.alias = name;
+  }
+  if (sel->where) changed |= parts.Visit(*sel->where);
+  changed |= parts.Visit(sel->group_by);
+  if (sel->having) changed |= parts.Visit(*sel->having);
+  if (sel->qualify) changed |= parts.Visit(*sel->qualify);
+  changed |= parts.Visit(sel->distinct_on);
+  for (auto& o : out->order_by) changed |= parts.Visit(o.expr);
+  return changed ? out : nullptr;
 }
 
 // ============================================================================

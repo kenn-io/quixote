@@ -499,7 +499,7 @@ static void FailToResolve(const std::vector<ColumnRef>& cols, const ExprAst& ast
 static std::string WrittenName(const ExprAst& ast) { return ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text; }
 
 // Fails for a name that the grouped query around a subquery has, but not its groups.
-static void RefuseUngroupedOuterRead(const PlannedSelect& around, const ExprAst& ast) {
+static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
   if (!ScopeHas(around.from, ast)) return;
   SelectAst sel = around.sel;
   sel.items = ExpandSelectStars(sel.items, around.from);
@@ -509,13 +509,21 @@ static void RefuseUngroupedOuterRead(const PlannedSelect& around, const ExprAst&
     bool reads = false;
     if (key.kind != ExprKind::Column) ForEachColumn(key, [&](const ExprAst& c) { reads = reads || detail::FoldAscii(c.text) == name; });
     if (!reads) continue;
+    st.grouped_read = &around.sel;
     Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) + "' as a part of a computed group key of the query around it; "
                   "compute the key in a subquery in FROM and group by its column", ErrorCode::NotImplemented);
   }
   Fail(ast.pos, "column '" + WrittenName(ast) + "' must appear in the GROUP BY clause or be used in an aggregate function");
 }
 
-void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own) {
+// `column` is one that the aggregate reads.
+[[noreturn]] static void FailOuterAggregate(PlannerState& st, const ExprAst& call, const ExprAst& column) {
+  if (const auto* around = st.outer_scopes.empty() ? nullptr : st.outer_scopes.back().select) st.grouped_read = &around->sel;
+  Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + column.text +
+                     "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
+}
+
+void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own) {
   bool other = false;
   const ExprAst* outer = nullptr;
   ForEachColumn(call, [&](const ExprAst& c) {
@@ -525,19 +533,34 @@ void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std
     if (around) outer = &c;
     else other = true;
   });
-  if (outer && !other) {
-    Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + outer->text +
-                       "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
+  if (outer && !other) FailOuterAggregate(st, call, *outer);
+}
+
+void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
+  if (IsAggregateCall(ast)) {
+    bool other = false;
+    const ExprAst* outer = nullptr;
+    ForEachColumn(ast, [&](const ExprAst& c) {
+      const bool is_own = c.physical.empty() ? ScopeHas(own, c)  // current_date without parentheses is neither
+                                             : std::ranges::find(own, c.physical, &ColumnRef::physical) != own.end();
+      other = other || is_own;
+      if (!c.physical.empty() && !is_own) outer = &c;
+    });
+    if (outer && !other) FailOuterAggregate(st, ast, *outer);
   }
+  for (const auto& a : ast.args) RefuseOuterAggregates(st, a, own);
 }
 
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
-  if (ast.kind != ExprKind::Column || ScopeHas(own, ast)) return;
+  const auto has = [&](const std::vector<ColumnRef>& columns) {
+    return ast.physical.empty() ? ScopeHas(columns, ast) : std::ranges::find(columns, ast.physical, &ColumnRef::physical) != columns.end();
+  };
+  if (ast.kind != ExprKind::Column || has(own)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
     const auto& columns = st.outer_scopes[i].columns;
     const auto& reader = st.outer_scopes[i].reader;
-    if (!ScopeHas(*columns, ast)) {
-      if (st.outer_scopes[i].select) RefuseUngroupedOuterRead(*st.outer_scopes[i].select, ast);
+    if (!has(*columns)) {
+      if (st.outer_scopes[i].select && ast.physical.empty()) RefuseUngroupedOuterRead(st, *st.outer_scopes[i].select, ast);
       continue;
     }
     // The clauses of the subquery itself are bound already, so this is another mistake.
@@ -2055,7 +2078,14 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   nested_guard.active = false;
   auto bind_arg = [&](const ExprAst& a, std::optional<Type> expected = std::nullopt) -> BoundVal {
     if (ContainsWindow(a)) Fail(a.pos, "aggregate function calls cannot contain window function calls");
-    if (ContainsAggregate(a)) Fail(a.pos, "nested aggregate functions are not allowed");
+    if (ContainsAggregate(a)) {
+      const auto refuse_outer = [&](auto& self, const ExprAst& e) -> void {
+        if (IsAggregateCall(e)) return RefuseOuterAggregate(st, e, cols);
+        for (const auto& arg : e.args) self(self, arg);
+      };
+      if (!st.outer_scopes.empty()) refuse_outer(refuse_outer, a);
+      Fail(a.pos, "nested aggregate functions are not allowed");
+    }
     return BindExpr(st, a, cols, &nested_guard, nullptr, expected);
   };
 
@@ -2807,6 +2837,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         for (const auto& c : cols) {
           if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type, ast.pos);
         }
+        RefuseOuterRead(st, ast, cols);
         Fail(ast.pos, "internal error: missing physical column " + ast.physical, ErrorCode::Internal);
       }
       if (group_env && group_env->active && !group_env->allow_bare_cols) {
@@ -4673,6 +4704,7 @@ class JoinableSubquery {
     if (!from) from = from_->columns;
     const OuterReads reads = find_reads();
     if (reads.columns.empty()) return;
+    if (reads.sel.where) RefuseOuterAggregates(st, *reads.sel.where, *from);
     if (JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
       columns_ = *from;
       return;

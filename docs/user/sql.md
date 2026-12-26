@@ -628,6 +628,10 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   join. Without an equality between the two queries that join tests every pair of
   rows.
 
+- An aggregate that reads only outer columns belongs to the outer query, also in a
+  subquery: `HAVING EXISTS (SELECT 1 FROM budgets b WHERE b.amount < sum(o.amount))`.
+  A subquery can read a computed group key in the same way, if it is written as in
+  `GROUP BY`.
 - A subquery in its `FROM`, and each part of a `UNION`, `INTERSECT` or `EXCEPT`, can
   read the outer query too:
   `(SELECT sum(n) FROM (SELECT o.amount AS n FROM orders o WHERE o.cust = c.id UNION ALL SELECT 1) q)`.
@@ -638,9 +642,7 @@ Not supported yet, each with an error that names the form: reading the outer que
 from `GROUP BY`, `VALUES`, a common table expression, the `ON` of a join in `FROM` or
 a subquery further in. A correlated subquery that is not a plain `EXISTS` on an
 equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
-SETS`. An aggregate that reads only outer columns belongs to the outer query, and
-is refused too. After `GROUP BY`, a subquery reads the keys that are columns. For a
-computed key, group in a subquery in `FROM` first.
+SETS`.
 
 ### Joins and common table expressions
 

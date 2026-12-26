@@ -223,16 +223,8 @@ def test_what_is_refused(connections, query, message):
         connections[0].sql(query)
 
 
-# After GROUP BY, a subquery reads the groups of the outer query. The error says what it cannot read there.
+# After GROUP BY, a subquery reads the groups of the outer query.
 @pytest.mark.parametrize("query, kind, message", [
-    ("SELECT k % 3 FROM t GROUP BY k % 3 HAVING EXISTS (SELECT 1 FROM u WHERE u.k = t.k % 3)", NotImplementedError,
-     "'t.k' .* computed group key .* subquery in FROM"),
-    ("SELECT k % 3, (SELECT max(w) FROM u WHERE u.k = t.k % 3) FROM t GROUP BY 1", NotImplementedError, "'t.k' .* computed group key"),
-    ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w > sum(t.v))", NotImplementedError, "'v' here, belongs to the outer query"),
-    ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT u.s FROM u WHERE u.k = t.k GROUP BY u.s HAVING count(*) > max(t.v))", NotImplementedError,
-     "'v' here, belongs to the outer query"),
-    ("SELECT k FROM t GROUP BY k ORDER BY (SELECT count(*) FROM u WHERE u.w > sum(t.v))", NotImplementedError, "'v' here, belongs to the outer query"),
-    # Not a matter of support.
     ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w = t.v)", ValueError, "'t.v' must appear in the GROUP BY clause"),
     ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE sum(u.w) > 3)", ValueError, "aggregate function 'sum' is not allowed here"),
     ("SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w = t.nothing)", ValueError, "unknown column: t.nothing"),
