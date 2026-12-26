@@ -207,6 +207,14 @@ before it, or `frame=qe.range_between(-timedelta(days=7), 0)` to total the last
 week of a date key. See [window functions](semantics.md#window-functions) for
 all frames. Chain another `window()` to change the partition, ordering or frame.
 
+A frame by distance also takes later rows with the same key. In a backtest, a trade
+would then see others of the same moment that come after it. Pass
+`exclude="following"` to stop at the current row:
+
+```python
+--8<-- "examples/trailing_price.py"
+```
+
 ## Disk spilling
 
 Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.

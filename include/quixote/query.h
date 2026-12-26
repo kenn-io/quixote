@@ -135,7 +135,9 @@ struct FrameBound {
 // of the current row.
 struct WindowFrame {
   enum class Unit : uint8_t { Range, Rows, Groups };
-  enum class Exclude : uint8_t { None, CurrentRow, Group, Ties };
+  // Following leaves out all rows after the current one, also those with an equal order key, and Preceding
+  // the current row and all before it.
+  enum class Exclude : uint8_t { None, CurrentRow, Group, Ties, Following, Preceding };
   Unit unit = Unit::Range;
   FrameBound start, end = 0;
   Exclude exclude = Exclude::None;
