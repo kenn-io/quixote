@@ -17,19 +17,25 @@ struct ColumnDomain {
   std::optional<std::pair<double, double>> range;
 };
 
-struct QueryStats {
+struct RowEstimate {
   double rows = 0.0;
-  double base_rows = 0.0;
+  double base_rows = 0.0;  // Without filters.
+  // The part of the rows that filters have left. Nothing else changes it. So a step that says nothing about it counts
+  // as one without a filter, also if it drops rows.
+  double filtered = 1.0;
+  // A filter leaves so many rows.
+  void Filter(double left) {
+    if (left > 0.0 && rows > 0.0) filtered *= left / rows;
+    rows = left;
+  }
+};
+
+struct QueryStats : RowEstimate {
   bool has_parquet_probe = false;
   // One per output column, empty when unknown or not asked for.
   std::vector<ColumnDomain> domains;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;
-};
-
-struct JoinCardEstimate {
-  double rows = 0.0;
-  double base_rows = 0.0;
 };
 
 // Metadata-only cardinality and column-NDV estimation (performs no data I/O). It gives
@@ -41,10 +47,9 @@ double EstimateCardinality(const Query& query);
 // The domain of a key that two joined tables share. The first one gives the NDV.
 ColumnDomain SharedDomain(const ColumnDomain& first, const ColumnDomain& second);
 
-// Estimate output (rows, base_rows) for an equi-join on pairs of (left, right) keys.
-JoinCardEstimate EstimateEquiJoinCardinality(
-    double left_rows, double left_base_rows,
-    double right_rows, double right_base_rows,
+// Estimate the output of an equi-join on pairs of (left, right) keys.
+RowEstimate EstimateEquiJoinCardinality(
+    const RowEstimate& left_in, const RowEstimate& right_in,
     const std::vector<std::pair<ColumnDomain, ColumnDomain>>& keys);
 
 }  // namespace quixote::sql

@@ -76,13 +76,15 @@ def test_a_joined_key_has_the_range_of_both_tables(session, shared):
     assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [100, 100, 150]
 
 
-def test_joins_without_a_filter_are_not_taken_for_filtered_ones(session):
-    result = session.sql("""SELECT count(*) AS n FROM first, second, third, towns
-        WHERE first.k = second.k AND second.j = third.j AND third.town = towns.town""").collect(profile=True)
-    found = pa.table(result)["n"].to_pylist()
-    assert found == [18]
+@pytest.mark.parametrize("found", [
+    "first JOIN second USING (k)", "second SEMI JOIN first USING (k)", "first RIGHT SEMI JOIN second USING (k)",
+])
+def test_joins_without_a_filter_are_not_taken_for_filtered_ones(session, found):
+    result = session.sql(f"""SELECT count(*) AS n FROM (SELECT j FROM {found}) AS found, third, towns
+        WHERE found.j = third.j AND third.town = towns.town""").collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [18]
     # A tenth of a tenth of the rows is left, fewer than there are towns. So these rows go into the hash table.
-    assert [op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin"][-1:] == found
+    assert [op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin"][-1:] == [18]
 
 
 def test_low_prices_are_not_as_rare_as_their_range_is_small(session):

@@ -194,13 +194,11 @@ struct ResidualInfo {
   uint32_t deps_mask = 0;
 };
 
-struct JoinTreeNode {
+struct JoinTreeNode : RowEstimate {
   bool is_leaf = true;
   size_t leaf_idx = 0;
   int left = -1;   // probe side
   int right = -1;  // build side
-  double rows = 0.0;
-  double base_rows = 0.0;
   double cost = 0.0;
   bool has_parquet_probe = false;
   bool repeatable = false;
@@ -225,6 +223,10 @@ double SafeAdd(double a, double b) {
   if (!std::isfinite(a) || !std::isfinite(b)) return kMaxPlanMetric;
   const double sum = a + b;
   return std::isfinite(sum) ? std::min(kMaxPlanMetric, sum) : kMaxPlanMetric;
+}
+
+RowEstimate CrossJoin(const RowEstimate& a, const RowEstimate& b) {
+  return {SafeMul(a.rows, b.rows), SafeMul(a.base_rows, b.base_rows), a.filtered * b.filtered};
 }
 
 double ComputeJoinStepCost(double probe_rows, bool probe_is_parquet,
@@ -671,8 +673,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     JoinTreeNode node;
     node.is_leaf = true;
     node.leaf_idx = leaf_idx;
-    node.rows = leaf_stats[leaf_idx].rows;
-    node.base_rows = leaf_stats[leaf_idx].base_rows;
+    static_cast<RowEstimate&>(node) = leaf_stats[leaf_idx];
     node.cost = 0.0;
     node.has_parquet_probe = leaf_stats[leaf_idx].has_parquet_probe;
     // A streaming limit can disable shared materialization. Only reuse
@@ -759,12 +760,10 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         local_to_global[m] = local_to_global[m ^ lsb] | (uint32_t{1} << comp[bit]);
       }
 
-      struct DpEntry {
+      struct DpEntry : RowEstimate {
         bool valid = false;
         uint32_t left_local = 0;
         uint32_t right_local = 0;
-        double rows = 0.0;
-        double base_rows = 0.0;
         double cost = std::numeric_limits<double>::infinity();
         // Whether each row of a join is known to meet at most one on the other side: in all joins of these leaves,
         // and in all but the last one of the chosen order.
@@ -775,8 +774,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       for (size_t li = 0; li < k; ++li) {
         auto& e = dp[uint32_t{1} << li];
         e.valid = true;
-        e.rows = leaf_stats[comp[li]].rows;
-        e.base_rows = leaf_stats[comp[li]].base_rows;
+        static_cast<RowEstimate&>(e) = leaf_stats[comp[li]];
         e.cost = 0.0;
         e.bounded = true;
         e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
@@ -801,10 +799,10 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       }
       std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
 
-      auto consider = [&](uint32_t probe_l, uint32_t build_l, double base_rows, double out_rows, bool bounded) {
+      auto consider = [&](uint32_t probe_l, uint32_t build_l, const RowEstimate& out, bool bounded) {
         const auto& P = dp[probe_l];
         const auto& B = dp[build_l];
-        const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
+        const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out.rows);
         const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
         const bool inputs_bounded = P.bounded && B.bounded;
         auto& dst = dp[probe_l | build_l];
@@ -816,8 +814,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           dst.valid = true;
           dst.left_local = probe_l;
           dst.right_local = build_l;
-          dst.rows = out_rows;
-          dst.base_rows = base_rows;
+          static_cast<RowEstimate&>(dst) = out;
           dst.cost = total_cost;
           dst.inputs_bounded = inputs_bounded;
           dst.has_parquet_probe = P.has_parquet_probe;
@@ -845,17 +842,16 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         if (keys.empty()) return;
 
-        JoinCardEstimate est = EstimateEquiJoinCardinality(P.rows, P.base_rows, B.rows, B.base_rows, keys);
-        double out_rows = est.rows;
+        RowEstimate est = EstimateEquiJoinCardinality(P, B, keys);
         for (const auto& ri : residuals) {
           if ((ri.deps_mask & gunion) == ri.deps_mask &&
               (ri.deps_mask & g1) != 0 && (ri.deps_mask & g2) != 0) {
-            if (out_rows > 0.0) out_rows = std::max(1.0, out_rows * kResidualSel);
+            if (est.rows > 0.0) est.Filter(std::max(1.0, est.rows * kResidualSel));
           }
         }
         const bool bounded = P.bounded && B.bounded && (meets_one(g1, g2) || meets_one(g2, g1));
-        consider(s1, s2, est.base_rows, out_rows, bounded);
-        consider(s2, s1, est.base_rows, out_rows, bounded);
+        consider(s1, s2, est, bounded);
+        consider(s2, s1, est, bounded);
       };
 
       auto neighborhood = [&](uint32_t S, uint32_t X) -> uint32_t {
@@ -927,8 +923,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         node.is_leaf = false;
         node.left = lid;
         node.right = rid;
-        node.rows = e.rows;
-        node.base_rows = e.base_rows;
+        static_cast<RowEstimate&>(node) = e;
         node.cost = e.cost;
         node.has_parquet_probe = e.has_parquet_probe;
         node.leaf_set = tree_nodes[lid].leaf_set;
@@ -951,7 +946,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       bool found_equi = false;
       double best_cost = std::numeric_limits<double>::infinity();
       bool swap_ij = false;
-      JoinCardEstimate best_est{};
+      RowEstimate best_est;
 
       for (size_t i = 0; i < comp_roots.size(); ++i) {
         for (size_t j = i + 1; j < comp_roots.size(); ++j) {
@@ -968,8 +963,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           if (keys.empty()) continue;
           const auto& ni = tree_nodes[comp_roots[i].node_id];
           const auto& nj = tree_nodes[comp_roots[j].node_id];
-          JoinCardEstimate est =
-              EstimateEquiJoinCardinality(ni.rows, ni.base_rows, nj.rows, nj.base_rows, keys);
+          const RowEstimate est = EstimateEquiJoinCardinality(ni, nj, keys);
           const double c_ij = ComputeJoinStepCost(ni.rows, ni.has_parquet_probe, nj.rows, est.rows);
           const double c_ji = ComputeJoinStepCost(nj.rows, nj.has_parquet_probe, ni.rows, est.rows);
           const bool pick_ji = c_ji < c_ij;
@@ -1016,7 +1010,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
                 const size_t cj = side_comps[b];
                 const auto& ni = tree_nodes[comp_roots[ci].node_id];
                 const auto& nj = tree_nodes[comp_roots[cj].node_id];
-                JoinCardEstimate est{SafeMul(ni.rows, nj.rows), SafeMul(ni.base_rows, nj.base_rows)};
+                const RowEstimate est = CrossJoin(ni, nj);
                 const double c_ij = ComputeJoinStepCost(ni.rows, ni.has_parquet_probe, nj.rows, est.rows);
                 const double c_ji = ComputeJoinStepCost(nj.rows, nj.has_parquet_probe, ni.rows, est.rows);
                 const bool pick_ji = c_ji < c_ij;
@@ -1046,8 +1040,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       node.is_leaf = false;
       node.left = lid;
       node.right = rid;
-      node.rows = best_est.rows;
-      node.base_rows = best_est.base_rows;
+      static_cast<RowEstimate&>(node) = best_est;
       node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), best_cost);
       node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
       node.leaf_set = tree_nodes[lid].leaf_set;
@@ -1080,17 +1073,15 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       for (const auto& build : comp_roots) {
         const int lid = probe.node_id;
         const int rid = build.node_id;
-        const double out_rows = SafeMul(tree_nodes[lid].rows, tree_nodes[rid].rows);
-        const double out_base = SafeMul(tree_nodes[lid].base_rows, tree_nodes[rid].base_rows);
+        const RowEstimate out = CrossJoin(tree_nodes[lid], tree_nodes[rid]);
         const double step_cost = ComputeJoinStepCost(
-            tree_nodes[lid].rows, tree_nodes[lid].has_parquet_probe, tree_nodes[rid].rows, out_rows);
+            tree_nodes[lid].rows, tree_nodes[lid].has_parquet_probe, tree_nodes[rid].rows, out.rows);
         int nid = static_cast<int>(tree_nodes.size());
         JoinTreeNode node;
         node.is_leaf = false;
         node.left = lid;
         node.right = rid;
-        node.rows = out_rows;
-        node.base_rows = out_base;
+        static_cast<RowEstimate&>(node) = out;
         node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), step_cost);
         node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
         node.leaf_set = tree_nodes[lid].leaf_set;
@@ -1121,7 +1112,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       bool best_connected = false;
       bool best_swap = false;
       double best_cost = std::numeric_limits<double>::infinity();
-      JoinCardEstimate best_est{};
+      RowEstimate best_est;
 
       const auto& cur_node = tree_nodes[cur];
       for (size_t cand = 0; cand < n; ++cand) {
@@ -1144,11 +1135,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         const bool connected = !keys.empty();
         if (best_leaf != n && best_connected && !connected) continue;
-        JoinCardEstimate est = connected
-            ? EstimateEquiJoinCardinality(cur_node.rows, cur_node.base_rows,
-                                          leaf_stats[cand].rows, leaf_stats[cand].base_rows, keys)
-            : JoinCardEstimate{SafeMul(cur_node.rows, leaf_stats[cand].rows),
-                               SafeMul(cur_node.base_rows, leaf_stats[cand].base_rows)};
+        const RowEstimate est = connected ? EstimateEquiJoinCardinality(cur_node, leaf_stats[cand], keys)
+                                          : CrossJoin(cur_node, leaf_stats[cand]);
         const double c_cb = ComputeJoinStepCost(cur_node.rows, cur_node.has_parquet_probe,
                                                 leaf_stats[cand].rows, est.rows);
         const double c_bc = ComputeJoinStepCost(leaf_stats[cand].rows, leaf_stats[cand].has_parquet_probe,
@@ -1171,8 +1159,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       node.is_leaf = false;
       node.left = lid;
       node.right = rid;
-      node.rows = best_est.rows;
-      node.base_rows = best_est.base_rows;
+      static_cast<RowEstimate&>(node) = best_est;
       node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), best_cost);
       node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
       node.leaf_set = tree_nodes[lid].leaf_set;

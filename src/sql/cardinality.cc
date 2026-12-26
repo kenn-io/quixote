@@ -527,20 +527,16 @@ double EstimatePredicateSelectivity(
   return std::clamp(sel, 0.0, 1.0);
 }
 
-void ApplyPredicates(double& rows,
+void ApplyPredicates(RowEstimate& in,
                      const std::vector<std::shared_ptr<const BoundExpr>>& predicates,
                      const std::vector<ScanColumnStats>& col_stats) {
-  if (predicates.empty() || rows <= 0.0) return;
+  if (predicates.empty() || in.rows <= 0.0) return;
   std::vector<const BoundExpr*> flat;
   for (const auto& p : predicates) {
     if (p) FlattenAnd(*p, flat);
   }
-  const double sel = EstimatePredicateSelectivity(flat, rows, col_stats);
-  if (sel <= 0.0) {
-    rows = 0.0;
-  } else {
-    rows = ClampPositive(rows * sel, rows);
-  }
+  const double sel = EstimatePredicateSelectivity(flat, in.rows, col_stats);
+  in.Filter(sel <= 0.0 ? 0.0 : ClampPositive(in.rows * sel, in.rows));
 }
 
 // Each row can contribute at most one to COUNT, or the scan maximum to
@@ -677,8 +673,8 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   if (input.scan) {
     stats.has_parquet_probe = true;
     if (scan) {
-      stats.base_rows = static_cast<double>(scan->total_rows);
-      stats.rows = static_cast<double>(scan->surviving_rows);
+      stats.rows = stats.base_rows = static_cast<double>(scan->total_rows);
+      stats.Filter(static_cast<double>(scan->surviving_rows));
       for (size_t c = 0; c < ncols && c < scan->columns.size(); ++c) {
         const auto& cs = scan->columns[c];
         if (cs.has_total_bounds && stats.base_rows > 0.0) {
@@ -726,9 +722,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     for (size_t i = 0; i < j.left_keys.size(); ++i)
       keys.emplace_back(DomainOf(left, j.left_keys[i]), DomainOf(right, j.right_keys[i]));
 
-    JoinCardEstimate inner = EstimateEquiJoinCardinality(
-        left.rows, left.base_rows, right.rows, right.base_rows, keys);
-    double inner_rows = inner.rows;
+    RowEstimate inner = EstimateEquiJoinCardinality(left, right, keys);
     // Keys without a partner are gone from the result. Only their shared range is left for the next join. A side can
     // have a key twice, as the column and as a copy to join by.
     const auto keep_shared = [](QueryStats& side, const BoundPlan& plan, size_t key, const ColumnDomain& own, const ColumnDomain& other) {
@@ -741,45 +735,50 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
       if (j.type == JoinType::Inner || j.type == JoinType::RightSemi) keep_shared(right, *j.right.plan, j.right_keys[i], on_right, on_left);
     }
     if (j.filter) {
-      ApplyPredicates(inner_rows, j.filter->predicates, {});
+      ApplyPredicates(inner, j.filter->predicates, {});
     }
 
     switch (j.type) {
       case JoinType::Inner:
       case JoinType::Cross:
-        stats.rows = inner_rows;
-        stats.base_rows = inner.base_rows;
+        static_cast<RowEstimate&>(stats) = inner;
         break;
       case JoinType::Left:
         // An as-of join has exactly one row for each row on its left.
-        stats.rows = j.asof ? left.rows : std::max(left.rows, inner_rows);
+        stats.rows = j.asof ? left.rows : std::max(left.rows, inner.rows);
         stats.base_rows = j.asof ? left.base_rows : std::max(left.base_rows, inner.base_rows);
+        stats.filtered = left.filtered;
         break;
       case JoinType::Right:
-        stats.rows = std::max(right.rows, inner_rows);
+        stats.rows = std::max(right.rows, inner.rows);
         stats.base_rows = std::max(right.base_rows, inner.base_rows);
+        stats.filtered = right.filtered;
         break;
       case JoinType::Full:
-        stats.rows = std::max({inner_rows, left.rows, right.rows});
+        stats.rows = std::max({inner.rows, left.rows, right.rows});
         stats.base_rows = std::max({inner.base_rows, left.base_rows, right.base_rows});
         break;
       case JoinType::LeftSemi:
-        stats.rows = std::min(left.rows, inner_rows);
+        stats.rows = std::min(left.rows, inner.rows);
         stats.base_rows = left.base_rows;
+        stats.filtered = inner.filtered;
         break;
       case JoinType::RightSemi:
-        stats.rows = std::min(right.rows, inner_rows);
+        stats.rows = std::min(right.rows, inner.rows);
         stats.base_rows = right.base_rows;
+        stats.filtered = inner.filtered;
         break;
       case JoinType::LeftAnti:
         if (left.rows <= 0.0 || right.rows <= 0.0) stats.rows = left.rows;
-        else stats.rows = std::max(left.rows * 0.25, left.rows - inner_rows);
+        else stats.rows = std::max(left.rows * 0.25, left.rows - inner.rows);
         stats.base_rows = left.base_rows;
+        stats.filtered = left.filtered;
         break;
       case JoinType::RightAnti:
         if (right.rows <= 0.0 || left.rows <= 0.0) stats.rows = right.rows;
-        else stats.rows = std::max(right.rows * 0.25, right.rows - inner_rows);
+        else stats.rows = std::max(right.rows * 0.25, right.rows - inner.rows);
         stats.base_rows = right.base_rows;
+        stats.filtered = right.filtered;
         break;
     }
 
@@ -813,6 +812,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
       case detail::SetKind::UnionAll:
         stats.rows = left.rows + right.rows;
         stats.base_rows = left.base_rows + right.base_rows;
+        if (stats.rows > 0.0) stats.filtered = stats.rows / (left.rows / left.filtered + right.rows / right.filtered);
         break;
       case detail::SetKind::Intersect:
       case detail::SetKind::IntersectAll:
@@ -916,31 +916,30 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     const bool is_bottom = (rev == stages.size() - 1);
 
     const auto& columns = is_bottom && scan ? scan->columns : unknown;
-    ApplyPredicates(stats.rows, stage.predicates, columns);
+    ApplyPredicates(stats, stage.predicates, columns);
     if (having_cap) {
-      stats.rows = std::min(stats.rows, *having_cap);
+      stats.Filter(std::min(stats.rows, *having_cap));
       having_cap.reset();
     }
 
     if (stage.single_row) {
-      stats.rows = 1.0;
-      stats.base_rows = 1.0;
+      static_cast<RowEstimate&>(stats) = {1.0, 1.0};
       stats.has_parquet_probe = false;
       continue;
     }
 
     if (stage.row_limit) {
       const double after_off = std::max(0.0, stats.rows - static_cast<double>(stage.row_offset));
-      stats.rows = std::min(after_off, static_cast<double>(*stage.row_limit));
-      stats.base_rows = std::min(stats.base_rows, stats.rows);
+      const double rows = std::min(after_off, static_cast<double>(*stage.row_limit));
+      static_cast<RowEstimate&>(stats) = {rows, std::min(stats.base_rows, rows)};
       stats.has_parquet_probe = false;
       continue;
     }
 
     if (stage.host_groups) {
       // Half of the rows, as for keys that nothing is known about.
-      stats.rows = stage.host_groups->has_keys ? ClampPositive(stats.rows * 0.5, stats.rows) : 1.0;
-      stats.base_rows = std::min(stats.base_rows, stats.rows);
+      const double rows = stage.host_groups->has_keys ? ClampPositive(stats.rows * 0.5, stats.rows) : 1.0;
+      static_cast<RowEstimate&>(stats) = {rows, std::min(stats.base_rows, rows)};
       stats.domains.assign(stage.schema.fields.size(), {});
       stats.unique.clear();
       stats.has_parquet_probe = false;
@@ -960,8 +959,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       stats.has_parquet_probe = false;
       if (stage.keys.empty()) {
         // Global ungrouped aggregate produces 1 row.
-        stats.rows = 1.0;
-        stats.base_rows = 1.0;
+        static_cast<RowEstimate&>(stats) = {1.0, 1.0};
         stats.domains.assign(stage.schema.fields.size(), {.ndv = 1.0});
         stats.unique.clear();
         continue;
@@ -1013,8 +1011,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       }
       stats.unique.assign(1, {});
       for (size_t i = 0; i < stage.keys.size(); ++i) stats.unique[0].push_back(i);
-      stats.rows = group_rows;
-      stats.base_rows = group_rows;
+      static_cast<RowEstimate&>(stats) = {group_rows, group_rows};
       stats.domains = std::move(next);
       continue;
     }
@@ -1039,12 +1036,13 @@ double SharedPart(const ColumnDomain& domain, const ColumnDomain& other) {
   return std::max(1.0, shared) / (high - low + 1.0);
 }
 
-// How many of the `rows` that a filter leaves of a table have a key in a shared range, which `part` of the key's values
-// are in. If the filter has nothing to do with the key, it is that part of them. But a calendar of 200 years with
-// sales of five has the wanted year among these five, and then it is all of them. This is the geometric mean.
-double RowsInPart(double rows, double base_rows, double part) {
-  if (part >= 1.0) return rows;
-  return std::sqrt(rows * part * std::min(rows, std::max(rows, base_rows) * part));
+// The rows that have a key in a shared range, which `part` of the key's values are in. If filters have nothing to do
+// with the key, it is that part of them. But a calendar of 200 years with sales of five has the wanted year among these
+// five, and then it is all that the filter has left, as far as the range has so many. This is the geometric mean.
+RowEstimate InPart(const RowEstimate& in, double part) {
+  if (part >= 1.0) return in;
+  const double kept = std::sqrt(part * std::min(1.0, part / in.filtered));
+  return {in.rows * kept, in.base_rows, in.filtered * kept / part};
 }
 
 }  // namespace
@@ -1058,15 +1056,15 @@ ColumnDomain SharedDomain(const ColumnDomain& first, const ColumnDomain& second)
   return out;
 }
 
-JoinCardEstimate EstimateEquiJoinCardinality(
-    double left_rows, double left_base_rows,
-    double right_rows, double right_base_rows,
+RowEstimate EstimateEquiJoinCardinality(
+    const RowEstimate& left_in, const RowEstimate& right_in,
     const std::vector<std::pair<ColumnDomain, ColumnDomain>>& keys) {
   if (keys.empty()) {
-    return {SafeProduct(left_rows, right_rows), SafeProduct(left_base_rows, right_base_rows)};
+    return {SafeProduct(left_in.rows, right_in.rows), SafeProduct(left_in.base_rows, right_in.base_rows),
+            left_in.filtered * right_in.filtered};
   }
-  const double lb = std::min(kMaxEstimate, std::max(1.0, left_base_rows));
-  const double rb = std::min(kMaxEstimate, std::max(1.0, right_base_rows));
+  const double lb = std::min(kMaxEstimate, std::max(1.0, left_in.base_rows));
+  const double rb = std::min(kMaxEstimate, std::max(1.0, right_in.base_rows));
   double prod_l = 1.0;
   double prod_r = 1.0;
   double shared_l = 1.0;
@@ -1095,18 +1093,18 @@ JoinCardEstimate EstimateEquiJoinCardinality(
     prod_l = std::min(prod_l, lb);
     prod_r = std::min(prod_r, rb);
   }
-  // Only the rows within the ranges that both sides have can find a partner.
-  const double denom = std::max({1.0, prod_l * shared_l, prod_r * shared_r});
-  const double base_prod = SafeProduct(left_base_rows * shared_l, right_base_rows * shared_r);
-  const double out_base = (left_base_rows <= 0.0 || right_base_rows <= 0.0)
+  const double base_prod = SafeProduct(left_in.base_rows, right_in.base_rows);
+  const double out_base = (left_in.base_rows <= 0.0 || right_in.base_rows <= 0.0)
                               ? 0.0
-                              : ClampPositive(base_prod / denom, base_prod);
-  if (left_rows <= 0.0 || right_rows <= 0.0) {
+                              : ClampPositive(base_prod / std::max({1.0, prod_l, prod_r}), base_prod);
+  if (left_in.rows <= 0.0 || right_in.rows <= 0.0) {
     return {0.0, out_base};
   }
-  const double row_prod = SafeProduct(RowsInPart(left_rows, lb, shared_l), RowsInPart(right_rows, rb, shared_r));
-  const double out_rows = ClampPositive(row_prod / denom, SafeProduct(left_rows, right_rows));
-  return {out_rows, out_base};
+  // Only the rows within the ranges that both sides have can find a partner.
+  const auto left = InPart(left_in, shared_l), right = InPart(right_in, shared_r);
+  const double denom = std::max({1.0, prod_l * shared_l, prod_r * shared_r});
+  const double out_rows = ClampPositive(SafeProduct(left.rows, right.rows) / denom, SafeProduct(left_in.rows, right_in.rows));
+  return {out_rows, out_base, left.filtered * right.filtered};
 }
 
 QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns) {
