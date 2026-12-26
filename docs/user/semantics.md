@@ -499,32 +499,44 @@ no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
 Partitions run on several threads. Several threads also share one large
-partition, or a window without partitions, if all of its functions are among
-these: `row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
-without `DISTINCT` over a frame with a fixed number of rows, and running
-`count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
-`first_value()` and `last_value()` of all rows so far, unless they return text,
-because one long string could go into every row. `percent_rank()`,
-`cume_dist()`, `ntile()` and integer or decimal totals of all rows, or of those
-from the current one on, run on several threads if a function in the same
-window has an `ORDER BY`. A running total of
-floating-point numbers stays on one thread, because its last digits would
-otherwise change with the number of threads. If an exact total will do, cast the
-numbers to a decimal type first. Other frames without partitions also use one
-thread, and so does the whole window if one of its functions needs it.
+partition, or a window without partitions, if all functions of the window are
+among these:
+
+- `row_number()`, `rank()` and `dense_rank()`
+- `lag()` and `lead()` by at most 32,768 rows, without `ignore_nulls`
+- over a frame with a fixed number of rows, which reaches at most 32,768 rows to
+  either side and has no `exclude`: aggregates without `DISTINCT`, and
+  `first_value()`, `last_value()` and `nth_value()` without `ignore_nulls`
+- of all rows so far: `count`, `min`, `max`, `first_value()`, `last_value()`, and
+  integer or decimal `sum` and `avg`
+- without partitions, and if a function in the same window has an `ORDER BY`, also
+  `percent_rank()`, `cume_dist()`, `ntile()` and integer or decimal totals of all
+  rows, or of those from the current one on
+
+With any other function in the window, one thread does each partition, or the whole
+window if it has no partitions. That is also so for:
+
+- the first, nth, last, smallest or largest text of several rows, because one long
+  string could go into every row
+- a list, struct or map column that passes through the window. One thread then does
+  all partitions. A column that the query does not use does not count.
+
+A running total of floating-point numbers is not in the list, because its last
+digits would change with the number of threads. If an exact total will do, cast the
+numbers to a decimal type first.
 
 The sort of a window can [spill to disk](#disk-spilling). The rows that a function
 needs at the same time must fit the query budget, or the query raises
 `ResourceLimitError`:
 
-- `row_number()`, `lag()`, `lead()` and aggregates over a `rows_between` frame need
-  few rows at a time.
-- Ranks and running aggregates need all rows with the same order key at once.
-- A total without an order, a `range_between` or `groups_between` frame, a running
-  floating-point total, `nth_value()`, and `last_value()` of the whole partition
-  need the whole partition. Without partitions, that is the whole input.
-- A distinct aggregate and `ignore_nulls` also keep up to 40 bytes for each row of
-  the largest partition.
+- If several threads can share the rows, as above, each needs some ten thousand rows
+  at a time. Ranks and aggregates of all rows so far also need all rows with the same
+  order key at once.
+- Any other window needs its largest partition as a whole. Without partitions, that
+  is the whole input. With one CPU thread or `max_contexts=1`, every window with
+  partitions needs this.
+- `DISTINCT` and `ignore_nulls` can also keep up to 40 bytes for each row of the
+  largest partition.
 
 ## Appending queries
 

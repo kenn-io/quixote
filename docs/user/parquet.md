@@ -107,9 +107,8 @@ class StoredObject final : public quixote::RandomAccessFile {
   version that you opened, and throw if the store has another one.
 - **Threads.** Quixote calls `ReadAt` on several threads at once: up to 32 for each scan, or one for
   each context of the query if that is more. By default a query has one context for each CPU thread.
-  `ReadAt` can take as long as it needs, and other queries go on meanwhile. But it must not wait for
-  a query of the same runtime. Write only to `to`, and only until `ReadAt` returns: a request that
-  still runs after that must not write there any more. `size()` and `name()` must not wait.
+  `ReadAt` can take as long as it needs, and other queries go on meanwhile. `size()` and `name()`
+  must not wait.
 - **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
   error too.
 - **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
