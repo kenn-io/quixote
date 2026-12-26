@@ -828,6 +828,9 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
     part.queue.reserve(op.max_recycled_chunks);
     part.drain_chunks.reserve(op.max_recycled_chunks);
     part.free_chunks.reserve(op.max_recycled_chunks);
+    // Partitions fill evenly. If all were due for a pass at the same time, a context that is the last one still reading
+    // could get all these passes, while the others have nothing to do.
+    if (op.more_partitions) part.pass_rows.store(kFewestPassRows + p * kFewestPassRows / chosen_p, std::memory_order_relaxed);
   }
   op.partitioned.store(true, std::memory_order_release);
 }

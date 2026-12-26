@@ -186,11 +186,12 @@ class DistinctState {
   static constexpr size_t kSharedTaskRows = 8192;
   // How many partitions it takes until the table of each fits into the cache of a thread, if all these numbers are
   // different. It is about the nearest power of two. They are counted up to 128 MiB of tables: often there are fewer, and
-  // partitions that are not needed cost time, on an Apple M2 much of it. More than 128 are worth it only for more numbers.
-  static constexpr uint64_t kTableBytes = 24, kMostTableBytes = 128 << 20, kManyValues = 1 << 23;
+  // partitions that are not needed cost time, on an Apple M2 much of it. For the same reason each one gets a fair number of
+  // values, and more than 128 are worth it only for more numbers.
+  static constexpr uint64_t kTableBytes = 24, kMostTableBytes = 128 << 20, kFewestValues = 20'000, kManyValues = 1 << 23;
   static size_t PartitionsThatFit(uint64_t values, size_t cache_bytes) {
-    const auto fit = std::bit_floor(static_cast<size_t>(std::min(values * kTableBytes, kMostTableBytes) * 3 / 2 / cache_bytes));
-    return values < kManyValues ? std::min<size_t>(fit, 128) : fit;
+    const uint64_t fit = std::min(values, kMostTableBytes / kTableBytes) * kTableBytes * 3 / 2 / cache_bytes;
+    return std::bit_floor(static_cast<size_t>(std::min({fit, values / kFewestValues, uint64_t{values < kManyValues ? 128u : 256u}})));
   }
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;

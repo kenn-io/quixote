@@ -182,13 +182,13 @@ void PartitionsFitTheCache() {
     CHECK(state.TotalFinalTasks() <= 3 && state.TotalFinalTasks() <= state.NumPartitions(0));
     return state.NumPartitions(0);
   };
-  // 24 bytes for a value: 24 MB take 46 parts of 512 KiB, or 6 of 4 MiB.
-  CHECK(partitions({1'000'000}) == 64 && partitions({1'000'000, 4 << 20}) == 16);
-  CHECK(partitions({400'000}) == 16 && partitions({500'000}) == 32);  // 18 and 23 parts.
-  CHECK(partitions({5'000'000, 4 << 20}) == 32);
+  // 24 bytes for a value: 120 MB take 114 parts of 1 MiB, or 29 of 4 MiB.
+  CHECK(partitions({5'000'000, 1 << 20}) == 128 && partitions({5'000'000, 4 << 20}) == 32);
+  // A million take 46 parts of 512 KiB. That is closer to 64 than to 32, but none is for less than 20,000 values.
+  CHECK(partitions({1'500'000}) == 64 && partitions({1'000'000}) == 32 && partitions({600'000}) == 16);
   CHECK(partitions({UINT64_MAX}) == 256 && partitions({UINT64_MAX, 4 << 20}) == 32);
   CHECK(partitions({0}) == 16 && partitions({.input_rows = 0, .contexts = 20}) == 128);  // As many as the contexts need.
-  CHECK(partitions({.input_rows = 10'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
+  CHECK(partitions({.input_rows = 15'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
   // Groups and texts keep theirs.
   CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 16);
   CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 16);
