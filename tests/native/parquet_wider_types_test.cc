@@ -255,6 +255,45 @@ void DamageDoesNotPass(const std::filesystem::path& fixtures) {
   }
 }
 
+// The same file with these INT96 as its last column. Each has the nanoseconds of a day and the number of that day.
+std::shared_ptr<const Bytes> WithInt96(const Bytes& file, const std::vector<std::pair<int64_t, int32_t>>& values) {
+  std::string bytes;
+  for (const auto& [nanos, day] : values)
+    bytes.append(reinterpret_cast<const char*>(&nanos), 8).append(reinterpret_cast<const char*>(&day), 4);
+  detail::parquet_format::SchemaElement type;
+  type.__set_type(detail::parquet_format::Type::INT96);
+  // Nobody may use bounds of this type. These are wrong.
+  return WithLastColumn(file, type, bytes, bytes.substr(0, 12), bytes.substr(0, 12));
+}
+
+// INT96 says neither the unit nor the zone of its timestamps. The table does.
+void TheTableDecidesAboutInt96() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  constexpr int32_t k1970 = 2'440'588, kFirst = 1'721'426, kLast = 5'373'484;  // The others are 0001-01-01 and 9999-12-31.
+  const auto file = InMemory(WithInt96(*Load(folder.Write(session, "SELECT range AS id, 0 AS t FROM range(1, 5)")),
+      {{1'999, k1970}, {1'000'000, kFirst}, {86'399'999'999'999, kLast}, {1'000, k1970}}), "old.parquet");
+  const auto table = [&](const Type& type) {
+    session.RegisterQuery("t", ScanParquet(session, {file}, {.columns = {{.name = "id", .type = Type::Int64}, {.name = "t", .type = type}}}));
+  };
+  using Lines = std::vector<std::string>;
+  const std::string texts = "SELECT id, CAST(t AS VARCHAR) FROM t ORDER BY id";
+  table(Type::Timestamp(TimeUnit::Micro));
+  CHECK(Ask(session, texts) == (Lines{"1|1970-01-01 00:00:00.000001", "2|0001-01-01 00:00:00.001", "3|9999-12-31 23:59:59.999999", "4|1970-01-01 00:00:00.000001"}));
+  CHECK(Ask(session, "SELECT count(*), sum(id) FROM t WHERE t < TIMESTAMP '1960-01-01' OR t > TIMESTAMP '2500-01-01'") == Lines{"2|5"});
+  CHECK(Ask(session, "SELECT count(*), sum(id) FROM t WHERE t = TIMESTAMP '1970-01-01 00:00:00.000001'") == Lines{"2|5"});
+  CHECK(Ask(session, "SELECT CAST(min(t) AS VARCHAR), CAST(max(t) AS VARCHAR) FROM t") == Lines{"0001-01-01 00:00:00.001|9999-12-31 23:59:59.999999"});
+  table(Type::Timestamp(TimeUnit::Micro, "UTC"));
+  CHECK(Ask(session, texts + " LIMIT 1") == Lines{"1|1970-01-01 00:00:00.000001+00"});
+  table(Type::Timestamp(TimeUnit::Milli));
+  CHECK(Ask(session, texts + " LIMIT 2") == (Lines{"1|1970-01-01 00:00:00", "2|0001-01-01 00:00:00.001"}));
+  table(Type::Timestamp(TimeUnit::Nano));
+  CHECK(Ask(session, "SELECT sum(id) FROM t") == Lines{"10"});
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)session.Sql(texts).Collect(); }), "\"t\" has an INT96 timestamp outside of the range of its type timestamp(ns)"));
+  for (const auto& type : {Type(Type::Int64), Type(Type::Date32), Type::Time(TimeUnit::Nano)})
+    CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(type); }), "is timestamp(us)"));
+}
+
 // FLOAT16 reads as FLOAT, and a table can have DOUBLE by now.
 void HalfFloats() {
   Folder folder;
@@ -315,6 +354,7 @@ int main(int argc, char** argv) {
       {"every way", AColumnCanChangeInEveryWay},
       {"large page", ALargePageIsWidenedInPlace},
       {"damage", [&] { DamageDoesNotPass(fixtures); }},
+      {"int96", TheTableDecidesAboutInt96},
       {"half floats", HalfFloats},
       {"other types", OtherTypesAreErrors},
   };
