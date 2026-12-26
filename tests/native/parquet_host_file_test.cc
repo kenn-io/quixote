@@ -1284,13 +1284,13 @@ void TheFirstFileAnswersLast() {
     session.RegisterQuery("t", ScanParquet(session, files));
     planned = true;
     auto stream = session.Sql("SELECT id FROM t WHERE id % 2 = 1").Stream();
-    const auto rest = [&] { Watched::Rest([&] { return waiting.load(); }); };
-    rest();
+    Watched::Rest([&] { return waiting.load(); });
     CHECK(waiting == (threads > 1 ? 2 : 1));
+    // The second file is done with before the first one goes on, however long its thread takes to wake up.
     go[1].count_down();
-    rest();
+    Watched::Rest([] { return 1; });
     go[0].count_down();
-    rest();
+    Watched::Rest([] { return 0; });
     int64_t rows = 0;
     while (const auto batch = stream.Next()) rows += batch->num_rows();
     CHECK(rows == (has_rows ? 20 : 19) * 512);
