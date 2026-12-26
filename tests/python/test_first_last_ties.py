@@ -72,18 +72,37 @@ def test_rows_of_a_table_and_of_a_stream(threads):
         assert rows.sort("g").collect().to_arrow().to_pylist() == [{k: r[k] for k in ("g", "a", "c")} for r in expected(ROWS)]
 
 
-@pytest.mark.parametrize("threads", [1, 8])
-def test_groups_that_spill(tmp_path, threads):
-    """Long texts, so that few rows are too many for the limit."""
+@pytest.mark.parametrize("threads, limit, from_file", [(1, "3 MiB", False), (8, "3 MiB", False), pytest.param(1, "4 MiB", True, marks=needs_parquet)])
+def test_groups_that_spill(tmp_path, threads, limit, from_file):
+    """Long texts, so that few rows are too many for the limit. A batch of the file is then read in several steps, and
+    the groups go to disk in between."""
     rows = [{"g": n % 60, "t": n // 200, "s": f"{n} " + "x" * 9000} for n in range(400)]
     table = pa.Table.from_batches(pa.Table.from_pylist(rows).to_batches(max_chunksize=8))
+    if from_file:
+        pq.write_table(table, tmp_path / "t.parquet", row_group_size=100)
     runtime = qe.Runtime(cpu_threads=threads, spill_directory=os.path.realpath(tmp_path))
-    session = qe.Session(runtime, query_memory_limit="3 MiB")
-    session.register("t", table)
+    session = qe.Session(runtime, query_memory_limit=limit)
+    session.register("t", tmp_path / "t.parquet" if from_file else table)
     result = session.sql("SELECT g, first(s ORDER BY t) AS a, last(s ORDER BY t) AS b FROM t GROUP BY g").collect().to_arrow().to_pylist()
     assert {r["g"]: (int(r["a"].split()[0]), int(r["b"].split()[0])) for r in result} == {
         g: (g, max(n for n in range(400) if n % 60 == g)) for g in range(60)}
     assert runtime.stats()["total_spilled_bytes"] > 0
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_two_groupings_that_share_a_stream(threads):
+    """The stream is read once and its rows are kept for both. A key that is a list is computed in a step of its own, where
+    the last batch is done before the one with the long text."""
+    rows = [{"g": n % 2, "t": n // 48, "v": n, "s": "y" * 400_000 if n == 88 else "z"} for n in range(96)]
+    batches = pa.Table.from_batches(pa.Table.from_pylist(rows).to_batches(max_chunksize=4))
+    key = "[g + length(replace(repeat(s, 20), 'y', 'ab')) * 0]"
+    arm = f"(SELECT {key} AS k, max(g) AS g, first(v ORDER BY t) AS a, last(v ORDER BY t) AS b, max({{function}}(s)) AS m FROM c GROUP BY {key})"
+    statement = f"SELECT x.g, x.a, x.b, y.a AS c, y.b AS d FROM {arm.format(function='upper')} AS x JOIN {arm.format(function='lower')} AS y ON x.g = y.g ORDER BY x.g"
+    session = qe.Session(qe.Runtime(cpu_threads=threads))
+    for _ in range(5):
+        session.register("c", session.from_arrow(batches).filter(qe.col("v") > 1))
+        assert session.sql(statement).collect().to_arrow().to_pylist() == [
+            {"g": 0, "a": 2, "b": 94, "c": 2, "d": 94}, {"g": 1, "a": 3, "b": 95, "c": 3, "d": 95}]
 
 
 @needs_parquet

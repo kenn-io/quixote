@@ -248,6 +248,7 @@ struct GroupSpill {
     std::span<const Column> columns;
     uint64_t begin = 0, rows = 0;
     Selection selection;
+    uint64_t place = 0;  // Of the first row of the columns. See KernelScratch, which a flush replaces.
   };
   GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit, const BoundPlan& plan,
              size_t distinct_operands = 0)
@@ -1235,6 +1236,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       begin = tail.begin;
       count = tail.rows;
       selection = tail.selection;
+      local.scratch.place = tail.place;
       remaining = 0;
     } else if (scan_) {
       if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
@@ -1388,10 +1390,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         end_of_range = false;
         auto& tail = spill_->tails[index];
         if (selection) {
-          tail = {columns, begin, count, selection->subspan(n)};
+          tail = {columns, begin, count, selection->subspan(n), local.scratch.place};
           selection = selection->first(n);
         } else {
-          tail = {columns, begin + n, count - n, {}};
+          tail = {columns, begin + n, count - n, {}, local.scratch.place};
           count = n;
         }
         remaining = 0;
@@ -5874,8 +5876,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   // A limit stops its input early, unless a step in between needs all rows first.
   bool stops = output->may_stop;
   std::vector<bool> stage_order, stage_stops;
-  // Only the rows of a scan or a table have places that mean something. Others come in any order.
-  const bool has_places = input->scan || input->table || input->source;
+  // Only the rows of a scan, a table or a stream have places that mean something. Others come in any order. What
+  // several parts of the query share is kept in the order of its own input.
+  const bool has_places = input->scan || input->table || input->source || input->shared;
   for (size_t p = 0; p < plans.size(); ++p) {
     const auto& stage = plans[p];
     stage_order.push_back(ordered);
