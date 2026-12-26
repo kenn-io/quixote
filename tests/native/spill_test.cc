@@ -14,6 +14,7 @@
 #include <bit>
 #include <cstdlib>
 #include <iostream>
+#include <string_view>
 #include <vector>
 #include "test_platform.h"
 
@@ -581,7 +582,10 @@ void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
 // reserves room for 32,768 rows, about 4 MiB. So with a much smaller limit most
 // cases would spill for lack of room and no longer test their own rule. The cases
 // that stay in memory leave too little room for a text column counted twice.
-void CheckLargeTable(const std::filesystem::path& directory) {
+//
+// Together they write far more than all other checks, and some machines have slow disks. So each half of the cases is a
+// test of its own, `half` 0 or 1.
+void CheckLargeTable(const std::filesystem::path& directory, size_t half) {
   constexpr size_t mib = 1 << 20;
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 30);
   const auto name = [](size_t i, size_t bytes) {
@@ -613,6 +617,7 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     const auto n = std::to_string(i);
     for (const auto& e : {Col("v").Sum().Alias("s" + n), Col("v").Min().Alias("i" + n), Col("v").Max().Alias("a" + n)}) numbers.push_back(e);
   }
+  size_t index = 0;
   for (const auto& test : {
            Case{.size = 30, .keys = k, .spills = false, .batch = 10},
            // The room for expressions fits beside small batches of text, but not beside large ones.
@@ -649,6 +654,7 @@ void CheckLargeTable(const std::filesystem::path& directory) {
            // One constant can be copied into every group that comes out.
            Case{.size = 24, .keys = {Col("k"), LitBinary("c").Alias("c")}, .spills = true, .length = 7'000},
            Case{.size = 24, .keys = k, .spills = true, .batch = 64}}) {
+    if (index++ % 2 != half) continue;
     const size_t limit = test.limit, part = limit / 64;
     const auto previous = LargestTextBatch().exchange(test.batch * part);
     const Schema schema{{{"k", test.offset_width == 8 ? Type::LargeUtf8() : Type::Utf8, false, {}},
@@ -882,13 +888,22 @@ void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
 }
 }  // namespace
 
-int main() {
+// Without arguments, all checks but those of large tables: `large-table 0` and `large-table 1`.
+int main(int argc, char** argv) {
   try {
     auto ledger = std::make_shared<MemoryLedger>();
     auto path = std::filesystem::canonical(std::filesystem::temp_directory_path()) / "quixote-spill-test-XXXXXX";
     auto name = path.string();
     CHECK(mkdtemp(name.data()));
     ledger->spill = std::make_shared<SpillDirectory>(name);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (argc == 3 && argv[1] == std::string_view("large-table")) {
+      CheckLargeTable(name, argv[2] == std::string_view("1"));
+      CHECK(std::filesystem::remove(name));
+      return 0;
+    }
+#endif
+    CHECK(argc == 1);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     CheckFixedWidths(ledger, budget);
     CheckMoveAssignment(ledger, budget);
@@ -900,7 +915,6 @@ int main() {
     CheckPartitionTopK(name);
     CheckNumericPartitionDiskTransitions(name);
     CheckPrepareMergeHeadroomSpill(name);
-    CheckLargeTable(name);
 #endif
     CheckGroupReplay(ledger);
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);

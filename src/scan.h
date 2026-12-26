@@ -26,6 +26,7 @@ struct ScanWork {
   std::size_t decode_bytes = decode_quantum_bytes;
   ProfileSlot* filter_profile = nullptr;
   ProfileSlot* scan_profile = nullptr;
+  bool count_hidden = false;  // Whether somebody reads ScanResult::hidden.
   // Long texts make fewer rows a batch. A batch has `room` bytes, of which each row takes `row_bytes` and its texts.
   // The scan sets `text_bytes` to what the texts of a row took on average, or at most.
   double room = std::numeric_limits<double>::infinity(), row_bytes = 0, text_bytes = 0;
@@ -56,8 +57,8 @@ struct ScanResult {
   // The first can also be set while a context waits: it reads for its next row group then,
   // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
-  // How many of `rows` the scan hides from the query, so that a profile can leave them out. Only
-  // counted if there is a profile.
+  // How many of `rows` the scan hides from the query. EstimatedRows leaves them out, and so do a profile and
+  // whoever compares with the estimate. Only counted if the work asks for it.
   uint64_t hidden = 0;
 };
 struct ScanOutput {
@@ -161,10 +162,22 @@ struct ScanCosts {
   std::vector<Column> columns;
 };
 
+// A column of a file that Quixote cannot read. It is not in the schema of the scan.
+struct UnreadColumn {
+  size_t place;           // Among all columns of the file.
+  std::string name, why;  // `why` is a sentence for an error.
+  bool is_struct;
+  bool operator==(const UnreadColumn&) const = default;
+};
+using UnreadColumns = std::vector<UnreadColumn>;
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
+  // The columns that the files have besides, in their order, or null if there are none. Whoever plans a query over all
+  // columns must not leave them out without a word.
+  virtual std::shared_ptr<const UnreadColumns> unread() const { return nullptr; }
   virtual const char* ProfileName() const { return "Scan"; }
   // Whether the application reads any of the files. Then a stage tells its ScanState when to stop.
   virtual bool ReadsHostFiles() const { return false; }

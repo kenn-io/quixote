@@ -118,6 +118,19 @@ def test_starts_of_months_and_later_ones(query):
             check(query, qe.col(name).date_add_interval("month", 2399), lambda x: later(x, width, 2399), name)
 
 
+def test_buckets_of_months():
+    # Some begin before 1900, and one can be longer than the two centuries with a shorter way.
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.Table.from_batches(T.to_batches(max_chunksize=301)))
+        for name in (name for name in T.column_names if name[0] not in "kme"):
+            width = DAY[name.rstrip("n") or "ns"]
+            for months in (2, 5, 6, 24) if width == DAY["ns"] else (2, 5, 6, 24, 1199, 2400, 2401):
+                for divisor in (1, 50):
+                    got = pa.table(session.sql(f"SELECT time_bucket(INTERVAL '{months} months', \"{name}\") AS x FROM t WHERE k % {divisor} = 0 ORDER BY k").collect())["x"]
+                    start = lambda x: first_of((months_of(x // width) - 24000) // months * months + 24000) * width
+                    assert ticks(got) == [None if x is None else start(x) for x in ticks(T[name])[::divisor]], (name, months)
+
+
 def test_a_few_dates_far_away_between_recent_ones():
     """A date for "no end" and a number without meaning under a NULL, in blocks of recent dates."""
     days = [date(2020, 1, 31) + datetime.timedelta(k % 900) for k in range(600)]

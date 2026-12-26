@@ -189,6 +189,8 @@ std::string FailureMessage(const BoundExpr& expr) {
       return FailureMessage(**std::ranges::find_if(expr.part_casts, converts));
     return "invalid cast: a value cannot be converted to " + expr.type.ToString();
   }
+  if (expr.op == Op::Concat) return "concatenated text exceeds the output offset limit";
+  if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -245,7 +247,10 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
       if (!fails(without)) cause = candidate.get();
     }
     // Without a single cause, as when two operands that are both used fail, name the first.
-    if (!first) throw EngineError(ErrorCode::Invalid, FailureMessage(*failed));
+    if (!first) {
+      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace;
+      throw EngineError(too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
+    }
     failed = cause ? cause : first;
   }
 }
@@ -282,6 +287,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   if (scratch.slots[slot].keeps) scratch.slots[slot].keeps.reset();
+  if (expr.op == Op::Unreadable) throw EngineError(ErrorCode::NotImplemented, expr.text);
   if (expr.op == Op::TypedNull) {
     auto& out = scratch.slots[slot];
     out.validity.assign((count + 7) / 8, 0);
