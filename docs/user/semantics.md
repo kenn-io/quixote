@@ -602,6 +602,33 @@ types: a sum of integers is a decimal, and null without rows. A count is then ze
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
+### Missing rows of a series
+
+`bars.fill_gaps("minute", by="sym", every=timedelta(minutes=1), carry="close", zero="volume")`
+adds a row for each minute that is missing between two bars of a symbol. It adds none
+before the first or after the last bar. All rows of the input stay as they are, with
+their nulls.
+
+An added row has the keys and its own time. For the other columns, say what it gets:
+
+- `carry`: the last value of the series that is not null.
+  `within=timedelta(minutes=5)` carries no value for longer than that.
+- `zero`: 0. The column must hold numbers.
+- Any column that you do not name is null.
+
+The times of a series must lie whole steps apart. A time in between is an error that
+names the series, so round times first, as with `date_trunc`. Several rows can have the same
+time. All of them stay, and the last one in the order of the input is carried on. Rows without
+a time stay too and count for nothing. Null in a key is a series of its own.
+
+A step is a fixed length of time: one day is always 24 hours, also in a time zone with
+daylight saving time. For local days, fill a column of dates. Months are not supported.
+The time can be a timestamp, date, time of day or integer, and for an integer the step
+is an integer. As after a window, sort the result if its order matters.
+
+The input is sorted and can [spill to disk](#disk-spilling) like that of a window. The rows that
+are added take no memory of their own until something keeps them.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans

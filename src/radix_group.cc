@@ -10,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <tuple>
 
@@ -226,6 +227,36 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
 std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   static std::atomic<size_t> groups{0};
   return groups;
+}
+
+void GroupCensus::Add(GroupContext& context, uint64_t rows) {
+  const auto& state = *context.state;
+  // All contexts write the shared bits, so each collects its own first.
+  std::array<uint64_t, kWords> own{};
+  for (size_t id = std::min(context.counted, state.size()); id < state.size(); ++id) {
+    const auto hash = state.RadixKeyHash(id);
+    if (hash % kSampled) continue;
+    const auto bit = hash / kSampled % kBits;
+    own[bit / 64] |= uint64_t{1} << bit % 64;
+  }
+  if (context.counted < state.size())
+    for (size_t w = 0; w < kWords; ++w)
+      if (own[w] & ~bits_[w].load(std::memory_order_relaxed)) bits_[w].fetch_or(own[w], std::memory_order_relaxed);
+  context.counted = state.size();
+  read_rows_.fetch_add(std::exchange(context.read_rows, 0), std::memory_order_relaxed);
+  rows_.fetch_add(rows, std::memory_order_release);
+}
+
+bool GroupCensus::ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const {
+  const auto rows = double(rows_.load(std::memory_order_acquire));
+  if (rows <= double(limit)) return false;
+  const auto read = double(read_rows_.load(std::memory_order_relaxed));
+  if (double(input_rows) * std::min(1.0, rows / read) < double(kFewestContextRows * contexts)) return false;
+  size_t set = 0;
+  for (const auto& word : bits_) set += std::popcount(word.load(std::memory_order_relaxed));
+  // If hashes set bits at random, G of them leave exp(-G / kBits) free.
+  const double groups = -double(kSampled * kBits) * std::log1p(-double(set) / kBits);
+  return groups > double(limit + limit / 32);
 }
 
 bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {
