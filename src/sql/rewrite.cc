@@ -564,8 +564,8 @@ PreparedChanges PrepareChanges(const detail::SessionCatalog& cat, const detail::
     for (size_t i = 0; i < values.size(); ++i) {
       if (!values[i]) continue;
       // An aggregate or window would change how many rows there are.
-      if (ContainsAggregate(*values[i]) || ContainsWindow(*values[i]))
-        Fail(values[i]->pos, "UPDATE values cannot use aggregate or window functions; use a scalar subquery");
+      if (ContainsAggregate(*values[i]) || ContainsWindow(*values[i]) || ContainsUnnest(*values[i]))
+        Fail(values[i]->pos, "UPDATE values cannot use aggregate or window functions or unnest; use a scalar subquery");
       out.updated[i] = true;
       out.columns.push_back(i);
     }

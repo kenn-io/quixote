@@ -3,6 +3,7 @@
 #include "window.h"
 #include "host_aggregate.h"
 #include "host_function.h"
+#include "list_unnest.h"
 #include "sort.h"
 #include "timeseries/asof_join.h"
 #include "timeseries/window_join.h"
@@ -777,7 +778,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (spill_) table_memory = &spill_->memory;
       distinct_ = std::allocate_shared<DistinctState>(
           ResourceAllocator<DistinctState>(resource_), table_memory, budget_, InputPlan(),
-          distinct_plan_->operands, contexts);
+          distinct_plan_->operands, contexts, input_rows_);
     }
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     // A state that appended groups can only be merged into new states. The
@@ -965,6 +966,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return next;
   }
 
+  // So many rows of the input are behind this context, before any filter and also if nothing of them is left. An estimate of
+  // what the filter leaves over needs this number: a scan can hand on what passed without the rows between. Rows that the
+  // scan hides do not belong to the input, and input_rows_ does not count them either. See ScanWork::count_hidden.
+  void CountInput(std::size_t index, uint64_t rows) {
+    if (distinct_) distinct_->CountInput(index, rows);
+  }
+
   // Select once per invocation so the in-memory loop has no per-batch spill
   // accounting, scan-tail handling, or coordination checks.
   template<bool spillable>
@@ -974,6 +982,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ScanWork scan_work;
     scan_work.filter_profile = output_->filter_op;
     scan_work.scan_profile = output_->scan_op;
+    scan_work.count_hidden = output_->scan_op || distinct_;
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
@@ -1262,6 +1271,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
+      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows - next.hidden);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -1410,6 +1420,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       local.scratch.place = work->place;
       begin = work->begin;
       count = filter_input = work->count;
+      CountInput(index, count);
       if (output_->scan_op) {
         output_->scan_op->Input(count);
         output_->scan_op->Output(count);
@@ -4849,6 +4860,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
+  if (plan->unnest) return MakeUnnestPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (plan->host_groups) return MakeHostGroupPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
@@ -5016,7 +5028,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
       Connect(previous, output->filter_op);
       previous = output->filter_op;
     }
-    const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
+    const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->unnest ? "Unnest" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
         !plan->order.empty() ? (plan->row_limit ? "TopK" : "Sort") : plan->row_limit ? "Limit" :
         plan->aggregate || plan->host_groups ? "GroupBy" : "Project";
     std::string detail;
@@ -5987,9 +5999,9 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
 }
 
 // Whether a stage hands on some of its input rows as they are, with other columns perhaps. A call of the application
-// computes such a column.
+// computes such a column. An unnest makes several rows of one, in the order of the elements.
 bool KeepsRows(const BoundPlan& plan) {
-  return !plan.aggregate && !plan.host_groups && !plan.window && !plan.single_row && plan.order.empty() &&
+  return !plan.aggregate && (!plan.ExtendsRows() || plan.call || plan.unnest) && !plan.single_row && plan.order.empty() &&
          plan.distinct == BoundPlan::Distinct::None;
 }
 
@@ -6003,7 +6015,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   LimitBeforeSelect(plans, input->schema);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
-  // and limit and window operations can observe input order. A call keeps it.
+  // and limit and window operations can observe input order. A call keeps it. An
+  // unnest keeps it if its consumer asks for it.
   bool ordered = output->ordered_output;
   // A limit stops its input early, unless a step in between needs all rows first.
   bool stops = output->may_stop;
