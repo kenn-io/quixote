@@ -28,12 +28,6 @@ Int128 DivideRounding(Int128 value, Int128 divisor, bool up) {
   return quotient + (up ? 1 : -1);
 }
 
-int64_t TicksPerDay(const Type& type) {
-  if (type == Type::Date32) return 1;
-  if (type == Type::Date64()) return 86400000;
-  return 86400 * TicksPerSecond(type.unit());
-}
-
 // Far past any date a key can hold, and small enough for the calendar arithmetic.
 constexpr int64_t kMonthLimit = 10'000'000'000'000;
 

@@ -153,7 +153,7 @@ class GitHubAPIError(RuntimeError):
 
 
 class HeadMovedError(RuntimeError):
-    """Raised when a PR's head commit, or the branch that it targets, is no longer the one that was polled."""
+    """Raised when a PR's head commit, or the branch that it targets, is no longer the one that was polled, or it is closed."""
 
 
 class MergeConflictError(RuntimeError):
@@ -191,7 +191,7 @@ class PullRequest:
 class GitHubAPI(Protocol):
     def get_token(self, repo: str) -> str: ...
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
-    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]: ...
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]: ...
     def list_pr_files(self, repo: str, number: int) -> list[str]: ...
     def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
     def get_collaborator_permission(self, repo: str, username: str) -> str | None: ...
@@ -362,11 +362,11 @@ class GitHubClient:
             )
         return result
 
-    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]:
-        """The head commit of a PR and the branch that it targets."""
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]:
+        """The head commit of a PR, the branch that it targets, and whether it is open."""
         owner, repo_name = _split_repo(repo)
         raw, _ = self._raw_request("GET", f"{self.api_base}/repos/{owner}/{repo_name}/pulls/{number}", bearer=self.get_token(repo))
-        return str(raw["head"]["sha"]), str(raw["base"]["ref"])
+        return str(raw["head"]["sha"]), str(raw["base"]["ref"]), raw["state"] == "open"
 
     def list_pr_files(self, repo: str, number: int) -> list[str]:
         owner, repo_name = _split_repo(repo)
@@ -3161,14 +3161,16 @@ def poll_once(
             rec.last_conflict_base_sha = None
             print(f"PR #{pr.number} ({pr.head_sha[:8]}): benchmarking against {pr.base_ref} ({base_sha[:8]})", flush=True)
 
-            def stop_if_outdated(pr: PullRequest = pr) -> None:
+            def stop_if_outdated(pr: PullRequest = pr, *, finished: bool = False) -> None:
                 # The next PR should not wait for a result that nobody needs. Without an answer the run goes on.
                 try:
-                    head_sha, base_ref = client.get_pr_head(repo, pr.number)
+                    head_sha, base_ref, is_open = client.get_pr_head(repo, pr.number)
                 except (GitHubAPIError, OSError, http.client.HTTPException):
                     return
                 if (head_sha, base_ref) != (pr.head_sha, pr.base_ref):
                     raise HeadMovedError(f"{pr.head_sha[:8]} is outdated, now {head_sha[:8]} into {base_ref}")
+                if not is_open and not finished:
+                    raise HeadMovedError(f"closed during the run of {pr.head_sha[:8]}")
 
             result = compare_fn(
                 repo_dir,
@@ -3205,7 +3207,8 @@ def poll_once(
                 clickbench_max_spill_bytes=clickbench_max_spill_bytes,
                 before_step=stop_if_outdated,
             )
-            stop_if_outdated()  # The push can come in the last round.
+            # The push can come in the last round. If the PR was closed then, its finished result still counts.
+            stop_if_outdated(finished=True)
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
             if (
@@ -3318,7 +3321,7 @@ def poll_once(
             rec.last_attempt_at = prev_last_attempt_at
             state.prs[key] = rec
             state.save(state_path)
-            print(f"PR #{pr.number}: {exc}; deferring to next tick", flush=True)
+            print(f"PR #{pr.number}: {exc}; going on with the next one", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "head_moved"})
         except GitHubAPIError as exc:
             if exc.rate_limit_reset is not None:

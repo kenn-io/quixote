@@ -118,6 +118,7 @@ enum class Op {
   Second,
   DateTrunc,
   TimeBucket,  // of `value` ticks, or days for a Date32
+  LastDay,     // of the month of a Date32
   DayOfWeek,
   IsoDayOfWeek,
   DayOfYear,
@@ -257,6 +258,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::DateAddDays:
     case Op::DateTrunc:
     case Op::TimeBucket:
+    case Op::LastDay:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strptime:
@@ -327,6 +329,7 @@ struct ExprAccess {
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
+  static Expr LastDay(Expr date);
   static Expr TimeBucket(Expr value, int64_t width);
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.

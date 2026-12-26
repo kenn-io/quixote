@@ -1449,7 +1449,7 @@ Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string
     case Op::Negate: case Op::Abs: case Op::Cast: case Op::IsIn: case Op::InExprs:
     case Op::Like: case Op::StartsWith: case Op::EndsWith: case Op::Contains:
     case Op::Lower: case Op::Upper: case Op::Length: case Op::Substr: case Op::Trim:
-    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::DateAddDays: case Op::DateDiffDays:
+    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::LastDay: case Op::DateAddDays: case Op::DateDiffDays:
       return is_null(left) || is_null(right) ? kNull : Outcomes{};
     default: return {};
   }
@@ -4584,18 +4584,6 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
   return outer;
 }
 
-// The table's leading columns under `schema`, which may rename them or require
-// non-null values; a null in a required column fails. No column data is copied.
-Table WithSchema(const Table& table, const Schema& schema) {
-  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), UINT64_MAX);
-  std::vector<Batch> batches;
-  batches.reserve(table.batches().size());
-  for (const auto& batch : table.batches())
-    batches.push_back(
-        detail::MakeBatch(budget, schema, batch.num_rows(), detail::Columns(batch).first(schema.fields.size())));
-  return Table::FromBatches(schema, std::move(batches));
-}
-
 StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const detail::CatalogSnapshot& snapshot,
                                const std::string& catalog, const std::string& schema, const std::string& name,
                                std::string_view verb, Position pos) {
@@ -5044,7 +5032,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     const auto prepared = plan([&](PlannerState& st) { return PrepareInsert(*cat, st, *ins); });
     std::optional<Table> rows;
     try {
-      rows = WithSchema(collect(prepared.query, options), prepared.schema);
+      rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());

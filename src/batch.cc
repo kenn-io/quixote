@@ -372,7 +372,7 @@ struct TableData {
                                          Add(sizeof(TableData), SchemaBytes(this->schema)));
   }
   mutable std::shared_ptr<const QueryProfile> profile;
-  mutable uint64_t spare = 0;
+  mutable int64_t spare = 0;
   // The resource outlives the collected descriptor vector, including after handoff.
   std::shared_ptr<BudgetResource> resource;
   Schema schema;
@@ -391,8 +391,8 @@ void AttachProfile(Table& result, std::shared_ptr<const QueryProfile> profile) {
   TableAccess::Get(result).profile = std::move(profile);
 }
 
-uint64_t SpareBytes(const Table& table) { return TableAccess::Get(table).spare; }
-void SetSpareBytes(Table& result, uint64_t bytes) { TableAccess::Get(result).spare = bytes; }
+int64_t SpareBytes(const Table& table) { return TableAccess::Get(table).spare; }
+void SetSpareBytes(Table& result, int64_t bytes) { TableAccess::Get(result).spare = bytes; }
 
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches, std::size_t known) {
@@ -404,6 +404,56 @@ Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
   }
   return TableAccess::Make(std::make_shared<TableData>(std::move(resource), std::move(schema),
                                                      std::move(batches), rows));
+}
+
+namespace {
+// Whether a column of type `from` has the buffers of a column of type `to`, with the same names inside structs.
+bool SameLayout(const Type& to, const Type& from) {
+  if (to == from) return true;
+  if (!to.is_nested() || to.id() != from.id() || to.keys_sorted() != from.keys_sorted()) return false;
+  return std::ranges::equal(to.fields(), from.fields(), [&](const Field& a, const Field& b) {
+    return (a.name == b.name || to.has_list_offsets()) && SameLayout(a.type, b.type);
+  });
+}
+
+// The column with `type` for the types that it has inside.
+Column Retyped(const std::shared_ptr<QueryBudget>& budget, const Column& column, const Type& type) {
+  if (!type.is_nested() || column.children->type == type) return column;
+  auto children = AllocateChildren(budget, type, column.children->length);
+  for (std::size_t i = 0; i < type.fields().size(); ++i)
+    children->columns.push_back(Retyped(budget, column.children->columns[i], type.fields()[i].type));
+  auto result = column;
+  result.children = std::move(children);
+  return result;
+}
+}  // namespace
+
+bool SameColumns(const Schema& to, const Schema& from) {
+  return std::ranges::equal(to.fields, from.fields, [](const Field& a, const Field& b) {
+    return a.name == b.name && SameLayout(a.type, b.type);
+  });
+}
+
+Table WithSchema(const Table& table, const Schema& schema) {
+  const auto count = schema.fields.size();
+  const auto& from = table.schema().fields;
+  for (std::size_t i = 0; i < count; ++i)
+    if (i >= from.size() || !SameLayout(schema.fields[i].type, from[i].type))
+      throw EngineError(ErrorCode::Type, "batch schema differs from table");
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
+  std::pmr::vector<Batch> batches(std::pmr::new_delete_resource());
+  batches.reserve(table.batches().size());
+  for (const auto& batch : table.batches()) {
+    // The columns were checked when the batch was made, but not against these null rules.
+    std::vector<Column> columns;
+    columns.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      columns.push_back(Retyped(budget, Columns(batch)[i], schema.fields[i].type));
+      ValidateRequired(schema.fields[i], columns.back(), 0, batch.num_rows());
+    }
+    batches.push_back(BatchAccess::Make(std::make_shared<BatchData>(budget, schema, batch.num_rows(), columns)));
+  }
+  return MakeTable(schema, {}, std::move(batches));
 }
 
 uint64_t ExportTableBuffers(const Table& table) {

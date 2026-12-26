@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "cast_text.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <optional>
 
 #include "decimal.h"
+#include "digits.h"
 #include "kernels_ext.h"
 
 namespace quixote::detail {
@@ -145,20 +147,24 @@ bool ParseSqlBoolean(std::string_view text, bool& out) {
 }
 
 size_t FormatDecimal(Int128 value, int scale, char* out) {
-  char reversed[48];
-  size_t count = 0;
-  UInt128 magnitude = static_cast<UInt128>(value);
+  constexpr auto kHalf = kEightDigits * kEightDigits;
+  auto magnitude = static_cast<UInt128>(value);
   if (value < 0) magnitude = ~magnitude + 1;
+  // All digits, with zeros in front.
+  constexpr int kDigits = 40;
+  char digits[kDigits];
+  PutDigits(digits + 24, static_cast<uint64_t>(magnitude % kHalf), 16);
+  magnitude /= kHalf;
+  PutDigits(digits + 8, static_cast<uint64_t>(magnitude % kHalf), 16);
+  PutDigits(digits, static_cast<uint64_t>(magnitude / kHalf), 8);
   // At least one digit stands before the point.
-  for (; magnitude || count <= static_cast<size_t>(scale); magnitude /= 10)
-    reversed[count++] = static_cast<char>('0' + static_cast<int>(magnitude % 10));
+  int first = 0;
+  while (first < kDigits - scale - 1 && digits[first] == '0') ++first;
   char* at = out;
   if (value < 0) *at++ = '-';
-  while (count) {
-    *at++ = reversed[--count];
-    if (scale && count == static_cast<size_t>(scale)) *at++ = '.';
-  }
-  return static_cast<size_t>(at - out);
+  at = std::copy(digits + first, digits + kDigits - scale, at);
+  if (scale) *at++ = '.';
+  return static_cast<size_t>(std::copy(digits + kDigits - scale, digits + kDigits, at) - out);
 }
 
 size_t FormatFloat(double value, char* out) { return FormatShortest(value, out); }

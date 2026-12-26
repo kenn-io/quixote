@@ -2,13 +2,19 @@
 #pragma once
 #include <cstdint>
 #include <memory>
-#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <vector>
 #include "quixote/batch.h"
 
 namespace quixote::detail {
+
+// A date and a time of day.
+struct Moment {
+  int64_t days, year;  // Since 1970, and of the calendar.
+  int month, day;
+  int64_t second, nanos;  // Since midnight, and since the second.
+};
 
 // A strftime or strptime format with the specifiers DuckDB has, read once when an
 // expression is bound. Every field is in UTC.
@@ -23,8 +29,9 @@ class TimeFormat {
   // nanoseconds when it has them (%n).
   Type parsed_type() const;
 
-  // Appends a Date or Timestamp of `type`.
-  void Format(int64_t value, const Type& type, std::pmr::string& out) const;
+  // Writes a moment and returns the end of its text. It can use most_bytes() in all.
+  char* Format(const Moment& moment, bool with_zone, char* at) const;
+  size_t most_bytes() const { return most_bytes_; }
   // Reads all of `text`, apart from space around it, as a value of parsed_type().
   bool Parse(std::string_view text, int64_t& out) const;
 
@@ -36,6 +43,7 @@ class TimeFormat {
   };
   explicit TimeFormat(std::string_view format);
   std::vector<Piece> pieces_;
+  size_t most_bytes_ = 0;
 };
 
 }  // namespace quixote::detail
