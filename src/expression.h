@@ -342,6 +342,8 @@ struct ExprAccess {
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.
   static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
+  // The seconds of the minute of a timestamp or time, where each second counts as 1,000 or 1,000,000 `parts`.
+  static Expr PartsOfMinute(Expr value, int64_t parts);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);

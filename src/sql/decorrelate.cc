@@ -1486,8 +1486,7 @@ Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& unty
 }
 
 // `expr`, a value of type `from`, as one of `type`, where the parts without a type are of the right one from the
-// start. An INTEGER that is NULL could not become a DATE. A cast on the way is not one that somebody wrote, since
-// that would have given all parts a type.
+// start. An INTEGER that is NULL could not become a DATE.
 Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
   detail::CheckStack();
   if (HasNoType(untyped)) return RewriteUntypedNullExpr(expr, type);
@@ -1498,7 +1497,13 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
   const auto child = [&](const auto& of) { return same(detail::ExprAccess::Make(*of)); };
   switch (node.op) {
     case detail::Op::TypedNull: return LitNull(type);
-    case detail::Op::Cast: return child(node.left);
+    case detail::Op::Cast: {
+      // Nobody wrote this one, since that would have given all parts a type. It gave the parts with a type their common
+      // one with other values: 1 beside 2.5 is '1.0'. So these keep it until then.
+      const auto known = ResolveUntyped(node.type, untyped, type);
+      const auto value = CastUntyped(detail::ExprAccess::Make(*node.left), node.type, untyped, known, (node.value & 2) != 0);
+      return known == type ? value : cast(value);
+    }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
     case detail::Op::ListElement: {
       // The other elements stay as they are. One of them may not fit the type.
@@ -1803,21 +1808,22 @@ static std::pair<BoundVal, BoundVal> UnifyValues(PlannerState& st, BoundVal a, B
 // are compared should have the same fields. Another name is more likely a mistake than a difference.
 void RequireSameFields(const Type& a, const Type& b, Position pos) {
   detail::CheckStack();
+  if (a == b) return;
   if (a.is_list() && b.is_list()) return RequireSameFields(a.value_field().type, b.value_field().type, pos);
   if (a.id() == TypeId::kMap && b.id() == TypeId::kMap) {
     RequireSameFields(a.key_field().type, b.key_field().type, pos);
     return RequireSameFields(a.item_field().type, b.item_field().type, pos);
   }
   if (a.id() != TypeId::kStruct || b.id() != TypeId::kStruct) return;
-  const auto check = [&](const Type& in, const Type& from) {
+  const auto check = [&](const Type& in, const Type& from, bool deeper) {
     for (const auto& field : from.fields()) {
       const auto same = std::ranges::find(in.fields(), detail::FoldAscii(field.name), [](const Field& f) { return detail::FoldAscii(f.name); });
       if (same == in.fields().end()) Fail(pos, "only one of the compared structs has a field '" + field.name + "'", ErrorCode::Type);
-      if (&in == &a) RequireSameFields(same->type, field.type, pos);
+      if (deeper) RequireSameFields(same->type, field.type, pos);
     }
   };
-  check(a, b);
-  check(b, a);
+  check(a, b, true);
+  check(b, a, false);
 }
 
 // Two values that are compared.
@@ -3798,13 +3804,15 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const std::string raw_unit = RequireConstString(ast.args[0], "DATE_PART unit");
         std::string unit = detail::FoldAscii(raw_unit);
         if (unit == "years" || unit == "quarters" || unit == "months" || unit == "weeks" ||
-            unit == "days" || unit == "hours" || unit == "minutes" || unit == "seconds") {
+            unit == "days" || unit == "hours" || unit == "minutes" || unit == "seconds" ||
+            unit == "milliseconds" || unit == "microseconds") {
           unit.pop_back();
         }
         if (unit != "year" && unit != "quarter" && unit != "month" && unit != "week" &&
             unit != "weekofyear" && unit != "day" && unit != "hour" && unit != "minute" &&
-            unit != "second" && unit != "dow" && unit != "dayofweek" && unit != "weekday" &&
-            unit != "isodow" && unit != "doy" && unit != "dayofyear" && unit != "epoch") {
+            unit != "second" && unit != "millisecond" && unit != "microsecond" && unit != "dow" &&
+            unit != "dayofweek" && unit != "weekday" && unit != "isodow" && unit != "doy" &&
+            unit != "dayofyear" && unit != "epoch") {
           Fail(ast.args[0].pos, "unsupported DATE_PART/EXTRACT unit: " + raw_unit);
         }
         ExprAst synthetic = ast;
