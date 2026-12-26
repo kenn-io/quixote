@@ -23,6 +23,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -1202,8 +1203,9 @@ void WindowRangesFinishOutOfOrder(bool cancel) {
   input->PushBatch(FixtureBatch(schema, {{2, {}, {}}, {3, 1, 2}}, 1, true));
   input->finished = true;
   input->Notify();
+  // A distinct count needs the whole partition, so ranges end where partitions do.
   auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}},
-      {Col("v").Sum().Alias("s"), Rank().Alias("r"), Col("v").Lead().Alias("next")}).upstream;
+      {Col("v").Sum().Alias("s"), Rank().Alias("r"), Col("v").Lead().Alias("next"), Col("v").CountDistinct().Alias("d")}).upstream;
   auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 2);
   std::vector<Batch> batches;
   bool second_ready = false;
@@ -1278,7 +1280,8 @@ void WindowContextGoesOnBeforeEarlierRanges() {
   }
   input->finished = true;
   input->Notify();
-  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Lag().Alias("prev"), RowNumber().Alias("n")}).upstream;
+  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}},
+      {Col("v").Lag().Alias("prev"), RowNumber().Alias("n"), Col("v").CountDistinct().Alias("d")}).upstream;
   auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
   std::vector<Batch> batches;
   bool started = false;
@@ -3945,7 +3948,7 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
   std::filesystem::remove_all(spill_dir);
 }
 
-int main() {
+void SortsWithParallelOutput() {
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
   ParallelSortMaterializeCollectAndStream();
@@ -3955,6 +3958,9 @@ int main() {
   ParallelSortMaterializeSkewedTightBudgetFallback();
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
+}
+
+void Windows() {
   ShortQueryRunsDuringWindowReduction(false);
   ShortQueryRunsDuringWindowReduction(true);
   WindowPeersAcrossBatches();
@@ -3983,6 +3989,9 @@ int main() {
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
   WindowTypedNarrowDecimalsAndEdgeValues();
+}
+
+void Sorts() {
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   TopKSpansOutputBatches();
@@ -4015,4 +4024,16 @@ int main() {
   SlicesMeasureAcrossUnevenBatches();
   SortedRowsCopyWithoutRoomForTheBatchTable();
   MergeWorkspaceUsesQueryBudget();
+}
+
+// Two tests, because under sanitizers all of this takes longer than one test may: `windows` runs the windows, and without
+// an argument the program runs the rest.
+int main(int argc, char** argv) {
+  if (argc > 1) {
+    CHECK(argc == 2 && std::string_view(argv[1]) == "windows");
+    Windows();
+    return 0;
+  }
+  SortsWithParallelOutput();
+  Sorts();
 }

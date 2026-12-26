@@ -219,6 +219,8 @@ void EveryTypeCanHaveAValue() {
       Value::Utf8(""), Value::Utf8(text), Value::LargeUtf8(text), Value::Binary("\xff\xfe"), Value::LargeBinary(""),
       Value::Temporal(Type::Date32, -1), Value::Temporal(Type::Timestamp(TimeUnit::Micro), 1766664000123456),
       Value::Temporal(Type::Timestamp(TimeUnit::Nano, "UTC"), -1), Value::Temporal(Type::Timestamp(TimeUnit::Milli, "Europe/Berlin"), 7),
+      Value::Temporal(Type::Time(TimeUnit::Second), 86399), Value::Temporal(Type::Time(TimeUnit::Milli), 0),
+      Value::Temporal(Type::Time(TimeUnit::Micro), 86399999999), Value::Temporal(Type::Time(TimeUnit::Nano), 86399999999999),
       Value::Decimal(Type::Decimal128(9, 9), -1, ~uint64_t{0}), Value::Decimal(Type::Decimal128(18, 0), 0, 999999999999999999),
       Value::Decimal(Type::Decimal128(38, 5), -(int64_t{1} << 60), 12345)};
   for (const auto& value : values) {
@@ -240,7 +242,7 @@ void EveryTypeCanHaveAValue() {
       CHECK(count(given.Filter(Col("v").Equal(literal).Equal(Col("id").GreaterEqual(Lit(int64_t{0}))))) == 1500);
       CHECK(count(given.GroupBy({Col("v")}, {Col("id").Sum().Alias("m")})) == 1);
       CHECK(count(null.GroupBy({Col("v")}, {Col("id").Sum().Alias("m")})) == 1);
-      if (value.type().id() == TypeId::Timestamp && value.type().unit() != TimeUnit::Micro) continue;  // Not for our writer.
+      if (value.type().is_time() || (value.type().id() == TypeId::Timestamp && value.type().unit() != TimeUnit::Micro)) continue;  // Not for our writer.
       // The file that comes out of it has the column.
       const auto written = (folder.dir / "written.parquet").string();
       WriteParquet(given, written, {.overwrite = true});
