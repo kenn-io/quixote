@@ -1,5 +1,5 @@
-"""What the planner expects of a join, seen by the side that it keeps in a hash table."""
-import decimal
+"""What the planner expects of a join if the tables have different ranges of keys, seen by the sides that the joins keep
+in a hash table."""
 import os
 
 import pyarrow as pa
@@ -17,125 +17,52 @@ DAYS, YEAR = 2000, 100
 @pytest.fixture(scope="module")
 def session(tmp_path_factory):
     folder = tmp_path_factory.mktemp("estimates")
+    int32, int64 = pa.int32(), pa.int64()
     tables = {
-        "days": {"day": range(DAYS), "year": [day // YEAR for day in range(DAYS)]},
-        # Sales of five years out of twenty.
-        "sales": {"day": [900 + i * 7 % 500 for i in range(DAYS)], "customer": [i % 150 for i in range(DAYS)]},
-        "web_sales": {"day": [900 + i * 7 % 500 for i in range(1000)], "customer": [i % 150 for i in range(1000)]},
-        "shop_sales": {"day": [1000 + i * 7 % 500 for i in range(1000)], "customer": [i % 150 for i in range(1000)]},
-        "customers": {"customer": range(150)},
-        "old_sales": {"day": [-1 - i % 50 for i in range(200)], "customer": [i % 150 for i in range(200)]},
-        "hundred": {"k": range(100)},
-        "many": {"k": range(10000)},
-        # A tenth of the keys of each is in the next one.
-        "first": {"k": range(DAYS)},
-        "second": {"k": range(1800, 1800 + DAYS), "j": [i * 37 % DAYS for i in range(DAYS)]},
-        "third": {"j": range(1800, 1800 + DAYS), "town": [i % 40 for i in range(DAYS)]},
-        "towns": {"town": range(40)},
-        "visits": {"k": [i % 100 for i in range(DAYS)], "customer": [i * 7 % 150 for i in range(DAYS)]},
+        "days": {"day": (range(DAYS), int64), "year": ([day // YEAR for day in range(DAYS)], int64)},
+        # Sales of two years out of twenty.
+        "sales": {"day": ([1000 + i * 7 % 200 for i in range(2000)], int64), "customer": ([i % 150 for i in range(2000)], int64)},
+        "customers": {"customer": (range(150), int64)},
+        "old_sales": {"day": ([-1 - i % 50 for i in range(200)], int64), "customer": ([i % 150 for i in range(200)], int64)},
+        "narrow_sales": {"day": ([1000 + i * 7 % 200 for i in range(2000)], int32)},
+        "visits": {"day": ([1000 + i * 31 % 200 for i in range(500)], int64)},
+        "parts": {"part": ([i * 13 % 1200 for i in range(1200)], int64), "price": ([i * 7 % 100 for i in range(1200)], int64)},
+        "orders": {"shop": ([i * 7 % 200 for i in range(500)], int64), "part": ([1000 + i * 73 % 200 for i in range(500)], int64)},
+        "makers": {"part": (range(1000, 9000), int64), "maker": ([part // 100 for part in range(1000, 9000)], int64)},
     }
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as s:
         for name, columns in tables.items():
-            pq.write_table(pa.table({k: pa.array(v, pa.int64()) for k, v in columns.items()}), folder / f"{name}.parquet")
-            s.register(name, folder / f"{name}.parquet")
-        for name in ("hundred", "many", "visits"):  # The same with keys of 32 bits.
-            narrow = pa.table({k: pa.array(v, pa.int32() if k == "k" else pa.int64()) for k, v in tables[name].items()})
-            pq.write_table(narrow, folder / f"{name}32.parquet")
-            s.register(f"{name}32", folder / f"{name}32.parquet")
-        # From 0.10 to 100.00, as many below one as between one and ten.
-        prices = pa.array([decimal.Decimal(f"{0.1 * 1000 ** (i / 199):.2f}") for i in range(200)], pa.decimal128(7, 2))
-        pq.write_table(pa.table({"item": pa.array(range(200), pa.int64()), "price": prices}), folder / "items.parquet")
-        pq.write_table(pa.table({"item": pa.array([i % 200 for i in range(2000)]), "week": pa.array([(i % 200 * 7 + i // 200) % 100 for i in range(2000)])}), folder / "orders.parquet")
-        pq.write_table(pa.table({"week": pa.array(range(100), pa.int64()), "place": pa.array(range(100), pa.int64())}), folder / "weeks.parquet")
-        for name in ("items", "orders", "weeks"):
+            pq.write_table(pa.table({k: pa.array(v, kind) for k, (v, kind) in columns.items()}), folder / f"{name}.parquet")
             s.register(name, folder / f"{name}.parquet")
         yield s
 
 
-def test_a_calendar_longer_than_the_sales_does_not_hide_how_many_rows_a_year_has(session):
-    # The year has 400 sales. Spread over all twenty years it would have 100, fewer than there are customers.
-    result = session.sql("""SELECT count(*) AS n FROM sales, days, customers
-        WHERE sales.day = days.day AND sales.customer = customers.customer AND days.year = 10""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [400]
-    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [YEAR, 150]
+def joins(session, query):
+    result = session.sql(query).collect(profile=True)
+    return pa.table(result)["n"].to_pylist(), sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin")
 
 
-def test_sales_of_two_tables_have_the_years_of_both(session):
-    # Again the year has 400 sales, of 2,000. Each table has five years, and four of them are the same.
-    result = session.sql("""SELECT count(*) AS n FROM (SELECT * FROM web_sales UNION ALL SELECT * FROM shop_sales) AS sales, days, customers
-        WHERE sales.day = days.day AND sales.customer = customers.customer AND days.year = 10""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [400]
-    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [YEAR, 150]
+@pytest.mark.parametrize("tables", [
+    "sales, days, customers WHERE sales.day = days.day AND sales.customer = customers.customer AND days.year = 10",
+    "sales JOIN days ON sales.day = days.day JOIN customers ON sales.customer = customers.customer WHERE days.year = 10",
+])
+def test_a_calendar_longer_than_the_sales_does_not_hide_how_many_rows_a_year_has(session, tables):
+    # The year has 1,000 sales. Spread over all twenty years it would have 100, fewer than there are customers.
+    assert joins(session, f"SELECT count(*) AS n FROM {tables}") == ([1000], [YEAR, 150])
 
 
 def test_keys_without_a_common_range_join_to_nothing(session):
-    result = session.sql("""SELECT count(*) AS n FROM old_sales, days, customers
-        WHERE old_sales.day = days.day AND old_sales.customer = customers.customer""").collect()
-    assert pa.table(result)["n"].to_pylist() == [0]
+    assert joins(session, """SELECT count(*) AS n FROM old_sales, days, customers
+        WHERE old_sales.day = days.day AND old_sales.customer = customers.customer""")[0] == [0]
 
 
-@pytest.mark.parametrize("shared", [
-    "SELECT DISTINCT hundred.k AS k FROM hundred JOIN many ON hundred.k = many.k",
-    "SELECT DISTINCT many.k AS k FROM hundred JOIN many ON hundred.k = many.k",
-    "SELECT DISTINCT k FROM hundred JOIN many USING (k)",
-    "SELECT DISTINCT k FROM many JOIN hundred USING (k)",
-    "SELECT DISTINCT k FROM many WHERE k IN (SELECT k FROM hundred)",
-    "SELECT DISTINCT k FROM many SEMI JOIN hundred USING (k)",
-])
-def test_a_joined_key_has_the_range_of_both_tables(session, shared):
-    # After the join, both keys have the hundred values that all visits have too. So there are more visits than customers.
-    result = session.sql(f"""SELECT count(*) AS n FROM ({shared}) AS shared, visits, customers
-        WHERE shared.k = visits.k AND visits.customer = customers.customer""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [DAYS]
-    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [100, 100, 150]
+def test_keys_of_different_types_keep_the_usual_order(session):
+    # 253 visits lie in the year, and 1,000 sales.
+    assert joins(session, """SELECT count(*) AS n FROM narrow_sales, days, visits
+        WHERE narrow_sales.day = days.day AND visits.day = days.day AND days.year = 10""") == ([2530], [YEAR, 253])
 
 
-# More than twelve tables are planned one after the other.
-@pytest.mark.parametrize("copies", [1, 10])
-@pytest.mark.parametrize("hundred, many, visits", [
-    ("hundred", "many", "visits32"), ("hundred", "many32", "visits32"), ("hundred", "many32", "visits"), ("hundred32", "many", "visits"),
-])
-def test_the_range_of_a_key_goes_through_joins_of_different_widths(session, hundred, many, visits, copies):
-    names = [f"c{i}" for i in range(copies)]
-    result = session.sql(f"""SELECT count(*) AS n FROM {hundred} AS h, {many} AS m, {visits} AS v, {', '.join(f'customers AS {c}' for c in names)}
-        WHERE h.k = m.k AND m.k = v.k AND {' AND '.join(f'v.customer = {c}.customer' for c in names)}""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [DAYS]
-    # The 2,000 visits never go into a hash table.
-    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [100, 100] + [150] * copies
-
-
-@pytest.mark.parametrize("copies", [1, 11])
-def test_a_condition_that_stands_twice_counts_once(session, copies):
-    names = [f"c{i}" for i in range(copies)]
-    result = session.sql(f"""SELECT count(*) AS n FROM many AS m, visits32 AS v, {', '.join(f'customers AS {c}' for c in names)}
-        WHERE m.k = v.k AND v.k = m.k AND {' AND '.join(f'v.customer = {c}.customer' for c in names)}""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [DAYS]
-    # The visits are in a hash table once, to look for their hundred keys in the other table.
-    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [150] * copies + [DAYS]
-
-
-def test_an_outer_join_leaves_the_range_of_its_partners(session):
-    result = session.sql("""SELECT count(*) AS n FROM (SELECT many.k AS k, visits.customer AS customer FROM visits LEFT JOIN many ON visits.k = many.k) AS seen,
-        hundred, customers WHERE seen.k = hundred.k AND seen.customer = customers.customer""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [DAYS]
-    assert sorted(op["build_rows"] for op in result.profile.operators if op["detail"] == "inner") == [100, 150]
-
-
-@pytest.mark.parametrize("found", [
-    "first JOIN second USING (k)", "second SEMI JOIN first USING (k)", "first RIGHT SEMI JOIN second USING (k)",
-])
-def test_joins_without_a_filter_are_not_taken_for_filtered_ones(session, found):
-    result = session.sql(f"""SELECT count(*) AS n FROM (SELECT j FROM {found}) AS found, third, towns
-        WHERE found.j = third.j AND third.town = towns.town""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [18]
-    # A tenth of a tenth of the rows is left, fewer than there are towns. So these rows go into the hash table.
-    assert [op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin"][-1:] == [18]
-
-
-def test_low_prices_are_not_as_rare_as_their_range_is_small(session):
-    # Prices from 1 to 2 are a hundredth of the range, but a tenth of the items. Two weeks have a fiftieth of the
-    # orders, so they are joined first.
-    result = session.sql("""SELECT count(*) AS n FROM orders, items, weeks WHERE orders.item = items.item AND orders.week = weeks.week
-        AND items.price BETWEEN 1.00 AND 2.00 AND weeks.place < 2""").collect(profile=True)
-    assert pa.table(result)["n"].to_pylist() == [4]
-    assert [op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin"] == [2, 20]
+def test_a_key_without_a_known_range_keeps_the_usual_order(session):
+    # Ten of the cheap parts are left after the join with the orders, and the maker has a hundred.
+    assert joins(session, """SELECT count(*) AS n FROM parts, (SELECT shop, min(part) AS part FROM orders GROUP BY shop) AS first, makers
+        WHERE first.part = parts.part AND makers.part = first.part AND parts.price < 10 AND makers.maker = 11""") == ([10], [10, 100])

@@ -10,46 +10,34 @@
 
 namespace quixote::sql {
 
-// What the statistics of the files say about the values of a column. Filters are left out.
-struct ColumnDomain {
-  std::optional<double> ndv;  // The number of distinct values.
-  // The smallest and the largest value, for whole numbers and dates.
-  std::optional<std::pair<double, double>> range;
-};
-
-struct RowEstimate {
+struct QueryStats {
   double rows = 0.0;
-  double base_rows = 0.0;  // Without filters.
-  // The part of the rows that filters have left. Nothing else changes it. So a step that says nothing about it counts
-  // as one without a filter, also if it drops rows.
-  double filtered = 1.0;
-  // A filter leaves so many rows.
-  void Filter(double left) {
-    if (left > 0.0 && rows > 0.0) filtered *= left / rows;
-    rows = left;
-  }
-};
-
-struct QueryStats : RowEstimate {
+  double base_rows = 0.0;
   bool has_parquet_probe = false;
-  // One per output column, empty when unknown or not asked for.
-  std::vector<ColumnDomain> domains;
+  // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
+  std::vector<std::optional<double>> col_ndv;
+  // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
+  // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
+  std::vector<std::optional<std::pair<double, double>>> col_range;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;
 };
 
+struct JoinCardEstimate {
+  double rows = 0.0;
+  double base_rows = 0.0;
+};
+
 // Metadata-only cardinality and column-NDV estimation (performs no data I/O). It gives
-// the domains of the output columns named in `columns`, and reads the bounds of no others,
+// the NDV of the output columns named in `columns`, and reads the bounds of no others,
 // apart from those that decide how many rows there are.
 QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {});
 double EstimateCardinality(const Query& query);
 
-// The domain of a key that two joined tables share. The first one gives the NDV.
-ColumnDomain SharedDomain(const ColumnDomain& first, const ColumnDomain& second);
-
-// Estimate the output of an equi-join on pairs of (left, right) keys.
-RowEstimate EstimateEquiJoinCardinality(
-    const RowEstimate& left_in, const RowEstimate& right_in,
-    const std::vector<std::pair<ColumnDomain, ColumnDomain>>& keys);
+// Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
+JoinCardEstimate EstimateEquiJoinCardinality(
+    double left_rows, double left_base_rows,
+    double right_rows, double right_base_rows,
+    const std::vector<std::pair<std::optional<double>, std::optional<double>>>& key_ndvs);
 
 }  // namespace quixote::sql
