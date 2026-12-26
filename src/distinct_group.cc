@@ -819,7 +819,6 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   op.part_shift = 64 - static_cast<unsigned>(std::countr_zero(chosen_p));
   op.chunk_rows = chosen_chunk;
   op.more_partitions = chosen_p > usual_p;
-  op.pass_rows = op.more_partitions ? std::max(kFewestPassRows, kPassRowsOfAll * chosen_p) : kFewestPassRows;
   op.max_queued_bytes = std::clamp<size_t>(headroom / 8, 256ULL << 10, 32ULL << 20);
   op.max_recycled_chunks = std::clamp<size_t>(
       op.max_queued_bytes / std::max<size_t>(1, chosen_p * chosen_chunk * op.layout.row_stride * 2),
@@ -861,7 +860,8 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
     const auto& state = *budget_->state();
     return total_q >= (state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed))) / 64;
   };
-  if (allow_drain && (p_rows >= op.pass_rows || total_q >= op.max_queued_bytes || (p_rows >= kFewestPassRows && scarce()))) {
+  if (allow_drain && (p_rows >= part.pass_rows.load(std::memory_order_relaxed) || total_q >= op.max_queued_bytes ||
+                      (p_rows >= kFewestPassRows && scarce()))) {
     DrainPartitionTry(d, p);
     if (op.queued_bytes.load(std::memory_order_relaxed) >= op.max_queued_bytes) {
       for (size_t off = 1; off < op.num_partitions; ++off) {
@@ -1447,7 +1447,7 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           // Of the last rows, what comes after this tile does not count yet.
           const double read = double(w.rows_read) - double(w.last_read) * (1 - double(tile_start + n) / double(total_rows));
           const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);
-          TryActivatePartitioned(d, uint64_t(std::min(expected, double(kMostValues))));
+          TryActivatePartitioned(d, uint64_t(std::min(expected, double(kManyValues))));
         }
         continue;
       }
@@ -1743,6 +1743,8 @@ void DistinctState::DrainPartitionTry(size_t d, size_t p) {
   // tuple and its entry there. The claim is not released then: no context may
   // use this table again, and the query fails with the error the drain raised.
   DrainPartitionLoop(d, p);
+  if (operands_[d].more_partitions && part.table)
+    part.pass_rows.store(std::clamp(part.table->size(), kFewestPassRows, kMostPassRows), std::memory_order_relaxed);
   part.draining.store(false, std::memory_order_release);
 }
 
@@ -1960,7 +1962,6 @@ void DistinctState::ResetAfterSpill() {
     op.num_partitions = 0;
     op.part_shift = 0;
     op.chunk_rows = 0;
-    op.pass_rows = 0;
     op.more_partitions = false;
     op.max_queued_bytes = 0;
     op.max_recycled_chunks = 0;

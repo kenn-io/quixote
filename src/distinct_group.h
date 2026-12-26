@@ -179,16 +179,18 @@ struct DistinctReducer {
 class DistinctState {
  public:
   static constexpr size_t kPartitionThreshold = 8192;
-  // A context adds the rows of a partition to its table once so many wait there: 64 for each partition if there are more
-  // than usual. The smaller the tables, the more often one is loaded again, and a pass has to be worth that.
-  static constexpr size_t kFewestPassRows = 4096, kPassRowsOfAll = 64;
+  // A context adds the rows of a partition to its table once so many wait there. With more partitions than usual, that is
+  // as many as the table has values, up to the most. The smaller the tables, the more often one is loaded again, and a
+  // pass has to be worth that. But if a table stays small because values repeat, more waiting rows only fill the cache.
+  static constexpr size_t kFewestPassRows = 4096, kMostPassRows = 16384;
   static constexpr size_t kSharedTaskRows = 8192;
   // How many partitions it takes until the table of each fits into the cache of a thread, if all these numbers are
   // different. It is about the nearest power of two. They are counted up to 128 MiB of tables: often there are fewer, and
-  // partitions that are not needed cost time, on an Apple M2 much of it.
-  static constexpr uint64_t kTableBytes = 24, kMostValues = (128 << 20) / kTableBytes;
+  // partitions that are not needed cost time, on an Apple M2 much of it. More than 128 are worth it only for more numbers.
+  static constexpr uint64_t kTableBytes = 24, kMostTableBytes = 128 << 20, kManyValues = 1 << 23;
   static size_t PartitionsThatFit(uint64_t values, size_t cache_bytes) {
-    return std::bit_floor(static_cast<size_t>(std::min(values, kMostValues) * kTableBytes * 3 / 2 / cache_bytes));
+    const auto fit = std::bit_floor(static_cast<size_t>(std::min(values * kTableBytes, kMostTableBytes) * 3 / 2 / cache_bytes));
+    return values < kManyValues ? std::min<size_t>(fit, 128) : fit;
   }
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;
@@ -307,6 +309,7 @@ class DistinctState {
     std::pmr::vector<StagedChunk> queue;
     std::pmr::vector<StagedChunk> free_chunks;
     std::atomic<size_t> queued_rows{0};
+    std::atomic<size_t> pass_rows{kFewestPassRows};  // So many start the next pass.
     std::atomic<bool> draining{false};
     std::optional<DistinctTable> table;
     // Reusable drain scratch (exclusively owned while draining == true or at EOF/spill).
@@ -339,7 +342,6 @@ class DistinctState {
     size_t num_partitions = 0;
     unsigned part_shift = 0;
     size_t chunk_rows = 0;
-    size_t pass_rows = 0;
     bool more_partitions = false;  // Than usual, for a table each that fits into a cache.
     size_t max_queued_bytes = 0;
     size_t max_recycled_chunks = 0;
