@@ -1,0 +1,61 @@
+"""What the planner expects of a join, seen by the side that it keeps in a hash table."""
+import decimal
+import os
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
+
+DAYS, YEAR = 2000, 100
+
+
+@pytest.fixture(scope="module")
+def session(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("estimates")
+    tables = {
+        "days": {"day": range(DAYS), "year": [day // YEAR for day in range(DAYS)]},
+        # Sales of five years out of twenty.
+        "sales": {"day": [900 + i * 7 % 500 for i in range(DAYS)], "customer": [i % 150 for i in range(DAYS)]},
+        "customers": {"customer": range(150)},
+        "old_sales": {"day": [-1 - i % 50 for i in range(200)], "customer": [i % 150 for i in range(200)]},
+    }
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as s:
+        for name, columns in tables.items():
+            pq.write_table(pa.table({k: pa.array(v, pa.int64()) for k, v in columns.items()}), folder / f"{name}.parquet")
+            s.register(name, folder / f"{name}.parquet")
+        # From 0.10 to 100.00, as many below one as between one and ten.
+        prices = pa.array([decimal.Decimal(f"{0.1 * 1000 ** (i / 199):.2f}") for i in range(200)], pa.decimal128(7, 2))
+        pq.write_table(pa.table({"item": pa.array(range(200), pa.int64()), "price": prices}), folder / "items.parquet")
+        pq.write_table(pa.table({"item": pa.array([i % 200 for i in range(2000)]), "week": pa.array([(i % 200 * 7 + i // 200) % 100 for i in range(2000)])}), folder / "orders.parquet")
+        pq.write_table(pa.table({"week": pa.array(range(100), pa.int64()), "place": pa.array(range(100), pa.int64())}), folder / "weeks.parquet")
+        for name in ("items", "orders", "weeks"):
+            s.register(name, folder / f"{name}.parquet")
+        yield s
+
+
+def test_a_calendar_longer_than_the_sales_does_not_hide_how_many_rows_a_year_has(session):
+    # The year has 400 sales. Spread over all twenty years it would have 100, fewer than there are customers.
+    result = session.sql("""SELECT count(*) AS n FROM sales, days, customers
+        WHERE sales.day = days.day AND sales.customer = customers.customer AND days.year = 10""").collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [400]
+    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [YEAR, 150]
+
+
+def test_keys_without_a_common_range_join_to_nothing(session):
+    result = session.sql("""SELECT count(*) AS n FROM old_sales, days, customers
+        WHERE old_sales.day = days.day AND old_sales.customer = customers.customer""").collect()
+    assert pa.table(result)["n"].to_pylist() == [0]
+
+
+def test_low_prices_are_not_as_rare_as_their_range_is_small(session):
+    # Prices from 1 to 2 are a hundredth of the range, but a tenth of the items. Two weeks have a fiftieth of the
+    # orders, so they are joined first.
+    result = session.sql("""SELECT count(*) AS n FROM orders, items, weeks WHERE orders.item = items.item AND orders.week = weeks.week
+        AND items.price BETWEEN 1.00 AND 2.00 AND weeks.place < 2""").collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [4]
+    assert [op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin"] == [2, 20]
