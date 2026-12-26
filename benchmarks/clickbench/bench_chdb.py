@@ -70,7 +70,6 @@ def main() -> None:
                         help="Settings from benchmarks/engines.py")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
-    parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
     first_run.add_option(parser)
     args = parser.parse_args()
@@ -110,7 +109,7 @@ def main() -> None:
         settings={"chdb_core": importlib.metadata.version("chdb-core"), "query_settings": settings,
                   "options": CONFIGURATIONS[args.configuration].options},
     )
-    harness.write_report(report, args.out, allow_failures=args.allow_failures)
+    harness.write_report(report, args.out)
 
 
 if __name__ == "__main__":

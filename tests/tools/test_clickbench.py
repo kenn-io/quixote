@@ -416,7 +416,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert suite.is_complete_report(
         p_warm, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_warm, allow_failures=False, condition="warm-session",
+        manifest_runs=m_warm, condition="warm-session",
     )
 
     # Legacy report omitting warmup is treated as warmup=True and resumes cleanly.
@@ -424,7 +424,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert suite.is_complete_report(
         p_legacy, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_legacy, allow_failures=False, condition="warm-session",
+        manifest_runs=m_legacy, condition="warm-session",
     )
 
     # Report recorded with warmup=False is rejected when warmup=True is expected.
@@ -432,7 +432,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert not suite.is_complete_report(
         p_nowarm, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_nowarm, allow_failures=False, condition="warm-session",
+        manifest_runs=m_nowarm, condition="warm-session",
     )
 
     # Incompatible memory setting is still rejected.
@@ -440,7 +440,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert not suite.is_complete_report(
         p_mem, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_mem, allow_failures=False, condition="warm-session",
+        manifest_runs=m_mem, condition="warm-session",
     )
 
 

@@ -41,7 +41,6 @@ def main() -> None:
     parser.add_argument("--memory-limit", help="DuckDB memory_limit, e.g. 64GB (default: DuckDB's own)")
     parser.add_argument("--configuration", choices=configurations_of("duckdb"), default="duckdb",
                         help="Settings from benchmarks/engines.py")
-    parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
     first_run.add_option(parser)
     args = parser.parse_args()
@@ -83,7 +82,7 @@ def main() -> None:
         first_run=args.first_run,
         settings={"memory_limit": args.memory_limit, "options": options},
     )
-    harness.write_report(report, args.out, allow_failures=args.allow_failures)
+    harness.write_report(report, args.out)
 
 
 if __name__ == "__main__":

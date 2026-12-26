@@ -41,7 +41,6 @@ def main() -> None:
     parser.add_argument("--configuration", choices=configurations_of("clickhouse"), default="clickhouse-local",
                         help="Settings from benchmarks/engines.py")
     parser.add_argument("--client", type=Path, help="Path to the clickhouse binary")
-    parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
     first_run.add_option(parser)
     args = parser.parse_args()
@@ -69,7 +68,7 @@ def main() -> None:
         first_run=args.first_run,
         settings={"query_settings": local.settings, "options": CONFIGURATIONS[args.configuration].options},
     )
-    harness.write_report(report, args.out, allow_failures=args.allow_failures)
+    harness.write_report(report, args.out)
 
 
 if __name__ == "__main__":

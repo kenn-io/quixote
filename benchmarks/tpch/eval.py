@@ -701,7 +701,10 @@ def main() -> None:
     _print_report(report)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report, indent=2) + "\n")
+        # A suite reads it also if this process ends with an error, so it is there as a whole or not at all.
+        tmp = args.json_out.with_suffix(args.json_out.suffix + ".tmp")
+        tmp.write_text(json.dumps(report, indent=2) + "\n")
+        tmp.replace(args.json_out)
     s = report["summary"]
     say_failures(report["queries"])
     unsafe = s["simd_ok"] is False

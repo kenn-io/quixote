@@ -41,7 +41,6 @@ def main() -> None:
     parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
     parser.add_argument("--configuration", choices=configurations_of("datafusion"), default="datafusion",
                         help="Settings from benchmarks/engines.py")
-    parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
     first_run.add_option(parser)
     args = parser.parse_args()
@@ -85,7 +84,7 @@ def main() -> None:
             "tokio_worker_threads": os.environ.get("TOKIO_WORKER_THREADS"),
         },
     )
-    harness.write_report(report, args.out, allow_failures=args.allow_failures)
+    harness.write_report(report, args.out)
 
 
 if __name__ == "__main__":

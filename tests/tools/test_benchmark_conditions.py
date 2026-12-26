@@ -284,7 +284,7 @@ def test_a_suite_starts_first_runs_through_the_driver(benchmark: str, tmp_path: 
 
     suite = importlib.import_module(f"benchmarks.{benchmark}.suite")
     args = argparse.Namespace(condition=FIRST, data_dir=tmp_path, runs=3, io_threads="default", memory_limit="default",
-                              query_memory_limit="default", max_spill_bytes="none", build_dir=tmp_path, queries=None, allow_failures=False)
+                              query_memory_limit="default", max_spill_bytes="none", build_dir=tmp_path, queries=None)
     count = {"tpch": 22, "clickbench": 43}[benchmark]
     for engine in ("duckdb", "quixote-sql-open"):
         cmd, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
