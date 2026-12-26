@@ -1521,7 +1521,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         break;
       case Op::TimeBucket:
         name = "time_bucket";
-        if ((type != Type::Date32 && type.id() != TypeId::Timestamp) || node.value <= 0)
+        if ((type != Type::Date32 && type.id() != TypeId::Timestamp) || !node.value)
           throw EngineError(ErrorCode::Internal, "time_bucket requires Date32 or Timestamp and a width");
         result->type = type;
         break;

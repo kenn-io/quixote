@@ -76,6 +76,17 @@ Int128 DaysFromCivil(Int128 year, int64_t month, int64_t day) {
   return era * 146097 + doe - 719468;
 }
 
+// The start of the bucket of so many months. One begins in January 2000.
+bool StartOfMonths(int64_t value, const Type& type, int64_t months, int64_t& output) {
+  const auto ticks_per_day = TicksPerDay(type);
+  const auto [year, month, day] = GregorianDate(FloorQuotient(value, ticks_per_day));
+  const Int128 first = 12 * 2000 + FloorDiv128(12 * (Int128{year} - 2000) + month - 1, months) * months;
+  const Int128 start_year = FloorDiv128(first, 12);
+  const auto start = DaysFromCivil(start_year, static_cast<int64_t>(first - 12 * start_year) + 1, 1) * ticks_per_day;
+  output = static_cast<int64_t>(start);
+  return start >= (type == Type::Date32 ? INT32_MIN : INT64_MIN);
+}
+
 // The ticks of a date or timestamp in one of a coarser type, or of the same one.
 int64_t TicksIn(const Type& coarse, const Type& fine) { return TicksPerDay(fine) / TicksPerDay(coarse); }
 // The ticks in an interval of a week or less. The type is fine enough for the unit.
@@ -187,6 +198,7 @@ bool DateValue(const BoundExpr& expr, int64_t left, int64_t right, int64_t& outp
       output = ClockPart(left, expr.op, TicksPerSecond(type.unit()), expr.value);
       return true;
     case Op::DateTrunc: return TruncateDate(left, expr.type, static_cast<DateUnit>(expr.value), output);
+    case Op::TimeBucket: return StartOfMonths(left, expr.type, -expr.value, output);
     case Op::DateAddInterval:
       return AddIntervalValue(left, type, expr.type, static_cast<IntervalUnit>(expr.value), right, output);
     case Op::DateDiff:
@@ -245,6 +257,7 @@ class DateBlocks {
         ForAll(rows.count, [&, seconds = EpochOf(expr_.left->type)](uint64_t i) { to[i] = std::bit_cast<int64_t>(seconds(a_[i])); });
         return true;
       case Op::DateAddInterval: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Month ? AddMonths(rows, to, outside) : AddTicks(rows, to);
+      case Op::TimeBucket: return StartBuckets(rows, to, outside);
       case Op::DateDiff: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Day ? DiffDates(rows, to, outside) : DiffTicks(rows, to);
       default: break;
     }
@@ -314,6 +327,25 @@ class DateBlocks {
     const auto into = TicksPerDay(expr_.type);
     ForAll(rows.count, [&](uint64_t i) { to[i] = (days_[i] + kLaneDay) * into; });
     if (left_days_.ticks_per_day() > 1) ForAll(rows.count, [&](uint64_t i) { to[i] += a_[i]; });
+    return true;
+  }
+
+  bool StartBuckets(const LaneRows& rows, int64_t* to, Outside& outside) {
+    const auto width = static_cast<uint64_t>(-expr_.value);
+    if (width > kLaneMonths) return false;
+    left_days_.Load(left_, rows, days_, a_, outside);
+    if (outside.All(rows.count)) return true;
+    DateParts(DatePart::MonthNumber, days_, rows.count, others_);
+    // The first start of a bucket from 1900 on. The months before it are outside.
+    const auto first = static_cast<uint32_t>(12 * (2000 - kLaneYear) % width);
+    ForAll(rows.count, [&](uint64_t i) { others_[i] -= first; });
+    outside.Collect(others_, rows.count, kLaneMonths);
+    ForAll(rows.count, [&, turn = Reciprocal(width)](uint64_t i) {
+      others_[i] = first + static_cast<uint32_t>(turn.Quotient(others_[i]) * width);
+    });
+    more_.fill(1);
+    DaysInMonths(others_, more_, rows.count, days_);
+    ForAll(rows.count, [&, ticks = left_days_.ticks_per_day()](uint64_t i) { to[i] = (days_[i] + kLaneDay) * ticks; });
     return true;
   }
 
@@ -436,6 +468,9 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
       // The other units have the same length everywhere.
       if (static_cast<DateUnit>(expr.value) <= DateUnit::Month) break;
       return false;
+    case Op::TimeBucket:
+      if (expr.value < 0) break;
+      return false;
     default: return false;
   }
   if (expr.op == Op::Year && left.kind == Vector::Integers32 && !left.validity && !left.errors && !selection) {
@@ -444,7 +479,7 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
     YearsOfColumn(left, out.values);
     return true;
   }
-  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
+  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::TimeBucket || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
   out.values.resize(count);
   result.kind = Vector::Integers;
   result.values = reinterpret_cast<const std::byte*>(out.values.data());
