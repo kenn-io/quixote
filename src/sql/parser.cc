@@ -2149,6 +2149,31 @@ class Parser {
     return list;
   }
 
+  // MAP {'a': 1, k: 2}, after the brace. The keys are expressions, unlike the names of a struct.
+  QUIXOTE_OWN_FRAME ExprAst ParseMapLiteral(Position p) {
+    ExprAst map;
+    map.kind = ExprKind::Call;
+    map.pos = p;
+    map.text = "map";
+    map.args.resize(2);
+    for (auto& list : map.args) {
+      list.kind = ExprKind::Call;
+      list.pos = p;
+      list.text = "__list_literal";
+    }
+    if (!AtSym("}")) {
+      do {
+        map.args[0].args.push_back(ParseExpr());
+        ExpectSym(":");
+        map.args[1].args.push_back(ParseExpr());
+      } while (MatchSym(","));
+    }
+    ExpectSym("}");
+    for (auto& list : map.args) FinalizeExpr(list);
+    FinalizeExpr(map);
+    return map;
+  }
+
   // {'a': 1, b: 2}, after the brace.
   QUIXOTE_OWN_FRAME ExprAst ParseStructLiteral(Position p) {
     ExprAst fields;
@@ -2571,6 +2596,11 @@ class Parser {
     if (t.kind == TokKind::Ident && t.folded == "array" && Peek(1).kind == TokKind::Symbol && Peek(1).text == "[") Advance();
     if (MatchSym("[")) return ParseListLiteral(p);
     if (MatchSym("{")) return ParseStructLiteral(p);
+    if (t.kind == TokKind::Ident && t.folded == "map" && Peek(1).kind == TokKind::Symbol && Peek(1).text == "{") {
+      Advance();
+      Advance();
+      return ParseMapLiteral(p);
+    }
 
     if (t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent) {
       const bool quoted = t.kind == TokKind::QuotedIdent;

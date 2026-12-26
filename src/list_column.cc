@@ -313,7 +313,11 @@ class Packer {
       for (uint64_t row = piece.begin; row < piece.begin + piece.count; ++row) {
         const auto& list = values.nested_rows[row];
         if (!IsValid(values, row) || !list.across) return {};
-        if (!first) first = &list;
+        if (!first) {
+          // The keys or values of a map lie across its entries. All rows of these vectors are the same in that.
+          if (list.map_projection) return {};
+          first = &list;
+        }
         if (list.packed_fields != first->packed_fields || list.size != first->size) return {};
         out_rows.Add(0, list.row, 1);
       }
