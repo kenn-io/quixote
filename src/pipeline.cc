@@ -2158,13 +2158,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether a source may be asked for more rows than the steps need now. Not if the query can end early for a limit.
   bool ReadsAhead() const { return !output_->may_stop && !plan_->row_limit && !Page(); }
-  // About how much memory of the application a batch takes. It is not checked yet, so nothing here follows an offset.
-  uint64_t BatchBytes(const Batch& batch) const {
-    uint64_t bytes = 0;
+  // About how much memory a batch keeps alive that the one before it does not. A few rows can hold a large allocation of
+  // the application, and many batches are often slices of the same one. The batch is not checked yet, so nothing here
+  // follows an offset.
+  uint64_t BatchBytes(const Batch& batch) {
+    uint64_t bytes = 256;
     const auto columns = Columns(batch);
+    last_buffers_.resize(columns.size());
     for (size_t c = 0; c < columns.size(); ++c) {
-      const auto& type = input_->schema.fields[c].type;
-      bytes += type.is_nested() ? BackingBytes(columns[c]) : ColumnRangeBytes(type, columns[c], 0, batch.num_rows());
+      const void* const buffer = columns[c].offsets.size() ? columns[c].offsets.data() : columns[c].values.data();
+      if (std::exchange(last_buffers_[c], buffer) != buffer || !buffer) bytes += BackingBytes(columns[c]);
     }
     return bytes;
   }
@@ -2194,7 +2197,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         source_ended_ = wake = true;
       } else {
         const auto bytes = BatchBytes(*batch);
-        received_rows_ += batch->num_rows();
+        received_rows_ += std::max<uint64_t>(batch->num_rows(), 1);  // A source can give empty ones for ever.
         received_bytes_ += bytes;
         // Moving copies the reference. The last one must not go on this thread: with rows of the application that
         // calls a release function, which can wait for the next call.
@@ -2246,10 +2249,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else {
         if (!received_.empty()) {
           current_ = std::move(received_.front().first);
-          received_rows_ -= current_->num_rows();
+          const auto rows = std::max<uint64_t>(current_->num_rows(), 1);
+          received_rows_ -= rows;
+          taken_rows_ += rows;
           received_bytes_ -= received_.front().second;
           received_.pop_front();
-          taken_rows_ += current_->num_rows();
         } else if (source_ended_) {
           eof_ = true;
         } else if (source_error_) {
@@ -4587,6 +4591,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::optional<Batch> current_;
   std::deque<std::pair<Batch, uint64_t>> received_;  // Of the source, for the next steps, and about how many bytes.
   std::exception_ptr source_error_;  // Comes after them.
+  std::vector<const void*> last_buffers_;  // Of the last batch, only to compare.
   uint64_t received_rows_ = 0, received_bytes_ = 0, taken_rows_ = 0;
   std::size_t table_index_ = 0, active_ = 0;
   std::atomic<std::size_t> finished_inputs_{0};

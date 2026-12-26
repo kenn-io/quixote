@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -29,6 +30,7 @@
 #include "controlled_source.h"
 #include "executor.h"
 #include "failing_new.h"
+#include "memory.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
@@ -392,6 +394,71 @@ void ASourceIsAskedOnlySoFarAhead() {
   for (int i = 0; i < 1000; ++i) std::this_thread::yield();
   Observed::last->Drain();
   CHECK(calls <= 2);
+}
+
+// The reader stops, and then the source has nothing but empty batches. It is not asked for them for ever. Whether its thread
+// is on its way at that moment depends on where they begin.
+void EmptyBatchesCountToo() {
+  const Quick quick(true);
+  struct Emptied final : BatchSource {
+    Emptied(int f, std::atomic<int>& c) : full(f), calls(c) {}
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override { return calls++ < full ? Row(1) : FixtureBatch(kX, {Cells{}}); }
+    void RequestCancel() noexcept override {}
+    const int full;
+    std::atomic<int>& calls;
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  // Eight are taken, one waits for the reader, and one for that place.
+  for (int full = 10; full < 20; ++full) {
+    Session session(runtime, 32 * MiB);
+    std::atomic<int> calls{0};
+    auto stream = From(session, std::make_shared<Emptied>(full, calls)).Select({Col("x").Add(Lit(int64_t{1}))}).Stream({.max_contexts = 1});
+    for (int i = 0; i < 8; ++i) CHECK(stream.Next()->num_rows() == 1);
+    for (int i = 0; i < 1000; ++i) std::this_thread::yield();
+    Observed::last->Drain();
+    CHECK(calls <= 2 * 10);
+  }
+}
+
+// Rows from the end of large arrays. If each batch has an array of its own, few of them may wait. If all are slices of the
+// same one, they take no more memory than one of them.
+void LargeArraysDoNotPileUp() {
+  const Quick quick(true);
+  struct Slices final : BatchSource {
+    Slices(bool s, std::atomic<int>& c) : same(s), calls(c) {}
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override {
+      if (calls >= 100) return {};
+      ++calls;
+      if (!same || !values) values = std::make_shared<const std::vector<int64_t>>(4000, 1);
+      std::vector<detail::Column> columns;
+      columns.emplace_back(detail::Buffer::Import(ledger, std::const_pointer_cast<std::vector<int64_t>>(values), std::as_bytes(std::span(*values))));
+      columns.back().offset = 3999;
+      return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), kX, 1, columns);
+    }
+    void RequestCancel() noexcept override {}
+    const bool same;
+    std::atomic<int>& calls;
+    std::shared_ptr<const std::vector<int64_t>> values;
+    std::shared_ptr<detail::MemoryLedger> ledger = std::make_shared<detail::MemoryLedger>();
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  for (const bool same : {false, true}) {
+    // A sixteenth of the memory limit is as much as two arrays.
+    Session session(runtime, 1 * MiB);
+    std::atomic<int> calls{0};
+    auto stream = From(session, std::make_shared<Slices>(same, calls)).Select({Col("x").Add(Lit(int64_t{1}))}).Stream({.max_contexts = 1});
+    for (int i = 0; i < 40; ++i) CHECK(stream.Next()->num_rows() == 1);
+    for (int i = 0; i < 1000; ++i) std::this_thread::yield();
+    Observed::last->Drain();
+    if (!same) CHECK(calls <= 40 + 2 + 3);
+    stream.Close();
+    Observed::calls = 0;
+    calls = 0;
+    CHECK(Values(From(session, std::make_shared<Slices>(same, calls)).Select({Col("x").Sum()}).Collect()) == Cells{100});
+    if (same) CHECK(Observed::calls <= 9);
+  }
 }
 
 // The error of a call that was made ahead comes after the rows of the calls before it, and reaches the caller as it is.
@@ -888,6 +955,8 @@ int main(int count, char** names) {
       {"rows first", RowsDoNotWaitForTheNextCall},
       {"ahead", ASourceIsAskedOnlySoFarAhead},
       {"limit", ALimitAsksForNoMoreRows},
+      {"empty", EmptyBatchesCountToo},
+      {"large", LargeArraysDoNotPileUp},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
       {"calls end", ACancelEndsTheCalls},
       {"released", AStreamIsReleasedOnce},
