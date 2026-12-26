@@ -345,7 +345,7 @@ class Compiler {
     const auto& symbols = program_.symbols;
     std::vector<int> starts{0, '\n', '\n' + 1, 128};
     if (program_.has_word)
-      starts.insert(starts.end(), {'0', '9' + 1, 'A', 'Z' + 1, '_', '_' + 1, 'a', 'z' + 1});
+      for (const int c : {'0', '9' + 1, 'A', 'Z' + 1, '_', '_' + 1, 'a', 'z' + 1}) starts.push_back(c);
     for (const auto& symbol : symbols) {
       for (auto [lo, hi] : symbol.ranges) {
         starts.push_back(lo);
