@@ -187,9 +187,8 @@ class UnnestStep {
     return end;
   }
 
-  // The number of elements in the longest list of an input row, or how often it goes out.
+  // The number of elements in the longest list of an input row.
   uint64_t Longest(std::span<const Column> columns, uint64_t row) const {
-    if (const auto times = plan_->unnest->times) return TimesAt(columns[*times], row);
     uint64_t longest = 0;
     for (const auto list : plan_->unnest->lists) longest = std::max(longest, ElementsAt(columns[list], row).count);
     return longest;
@@ -248,15 +247,23 @@ class UnnestStep {
 
   // The next batch of output, or nothing if the rows that are left have no elements.
   std::optional<Batch> Expand(Local& local) const {
+    const auto columns = Columns(*local.rows);
+    if (const auto times = plan_->unnest->times)
+      return Expand(local, columns, [&](uint64_t row) { return TimesAt(columns[*times], row); });
+    return Expand(local, columns, [&](uint64_t row) { return Longest(columns, row); });
+  }
+
+  // `elements(row)` tells how many an input row has.
+  template <class ElementsOf>
+  std::optional<Batch> Expand(Local& local, std::span<const Column> columns, const ElementsOf& elements) const {
     const auto& unnest = *plan_->unnest;
     const auto& fields = plan_->schema.fields;
-    const auto columns = Columns(*local.rows);
     // The number of output rows for each input row from local.row on that this batch of output reads.
     std::pmr::vector<uint64_t> heights(resource_.get());
     uint64_t count = 0, bytes = 0;
     auto row = local.row, element = local.element;
     while (row < local.end && count < rows_ && bytes < bytes_ && heights.size() < rows_) {
-      const auto height = std::max<uint64_t>(Longest(columns, row), unnest.keep_empty);
+      const auto height = std::max<uint64_t>(elements(row), unnest.keep_empty);
       auto n = std::min<uint64_t>(height - element, rows_ - count);
       if (n && (repeats_wide_ || local.wide)) {
         // Elements often go on without a copy. But if one list ends before another, or if other elements lie between
@@ -311,7 +318,7 @@ class UnnestStep {
       if (unnest.outputs[i].elements)
         out[i] = GatherElements(fields[i], Slice(columns[unnest.outputs[i].column], begin), count, index, runs);
     if (unnest.position)
-      out.push_back(Positions(count, [&](uint64_t at) { return Longest(columns, begin + at) == 0; }, runs));
+      out.push_back(Positions(count, [&](uint64_t at) { return elements(begin + at) == 0; }, runs));
     return MakeSinkBatch(budget_, plan_->schema, count, out);
   }
 
