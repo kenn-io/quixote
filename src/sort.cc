@@ -1871,7 +1871,8 @@ class SortState {
         return double(StringOffset(column, column.offset + start + count) - StringOffset(column, column.offset + start) +
                       count * column.offset_width);
       };
-      for (const auto [_, row] : rows) copied += bytes(row, 1);
+      if (type.is_nested() || type.has_byte_offsets()) for (const auto [_, row] : rows) copied += bytes(row, 1);
+      else copied += bytes(0, rows.size());
       if (column.ChargedTo(*budget_)) freed += bytes(0, batch.num_rows());
     }
     if (copied <= freed) return true;
