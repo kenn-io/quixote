@@ -47,10 +47,11 @@ and rests again. They only read and decode for a top 10: each context finds best
 own first, so `ParallelTopKState` has no more than the usual number. A caller that takes the
 rows of a stream as they come may not want all of them. So a scan that it can stop early
 (`OutputState::kCaller`) begins with the usual number, and the number doubles with each
-batch that the caller takes after the first (`WantMore`). A scan behind a sort or a
-grouping, or on the build side of a join, has to be read in full for the first row, and does
-not begin small. A context that rests looks again after each wake of the query. It has to be
-woken when the last row group is taken, because a scan ends when all its contexts have.
+batch that the caller takes after the first (`WantMore`). A scan behind a sort, a grouping
+or a window such as `count(*) OVER ()`, or on the build side of a join, has to be read in
+full for the first row, and does not begin small. A context that rests looks again after each
+wake of the query. It has to be woken when the last row group is taken, because a scan ends
+when all its contexts have.
 
 A footer is read while a query is planned, on the thread that plans it and on waiting
 threads beside it. A scan that is planned without SQL is an `ActiveStatement` for this, or
