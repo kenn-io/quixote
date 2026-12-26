@@ -56,6 +56,13 @@ uint32_t FooterLength(const std::vector<std::byte>& file) {
   return length;
 }
 
+// The names of the columns that Quixote has no type for.
+std::vector<std::string> Unread(const FileMetadata& got) {
+  std::vector<std::string> names;
+  if (got.unread) for (const auto& column : *got.unread) names.push_back(column.name);
+  return names;
+}
+
 // Reads a footer in one piece, and again in many small ones on four threads. Wherever a piece
 // begins, both ways must give the same metadata or fail alike.
 FileMetadata Read(const std::vector<std::byte>& bytes, const std::optional<std::vector<std::string>>& columns = {}) {
@@ -76,6 +83,7 @@ FileMetadata Read(const std::vector<std::byte>& bytes, const std::optional<std::
     try {
       const auto split = ReadMetadata(file, columns, nullptr, share);
       CHECK(whole && split.schema == whole->schema && split.groups.size() == whole->groups.size());
+      CHECK(Unread(split) == Unread(*whole));
       for (size_t g = 0; g < split.groups.size(); ++g) {
         const auto &a = split.groups[g], &b = whole->groups[g];
         CHECK(a.rows == b.rows && a.ordinal == b.ordinal && a.index == b.index && a.indexed == b.indexed);
@@ -141,6 +149,11 @@ void Compare(const FileMetadata& got, const format::FileMetaData& ref, const std
       if (column.__isset.index_page_offset) offset = std::min(offset, column.index_page_offset);
       CHECK(range.offset == offset && range.length == column.total_compressed_size);
       CHECK(range.values == column.num_values && range.uncompressed_bytes == column.total_uncompressed_size);
+      int64_t data_pages = 0;
+      for (const auto& pages : column.encoding_stats)
+        if (pages.page_type == format::PageType::DATA_PAGE || pages.page_type == format::PageType::DATA_PAGE_V2)
+          data_pages += std::max(pages.count, 0);
+      CHECK(range.data_pages == data_pages);
       CHECK(range.external == !chunk.file_path.empty());
       const bool indexed = chunk.__isset.offset_index_offset && chunk.__isset.offset_index_length;
       if (indexed) {
@@ -172,6 +185,15 @@ void Compare(const FileMetadata& got, const format::FileMetaData& ref, const std
 std::vector<size_t> AllLeaves(const format::FileMetaData& ref) {
   std::vector<size_t> leaves(ref.schema.size() - 1);
   for (size_t i = 0; i < leaves.size(); ++i) leaves[i] = i;
+  return leaves;
+}
+
+// Without the columns that Quixote has no type for. A damaged footer can say that a column is one of these.
+std::vector<size_t> ReadLeaves(const FileMetadata& got, const format::FileMetaData& ref) {
+  const auto unread = Unread(got);
+  auto leaves = AllLeaves(ref);
+  std::erase_if(leaves, [&](size_t leaf) { return std::ranges::find(unread, ref.schema[leaf + 1].name) != unread.end(); });
+  CHECK(leaves.size() + unread.size() == ref.schema.size() - 1);
   return leaves;
 }
 
@@ -235,7 +257,7 @@ void SurvivesDamage(const std::vector<std::byte>& original, std::mt19937& random
     // The first pass has checked every chunk, so decoding the columns cannot fail.
     for (const auto& group : got->groups)
       for (size_t c = 0; c < got->schema.fields.size(); ++c) { group.Column(c); group.Indexes(c); group.Nested(c); }
-    if (ref && Flat(*ref) && !Encrypted(*ref)) Compare(*got, *ref, AllLeaves(*ref));
+    if (ref && Flat(*ref) && !Encrypted(*ref)) Compare(*got, *ref, ReadLeaves(*got, *ref));
   }
 }
 
@@ -691,6 +713,22 @@ void EveryCheckIsMade() {
   CHECK(Refusal({file.begin(), file.begin() + 11}).find("too short") != std::string::npos);
 }
 
+// Offsets and lengths are checked when a column is read. Until then they can be anything.
+void OffsetsCanBeAnything(const std::vector<std::byte>& file) {
+  auto ref = Reference(file);
+  CHECK(ref);
+  struct Case { int64_t dictionary, data, length, dictionary_bytes; };
+  for (const auto& [dictionary, data, length, bytes] :
+       {Case{4, 40, 100, 36}, Case{4, 40, 10, 10}, Case{4, 40, -5, 0}, Case{40, 4, 100, 0}, Case{0, INT64_MAX, INT64_MAX, INT64_MAX},
+        Case{INT64_MIN, INT64_MAX, 100, 0}, Case{INT64_MAX, INT64_MIN, 100, 0}}) {
+    auto& column = ref->row_groups[0].columns[0].meta_data;
+    column.__set_dictionary_page_offset(dictionary);
+    column.data_page_offset = data;
+    column.total_compressed_size = length;
+    CHECK(Read(WithFooter(file, *ref, {1, 2, 3, 4, 5, 7})).groups[0].Column(0).dictionary_bytes == bytes);
+  }
+}
+
 // Integers of one to ten bytes, read and passed over, against the generated writer. The
 // reader loads eight bytes at once, also when the integer is the last value.
 void IntegersOfEveryLength() {
@@ -929,6 +967,7 @@ int main(int argc, char** argv) {
   PiecesAreOfUse(groups);
   WrongGuessesEndSoon(groups);
   OddFilesCostLittle(groups);
+  OffsetsCanBeAnything(groups);
   FieldOrderDoesNotChangeTheResult(groups);
   ColumnCountMustFitTheSchema(groups);
   LongNamesAreNotCopiedForEachLeaf(groups);

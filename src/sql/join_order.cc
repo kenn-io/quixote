@@ -32,6 +32,20 @@ bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
   });
 }
 
+bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  Schema sc;
+  sc.fields.reserve(cols.size());
+  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto computes = [](const auto& self, const detail::BoundExpr& e) -> bool {
+    detail::CheckStack();
+    if (e.type.has_byte_offsets() && e.op != detail::Op::Column && e.op != detail::Op::Literal && e.op != detail::Op::TypedNull) return true;
+    return (e.left && self(self, *e.left)) || (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise)) ||
+           std::ranges::any_of(e.fields, [&](const auto& field) { return self(self, *field); });
+  };
+  const auto plan = detail::BindFilter(detail::BindInput(sc), expr);
+  return std::ranges::any_of(plan.predicates, [&](const auto& p) { return computes(computes, *p); });
+}
+
 bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
   Schema sc;
   sc.fields.reserve(cols.size());
@@ -157,6 +171,7 @@ struct DirectEq {
   size_t pred_idx = 0;
   uint32_t lhs_mask = 0;
   uint32_t rhs_mask = 0;
+  std::optional<ResolvedLeafCol> lhs, rhs;  // Where a side is a plain column.
   std::optional<double> lhs_ndv;
   std::optional<double> rhs_ndv;
 };
@@ -226,15 +241,22 @@ bool HasOverlapSet(const std::set<size_t>& a, const std::set<size_t>& b) {
   return false;
 }
 
-// Helper to look up schema-indexed col_ndv for a leaf's ColumnRef.
-std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
-  if (col_idx >= leaf.columns.size()) return std::nullopt;
-  const std::string& phys = leaf.columns[col_idx].physical;
+// Whether different values of a type stay different where a join compares them with those of the other type.
+bool StayDistinct(Type type, Type other) {
+  return type == other || (type.integer_bits() && other.integer_bits() && type.is_unsigned_integer() == other.is_unsigned_integer());
+}
+
+// Where the column of a leaf's ColumnRef is in the schema of its query, or SIZE_MAX.
+size_t LeafField(const Relation& leaf, size_t col_idx) {
+  if (col_idx >= leaf.columns.size()) return SIZE_MAX;
   const auto& fields = detail::QueryAccess::OutputSchema(leaf.query).fields;
-  for (size_t i = 0; i < fields.size() && i < stats.col_ndv.size(); ++i) {
-    if (fields[i].name == phys) return stats.col_ndv[i];
-  }
-  return std::nullopt;
+  const auto field = std::ranges::find(fields, leaf.columns[col_idx].physical, &Field::name);
+  return field == fields.end() ? SIZE_MAX : field - fields.begin();
+}
+
+std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+  const auto field = LeafField(leaf, col_idx);
+  return field < stats.col_ndv.size() ? stats.col_ndv[field] : std::nullopt;
 }
 
 // Preserves original FROM-clause connected left-deep join order when a multi-leaf
@@ -575,6 +597,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         for (size_t d : pi.lhs_deps) de.lhs_mask |= (uint32_t{1} << d);
         for (size_t d : pi.rhs_deps) de.rhs_mask |= (uint32_t{1} << d);
       }
+      de.lhs = c0;
+      de.rhs = c1;
       if (c0) de.lhs_ndv = LookupLeafColNdv(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
       if (c1) de.rhs_ndv = LookupLeafColNdv(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
       direct_eqs.push_back(de);
@@ -587,6 +611,43 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       residuals.push_back(ri);
     }
   }
+
+  // For each set of columns that is unique in a leaf: the leaves that each of its columns is compared with.
+  std::vector<std::vector<std::vector<uint32_t>>> lookups(n <= 32 ? n : 0);
+  for (size_t leaf = 0; leaf < lookups.size(); ++leaf) {
+    if (leaf_stats[leaf].unique.empty()) continue;
+    std::vector<uint32_t> partners(detail::QueryAccess::OutputSchema(leaves[leaf].query).fields.size());
+    const auto compare = [&](size_t col_idx, size_t other, Type other_type) {
+      const auto field = LeafField(leaves[leaf], col_idx);
+      if (field < partners.size() && StayDistinct(leaves[leaf].columns[col_idx].type, other_type)) partners[field] |= uint32_t{1} << other;
+    };
+    for (const auto& ec : equiv_classes) {
+      const auto own = std::ranges::find(ec.members, leaf, &EquivMember::leaf);
+      if (own == ec.members.end()) continue;
+      for (const auto& m : ec.members)
+        if (m.leaf != leaf) compare(own->col_idx, m.leaf, leaves[m.leaf].columns[m.col_idx].type);
+    }
+    for (const auto& de : direct_eqs) {
+      const auto& sides = multi[de.pred_idx].ast.args;
+      const auto compare_with = [&](const std::optional<ResolvedLeafCol>& own, uint32_t others, const ExprAst& value) {
+        if (!own || own->leaf != leaf || !std::has_single_bit(others)) return;
+        const size_t other = std::countr_zero(others);
+        compare(own->col_idx, other, BindExpr(st, value, leaves[other].columns).type);
+      };
+      compare_with(de.lhs, de.rhs_mask, sides[1]);
+      compare_with(de.rhs, de.lhs_mask, sides[0]);
+    }
+    for (const auto& columns : leaf_stats[leaf].unique) {
+      auto& compared = lookups[leaf].emplace_back();
+      for (const size_t c : columns) compared.push_back(partners.at(c));
+    }
+  }
+  // Whether a row of `others` meets at most one of `side`, because the join compares all columns of such a set.
+  auto meets_one = [&](uint32_t side, uint32_t others) {
+    return std::has_single_bit(side) && std::ranges::any_of(lookups[std::countr_zero(side)], [&](const auto& compared) {
+      return std::ranges::all_of(compared, [&](uint32_t with) { return with & others; });
+    });
+  };
 
   // 4. Plan join tree: DPccp for N <= 12, cost-based greedy for N > 12.
   std::vector<JoinTreeNode> tree_nodes;
@@ -692,6 +753,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         double rows = 0.0;
         double base_rows = 0.0;
         double cost = std::numeric_limits<double>::infinity();
+        // Whether each row of a join is known to meet at most one on the other side: in all joins of these leaves,
+        // and in all but the last one of the chosen order.
+        bool bounded = false, inputs_bounded = false;
         bool has_parquet_probe = false;
       };
       std::vector<DpEntry> dp(num_masks);
@@ -701,9 +765,12 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         e.rows = leaf_stats[comp[li]].rows;
         e.base_rows = leaf_stats[comp[li]].base_rows;
         e.cost = 0.0;
+        e.bounded = true;
         e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
       }
 
+      // Nine tables with one common key have 18,000 pairs to look at, so they share this list.
+      std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
       auto eval_directed = [&](uint32_t probe_l, uint32_t build_l) {
         const auto& P = dp[probe_l];
         const auto& B = dp[build_l];
@@ -712,7 +779,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         const uint32_t g2 = local_to_global[build_l];
         const uint32_t gunion = g1 | g2;
 
-        std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
+        key_ndvs.clear();
         for (const auto& ec : equiv_classes) {
           if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
             std::optional<double> nl, nr;
@@ -742,14 +809,20 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
         const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
+        const bool inputs_bounded = P.bounded && B.bounded;
         auto& dst = dp[probe_l | build_l];
-        if (!dst.valid || total_cost < dst.cost) {
+        dst.bounded = dst.bounded || (inputs_bounded && (meets_one(g1, g2) || meets_one(g2, g1)));
+        // The estimate takes each key for unique if nothing is known about it. So orders with equal costs can give
+        // any number of rows on the way, unless each step is known to give no more than it reads.
+        const bool tie = std::abs(total_cost - dst.cost) <= 1e-9 * total_cost;
+        if (!dst.valid || (tie ? inputs_bounded && !dst.inputs_bounded : total_cost < dst.cost)) {
           dst.valid = true;
           dst.left_local = probe_l;
           dst.right_local = build_l;
           dst.rows = out_rows;
           dst.base_rows = est.base_rows;
           dst.cost = total_cost;
+          dst.inputs_bounded = inputs_bounded;
           dst.has_parquet_probe = P.has_parquet_probe;
         }
       };

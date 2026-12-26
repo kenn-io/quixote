@@ -15,8 +15,10 @@
 
 namespace quixote::detail {
 struct RegexProgram;
+// Where the rest of a text only has to be free of one ASCII character, a look at whole blocks takes over after the first
+// `decoded_first` characters that are not ASCII. Tests let it begin at once.
 std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
-    std::optional<std::string_view> replacement = std::nullopt);
+    std::optional<std::string_view> replacement = std::nullopt, int decoded_first = 4);
 
 // A pattern that is only text, perhaps bound to the beginning or the end of the input. None of the
 // operations on text needs both, so that is not one.
@@ -48,7 +50,9 @@ class RegexStates {
   using Set = std::pmr::vector<int>;
   // Steps to no state. Other values say where the steps of a state begin in `steps_`.
   static constexpr uint32_t kUnknown = 0, kDead = 1, kMatch = 2, kFirst = 3;
-  void Close(int pc, bool begin, bool line_begin, bool end, bool line_end, bool ahead, Set& set);
+  // What the next character says about the place before it: whether the text or a line ends there, or a word begins or ends.
+  struct Ahead { bool end, line_end, word_boundary; };
+  void Close(int pc, bool begin, bool line_begin, std::optional<Ahead> ahead, Set& set);
   uint32_t Intern(Set& set);
   uint32_t Step(uint32_t state, uint32_t symbol_class);
   uint32_t AddStep(uint32_t state, uint32_t symbol_class);

@@ -132,8 +132,8 @@ class PublishingSink final : public QuerySink {
       return input_ended_ ? InvokeResult::Finished : InvokeResult::Ready;
     }
     if (!asked_) return InvokeResult::Waiting;
-    // This belongs to no context, like the read of a stream.
-    query.StartStreamRead([this] {
+    // This belongs to no context.
+    query.StartHostCall([this] {
       result_.other_began.count_down();
       result_.other_may_end.wait();
       if (other_ == Other::Fails) throw EngineError(ErrorCode::IO, "other work failed");

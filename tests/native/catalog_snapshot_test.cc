@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -102,13 +103,21 @@ class Lake : public Catalog {
     before_answer(std::string(table));
     const auto& session = context.session();
     if (table == "missing") return {};
-    // Version 3 renamed a column and put another one in its place.
-    if (table == "renamed") return version < 3 ? Row(session, {{"amount", 84}, {"tax", version}}) : Row(session, {{"tax", version}, {"amount_old", -50}});
+    // Version 3 renamed a column, put another one in its place, and added one.
+    if (table == "renamed") return version < 3 ? Row(session, {{"amount", 84}, {"tax", version}}) : Row(session, {{"tax", version}, {"amount_old", -50}, {"more", 0}});
     if (table == "both") return session.Sql("SELECT a.v AS v, b.v AS w FROM lake.s.a, lake.s.b");
     if (table == "before") return session.Sql("SELECT c.v, p.v AS w FROM lake.s.a c, lake.s.a AT (VERSION => 1) p");
     if (table == "itself") return session.Sql("SELECT * FROM lake.s.itself");
     if (table == "under_another_name") return session.Sql("SELECT * FROM sea.s.under_another_name");
     if (table == "clock") return session.Sql("SELECT v FROM lake.s.a AT (TIMESTAMP => now())");
+    // Its rows can be read once or several times.
+    if (table == "once" || table == "again") {
+      const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+      const auto open = [schema, version] { return std::make_shared<BatchesSource>(Table::FromBatches(schema, {FixtureBatch(schema, {{version}})})); };
+      return table == "once" ? session.FromSource(open()) : session.FromSource(schema, [open](const ScanRequest&) { return open(); });
+    }
+    if (table == "runs_once" || table == "runs_again")
+      return session.FromTable(session.Sql("SELECT v FROM lake.s." + std::string(table.substr(5))).Collect());
     if (table == "script") return session.FromTable(script("SELECT 1; SELECT x.v AS v, y.v AS w FROM lake.s.a x, lake.s.b y"));
     if (table == "replace") {
       replace();
@@ -217,6 +226,11 @@ void AViewOfTheHostReadsTheSameMoment() {
   }});
   CHECK(f.Ask("SELECT n.w, o.v FROM nested() AS n, other.s.b AS o") == (Cells{50, 50}));
   CHECK(other->TakeCalls() == (Calls{"begin", "s.a", "s.b"}));
+  // It can also run SQL. Then the statement reads the same tables again.
+  f.lake->TakeCalls();
+  const auto one = f.lake->version.load();
+  CHECK(f.Ask("SELECT x.v, y.v FROM lake.s.runs_again x, lake.s.again y") == (Cells{one, one}));
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.runs_again", "s.again"}));
   // Another session is not part of the statement.
   Session elsewhere(f.runtime, 16 << 20);
   elsewhere.RegisterCatalog("other", other);
@@ -236,6 +250,10 @@ void ACatalogBeginsOnce() {
   f.lake->transactions = false;
   CHECK(f.Ask("SELECT a.v, b.v FROM lake.s.a, lake.s.b") == (Cells{4, 5}));
   CHECK(f.lake->TakeCalls() == (Calls{"begin", "plain s.a", "plain s.b"}));
+  // Then each statement asks for its own tables, also one that finds an answer. So it cannot use up the rows of another.
+  f.lake->before_answer = [](const std::string&) {};
+  CHECK(f.Ask("SELECT x.v, y.v FROM lake.s.runs_once x, lake.s.once y") == (Cells{6, 6}));
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "plain s.runs_once", "plain s.once", "plain s.once"}));
   // No catalog, no Begin().
   CHECK(f.Ask("SELECT 1") == Cells{1});
   f.session.Sql("SHOW TABLES");
@@ -351,6 +369,7 @@ void TablesAtAVersion() {
   const auto names = [&](const std::string& at) { return f.session.Sql("SELECT * FROM lake.s.renamed" + at).schema(); };
   CHECK(names(" AT (VERSION => 2)").fields[0].name == "amount" && names("").fields[0].name == "tax");
   CHECK(f.session.Sql("DESCRIBE SELECT * FROM lake.s.renamed AT (VERSION => 2)").Collect().num_rows() == 2);
+  CHECK(f.session.Sql("DESCRIBE SELECT * FROM lake.s.renamed").Collect().num_rows() == 3);
   f.session.Execute("CREATE TABLE copy AS SELECT v FROM lake.s.a AT (VERSION => 2)");
   f.lake->TakeCalls();
   f.session.Execute("INSERT INTO copy SELECT * FROM lake.s.a AT (VERSION => 1)");
@@ -371,6 +390,13 @@ void NoVersionIsAnError() {
   };
   CHECK(Fails<std::runtime_error>([&] { f.Ask("SELECT * FROM lake.s.a AT (VERSION => 5)"); }) == "version 5 does not exist");
   fails("lake.s.missing AT (VERSION => 1)", "unknown table or view: lake.s.missing at 1");
+  // The type of the NULL is not known. The planner tries several, but does not ask for the table each time.
+  f.lake->TakeCalls();
+  for (const std::string at : {"", " AT (VERSION => 1)"}) {
+    CHECK(Has(Fails([&] { f.Ask("WITH RECURSIVE r(n) AS (SELECT NULL UNION ALL SELECT v FROM r, lake.s.missing" + at + " WHERE n IS NULL) SELECT count(*) FROM r"); }),
+              "unknown table or view: lake.s.missing"));
+    CHECK(f.lake->TakeCalls().size() == 2);
+  }
   f.lake->versions = false;
   fails("lake.s.a AT (VERSION => 1)", "table s.a has no versions", ErrorCode::NotImplemented);
   f.lake->transactions = false;

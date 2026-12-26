@@ -42,6 +42,9 @@ Type CommonSqlType(Type a, Type b, Position pos);
 std::optional<Type> IntegerAsDecimal(Type t);
 // True unless a and b are decimal/integer types whose common decimal needs over 38 digits.
 bool DecimalCommonFits(Type a, Type b);
+// Fails if two fields of a struct have the same name but for its case. A table from outside can have them, but not a
+// struct that is put together from several by the names.
+void RequireDistinctFields(const Type& type, Position pos);
 
 // Casts an expression to target type, handling SQL literal conversions (e.g. '1998-09-02' -> Date32).
 Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast = nullptr,
@@ -52,6 +55,9 @@ std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_
 // Evaluates a constant scalar expression to a literal or TypedNull; returns nullopt if
 // folding is skipped (nested type, oversized string, or a deferred runtime error).
 std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type);
+// The same for a list, struct or map. Its literal holds the bytes of AppendCell. No expression can read that, only
+// TableOfLiterals.
+std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target_type);
 
 // Converts a BoundParam to a Quixote Expr literal.
 Expr ParamToExpr(const BoundParam& param);

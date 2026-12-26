@@ -36,10 +36,13 @@ class TextFunctionBinder {
     }
     // s[first:last]
     if (fn_ == "array_slice" || fn_ == "list_slice") {
-      Arguments(3, 3, "a string, a first and a last position");
-      auto text = Argument(0, Type::Utf8);
-      if (!text.type.is_text()) Fail(ast_.args[0].pos, "a slice requires a string", ErrorCode::Type);
-      return Value(text.expr.Slice(Position(1), Position(2)), text.type);
+      Arguments(3, 3, "a string or list, a first and a last position");
+      auto value = Argument(0, Type::Utf8);
+      if (!value.type.is_text() && !value.type.is_list())
+        Fail(ast_.args[0].pos, "a slice requires a string or a list, got " + value.type.ToString(), ErrorCode::Type);
+      auto slice = Value(value.expr.Slice(Position(1), Position(2)), value.type);
+      slice.untyped_parts = value.untyped_parts;
+      return slice;
     }
     if (fn_ == "encode" || fn_ == "decode") {
       Arguments(1, 1, "one argument");
@@ -110,7 +113,7 @@ Expr BindStringPosition(PlannerState& st, const ExprAst& ast, const std::vector<
                         std::vector<WindowBinding>* windows) {
   auto v = BindExpr(st, ast, cols, group_env, windows, Type::Int64);
   if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
-  if (!v.type.integer_bits()) Fail(ast.pos, "a string position must be an integer", ErrorCode::Type);
+  if (!v.type.integer_bits()) Fail(ast.pos, "a position must be an integer", ErrorCode::Type);
   return std::move(v.expr);
 }
 

@@ -23,7 +23,7 @@ struct SourceBounds {
 using OpenSource = std::function<std::shared_ptr<BatchSource>(const ScanRequest&)>;
 
 // One execution's read of a host's table with this `schema`, as `request` says. It
-// calls `open` in its first Next(), so on an I/O worker, and passes on at most one
+// calls `open` in its first Next(), so on a waiting thread, and passes on at most one
 // RequestCancel(), also when that arrives before or during the open.
 std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest request,
                                              std::shared_ptr<const OpenSource> open,

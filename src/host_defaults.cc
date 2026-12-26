@@ -252,6 +252,24 @@ uint64_t DetectHostPhysicalMemory() {
 
 }  // namespace
 
+std::size_t ThreadCacheBytes() {
+  static const std::size_t known = [] {
+    uint64_t bytes = 0;
+#if defined(__APPLE__)
+    // Of the fast cores.
+    uint64_t cores = 0;
+    std::size_t size = sizeof(bytes), cores_size = sizeof(cores);
+    if (sysctlbyname("hw.perflevel0.l2cachesize", &bytes, &size, nullptr, 0) ||
+        sysctlbyname("hw.perflevel0.cpusperl2", &cores, &cores_size, nullptr, 0) || !cores) bytes = 0;
+    else bytes /= cores;
+#elif defined(_SC_LEVEL2_CACHE_SIZE)
+    if (const long found = sysconf(_SC_LEVEL2_CACHE_SIZE); found > 0) bytes = static_cast<uint64_t>(found);
+#endif
+    return bytes ? static_cast<std::size_t>(std::clamp<uint64_t>(bytes, 256 << 10, 4 << 20)) : std::size_t{1} << 20;
+  }();
+  return known;
+}
+
 CgroupPaths ParseProcSelfCgroup(std::string_view content) {
   CgroupPaths out;
   while (!content.empty()) {

@@ -215,7 +215,7 @@ std::vector<Token> Tokenize(std::string_view input) {
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=~(),.;[]:&|^").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]{}:&|^").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -715,6 +715,16 @@ class Parser {
       if (!AtSym(")")) {
         do {
           const auto opt = detail::FoldAscii(ParseIdent());
+          if (opt == "compression_level") {
+            const auto& t = Peek();
+            const auto* end = t.text.data() + t.text.size();
+            int level = 0;
+            if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
+              Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
+            c.compression_level = level;
+            Advance();
+            continue;
+          }
           std::string val;
           if (Peek().kind == TokKind::String || Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) {
             val = detail::FoldAscii(Advance().text);
@@ -1393,10 +1403,17 @@ class Parser {
     return left;
   }
 
+  // Whether an expression names a column, or could in a subquery.
+  static bool CanReadColumns(const ExprAst& ast) {
+    detail::CheckStack(ast.nesting);
+    return ast.kind == ExprKind::Column || ast.subquery || std::ranges::any_of(ast.args, CanReadColumns);
+  }
+
   std::shared_ptr<TableRefAst> ParseTablePrimary() {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
-    const bool lateral = AtKw("lateral") && AtSym("(", 1);
+    // LATERAL makes no difference to unnest, range and generate_series.
+    const bool lateral = AtKw("lateral") && (AtSym("(", 1) || ((AtKw("unnest", 1) || AtKw("range", 1) || AtKw("generate_series", 1)) && AtSym("(", 2)));
     if (lateral) Advance();
     if (MatchSym("(")) {
       if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
@@ -1471,6 +1488,28 @@ class Parser {
         SetNesting(*ref);
       }
       ExpectSym(")");
+      const auto reads = [](const ExprAst& arg) { return CanReadColumns(arg) && !IsStandaloneExpr(arg, true); };
+      const bool numbered = AtKw("with") && AtKw("ordinality", 1);
+      if ((ref->name == "range" || ref->name == "generate_series") && ref->arg_names.empty() && (numbered || std::ranges::any_of(ref->func_args, reads))) {
+        // FROM t, range(t.n) is FROM t, unnest(range(t.n)). Without columns it is a table of its own, except to number it.
+        ExprAst list;
+        list.kind = ExprKind::Call;
+        list.pos = p;
+        list.text = "__" + ref->name;  // Here a step of zero is an error, see BindSeriesList.
+        list.args = std::move(ref->func_args);
+        FinalizeExpr(list);
+        ref->func_args.clear();
+        ref->func_args.push_back(std::move(list));
+        ref->series = std::exchange(ref->name, "unnest");
+        SetNesting(*ref);
+      }
+      ref->lateral = ref->name == "unnest" && std::ranges::any_of(ref->func_args, CanReadColumns);
+      if (numbered) {
+        if (ref->name != "unnest") Fail(Peek().pos, "WITH ORDINALITY is supported only after unnest(...), range(...) and generate_series(...)", ErrorCode::NotImplemented);
+        Advance();
+        Advance();
+        ref->with_ordinality = true;
+      }
       ref->alias = ParseOptionalTableAlias();
       if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
       return ref;
@@ -1565,6 +1604,35 @@ class Parser {
       }
     }
     return false;
+  }
+
+  // value IN list, where the list does not stand in parentheses.
+  QUIXOTE_OWN_FRAME ExprAst InListValue(ExprAst value, ExprAst list, bool negated, Position p) {
+    ExprAst in;
+    in.kind = ExprKind::Call;
+    in.pos = p;
+    in.text = "__in_list";
+    SetArgs(in, std::move(list), std::move(value));
+    FinalizeExpr(in);
+    if (!negated) return in;
+    ExprAst out;
+    out.kind = ExprKind::Unary;
+    out.pos = p;
+    out.text = "not";
+    SetArgs(out, std::move(in));
+    FinalizeExpr(out);
+    return out;
+  }
+  // value op ANY(list) or value op ALL(list).
+  QUIXOTE_OWN_FRAME ExprAst CompareWithList(ExprAst value, std::string op, bool all, ExprAst list, Position p) {
+    ExprAst compare;
+    compare.kind = ExprKind::Call;
+    compare.pos = p;
+    compare.text = all ? "__compare_all" : "__compare_any";
+    compare.extra = std::move(op);
+    SetArgs(compare, std::move(list), std::move(value));
+    FinalizeExpr(compare);
+    return compare;
   }
 
   ExprAst ExpandTupleEquality(ExprAst lhs, ExprAst rhs, Position p) {
@@ -1749,6 +1817,10 @@ class Parser {
         continue;
       }
       if (MatchKw("in")) {
+        if (!AtSym("(")) {
+          left = InListValue(std::move(left), ParsePattern(), negated, p);
+          continue;
+        }
         ExpectSym("(");
         if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
           auto sub = std::make_shared<QueryAst>(ParseQuery());
@@ -1797,7 +1869,11 @@ class Parser {
             left = std::move(e);
             continue;
           }
-          Fail(Peek().pos, "ANY/SOME/ALL requires a subquery", ErrorCode::NotImplemented);
+          auto list = ParseExpr();
+          if (AtSym(",")) Fail(Peek().pos, "ANY, SOME and ALL take a subquery or one list, as in ANY([1, 2])");
+          ExpectSym(")");
+          left = CompareWithList(std::move(left), std::move(op), is_all, std::move(list), p);
+          continue;
         }
         auto rhs = ParsePattern();
         if ((op == "=" || op == "!=") &&
@@ -2088,6 +2164,64 @@ class Parser {
       }
     }
     return expr;
+  }
+
+  // [a, b], after the bracket.
+  QUIXOTE_OWN_FRAME ExprAst ParseListLiteral(Position p) {
+    ExprAst list;
+    list.kind = ExprKind::Call;
+    list.pos = p;
+    list.text = "__list_literal";
+    if (!AtSym("]")) {
+      do { list.args.push_back(ParseExpr()); } while (MatchSym(","));
+    }
+    ExpectSym("]");
+    FinalizeExpr(list);
+    return list;
+  }
+
+  // MAP {'a': 1, k: 2}, after the brace. The keys are expressions, unlike the names of a struct.
+  QUIXOTE_OWN_FRAME ExprAst ParseMapLiteral(Position p) {
+    ExprAst map;
+    map.kind = ExprKind::Call;
+    map.pos = p;
+    map.text = "map";
+    map.args.resize(2);
+    for (auto& list : map.args) {
+      list.kind = ExprKind::Call;
+      list.pos = p;
+      list.text = "__list_literal";
+    }
+    if (!AtSym("}")) {
+      do {
+        map.args[0].args.push_back(ParseExpr());
+        ExpectSym(":");
+        map.args[1].args.push_back(ParseExpr());
+      } while (MatchSym(","));
+    }
+    ExpectSym("}");
+    for (auto& list : map.args) FinalizeExpr(list);
+    FinalizeExpr(map);
+    return map;
+  }
+
+  // {'a': 1, b: 2}, after the brace.
+  QUIXOTE_OWN_FRAME ExprAst ParseStructLiteral(Position p) {
+    ExprAst fields;
+    fields.kind = ExprKind::Call;
+    fields.pos = p;
+    fields.text = "struct_pack";
+    if (AtSym("}")) Fail(Peek().pos, "a struct needs at least one field, as in {'a': 1}");
+    do {
+      if (Peek().kind != TokKind::String && Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent)
+        Fail(Peek().pos, "expected the name of a field, as in {'a': 1}, got " + Describe(Peek()));
+      fields.arg_names.push_back(Advance().text);
+      ExpectSym(":");
+      fields.args.push_back(ParseExpr());
+    } while (MatchSym(","));
+    ExpectSym("}");
+    FinalizeExpr(fields);
+    return fields;
   }
 
   // value.name, after the dot.
@@ -2489,18 +2623,14 @@ class Parser {
       e.text = Advance().text;
       return e;
     }
-    // Array literal ['a', 'b'] for read_parquet(['a.parquet', 'b.parquet'])
-    if (MatchSym("[")) {
-      ExprAst arr;
-      arr.kind = ExprKind::Call;
-      arr.pos = p;
-      arr.text = "__list_literal";
-      if (!AtSym("]")) {
-        do { arr.args.push_back(ParseExpr()); } while (MatchSym(","));
-      }
-      ExpectSym("]");
-      FinalizeExpr(arr);
-      return arr;
+    // A list: [a, b] or ARRAY[a, b].
+    if (t.kind == TokKind::Ident && t.folded == "array" && Peek(1).kind == TokKind::Symbol && Peek(1).text == "[") Advance();
+    if (MatchSym("[")) return ParseListLiteral(p);
+    if (MatchSym("{")) return ParseStructLiteral(p);
+    if (t.kind == TokKind::Ident && t.folded == "map" && Peek(1).kind == TokKind::Symbol && Peek(1).text == "{") {
+      Advance();
+      Advance();
+      return ParseMapLiteral(p);
     }
 
     if (t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent) {
@@ -2531,8 +2661,10 @@ class Parser {
         while (MatchSym(".")) {
           const Position at = Peek().pos;
           CountChain(dot_links, at);
+          const auto last = source_.substr(Peek().begin, Peek().end - Peek().begin);
           std::string field = ParseIdent();
           col = FieldAst(std::move(col), std::move(field), at);
+          col.args[1].spelling = last;  // t.s.f is named after f, unlike (t.s).f
         }
         return col;
       }

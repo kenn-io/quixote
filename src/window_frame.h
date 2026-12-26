@@ -7,6 +7,8 @@ namespace quixote::detail {
 // Null when `frame` selects the rows of the default frame. `order` holds the
 // types of the order keys.
 std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<const Type> order);
+// The weights of an exponentially weighted mean. `order` holds the types of the order keys.
+std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Type> order);
 // Whether a frame is all rows up to the current one, and the function an aggregate that can add
 // up a row at a time without a change in the last bits of its results.
 bool RunsByRow(const BoundFrame& frame, Op function, Type input);

@@ -4,12 +4,14 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
 #include "quixote/batch.h"
+#include "quixote/cancel_token.h"
 #include "quixote/expression.h"
 #include "quixote/runtime.h"
 #include "quixote/value.h"
@@ -39,7 +41,7 @@ class QUIXOTE_EXPORT FunctionEvaluator {
   // of rows in the same order. Its name does not matter. Release what you exported from
   // `arguments` before returning, and keep no pointer into it: the memory can hold the data of
   // another query right after. An exception ends the query and reaches its caller unchanged.
-  // This runs on an I/O thread and may wait, but see the guide for what it must not wait for.
+  // This may wait, but see the guide for what it must not wait for.
   virtual Batch Evaluate(const Batch& arguments) = 0;
   // The query needs no more rows or was cancelled. Called at most once, on any thread, also
   // while Evaluate runs or just before it. Must not wait. Make Evaluate return soon, with any
@@ -49,6 +51,20 @@ class QUIXOTE_EXPORT FunctionEvaluator {
  private:
   friend struct detail::CallPlan;
   std::atomic<bool> used_{false};
+};
+// EXPERIMENTAL: this and ScalarFunction can still change. What one execution of a call gets.
+struct CallRequest {
+  // Is cancelled as soon as the query needs no more rows or was cancelled, also while
+  // ScalarFunction::open runs. FunctionEvaluator::RequestCancel tells the same, but only once
+  // there is an evaluator, so watching one of the two is enough.
+  CancelToken cancel = {};
+};
+// What Session::RegisterFunction registers.
+struct ScalarFunction {
+  std::vector<Type> arguments;
+  Type result;
+  // Returns a new evaluator each time. May wait, for example to connect.
+  std::function<std::shared_ptr<FunctionEvaluator>(const CallRequest& request)> open;
 };
 // What one execution needs from a table registered with
 // Session::FromSource(schema, open).
@@ -83,6 +99,11 @@ struct ScanRequest {
   };
   std::vector<Filter> filters;     // At most one for each column. A row must pass all of them.
 
+  // EXPERIMENTAL: this can still change. Is cancelled as soon as the query needs no more rows or
+  // was cancelled, also while `open` runs. BatchSource::RequestCancel tells the same, but only once
+  // there is a source, so watching one of the two is enough.
+  CancelToken cancel = {};
+
   // The schema that the source must have: `columns` of the registered schema, with its metadata.
   QUIXOTE_EXPORT Schema Project(const Schema& registered) const;
 };
@@ -114,7 +135,9 @@ struct FrameBound {
 // of the current row.
 struct WindowFrame {
   enum class Unit : uint8_t { Range, Rows, Groups };
-  enum class Exclude : uint8_t { None, CurrentRow, Group, Ties };
+  // Following leaves out all rows after the current one, also those with an equal order key, and Preceding
+  // the current row and all before it.
+  enum class Exclude : uint8_t { None, CurrentRow, Group, Ties, Following, Preceding };
   Unit unit = Unit::Range;
   FrameBound start, end = 0;
   Exclude exclude = Exclude::None;
@@ -137,6 +160,13 @@ struct TimeRange {
   FrameBound start, end;
   // Whether rows exactly at the end points count.
   bool include_start = true, include_end = true;
+};
+// What Query::FillGaps puts into the columns of the rows that it adds. All others are null.
+struct GapOptions {
+  std::vector<std::string> carry;  // the last value of the series that is not null
+  std::vector<std::string> zero;
+  // The longest time to carry a value, as in AsofOptions.
+  FrameBound within;
 };
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
@@ -182,6 +212,10 @@ class QUIXOTE_EXPORT Query {
   // time. `right` has to fit in memory, but needs no order.
   Query WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                    std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const;
+  // Adds the rows that are missing in time series: between two times of a series, one for each step of `every`.
+  // Keeps all rows as they are. A time that is not whole steps after the one before it is an error. The columns
+  // `series` tell the series apart, and null is a series too. Rows without a time stay and count for nothing.
+  Query FillGaps(std::string time, std::vector<std::string> series, FrameBound every, GapOptions options = {}) const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;

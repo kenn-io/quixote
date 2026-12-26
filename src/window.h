@@ -20,6 +20,13 @@ struct BoundFrame {
   FrameEdge start, end{FrameEdge::CurrentRow};
   WindowFrame::Exclude exclude = WindowFrame::Exclude::None;
 };
+// How fast the weight of earlier rows falls.
+struct Decay {
+  double alpha = 0;
+  bool adjust = true;
+  // If set, weights halve with this distance of the order key and not with the number of rows.
+  std::optional<double> half_life;
+};
 struct WindowFunction {
   Op op;
   size_t column = 0;
@@ -30,6 +37,7 @@ struct WindowFunction {
   // Without a frame: it ends at the current row, not at its last peer.
   bool by_row = false;
   bool ignore_nulls = false;
+  std::shared_ptr<const Decay> decay{};
 };
 struct WindowPlan {
   std::vector<BoundPlan::OrderKey> keys;
@@ -39,6 +47,18 @@ struct WindowPlan {
   // leaves partition/order/function-only columns interleaved before them.
   std::vector<size_t> pass_through;
 };
+// What all rows of a window add up to, for its functions that ask about all rows or about those that
+// follow. The sort before the window has seen every row when it gives the first one. So it adds
+// them up, and contexts can evaluate ranges of rows with these functions too.
+class WindowTotals {
+ public:
+  // Null if no function of the window needs them, or if one thread evaluates it with all its rows.
+  static std::shared_ptr<WindowTotals> For(const Schema& input, std::shared_ptr<const BoundPlan> plan);
+  virtual ~WindowTotals() = default;
+  virtual void Add(const Batch& batch) = 0;
+  // Set when the pipelines are made: a stage before the window adds up its rows.
+  bool expected = false;
+};
 // A frame keeps partial results for this many rows at a time, as a power of two.
 // Tests lower it on the thread that starts a query.
 inline thread_local unsigned window_frame_block_bits = 12;
@@ -46,10 +66,13 @@ inline thread_local unsigned window_frame_block_bits = 12;
 inline std::atomic<uint64_t>* window_rows_prepared = nullptr;
 // Whether contexts can evaluate ranges of such a window without partitions at the same time, if none
 // of the columns that pass through it is nested.
-bool RunsOnRanges(const Schema& input, const WindowPlan& window);
+// With `totals` it takes for granted that a sort before the window adds up all rows, if there are keys to sort by.
+bool RunsOnRanges(const Schema& input, const WindowPlan& window, bool totals);
 // Whether a function gives the same results to the last bit for any order of the rows, if its frame
 // is the whole partition.
 bool IgnoresOrder(const Schema& input, const WindowFunction& function);
+// Whether the sort before a window without partitions can find what the function gives for all rows.
+bool IsTotalOfSort(const Schema& input, WindowFunction function);
 Invocation MakeWindowPipeline(std::shared_ptr<Input>, std::shared_ptr<const BoundPlan>,
                               std::shared_ptr<OutputState>, size_t contexts = 1);
 }  // namespace quixote::detail

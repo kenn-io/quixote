@@ -3,7 +3,9 @@
 #include "parquet/write.h"
 #include "quixote/parquet.h"
 #include "sql/catalog.h"
+#include "active_statement.h"
 #include "batch.h"
+#include "cancel_token.h"
 #include "file.h"
 #include "path_text.h"
 #include "column.h"
@@ -20,6 +22,7 @@
 #include "simd_filter.h"
 #include "topk_cutoff.h"
 #include <bit>
+#include <cmath>
 #include <filesystem>
 #include "pipeline.h"
 #include "query.h"
@@ -30,6 +33,7 @@
 #include <cerrno>
 #include <cstring>
 #include <chrono>
+#include <deque>
 #if defined(__APPLE__)
 #include <numeric>
 #endif
@@ -317,6 +321,189 @@ class BytesInMemory final : public File {
   const std::string name_;
 };
 
+}  // namespace
+
+void ReadTogether(size_t count, size_t at_once, const CancelToken& cancel,
+                  const std::function<void(size_t, const std::function<void()>&)>& run_waiting,
+                  const std::function<void(size_t, const CancelToken&)>& read) {
+  if (count == 1) return read(0, cancel);
+  // It only learns of a cancel from `tell`. So a token that the application keeps after its read agrees with its callback.
+  CancelSource stop;
+  const auto tell = [&] {
+    CancelledTokens to_tell;
+    stop.Cancel(to_tell);
+    to_tell.Tell();
+  };
+  const auto follow = cancel.OnCancel(tell);
+  std::mutex mutex;
+  std::exception_ptr error;
+  std::atomic<size_t> next{0};
+  const std::function<void()> work = [&] {
+    try {
+      for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < count;) read(i, stop.token());
+    } catch (...) {
+      {
+        std::lock_guard lock(mutex);
+        if (error) return;
+        error = std::current_exception();
+      }
+      next = count;
+      tell();
+    }
+  };
+  if (run_waiting) run_waiting(std::min(count, at_once) - 1, work);
+  else work();
+  if (error) std::rethrow_exception(error);
+}
+
+ReadAhead& HostReadAhead() {
+  static ReadAhead limits;
+  return limits;
+}
+
+std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t always, int64_t gap, int64_t most) {
+  std::ranges::sort(wanted, {}, &FileRange::begin);
+  std::vector<FileRange> requests;
+  int64_t useful = 0;  // Of the last one.
+  for (auto range : wanted) {
+    if (!requests.empty()) {
+      auto& last = requests.back();
+      range.begin = std::max(range.begin, last.end);
+      if (range.begin >= range.end) continue;  // Another one has it.
+      const auto between = range.begin - last.end, waste = last.size() - useful + between;
+      if (between <= std::max(gap, always) && waste <= std::max(always, useful + range.size()) && range.end - last.begin <= most) {
+        useful += range.size();
+        last.end = range.end;
+        continue;
+      }
+    }
+    for (; range.size() > most; range.begin += most) requests.push_back({range.begin, range.begin + most});
+    if (range.size() > 0) requests.push_back(range);
+    if (!requests.empty()) useful = requests.back().size();
+  }
+  return requests;
+}
+
+HostFile::HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel)
+    : file_(std::move(file)), name_(std::make_shared<const std::string>(file_->name())), cancel_(std::move(cancel)) {
+  const auto size = file_->size();
+  if (size > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
+  size_ = static_cast<int64_t>(size);
+}
+
+void HostFile::Request(int64_t offset, std::span<std::byte> to, const CancelToken& cancel, ProfileSlot* profile) const {
+  if (cancel.cancelled()) ThrowCancelled();
+  const auto read = [&] {
+    ProfileScope io(profile, "ParquetScan.IO", ProfilePhase::Read);
+    const ApplicationCall call;
+    io.bytes = file_->ReadAt(static_cast<uint64_t>(offset), to, cancel);
+    return io.bytes;
+  }();
+  if (cancel.cancelled()) ThrowCancelled();
+  if (read != to.size())
+    throw EngineError(ErrorCode::IO, (name_->empty() ? "a file" : "file '" + *name_ + "'") + " of the application gave " + std::to_string(read) +
+                                         " bytes instead of " + std::to_string(to.size()) + " at offset " + std::to_string(offset));
+}
+
+void HostFile::Fetch(const std::vector<FileRange>& requests, std::span<const FileRange> needed, const std::shared_ptr<QueryBudget>& budget,
+                     size_t at_once, const std::function<void(size_t, const std::function<void()>&)>& run_waiting) {
+  if (requests.empty()) return;
+  std::vector<MutableBuffer> buffers;
+  buffers.reserve(requests.size());
+  for (const auto& request : requests) {
+    if (request.begin < 0 || request.end > size_) throw EngineError(ErrorCode::IO, "Parquet read beyond the end of the file");
+    buffers.push_back(MutableBuffer::Allocate(budget, request.size()));
+  }
+  auto* const profile = ProfileScope::Current();
+  failed_ = true;
+  ReadTogether(requests.size(), at_once, cancel_, run_waiting, [&](size_t i, const CancelToken& cancel) {
+    Request(requests[i].begin, {buffers[i].data(), buffers[i].size()}, cancel, profile);
+  });
+  failed_ = false;
+  for (size_t i = 0; i < requests.size(); ++i) {
+    uint64_t left = 0;
+    for (const auto& part : needed) left += std::max<int64_t>(std::min(part.end, requests[i].end) - std::max(part.begin, requests[i].begin), 0);
+    windows_->Add(requests[i].begin, std::move(buffers[i]), left);
+  }
+}
+
+void Windows::Add(int64_t begin, MutableBuffer bytes, uint64_t left) {
+  std::lock_guard lock(mutex_);
+  windows_.push_back({begin, std::move(bytes), left});
+}
+void Windows::Clear() noexcept {
+  std::lock_guard lock(mutex_);
+  windows_.clear();
+}
+bool Windows::empty() const {
+  std::lock_guard lock(mutex_);
+  return windows_.empty();
+}
+bool Windows::Has(const FileRange& range) const {
+  std::lock_guard lock(mutex_);
+  return std::ranges::any_of(windows_, [&](const Window& window) {
+    return window.begin <= range.begin && range.end <= window.begin + std::ssize(window.bytes);
+  });
+}
+size_t Windows::bytes() const {
+  std::lock_guard lock(mutex_);
+  size_t bytes = 0;
+  for (const auto& window : windows_) bytes += window.bytes.size();
+  return bytes;
+}
+size_t Windows::Take(int64_t offset, std::span<std::byte> to) {
+  std::lock_guard lock(mutex_);
+  size_t done = 0;
+  for (size_t i = 0; i < windows_.size() && done < to.size();) {
+    auto& window = windows_[i];
+    const auto at = offset + static_cast<int64_t>(done) - window.begin;
+    if (at < 0 || at >= std::ssize(window.bytes)) {
+      ++i;
+      continue;
+    }
+    const auto count = std::min<size_t>(to.size() - done, window.bytes.size() - at);
+    std::memcpy(to.data() + done, window.bytes.data() + at, count);
+    done += count;
+    window.left -= std::min<uint64_t>(window.left, count);
+    if (!window.left) windows_.erase(windows_.begin() + i);
+    i = 0;  // The next window can be anywhere.
+  }
+  return done;
+}
+
+void HostFile::Read(int64_t offset, std::span<std::byte> to) const {
+  if (offset < 0 || offset > size_ || to.size() > uint64_t(size_ - offset))
+    throw EngineError(ErrorCode::IO, "Parquet read beyond the end of the file");
+  const auto known = ReadAvailable(offset, to);
+  if (known == to.size()) return;
+  failed_ = true;
+  Request(offset + known, to.subspan(known), cancel_, ProfileScope::Current());
+  failed_ = false;
+}
+
+namespace {
+bool IsHostFile(const File* file) { return dynamic_cast<const HostFile*>(file); }
+
+// What MemoryFile() returns. A scan takes the bytes from it and never calls ReadAt.
+class BytesFile final : public RandomAccessFile {
+ public:
+  BytesFile(std::span<const std::byte> bytes, std::shared_ptr<const void> owner, std::string name)
+      : bytes(bytes), owner(std::move(owner)), name_(std::move(name)) {}
+  uint64_t size() const override { return bytes.size(); }
+  std::string name() const override { return name_; }
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken&) override {
+    const auto from = bytes.subspan(std::min<uint64_t>(offset, bytes.size()));
+    const auto count = std::min(from.size(), to.size());
+    if (count) std::memcpy(to.data(), from.data(), count);
+    return count;
+  }
+  const std::span<const std::byte> bytes;
+  const std::shared_ptr<const void> owner;
+
+ private:
+  const std::string name_;
+};
+
 class Plan;
 
 uint64_t ReductionWorkingBytes(const Plan& plan,
@@ -348,7 +535,19 @@ struct Context {
       : decoder(budget), columns(resource), chunks(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
+  std::optional<HostFile> host;
+  std::unique_ptr<Windows> windows;  // Null if the application reads no file.
   const File* file = nullptr;
+  // `planned` is the file of the plan, or null for a local one that this context opens.
+  void SetFile(const File* planned, const CancelToken& cancel) {
+    host.reset();
+    if (const auto* of_host = dynamic_cast<const HostFile*>(planned)) planned = &host.emplace(*of_host, cancel, windows.get());
+    file = planned;
+  }
+  // The error of an index, which a scan can do without, unless it is one of the application.
+  bool CanIgnore(const EngineError& error) const {
+    return error.code() == ErrorCode::ResourceLimit && !(host && host->failed());
+  }
   const VectoredFile* vectored = nullptr;
   const FileLayout* layout = nullptr;
   GroupStats stats;
@@ -375,13 +574,17 @@ struct Context {
   size_t hidden_at = 0;  // The next range of hidden rows.
   int64_t hidden_until = 0;  // Where a long range ends that is being skipped.
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
+  double filter_text = 0, search_text = 0;  // The length of the texts in a row of `filters`, and of the late search.
   std::span<uint32_t> matches;
   size_t slice = 0, saved_offset = 0;
   size_t pos_index = 0, pos_end = 0;
   std::optional<PageSelection> selection;
+  // The row group of which `selection` has all pages. The next part of the same one needs no other look at its index.
+  std::optional<size_t> located;
   size_t interval = 0;
   uint64_t profile_start = 0;
   bool observe_keys = false, checked_payload_index = false, dense_positions = false;
+  bool skips_index = false;  // Of this row group. See SkipsIndex().
   bool EarlyPayloadMatch(uint64_t skip) const { return row == payload_row && skip <= filter_rows / 8; }
   // `encoded_filter` says that `mask` holds the rows to test, and that text may still be encoded.
   // `unread` says that the slice of a scan without filters has hidden rows. Hydrate reads the others.
@@ -422,6 +625,10 @@ struct Context {
   ReadAheadPolicy blocking_io;
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
+  // See State::MayRead().
+  bool counted = false;
+  uint64_t starting = 0;
+  std::optional<uint32_t> rests;
 #if defined(__APPLE__)
   bool initial_prepare = true, range_read = false, has_body = false;
   MutableBuffer group_buffer;
@@ -440,23 +647,51 @@ class State final : public ScanState {
   std::optional<std::span<const Column>> ReadNarrowDecimalOutput(std::size_t, uint32_t) override;
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
+  void SetOwner(const ScanOwner& owner) override { owner_ = &owner; }
+  bool HasToRest(const QueryState&, std::size_t index) const override {
+    return index < contexts_.size() && contexts_[index].rests && contexts_[index].rests == room_.load(std::memory_order_seq_cst);
+  }
+  void RequestCancel() noexcept override;
+  bool IsReading(std::size_t index) const override {
+    return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
+  }
 #if defined(__APPLE__)
   void EnableAdaptiveIO() override {
     // The reduction planner qualified a complete contiguous Apple range.
-    adaptive_io_ = true;
+    adaptive_io_ = !host_reads_;
   }
 #endif
  private:
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   std::span<const uint64_t> PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const;
-  void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
+  void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uint64_t part_bytes);
   struct Range { size_t group; uint64_t begin, end; bool split; };
   std::optional<Range> RangeAt(size_t ticket) const;
-  bool ClaimRange(Context&);
+  // What a reader can take next: the ticket, the one behind it, and the rows. No rows if none are left that the query needs.
+  struct Part { size_t ticket, next; std::optional<Range> range; };
+  Part NextPart(bool larger) const;
+  // Takes exactly this part. False if another reader has done so.
+  bool Claim(Context&, const Part&);
+  std::optional<Part> MayRead(Context&, bool larger);
+  // Whether a reader that needs `bytes` can start beside those that need `starting` in all. What the others take goes up
+  // and down as they get to the next page. So as much as this one needs has to stay free, and some for the next stages.
+  bool HasRoom(uint64_t starting, uint64_t bytes) const;
+  uint64_t Needs(const Range&) const;
+  void EndRead(Context&);
+  void NoteRoom(QueryState&);
   void CheckUnopened(const Context&);
   void CheckEmpty();
+  void CheckEmptyBefore(size_t group);
+  void UsePages(Context&);
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
+  void ReadHostPages(Context&);
+  void FetchIndexes(QueryState&, Context&, const RowGroup&, std::span<const size_t> columns, size_t bounds);
+  int64_t WindowBytes(const Context&) const;
+  bool SkipsIndex(const Context&) const;
+  void FetchRanges(QueryState&, Context&, std::vector<FileRange> wanted, std::span<const FileRange> urgent,
+                   std::span<const FileRange> needed, int64_t room);
+  template <class Body> void StartStorageRead(QueryState&, std::size_t, Context&, Body body);
   bool HasSummary(const RowGroup&, GroupStats&) const;
   bool Summarize(Context&) const;
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
@@ -526,8 +761,42 @@ class State final : public ScanState {
     return std::ranges::any_of(entry_filters_, [&](const auto& f) { return f.column == slot; });
   }
   size_t ApplyKnownAnswers(Context&, uint32_t count);
+  // A column that only filters read, each of them no other column. In a row group whose statistics prove all
+  // of these filters, the scan does not read it, but delivers a value that passes them for every row. To all
+  // that follows, such a row group is like any other.
+  struct SettledColumn {
+    size_t slot;
+    std::vector<std::shared_ptr<const BoundExpr>> negations;  // No row may meet one of these.
+    std::once_flag made;
+    uint8_t width = 0;
+    Buffer values{};
+  };
+  void BindSettledColumns(std::span<const ScanKeyFilter> keys);
+  // Null if the column has to be read.
+  const Buffer* SettledValues(const FileLayout&, const RowGroup&, size_t slot, GroupStats&);
+  std::deque<SettledColumn> settled_;
+  // For each slot that only COUNT reads, what it gets in a row group without a NULL there. The scan does not read the
+  // column then, so damage to it stays unnoticed.
+  std::vector<std::unique_ptr<const ConstantColumn>> counted_;
+  const ConstantColumn* Constant(const RowGroup& group, size_t slot, const ColumnRange& column) const {
+    if (const auto* constant = group.Constant(selected_[slot])) return constant;
+    return !counted_.empty() && column.null_count == 0 ? counted_[slot].get() : nullptr;
+  }
+  uint32_t settled_rows_ = 0;  // The largest batch.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
+  // For each context, whether the application reads for it now. The thread of that call then owns the context, and
+  // others only look here. Null if the application reads no file.
+  std::unique_ptr<std::atomic<bool>[]> host_reads_;
+  const ScanOwner* owner_ = nullptr;
+  std::atomic<bool> stopped_{false};
+  CancelSource cancel_;  // Of all reads of this execution.
+  // One for each thread, but no more than there are parts to read. Any other one has nothing to do.
   std::pmr::vector<Context> contexts_;
+  const size_t threads_;  // The memory is shared among all of them, also if they do not read.
+  // With little memory not all contexts read at once, see MayRead(). The number of contexts that read, and what those of
+  // them still take that have not returned rows yet. How many rest, and how often there was room for one of these.
+  std::atomic<uint32_t> readers_{0}, resting_{0}, room_{0};
+  std::atomic<uint64_t> starting_{0};
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
   const HiddenRows* hidden_ = nullptr;  // Null as well if the rows were chosen by an earlier scan.
@@ -541,6 +810,8 @@ class State final : public ScanState {
   std::vector<std::shared_ptr<const BoundExpr>> negations_;
   bool BindNegations();
   bool preserve_storage_;
+  const uint64_t end_row_;  // no range from here on is read
+  bool parts_ahead_ = false;  // the boundaries are there only to keep more contexts busy
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
@@ -605,6 +876,21 @@ class FileQueue {
   std::array<std::unique_ptr<LocalFile>, 8> open_;  // An SSD was as fast with 8 as with 100.
 };
 
+// The footers of the files that the application reads, several at once. Those of the others stay empty.
+std::vector<Footer> ReadHostFooters(const std::vector<ScanFile>& inputs, const Share& share) {
+  constexpr size_t kAtOnce = 16;
+  std::vector<Footer> footers(inputs.size());
+  std::vector<size_t> hosts;
+  for (size_t f = 0; f < inputs.size(); ++f) if (IsHostFile(inputs[f].file.get())) hosts.push_back(f);
+  if (hosts.empty()) return footers;
+  const auto host = [&](size_t i) -> const HostFile& { return static_cast<const HostFile&>(*inputs[hosts[i]].file); };
+  // Readers that share a block of memory would need a lock, and each of them has few footers.
+  ReadTogether(hosts.size(), kAtOnce, host(0).cancel(), share.run_waiting, [&](size_t i, const CancelToken& cancel) {
+    footers[hosts[i]] = FooterReader(1).Read(HostFile(host(i), cancel));
+  });
+  return footers;
+}
+
 struct BoundMetadata {
   BoundMetadata(const File& file, const std::shared_ptr<MemoryLedger>& ledger,
                 const std::optional<std::vector<std::string>>& columns, const Share& share)
@@ -615,20 +901,19 @@ struct BoundMetadata {
     // Reading can wait for a disk, so it stays on this thread. The others only decode.
     FileQueue queue(inputs);
     FooterReader reader(inputs.size());
-    std::vector<Footer> footers;
+    std::vector<Footer> footers = ReadHostFooters(inputs, share);
     std::vector<std::pair<std::string, std::optional<LocalFile::Version>>> files;
-    footers.reserve(inputs.size());
     files.reserve(inputs.size());
     for (size_t f = 0; f < inputs.size(); ++f) {
       if (const auto& file = inputs[f].file) {
-        footers.push_back(reader.Read(*file));
+        if (!IsHostFile(file.get())) footers[f] = reader.Read(*file);
         files.emplace_back(file->path(), std::nullopt);
         continue;
       }
       // The footers of a data set are mostly of one size.
-      const size_t last = f ? footers.back().length : 60 << 10;
+      const size_t last = f ? footers[f - 1].length : 60 << 10;
       const auto input = queue.Next(last + last / 8);
-      footers.push_back(reader.Read(*input));
+      footers[f] = reader.Read(*input);
       files.emplace_back(input->path(), input->version());
     }
     std::vector<TableFile> table_files;
@@ -641,6 +926,7 @@ struct BoundMetadata {
       auto& part = decoded[f];
       if (parts.empty() && !table) {
         data.schema = part.schema;
+        data.unread = part.unread;
       } else {
         for (size_t c = 0; c < data.schema.fields.size(); ++c) {
           auto& field = data.schema.fields[c];
@@ -679,6 +965,10 @@ struct CoveringRange {
   std::atomic<size_t> remaining;
   ScanPlan::PublishRange publish;
 };
+
+// Without an offset index every reader of a row group walks over the headers of the
+// pages before its own. Bound these reads even for a single very large row group.
+constexpr size_t kUnindexedReaders = 8;
 
 class Plan final : public ScanPlan {
  public:
@@ -745,7 +1035,9 @@ class Plan final : public ScanPlan {
     return observed;
   }
   const Schema& schema() const override { return metadata.schema; }
+  std::shared_ptr<const UnreadColumns> unread() const override { return metadata.unread; }
   const char* ProfileName() const override { return "ParquetScan"; }
+  bool ReadsHostFiles() const override { return reads_host_files; }
   // Adds the most that a reader holds for one column of a row group, other than
   // the text it decodes. False if the file does not tell.
   bool AddReader(WorkingBound& bytes, WorkingBound& pages, uint64_t& brotli, const RowGroup& group, size_t c) const {
@@ -779,13 +1071,130 @@ class Plan final : public ScanPlan {
   static size_t ReaderScratchBytes() {
     return ZSTD_estimateDCtxSize() + 32768 * (sizeof(int16_t) + 3 * sizeof(uint32_t));
   }
+  // About what some columns of a row group take once they are decoded. None of them may be nested.
+  uint64_t DecodedBytes(const RowGroup& group, std::span<const size_t> columns) const {
+    WorkingBound bytes(UINT64_MAX);
+    for (auto c : columns) {
+      if (group.Constant(c)) continue;  // All rows share its value.
+      const auto& type = metadata.schema.fields[c].type;
+      if (type.has_byte_offsets()) bytes.Add(static_cast<uint64_t>(std::max<int64_t>(group.Column(c).uncompressed_bytes, 0)));
+      bytes.Add(group.rows, type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
+    }
+    return bytes.bytes();
+  }
+  // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
+  // the values of a batch, and the dictionary. A page that a batch empties is gone before the next column needs one.
+  uint64_t ReaderBytes(const RowGroup& group, std::span<const size_t> columns, uint64_t rows) const {
+    double bytes = 0, largest = 0;
+    const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1)), batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
+    const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
+    const auto add = [&](const ColumnRange& column, double width, bool text) {
+      const auto stored = positive(column.length), size = std::max(stored, positive(column.uncompressed_bytes));
+      const auto pages = std::max(positive(column.data_pages), 1.0);
+      const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
+      const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
+      if (all / pages > batch) bytes += page;
+      else largest = std::max(largest, page);
+      // A list has several values in a row. Two batches exist while the stage after this one works on the first.
+      bytes += dictionary + 2 * batch * std::max(positive(column.values) / all, 1.0) * width;
+      if (text) bytes += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
+    };
+    for (const auto c : columns) {
+      if (group.Constant(c)) continue;
+      const auto& type = metadata.schema.fields[c].type;
+      if (type.is_nested()) {
+        for (const auto& leaf : group.Nested(c)) add(leaf, 2 * sizeof(int64_t), false);
+      } else {
+        add(group.Column(c), type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8, type.has_byte_offsets());
+      }
+    }
+    return static_cast<uint64_t>(std::min(bytes + largest, 1e15));  // A damaged footer can say anything.
+  }
+  // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
+  // boundary between them, and each part decodes the dictionaries again.
+  struct Paging {
+    uint64_t pages;         // Of a column, on average weighted by size. One that does not tell counts as one page.
+    uint64_t stored;        // The bytes of all pages, without compression.
+    uint64_t dictionaries;  // The bytes of the dictionaries among them.
+    uint64_t values;        // The bytes of the values once they are decoded.
+    bool indexed;           // Whether each reader finds its pages without a walk over the ones before.
+  };
+  Paging PagingOf(const RowGroup& group, std::span<const size_t> columns) const {
+    const auto end = Layout(group).footer_start;
+    WorkingBound stored(UINT64_MAX), at_boundary(UINT64_MAX), values(UINT64_MAX), dictionaries(UINT64_MAX);
+    bool indexed = group.indexed;
+    for (auto c : columns) {
+      if (group.Constant(c)) continue;
+      const auto column = group.Column(c);
+      const auto size = static_cast<uint64_t>(std::max<int64_t>(column.uncompressed_bytes, 0));
+      stored.Add(size);
+      const auto offsets = group.indexed ? group.Indexes(c).offsets : IndexBlock{};
+      const bool located = offsets.valid(end);
+      // Without a count in the footer, the index tells about how many there are. An entry takes up to 18 bytes,
+      // and some more if a writer adds the size of the strings.
+      const auto pages = column.data_pages ? column.data_pages : located ? offsets.length / 18 : 0;
+      at_boundary.Add(size / std::max<int64_t>(pages, 1));
+      indexed = indexed && located;
+      const auto& type = metadata.schema.fields[c].type;
+      const bool text = type.has_byte_offsets(), known = !text || column.logical_string_bytes >= 0;
+      values.Add(group.rows, text ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
+      if (text) values.Add(known ? static_cast<uint64_t>(column.logical_string_bytes) : size);
+      // The footer has the size of the compressed one. If it says nothing about the texts, all may be dictionary.
+      if (column.dictionary_bytes)
+        dictionaries.Add(static_cast<uint64_t>(static_cast<double>(size) * column.dictionary_bytes / std::max<int64_t>(column.length, 1)));
+      else if (!known) dictionaries.Add(size);
+    }
+    return {stored.bytes() / std::max<uint64_t>(at_boundary.bytes(), 1), stored.bytes(), dictionaries.bytes(), values.bytes(), indexed};
+  }
+  // How many parts to read a row group in if one context may read `part_bytes` ahead. As few as possible, since
+  // parts repeat work. All pages at boundaries together may take a third of what the row group takes, if pages are of
+  // average size. So one with a page or two for each column stays whole, and so does one that does not tell how many
+  // it has. Half would cost a text column with two pages 1.6 times the CPU time for nothing, and a quarter gains less
+  // with pages of 1 MiB. A byte of a dictionary takes several times as long as one of the values. So each further part
+  // needs eight times as many of these. With 16 times as many, two parts took up to 1.4 times the CPU time and gained
+  // nothing, and with 23 they took half to two thirds of the time.
+  // With two contexts, one reads and the caller keeps the other core busy. Parts were 3 % to 7 % slower then.
+  uint64_t PartsAhead(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes, size_t contexts) const {
+    if (group.rows <= range_rows || contexts <= 2) return 1;
+    const auto by_bytes = 1 + (DecodedBytes(group, columns) - 1) / part_bytes;
+    if (by_bytes == 1) return 1;
+    const auto paging = PagingOf(group, columns);
+    const auto values = paging.values / std::max<uint64_t>(paging.dictionaries, 1);
+    if (values < 20) return 1;
+    const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + paging.pages / 3, 1 + values / 8});
+    return paging.indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
+  }
+  // How many parts contexts may share a row group in. A part has 65,536 rows, or fewer if it still has `part_bytes`,
+  // because few rows can be much work, as with long strings. There are never more of these than the columns have
+  // pages, or each of them would decompress everything. Each part decodes the dictionaries again. So they do not
+  // count for its bytes, and it has at least as many as they. With twice as many, one row group with dictionaries of
+  // 3 MiB kept two parts, and the query waited for these.
+  uint64_t PartsShared(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes) const {
+    const auto by_rows = 1 + (uint64_t(group.rows) - 1) / range_rows;
+    const auto parts = group.indexed ? by_rows : std::min<uint64_t>(by_rows, kUnindexedReaders);
+    if (part_bytes == UINT64_MAX) return parts;
+    const auto paging = PagingOf(group, columns);
+    const auto by_bytes = (paging.stored - std::min(paging.stored, paging.dictionaries)) / std::max(part_bytes, paging.dictionaries);
+    const auto most = std::min<uint64_t>(paging.pages, group.rows);
+    return std::max(parts, std::min({by_bytes, most, paging.indexed ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
+  }
+  // The bytes for PartsShared. Each reader holds whole pages, so with less memory only the rows count. A fetch reads
+  // few rows of each page, whatever the size. An application that reads its files itself gets no further requests.
+  uint64_t SharedPartBytes(uint64_t limit, size_t contexts) const {
+    const bool by_bytes = !positions && !reads_host_files && limit / contexts >= ReadAheadSettings().query_bytes;
+    return by_bytes ? ReadAheadSettings().part_bytes.load() : UINT64_MAX;
+  }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
     if (positions || hidden || projection.filtering || !projection.byte_lengths.empty() || coverage || reuse || std::ranges::any_of(projection.outputs,
         [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
     uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX, brotli = 0;
-    const bool may_split = metadata.groups.size() <= contexts / 2 &&
-        std::ranges::any_of(metadata.groups, [&](const auto& g) { return g.rows > range_rows; });
+    // The same choice as in State::PlanRanges.
+    const bool few = metadata.groups.size() <= contexts / 2;
+    const bool may_split = std::ranges::any_of(metadata.groups, [&](const auto& g) {
+      return g.rows && (few ? PartsShared(g, projection.outputs, SharedPartBytes(cap, contexts))
+                            : PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts)) > 1;
+    });
     WorkingBound variable(cap);
     for (const auto& group : metadata.groups) {
       if (!group.rows) continue;
@@ -822,10 +1231,11 @@ class Plan final : public ScanPlan {
     if (may_split) {
       // Adjacent ranges can lease separate copies of a shared boundary page.
       total.Add(contexts, largest_pages);
-      total.Add(contexts, sizeof(RangeBoundary));
+      total.Add(contexts + rows / range_rows, sizeof(RangeBoundary));
     } else {
       total.Add(std::min<uint64_t>(metadata.groups.size(), retained_rows / smallest_group + 2), largest_pages);
     }
+    if (reads_host_files) total.Add(contexts, HostReadAhead().window);
     if (total.bytes() == cap || variable.bytes() == cap) return {};
     return SinkProducerBound{total.bytes(), rows, variable.bytes()};
   }
@@ -996,9 +1406,10 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
     return total;
   }
-  uint64_t VisibleRows(const RowGroup& group) const {
-    const auto rows = static_cast<uint64_t>(group.rows);
-    return hidden ? rows - hidden->Count(group.ordinal, group.ordinal + rows) : rows;
+  uint64_t VisibleRows(const RowGroup& group) const { return VisibleRows(group, 0, group.rows); }
+  uint64_t VisibleRows(const RowGroup& group, int64_t begin, int64_t end) const {
+    const auto rows = static_cast<uint64_t>(end - begin);
+    return hidden ? rows - hidden->Count(group.ordinal + begin, group.ordinal + end) : rows;
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
   bool HidesRows() const override { return hidden != nullptr; }
@@ -1137,6 +1548,8 @@ class Plan final : public ScanPlan {
   std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
   uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
+  bool reads_host_files = std::ranges::any_of(bound->parts, [](const auto& part) { return IsHostFile(part->file.get()); }) ||
+                          IsHostFile(file.get());
   // Its row counts and statistics include hidden rows. They can rule rows out, but they can answer a
   // question only for a row group without hidden rows, where VisibleRows(group) == group.rows.
   const FileMetadata& metadata;
@@ -1152,8 +1565,8 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys)
     : plan_(plan),
       predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
-      selected_(&resource_), output_columns_(&resource_), string_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_),
-      preserve_storage_(projection.preserve_storage) {
+      selected_(&resource_), output_columns_(&resource_), string_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_), threads_(contexts),
+      preserve_storage_(projection.preserve_storage), end_row_(projection.end_row) {
   // The grouped build finishes before the probe opens. Reuse compact rows only
   // when both scans apply exactly the same key test to the same file version.
   if (plan.reuse) {
@@ -1231,6 +1644,15 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       if (std::ranges::find(projection.byte_lengths, projection.outputs[i]) != projection.byte_lengths.end())
         lengths_[output_columns_[i]] = true;
   }
+  if (!projection.counted.empty() && !plan.positions && !plan.coverage && !plan.reuse) {
+    counted_.resize(selected_.size());
+    // A column that a filter reads as well is read anyway.
+    for (size_t slot = projection.filtering ? projection.filters.size() : 0; slot < selected_.size(); ++slot) {
+      const auto& type = plan.schema().fields[selected_[slot]].type;
+      if (!type.is_nested() && std::ranges::find(projection.counted, selected_[slot]) != projection.counted.end())
+        counted_[slot] = std::make_unique<const ConstantColumn>(ConstantColumn::Zero(type));
+    }
+  }
   if (!projection.coded_text.empty()) {
     coded_.resize(selected_.size());
     for (size_t i = 0; i < projection.outputs.size(); ++i)
@@ -1281,6 +1703,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
         std::ranges::any_of(string_filters_, [](const auto& p) { return p.search && !p.negate; });
   }
   if (!plan.positions && !replay_ && !nested_selected_) BindDictionaryTests();
+  if (!plan.positions && !plan.coverage && !plan.reuse && !cutoff_ && !nested_selected_) BindSettledColumns(keys);
   // A comparison between required columns has no literal bound or null
   // page to test. Preserve the normal coalesced reads for that scan.
   auto uses_bounds = [&](auto&& self, const BoundExpr& expr) -> bool {
@@ -1315,16 +1738,19 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     next_ticket_ = plan.metadata.groups.size();
   else if (contexts > 1 && !selected_.empty() && !nested_selected_ &&
            !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= (8U << 20))
-    PlanRanges(contexts, keys);
+    PlanRanges(contexts, keys, projection.part_bytes);
   if (auto* op = ProfileScope::Current()) {
     ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());
     ProfileSlot::Add(op->op.row_groups_pruned, next_ticket_.load());
   }
+  if (plan.ReadsHostFiles()) host_reads_ = std::make_unique<std::atomic<bool>[]>(contexts);
+  contexts = std::clamp<size_t>(plan.metadata.groups.size() + boundaries_.size(), 1, contexts);
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
   for (std::size_t i = 0; i < contexts; ++i) {
     auto& context = contexts_.emplace_back(budget_, &resource_);
-    context.file = plan.file.get();
+    if (host_reads_) context.windows = std::make_unique<Windows>(budget_->state());
+    context.SetFile(plan.file.get(), cancel_.token());
     context.vectored = vectored;
     context.layout = &plan.metadata;
   }
@@ -1392,6 +1818,69 @@ void State::BindDictionaryTests() {
   }
 }
 
+void State::BindSettledColumns(std::span<const ScanKeyFilter> keys) {
+  std::vector<size_t> filtered;
+  for (const auto& predicate : predicates_) VisitColumnRefs(*predicate, [&](size_t slot) { filtered.push_back(slot); });
+  std::ranges::sort(filtered);
+  filtered.erase(std::unique(filtered.begin(), filtered.end()), filtered.end());
+  for (const auto slot : filtered) {
+    if (slot >= EarlyColumns()) break;
+    const auto type = plan_.schema().fields[selected_[slot]].type;
+    // The reader widens smaller integers in a step of its own. A bound of a floating-point column can be NaN.
+    const bool plain = type.integer_bits() >= 32 || type == Type::Date32 || type == Type::Date64() ||
+        type.id() == TypeId::Timestamp || type.is_time() || type.id() == TypeId::Decimal128;
+    if (!plain || std::ranges::find(output_columns_, slot) != output_columns_.end() ||
+        std::ranges::any_of(keys, [&](const auto& key) { return key.column == slot; })) continue;
+    std::vector<std::shared_ptr<const BoundExpr>> negations;
+    const bool usable = std::ranges::all_of(predicates_, [&](const auto& predicate) {
+      bool reads = false, others = false;
+      VisitColumnRefs(*predicate, [&](size_t c) { (c == slot ? reads : others) = true; });
+      if (!reads) return true;
+      // Two row groups can prove a filter over two columns by one of them each. Their values need not fit together.
+      if (others) return false;
+      return (negations.emplace_back(Negation(predicate))) != nullptr;
+    });
+    if (!usable || negations.empty()) continue;
+    auto& column = settled_.emplace_back();
+    column.slot = slot;
+    column.negations = std::move(negations);
+  }
+  if (settled_.empty()) return;
+  for (const auto& group : plan_.metadata.groups)
+    settled_rows_ = std::max(settled_rows_, static_cast<uint32_t>(std::clamp<int64_t>(group.rows, 0, 32768)));
+}
+
+const Buffer* State::SettledValues(const FileLayout& layout, const RowGroup& group, size_t slot, GroupStats& stats) {
+  const auto found = std::ranges::find(settled_, slot, &SettledColumn::slot);
+  if (found == settled_.end()) return nullptr;
+  auto& column = *found;
+  for (const auto& negation : column.negations)
+    if (!NoneMatches(layout, group, selected_, *negation, &stats)) return nullptr;
+  const auto encoding = layout.encodings[selected_[slot]];
+  const uint8_t width = encoding.bytes <= 4 ? 4 : encoding.bytes <= 8 ? 8 : 16;
+  // A value that passes the filters here passes them in every row group.
+  std::call_once(column.made, [&] {
+    try {
+      auto values = MutableBuffer::Allocate(budget_, settled_rows_ * size_t{width});
+      const auto value = ValueWithinBounds(stats.Column(selected_[slot]), encoding);
+      const auto fill = [&]<class Word>(Word word) {
+        auto* out = values.data();
+        for (uint32_t i = 0; i < settled_rows_; ++i) std::memcpy(out + i * sizeof(Word), &word, sizeof(Word));
+      };
+      if (width == 4) fill(static_cast<int32_t>(value));
+      else if (width == 8) fill(static_cast<int64_t>(value));
+      else fill(value);
+      column.values = std::move(values).Freeze();
+      column.width = width;
+    } catch (const EngineError& error) {
+      // Then the column is read everywhere. Another attempt in each row group would only take time.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+  });
+  // Another file can store the column in another width.
+  return column.width == width ? &column.values : nullptr;
+}
+
 bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<const size_t> selected,
                  std::span<const ScanKeyFilter> keys) {
   for (const auto& binding : keys) {
@@ -1411,11 +1900,25 @@ std::span<const uint64_t> State::PositionsIn(const RowGroup& group, int64_t begi
   return {first, std::ranges::lower_bound(first, all.end(), group.ordinal + end)};
 }
 
-void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
+void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uint64_t part_bytes) {
   // A fetch reads few rows, and more readers than this only get in each other's way.
   if (plan_.positions) contexts = std::min<size_t>(contexts, 32);
   const auto& groups = plan_.metadata.groups;
-  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty() && !plan_.positions) return;
+  auto split = [&](size_t g, uint64_t count) {
+    const uint64_t rows = groups[GroupAt(g)].rows, step = rows / count, extra = rows % count;
+    for (uint64_t i = 1; i < count; ++i)
+      boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
+  };
+  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty() && !plan_.positions) {
+    if (!part_bytes) return;
+    parts_ahead_ = true;
+    // All contexts have a row group to read, but few of these fit in memory at once.
+    for (size_t g = 0; g < groups.size(); ++g) {
+      const auto& group = groups[GroupAt(g)];
+      if (group.ordinal < end_row_) split(g, plan_.PartsAhead(group, selected_, part_bytes, contexts));
+    }
+    return;
+  }
   GroupStats stats;
   auto survives = [&](const RowGroup& group) {
     const auto& layout = plan_.Layout(group);
@@ -1430,18 +1933,13 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
   for (const auto& group : groups)
     if (survives(group) && ++survivors > contexts / 2) return;
   if (!survivors) return;
+  const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   for (size_t g = 0; g < groups.size(); ++g) {
     const auto& group = groups[GroupAt(g)];
-    if (group.rows <= plan_.range_rows || !survives(group)) continue;
-    // Without an offset index every reader must walk earlier headers. Bound
-    // repeated header reads even for a single very large row group.
-    auto readers = contexts / survivors;
-    if (!group.indexed) readers = std::min<size_t>(readers, 8);
-    const auto count = std::min<uint64_t>(1 + (group.rows - 1) / plan_.range_rows, readers);
-    if (boundaries_.empty()) boundaries_.reserve(contexts - survivors);
-    const auto step = group.rows / count, extra = group.rows % count;
-    for (uint64_t i = 1; i < count; ++i)
-      boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
+    if (!survives(group)) continue;
+    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes), contexts / survivors);
+    if (count > 1 && boundaries_.empty()) boundaries_.reserve(contexts - survivors);
+    split(g, count);
   }
 }
 
@@ -1460,17 +1958,112 @@ std::optional<State::Range> State::RangeAt(size_t ticket) const {
   return range;
 }
 
-bool State::ClaimRange(Context& context) {
-  const auto range = RangeAt(next_ticket_.fetch_add(1, std::memory_order_relaxed));
-  if (!range) return false;
-  context.group = range->group;
-  context.begin = range->begin;
-  context.end = range->end;
-  context.split = range->split;
+// With `larger`, this takes those behind it in its row group as well: all that were made to read ahead, and otherwise about
+// as many rows as a part has whose bytes do not count. One reader does with less work what several do sooner.
+State::Part State::NextPart(bool larger) const {
+  const auto ticket = next_ticket_.load(std::memory_order_seq_cst);
+  Part part{ticket, ticket + 1, RangeAt(ticket)};
+  auto& range = part.range;
+  if (range && plan_.metadata.groups[range->group].ordinal + range->begin >= end_row_) range.reset();
+  if (range && larger && range->split) {
+    const auto rows = static_cast<uint64_t>(plan_.metadata.groups[range->group].rows);
+    const auto enough = parts_ahead_ ? rows : rows / (1 + (rows - 1) / plan_.range_rows);
+    while (range->end < rows) {
+      const auto more = RangeAt(part.next);
+      if (range->end - range->begin + (more->end - more->begin) / 2 >= enough) break;
+      range->end = more->end;
+      ++part.next;
+    }
+    range->split = range->begin || range->end < rows;
+  }
+  return part;
+}
+
+bool State::Claim(Context& context, const Part& part) {
+  auto ticket = part.ticket;
+  if (!next_ticket_.compare_exchange_strong(ticket, part.next, std::memory_order_seq_cst, std::memory_order_relaxed)) return false;
+  const auto& range = *part.range;
+  if (!range.begin) CheckEmptyBefore(range.group);
+  context.group = range.group;
+  context.begin = range.begin;
+  context.end = range.end;
+  context.split = range.split;
   return true;
 }
 
+uint64_t State::Needs(const Range& range) const {
+  return plan_.ReaderBytes(plan_.metadata.groups[range.group], selected_, range.end - range.begin);
+}
+
+bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
+  auto& state = *budget_->state();
+  const auto free = state.Available();
+  if (free - free / 8 >= starting + 2 * bytes) return true;
+  // The memory of some queries is set aside before they start, and it is enough for all contexts.
+  std::lock_guard lock(state.ledger->mutex);
+  return state.reservation < state.limit;
+}
+
+// The next part if a context may take it. Each one holds the pages and the values that it works on. So a further one
+// starts only if there is room for that beside what the others will still take. The first one always starts, and nobody
+// waits with a part in hand: the parts are taken in the order of their rows, which a stage can need.
+std::optional<State::Part> State::MayRead(Context& context, bool larger) {
+  EndRead(context);
+  if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
+  for (bool noted = false;;) {
+    const auto room = room_.load(std::memory_order_seq_cst);
+    const auto part = NextPart(larger);
+    const auto needs = part.range ? Needs(*part.range) : 0;
+    context.counted = true;
+    context.starting = needs;
+    const bool first = readers_.fetch_add(1, std::memory_order_seq_cst) == 0;
+    const auto starting = starting_.fetch_add(context.starting, std::memory_order_seq_cst);
+    if (first || !part.range || HasRoom(starting, needs)) {
+      if (noted) resting_.fetch_sub(1, std::memory_order_seq_cst);
+      return part;
+    }
+    context.counted = false;
+    starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
+    // If all others have ended meanwhile, nobody would wake this one.
+    if (readers_.fetch_sub(1, std::memory_order_seq_cst) == 1) continue;
+    if (noted) {
+      context.rests = room;
+      return {};
+    }
+    // Look again once the others can see that somebody rests.
+    resting_.fetch_add(1, std::memory_order_seq_cst);
+    noted = true;
+  }
+}
+
+void State::EndRead(Context& context) {
+  if (!std::exchange(context.counted, false)) return;
+  starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
+  readers_.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+// Wakes the contexts that rest if one of them may go on now, or if there is nothing left for them.
+void State::NoteRoom(QueryState& query) {
+  if (!resting_.load(std::memory_order_seq_cst)) return;
+  const auto part = NextPart(query.OthersWork());
+  if (part.range && !HasRoom(starting_.load(std::memory_order_seq_cst), Needs(*part.range))) return;
+  room_.fetch_add(1, std::memory_order_seq_cst);
+  query.Wake();
+}
+
+// Lets each column of a context read just the pages of `selection`, as far as the index names them.
+void State::UsePages(Context& context) {
+  for (size_t i = 0; i < selected_.size(); ++i) {
+    auto& cursor = context.columns[i];
+    const auto& pages = context.selection->locations[i];
+    if (pages.empty() || cursor.reader.constant() || cursor.reader.made_up()) continue;
+    if (context.split) cursor.reader.StartAt(context.begin, cursor.input.UseRange(pages, context.begin, context.end));
+    else cursor.input.UseLocations(pages);
+  }
+}
+
 std::optional<uint64_t> State::NextOrdinal(size_t index) const {
+  if (index >= contexts_.size()) return no_more_rows;
   const auto& context = contexts_[index];
   if (context.active && context.row != context.end) return plan_.metadata.groups[context.group].ordinal + context.row;
   if (!order_.empty()) return {};
@@ -1489,6 +2082,17 @@ void State::CheckEmpty() {
     if (part->empty) part->CheckVersion();
 }
 
+// Rows that these files have got would come before the ones of this row group. The scan can end before
+// CheckEmpty, at a limit, but never without the check of a file whose rows it would need.
+void State::CheckEmptyBefore(size_t group) {
+  if (checked_.empty()) return;
+  const auto& groups = plan_.metadata.groups;
+  const auto file = groups[group].file_index;
+  // The next file with rows looks at all of these at once.
+  if (plan_.bound->parts[file]->empty || (group && groups[group - 1].file_index == file)) return;
+  for (auto f = file; f-- && plan_.bound->parts[f]->empty;) plan_.bound->parts[f]->CheckVersion();
+}
+
 // Without a look at its data a row group can be excluded or its rows counted. Then
 // nothing has opened its file, which compares the versions.
 void State::CheckUnopened(const Context& context) {
@@ -1504,7 +2108,7 @@ void State::CheckUnopened(const Context& context) {
 
 uint64_t State::ReductionWorkingBytes(uint64_t cap) const {
   return parquet_scan::ReductionWorkingBytes(plan_, selected_, eager_columns_,
-                                             output_columns_.size(), contexts_.size(), cap);
+                                             output_columns_.size(), threads_, cap);
 }
 
 uint64_t ReductionWorkingBytes(const Plan& plan,
@@ -1546,6 +2150,8 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
   const auto decoded = rows * sizeof(Int128) + (rows + 7) / 8;
   per_context.Add(eager_columns, decoded);
   per_context.Add(output_columns, decoded);
+  // A context reads ahead with a quarter of what it has left, and no more than the group has. See WindowBytes().
+  if (plan.ReadsHostFiles()) per_context.Add(std::min<uint64_t>(2 * HostReadAhead().window, largest_group));
   WorkingBound total(cap);
   total.Add(contexts, per_context.bytes());
   return total.bytes();
@@ -1650,13 +2256,14 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
   context.checked_payload_index = true;
   const auto& group = plan_.metadata.groups[context.group];
   const auto columns = std::span(selected_).subspan(payload.data() - context.columns.data(), payload.size());
-  if (std::ranges::none_of(columns, [&](size_t c) {
+  if (context.skips_index || std::ranges::none_of(columns, [&](size_t c) {
         return group.Indexes(c).offsets.valid(context.layout->footer_start);
       })) return false;
-  query.StartIO(index, [this, &context, &group, columns, payload] {
+  StartStorageRead(query, index, context, [this, &query, &context, &group, columns, payload] {
     context.OpenForRead();
     auto& selection = context.selection.emplace(&resource_);
     try {
+      FetchIndexes(query, context, group, columns, 0);
       selection.ranges.emplace_back(0, group.rows);
       selection.locations.resize(columns.size());
       for (size_t i = 0; i < columns.size(); ++i) {
@@ -1665,7 +2272,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
                       context.layout->footer_start, group.rows, selection.locations[i]);
       }
     } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
+      if (!context.CanIgnore(error)) throw;
       context.selection.reset();
       return;
     }
@@ -1673,6 +2280,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
     bool indexed = false;
     for (size_t i = 0; i < payload.size(); ++i) {
       auto& column = payload[i];
+      if (column.reader.made_up()) continue;
       column.input.UseRemainingLocations(selection.locations[i], context.payload_row + column.reader.PageRowsLeft());
       indexed |= column.input.indexed_pages_left() != 0;
     }
@@ -1881,6 +2489,8 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
+  if (index >= contexts_.size()) return {ScanStatus::Finished, {}, 0};
+  if (IsReading(index)) return {ScanStatus::Waiting, {}, 0};
   const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
   auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
@@ -1891,9 +2501,12 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     return result;
   }
   auto& context = contexts_[index];
+  if (context.starting) starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
+  // Somebody else in the query may have given memory back.
+  if (resting_.load(std::memory_order_relaxed)) NoteRoom(query);
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
   if (result.status != ScanStatus::Finished) CheckUnopened(context);
-  if (plan_.hidden && work.scan_profile) result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
+  if (plan_.hidden && work.count_hidden) result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
   return result;
 }
 
@@ -1936,16 +2549,32 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
                      context.profile_start, op->owner.Now(), 0, rows, 0);
     }
     context.columns.clear();
-    context.selection.reset();
+    if (context.windows) context.windows->Clear();
+    if (!context.located) context.selection.reset();
     context.active = false;
   }
   if (!context.active) {
     do {
-      if (!ClaimRange(context)) {
-        CheckEmpty();
-        return {ScanStatus::Finished, {}, 0};
+      std::optional<Part> part;
+      do {
+        // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. The same
+        // holds for parts of few rows with many bytes.
+        part = MayRead(context, query.OthersWork());
+        if (!part) return {ScanStatus::Waiting, {}, 0};
+      } while (part->range && !Claim(context, *part));
+      if (!part->range) {
+        EndRead(context);
+        // A limit that the rows of the scan satisfy does not need the files behind them.
+        const auto& groups = plan_.metadata.groups;
+        if (groups.empty() || end_row_ > groups.back().ordinal + groups.back().rows) CheckEmpty();
       }
+      NoteRoom(query);
+      if (!part->range) return {ScanStatus::Finished, {}, 0};
     } while (!context.end);
+    if (context.located && (context.located != context.group || !context.split)) {
+      context.located.reset();
+      context.selection.reset();
+    }
     const auto& group = plan_.metadata.groups[context.group];
     // Whether all rows pass takes as long to find out as whether any can. So ask that first: many row groups can
     // be ruled out, and few of them cost more than these tests.
@@ -1979,11 +2608,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     if (!MatchesKeys(layout, group, selected_, work.runtime_filters)) {
       if (auto* op = ProfileScope::Current()) {
-        ProfileSlot::Add(op->op.row_groups_pruned, 1);
-        ProfileSlot::Add(op->op.runtime_filter_rows_in, plan_.VisibleRows(group));
-        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, plan_.VisibleRows(group));
+        const auto rows = plan_.VisibleRows(group, context.begin, context.end);
+        if (!context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
+        ProfileSlot::Add(op->op.runtime_filter_rows_in, rows);
+        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, rows);
       }
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
     }
     context.row = context.begin;
     if (hidden_) context.hidden_at = hidden_->From(group.ordinal + context.begin);
@@ -1998,7 +2628,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.opened.reset();
       context.vectored = nullptr;
       context.partition = plan_.bound->parts[group.file_index].get();
-      context.file = context.partition->file.get();
+      context.SetFile(context.partition->file.get(), cancel_.token());
     }
     context.layout = &layout;
     context.observe_keys = plan_.coverage != nullptr;
@@ -2016,6 +2646,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.range_read = false;
 #endif
     context.columns.clear();
+    if (context.windows) context.windows->Clear();
     context.columns.reserve(selected_.size());
     context.chunks.clear();
     context.chunks.reserve(selected_.size());
@@ -2025,14 +2656,16 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     if (!nested_selected_ && !replay_ && !group.indexed && eager_columns_) {
       const auto& state = *budget_->state();
       std::lock_guard lock(state.ledger->mutex);
-      const auto share = (state.reservation - state.used) / contexts_.size();
+      const auto share = (state.reservation - state.used) / threads_;
       if (share >= (8U << 20))
         chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
     }
+    GroupStats stats;
+    stats.Begin(group);
     for (auto c : selected_) {
       // Without a column to read, a scan of several files opens none of them.
       const auto path = plan_.file ? plan_.file->path() : std::string_view(context.partition->path);
-      const auto& column = context.chunks.emplace_back(group.Column(c));
+      auto& column = context.chunks.emplace_back(stats.Column(c));
       const auto& field = layout.schema.fields[c];
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
@@ -2042,9 +2675,18 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
-      const auto* constant = group.Constant(c);
-      if (!constant) column.Validate(group.rows, layout.footer_start);
-      auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
+      const bool in_file = !group.Constant(c);
+      if (in_file) column.Validate(group.rows, layout.footer_start);
+      const auto* constant = Constant(group, context.columns.size(), column);
+      const bool counted = constant && in_file;
+      if (counted) column = constant->Range(group.rows);
+      auto* cache = counted || (plan_.save_pages && !plan_.cached_columns[c]) ? nullptr : pages_;
+      if (const auto* values = SettledValues(layout, group, context.columns.size(), stats)) {
+        ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, column.codec, layout.encodings[c]);
+        reader.SetConstant(*values);  // The same for each row, so it does not matter where a range begins.
+        context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
+        continue;
+      }
       // Only the first columns to be read are sure to be needed whole.
       const bool early = cutoff_ && context.cutoff.active() && !context.key_pause ? context.columns.size() == KeySlot()
                                                                       : context.columns.size() < EarlyColumns();
@@ -2055,8 +2697,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.columns.push_back({constant ? PageInput(budget_, 0, constant->Pages(budget_, rows))
                                           : PageInput(budget_, column.offset, column.length, probe),
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
-              layout.schema.fields[c].nullable,
-              rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
+              layout.schema.fields[c].nullable && !counted,
+              rows, column.codec, counted ? constant->encoding() : layout.encodings[c], cache, cache && plan_.save_pages)});
       context.columns.back().reader.SetSource(plan_.schema().fields[c].name, path);
       if (constant) {
         context.columns.back().reader.SetMadeUp();
@@ -2087,27 +2729,39 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
             &dictionary_tests_[slot].plan, dictionary_tests_[slot].simple ? group.rows : group.rows / 16);
     }
     context.active = true;
-    const bool use_bounds = !nested_selected_ && group.indexed &&
+    context.skips_index = SkipsIndex(context);
+    const bool indexed = group.indexed && !context.skips_index;
+    const bool use_bounds = !nested_selected_ && indexed &&
         (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
-        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
+        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](const size_t& c) {
+          if (context.columns[&c - selected_.data()].reader.constant()) return false;
           const auto& indexes = group.Indexes(c);
           return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
         });
     const bool seek = (context.split || (plan_.positions && !context.dense_positions && !nested_selected_)) &&
-        group.indexed && std::ranges::any_of(selected_, [&](size_t c) {
+        indexed && std::ranges::any_of(selected_, [&](size_t c) {
           return group.Indexes(c).offsets.valid(layout.footer_start);
         });
-    if (use_bounds || seek) {
+    if (seek && !use_bounds && context.split && context.located == context.group) {
+      context.interval = 0;
+      context.checked_payload_index = true;
+      context.selection->ranges.assign(1, {context.begin, context.end});
+      UsePages(context);
+    } else if (use_bounds || seek) {
+      context.located.reset();
       context.interval = 0;
       context.checked_payload_index = seek;
       const auto keys = work.runtime_filters;
-      query.StartIO(index, [this, &context, &layout, &group, keys, use_bounds, seek] {
+      StartStorageRead(query, index, context, [this, &query, &context, &layout, &group, keys, use_bounds, seek] {
         context.OpenForRead();
         auto& selection = context.selection.emplace(&resource_);
         try {
+          FetchIndexes(query, context, group, selected_, use_bounds ? eager_columns_ : 0);
           if (use_bounds)
             SelectPages(*context.file, layout, group, selected_, eager_columns_, predicates_, keys, selection,
-                        context.begin, context.end, hidden_);
+                        context.begin, context.end, hidden_, !context.host ? std::function<void()>{} : [&] {
+                          FetchIndexes(query, context, group, std::span(selected_).subspan(eager_columns_), 0);
+                        });
           if (seek && selection.locations.empty()) {
             selection.ranges.emplace_back(context.begin, context.end);
             selection.locations.resize(selected_.size());
@@ -2116,9 +2770,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
               ReadLocations(*context.file, context.chunks[i], group.Indexes(c),
                             layout.footer_start, group.rows, selection.locations[i]);
             }
+            if (parts_ahead_ && !use_bounds) context.located = context.group;
           }
         } catch (const EngineError& e) {
-          if (e.code() != ErrorCode::ResourceLimit) throw;
+          if (!context.CanIgnore(e)) throw;
           context.selection.reset();
           return;
         }
@@ -2126,14 +2781,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
           context.selection.reset();
           return;
         }
-        for (size_t i = 0; i < selected_.size(); ++i) {
-          auto& cursor = context.columns[i];
-          const auto& pages = selection.locations[i];
-          if (pages.empty()) continue;
-          if (context.split)
-            cursor.reader.StartAt(context.begin, cursor.input.UseRange(pages, context.begin, context.end));
-          else cursor.input.UseLocations(pages);
-        }
+        UsePages(context);
       });
       return {ScanStatus::Waiting, {}, 0};
     }
@@ -2192,6 +2840,36 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     for (const auto& c : columns) count = std::min<uint64_t>(count, c.reader.BatchSize());
     return static_cast<uint32_t>(count);
   };
+  // Fewer rows if their texts are long. The pages of the columns are loaded. A text that is only tested in its page or
+  // dictionary takes no room, and neither does one of which only the length is read.
+  auto rows_with_room = [&](auto columns, uint32_t count) {
+    if (std::isinf(work.room)) return count;
+    const auto reads_text = [&](const ColumnCursor& c) {
+      const size_t slot = &c - context.columns.data();
+      if (deferred && slot < eager_columns_ && !c.reader.CanFilterStrings()) return true;
+      // The output has numbers. If a filter leaves too few rows for that, their texts usually take less than twice the
+      // dictionary.
+      if (OutputsCoded(slot) && c.reader.PaysCoded(count, count)) return false;
+      return !OutputsLength(slot) &&
+             (!deferred || slot >= eager_columns_ || std::ranges::find(output_columns_, slot) != output_columns_.end());
+    };
+    const auto texts = [&](auto bytes_of) {
+      uint64_t bytes = 0;
+      for (auto& c : columns)
+        if (reads_text(c)) bytes += (c.reader.*bytes_of)(count);
+      return static_cast<double>(bytes);
+    };
+    // Most batches fit even if all their texts are as long as they can be.
+    auto bytes = texts(&ColumnReader::MostTextBytes);
+    if (!work.Fits(count, bytes)) bytes = texts(&ColumnReader::NextTextBytes);
+    while (count > 1 && !work.Fits(count, bytes)) {
+      count = (count + 1) / 2;
+      work.cut = true;
+      bytes = texts(&ColumnReader::NextTextBytes);
+    }
+    if (count) work.text_bytes += bytes / count;
+    return count;
+  };
   auto rejected_rows = [](auto columns) {
     uint32_t count = 0;
     for (const auto& c : columns) count = std::max(count, c.reader.RejectedRows());
@@ -2227,7 +2905,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     auto eager = deferred ? filters : cursors;
     auto status = Prepare(query, context, index, eager, work, row - context.row);
     if (status != ScanStatus::Ready) return {status, {}, 0};
-    const auto count = page_rows(eager, std::min<uint64_t>(row - context.row, max_rows));
+    const auto count = page_rows(eager, std::min<uint64_t>(row - context.row, std::max(max_rows, work.unseen_rows)));
     for (auto& c : eager) c.reader.Skip(count, context.levels, context.indices);
     context.row += count;
     return {ScanStatus::Skipped, {}, count, group.ordinal + context.row - count};
@@ -2391,7 +3069,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       }
       rows = page_rows(eager, rows);
     }
-    const auto count = static_cast<uint32_t>(rows);
+    // If the keys exclude all of these rows, the pages of the other columns can be from before them.
+    const auto count = candidate < rows ? rows_with_room(eager, rows) : static_cast<uint32_t>(rows);
+    context.filter_text = work.text_bytes;
     if (key_first) {
       const auto begin = context.key_begin;
       context.key_values = context.key;
@@ -2417,6 +3097,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       if (candidate >= count) return skip_to(context.row + count);
       if (key_filter_) context.key_row = context.row + count;
     }
+    if (deferred) work.tested_rows = count;
     context.key_ready = key_first;
     if (cutoff_) context.filter_row = context.row + count;
     context.filters.reserve(eager_columns_);
@@ -2506,6 +3187,11 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   // are independent of the payload pages and of the next CPU quantum.
   auto payload = cursors.subspan(eager_columns_);
   uint32_t count = std::min<uint64_t>(context.filter_rows, max_rows);
+  // Long texts can have made max_rows small since the filter ran. The rows before its next match go at once: they take no
+  // room, and a slice without a match does not tell the stage that its rows are short again.
+  if (!context.fused)
+    count = std::max<uint32_t>(count, context.matches.empty() ? context.filter_rows : context.matches.front() - context.filter_offset);
+  work.text_bytes = context.filter_text;
   const auto ordinal = group.ordinal + context.row;
   if (context.fused && !first_match)
     first_match = FirstRangeMatch(work, context.filters, count);
@@ -2516,7 +3202,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       auto search = cursors.subspan(EarlyColumns(), 1);
       auto status = align(search, context.search_row, first, Reading::Search);
       if (status != ScanStatus::Ready) return {status, {}, 0};
-      count = page_rows(search, count);
+      count = rows_with_room(search, page_rows(search, count));
+      context.search_text = work.text_bytes - context.filter_text;
       if (first < count) {
         ProfileScope filter(work.filter_profile);
         FilterSearch(context, count);
@@ -2526,6 +3213,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     } else {
       // Payload I/O can suspend or split an already filtered search page.
       count = std::min<uint64_t>(count, context.search_row - context.row);
+      work.text_bytes += context.search_text;
     }
   }
   bool matched = first < count;
@@ -2547,7 +3235,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     auto status = align(payload, context.payload_row, first, Reading::Payload);
     if (joined) context.key_row = context.payload_row;
     if (status != ScanStatus::Ready) return {status, {}, 0};
-    count = page_rows(payload, count);
+    count = rows_with_room(payload, page_rows(payload, count));
     matched = first < count;
   }
   const auto end = std::lower_bound(context.matches.begin(), context.matches.end(),
@@ -2685,16 +3373,27 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
       fresh.push_back(id);
     }
   }
-  if (!fresh.empty()) {
-    const auto passed = passing(reader.DictionaryEntries(fresh), fresh.size());
-    for (const auto i : passed) answers.passes[fresh[i] / 32] |= 1u << (fresh[i] % 32);
-    answers.entries_known += fresh.size();
-    if (fresh.size() == active) {
-      // Every row brought a new entry, so the answers are in row order.
-      for (size_t i = 0; i < passed.size(); ++i) rows[i] = rows[passed[i]];
-      return passed.size();
+  // If every row brings a new entry, the answers are in row order.
+  const bool in_order = fresh.size() == active;
+  size_t kept = 0;
+  for (size_t begin = 0; begin < fresh.size();) {
+    // The condition can make long texts of the entries, so it gets as many at a time as fit.
+    auto end = begin;
+    double bytes = 0;
+    for (; end < fresh.size(); ++end) {
+      const auto size = work.row_bytes + reader.EntryBytes(fresh[end]);
+      if (end > begin && bytes + size > work.entry_room) break;
+      bytes += size;
     }
+    const auto part = std::span(fresh).subspan(begin, end - begin);
+    for (const auto i : passing(reader.DictionaryEntries(part), part.size())) {
+      answers.passes[part[i] / 32] |= 1u << (part[i] % 32);
+      if (in_order) rows[kept++] = rows[begin + i];
+    }
+    answers.entries_known += part.size();
+    begin = end;
   }
+  if (in_order && active) return kept;
   if (null_row && !answers.null) test_null();
   if (answers.entries_known == entries && !answers.null && !answers.null_fails) {
     // With an answer for null as well, later batches need no row loop. A
@@ -2707,7 +3406,6 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
       answers.null_fails = true;
     }
   }
-  size_t kept = 0;
   for (const auto row : rows) {
     const auto id = ids[row];
     rows[kept] = row;
@@ -2884,14 +3582,212 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
   return true;
 }
 
+// Runs `body`, which reads the file of the context. Until it is done, the context belongs to its thread: one of the
+// I/O pool, or a thread of its own if the application reads, because that can take any time. The runtime does not
+// bind the context to such a read, so that it can go on with what the stage holds back. See Next().
+template <class Body>
+void State::StartStorageRead(QueryState& query, std::size_t index, Context& context, Body body) {
+  if (!context.host) {
+    query.StartIO(index, std::move(body));
+    return;
+  }
+  auto& reads = host_reads_[index];
+  reads.store(true, std::memory_order_relaxed);
+  // The stage can be gone before the read is over, for example a part of a UNION ALL under a LIMIT.
+  query.StartHostCall([this, keep = owner_->Keep(), &query, &reads, body = std::move(body)] {
+    if (stopped_.load(std::memory_order_acquire)) return;
+    try {
+      body();
+    } catch (...) {
+      // After a stop, what the application throws is only its way to stop. If the stop came from an error, the query
+      // has that one. Nobody reads on in this context, so it stays with this call.
+      if (stopped_.load(std::memory_order_acquire)) return;
+      throw;
+    }
+    reads.store(false, std::memory_order_release);
+    query.Wake();
+  });
+}
+
+void State::RequestCancel() noexcept {
+  if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+  CancelledTokens to_tell;
+  cancel_.Cancel(to_tell);
+  to_tell.Tell();
+}
+
+// Whether all columns of the row group cost less than a look at its index, which would be a request of its own. Only for
+// a query with plenty of memory: the index can keep a page away that is short in the file and long in memory, and how
+// long depends on its encoding. So every column counts with its pages and 16 bytes for each row, which is enough for
+// the values or offsets and what a decoder needs beside them. The file must say how long its texts are, because some
+// encodings leave out what a text has in common with the one before. A context that has only a part of the group needs
+// the index to find that.
+bool State::SkipsIndex(const Context& context) const {
+  constexpr int64_t kRowBytes = 16;
+  const auto& limits = HostReadAhead();
+  const int64_t window = limits.window;
+  if (!context.host || context.split || !window || WindowBytes(context) < window) return false;
+  const auto& group = plan_.metadata.groups[context.group];
+  int64_t bytes = limits.cheap, memory = window;  // What is left of both.
+  for (size_t slot = 0; slot < selected_.size(); ++slot) {
+    const auto c = selected_[slot];
+    if (context.columns[slot].reader.made_up()) continue;
+    const auto& column = group.Column(c);
+    if (column.uncompressed_bytes < 0 || group.rows > memory / kRowBytes) return false;
+    if (context.layout->schema.fields[c].type.has_byte_offsets() && column.logical_string_bytes < 0) return false;
+    bytes -= column.length;
+    memory -= group.rows * kRowBytes;
+    if (bytes < 0 || column.uncompressed_bytes > memory || column.logical_string_bytes > memory) return false;
+    memory -= std::max(column.uncompressed_bytes, column.logical_string_bytes);
+  }
+  return true;
+}
+
+// How much a context can read ahead now, or nothing if that is too little to be worth it. The windows that it has count.
+// The rest of its share is for decoding, pages that it holds and the stages after this one.
+int64_t State::WindowBytes(const Context& context) const {
+  constexpr int64_t kLeast = 256 << 10;
+  const auto& state = *budget_->state();
+  std::lock_guard lock(state.ledger->mutex);
+  const int64_t share = (state.reservation - state.used) / threads_ / 4;
+  const auto bytes = std::min(share, HostReadAhead().window.load()) - static_cast<int64_t>(context.windows->bytes());
+  return bytes < kLeast ? 0 : bytes;
+}
+
+// Gets `wanted` in few requests, several at once, which take at most `room` bytes. Only requests with some of `urgent`:
+// what else is wanted must not hold back the rows of this one. Without room or memory for them, the reads that follow ask
+// for each range alone.
+void State::FetchRanges(QueryState& query, Context& context, std::vector<FileRange> wanted, std::span<const FileRange> urgent,
+                        std::span<const FileRange> needed, int64_t room) {
+  constexpr int64_t kSmall = 64 << 10;
+  // Of the whole scan at the same time, unless it has more contexts.
+  constexpr size_t kAtOnce = 32;
+  const auto& limits = HostReadAhead();
+  const auto plan = [&](int64_t always, int64_t gap) {
+    auto requests = PlanRequests(wanted, always, gap, limits.request);
+    std::erase_if(requests, [&](const FileRange& request) {
+      return std::ranges::none_of(urgent, [&](const FileRange& range) { return range.begin < request.end && request.begin < range.end; });
+    });
+    int64_t bytes = 0;
+    for (const auto& request : requests) bytes += request.size();
+    if (bytes > room) requests.clear();
+    return requests;
+  };
+  auto requests = plan(kSmall, limits.cheap);
+  if (requests.empty()) requests = plan(0, 0);
+  try {
+    context.host->Fetch(requests, needed, budget_, std::clamp<size_t>(kAtOnce / threads_, 1, 8),
+                        [&](size_t helpers, const std::function<void()>& work) { query.ShareHostCall(helpers, work); });
+  } catch (const EngineError& error) {
+    if (!context.CanIgnore(error)) throw;
+  }
+}
+
+// The index blocks of `columns`. With `bounds`, they decide first which rows are left, and only for those does the scan
+// need the blocks of the other columns. These come along if they are near.
+void State::FetchIndexes(QueryState& query, Context& context, const RowGroup& group, std::span<const size_t> columns, size_t bounds) {
+  if (!context.host) return;
+  const auto room = WindowBytes(context);
+  if (!room) return;
+  std::vector<FileRange> blocks;
+  size_t urgent = 0;
+  const auto add = [&](IndexBlock block) {
+    if (!block.valid(context.layout->footer_start) || block.length > kLargestIndex) return;
+    if (const FileRange range{block.offset, block.offset + block.length}; !context.windows->Has(range)) blocks.push_back(range);
+  };
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& indexes = group.Indexes(columns[i]);
+    if (i < bounds) add(indexes.bounds);
+    add(indexes.offsets);
+    if (i + 1 == bounds) urgent = blocks.size();
+  }
+  if (!urgent) urgent = blocks.size();
+  FetchRanges(query, context, blocks, std::span(blocks).first(urgent), blocks, room);
+}
+
+// The pages that the waiting columns need now, and those that they need later in this row group, as far as there is
+// memory. A column that nobody waits for is read later, because perhaps no row of it is needed. It comes along if it is
+// small and lies beside the others.
+void State::ReadHostPages(Context& context) {
+  auto& query = *context.io_query;
+  const auto& group = plan_.metadata.groups[context.group];
+  const int64_t cheap = HostReadAhead().cheap;
+  std::vector<FileRange> wanted, urgent, needed;
+  auto room = WindowBytes(context);
+  if (!room && !context.windows->empty()) {
+    context.windows->Clear();
+    room = WindowBytes(context);
+  }
+  const auto pending = std::ranges::count_if(context.columns, [](const auto& column) { return column.input.pending(); });
+  const auto each = room / std::max<int64_t>(pending, 1);
+  for (size_t i = 0; room && i < context.columns.size(); ++i) {
+    if (context.columns[i].reader.made_up()) continue;  // In memory.
+    const auto& input = context.columns[i].input;
+    const auto& chunk = context.chunks[i];
+    // A nested column is put together for the whole row group, one leaf after the other.
+    auto leaves = plan_.schema().fields[selected_[i]].type.is_nested() ? group.Nested(selected_[i]) : std::vector<ColumnRange>{chunk};
+    const auto begin = input.pending() ? input.read_offset() : 0;
+    // The reader looks at a leaf only when it gets there. So a later one can still be damaged.
+    std::erase_if(leaves, [&](const ColumnRange& leaf) {
+      return leaf.offset < 0 || leaf.length < 0 || leaf.offset > context.file->size() || leaf.length > context.file->size() - leaf.offset;
+    });
+    for (const auto& leaf : leaves)
+      if (leaf.offset + leaf.length > begin) needed.push_back({std::max(leaf.offset, begin), leaf.offset + leaf.length});
+    if (!input.pending()) continue;
+    urgent.push_back({begin, begin + static_cast<int64_t>(input.read_size())});
+    // What comes next in the chunk. With locations, that is only the rest of this page or of a dictionary.
+    const auto most = context.allow_chunk_read || leaves.size() > 1 ? each : std::min(each, cheap);
+    wanted.push_back({begin, std::max(urgent.back().end, begin + std::min(input.part_end() - begin, most))});
+    auto left = most - wanted.back().size();
+    const auto add = [&](int64_t offset, int64_t size) {
+      left -= size;
+      if (left < 0) return false;
+      if (wanted.back().end == offset) wanted.back().end += size;  // There can be very many pages.
+      else wanted.push_back({offset, offset + size});
+      return left > 0;
+    };
+    if (leaves.size() > 1) {
+      for (const auto& leaf : leaves) if (leaf.offset >= input.part_end() && !add(leaf.offset, leaf.length)) break;
+      continue;
+    }
+    if (!context.allow_chunk_read) continue;
+    for (const auto& page : input.locations()) {
+      if (page.offset < wanted.back().end || page.first_row >= context.end) continue;
+      const auto until = page.first_row + page.rows;
+      const auto keeps = [&](const auto& range) { return range.first < until && range.second > page.first_row; };
+      if (context.selection && std::ranges::none_of(context.selection->ranges, keeps)) continue;
+      if (!add(page.offset, page.size)) break;
+    }
+  }
+  if (room && context.allow_chunk_read && !context.selection && context.row == context.begin && !context.split) {
+    auto spare = room;
+    for (const auto& range : wanted) spare -= range.size();
+    spare = std::min(spare, cheap);
+    for (size_t i = eager_columns_; i < context.chunks.size(); ++i) {
+      const auto& chunk = context.chunks[i];
+      const FileRange late{chunk.offset, chunk.offset + chunk.length};
+      const auto beside = [&](const FileRange& range) { return late.begin - range.end <= cheap && range.begin - late.end <= cheap; };
+      if (context.columns[i].input.pending() || context.columns[i].reader.made_up() || late.size() > spare || std::ranges::none_of(wanted, beside)) continue;
+      wanted.push_back(late);
+      spare -= late.size();
+    }
+  }
+  if (room) FetchRanges(query, context, std::move(wanted), urgent, needed, room);
+  for (auto& column : context.columns) {
+    if (query.IsTerminal()) return;
+    if (column.input.pending()) context.host->Read(column.input.read_offset(), column.input.read_buffer());
+  }
+}
+
 void State::ReadPending(Context& context) {
   if (context.io_query->IsTerminal()) return;
+  if (context.host) return ReadHostPages(context);
   context.OpenForRead();
   uint32_t chunk_limit = 0;
   if (context.allow_chunk_read && context.blocking_io.preferred()) {
     const auto& state = *budget_->state();
     std::lock_guard lock(state.ledger->mutex);
-    const auto share = (state.reservation - state.used) / contexts_.size();
+    const auto share = (state.reservation - state.used) / threads_;
     // Leave room for decoding, held filter pages and downstream operators.
     // Divide one eighth of the remaining grant across contexts and columns.
     if (share >= (8U << 20))
@@ -2969,7 +3865,7 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
           (!plan_.positions && (!skip_rows || context.EarlyPayloadMatch(skip_rows))) || context.dense_positions;
       context.reading = true;
       context.io_query = &query;
-      query.StartIO(index, [this, &context] { ReadPending(context); });
+      StartStorageRead(query, index, context, [this, &context] { ReadPending(context); });
       return ScanStatus::Waiting;
     }
 #if defined(__APPLE__)
@@ -3220,9 +4116,13 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
   return std::make_shared<Plan>(nullptr, kept.bound);
 }
 
+// Who reads all columns of the files. SQL has names for them, and says so where a query needs one that cannot be read. For
+// others, these are an error at once.
+enum class Reader { Sql, Other };
+
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<detail::parquet_scan::ScanFile>& files,
                                               std::optional<std::vector<std::string>> columns,
-                                              const detail::parquet_scan::TableColumns* table = nullptr) {
+                                              const detail::parquet_scan::TableColumns* table = nullptr, Reader reader = Reader::Other) {
   if (files.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one file");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
@@ -3231,28 +4131,34 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
     share.run = [&](size_t helpers, const std::function<void()>& work) {
       detail::RuntimeAccess::Share(binding, helpers, work);
     };
-  return detail::parquet_scan::MakeScan(files, std::move(ledger), std::move(columns), detail::parquet_scan::kRangeRows, share, table);
+  share.run_waiting = [&](size_t helpers, const std::function<void()>& work) {
+    detail::RuntimeAccess::ShareWaiting(binding, helpers, work);
+  };
+  auto scan = detail::parquet_scan::MakeScan(files, std::move(ledger), std::move(columns), detail::parquet_scan::kRangeRows, share, table);
+  if (const auto unread = scan->unread(); unread && reader != Reader::Sql)
+    throw EngineError(ErrorCode::NotImplemented, unread->front().why + ". Choose the columns to read, without this one");
+  return scan;
 }
 
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& paths,
-                                              std::optional<std::vector<std::string>> columns) {
+                                              std::optional<std::vector<std::string>> columns, Reader reader = Reader::Other) {
   std::vector<detail::parquet_scan::ScanFile> files;
   files.reserve(paths.size());
   for (const auto& path : paths) files.push_back({.path = path});
-  return OpenParquet(session, files, std::move(columns));
+  return OpenParquet(session, files, std::move(columns), nullptr, reader);
 }
 
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
-                          std::optional<std::vector<std::string>> columns) {
+                          std::optional<std::vector<std::string>> columns, Reader reader = Reader::Other) {
   return detail::QueryAccess::Make(
-      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns))));
+      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), reader)));
 }
 
 void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
                              std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
-  const auto scan = OpenParquet(session, expanded, std::nullopt);
+  const auto scan = OpenParquet(session, expanded, std::nullopt, Reader::Sql);
   const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
   detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
@@ -3281,7 +4187,9 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
   }
   return ScanExpandedParquet(session, expanded, std::move(columns));
 }
-static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session, std::vector<ParquetFile> files) {
+// `cancel` is for the footers.
+static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session, std::vector<ParquetFile> files,
+                                                          const CancelToken& cancel) {
   const auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   std::vector<detail::parquet_scan::ScanFile> inputs;
   inputs.reserve(files.size());
@@ -3296,16 +4204,34 @@ static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session
     input.field_ids = std::move(field_ids);
     if (!file) continue;
     // The runtime reports the bytes as imported for as long as the scan holds them.
-    auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(file->owner), file->bytes);
-    input.file = std::make_shared<detail::parquet_scan::BytesInMemory>(std::move(bytes), file->name);
+    if (const auto* memory = dynamic_cast<const detail::parquet_scan::BytesFile*>(file.get())) {
+      auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(memory->owner), memory->bytes);
+      input.file = std::make_shared<detail::parquet_scan::BytesInMemory>(std::move(bytes), memory->name());
+    } else {
+      input.file = std::make_shared<detail::parquet_scan::HostFile>(std::move(file), cancel);
+    }
   }
   return inputs;
 }
 
+// Runs `plan` with a token for the reads of footers. If the application makes them, they can take any time. Then
+// Session::Cancel() and Close() have to find what is planned here, as they find a statement.
+template <class F>
+static Query PlanFiles(const Session& session, const std::vector<ParquetFile>& files, F plan) {
+  if (std::ranges::all_of(files, [](const ParquetFile& file) {
+        return !file.file || dynamic_cast<const detail::parquet_scan::BytesFile*>(file.file.get());
+      })) return plan(CancelToken{});
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    return statement.AskHost([&](const BindContext& context) { return plan(context.cancel()); });
+  });
+}
+
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
     std::optional<std::vector<std::string>> columns) {
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
-      OpenParquet(session, Inputs(session, std::move(files)), std::move(columns))));
+  return PlanFiles(session, files, [&](const CancelToken& cancel) {
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
+        OpenParquet(session, Inputs(session, std::move(files), cancel), std::move(columns))));
+  });
 }
 
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options) {
@@ -3313,19 +4239,17 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files, Parque
   const detail::parquet_scan::TableColumns table(std::move(options.columns),
                                                  detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)));
   if (files.empty()) return session.FromTable(Table::FromBatches(table.schema(), {}));
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
-      OpenParquet(session, Inputs(session, std::move(files)), std::nullopt, &table)));
+  return PlanFiles(session, files, [&](const CancelToken& cancel) {
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
+        OpenParquet(session, Inputs(session, std::move(files), cancel), std::nullopt, &table)));
+  });
 }
 
 std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std::byte> bytes, std::shared_ptr<const void> owner,
                                              std::string name) {
   if (bytes.size() > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
   if (!bytes.empty() && !owner.use_count()) throw EngineError(ErrorCode::Invalid, "MemoryFile needs an owner of the bytes");
-  auto file = std::make_shared<RandomAccessFile>();
-  file->bytes = bytes;
-  file->owner = std::move(owner);
-  file->name = std::move(name);
-  return file;
+  return std::make_shared<detail::parquet_scan::BytesFile>(bytes, std::move(owner), std::move(name));
 }
 
 void EnableParquetSql(Session& session) {
@@ -3337,15 +4261,16 @@ void EnableParquetSql(Session& session) {
     if (opened)
       if (auto scan = UseFooters(static_cast<const OpenedParquet&>(*opened), paths))
         return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
-    return ScanExpandedParquet(s, paths, std::nullopt);
+    return ScanExpandedParquet(s, paths, std::nullopt, Reader::Sql);
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanExpandedParquet(s, paths, std::nullopt).schema();
+    return ScanExpandedParquet(s, paths, std::nullopt, Reader::Sql).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
-                   bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
+                   std::optional<int> compression_level, bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
     ParquetWriteOptions wo;
     wo.overwrite = overwrite;
+    wo.compression_level = compression_level;
     if (compression.empty() || compression == "zstd") wo.compression = ParquetCompression::Zstd;
     else if (compression == "uncompressed" || compression == "none") wo.compression = ParquetCompression::Uncompressed;
     else if (compression == "snappy") wo.compression = ParquetCompression::Snappy;

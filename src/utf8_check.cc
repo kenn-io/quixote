@@ -63,10 +63,20 @@ bool ValidUtf8(const uint8_t* data, size_t size, [[maybe_unused]] size_t readabl
   return ValidUtf8Scalar(data, size);
 }
 
-bool ValidUtf8Without(uint8_t excluded, const uint8_t* data, size_t begin, size_t size) noexcept {
+bool Utf8BlocksAreFast() noexcept {
 #if defined(QUIXOTE_HAS_UTF8_AVX2)
   static const bool avx2 = __builtin_cpu_supports("avx2");
-  if (avx2) return ValidUtf8WithoutAvx2(excluded, data, begin, size);
+  return avx2;
+#elif defined(__aarch64__)
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool ValidUtf8Without(uint8_t excluded, const uint8_t* data, size_t begin, size_t size) noexcept {
+#if defined(QUIXOTE_HAS_UTF8_AVX2)
+  if (Utf8BlocksAreFast()) return ValidUtf8WithoutAvx2(excluded, data, begin, size);
 #elif defined(__aarch64__)
   return utf8_block::ValidWithout<Neon>(excluded, data, begin, size);
 #endif

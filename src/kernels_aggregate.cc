@@ -2,6 +2,7 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "nested_key.h"
 #include "kernels_output.h"
 #include "decimal_reduce.h"
 #include "masked_reduce.h"
@@ -443,12 +444,18 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
 }
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage) {
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
+    const QueryState* query) {
   return BuildBatch(budget, plan.schema, 1, [&](size_t c) {
     const auto sum = plan.values[c]->op == Op::Sum;
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
+    if (expr.type.is_nested() && KeepsKey(expr.op)) {
+      return DecodeKeys(budget, expr.type, 1, [&](size_t) -> StringValue {
+        return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
+      }, query);
+    }
     if (expr.type.is_nested()) {
       return PackCells(budget, expr.type, 1, [&](size_t) {
         return state[c].count ? DecodeCell(expr.type, aggregate_storage.strings[state[c].sum]) : CellValue{};

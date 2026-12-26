@@ -12,6 +12,11 @@
 #include <random>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <fstream>
+#include <string>
+#include <sys/mman.h>
+#endif
 #ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -22,6 +27,7 @@
 #include "batches_source.h"
 #include "check.h"
 #include "keeps_memory.h"
+#include "large_pages.h"
 #include "memory.h"
 #include "page_heap.h"
 #include "quixote/error.h"
@@ -64,6 +70,69 @@ MemoryStats Idle(const Runtime& runtime) {
   CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
   return stats;
 }
+
+// The engine asks for large pages only here.
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+// Whether the system keeps this flag with the address: "hg" where it has been asked for large pages, and "nh"
+// where it has been told to give none.
+bool HasFlag(const void* data, const std::string& flag) {
+  std::ifstream maps("/proc/self/smaps");
+  bool here = false;
+  for (std::string line; std::getline(maps, line);) {
+    std::size_t end = 0, last = 0;
+    const auto dash = line.find('-');
+    if (dash != std::string::npos && dash < line.find(' ') && line.find(':') > dash) {
+      const auto from = std::stoull(line, &end, 16), to = std::stoull(line.substr(dash + 1), &last, 16);
+      here = from <= reinterpret_cast<uintptr_t>(data) && reinterpret_cast<uintptr_t>(data) < to;
+    } else if (here && line.starts_with("VmFlags:")) return (line + ' ').find(' ' + flag + ' ') != std::string::npos;
+  }
+  throw std::runtime_error("no such address");
+}
+
+// The system keeps the request with the addresses, also when their pages go back. The next block there
+// may come at a time when no large pages are free. But only the block that has asked changes anything: the
+// system has a limit for the number of ranges that differ in this, and small blocks between others in use would
+// each make one.
+void AddressesForgetThatTheyAskedForLargePages() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->pages = PageHeap::Make(Manual(MiB));
+  constexpr std::size_t kArray = 40 * MiB, kPiece = 256 << 10;
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 29);
+  BudgetResource resource(budget);
+  auto* const block = static_cast<std::byte*>(resource.allocate(kArray, 64));
+  CHECK(ledger->pages->Owns(block));
+  if (!HasFlag(block + kArray / 2, "hg")) {  // Perhaps none are free now.
+    if (::madvise(block, kArray, MADV_HUGEPAGE) != 0) return;  // This system has none at all.
+    (void)large_page_account.GiveBack(block);
+    CHECK(large_page_account.Take(block, kArray - 2 * MiB, UINT64_MAX, UntouchedBytes) == kArray - 2 * MiB);
+  }
+  std::array<void*, 16> pieces;  // Behind the array, where nobody has asked.
+  for (auto& piece : pieces) piece = resource.allocate(kPiece, 64);
+  resource.deallocate(block, kArray, 64);
+  CHECK(!HasFlag(block + kArray / 2, "hg"));
+  for (std::size_t i = 0; i < pieces.size(); i += 2) resource.deallocate(pieces[i], kPiece, 64);
+  ledger->pages->MakeRoom(uint64_t{1} << 30);
+  CHECK(ledger->pages->kept() == 0);
+  for (std::size_t i = 0; i < pieces.size(); i += 2) CHECK(!HasFlag(pieces[i], "nh"));
+  for (std::size_t i = 1; i < pieces.size(); i += 2) resource.deallocate(pieces[i], kPiece, 64);
+}
+
+// What a block has asked for stops counting when it is used, which the system has to know.
+void TouchedMemoryIsSeen() {
+  constexpr std::size_t kArray = 34 * MiB;  // Has 32 MiB in whole large pages.
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->pages = PageHeap::Make(Manual(MiB));
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 29);
+  BudgetResource resource(budget);
+  auto* const block = static_cast<std::byte*>(resource.allocate(kArray, 64));
+  CHECK(UntouchedBytes(block, 32 * MiB) == 32 * MiB);
+  std::memset(block, 1, kArray / 2);
+  CHECK(UntouchedBytes(block, 32 * MiB) == 16 * MiB);
+  std::memset(block, 1, kArray);
+  CHECK(UntouchedBytes(block, 32 * MiB) == 0);
+  resource.deallocate(block, kArray, 64);
+}
+#endif
 
 // Three neighbours that are freed in any order serve one request of their joined size.
 void FreedNeighboursServeALargerRequest() {
@@ -634,6 +703,10 @@ int main() {
     ClosedHeapKeepsNothingThatIsFreedMeanwhile();
     MakingRoomWaitsForOtherThreads();
     ReleasedPagesLeaveTheProcess();
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+    AddressesForgetThatTheyAskedForLargePages();
+    TouchedMemoryIsSeen();
+#endif
     IdleMemoryGoesBack();
     IdleThreadGivesMemoryBack();
     SanitizerSeesFreedAndForeignBytes();

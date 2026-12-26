@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "string_ops.h"
+#include "nested_copy.h"
 #include "string_search_block.h"
 #include <algorithm>
 #include <cstring>
@@ -347,6 +348,26 @@ std::string_view TrimCharacters(std::string_view text, std::string_view characte
     text.remove_suffix(text.size() - begin);
   }
   return text;
+}
+
+void SplitText(std::string_view text, std::string_view separator, std::pmr::vector<std::string_view>& parts, StopCheck& stop) {
+  if (separator.empty()) {
+    for (size_t pos = 0; pos < text.size();) {
+      const auto next = NextCharacter(text, pos);
+      stop.Add(next - pos + sizeof(text));
+      parts.push_back(text.substr(pos, next - pos));
+      pos = next;
+    }
+    return;
+  }
+  for (;;) {
+    const auto pos = separator.size() == 1 ? text.find(separator.front()) : text.find(separator);
+    if (pos == text.npos) break;
+    stop.Add(pos + sizeof(text));
+    parts.push_back(text.substr(0, pos));
+    text.remove_prefix(pos + separator.size());
+  }
+  parts.push_back(text);
 }
 
 std::string_view SplitPart(std::string_view text, std::string_view delimiter, int64_t part) {

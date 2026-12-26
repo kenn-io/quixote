@@ -100,6 +100,10 @@ struct DecimalSum {
   }
   void Add(Int128 value) noexcept { AddWords(static_cast<UInt128>(value), value < 0 ? ~UInt128{0} : 0); }
   void Merge(const DecimalSum& other) noexcept { AddWords(other.low, other.high); }
+  void Subtract(const DecimalSum& other) noexcept {
+    AddWords(~other.low, ~other.high);
+    AddWords(1, 0);
+  }
   bool Get(Type, Int128&) const noexcept;
   // The nearest DOUBLE to the average of `count` decimals with this sum.
   double Average(uint64_t count, int scale) const noexcept;

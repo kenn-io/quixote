@@ -18,6 +18,12 @@ struct StringPredicate {
 
 bool IsNonThrowingScanExpr(const BoundExpr&);
 void SplitScanConjunctions(BoundPlan&);
+// The conditions of a filter over rows in memory, with the simple ones on numbers before the first costly one on a text,
+// as far as no error can appear or vanish by that. All others keep their order. Nothing if none moves. Not for a scan of
+// a file: a condition on a text can cost nothing there, because the scan tests each entry of a dictionary once, and
+// another column would have to be read first.
+std::optional<std::vector<std::shared_ptr<const BoundExpr>>> OrderConditions(
+    std::span<const std::shared_ptr<const BoundExpr>> conditions);
 FilterRanges BindScanRanges(std::span<const std::shared_ptr<const BoundExpr>> predicates,
                            std::span<const Column> columns, uint64_t begin);
 }

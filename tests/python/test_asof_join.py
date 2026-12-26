@@ -169,6 +169,48 @@ def test_no_row_is_skipped_by_its_time(session, files):
 
 
 @needs_parquet
+@pytest.mark.parametrize("threads", [1, 4])
+def test_rows_at_the_same_time_go_by_their_place_in_the_files(tmp_path, threads):
+    """The rows come from many row groups at once. Among those at one time, the last one matches a later row, and
+    the first one an earlier row."""
+    rows = [{"k": n % 2, "t": n // 48, "n": n} for n in range(96)]
+    for file in range(3):
+        pq.write_table(pa.Table.from_pylist(rows[file * 32:file * 32 + 32]), tmp_path / f"{file}.parquet", row_group_size=2)
+    session = qe.Session(qe.Runtime(cpu_threads=threads))
+    quotes = session.scan_parquet(sorted(tmp_path.glob("*.parquet")))
+    session.register("trades", pa.table({"k": [0, 1, 0, 1], "t": [0, 0, 1, 1]}))
+    trades = session.sql("SELECT * FROM trades")
+    inputs = {"all": (quotes, rows), "filtered": (quotes.filter(qe.col("n") % 5 < 2), [r for r in rows if r["n"] % 5 < 2]),
+              "limited": (quotes.limit(70), rows[:70]), "computed": (quotes.select("k", "t", (qe.col("n") + 0).alias("n")), rows)}
+    for name, (right, source) in inputs.items():
+        found = {(k, t): [r["n"] for r in source if (r["k"], r["t"]) == (k, t)] for k in (0, 1) for t in (0, 1)}
+        for direction, place in (("backward", -1), ("forward", 0)):
+            joined = trades.asof_join(right, "t", by="k", direction=direction).select("k", "t", "n")
+            for _ in range(5):
+                result = joined.collect().to_arrow().to_pylist()
+                assert {(r["k"], r["t"]): r["n"] for r in result} == {key: ns[place] for key, ns in found.items()}, name
+    both = trades.asof_join(quotes, "t", by="k").select("n").union_all(trades.asof_join(quotes, "t", by="k", direction="forward").select("n"))
+    assert both.collect().to_arrow()["n"].to_pylist() == [46, 47, 94, 95, 0, 1, 48, 49]
+
+
+@needs_parquet
+def test_narrow_decimals_do_not_stay_beside_the_wide_ones(tmp_path):
+    """A scan hands on small decimals in four bytes, and the join keeps them in sixteen. It takes no more memory than
+    with a limit, where the rows come in order and each batch goes as soon as the next one is there."""
+    columns = {f"d{c}": pa.array([n * c for n in range(600)], pa.decimal128(9, 2)) for c in range(40)}
+    pq.write_table(pa.table({"t": range(600), **columns}), tmp_path / "r.parquet", row_group_size=20)
+    peaks = []
+    for limit in (None, 10_000):
+        runtime = qe.Runtime(cpu_threads=1)
+        session = qe.Session(runtime)
+        right = session.scan_parquet(tmp_path / "r.parquet")
+        joined = session.from_arrow(pa.table({"t": [599]})).asof_join(right.limit(limit) if limit else right, "t")
+        assert joined.collect().to_arrow()["d39"].to_pylist() == [599 * 39]
+        peaks.append(runtime.stats()["peak_working_bytes"])
+    assert peaks[0] <= peaks[1] * 1.05
+
+
+@needs_parquet
 def test_filters_and_other_stages_around_it(session, files):
     left, right = session.scan_parquet(files / "left.parquet"), session.scan_parquet(files / "right.parquet")
     joined = left.filter(qe.col("t") >= 500).asof_join(right.filter(qe.col("v") != 2), "t", by="key")

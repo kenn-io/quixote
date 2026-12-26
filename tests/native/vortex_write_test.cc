@@ -2,6 +2,8 @@
 // WriteVortex publishes a complete file or nothing, charges the batch in flight
 // to the writing query, and never lets a later scan see a replaced file's footer.
 #include "quixote/vortex.h"
+#include "batch.h"
+#include "memory.h"
 #include "vortex/file_sink.h"
 #include "vortex/publish.h"
 #include "vortex/write.h"
@@ -14,8 +16,12 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <latch>
+#include <optional>
+#include <span>
 #include <sys/stat.h>
 #include <thread>
+#include <utility>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -172,6 +178,31 @@ class PausingSource final : public BatchSource {
   bool paused_ = false, released_ = false;
 };
 
+// Vortex drops what a file holds that is not finished in one of its tasks. It runs these only while a thread is in one of
+// its calls, and there may be no other one for a long time.
+void AbortFreesTheBatches() {
+  constexpr uint64_t kRows = 100'000;
+  const TempDir dir;
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto vortex = detail::vortex::SharedSession({});
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  const auto budget = std::make_shared<detail::QueryBudget>(ledger, 64 << 20);
+  for (const int batches : {0, 1, 2, 7}) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      detail::vortex::FileSink sink(*vortex, dir.File("aborted.vortex"), schema);
+      for (int i = 0; i < batches; ++i) {
+        auto values = detail::MutableBuffer::Allocate(budget, kRows * sizeof(int64_t));
+        std::ranges::generate(std::span(reinterpret_cast<int64_t*>(values.data()), kRows), [n = static_cast<uint64_t>(i)]() mutable { return static_cast<int64_t>(n = n * 7919 + 1); });
+        const std::vector<detail::Column> columns{{std::move(values).Freeze()}};
+        sink.Push(detail::MakeBatch(budget, schema, kRows, columns));
+      }
+      sink.Abort();
+      const auto stats = ledger->stats();
+      CHECK(stats.working_live_bytes == 0 && stats.held_bytes == 0);
+    }
+  }
+}
+
 void CancelLeavesNoFile() {
   TempDir dir;
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
@@ -192,6 +223,56 @@ void CancelLeavesNoFile() {
   CHECK(cancelled);
   CHECK(OnlyFile(dir, ""));
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// After its three rows, the LIMIT needs no more from the source, but the read that has begun can still fail. The new
+// file must wait for it: a write that reports an error has not replaced the old one.
+void WaitsForAReadAfterALimit() {
+  struct Late final : BatchSource {
+    Late(Table t, bool f) : table(std::move(t)), fails(f) {}
+    const Schema& schema() const override { return table.schema(); }
+    std::optional<Batch> Next() override {
+      if (!std::exchange(given, true)) return table.batches()[0];
+      began.count_down(); may_end.wait();
+      if (fails) throw EngineError(ErrorCode::IO, "a later row");
+      return {};
+    }
+    void RequestCancel() noexcept override {}
+    const Table table;
+    const bool fails;
+    bool given = false;
+    std::latch began{1}, may_end{1};
+  };
+  // Hands on the first rows once the source is at its second read. After the LIMIT there would be none.
+  struct Pass final : FunctionEvaluator {
+    explicit Pass(Late& l) : late(l) {}
+    Batch Evaluate(const Batch& arguments) override { late.began.wait(); return arguments; }
+    void RequestCancel() noexcept override {}
+    Late& late;
+  };
+  TempDir dir;
+  const auto path = dir.File("late.vortex"), other = dir.File("other.vortex");
+  for (const bool fails : {false, true}) {
+    auto runtime = MakeTestRuntime({4, 2, 256 << 20});
+    Session session(runtime, 32 << 20);
+    std::ofstream(path) << "original";
+    const auto late = std::make_shared<Late>(Ids(session, 5).Collect(), fails);
+    session.RegisterFunction("acme_pass", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<Pass>(*late); }});
+    std::optional<ErrorCode> error;
+    std::thread writer([&] {
+      try { WriteVortex(session.Sql("SELECT acme_pass(id) AS id FROM s LIMIT 3", {{"s", session.FromSource(late)}}), path, {.overwrite = true}); }
+      catch (const EngineError& e) { error = e.code(); }
+    });
+    late->began.wait();
+    // A writer that did not wait would replace the file while the same threads write these.
+    for (int i = 0; i < 50; ++i) WriteVortex(Ids(session, 3), other, {.overwrite = true});
+    const bool kept = FileBytes(path) == "original";
+    late->may_end.count_down();
+    writer.join();
+    CHECK(kept && error == (fails ? std::optional(ErrorCode::IO) : std::nullopt));
+    if (fails) CHECK(FileBytes(path) == "original");
+    else CHECK(Int64s(ScanVortex(session, path).Collect(), 0) == (std::vector<Cell>{0, 1, 2}));
+  }
 }
 
 // Cancelling at different points of an overwrite either leaves the original
@@ -390,7 +471,9 @@ int main() {
   InPlaceRewriteWithRestoredMtime(session);
   NestedColumns(session);
   FailureLeavesNoFile(session);
+  AbortFreesTheBatches();
   CancelLeavesNoFile();
+  WaitsForAReadAfterALimit();
   SmallBudget();
   CancelledOverwriteKeepsOriginal();
   StagingUsesOwnerOnlyDirectoryAndFile();

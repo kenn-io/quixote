@@ -187,6 +187,9 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   // like the column that it reads.
   std::vector<Expr> renamed;
   std::vector<std::string> output_names;
+  // Computes what the functions read together with the right rows, and not in a stage of its own.
+  std::vector<Expr> columns;
+  for (const auto& field : right.schema.fields) columns.push_back(Col(field.name));
   for (const auto& expression : aggregates) {
     const auto& node = ExprAccess::Get(expression);
     if (node.op != Op::Alias || node.name.empty())
@@ -198,9 +201,16 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     auto name = "aggregate" + std::to_string(renamed.size());
     const auto& taken = right.schema.fields;
     while (std::ranges::find(taken, name, &Field::name) != taken.end()) name += '_';
-    renamed.push_back(ExprAccess::Make(*node.left).Alias(std::move(name)));
+    auto function = *node.left;
+    if (function.left && function.left->op != Op::Column) {
+      auto input = "input of " + name;
+      while (std::ranges::find(taken, input, &Field::name) != taken.end()) input += '_';
+      columns.push_back(ExprAccess::Make(*function.left).Alias(input));
+      function.left = std::make_shared<const ExprNode>(ExprAccess::Get(Col(input)));
+    }
+    renamed.push_back(ExprAccess::Make(std::move(function)).Alias(std::move(name)));
   }
-  const auto windowed = BindWindow(right, keys, {{time}}, renamed, frame);
+  const auto windowed = BindWindow(BindSelect(right, columns), keys, {{time}}, renamed, frame);
   const auto& bound = *windowed.upstream->window;
   const auto& source = *windowed.upstream->upstream->upstream;  // Below the sort, with the values as columns.
   const auto& output = windowed.schema.fields;
@@ -213,8 +223,11 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   result.aggregates.include_start = start.included;
   result.aggregates.include_end = end.included;
 
-  auto inputs = BindInput(source.schema);
-  inputs.upstream = std::make_shared<BoundPlan>(source);
+  // If the values are computed by a projection, this picks its columns there, and is no stage of its own.
+  const bool fused = !source.aggregate && !source.ExtendsRows() && !source.single_row && source.order.empty() &&
+                     !source.row_limit && source.distinct == BoundPlan::Distinct::None;
+  auto inputs = fused ? source : BindInput(source.schema);
+  if (!fused) inputs.upstream = std::make_shared<BoundPlan>(source);
   auto values = std::exchange(inputs.values, {});
   inputs.schema.fields.clear();
   const auto add = [&](size_t column, std::string name) {
@@ -235,6 +248,8 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   for (size_t i = 0; i < output_names.size(); ++i) {
     result.outputs.push_back(output[first_output + i]);
     result.outputs.back().name = output_names[i];
+    result.nested.emplace_back();
+    if (windowed.values[first_output + i]->op == Op::DecodeKey) result.nested.back() = std::exchange(result.outputs.back().type, Type::LargeBinary());
   }
   result.plan = std::move(inputs);
   return result;

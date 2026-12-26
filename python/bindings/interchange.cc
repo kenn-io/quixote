@@ -284,7 +284,17 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     catch (...) { error->Rethrow(); throw; }
     pending->owns = true;
     stream->release = nullptr;
-    return std::make_unique<PyQuery>(session.value->FromSource(std::move(source)), session.value);
+    if (!detail::interop::HasColumns(*source->inner))
+      return std::make_unique<PyQuery>(session.value->FromSource(std::move(source)), session.value);
+    // Once the plan is known, the stream gives only the columns that the query reads. It can do that for one execution.
+    auto open = [inner = source->inner, error, opened = std::make_shared<std::atomic<bool>>(false)](
+        const ScanRequest& request) -> std::shared_ptr<BatchSource> {
+      if (opened->exchange(true)) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
+      auto part = std::make_shared<PythonSource>(error);
+      part->inner = detail::interop::SelectColumns(inner, request.columns);
+      return part;
+    };
+    return std::make_unique<PyQuery>(session.value->FromSource(source->schema(), std::move(open)), session.value);
   }
   throw nb::type_error("input must implement __arrow_c_array__ or __arrow_c_stream__");
 }

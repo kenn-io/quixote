@@ -6,6 +6,32 @@
 namespace quixote::detail::vortex {
 namespace {
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
+
+// Counts the array in `count` until it is released.
+void CountUntilReleased(ArrowArray& array, std::shared_ptr<std::atomic<size_t>> count) {
+  struct Counted {
+    ArrowArray array;
+    std::shared_ptr<std::atomic<size_t>> count;
+  };
+  auto* counted = new Counted{array, std::move(count)};
+  ++*counted->count;
+  array.private_data = counted;
+  array.release = [](ArrowArray* released) {
+    const std::unique_ptr<Counted> inner(static_cast<Counted*>(released->private_data));
+    interop::Release(&inner->array);
+    --*inner->count;
+    released->release = nullptr;
+  };
+}
+
+// Vortex has no threads of its own. It runs its tasks while somebody waits for the result of a call, also those that drop
+// what an aborted file holds. A file that cannot be created is such a call. It takes no other work, and leaves nothing.
+void RunVortexTasks(const vx_session* session) {
+  const DtypeHandle dtype(vx_dtype_new_null());
+  ErrorSlot opened, closed;
+  if (auto* sink = vx_array_sink_open_file(session, View(std::string_view("")), dtype.get(), opened.out()))
+    vx_array_sink_close(sink, closed.out());
+}
 }  // namespace
 
 FileSink::FileSink(const SessionHandle& session, const std::string& path, const Schema& schema)
@@ -34,6 +60,13 @@ void FileSink::Push(const Batch& batch) {
     interop::Release(&schema);
     throw;
   }
+  try {
+    CountUntilReleased(array, unreleased_);
+  } catch (...) {
+    interop::Release(&schema);
+    interop::Release(&array);
+    throw;
+  }
   ErrorSlot error;
   // Consumes both Arrow structs. A record batch has no top-level validity.
   ArrayHandle converted(vx_array_from_arrow(session_, &array, &schema, false, error.out()));
@@ -50,6 +83,9 @@ void FileSink::Close() {
 }
 
 void FileSink::Abort() noexcept {
-  if (sink_) vx_array_sink_abort(std::exchange(sink_, nullptr));
+  if (!sink_) return;
+  vx_array_sink_abort(std::exchange(sink_, nullptr));
+  // Once is enough, unless another thread runs one of these tasks at this moment. Then that thread frees the batch.
+  for (int i = 0; i < 3 && *unreleased_; ++i) RunVortexTasks(session_);
 }
 }  // namespace quixote::detail::vortex

@@ -53,7 +53,7 @@ the query uses them.
 - **Dates and text.** Use `Col("shipped").DateDiffDays(Col("ordered"))` for
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
-  to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
+  or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
   `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
@@ -76,6 +76,9 @@ the query uses them.
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
   `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
+  `bars.FillGaps("minute", {"sym"}, {1, "minute"}, {.carry = {"close"}, .zero = {"volume"}})` adds the
+  [missing rows of a series](semantics.md#missing-rows-of-a-series).
+  In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
   cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
@@ -149,25 +152,41 @@ you already have an Arrow C Stream of the requested columns, return
   key itself. If the source asks a server, the server sees them. So the application
   should decide about it. A library that provides the source should ask and not turn it
   on by itself.
-- **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
-  not stop computation. It does keep that thread from reading Parquet files and from
-  calling [your functions](#call-your-own-function). Raise `RuntimeOptions::io_threads`
-  if sources wait often.
+- **Waiting.** `open` and `Next()` may wait for a server as long as they like. Each
+  call runs on a thread that has nothing else to do, so other queries, files and
+  [your functions](#call-your-own-function) go on meanwhile. Quixote starts such a thread
+  when it needs one, and it ends after about two seconds without work. If the system
+  gives no more threads, calls take turns on those that are there. One that waits for long
+  then holds up the others, even in the same query. Only if there is no such thread at all
+  does the query fail with `ErrorCode::ResourceLimit`. A query keeps its
+  [memory budget](semantics.md#memory-budgets) while its source waits. Give sessions small
+  budgets if many of them wait, or the next query has to wait for memory.
+- **Limits of a server.** Sources wait at the same time, however many there are.
+  `RuntimeOptions::io_threads` limits only local files. If a server allows a certain number of
+  requests, count them in your code, for example with a semaphore. The wait for it must
+  end when the query is cancelled.
+- **Reading ahead.** While other queries are at work and `Next()` answers within 50 µs,
+  Quixote calls it again at once, for up to 32,768 rows more than the query needs at the
+  moment. So small batches cost less then. If a `LIMIT` can end the query early, it asks
+  for one batch at a time.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
-  of a pool. The waiting call holds an I/O thread, and the other source may need that
-  thread before it can finish. C++ uses one I/O thread by default, so two queries at
-  the same time are enough to hang both. More threads only make it less likely. Borrow
-  a connection at the start of each `Next()` and give it back at the end. If a source
-  has to keep its connection, for example for an open cursor, throw an error when the
-  pool is empty instead of waiting.
+  of a pool. Quixote calls the other source again only when its query needs more rows,
+  and that can be after yours. Borrow a connection at the start of each `Next()` and
+  give it back at the end. If a source has to keep its connection, for example for an
+  open cursor, throw an error when the pool is empty instead of waiting.
 - **Cancelling.** When a query is cancelled or a `LIMIT` has enough rows, Quixote
   calls `RequestCancel()` at most once, usually while `Next()` still waits on
   another thread. Make `Next()` return soon, with `std::nullopt` or an
   `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
   `Session::Cancel()` can return while `Next()` still runs, but the query does not
-  end before `Next()` returns. `open` cannot be cancelled, so connect in `Next()`
-  instead.
+  end before `Next()` returns. If it never returns, `Close()` of its session or runtime
+  never does either, as in earlier versions, but other sessions now go on.
+- **Cancelling `open`.** `open` can connect to a server too. There is no source yet
+  that Quixote could call, so `open` gets a `CancelToken` in `ScanRequest::cancel`. Its
+  rules are those for [a lookup that waits](#cancel-a-lookup-that-waits). You can keep
+  the token and use it in `Next()` as well. It is cancelled just before
+  `RequestCancel()`, so you need only one of the two. This part is experimental.
 - **Lifetime.** `open` lives as long as any query made from it. Let it own what
   it uses. The source is destroyed after its last batch, on an error, or when the
   query ends, on any thread. A batch can outlive the source, the session and the
@@ -276,10 +295,14 @@ The program prints `now=140` and `change=20`.
   Otherwise each statement has its own object, also in a script and on other threads.
 - **Calls inside calls.** While you plan such a view, Quixote asks the same object for its
   tables. So do not hold a lock that your lookup takes.
-- **How long it lives.** Until the statement is planned, or fails. No row has been read then.
+- **How long it lives.** Until the statement is planned, or fails, and before it runs.
   So the queries that you return must keep what they need, for example a pin of the snapshot.
   A plan can run several times or never. Only an `INSERT` into the catalog keeps the object
   until its end.
+- **SQL that you run.** Return the query of a view without running it, if you can. If you call
+  `Collect()` in a lookup, rows are read while your object still lives, and the statement reads
+  the same tables again. So they need a source that can be opened several times, as in
+  `FromSource(schema, open)`.
 - **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
   **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression,
   and they stand before the alias.
@@ -367,7 +390,10 @@ The program prints `cancelled`.
   `Cancel()`. If the statement was cancelled before, it runs at once on your own
   thread. Several callbacks run in no particular order.
 - **What it must not do.** It must not wait, use the session, or take a lock that you
-  hold while you call the session. Quixote drops an exception from it.
+  hold while you call the session. Above all, it must not wait until the call that it is
+  to end has returned, such as a lookup or `Next()`. That call waits for the callback in
+  turn, when it destroys the object that `OnCancel` returned. Quixote drops an exception
+  from it.
 - **How long it stays.** Keep the object that `OnCancel` returns. Its destructor takes
   the callback back, and waits if the callback runs at that moment. After that you can
   free what the callback uses. Do not destroy it under a lock that the callback takes.
@@ -483,9 +509,9 @@ The details:
 This feature is experimental and can still change.
 
 `Session::RegisterFunction` lets SQL call a function that your application computes,
-for example by asking a remote service. You give its name, the types of its arguments
-and of its result, and a function that makes a `FunctionEvaluator`. Quixote passes the
-arguments to it in batches.
+for example by asking a remote service. You give its name and a `ScalarFunction`: the
+types of its arguments and of its result, and `open`, which makes a `FunctionEvaluator`.
+Quixote passes the arguments to that in batches.
 
 ```cpp
 --8<-- "examples/cpp/scalar_function.cc"
@@ -522,18 +548,20 @@ The program prints `most=2`.
   query.
 - **Threads.** Each run of a query makes its own evaluators and calls each of them from
   one thread at a time. Runs can overlap.
-- **Waiting.** `Evaluate` runs on an I/O thread. As with a data source above, it may
-  wait for a server, but not for something that another evaluator or source keeps
-  between its calls. Borrow a connection for each call.
-- **I/O threads.** C++ uses one by default, and a call that waits holds it, so no query
-  of that runtime can read a file meanwhile. If your function waits, set
-  `RuntimeOptions::io_threads` higher than the number of calls that can wait at the
-  same time. Each call in the SQL of a running query takes one thread at most.
+- **Waiting.** As with a data source above, `open` and `Evaluate` may wait for a server as
+  long as they like, and nothing else waits for them. They must not wait for something that
+  another evaluator or source keeps between its calls. Borrow a connection for each call.
+- **Limits.** Each call in the SQL of a running query is made for one batch at a time.
+  Different calls and queries run at the same time, however many there are. If a server
+  allows only a certain number of requests, count them in your code. A function that
+  computes instead of waiting takes a core beside the CPU threads of the runtime.
 - **Cancelling.** Quixote calls `RequestCancel()` when the query is cancelled or needs
   no more rows. The call comes at most once, on any thread, and can come just before
   `Evaluate` starts, so remember it. Make `Evaluate` return soon, with any batch or by
   throwing an `EngineError` of `ErrorCode::Cancelled`. Any other exception fails the
-  query. The query ends only after `Evaluate` returns. Set your own timeouts.
+  query. The query ends only after `Evaluate` returns. Set your own timeouts. For the
+  time before there is an evaluator, `open` gets a `CancelToken` in
+  `CallRequest::cancel`. It works as for a [data source](#read-your-own-data-source).
 - **Errors.** An exception ends the query and reaches the caller unchanged. Return null
   for a row that has no answer.
 - **Memory.** Quixote borrows your result, as with a data source.
@@ -650,11 +678,12 @@ to read the preceding Int64 sale, with zero for the first sale in each region.
 Pass a frame last to choose the rows that aggregates read:
 `{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
 and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+Add `WindowFrame::Exclude::Following` to leave out later rows with the same key.
 See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates and set operations write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
 
 ## Nested Arrow columns
 
@@ -663,7 +692,8 @@ describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
 Pass a `Field` to either list constructor to preserve the item name, nullability
 and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
 on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
-constructs a non-null struct in the given order.
+constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
+makes a list of these values in each row. They need a common type.
 
 Build a map with `Type::Map(key_type, item_type)`. The overload taking two
 fields preserves their names, nullability and metadata. The key field must

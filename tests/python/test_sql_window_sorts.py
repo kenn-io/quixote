@@ -1,4 +1,6 @@
 """How many sorts window functions of one statement need, with results compared against DuckDB 2.0.1."""
+from decimal import Decimal
+
 import duckdb
 import pyarrow as pa
 import pytest
@@ -49,6 +51,65 @@ def test_window_functions_share_a_sort(columns, sorts, threads):
         table = result.to_arrow().sort_by("id")
         assert table.to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
         assert [operator["name"] for operator in result.profile.operators].count("Sort") == sorts
+
+
+@pytest.mark.parametrize("columns, windows", [
+    ("percent_rank() OVER (ORDER BY v) AS a", 1),
+    ("percent_rank() OVER (ORDER BY v) AS a, cume_dist() OVER (ORDER BY v) AS b, ntile(5) OVER (ORDER BY v, id) AS c", 2),
+    ("v * 100 / sum(v) OVER () AS a, row_number() OVER (ORDER BY id) AS b, max(v) OVER () AS c", 1),
+    # It goes along with a function that needs one thread too.
+    ("sum(d) OVER (ORDER BY id) AS a, sum(v) OVER () AS b", 1),
+    # A sum whose last digits depend on the order stays by itself.
+    ("sum(v) OVER (ORDER BY id) AS a, sum(d) OVER () AS b", 2),
+    ("sum(v) OVER () AS a, count(*) OVER () AS b", 1),
+    # The sum needs one thread. The count does not, but a window of its own would cost a second sort.
+    ("count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, "
+     "sum(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS b", 1),
+    ("count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, "
+     "sum(d) OVER (ORDER BY id) AS b, row_number() OVER (ORDER BY id) AS c", 2),
+])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_totals_of_all_rows_need_no_window_of_their_own(columns, windows, threads):
+    query = f"SELECT id, {columns} FROM t"
+    with qe.Session(make_runtime(cpu_threads=threads)) as session, duckdb.connect() as duck:
+        duck.register("t", ROWS)
+        result = session.sql(query, tables={"t": ROWS}).collect(profile=True)
+        assert result.to_arrow().sort_by("id").to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
+        assert [operator["name"] for operator in result.profile.operators].count("Window") == windows
+
+
+def test_a_second_sort_takes_few_results_along():
+    # row_number() has a window of its own beside the sum of d, which needs one thread. The other two would not need one,
+    # but their results would have to go through the second sort. With little memory that means to disk.
+    end = "OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
+    query = f"SELECT id, row_number() OVER (ORDER BY id) AS a, sum(v) {end} AS b, sum(d) {end} AS c, sum(v) OVER () AS e FROM t"
+    with qe.Session(make_runtime(cpu_threads=4)) as session, duckdb.connect() as duck:
+        duck.register("t", ROWS)
+        result = session.sql(query, tables={"t": ROWS}).collect(profile=True)
+        assert result.to_arrow().sort_by("id").to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
+        first, second = [op["detail"].split(", ") for op in result.profile.operators if op["name"] == "Sort"]
+        assert len(second) == len(first) + 1
+
+
+def test_sums_to_the_end_fit_although_the_rows_before_do_not():
+    # The first two rows together need more than 38 digits, and more than 128 bits. No result does.
+    large = Decimal(99 * 10**36)
+    t = pa.table({"id": [3, 1, 2], "d": pa.array([-large, large, large], pa.decimal128(38, 0))})
+    query = "SELECT id, sum(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s FROM t ORDER BY id"
+    with qe.Session(make_runtime(cpu_threads=4)) as session:
+        assert session.sql(query, tables={"t": t}).collect().to_arrow()["s"].to_pylist() == [large, Decimal(0), -large]
+
+
+@pytest.mark.parametrize("total", ["count(DISTINCT v)", "sum(DISTINCT v)", "min(p)", "min(d)"])
+def test_a_total_that_needs_one_thread_takes_no_other_function_along(total):
+    # The sort cannot find such a total, so it keeps a window of its own.
+    query = f"SELECT id, sum(v) OVER (ORDER BY id) AS a, {total} OVER () AS b FROM t"
+    with qe.Session(make_runtime(cpu_threads=4)) as session, duckdb.connect() as duck:
+        duck.register("t", ROWS)
+        result = session.sql(query, tables={"t": ROWS}).collect(profile=True)
+        assert result.to_arrow().sort_by("id").to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
+        assert [operator["name"] for operator in result.profile.operators].count("Window") == 2
+        assert "Window.Rows" in {span["name"] for span in result.profile.spans}
 
 
 def test_sharing_a_sort_does_not_hide_an_invalid_frame():

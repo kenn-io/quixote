@@ -342,9 +342,10 @@ def test_python_greatest_and_least():
             qe.least(qe.col("a"))
         with pytest.raises(TypeError):
             q.select(qe.greatest(qe.col("a"), qe.col("s1"))).collect()
-        nested_q = s.from_arrow(pa.record_batch({"x": pa.array([[1], [2]]), "y": pa.array([[3], [4]])}))
+        nested_q = s.from_arrow(pa.table({"x": pa.array([[1], [4]]), "y": pa.array([[3], [2, 5]]), "n": [1, 2]}))
         with pytest.raises(TypeError):
-            nested_q.select(qe.greatest(qe.col("x"), qe.col("y"))).collect()
+            nested_q.select(qe.greatest(qe.col("x"), qe.col("n")))
+        assert pa.table(nested_q.select(qe.greatest(qe.col("x"), qe.col("y")).alias("g")).collect())["g"].to_pylist() == [[3], [4]]
 
 
 def test_python_try_cast():

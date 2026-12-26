@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "table_source.h"
+#include "cancel_token.h"
+#include "memory.h"
 #include "pipeline.h"
 #include "scan_predicate.h"
 #include "stack_guard.h"
@@ -40,6 +42,11 @@ void CheckSchema(const Schema& expected, const Schema& actual) {
   throw EngineError(ErrorCode::Type, message + " in its metadata");
 }
 
+std::optional<Batch> ReadNext(BatchSource& source) {
+  const ApplicationCall call;
+  return source.Next();
+}
+
 class OpenedSource final : public BatchSource {
  public:
   OpenedSource(Schema schema, ScanRequest request, std::shared_ptr<const OpenSource> open,
@@ -53,29 +60,32 @@ class OpenedSource final : public BatchSource {
     std::optional<Batch> batch;
     try {
       if (!source_ && !Open(query)) {
-        Drop();
+        Drop(query);
         return {};
       }
-      batch = source_->Next();
+      batch = ReadNext(*source_);
       if (batch) CheckSchema(schema_, batch->schema());
     } catch (...) {
-      Drop();
+      Drop(query, true);
       throw;
     }
-    if (!batch) Drop();
+    if (!batch) Drop(query);
     return batch;
   }
 
   void RequestCancel() noexcept override {
     // Next() can end the read while the host handles this call. As in Drop().
+    CancelledTokens to_tell;
     std::shared_ptr<const OpenSource> open;
     std::shared_ptr<BatchSource> source;
     {
       std::lock_guard lock(mutex_);
       if (std::exchange(cancelled_, true)) return;
+      cancel_.Cancel(to_tell);
       open = open_;
       source = source_;
     }
+    to_tell.Tell();
     if (source) source->RequestCancel();
   }
 
@@ -115,7 +125,11 @@ class OpenedSource final : public BatchSource {
     }
     auto request = request_;
     if (!AddBounds(request)) return false;
-    auto source = (*open_)(request);
+    request.cancel = cancel_.token();
+    auto source = [&] {
+      const ApplicationCall call;
+      return (*open_)(request);
+    }();
     if (!source) throw EngineError(ErrorCode::Invalid, "table source returned no batch source");
     if (!Input::Claim(*source))
       throw EngineError(ErrorCode::Invalid, "table source returned a batch source that is already in use");
@@ -130,12 +144,20 @@ class OpenedSource final : public BatchSource {
 
   // Ends the read. The host's destructors run without the lock, the source's
   // before those of the captures of `open`, which it may refer to.
-  void Drop() noexcept {
+  // `failed` says that this ends the query too.
+  void Drop(const QueryState* query, bool failed = false) noexcept {
+    CancelledTokens to_tell;
     std::shared_ptr<const OpenSource> open;
     std::shared_ptr<BatchSource> source;
-    std::lock_guard lock(mutex_);
-    open.swap(open_);
-    source.swap(source_);
+    {
+      std::lock_guard lock(mutex_);
+      open.swap(open_);
+      source.swap(source_);
+      // RequestCancel() can still be on its way here, and finds nobody then.
+      if (failed || (query && query->IsTerminal())) cancel_.Cancel(to_tell);
+      else cancel_.End();
+    }
+    to_tell.Tell();
   }
 
   const Schema schema_;
@@ -147,6 +169,7 @@ class OpenedSource final : public BatchSource {
   std::shared_ptr<BatchSource> source_;
   std::mutex mutex_;  // Guards cancelled_ and changes to open_ and source_.
   bool cancelled_ = false;
+  CancelSource cancel_;  // For the host. It ends with the read.
 };
 }  // namespace
 
@@ -239,7 +262,7 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
 
 std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query) {
   if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query);
-  return source.Next();
+  return ReadNext(source);
 }
 }  // namespace quixote::detail
 

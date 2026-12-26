@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "distinct_group.h"
+#include "group_keys.h"
 #include "kernels_ext.h"
 #include "kernels_visit.h"
 #include "string_ops_view.h"
@@ -148,12 +149,9 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
                (in.valid.empty() || stored_valid[i2] == vdata[r2]);
       });
     } else {
-      compare_rows([&](int row, uint32_t id) {
-        const size_t roff = static_cast<size_t>(row) * width;
-        const size_t ioff = static_cast<size_t>(id) * width;
-        return std::equal(kdata + roff, kdata + roff + width, stored_keys + ioff) &&
-               (in.valid.empty() || std::equal(vdata + roff, vdata + roff + width, stored_valid + ioff));
-      });
+      const KeyRows rows{kdata, vdata}, stored{stored_keys, stored_valid};
+      out = in.valid.empty() ? DifferentKeys<false>(width, count, selected, gids, rows, stored, output)
+                             : DifferentKeys(width, count, selected, gids, rows, stored, output);
     }
     *mismatches = out;
   };
@@ -186,33 +184,14 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
       std::memcpy(tbl.valid_.data() + (old_n + i) * width, in.valid.data() + selected[i] * width, width);
   };
 
-  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
-  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
-  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
   std::array<uint32_t, SwissTable::kMiniBatchLength> ids;
-
-  for (size_t begin = 0; begin < hashes.size();) {
-    const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
-    const auto ksub = keys.subspan(begin * width_, cnt * width_);
-    const auto vsub = valid.empty() ? valid : valid.subspan(begin * width_, cnt * width_);
-    const auto hsub = hashes.subspan(begin, cnt);
-    Input input{*this, ksub, vsub};
-    const int n = static_cast<int>(cnt);
-    swiss_->prefetch_blocks(n, hsub.data());
-    int num_missing = 0;
-    if (width_ == 1) {
-      num_missing = swiss_->find_one_batch(n, hsub.data(), ksub.data(), vsub.data(),
-                                           keys_.data(), valid_.data(), ids.data(), missing.data());
-    } else {
-      swiss_->early_filter(n, hsub.data(), matches.data(), slots.data());
-      swiss_->find(n, hsub.data(), matches.data(), slots.data(), ids.data(), &*temp_, equal, &input);
-      swiss_util::bit_util::bits_to_indexes(0, n, matches.data(), &num_missing, missing.data());
-    }
-    if (num_missing) {
-      swiss_->map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hsub.data(),
-                           ids.data(), &*temp_, equal, append, &input);
-    }
-    begin += cnt;
+  for (size_t begin = 0; begin < hashes.size(); begin += SwissTable::kMiniBatchLength) {
+    const auto count = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
+    Input input{*this, keys.subspan(begin * width_, count * width_),
+                valid.empty() ? valid : valid.subspan(begin * width_, count * width_)};
+    const SwissTable::OneKey one{input.keys.data(), input.valid.data(), keys_.data(), valid_.data()};
+    swiss_->map(static_cast<int>(count), hashes.data() + begin, ids.data(), &*temp_, equal, append, &input,
+                width_ == 1 ? &one : nullptr);
   }
 }
 
@@ -569,66 +548,19 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
       const uint32_t* gids, uint32_t* mismatches, uint16_t* output, void* context) {
     const auto& in = *static_cast<const Input*>(context);
     const auto& s = in.summary;
-    const size_t k = s.key_count;
-    const int64_t* sk = s.keys.data();
-    const uint8_t* sv = s.valid.data();
-    const int64_t* ik = in.keys.data();
-    const uint8_t* iv = in.valid.data();
-    uint32_t out_n = 0;
-    auto run = [&]<bool Selected>(auto pred) {
-      for (int i = 0; i < count; ++i) {
-        const auto r = Selected ? selected[i] : i;
-        if (!pred(r, gids[r])) output[out_n++] = r;
-      }
-    };
-    auto cmp = [&](auto pred) {
-      if (selected) run.template operator()<true>(pred);
-      else run.template operator()<false>(pred);
-    };
-    if (k == 1) {
-      cmp([&](int r, uint32_t id) { return sk[id] == ik[r] && sv[id] == iv[r]; });
-    } else if (k == 2) {
-      cmp([&](int r, uint32_t id) {
-        const size_t r2 = static_cast<size_t>(r) * 2;
-        const size_t i2 = static_cast<size_t>(id) * 2;
-        return sk[i2] == ik[r2] && sk[i2 + 1] == ik[r2 + 1] &&
-               sv[i2] == iv[r2] && sv[i2 + 1] == iv[r2 + 1];
-      });
-    } else {
-      cmp([&](int r, uint32_t id) {
-        const size_t ro = static_cast<size_t>(r) * k;
-        const size_t io = static_cast<size_t>(id) * k;
-        return std::equal(ik + ro, ik + ro + k, sk + io) &&
-               std::equal(iv + ro, iv + ro + k, sv + io);
-      });
-    }
-    *mismatches = out_n;
+    *mismatches = DifferentKeys(s.key_count, count, selected, gids, {in.keys.data(), in.valid.data()},
+                                {s.keys.data(), s.valid.data()}, output);
   };
   static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
     if (!count) return;
     const auto& in = *static_cast<const Input*>(context);
     auto& s = in.summary;
-    const size_t k = s.key_count;
-    const size_t old_n = s.counts.size();
-    const size_t new_n = old_n + static_cast<size_t>(count);
-    s.keys.resize(CheckedSize(new_n, k));
-    s.valid.resize(CheckedSize(new_n, k));
-    s.counts.resize(new_n, 0);
-    for (int i = 0; i < count; ++i) {
-      const size_t r = selected[i];
-      const size_t dst = (old_n + static_cast<size_t>(i)) * k;
-      const size_t src = r * k;
-      std::memcpy(s.keys.data() + dst, in.keys.data() + src, k * sizeof(int64_t));
-      std::memcpy(s.valid.data() + dst, in.valid.data() + src, k * sizeof(uint8_t));
-    }
+    s.counts.resize(AppendKeys(s.key_count, count, selected, {in.keys.data(), in.valid.data()}, s.keys, s.valid), 0);
   };
 
   std::pmr::vector<int64_t> kbuf(resource);
   std::pmr::vector<uint8_t> vbuf(resource);
   std::pmr::vector<uint32_t> hbuf(resource);
-  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
-  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
-  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
   for (; begin < total; begin += SwissTable::kMiniBatchLength) {
     const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, total - begin);
     kbuf.resize(cnt * K);
@@ -661,20 +593,8 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
     }
     Input input{out, kbuf, vbuf};
     const int n = static_cast<int>(cnt);
-    swiss.prefetch_blocks(n, hbuf.data());
-    int num_missing = 0;
-    if (K == 1) {
-      num_missing = swiss.find_one_batch(n, hbuf.data(), kbuf.data(), vbuf.data(),
-                                         out.keys.data(), out.valid.data(), ids.data(), missing.data());
-    } else {
-      swiss.early_filter(n, hbuf.data(), matches.data(), slots.data());
-      swiss.find(n, hbuf.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
-      swiss_util::bit_util::bits_to_indexes(0, n, matches.data(), &num_missing, missing.data());
-    }
-    if (num_missing) {
-      swiss.map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hbuf.data(),
-                         ids.data(), &temp, equal, append, &input);
-    }
+    const SwissTable::OneKey one{kbuf.data(), vbuf.data(), out.keys.data(), out.valid.data()};
+    swiss.map(n, hbuf.data(), ids.data(), &temp, equal, append, &input, K == 1 ? &one : nullptr);
     reduce(cnt);
   }
 }
@@ -711,11 +631,13 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
                              std::shared_ptr<QueryBudget> budget,
                              const BoundPlan& plan,
                              std::span<const DistinctOperand> operands,
-                             size_t contexts)
+                             size_t contexts, uint64_t input_rows, size_t cache_bytes)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
       contexts_(contexts),
+      input_rows_(input_rows),
+      cache_bytes_(cache_bytes),
       key_count_(plan.keys.size()),
       operands_(table_resource),
       workers_(table_resource),
@@ -777,7 +699,7 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
   }
 }
 
-void DistinctState::TryActivatePartitioned(size_t d) {
+void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   auto& op = operands_[d];
   if (op.partitioned.load(std::memory_order_acquire) || contexts_ < 2) return;
   std::lock_guard guard(op.init_mu);
@@ -789,14 +711,21 @@ void DistinctState::TryActivatePartitioned(size_t d) {
     std::lock_guard bguard(bstate.ledger->mutex);
     headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
   }
-  const size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
+  const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
+  // The more partitions, the more likely the table of each fits into a cache. Texts gain nothing by that, and groups
+  // neither: each partition has a part of most groups, and these have to be added up in the end.
+  const bool single_numbers = !key_count_ && op.layout.val_kind == LaneKind::Fixed64;
+  const size_t max_p = single_numbers ? std::max(usual_p, PartitionsThatFit(expected_rows, cache_bytes_)) : usual_p;
   size_t chosen_p = 0;
   size_t chosen_chunk = 0;
   for (size_t p = max_p; p >= 16; p >>= 1) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
       const uint64_t staging = static_cast<uint64_t>(contexts_) * p * chunk * op.layout.row_stride;
       const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
-      if (headroom >= (staging + per_part) * 3) {
+      // More than usual are only for speed. So those of all operands and the rows that wait in them may take just a
+      // small share of the memory.
+      const uint64_t waiting = static_cast<uint64_t>(p) * kFewestPassRows * op.layout.row_stride;
+      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 * operands_.size() : (staging + per_part) * 3)) {
         chosen_p = p;
         chosen_chunk = chunk;
         break;
@@ -809,7 +738,9 @@ void DistinctState::TryActivatePartitioned(size_t d) {
   op.num_partitions = chosen_p;
   op.part_shift = 64 - static_cast<unsigned>(std::countr_zero(chosen_p));
   op.chunk_rows = chosen_chunk;
+  op.more_partitions = chosen_p > usual_p;
   op.max_queued_bytes = std::clamp<size_t>(headroom / 8, 256ULL << 10, 32ULL << 20);
+  op.most_pass_rows = std::clamp(op.max_queued_bytes / (chosen_p * op.layout.row_stride), kFewestPassRows, kMostPassRows);
   op.max_recycled_chunks = std::clamp<size_t>(
       op.max_queued_bytes / std::max<size_t>(1, chosen_p * chosen_chunk * op.layout.row_stride * 2),
       1, kMaxRecycledChunks);
@@ -818,6 +749,9 @@ void DistinctState::TryActivatePartitioned(size_t d) {
     part.queue.reserve(op.max_recycled_chunks);
     part.drain_chunks.reserve(op.max_recycled_chunks);
     part.free_chunks.reserve(op.max_recycled_chunks);
+    // Partitions fill evenly. If all were due for a pass at the same time, a context that is the last one still reading
+    // could get all these passes, while the others have nothing to do.
+    if (op.more_partitions) part.pass_rows.store(kFewestPassRows + p * kFewestPassRows / chosen_p, std::memory_order_relaxed);
   }
   op.partitioned.store(true, std::memory_order_release);
 }
@@ -845,7 +779,13 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
       part.free_chunks.pop_back();
     }
   }
-  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= op.max_queued_bytes)) {
+  // With little memory left, rows wait no longer than they have to.
+  const auto scarce = [&] {
+    const auto& state = *budget_->state();
+    return total_q >= (state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed))) / 64;
+  };
+  if (allow_drain && (p_rows >= part.pass_rows.load(std::memory_order_relaxed) || total_q >= op.max_queued_bytes ||
+                      (p_rows >= kFewestPassRows && scarce()))) {
     DrainPartitionTry(d, p);
     if (op.queued_bytes.load(std::memory_order_relaxed) >= op.max_queued_bytes) {
       for (size_t off = 1; off < op.num_partitions; ++off) {
@@ -1040,10 +980,10 @@ bool DistinctState::SameTextTuple(const WorkerState& w, LaneKind value_kind, siz
 void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
                                 std::span<const Column> input, uint64_t begin,
                                 uint64_t count, Selection selection) {
+  auto& w = workers_[worker];
   const size_t total_rows = selection ? selection->size() : static_cast<size_t>(count);
   if (!total_rows) return;
 
-  auto& w = workers_[worker];
   const size_t K = key_count_;
   const size_t D = operands_.size();
 
@@ -1426,7 +1366,13 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           ++out;
         }
         tbl.InsertBatch(w.local_kbuf, w.local_vbuf, w.local_hbuf);
-        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) TryActivatePartitioned(d);
+        wo.local_rows += valid_count;
+        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
+          // Of the last rows, what comes after this tile does not count yet.
+          const double read = double(w.rows_read) - double(w.last_read) * (1 - double(tile_start + n) / double(total_rows));
+          const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);
+          TryActivatePartitioned(d, uint64_t(std::min(expected, double(kManyValues))));
+        }
         continue;
       }
 
@@ -1588,8 +1534,11 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   auto& part = op.partitions[p];
   if (!part.table) part.table.emplace(table_resource_, op.layout.tuple_types, key_count_);
   auto& tbl = *part.table;
+  // More partitions than usual have smaller tables, which take fewer bytes for a value. With half the share, they stop
+  // growing in large steps where the larger ones do.
   const auto& memory = *budget_->state();
-  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)), op.num_partitions);
+  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)),
+                  op.num_partitions * (op.more_partitions ? 2 : 1));
 
   const size_t K = key_count_;
   const size_t width = K + 1;
@@ -1718,6 +1667,8 @@ void DistinctState::DrainPartitionTry(size_t d, size_t p) {
   // tuple and its entry there. The claim is not released then: no context may
   // use this table again, and the query fails with the error the drain raised.
   DrainPartitionLoop(d, p);
+  if (operands_[d].more_partitions && part.table)
+    part.pass_rows.store(std::clamp(part.table->size(), kFewestPassRows, operands_[d].most_pass_rows), std::memory_order_relaxed);
   part.draining.store(false, std::memory_order_release);
 }
 
@@ -1759,11 +1710,21 @@ void DistinctState::PrepareFinalTasks() {
   if (final_tasks_prepared_.load(std::memory_order_acquire)) return;
   final_tasks_.clear();
   for (size_t d = 0; d < operands_.size(); ++d) {
-    if (operands_[d].partitioned.load(std::memory_order_acquire)) {
-      for (size_t p = 0; p < operands_[d].num_partitions; ++p)
-        final_tasks_.push_back({d, p, true});
-    } else {
-      final_tasks_.push_back({d, 0, false});
+    if (!operands_[d].partitioned.load(std::memory_order_acquire)) {
+      final_tasks_.push_back({d, 0, 0});
+      continue;
+    }
+    size_t waiting = SIZE_MAX;  // In the partitions of the last task, if it can take another one.
+    for (size_t p = 0; p < operands_[d].num_partitions; ++p) {
+      const auto& part = operands_[d].partitions[p];
+      const size_t rows = part.table ? SIZE_MAX : part.queued_rows.load(std::memory_order_relaxed);
+      if (waiting < kSharedTaskRows && rows <= kSharedTaskRows - waiting) {
+        ++final_tasks_.back().partitions;
+        waiting += rows;
+      } else {
+        final_tasks_.push_back({d, p, 1});
+        waiting = rows;
+      }
     }
   }
   total_final_tasks_.store(final_tasks_.size(), std::memory_order_release);
@@ -1772,24 +1733,28 @@ void DistinctState::PrepareFinalTasks() {
 
 bool DistinctState::MergeFinalStep(const FinalTask& task, FinalCursor& cursor, size_t max_rows) {
   auto& op = operands_[task.operand];
-  if (task.partitioned) {
-    // All producers have finished. Only the claimant reads this queue.
-    auto& part = op.partitions[task.partition];
+  if (task.partitions) {
+    // All producers have finished. Only the claimant reads these queues. What is in several partitions goes into the
+    // table of the first one.
     size_t rows = 0;
-    while (cursor.source < part.queue.size()) {
-      auto& chunk = part.queue[cursor.source];
-      if (rows && rows + chunk.count > max_rows) return false;
-      IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
-      rows += chunk.count;
-      chunk = StagedChunk(table_resource_);
-      ++cursor.source;
+    for (; cursor.offset < task.partitions; ++cursor.offset, cursor.source = 0) {
+      auto& part = op.partitions[task.partition + cursor.offset];
+      while (cursor.source < part.queue.size()) {
+        auto& chunk = part.queue[cursor.source];
+        if (rows && rows + chunk.count > max_rows) return false;
+        IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
+        rows += chunk.count;
+        chunk = StagedChunk(table_resource_);
+        ++cursor.source;
+      }
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.queue);
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
+      std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
+      std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
+      std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
+      std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
     }
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.queue);
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
-    std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
-    std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
-    std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
-    std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
+    cursor.offset = 0;
     return true;
   }
 
@@ -1822,7 +1787,7 @@ bool DistinctState::RunFinalStep(size_t context, GroupState* groups,
   auto& cursor = workers_[context].cursor;
   const auto& task = final_tasks_[workers_[context].claim];
   auto& op = operands_[task.operand];
-  auto& table = task.partitioned ? op.partitions[task.partition].table : workers_[0].ops[task.operand].local;
+  auto& table = task.partitions ? op.partitions[task.partition].table : workers_[0].ops[task.operand].local;
   if (cursor.phase == Phase::Merge) {
     if (!MergeFinalStep(task, cursor, max_rows)) return false;
     cursor.source = 0;
@@ -1921,7 +1886,9 @@ void DistinctState::ResetAfterSpill() {
     op.num_partitions = 0;
     op.part_shift = 0;
     op.chunk_rows = 0;
+    op.more_partitions = false;
     op.max_queued_bytes = 0;
+    op.most_pass_rows = 0;
     op.max_recycled_chunks = 0;
     op.queued_bytes.store(0, std::memory_order_relaxed);
     op.spill_worker = 0;
@@ -1930,8 +1897,10 @@ void DistinctState::ResetAfterSpill() {
   }
   for (size_t w = 0; w < contexts_; ++w) {
     auto& ws = workers_[w];
+    ws.rows_read = ws.last_read = 0;
     for (auto& wo : ws.ops) {
       wo.local.reset();
+      wo.local_rows = 0;
       wo.staging.clear();
       wo.seen_filter.clear();
       wo.filter_enabled = false;

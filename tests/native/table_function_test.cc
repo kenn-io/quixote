@@ -338,7 +338,7 @@ void ArgumentsBecomeValues() {
 void OtherArgumentsAreRefused() {
   Fixture f;
   f.session.Execute("CREATE TABLE t AS SELECT 3 AS a");
-  f.session.RegisterFunction("acme_score", {Type::Int64}, Type::Int64, []() -> std::shared_ptr<FunctionEvaluator> { return {}; });
+  f.session.RegisterFunction("acme_score", {{Type::Int64}, Type::Int64, [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> { return {}; }});
   for (const std::string sql : {"t, acme_sequence(a)", "t, acme_sequence(t.a + 1)", "t JOIN acme_sequence(t.a) s ON TRUE", "acme_sequence(sum(1))",
                                 "acme_sequence(row_number() OVER ())", "acme_sequence(missing)"})
     FAILS_AS(NotImplemented, "table function 'acme_sequence' requires constant arguments", f.session.Sql("SELECT 1 FROM " + sql));
@@ -518,7 +518,7 @@ void RegistrationRules() {
   f.session.Execute("CREATE TABLE acme_sequence AS SELECT 5::BIGINT AS acme_sequence");
   CHECK(f.Run("SELECT acme_sequence FROM acme_sequence") == Cells{5});
   // One name can stand for a function of each kind.
-  f.session.RegisterFunction("acme_sequence", {Type::Int64}, Type::Int64, []() -> std::shared_ptr<FunctionEvaluator> { return {}; });
+  f.session.RegisterFunction("acme_sequence", {{Type::Int64}, Type::Int64, [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> { return {}; }});
   CHECK(f.session.Sql("SELECT acme_sequence(a.one) FROM acme_sequence() a").schema().fields.size() == 1);
   CHECK(f.session.UnregisterFunction("acme_sequence") && f.session.UnregisterTableFunction("acme_sequence"));
 }

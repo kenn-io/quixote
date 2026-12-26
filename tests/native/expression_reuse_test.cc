@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 
 #include "check.h"
@@ -256,6 +257,51 @@ void BorrowedTextStays() {
   CHECK(keeping.evaluated < plain.evaluated);
 }
 
+// The arms of a CASE work on words of 64 rows and on blocks of 128 or 256. Any number of rows gives the same as every row
+// on its own.
+void ArmsForAnyNumberOfRows() {
+  Fixture f;
+  std::mt19937 random(3);
+  const auto a = Col("a"), b = Col("b"), d = Col("d"), s = Col("s");
+  const auto is = [&](const char* text) { return s.Equal(LitUtf8(text)); };
+  const auto number = [](int64_t value) { return Lit(value); };
+  const auto choose = [](const std::vector<std::pair<Expr, Expr>>& arms, Expr other) {
+    for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) other = IfElse(arm->first, arm->second, other);
+    return other;
+  };
+  const auto plan = BindSelect(BindInput(kSchema), {
+      choose({{is(""), a}, {a.Less(number(3)), number(5)}, {s.IsIn({"b", "cc x", "a x"}), a.Add(b)}}, number(-7)).Alias("numbers"),
+      choose({{b.IsNull(), d}, {is(" x"), LitDecimal("0.125")}, {a.Equal(number(4)), d.Add(d)}}, LitNull(Type::Decimal128(12, 2))).Alias("decimals"),
+      choose({{is("dd"), s}, {is("a").Not(), s.Upper()}}, LitUtf8("none")).Alias("texts"),
+      choose({{a.Less(number(0)), Col("f")}, {is("c").Or(b.Less(number(6))), LitNull(Type::Float64)}}, Col("f").Multiply(Col("f"))).Alias("floats"),
+      // Its last value fails for a zero, which no row takes.
+      choose({{b.Equal(number(0)), number(0)}, {is("d x"), number(1)}, {b.IsNull(), a}}, a.Modulo(b)).Alias("checked"),
+  });
+  KernelScratch scratch(&f.resource);
+  std::vector<uint64_t> counts{255, 256, 257, 300};
+  for (uint64_t count = 1; count <= 130; ++count) counts.push_back(count);
+  for (const auto count : counts) {
+    constexpr uint64_t kBegin = 3;
+    const auto input = Input(f.budget, random, kBegin + count);
+    std::vector<uint32_t> most, few;
+    for (uint32_t i = 0; i < count; ++i) (i % 3 ? most : few).push_back(i);
+    for (const auto* rows : std::initializer_list<const std::vector<uint32_t>*>{nullptr, &most, &few}) {
+      const auto show = [&](uint64_t begin, uint64_t n, Selection selection) {
+        return Show(Project(f.budget, &f.resource, scratch, plan, Columns(input), begin, n, selection));
+      };
+      std::vector<std::string> lines(plan.values.size());
+      for (uint64_t i = 0; i < count; ++i) {
+        if (rows && !std::ranges::binary_search(*rows, i)) continue;
+        std::istringstream one(show(kBegin + i, 1, {}));
+        for (auto& line : lines) { std::string cell; CHECK(std::getline(one, cell)); line += cell; }
+      }
+      std::string expected;
+      for (const auto& line : lines) expected += line + '\n';
+      CHECK(show(kBegin, count, rows ? Selection{std::span<const uint32_t>(*rows)} : Selection{}) == expected);
+    }
+  }
+}
+
 // Also if a query contains the text of a part twice, so that nothing of the two is shared.
 void EqualPartsAreFound() {
   const auto input = BindInput(kSchema);
@@ -428,6 +474,7 @@ int main() {
     SameRowsAndErrors();
     OtherRowsAreComputedAnew();
     BorrowedTextStays();
+    ArmsForAnyNumberOfRows();
     EqualPartsAreFound();
     CheapPartsAreNotKept();
     KeepsNoMoreThanAllowed();

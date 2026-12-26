@@ -281,6 +281,12 @@ def test_sql_time_bucket(session, duck, width):
     assert got.schema.types == [pa.date32(), pa.timestamp("us")]
 
 
+def test_sql_arguments_are_planned_once(session):
+    # This would not end if one of them doubled the work with every level.
+    sql = f"SELECT {'epoch_ms(' * 40}TIMESTAMP '2024-01-02 03:04:05'{')' * 40} AS a, {'time_bucket(INTERVAL 6 MONTH, ' * 30}DATE '2024-08-09'{')' * 30} AS b, epoch({'to_timestamp(epoch(' * 20}to_timestamp(5){'))' * 20}) AS c"
+    assert rows(session, sql) == [(dt.datetime(2024, 1, 2, 3, 4, 5), dt.date(2024, 7, 1), 5.0)]
+
+
 def test_sql_dates_at_the_ends_of_their_type(session):
     """A result that fits is given, also when a step on the way to it would not."""
     lowest, highest = -(2**31), 2**31 - 1  # 23 June 5877642 BC and 11 July 5881580
@@ -295,6 +301,12 @@ def test_sql_dates_at_the_ends_of_their_type(session):
         got = pa.table(session.sql(f"SELECT time_bucket(INTERVAL '{width}', d) AS b FROM ends").collect())["b"]
         assert got.type == pa.date32()
         assert got.cast(pa.int32()).to_pylist() == [(d * day - (d - monday) * day % size) // day for d in days[1:]], width
+    session.register("ends", pa.table({"d": pa.array([lowest + 400, highest], pa.date32())}))
+    got = pa.table(session.sql("SELECT time_bucket(INTERVAL 2 MONTH, d) AS b FROM ends").collect())["b"].cast(pa.int32()).to_pylist()
+    assert [lowest <= start <= d for start, d in zip(got, (lowest + 400, highest))] == [True, True] and highest - got[1] < 62
+    session.register("ends", pa.table({"d": pa.array([lowest], pa.date32())}))
+    with pytest.raises(ValueError, match="overflow"):
+        rows(session, "SELECT time_bucket(INTERVAL 2 YEAR, d) FROM ends")
     session.register("ends", pa.table({"d": pa.array([highest - 10], pa.date32())}))  # 1 July
     with pytest.raises(ValueError, match="overflow"):
         rows(session, "SELECT last_day(d) FROM ends")

@@ -229,15 +229,6 @@ def test_metadata_follows_sql_visibility(conn):
         assert cur.adbc_execute_schema("EXPLAIN ANALYZE SELECT 1").names == ["plan"]
 
 
-def test_append_with_nullable_data_reports_schema_mismatch(conn):
-    with conn.cursor() as cur:
-        strict = pa.schema([pa.field("v", pa.int64(), nullable=False)])
-        cur.adbc_ingest("strict", pa.table({"v": [1]}, schema=strict), mode="create")
-        with pytest.raises(adbc_dbapi.Error) as raised:
-            cur.adbc_ingest("strict", pa.table({"v": [2]}), mode="append")
-        assert raised.value.status_code.name == "ALREADY_EXISTS"
-
-
 def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
     import datetime
 
@@ -650,6 +641,10 @@ def test_read_parquet_parameters_and_globs(conn, tmp_path):
         assert [multi_union.field(i).type for i in range(2)] == [pa.string(), pa.string()]
         indep = cur.adbc_prepare("SELECT COALESCE(?, 'fallback') FROM read_parquet(?) WHERE ? = DATE '2024-01-01'")
         assert [indep.field(i).type for i in range(3)] == [pa.string(), pa.string(), pa.date32()]
+        element = cur.adbc_prepare("SELECT unnest([?, 1::SMALLINT]) FROM read_parquet(?)")
+        assert [element.field(i).type for i in range(2)] == [pa.int16(), pa.string()]
+        beside = cur.adbc_prepare("SELECT * FROM read_parquet(?), unnest([?, 1::SMALLINT]) AS u(x)")
+        assert [beside.field(i).type for i in range(2)] == [pa.string(), pa.int16()]
 
         # Bound single file, recursive glob, and list of parameters
         cur.execute("SELECT sum(v) FROM read_parquet(?)", (str(p1),))

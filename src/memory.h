@@ -9,6 +9,7 @@
 #include <span>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 #ifndef _WIN32
 #include <sys/types.h>
 #include <unistd.h>
@@ -22,9 +23,13 @@ namespace quixote::detail {
 
 uint64_t CurrentForkEpoch() noexcept;
 
+class QueryBudget;
 struct MemoryObserver {
   virtual ~MemoryObserver() = default;
   virtual void MemoryChanged() noexcept = 0;
+  // A budget of this size for work outside of a query, or null if so much is not free right now or a query waits for
+  // memory. Whoever has closed it calls MemoryLedger::NotifyRelease, because a query can be waiting by then.
+  virtual std::shared_ptr<QueryBudget> TryReserve(uint64_t) { return {}; }
 };
 
 // Output retains accounting, but only a weak reference to an admission observer.
@@ -58,7 +63,8 @@ struct MemoryLedger {
   }
   std::shared_ptr<SpillDirectory> spill;
   uint64_t max_spill_bytes = 0, reserved_spill_bytes = 0;
-  void ReserveSpill(uint64_t bytes);
+  // `optional` bytes can stay in memory. They get at most half of the room, since others may have no other way.
+  void ReserveSpill(uint64_t bytes, bool optional = false);
   void FinishWrite(uint64_t reserved, uint64_t written, ProfileSlot* op = nullptr) noexcept;
   void ReleaseSpill(uint64_t bytes, ProfileSlot* op = nullptr) noexcept;
   MemoryStats stats() const;
@@ -97,6 +103,12 @@ class MetadataCharge {
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState() = default;
+  // Memory of the query that it can do without, such as what a scan has read ahead. When the query runs out of memory,
+  // it calls `give_back(owner)`, on any thread. The caller can hold any lock of a stage. So that must neither allocate
+  // from the budget nor take a lock under which somebody does.
+  void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
+  // After this, nobody calls it any more.
+  void RemoveSpare(void* owner) noexcept;
   // Returns the working bytes of all queries with these, or nothing if an optional request does not fit.
   virtual std::optional<uint64_t> Reserve(uint64_t bytes, bool optional = false);
   std::optional<uint64_t> Claim(uint64_t bytes, bool optional, uint64_t& usage);
@@ -127,6 +139,14 @@ struct BudgetState {
   };
   uint64_t reservation;
   MetadataCharge metadata;
+
+ private:
+  struct Spare {
+    void* owner;
+    void (*give_back)(void* owner) noexcept;
+  };
+  std::mutex spare_mutex_;
+  std::vector<Spare> spare_;
 };
 
 class QueryBudget {
@@ -165,12 +185,16 @@ class BudgetResource : public std::pmr::memory_resource {
  public:
   explicit BudgetResource(const std::shared_ptr<QueryBudget>& budget,
       std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
-  void Export();
+  uint64_t Export();  // as for a Buffer
+  bool SameBudget(const BudgetResource& other) const noexcept { return state_ == other.state_; }
+  // What is allocated through this resource right now.
+  uint64_t live() const noexcept { return live_bytes_.load(std::memory_order_relaxed); }
   const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
  private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;
   void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
   bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
+  friend class Buffer;
   std::shared_ptr<BudgetState> state_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   MetadataCharge metadata_;
@@ -208,6 +232,44 @@ struct ResourceAllocator {
   std::shared_ptr<BudgetResource> resource;
 };
 
+// While a thread has one of these, memory of the application that it lets go of stays in `kept`. The runtime has one around
+// each step of a query, and frees `kept` afterwards. When the last reference to such memory goes, a release function runs,
+// which is code of the application: it can wait for what other steps do, or cancel the query. In the middle of a step
+// that could be under any lock, or with an error on its way that nobody knows of yet.
+class ReleaseScope {
+ public:
+  explicit ReleaseScope(std::vector<std::shared_ptr<void>>& kept) noexcept;
+  ~ReleaseScope();
+  ReleaseScope(const ReleaseScope&) = delete;
+  ReleaseScope& operator=(const ReleaseScope&) = delete;
+  // Whether this thread keeps nothing.
+  static bool Empty() noexcept;
+  // Hands `owner` to the scope of this thread, if there is one.
+  static void Keep(std::shared_ptr<void>& owner) noexcept;
+
+ private:
+  friend class ApplicationCall;
+  ReleaseScope* const outer_;
+  std::vector<std::shared_ptr<void>>& kept_;
+  int in_application_ = -1;  // See ApplicationCall.
+};
+
+// Around a call of the application that can wait, such as the next read of a source. It can let go of memory of its own
+// and then wait for that in the same call, so this memory goes at once. But while an exception leaves the call, a
+// ReleaseScope keeps it: the query does not know of the error yet.
+class ApplicationCall {
+ public:
+  // With false, for the part of a source or a file that is code of the engine again.
+  explicit ApplicationCall(bool application = true) noexcept;
+  ~ApplicationCall();
+  ApplicationCall(const ApplicationCall&) = delete;
+  ApplicationCall& operator=(const ApplicationCall&) = delete;
+
+ private:
+  ReleaseScope* const scope_;
+  const int outer_;
+};
+
 class Allocation;
 
 // Immutable views share one allocation owner, including its original full charge.
@@ -218,11 +280,23 @@ class Buffer {
   std::size_t size() const noexcept { return length_; }
   // The size of the whole allocation this view keeps alive.
   std::size_t capacity() const noexcept;
+  struct Storage {
+    // What is freed as a whole: an allocation of the engine, or everything that one import from outside brought along.
+    const void* origin = nullptr;
+    const void* data = nullptr;  // the part of it that this view keeps alive, with `bytes`
+    std::size_t bytes = 0;
+  };
+  Storage storage() const noexcept;
+  // Whether another view keeps the same allocation alive too.
+  bool shared() const noexcept { return owner_.use_count() > 1; }
   bool ChargedTo(const QueryBudget& budget) const noexcept;
+  bool ChargedTo(const BudgetResource& resource) const noexcept;  // to the budget of the resource
   Buffer Slice(std::size_t offset, std::size_t length) const;
   // Detach a view from a larger allocation before retaining it by visible size.
   void Compact(const std::shared_ptr<QueryBudget>& budget);
-  void Export() const;
+  // Moves the allocation from the working memory of its query to what the caller holds. Returns its bytes, or 0 if
+  // it was there already or came from outside.
+  uint64_t Export() const;
   Buffer ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                     std::pmr::unordered_map<const void*, Buffer>& owners) const;
   static Buffer Copy(const std::shared_ptr<QueryBudget>& budget,

@@ -76,6 +76,9 @@ class PageInput {
   // A sequential chunk can contain index pages after its final leaf value.
   bool FinishChunk();
   int64_t page_offset() const { return offset_; }
+  // Where what is read one after the other ends: the chunk, or with locations the page or what comes before the pages.
+  int64_t part_end() const { return offset_ + remaining_; }
+  std::span<const PageLocation> locations() const { return locations_; }
   void EnableReadAhead() noexcept {
 #if defined(__APPLE__)
     read_ahead_ = true;

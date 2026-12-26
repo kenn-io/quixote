@@ -143,6 +143,27 @@ void ViewReadsBothForms() {
 }
 
 // The table from entries to strings is only a shortcut. Without memory for it, a grouping reads row by row.
+// Each text fits 32-bit offsets, but the sum of their lengths has to as well. The check comes before the memory for the
+// texts, which this budget does not have.
+void TextsThatAreTooLongTogether() {
+  constexpr size_t mebibyte = 1 << 20, rows = 2048;
+  const std::string text(mebibyte, 'a');
+  const auto fails = [&](uint8_t width, size_t last) {
+    Memory memory(64 << 10);
+    try {
+      (void)MakeStrings(memory.budget, rows, width, [&](size_t i) { return StringValue(std::string_view(text).substr(0, i + 1 < rows ? mebibyte : last)); });
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      return std::string(error.what());
+    }
+    return std::string();
+  };
+  const std::string offsets = "32-bit offsets";
+  CHECK(fails(4, mebibyte).find(offsets) != std::string::npos);
+  // One byte less fits, and so does everything with 64-bit offsets. Then only the memory is missing.
+  for (const auto& message : {fails(4, mebibyte - 1), fails(8, mebibyte)}) CHECK(!message.empty() && message.find(offsets) == std::string::npos);
+}
+
 void GroupsWithoutMemoryForTheTable() {
   const auto plan = BindGroupBy(BindInput(Schema{{{"s", Type::Utf8}}}), {Col("s")}, {CountRows()});
   Memory source, memory(64 << 10);
@@ -161,6 +182,7 @@ void GroupsWithoutMemoryForTheTable() {
 int main() {
   try {
     ViewReadsBothForms();
+    TextsThatAreTooLongTogether();
     SameGroupsAsText();
     GroupsWithoutMemoryForTheTable();
   } catch (const std::exception& error) {

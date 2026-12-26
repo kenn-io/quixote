@@ -113,6 +113,9 @@ tables with `CREATE TABLE ... AS`. A statement with no result rows reports a
 - Bulk ingest (`adbc_ingest`) supports `create`, `append`, `replace`, and
   `create_append` modes. Quixote holds data bound as a stream in memory and
   counts it against `quixote.query_memory_limit`.
+- Appended data must have the names and types of the table's columns, in the
+  same order. The table keeps its own metadata and its own rules on nulls: an
+  append fails only if there is a null in a column that allows none.
 - After loading a table, run
   `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` to
   [declare a table's primary key](sql.md#declare-a-primary-key). A later ingest

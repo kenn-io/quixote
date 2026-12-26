@@ -8,4 +8,7 @@ namespace quixote::detail {
 // and shared producers, preserving root output schemas and throwing expressions.
 // Also gives each table of a host its narrowed source for this execution.
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers);
+// SQL projects a temporary join key beside the original column. Both names
+// refer to the same input slot, even when only the original is selected.
+bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key);
 }  // namespace quixote::detail

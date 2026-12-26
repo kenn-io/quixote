@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Scans of ParquetFile: paths and files in memory, alone and together, give the same rows.
+// Scans of ParquetFile: paths, files in memory and files that the application reads, alone and together, give the
+// same rows.
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -68,17 +69,18 @@ void EveryKindOfFileGivesTheSameRows() {
   for (const size_t threads : {1, 4}) {
     Session session(MakeTestRuntime({threads, 2, 512 << 20}), 128 << 20);
     for (const size_t count : {1, 3}) {
-      std::vector<ParquetFile> local, memory, mixed;
+      std::vector<ParquetFile> local, memory, remote, mixed;
       for (size_t f = 0; f < count; ++f) {
         local.push_back({.path = files.paths[f]});
         memory.push_back(InMemory(files.bytes[f]));
-        mixed.push_back(f % 2 ? memory.back() : local.back());
+        remote.push_back({.file = std::make_shared<Remote>(files.bytes[f])});
+        mixed.push_back(f == 0 ? local.back() : f == 1 ? memory.back() : remote.back());
       }
       session.RegisterQuery("t", ScanParquet(session, std::vector(files.paths.begin(), files.paths.begin() + count)));
       std::vector<std::vector<std::string>> expected;
       for (const auto* sql : kQueries) expected.push_back(Rows(session.Sql(sql).Collect()));
       CHECK(expected.front().front() == std::to_string(count * 7000));
-      for (const auto& given : {local, memory, mixed}) {
+      for (const auto& given : {local, memory, remote, mixed}) {
         session.RegisterQuery("t", ScanParquet(session, given));
         for (size_t q = 0; q < std::size(kQueries); ++q) CHECK(Rows(session.Sql(kQueries[q]).Collect()) == expected[q]);
       }

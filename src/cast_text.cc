@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "cast_text.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <optional>
 
 #include "decimal.h"
+#include "digits.h"
 #include "kernels_ext.h"
 
 namespace quixote::detail {
@@ -19,56 +21,79 @@ struct ScaledNumber {
   UInt128 magnitude = 0;
 };
 
+constexpr auto kPowersOfTen = [] {
+  std::array<uint64_t, 19> powers{1};
+  for (size_t i = 1; i < powers.size(); ++i) powers[i] = powers[i - 1] * 10;
+  return powers;
+}();
+
+bool IsSpace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+bool IsDigit(char c) { return c >= '0' && c <= '9'; }
+
 // Reads text * 10^scale without going through binary floating point. Nothing if it is
 // not a number or has more than 38 digits.
 std::optional<ScaledNumber> ParseScaled(std::string_view text, int scale, bool round) {
-  constexpr std::string_view spaces = " \t\n\r\v\f";
-  const auto first = text.find_first_not_of(spaces);
-  if (first == text.npos) return std::nullopt;
-  text = text.substr(first, text.find_last_not_of(spaces) - first + 1);
+  const char *at = text.data(), *end = at + text.size();
+  while (at < end && IsSpace(*at)) ++at;
+  while (at < end && IsSpace(end[-1])) --end;
+  if (at == end) return std::nullopt;
 
   ScaledNumber number;
-  if (text.front() == '-' || text.front() == '+') {
-    number.negative = text.front() == '-';
-    text.remove_prefix(1);
+  if (*at == '-' || *at == '+') number.negative = *at++ == '-';
+  // Nearly all numbers have at most 18 digits after scaling. These are added up in `value` on the way. For others it can
+  // overflow, and is not used.
+  const char* const whole = at;
+  uint64_t value = 0;
+  for (uint64_t word; end - at >= 8; at += 8) {
+    std::memcpy(&word, at, sizeof(word));
+    if (((word & 0xf0f0f0f0f0f0f0f0) | ((word + 0x0606060606060606) & 0xf0f0f0f0f0f0f0f0) >> 4) != 0x3333333333333333) break;
+    // Eight digits at once: pairs, then fours, then all.
+    word = (word & 0x0f0f0f0f0f0f0f0f) * 2561 >> 8;
+    word = (word & 0x00ff00ff00ff00ff) * 6553601 >> 16;
+    value = value * 100'000'000 + ((word & 0x0000ffff0000ffff) * 42949672960001 >> 32);
   }
-  size_t at = 0;
-  const auto digits = [&] {
-    const size_t start = at;
-    while (at < text.size() && text[at] >= '0' && text[at] <= '9') ++at;
-    return text.substr(start, at - start);
-  };
-  const auto whole = digits();
-  std::string_view fraction;
-  if (at < text.size() && text[at] == '.') {
+  for (; at < end && IsDigit(*at); ++at) value = value * 10 + static_cast<unsigned>(*at - '0');
+  const size_t whole_size = at - whole;
+  const char* fraction = at;
+  size_t fraction_size = 0;
+  int missing = scale;
+  bool up = false;
+  if (at < end && *at == '.') {
     number.whole = false;
-    ++at;
-    fraction = digits();
+    fraction = ++at;
+    for (; missing && at < end && IsDigit(*at); ++at, --missing) value = value * 10 + static_cast<unsigned>(*at - '0');
+    up = round && at < end && *at >= '5' && *at <= '9';
+    while (at < end && IsDigit(*at)) ++at;
+    fraction_size = at - fraction;
   }
-  if (whole.empty() && fraction.empty()) return std::nullopt;
+  if (!whole_size && !fraction_size) return std::nullopt;
+  if (at == end && whole_size + scale <= 18) {
+    number.magnitude = value * kPowersOfTen[missing] + up;
+    return number;
+  }
+
   int64_t exponent = 0;
-  if (at < text.size() && (text[at] == 'e' || text[at] == 'E')) {
+  if (at < end && (*at == 'e' || *at == 'E')) {
     number.whole = false;
     ++at;
-    const bool negative = at < text.size() && text[at] == '-';
-    if (negative || (at < text.size() && text[at] == '+')) ++at;
-    const auto power = digits();
-    if (power.empty()) return std::nullopt;
-    for (const char c : power) {
-      exponent = exponent * 10 + (c - '0');
+    const bool negative = at < end && *at == '-';
+    if (negative || (at < end && *at == '+')) ++at;
+    if (at == end) return std::nullopt;
+    for (; at < end && IsDigit(*at); ++at) {
+      exponent = exponent * 10 + (*at - '0');
       if (exponent > (negative ? 32768 : 32767)) return std::nullopt;
     }
     if (negative) exponent = -exponent;
   }
-  if (at != text.size()) return std::nullopt;
+  if (at != end) return std::nullopt;
 
-  const size_t total = whole.size() + fraction.size();
-  const auto digit = [&](size_t i) { return i < whole.size() ? whole[i] : fraction[i - whole.size()]; };
+  const size_t total = whole_size + fraction_size;
+  const auto digit = [&](size_t i) { return i < whole_size ? whole[i] : fraction[i - whole_size]; };
   size_t leading = 0;
   while (leading < total && digit(leading) == '0') ++leading;
   if (leading == total) return number;
   // How many digits, from the first that is not zero, stay left of the scaled point.
-  const int64_t kept = static_cast<int64_t>(whole.size()) - static_cast<int64_t>(leading) + exponent + scale;
+  const int64_t kept = static_cast<int64_t>(whole_size) - static_cast<int64_t>(leading) + exponent + scale;
   if (kept > 38) return std::nullopt;
   if (kept < 0) return number;
   size_t next = leading;
@@ -145,20 +170,24 @@ bool ParseSqlBoolean(std::string_view text, bool& out) {
 }
 
 size_t FormatDecimal(Int128 value, int scale, char* out) {
-  char reversed[48];
-  size_t count = 0;
-  UInt128 magnitude = static_cast<UInt128>(value);
+  constexpr auto kHalf = kEightDigits * kEightDigits;
+  auto magnitude = static_cast<UInt128>(value);
   if (value < 0) magnitude = ~magnitude + 1;
+  // All digits, with zeros in front.
+  constexpr int kDigits = 40;
+  char digits[kDigits];
+  PutDigits(digits + 24, static_cast<uint64_t>(magnitude % kHalf), 16);
+  magnitude /= kHalf;
+  PutDigits(digits + 8, static_cast<uint64_t>(magnitude % kHalf), 16);
+  PutDigits(digits, static_cast<uint64_t>(magnitude / kHalf), 8);
   // At least one digit stands before the point.
-  for (; magnitude || count <= static_cast<size_t>(scale); magnitude /= 10)
-    reversed[count++] = static_cast<char>('0' + static_cast<int>(magnitude % 10));
+  int first = 0;
+  while (first < kDigits - scale - 1 && digits[first] == '0') ++first;
   char* at = out;
   if (value < 0) *at++ = '-';
-  while (count) {
-    *at++ = reversed[--count];
-    if (scale && count == static_cast<size_t>(scale)) *at++ = '.';
-  }
-  return static_cast<size_t>(at - out);
+  at = std::copy(digits + first, digits + kDigits - scale, at);
+  if (scale) *at++ = '.';
+  return static_cast<size_t>(std::copy(digits + kDigits - scale, digits + kDigits, at) - out);
 }
 
 size_t FormatFloat(double value, char* out) { return FormatShortest(value, out); }

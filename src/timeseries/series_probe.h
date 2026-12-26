@@ -79,6 +79,8 @@ class SeriesProbe {
   const size_t probe_rows_;
   // Whether a context may take rows of the right input.
   std::atomic<bool> collecting_{true};
+  // Batches of the right input that came out of order, with their place in it.
+  std::pmr::vector<std::pair<uint64_t, std::optional<Batch>>> arrived_;
   // The tasks of a phase that nobody has started, and those that are not finished. The last one to finish
   // starts the next phase.
   std::atomic<size_t> available_{0}, remaining_{0};

@@ -40,7 +40,7 @@ def test_annotations(tmp_path, annotation, expected):
     pq.write_table(pa.table({"t": pa.array([-1, 5], pa.int64())}), path)
     annotate_time(path, "t", **annotation)
     if expected is None:
-        with pytest.raises(NotImplementedError, match="unsupported Parquet TIMESTAMP annotation"):
+        with pytest.raises(NotImplementedError, match="cannot read the Parquet column 't': its annotations of a TIMESTAMP do not agree"):
             qe.Session().scan_parquet(path).collect()
     else:
         assert qe.Session().scan_parquet(path).collect().to_arrow()["t"].combine_chunks().equals(pa.array([-1, 5], expected))

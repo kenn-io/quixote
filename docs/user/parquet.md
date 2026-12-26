@@ -58,6 +58,9 @@ the files have not changed, and drops the rest.
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
+Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level up to 22,
+for smaller files that take more time and memory to write. In SQL, write
+`COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.
@@ -79,6 +82,51 @@ The second argument of `MemoryFile` owns the bytes, and each query made from the
 it alive. The bytes do not count toward `memory_limit` and appear in
 `MemoryStats::imported_logical_bytes`. The third argument is a name for error messages. A path in this list is one file, taken as
 it is written: no directory and no pattern.
+
+If a file is in an object store, your program can read only the parts that a query needs. Derive a
+class from `RandomAccessFile` and pass an object of it as `.file`:
+
+```cpp
+class StoredObject final : public quixote::RandomAccessFile {
+ public:
+  explicit StoredObject(Version version) : version_(std::move(version)) {}
+  uint64_t size() const override { return version_.size; }
+  std::string name() const override { return version_.url; }  // For error messages.
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const quixote::CancelToken& cancel) override {
+    auto request = Get(version_, offset, to);  // Of your client for the store.
+    const auto stop = cancel.OnCancel([&] { request.Abort(); });
+    return request.Wait();  // How many bytes it got.
+  }
+
+ private:
+  const Version version_;
+};
+```
+
+- **One version.** The bytes must never change. If the store can replace the object, ask for the
+  version that you opened, and throw if the store has another one.
+- **Threads.** Quixote calls `ReadAt` on several threads at once: up to 32 for each scan, or one for
+  each context of the query if that is more. By default a query has one context for each CPU thread.
+  `ReadAt` can take as long as it needs, and other queries go on meanwhile. `size()` and `name()`
+  must not wait.
+- **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
+  error too.
+- **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
+  enough rows. Return or throw soon, because the query waits for that. See
+  [Cancel a lookup that waits](cpp.md#cancel-a-lookup-that-waits) for the callback.
+- **Footers.** `ScanParquet` reads the footers of all files before it returns, up to 16 at the same
+  time. Mostly the last 64 KiB of a file are enough for that. Quixote does not look at the start of a
+  longer file, so damage there can stay unnoticed. `Session::Cancel()` and `Session::Close()` end
+  these reads as well.
+- **Large requests.** Quixote asks for all that a query needs of a row group in few requests of up to
+  8 MiB, or of one page if that is longer. Columns that lie close to each other share a request, which then also brings what is between
+  them: at most 1 MiB, and in requests of more than 128 KiB never more than what is needed. A column
+  that is only needed for rows that pass a filter comes later, unless it is small and lies close by.
+- **Memory.** What was read ahead counts toward the memory limit of the query. It takes at most
+  16 MiB for each context, and all contexts together take at most a quarter of the memory that the
+  query has left at that time. The query gives it up when it needs the memory for something else,
+  except for a call of `ReadAt` that still runs. With too little memory, Quixote asks for one page at
+  a time.
 
 An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
 write a file again when they delete a few of its rows. They keep the positions of these rows:
@@ -154,13 +202,44 @@ fits without a decision:
 | --- | --- |
 | `Int64`, `Int32`, `Int16` | a signed integer with fewer bits |
 | `UInt64`, `UInt32`, `UInt16` | an unsigned integer with fewer bits |
-| `Float64` | `Float32` |
+| `Float64` | `Float32` or FLOAT16 |
 | `Decimal128(p, s)` | a decimal with fewer digits and the same scale `s` |
 
 This holds for the fields of a struct, list or map too. Any other type is an error, such as a
 date where the table has a timestamp. Scan such files on their own and cast the column.
 
 This part of the interface is experimental.
+
+### Write to your own storage
+
+A C++ program can take the bytes itself, for example to upload them. Derive a class from `OutputFile` and give an
+object of it to `WriteParquet` instead of a path. You get back what a catalog wants to know about the file.
+
+```cpp
+--8<-- "examples/cpp/parquet_upload.cc"
+```
+
+The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` and
+`price: id=2 nulls=1 from 7.25 to 20.50`. This interface is new and can still change.
+
+- **Calls.** `Write` and `Finish` run on an I/O thread, one after the other. If one is slow, the query waits, and its
+  memory does not grow. But other queries need I/O threads too: give the runtime one more than you have uploads at the
+  same time (`RuntimeOptions::io_threads`). Neither call may wait for another query of the same runtime.
+- **Errors.** Every write ends with one call of `Finish` or one of `Abandon`, also if it fails before the first byte.
+  The caller of `WriteParquet` gets the first error. If that is an exception of yours, it arrives unchanged. If `Finish`
+  throws, the caller always gets that exception, and `Abandon` is not called: only you can find out whether the file is
+  there.
+- **Cancel.** The token tells when nobody needs the file any more. Stop waiting then. Once `Finish` has returned, the
+  file counts as written, even if a cancel came at the same time.
+- **Skip files.** No value lies outside `min` and `max`, so a query for larger values can skip the file. There is one
+  exception. The limits do not count NaN, and `price > 5` is true for NaN, so look at `nans` first. Without a limit you
+  know nothing. `min_exact` and `max_exact` say whether the column has this very value: texts of more than 256 bytes
+  have a shorter limit, and limits of floating-point numbers are never exact.
+- **Field IDs.** `field_ids` numbers the columns, so that a lake finds them after a rename. Give one list for each
+  column: its own ID, then those of the fields inside it. A list of numbers has two IDs: its own and that of its element.
+  A map has its own and those of its key and its value.
+- **Disk.** The writer keeps page indexes of more than 64 KiB in a temporary file on the local disk until the end. With
+  a memory limit below 64 MiB, it does so with all of them.
 
 ## Supported files
 
@@ -177,17 +256,25 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
+A file can also have columns of a type that is not in this table, such as INT96 or
+UUID. SQL reads the other columns, and a query that needs such a column fails and names
+it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
+name the columns that you want. In Python and C++, pass the columns to read to the scan.
+
 | Feature | Reader | Writer |
 | --- | --- | --- |
 | Boolean, all signed and unsigned integer widths, Float32, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
+| FLOAT16 | Reads as Float32 | Not written |
+| INT32 with UNKNOWN annotation, for columns that are NULL in every row | Reads as Int32, the type of an untyped `NULL` in SQL | Not written |
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
+| Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
-| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |
-| BYTE_STREAM_SPLIT | FLOAT, DOUBLE, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
+| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller |
+| BYTE_STREAM_SPLIT | FLOAT, DOUBLE, FLOAT16, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta when that is smaller than PLAIN: integers, Date32, Date64 and Timestamp, also inside lists, structs and maps, and top-level decimals with up to 18 digits. With little memory left, a page can stay PLAIN |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |
 | Data pages | V1 and V2 | V2 |
@@ -196,7 +283,8 @@ query memory limit. Reduce the row group size when writing very large values.
 A string column must hold valid UTF-8, also inside lists and structs. Quixote
 checks every string that a query takes from the file, and raises an error that
 names the column and the file. Damaged text that a query uses only in a filter,
-or only for `octet_length`, may raise no error. Binary columns can hold any bytes.
+or only for `octet_length` or `count`, may raise no error. Binary columns can hold any
+bytes.
 
 A decimal column of up to 18 digits must hold values that fit in 64 bits. If a query
 reads one that does not, it raises an error that names the column and the file.
@@ -223,6 +311,10 @@ files are unsupported.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
+- If a query needs a column only for `count(column)`, the scan does not read it in
+  row groups without a NULL there, as the statistics tell. Damaged data in it stays
+  unnoticed too. So use another function, such as `max(length(name))`, to check that a
+  text column can be read.
 - Quixote cuts text and binary bounds after 256 bytes and marks them as inexact.
   A cut minimum is a prefix of the value. A cut maximum is a prefix whose end is
   raised, so it still sorts after the value. If one row group has no such prefix,

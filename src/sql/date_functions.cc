@@ -21,10 +21,7 @@ class DateFunctionBinder {
     }
     if (fn_ == "last_day") {
       Arguments(1, "a date");
-      // Through the first days of the next month, because the first of this one can be out of range.
-      const auto date = AsDate(Temporal(0, Type::Date32));
-      const auto next = date.DateAddDays(Lit(int64_t{32}).Subtract(date.Day().Cast(Type::Int64)));
-      return Value(next.DateAddDays(next.Day().Cast(Type::Int64).Negate()), Type::Date32);
+      return Value(detail::ExprAccess::LastDay(AsDate(Temporal(0, Type::Date32))), Type::Date32);
     }
     if (fn_ == "strftime") return Strftime();
     if (fn_ == "strptime" || fn_ == "try_strptime") return Strptime();
@@ -43,6 +40,7 @@ class DateFunctionBinder {
     }
     if (fn_ == "to_timestamp") return ToTimestamp();
     if (fn_ == "epoch_ms") return EpochMs();
+    if (fn_ == "millisecond" || fn_ == "microsecond") return PartsOfMinute(fn_ == "millisecond" ? 1000 : 1'000'000);
     if (fn_ == "time_bucket") return TimeBucket();
     if (fn_ == "datepart") {
       auto call = ast_;
@@ -80,14 +78,14 @@ class DateFunctionBinder {
     return v.type == Type::Date32 ? v.expr : SqlCast(std::move(v.expr), v.type, Type::Date32, ast_.pos);
   }
 
-  Expr Integer(size_t i) {
-    auto v = Argument(i, Type::Int64);
+  Expr Integer(size_t i) { return Integer(i, Argument(i, Type::Int64)); }
+  Expr Integer(size_t i, BoundVal v) {
     const bool text = v.literal_ast && v.literal_ast->kind == ExprKind::String;
     if (!text && !v.type.integer_bits()) Fail(ast_.args[i].pos, fn_ + " requires integers", ErrorCode::Type);
     return CoerceTo(st_, std::move(v), Type::Int64, ast_.args[i].pos).expr;
   }
-  Expr Number(size_t i) {
-    auto v = Argument(i, Type::Float64);
+  Expr Number(size_t i) { return Number(i, Argument(i, Type::Float64)); }
+  Expr Number(size_t i, BoundVal v) {
     const bool text = v.literal_ast && v.literal_ast->kind == ExprKind::String;
     if (!text && !v.type.integer_bits() && !v.type.is_floating() && v.type.id() != TypeId::Decimal128)
       Fail(ast_.args[i].pos, fn_ + " requires a number", ErrorCode::Type);
@@ -169,9 +167,9 @@ class DateFunctionBinder {
     const auto epoch = LitTicks(0, Type::TimestampUtc());
     auto v = Argument(0, Type::Float64);
     if (v.type.integer_bits())
-      return Value(epoch.DateAddInterval("second", Integer(0)), Type::TimestampUtc());
+      return Value(epoch.DateAddInterval("second", Integer(0, std::move(v))), Type::TimestampUtc());
     // Ties go to even, as in a cast.
-    auto micros = SqlCast(Number(0).Multiply(Lit(1e6)), Type::Float64, Type::Int64, ast_.pos);
+    auto micros = SqlCast(Number(0, std::move(v)).Multiply(Lit(1e6)), Type::Float64, Type::Int64, ast_.pos);
     return Value(epoch.DateAddInterval("microsecond", std::move(micros)), Type::TimestampUtc());
   }
 
@@ -180,15 +178,19 @@ class DateFunctionBinder {
     Arguments(1, "a number of milliseconds or a timestamp");
     auto v = Argument(0, Type::Int64);
     if (v.type.integer_bits())
-      return Value(LitTicks(0, Type::TimestampUs()).DateAddInterval("millisecond", Integer(0)), Type::TimestampUs());
-    if (!v.type.is_time()) v = Temporal(0, Type::TimestampUs());
+      return Value(LitTicks(0, Type::TimestampUs()).DateAddInterval("millisecond", Integer(0, std::move(v))), Type::TimestampUs());
+    if (!v.type.is_time()) v = Temporal(0, std::move(v));
     auto epoch = v.type.is_date() ? Lit(std::chrono::sys_days{}) : LitTicks(0, v.type);
     return Value(v.expr.DateDiff("millisecond", std::move(epoch)), Type::Int64);
   }
 
-  // The last multiple of `width` up to `value`. The width is at most a third of the largest number.
-  static Expr Floor(const Expr& value, int64_t width) {
-    return value.Subtract(value.Modulo(Lit(width)).Add(Lit(width)).Modulo(Lit(width)));
+  // Like second(), but in milliseconds or microseconds, so they count the seconds too, as in DuckDB.
+  BoundVal PartsOfMinute(int64_t parts) {
+    Arguments(1, "a timestamp or time");
+    auto v = Argument(0, Type::TimestampUs());
+    if (!v.type.is_time()) v = Temporal(0, std::move(v));
+    if (v.type.is_date()) Fail(ast_.args[0].pos, fn_ + " requires a TIMESTAMP or TIME", ErrorCode::Type);
+    return Value(detail::ExprAccess::PartsOfMinute(std::move(v.expr), parts), Type::Int64);
   }
 
   // Buckets of months start from January 2000 and all others from Monday, 3 January 2000,
@@ -201,43 +203,22 @@ class DateFunctionBinder {
     const auto interval = ReadInterval(width, fn_);
     const __int128 months = interval.months, micros = interval.days * kDay + interval.micros;
     if (months && micros) Fail(width.pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
-    if (months < 0 || micros < 0 || months + micros == 0) Fail(width.pos, "time_bucket requires a positive interval");
-    if (months > INT32_MAX || micros > INT64_MAX / 3) Fail(width.pos, "time_bucket interval is out of range");
-
-    const Type source = v.type.is_date() ? Type::Date32 : v.type;
-    Type type = source;
-    const Expr value = v.type.is_date() ? AsDate(std::move(v)) : std::move(v.expr);
-    // Midnight starts a bucket if the width divides a day.
-    if (type.is_date() && micros && kDay % micros == 0) return Value(value, type);
-    if (months) {
-      // One of these units is what date_trunc computes, faster.
-      if (const char* unit = months == 12 ? "year" : months == 3 ? "quarter" : months == 1 ? "month" : nullptr)
-        return Value(value.DateTrunc(unit), type);
-      const auto index = value.Year().Subtract(Lit(int64_t{2000})).Multiply(Lit(int64_t{12}))
-                             .Add(value.Month().Cast(Type::Int64)).Subtract(Lit(int64_t{1}));
-      const auto origin = Lit(kJanuary2000);
-      return Value((type.is_date() ? origin : origin.Cast(type)).DateAddInterval("month", Floor(index, static_cast<int64_t>(months))), type);
-    }
-    // Whole seconds or milliseconds cannot hold the start of a bucket that is no multiple of them.
-    if (const auto unit = type.is_date() ? TimeUnit::Micro : type.unit();
-        (unit == TimeUnit::Second && micros % 1'000'000) || (unit == TimeUnit::Milli && micros % 1000))
-      type = Type::Timestamp(TimeUnit::Micro, type.timezone());
-    if (type.is_date() && micros % kDay == 0)
-      return Value(detail::ExprAccess::TimeBucket(value, static_cast<int64_t>(micros / kDay)), type);
-    // Seconds and milliseconds reach every date. A width that nanoseconds cannot hold is whole microseconds.
-    const Type stamp = type.is_date() ? micros % 1000      ? Type::TimestampUs()
-                                      : micros % 1'000'000 ? Type::Timestamp(TimeUnit::Milli)
-                                                           : Type::Timestamp(TimeUnit::Second)
-                       : type.unit() == TimeUnit::Nano && micros > INT64_MAX / 1000
-                           ? Type::Timestamp(TimeUnit::Micro, type.timezone())
-                           : type;
-    const auto ticks = static_cast<int64_t>(micros * detail::TicksPerSecond(stamp.unit()) / 1'000'000);
-    auto start = detail::ExprAccess::TimeBucket(source == stamp ? value : value.Cast(stamp), ticks);
-    return Value(stamp == type ? std::move(start) : SqlCast(std::move(start), stamp, type, ast_.pos), type);
+    const auto steps = [&] {
+      try {
+        return detail::StepsToBucket(v.type, months, micros);
+      } catch (const EngineError& e) {
+        Fail(width.pos, e.what(), e.code());
+      }
+    }();
+    Expr start = v.type.is_date() ? AsDate(v) : v.expr;
+    if (steps.from != (v.type.is_date() ? Type(Type::Date32) : v.type)) start = start.Cast(steps.from);
+    constexpr const char* units[]{"year", "quarter", "month"};
+    if (steps.unit) start = start.DateTrunc(units[static_cast<int>(*steps.unit)]);
+    else if (steps.width) start = detail::ExprAccess::TimeBucket(std::move(start), steps.width);
+    return Value(steps.from == steps.type ? std::move(start) : SqlCast(std::move(start), steps.from, steps.type, ast_.pos), steps.type);
   }
 
   static constexpr int64_t kDay = 86'400'000'000;
-  static constexpr std::chrono::sys_days kJanuary2000{std::chrono::days{10957}};
 
   PlannerState& st_;
   const std::string& fn_;

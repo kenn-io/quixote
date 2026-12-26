@@ -7,14 +7,9 @@
 #include "pipeline.h"
 
 namespace quixote::detail {
-using OpenEvaluator = std::function<std::shared_ptr<FunctionEvaluator>()>;
-
 // A function that the host computes (Session::RegisterFunction).
-struct HostFunction {
+struct HostFunction : ScalarFunction {
   std::string name;
-  std::vector<Type> arguments;
-  Type result;
-  OpenEvaluator open;
 };
 
 // A plan step that adds the result of one call to its rows, as the last column. It is a step

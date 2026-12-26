@@ -9,6 +9,8 @@ namespace quixote::sql {
 
 // Checks whether a bound boolean Expr is guaranteed non-throwing on `cols`.
 bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr);
+// Whether the expression makes a new text for each row, as substring and trim do.
+bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr);
 
 // Checks whether a bound scalar Expr (of any type) is guaranteed non-throwing on `cols`.
 bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr);

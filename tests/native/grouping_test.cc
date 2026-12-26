@@ -1011,6 +1011,231 @@ void DenseCountPartials() {
   CHECK(SortedRows(Table::FromBatches(result.schema(), {result})) ==
         (Rows{{0, 2}, {1, 65538}, {65535, 4}, {65536, 4}, {65537, 2}, {120000, 2}}));
 }
+
+// A batch with few rows can have too few groups for its range. They move into arrays with the next large batch.
+void DenseCountsAfterASmallBatch() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}}};
+  for (const size_t contexts : {1, 64}) for (const bool nulls : {false, true}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {nulls ? Col("v").Count() : CountRows()});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState groups(&resource, plan, &resource);
+    const auto add = [&](std::vector<Cell> keys, std::vector<Cell> values) {
+      const size_t rows = keys.size();
+      const auto batch = FixtureBatch(schema, {std::move(keys), std::move(values)});
+      auto columns = std::vector<Column>(Columns(batch).begin(), Columns(batch).end());
+      columns[0].validity = {};
+      if (groups.AccumulateDense(columns, 0, rows, {}, 8 << 20, contexts)) return true;
+      AccumulateGroups(scratch, plan, columns, 0, rows, {}, groups);
+      return false;
+    };
+    // Key 7 has only a NULL, and key 280,000 comes again below.
+    CHECK(!add({280'000, 7, 280'000}, {1, {}, 1}));
+    CHECK(!add({279'000, 9}, {1, 1}));
+    CHECK(groups.size() == 4 && !groups.DistinctWords());
+    std::vector<Cell> keys, values;
+    for (int64_t i = 0; i < 1200; ++i) {
+      keys.push_back(i * 233 + 100);
+      values.push_back(1);
+    }
+    keys.push_back(280'000);
+    values.push_back(1);
+    CHECK(add(keys, values));
+    CHECK(groups.size() == 1204 && groups.DistinctWords());
+    CHECK(add({7, 9}, {1, 1}));
+    Rows expected{{280'000, 3}, {279'000, 1}, {7, nulls ? 1 : 2}, {9, 2}};
+    for (int64_t i = 0; i < 1200; ++i) expected.push_back({i * 233 + 100, 1});
+    std::sort(expected.begin(), expected.end());
+    const auto batch = groups.EmitDistinct(budget, 0, groups.DistinctWords());
+    CHECK(SortedRows(Table::FromBatches(batch.schema(), {batch})) == expected);
+  }
+}
+
+// Arrays take memory for every key in the range. Two keys far apart must not get any, however many rows they have. Keys
+// that go on filling a range get them as soon as there are enough.
+void DenseCountsNeedEnoughGroups() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  for (const bool count : {true, false}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{});
+    const auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 1 << 30);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState sparse(&resource, plan, &resource), filling(&resource, plan, &resource);
+    const auto add = [&](GroupState& groups, const std::vector<Cell>& keys, uint64_t input_rows = 0, size_t contexts = 1) {
+      const auto batch = FixtureBatch(schema, {keys});
+      auto column = Columns(batch)[0];
+      column.validity = {};
+      if (groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, 512 << 20, contexts, input_rows)) return true;
+      AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
+      return false;
+    };
+    for (const size_t rows : {2, 8192, 8192, 8192}) {
+      std::vector<Cell> two;
+      for (size_t i = 0; i < rows; ++i) two.push_back(i % 2 ? 100'000'000 : 0);
+      CHECK(!add(sparse, two));
+    }
+    CHECK(sparse.size() == 2 && ledger->stats().peak_working_bytes < 1 << 20);
+    // A thousand new keys in each batch, in a range that needs nearly two thousand.
+    std::vector<bool> arrays;
+    for (int64_t batch = 0; batch < 5; ++batch) {
+      std::vector<Cell> keys;
+      for (int64_t i = 0; i < 1000; ++i) keys.push_back((batch * 1000 + i) * 7919 % 5000 * (count ? 200 : 1600));
+      arrays.push_back(add(filling, keys));
+    }
+    CHECK(arrays == (std::vector<bool>{false, false, true, true, true}) && filling.size() == 5000 && filling.DistinctWords());
+    // So many different keys in the first rows promise enough groups, if enough rows are to come.
+    // Many contexts have no counters at first and need fewer groups for them.
+    std::vector<Cell> keys;
+    for (int64_t i = 0; i < 1000; ++i) keys.push_back(i * (count ? 1000 : 8000));
+    const auto at_once = [&](uint64_t input_rows, size_t contexts) {
+      GroupState groups(&resource, plan, &resource);
+      return add(groups, keys, input_rows, contexts);
+    };
+    CHECK(!at_once(1900, 1) && at_once(2000, 1) && at_once(0, 17) == count);
+    // Two rows promise nothing, whatever is to come. Arrays for the range between them would be too small for the rest.
+    GroupState late(&resource, plan, &resource);
+    CHECK(!add(late, {304'000, 600'000}, 1'000'000) && add(late, keys, 1'000'000) && late.size() == 1000);
+  }
+}
+
+// The arrays have no place for a NULL key, which is a group of its own beside zero.
+void DenseCountsNeverTakeANullKey() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, true}}};
+  for (const bool count : {false, true}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState groups(&resource, plan, &resource);
+    const auto add = [&](const std::vector<Cell>& keys) {
+      const auto batch = FixtureBatch(schema, {keys});
+      auto column = Columns(batch)[0];
+      if (std::ranges::none_of(keys, [](const Cell& key) { return !key; })) column.validity = {};
+      if (groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, 8 << 20, 1)) return true;
+      AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
+      return false;
+    };
+    // The one with the NULL is smaller than the first, which has too few groups for its range.
+    CHECK(!add({280'000, 5, 270'000}));
+    CHECK(!add({{}, 0}));
+    std::vector<Cell> many;
+    for (int64_t i = 0; i < 1200; ++i) many.push_back(i * 233);
+    CHECK(!add(many));
+    CHECK(groups.size() == 3 + 2 + 1199 && !groups.DistinctWords());
+    const auto rows = SortedRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())}));
+    CHECK(std::ranges::count_if(rows, [](const auto& row) { return !row[0]; }) == 1);
+    if (count) CHECK(std::ranges::find(rows, std::vector<Cell>{0, 2}) != rows.end());
+  }
+}
+
+// A count of more than 16 bits would need memory beside the arrays, so its hash table stays.
+void DenseCountsNeverTakeALargeCount() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  for (const int64_t batches : {728, 729}) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState groups(&resource, plan, &resource);
+    const auto add = [&](const std::vector<Cell>& keys) {
+      const auto batch = FixtureBatch(schema, {keys});
+      auto column = Columns(batch)[0];
+      column.validity = {};
+      if (groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, 8 << 20, 1)) return true;
+      AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
+      return false;
+    };
+    // Two groups are too few for this range, and 90 of the 91 rows have the same key.
+    std::vector<Cell> few(91, 5), many;
+    few[0] = 280'000;
+    for (int64_t i = 0; i < batches; ++i) CHECK(!add(few));
+    for (int64_t i = 0; i < 1200; ++i) many.push_back(i * 233 + 1);
+    const bool fits = batches * 90 <= UINT16_MAX;
+    CHECK(add(many) == fits && (groups.DistinctWords() != 0) == fits);
+    CHECK(groups.size() == 1202);
+    const auto rows = fits ? groups.EmitDistinct(budget, 0, groups.DistinctWords())
+                           : ReduceGroups(budget, &resource, plan, groups, 0, groups.size());
+    const auto sorted = SortedRows(Table::FromBatches(rows.schema(), {rows}));
+    CHECK(sorted[0] == (std::vector<Cell>{1, 1}) && sorted[1] == (std::vector<Cell>{5, batches * 90}));
+    CHECK(sorted.back() == (std::vector<Cell>{280'000, batches}));
+  }
+}
+
+// At the end, a context that only had small batches gives its groups to the arrays of another.
+void DenseCountsTakeAHashTable() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, true}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  for (const size_t contexts : {1, 64}) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    const auto hashed = [&](const std::vector<Cell>& keys, int times) {
+      auto state = std::make_unique<GroupState>(&resource, plan, &resource);
+      const auto batch = FixtureBatch(schema, {keys});
+      for (int i = 0; i < times; ++i) AccumulateGroups(scratch, plan, Columns(batch), 0, keys.size(), {}, *state);
+      return state;
+    };
+    GroupState dense(&resource, plan, &resource);
+    std::vector<Cell> many(12, 140000);
+    many[0] = 5000;
+    many[1] = many[2] = 5001;
+    const auto batch = FixtureBatch(schema, {many});
+    auto keys = Columns(batch)[0];
+    keys.validity = {};
+    CHECK(dense.AccumulateDense({&keys, 1}, 0, batch.num_rows(), {}, 8 << 20, contexts));
+    // The array starts at zero and has 2^18 places.
+    for (const std::vector<Cell>& outside : {std::vector<Cell>{5000, {}}, {-1}, {1 << 18}})
+      CHECK(!dense.FitsDense(*hashed(outside, 1)));
+    const auto few = hashed({5001, 262143, 0}, 65535);
+    CHECK(dense.FitsDense(*few));
+    dense.AddToDense(*few);
+    dense.AddToDense(*few);
+    const auto result = dense.EmitDistinct(budget, 0, dense.DistinctWords());
+    CHECK(SortedRows(Table::FromBatches(result.schema(), {result})) ==
+          (Rows{{0, 131070}, {5000, 1}, {5001, 131072}, {140000, 9}, {262143, 131070}}));
+  }
+}
+
+// A block of counters takes 128 KiB. A group that comes from a hash table with one row needs only its bit, and the block
+// lists a few further rows.
+void DenseCountsListTheRowsOfAHashTable() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Count()});
+  const auto add = [&](size_t limit, const std::vector<Cell>& keys, const std::vector<Cell>& values, int times) {
+    auto input_budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    BudgetResource input_resource(input_budget);
+    KernelScratch scratch(&input_resource);
+    GroupState hashed(&input_resource, plan, &input_resource);
+    const auto rows = FixtureBatch(schema, {keys, values});
+    for (int i = 0; i < times; ++i) AccumulateGroups(scratch, plan, Columns(rows), 0, keys.size(), {}, hashed);
+
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+    BudgetResource resource(budget);
+    GroupState dense(&resource, plan, &resource);
+    const auto first = FixtureBatch(schema, {{0, 65536, 131072, 262143}, {1, 1, 1, 1}});
+    auto columns = std::vector<Column>(Columns(first).begin(), Columns(first).end());
+    columns[0].validity = {};
+    CHECK(dense.AccumulateDense(columns, 0, first.num_rows(), {}, 8 << 20, 64) && dense.FitsDense(hashed));
+    dense.AddToDense(hashed);
+    CHECK(dense.AccumulateDense(columns, 0, first.num_rows(), {}, 8 << 20, 64));
+    const auto result = dense.EmitDistinct(input_budget, 0, dense.DistinctWords());
+    return SortedRows(Table::FromBatches(result.schema(), {result}));
+  };
+  // Each of the four blocks gets a group, but there is only memory for the counters of one, which the result needs.
+  CHECK(add(256 << 10, {0, 0, 0, 70000, 131072, 200000, 200000}, {1, 1, 1, 1, 1, 1, 1}, 1) ==
+        (Rows{{0, 5}, {65536, 2}, {70000, 1}, {131072, 3}, {200000, 2}, {262143, 2}}));
+  // A group without a value is no row, and its bit would count as one. A block lists 16,384 rows at most.
+  CHECK(add(1 << 20, {0, 5, 65537, 131072, 200000}, {{}, {}, {}, 1, 1}, 16384) ==
+        (Rows{{0, 2}, {5, 0}, {65536, 2}, {65537, 0}, {131072, 16386}, {200000, 16384}, {262143, 2}}));
+}
 #endif
 
 void DenseDistinctAcrossWideBatches() {
@@ -1317,6 +1542,109 @@ void SpillAtGroupMerge() {
   CHECK(std::filesystem::remove(path));
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+// Each context scans one batch of its own. The first one gets it in large pieces, and the others in small ones.
+struct BatchPerContext : quixote::detail::ScanPlan {
+  static constexpr uint64_t small_rows = 12;
+  std::vector<Batch> batches;
+  mutable std::atomic<size_t> finished{0};
+  explicit BatchPerContext(std::vector<Batch> value) : batches(std::move(value)) {}
+  const Schema& schema() const override { return batches[0].schema(); }
+  struct State : quixote::detail::ScanState {
+    const BatchPerContext& input;
+    std::vector<uint64_t> positions;
+    std::vector<quixote::detail::Column> columns;
+    explicit State(const BatchPerContext& input)
+        : input(input), positions(input.batches.size()), columns(input.batches.size()) {}
+    std::optional<std::span<const quixote::detail::Column>> BorrowOutput(std::size_t, uint32_t) override { return {}; }
+    quixote::detail::ScanResult Next(quixote::detail::QueryState&, std::size_t index, uint64_t max_rows,
+                                     quixote::detail::ScanWork&) override {
+      using namespace quixote::detail;
+      const auto& batch = input.batches[index];
+      auto& position = positions[index];
+      if (position == batch.num_rows()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
+      const auto rows = std::min(index ? std::min(max_rows, small_rows) : max_rows, batch.num_rows() - position);
+      columns[index] = Columns(batch)[0];
+      columns[index].offset += position;
+      return {ScanStatus::Ready, {&columns[index], 1}, rows, (index << 32) + std::exchange(position, position + rows)};
+    }
+    quixote::detail::ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override {
+      throw std::runtime_error("unfiltered grouping requested hydration");
+    }
+  };
+  std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
+      const quixote::detail::ScanProjection&, std::size_t contexts,
+      std::span<const quixote::detail::ScanKeyFilter>) const override {
+    CHECK(contexts == batches.size());
+    return std::make_unique<State>(*this);
+  }
+};
+
+// One context has a batch that is large enough for arrays, and each of the others small ones. Their groups go into
+// those arrays at the end, whose keys come out in order. With many contexts that takes blocks of counters for 65,536
+// keys each, and each group can need an entry for a count that has more than 16 bits. If there is no memory for all
+// that, the groups are written to disk instead.
+void SmallBatchesAtGroupMerge() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const auto path = MakeTestDirectory("quixote-small-batches");
+  constexpr size_t limit = 96 << 20, headroom = 96 << 10;
+  struct Case { size_t contexts, small_batches; bool to_disk; };
+  for (const auto [contexts, small_batches, to_disk] : {Case{3, 1, false}, Case{3, 48, true}, Case{24, 1, true}}) {
+    std::vector<Batch> batches;
+    std::map<int64_t, int64_t> counts;
+    for (size_t context = 0; context < contexts; ++context) {
+      std::vector<Cell> keys(context ? small_batches * BatchPerContext::small_rows : 8000);
+      for (size_t i = 0; i < keys.size(); ++i) {
+        // Both ends of the range are in the first batch, so that a small one has too few rows for it.
+        keys[i] = i == 0 ? 1 : i == 1 ? 300'000 : int64_t((i * 7919 + context * 104'729) % 300'000 + 1);
+        ++counts[*keys[i]];
+      }
+      const auto fixture = FixtureBatch(schema, {keys});
+      auto column = Columns(fixture)[0];
+      column.validity = {};
+      auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+      batches.push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
+    }
+    Rows expected;
+    for (const auto& [key, count] : counts) expected.push_back({key, count});
+    for (const bool pressure : {false, true}) {
+      auto runtime = MakeTestRuntime({1, 1, 128 << 20, path});
+      Session session(runtime, limit);
+      auto input = std::make_shared<BatchPerContext>(batches);
+      auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+      auto output = std::make_shared<OutputState>();
+      auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, contexts, limit).invoke;
+      bool merging = false;
+      auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+        MutableBuffer held;
+        if (!merging && input->finished == contexts) {
+          merging = true;
+          const auto used = state.budget()->state()->used.load();
+          CHECK(used + headroom < limit);
+          if (pressure) held = MutableBuffer::Allocate(state.budget(), limit - used - headroom);
+        }
+        const auto result = invoke(state, index);
+        return output->table ? InvokeResult::Finished : result;
+      }, {}, [output] { output->Fail(); }, contexts);
+      query->Wait();
+      CHECK(merging && output->table);
+      CHECK(SortedRows(*output->table) == expected);
+      Rows unsorted;  // Only arrays give their keys in order.
+      for (const auto& batch : output->table->batches()) {
+        const auto k = ColumnVector(Type::Int64, Columns(batch)[0], 0), c = ColumnVector(Type::Int64, Columns(batch)[1], 0);
+        for (uint64_t r = 0; r < batch.num_rows(); ++r)
+          unsorted.push_back({static_cast<int64_t>(ReadLane(k, r)), static_cast<int64_t>(ReadLane(c, r))});
+      }
+      CHECK((runtime->stats().total_spilled_bytes > 0) == (pressure && to_disk));
+      if (!pressure || !to_disk) CHECK(unsorted == expected);
+      CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+    }
+  }
+  CHECK(std::filesystem::remove(path));
+}
+#endif
+
 void MergeYieldsAndCancels(bool cancel) {
   using namespace quixote::detail;
   const GiveWayAtOnce at_once;
@@ -1364,6 +1692,46 @@ void MergeYieldsAndCancels(bool cancel) {
   try { query->Wait(); } catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
   CHECK(cancelled && (!cancel || merges == 1));
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// The next stage leaves what the grouping holds out of account when it asks whether memory is short. So the grouping says
+// this from its first group on, and less when it has freed them.
+void SaysWhatItsGroupsHold(size_t contexts) {
+  using namespace quixote::detail;
+  constexpr size_t kGroups = 50'000;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys(kGroups);
+  for (size_t i = 0; i < kGroups; ++i) keys[i] = i;
+  auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+  auto output = std::make_shared<OutputState>();
+  output->internal_sink = true;
+  auto body = MakePipeline(std::make_shared<Input>(Table::FromBatches(schema, {FixtureBatch(schema, {keys})})), plan, output,
+                           false, contexts, 32 << 20).invoke;
+  uint64_t first = 0, last = UINT64_MAX;
+  size_t rows = 0;
+  auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, size_t index) {
+    const auto result = body(state, index);
+    std::lock_guard lock(output->mutex);
+    if (output->batch) {
+      if (!rows) first = output->Held();
+      rows += output->batch->num_rows();
+      output->batch.reset();
+      output->producer_blocked = false;
+      output->Notify();
+      state.Wake();
+      return InvokeResult::Ready;
+    }
+    // With several contexts, another one can have said it already and still make the first batch.
+    CHECK(rows || contexts > 1 || !output->Held());
+    if (!output->finished && result != InvokeResult::Finished) return result == InvokeResult::OutputBlocked ? InvokeResult::Ready : result;
+    last = std::min(last, output->Held());
+    state.Wake();
+    return InvokeResult::Finished;
+  }, {}, [output] { output->Fail(); }, contexts);
+  query->Wait();
+  CHECK(rows == kGroups && first >= kGroups * sizeof(int64_t) && last < first / 10);
 }
 
 // Park the destination owners after they partition their input. Use more
@@ -1595,7 +1963,10 @@ void SpillWideNestedWinners(const std::filesystem::path& path) {
     keys.emplace_back(i);
     expected.push_back({i, i, 64 * 1024});
   }
-  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
+  // With enough memory for all of these rows in one batch.
+  auto writer = MakeTestRuntime({1, 1, 1 << 30});
+  Session wide(writer, 512 << 20);
+  auto input = wide.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
   auto payload = StructPack({{"id", Col("k")}, {"s", LitUtf8(std::string(64 * 1024, 'x'))}});
   auto batch = input.Select({Col("k"), payload.Alias("v")}).Collect();
   CHECK(batch.batches().size() == 1);
@@ -2374,6 +2745,56 @@ void RowsDoNotWaitForALateSample() {
   }
 }
 
+// A pass over few rows finds little of a large table in the cache. So the rows of a partition wait until there are
+// enough for one: 768 KiB with their text, or fewer if the free memory could not take a group for each.
+void PartitionsCollectRowsForAPass() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, false, {}}, {"n", Type::Int64, false, {}}}, {}}, numbers{{{"n", Type::Int64, false, {}}}, {}};
+  constexpr size_t partitions = 4, chunk_rows = 64, batch_rows = 2000, rows = 10 * batch_rows;
+  // The most rows that wait after a batch of new keys, which spread evenly.
+  const auto most = [&](const char* key, size_t group_bytes, size_t held_bytes, bool hand_over = false) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col(key)}, {CountRows()});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    const auto held = MutableBuffer::Allocate(budget, held_bytes);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, 8 << 20, group_bytes);
+    GroupContext own;
+    const size_t padding = std::string_view(key) == "k" ? 200 : 0;
+    size_t waiting = 0, groups = 0;
+    for (size_t first = 0; first < rows; first += batch_rows) {
+      std::vector<Cell> values;
+      std::vector<std::string> texts;
+      for (size_t i = 0; i < batch_rows; ++i) {
+        values.push_back(int64_t((first + i) * 7919));
+        texts.push_back(std::to_string(*values.back()) + std::string(padding, 'x'));
+      }
+      const auto fixed = FixtureBatch(numbers, {values});
+      const auto text = MakeStrings(budget, batch_rows, 4, [&](size_t i) -> StringValue { return texts[i]; });
+      const std::array columns{text, Columns(fixed)[0]};
+      if (hand_over && !first) {
+        own.Init(&resource, plan);
+        AccumulateGroups(scratch, plan, columns, 0, 1000, {}, *own.state);
+        CHECK(radix.FlushLocalGroupState(0, own) && radix.PartialBytes());
+      }
+      CHECK(radix.ScatterBatch(0, scratch, columns, 0, batch_rows, {}, SIZE_MAX).empty());
+      waiting = std::max(waiting, radix.PendingRows());
+    }
+    radix.FinishWorkerFlush(0);
+    for (size_t p = 0; p < partitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+    for (const auto& target : radix.targets()) groups += target.state->size();
+    CHECK(groups == rows);
+    return waiting;
+  };
+  const size_t few = partitions * (RadixGroupState::kFewestPassRows + chunk_rows);
+  CHECK(most("n", 64, 0) == rows);  // 5,000 rows of a number for each partition are far from 768 KiB.
+  CHECK(most("n", 64, 32 << 20) == rows);
+  CHECK(most("n", 640, 0) <= few);  // An eighth of 64 MiB would take 3,276 such groups in each partition,
+  CHECK(most("n", 320, 40 << 20) <= few);  // and what is left here fewer still.
+  CHECK(most("k", 64, 0) <= few);  // As many texts of 200 bytes fill 768 KiB.
+  CHECK(most("n", 64, 0, true) <= few);  // Groups that a context handed over do not wait for more rows.
+}
+
 // One context at a time groups a partition's queued rows. A context that
 // cannot do so, here because it may drain nothing, must not queue a key that
 // most of its rows share without limit. It groups those rows itself, and they
@@ -2888,6 +3309,12 @@ void StagedRowsCompareWholeKeys() {
   const auto tuples = FixtureBatch(pair, {{1, 1, 1, 1}, {4572982, 13544497, 13544497, 4572982}});
   CHECK((StageAndDrain(pair, tuples, {Col("a"), Col("b")}, {CountRows()}, 3) ==
          TextRows{{"I:1", "I:13544497", "I:2"}, {"I:1", "I:4572982", "I:2"}}));
+  // An Int32 takes half a word of the row, here after a whole one and alone.
+  const Schema half{{{"a", Type::Int64, false, {}}, {"b", Type::Int32, false, {}}}, {}};
+  CHECK((StageAndDrain(half, FixtureBatch(half, {{1, 1, 1, 1}, {4572982, 13544497, 13544497, 4572982}}), {Col("a"), Col("b")},
+                       {CountRows()}, 3) == TextRows{{"I:1", "I:13544497", "I:2"}, {"I:1", "I:4572982", "I:2"}}));
+  CHECK((StageAndDrain(half, FixtureBatch(half, {{1, 1, 1, 1}, {9165096, 52079762, 52079762, 9165096}}), {Col("b")},
+                       {CountRows()}, 3) == TextRows{{"I:52079762", "I:2"}, {"I:9165096", "I:2"}}));
   // Both zeros are one key, and so are all NaNs.
   const Schema wide{{{"d", Type::Decimal128(38, 0), false, {}}, {"a", Type::Int64, false, {}},
                      {"b", Type::Int64, false, {}}}, {}};
@@ -3451,6 +3878,35 @@ void PartitionedKeptNumbers() {
       {"S:a", "I:11", "I:11", "I:15", top, "I:1", "I:24"},
       {"S:b", "I:10", "<NULL>", "I:15", top, "I:1", "I:24"},
       {"S:c", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "I:12"}}));
+}
+
+// Rows with the same place in the order go by their place in the input, also if one is still in a context and the
+// other in a partition. All batches have the same order keys, and each value tells its row.
+void PartitionedRowsOfOnePlaceInTheOrder() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Int64, false, {}}, {"o", Type::Int64, true, {}}}, {}};
+  const std::array<StringValue, 6> keys{"a", "a", "b", "b", "a", {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i < 12; ++i) {
+    const auto numbers = FixtureBatch({{schema.fields[1], schema.fields[2]}, {}},
+        {{6 * i, 6 * i + 1, 6 * i + 2, 6 * i + 3, 6 * i + 4, 6 * i + 5}, {7, 7, 1, 2, 7, {}}});
+    batches.push_back(MakeBatch(budget, schema, keys.size(), std::array{key, Columns(numbers)[0], Columns(numbers)[1]}));
+  }
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto v = Col("v"), o = Col("o");
+  for (int round = 0; round < 5; ++round) {
+    const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches)))
+        .GroupBy({Col("k")}, {v.First({{"o"}}).Alias("first"), v.Last({{"o"}}).Alias("last"), v.ArgMax(o).Alias("greatest"),
+                              v.Cast(Type::Utf8).First({{"o"}}).Alias("first_text"), v.Cast(Type::Utf8).Last({{"o"}}).Alias("last_text")})
+        .Collect({.max_contexts = 2, .profile = true});
+    CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
+        {"<NULL>", "I:5", "I:71", "<NULL>", "S:5", "S:71"}, {"S:a", "I:0", "I:70", "I:0", "S:0", "S:70"},
+        {"S:b", "I:2", "I:69", "I:3", "S:2", "S:69"}}));
+  }
 }
 
 // The same text keys reach a partition first as groups and then as rows.
@@ -4274,15 +4730,17 @@ void PartitionedWideDecimalAndFloatKeys() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Spillable handoff: 2 contexts and over 100,000 groups with a spill directory, under 18 MiB
-// for two integer keys or 52 MiB for an integer and a string key. Must activate radix
+// Spillable handoff: 2 contexts and over 100,000 groups with a spill directory, under 26 MiB
+// for three keys of four and eight bytes or 52 MiB for an integer and a string key. Must activate radix
 // grouping and then degrade cleanly to disk spill inside one streaming run, matching the
 // 1-context reference. This checks the result of each way to write the partitions, not
 // that two contexts wrote at the same moment.
 void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   using namespace quixote::detail;
   const auto spill_dir = MakeTestDirectory("quixote-radix-group-spill");
-  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  // The numbers `n` lie in the whole range of their type, and the days before 1970.
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}},
+                       {"n", Type::Int32, false, {}}, {"day", Type::Date32, true, {}}, {"h", Type::Int16, false, {}}}, {}};
   constexpr size_t kBatches = 30, kPerBatch = 4096, kDistinct = 100000;
   auto src_ledger = std::make_shared<MemoryLedger>();
   auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
@@ -4290,6 +4748,11 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   for (size_t b = 0; b < kBatches; ++b) {
     auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
     auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto nbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 4);
+    auto dbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 4);
+    auto dval = MutableBuffer::Allocate(src_budget, kPerBatch / 8);
+    auto hbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 2);
+    std::memset(dval.data(), 0, dval.size());
     std::vector<std::string> ss(kPerBatch);
     for (size_t r = 0; r < kPerBatch; ++r) {
       const size_t idx = b * kPerBatch + r;
@@ -4298,10 +4761,17 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
       int64_t vv = static_cast<int64_t>((b + r) % 17);
       std::memcpy(kbuf.data() + r * 8, &kv, 8);
       std::memcpy(vbuf.data() + r * 8, &vv, 8);
+      const auto n = static_cast<int32_t>(INT32_MIN + kv * 42949), day = static_cast<int32_t>(-kv);
+      const auto h = static_cast<int16_t>(r % 5 ? INT16_MIN : INT16_MAX);
+      std::memcpy(nbuf.data() + r * 4, &n, 4);
+      std::memcpy(dbuf.data() + r * 4, &day, 4);
+      if (g % 7) dval.data()[r / 8] |= std::byte(1u << (r % 8));
+      std::memcpy(hbuf.data() + r * 2, &h, 2);
       ss[r] = "radix-spill-key-" + std::to_string(g);
     }
     auto scol = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue { return ss[r]; });
-    std::vector<Column> cols{{std::move(kbuf).Freeze()}, std::move(scol), {std::move(vbuf).Freeze()}};
+    std::vector<Column> cols{{std::move(kbuf).Freeze()}, std::move(scol), {std::move(vbuf).Freeze()}, {std::move(nbuf).Freeze()},
+                             {std::move(dbuf).Freeze(), std::move(dval).Freeze()}, {std::move(hbuf).Freeze()}};
     batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
   }
   auto table = Table::FromBatches(schema, std::move(batches));
@@ -4313,7 +4783,8 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   auto run = [&](size_t contexts, uint64_t limit, bool text_aggregate) {
     auto make_q = [&] {
       if (!text_aggregate)
-        return session.FromTable(table).GroupBy({Col("k"), Col("v")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c")});
+        return session.FromTable(table).GroupBy({Col("n"), Col("v"), Col("day")},
+                                                {Col("h").Sum().Alias("sh"), CountRows().Alias("c"), Col("h").Avg().Alias("mean")});
       return session.FromTable(table).GroupBy(
           {Col("k"), Col("s")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c"), Col("s").Min().Alias("m")});
     };
@@ -4336,7 +4807,7 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   };
   if (text_aggregate) run(2, 52 << 20, true);
-  else run(2, 18 << 20, false);
+  else run(2, 26 << 20, false);
   CHECK(std::filesystem::is_empty(spill_dir));
   std::filesystem::remove_all(spill_dir);
 }
@@ -4373,6 +4844,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
+      PartitionsCollectRowsForAPass();
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
       RowsDoNotWaitForALateSample();
       RowsOfNewGroupsWaitInAnyOrder();
@@ -4421,6 +4893,7 @@ int main(int argc, char** argv) {
       PartitionedBitAggregates();
       PartitionedStoredRows();
       PartitionedKeptNumbers();
+      PartitionedRowsOfOnePlaceInTheOrder();
       PartitionedDecimalsBeyond64Bits();
       PartitionedTextKeysAcrossHandover();
       PartitionedTextExtremesOfRepeatedKeys();
@@ -4445,6 +4918,9 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
       MergeAcrossManyContexts();
       SpillAtGroupMerge();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      SmallBatchesAtGroupMerge();
+#endif
       DistinctPrefixStreamClosedEarly();
       MergeInputsFreedBeforeOutput();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -4463,6 +4939,12 @@ int main(int argc, char** argv) {
     DenseCountsUnderBudget();
     CountsStayWithoutMemoryForATable();
     DenseCountPartials();
+    DenseCountsAfterASmallBatch();
+    DenseCountsNeedEnoughGroups();
+    DenseCountsNeverTakeANullKey();
+    DenseCountsNeverTakeALargeCount();
+    DenseCountsTakeAHashTable();
+    DenseCountsListTheRowsOfAHashTable();
     DenseDistinctAcrossWideBatches();
     LargeIntegerGroupsWithNulls();
 #endif
@@ -4474,6 +4956,7 @@ int main(int argc, char** argv) {
     HashTextUsesEveryByte();
     HashTextSpreadsSimilarTexts();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
+    for (const size_t contexts : {1, 4}) SaysWhatItsGroupsHold(contexts);
     IdleMergeContextSleeps();
     FinalGroupWakeCanFailTheQuery();
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

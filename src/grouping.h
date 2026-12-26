@@ -96,6 +96,9 @@ struct GroupScratch {
 // A context can defer grouping high-cardinality integer rows until replay.
 // Its partitions hold ordinary spill frames, so the groups already accumulated
 // and the rows that follow them share the same merge and disk fallback.
+// That is for queries with a spill directory which keep all groups, or whose
+// rows may not all fit in memory. Where a query keeps few groups and there is
+// room for all rows, RadixGroupState::Defer is faster and takes less memory.
 class NumericPartitions {
  public:
   static bool Supports(const BoundPlan&);
@@ -307,7 +310,7 @@ class GroupState {
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts);
+                       size_t contexts, uint64_t input_rows = 0);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
@@ -323,6 +326,18 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
+  // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
+  bool FitsDense(const GroupState& hashed) const;
+  void AddToDense(const GroupState& hashed);
+  // What AddToDense can allocate at most for so many groups: the blocks of counters that are not there yet, and for
+  // each count that needs more than 16 bits an entry in a map.
+  size_t DenseBytesToCome(size_t groups) const {
+    if (dense_counts_.empty()) return 0;
+    const auto blocks = dense_counts_.size() == 1 ? 0 :
+        std::ranges::count_if(dense_counts_, [](const auto& block) { return block.size() != kBlockKeys; });
+    constexpr size_t kEntryBytes = 64;
+    return blocks * kBlockKeys * sizeof(uint16_t) + groups * kEntryBytes;
+  }
   int64_t InternKey(std::string_view text);
   uint32_t MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid);
   struct KeyRange { int64_t low, high; size_t begin, end; };
@@ -410,6 +425,8 @@ class GroupState {
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
   std::span<Accumulator> accumulators() { return accumulators_; }
   std::span<const Accumulator> accumulators() const { return accumulators_; }
+  // Of all groups, with the wide parts of decimal sums.
+  size_t AccumulatorBytes() const { return accumulators_.size() * sizeof(Accumulator) + decimal_sums_.size() * sizeof(DecimalSum); }
   DecimalSum& Decimal(std::size_t id, std::size_t aggregate) {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
@@ -481,6 +498,16 @@ class GroupState {
   }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
+  // Of the batch that these arrays were last refused for: its rows, the groups that there must be more of before it is
+  // worth to ask again, and the range of all keys as far as it was known. No rows if the arrays were not tried or cannot
+  // come any more.
+  size_t refused_rows_ = 0, refused_groups_ = 0;
+  int64_t refused_low_ = 0, refused_high_ = 0;
+  template <class Read>
+  bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit, size_t contexts, Read);
+  // The arrays start with the groups that the hash table has.
+  void StartDense(size_t words, bool blocks);
+  bool FitsCounters() const;
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;
   bool compact_sums_ = false;
@@ -563,6 +590,10 @@ struct GroupContext {
   uint32_t settled = 0;
   uint32_t batches = 0;
   uint64_t input_rows = 0;
+  // For the GroupCensus: the groups that it has, and the rows that this context
+  // has read since, before any filter.
+  size_t counted = 0;
+  uint64_t read_rows = 0;
   // Whether the state held its groups as a bitmap after this context's last
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
@@ -577,6 +608,8 @@ struct GroupContext {
     key_storage.reset();
     batches = 0;
     input_rows = 0;
+    counted = 0;
+    read_rows = 0;
     bitmap = false;
   }
 };

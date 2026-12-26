@@ -323,6 +323,8 @@ get_next must return before drain can finish, as for explicit cancellation.
 A sink that writes a file therefore starts its last step, which puts the file in
 place, with `QueryState::StartPublish`. It runs once no other task of the query
 runs or is ready to, so a query that reports an error has not replaced a file.
+Only putting the file in place has to wait. A writer that has long work left at
+the end, such as encoding its last rows, does that before, with `StartIO`.
 
 Keep decode batch size, kernel vector size and scheduling quantum independent.
 Start from the qualified 32K-row research setting, then measure their effects
@@ -349,9 +351,15 @@ with the upstream and downstream stages. Foreign buffers keep their usual
 borrowed-input accounting. Sorting needs all input before output and raises
 ResourceLimit on working-budget exhaustion. With an immediately following
 positive limit k, a heap retains the best k row references and their backing
-batches. For k above 2048 the sort buffers up to 2k indexed rows. If the entire
-input fits, it sorts that input and emits at most k rows. Otherwise it replays
-the buffered batches into the heap in arrival order. Input ordinals break ties.
+batches. That is one heap for k up to 2048, or one for each context for k up to
+8192. A larger k uses the ordinary sort, which emits at most k rows. Once it has
+4k rows, it takes a sorted sample and picks a row that a little more than k rows
+should sort before. It counts them. If they are at least k, neither that row nor
+any after it can be in the result, so the row becomes the bound. The scan and the
+intake of the sort drop what does not sort before it. The search is repeated each
+time the rows have doubled, and with half as many rows when a third of Q is in
+use. Rows that the sort already has are dropped once nine in ten of them go, or
+one in four when memory is short. Input ordinals break ties.
 Each invocation removes at most 2048 rows from the final heap. A zero limit
 validates the plan and skips the input. Output uses the ordinary channel,
 handoff, first-error, and drain contracts. The output mutex protects
@@ -365,7 +373,9 @@ before doing more work. Parallel and external sorting require separate workload 
 performance target is claimed here.
 
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
-rotation. Sessions share a caller-supplied runtime. Creating a session does not
+rotation. Sources and functions of the application can wait without end, so they run
+on [threads of their own](../runtime.md#threads-for-code-that-waits) and not on those.
+Sessions share a caller-supplied runtime. Creating a session does not
 create a pool or arena. Closing a session cancels and drains its queries without
 closing other sessions. Closing the runtime drains all of them. Separate explicitly created runtimes have independent limits and no
 cross-runtime fairness guarantee. Their configured capacities can add. The C++ core has no hidden process-wide
@@ -534,6 +544,12 @@ output and prepared writer pages separately. Spilling comes later.
 A scan context lazily allocates one budgeted Zstd decoder workspace when needed
 and reuses it across its sequential columns and row groups. Decoder scratch is
 private working storage; it is never exported with a result page.
+
+Each reader of a Parquet scan holds the pages and values of its part. Before it
+takes the next part, it compares what the footer says about its size with the
+memory that is free and that the running readers will still take. One reader
+always goes on. The others ask before they take a part and not after it, because
+a stage in row order waits for the next part.
 
 Track engine-owned allocations separately from externally owned imported
 buffers and result buffers retained by the caller. A result's owner and accounting

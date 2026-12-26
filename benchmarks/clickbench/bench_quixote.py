@@ -30,8 +30,9 @@ import quixote as qe
 from benchmarks import file_reads, first_run as first_runs, prepare_vortex
 from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS, query_sql
+from benchmarks.failures import failure
 from benchmarks.tpch.cpus import Turns
-from benchmarks.tpch.harness import io_threads as io_threads_option, limits, naming_failure, unless_default
+from benchmarks.tpch.harness import io_threads as io_threads_option, limits, unless_default
 
 
 @contextlib.contextmanager
@@ -135,7 +136,6 @@ def run_benchmark(
     query_memory_limit: str = "16GiB",
     max_spill_bytes: str | int = "64GiB",
     spill_dir: Path | None = None,
-    allow_failures: bool = False,
     open_scans: bool = False,
     one_runtime: bool = False,
     first_run: bool = False,
@@ -246,14 +246,7 @@ def run_benchmark(
                     "total_spilled_bytes": tot_sp,
                 }
             except Exception as exc:
-                if not allow_failures:
-                    raise
-                print(f"{qname}: FAIL ({type(exc).__name__}: {exc})", flush=True)
-                return {
-                    "query": qname,
-                    "status": "fail",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
+                return failure(qname, exc)
 
         turns = Turns.from_environment()
         used: dict[str, int] = {}
@@ -265,7 +258,7 @@ def run_benchmark(
                 if not first_run:
                     _register(opened[1], hits, open_scans)
             for qid in qids:
-                with turns.query(last=qid == qids[-1]) as turn, naming_failure(f"Q{qid:02d}"):
+                with turns.query(last=qid == qids[-1]) as turn:
                     record = measure(qid)
                 records.append({**record, "turn": turn} if turn else record)
 
@@ -312,7 +305,7 @@ def main() -> None:
     parser.add_argument("--query-memory-limit", default="16GiB", help="As --memory-limit, for one query")
     parser.add_argument("--max-spill-bytes", default="64GiB", help="A size, or 'none' to write no temporary files")
     parser.add_argument("--spill-dir", type=Path, help="Optional spill directory (default: temporary dir)")
-    parser.add_argument("--allow-failures", action="store_true", help="Record failed queries instead of aborting")
+    parser.add_argument("--allow-failures", action="store_true", help="Do not end with an error if a query fails")
     parser.add_argument("--require-all", action="store_true", help="Exit nonzero unless all selected queries pass")
     parser.add_argument("--out", type=Path)
     first_runs.add_option(parser)
@@ -331,15 +324,11 @@ def main() -> None:
         query_memory_limit=args.query_memory_limit,
         max_spill_bytes=args.max_spill_bytes,
         spill_dir=args.spill_dir,
-        allow_failures=args.allow_failures,
         open_scans=args.open_scans,
         one_runtime=args.one_runtime,
         first_run=args.first_run,
     )
-    harness.write_report(report, args.out)
-    summary = report["summary"]
-    if args.require_all and (summary["failed"] > 0 or summary["passed"] != summary["total"]):
-        sys.exit(1)
+    harness.write_report(report, args.out, allow_failures=args.allow_failures and not args.require_all)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@
 #include "runtime.h"
 #include "kernels.h"
 #include "kernels_visit.h"
+#include "nested.h"
 #include "pipeline.h"
 #include "range_selection.h"
 #include "set_ops.h"
@@ -599,6 +600,118 @@ void CastsOfNestedValues() {
   CHECK(fails(Col("l").Cast(Type::Int64), "cannot cast list"));
   CHECK(fails(Col("l").Cast(Type::Map(Type::Utf8, Type::Utf8)), "cannot cast list"));
   CHECK(fails(Col("l").Cast(Type::List({"item", Type::Utf8, false})), "'item' can be null"));
+}
+
+void ListsOfValues() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  const auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2, 3}, {10, {}, 30}})}));
+  const auto pair = ListPack({Col("x"), Col("y")});
+  const auto result = query.Select({pair.ListLength().Alias("n"), pair.ListElement(1).Alias("y"), pair.ListContains(Lit(int64_t{30})).Alias("has"),
+                                    ListPack({pair, ListPack({Col("x")})}).ListElement(-1).ListElement(0).Alias("x"),
+                                    IfElse(Col("x").Less(Lit(int64_t{3})), pair, ListPack({Col("x").Add(Lit(int64_t{5}))})).ListElement(-1).Alias("last")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{2, 2, 2}) && Values(result, 1) == (std::vector<Cell>{10, {}, 30}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{0, 0, 1}) && Values(result, 3) == (std::vector<Cell>{1, 2, 3}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{10, {}, 8}));
+  // Both ends of a slice count, and a slice of a slice starts where that one does.
+  const auto four = ListPack({Col("x"), Col("y"), Lit(int64_t{7}), Lit(int64_t{8})});
+  const auto slices = query.Select({four.Slice(Lit(int64_t{2}), Lit(int64_t{-2})).ListLength(), four.Slice(Col("x")).ListElement(0),
+                                    four.Slice(Lit(int64_t{2})).Slice(Lit(int64_t{2})).ListElement(0),
+                                    four.Slice(Lit(int64_t{4}), Lit(int64_t{3})).ListLength()}).Collect();
+  CHECK(Values(slices, 0) == (std::vector<Cell>{2, 2, 2}) && Values(slices, 1) == (std::vector<Cell>{1, {}, 7}));
+  CHECK(Values(slices, 2) == (std::vector<Cell>{7, 7, 7}) && Values(slices, 3) == (std::vector<Cell>{0, 0, 0}));
+  // No column of the input is a list. An aggregate of lists asks for their type nevertheless.
+  const auto ends = query.Select({pair.Min().Alias("a"), pair.Max().Alias("b")})
+                        .Select({Col("a").ListElement(1), Col("b").ListElement(0)}).Collect();
+  CHECK(Values(ends, 0) == std::vector<Cell>{10} && Values(ends, 1) == std::vector<Cell>{3});
+  // The parts of a string, from a computed one as well.
+  using detail::ExprAccess;
+  const auto text = ExprAccess::Split(Col("x").Cast(Type::Utf8).Concat(LitUtf8(",b,,")), LitUtf8(","));
+  const auto parts = query.Select({text.ListLength(), text.ListElement(0).Cast(Type::Int64), text.ListElement(-1).ByteLength(),
+                                   ExprAccess::Split(LitUtf8("abc"), LitUtf8("")).ListLength()}).Collect();
+  CHECK(Values(parts, 0) == (std::vector<Cell>{4, 4, 4}) && Values(parts, 1) == (std::vector<Cell>{1, 2, 3}));
+  CHECK(Values(parts, 2) == (std::vector<Cell>{0, 0, 0}) && Values(parts, 3) == (std::vector<Cell>{3, 3, 3}));
+  // An error of an element counts only in a row that is read.
+  const auto quotient = ListPack({Lit(int64_t{10}).IntDivide(Col("x").Subtract(Lit(int64_t{1})))}).ListElement(0);
+  CHECK(Values(query.Filter(Lit(int64_t{1}).Less(Col("x"))).Select({quotient}).Collect()) == (std::vector<Cell>{10, 5}));
+  bool threw = false;
+  try { (void)query.Select({quotient}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  // No values give a list of Int32, which a cast makes any other.
+  const auto none = query.Select({ListPack({}).Alias("a"), ListPack({}).Cast(Type::LargeList(Type::Utf8)).Alias("b")});
+  CHECK(none.schema().fields[0].type == Type::List(Type::Int32) && none.schema().fields[1].type == Type::LargeList(Type::Utf8));
+  CHECK(none.Collect().num_rows() == 3);
+}
+
+// Lists that a query makes, as columns of its result, which another query reads.
+void ComputedListsAreColumns() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  std::vector<Cell> xs, ys;
+  for (int64_t x = 0; x < 100; ++x) xs.push_back(x), ys.push_back(x % 7 ? Cell{x + 1} : Cell{});
+  const auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {xs, ys}, 3)}));
+  const auto pair = ListPack({Col("x"), Col("y")});
+  const auto text = detail::ExprAccess::Split(Col("x").Cast(Type::Utf8).Concat(LitUtf8(",,")).Concat(Col("y").Cast(Type::Utf8)), LitUtf8(","));
+  for (const bool filtered : {false, true}) {
+    const auto rows = filtered ? query.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : query;
+    const auto lists = rows.Select({pair.Alias("pair"), pair.Cast(Type::LargeList(Type::Int8)).Alias("narrow"), text.Alias("text"),
+                                    pair.Cast(Type::List(Type::Utf8)).Slice(Lit(int64_t{2})).Alias("tail"),
+                                    ListPack({Col("y").IsNull(), Lit(true)}).Alias("flags")}).Collect();
+    const auto number = [](const Expr& value) { return value.Cast(Type::Int64); };
+    std::vector<Expr> reads{
+        Col("pair").ListElement(0), Col("pair").ListElement(1), number(Col("narrow").ListElement(0)), number(Col("narrow").ListElement(1)),
+        Col("text").ListLength(), number(Col("text").ListElement(0)), number(Col("text").ListElement(2)), number(Col("tail").ListElement(0)),
+        number(Col("flags").ListElement(0)), Col("tail").ListLength()};
+    for (size_t i = 0; i < reads.size(); ++i) reads[i] = reads[i].Alias("c" + std::to_string(i));
+    const auto back = session.FromTable(lists).Select(reads).Collect();
+    std::vector<Cell> x, y, none, one, three;
+    for (int64_t i = 0; i < 100; ++i) {
+      if (filtered && i % 3 != 1) continue;
+      x.push_back(i), y.push_back(ys[i]), none.push_back(!ys[i]), one.push_back(1);
+      three.push_back(ys[i] ? Cell{3} : Cell{});  // A text with a NULL is NULL.
+    }
+    CHECK(Values(back, 0) == x && Values(back, 1) == y && Values(back, 2) == x && Values(back, 3) == y && Values(back, 4) == three);
+    for (size_t i = 0; i < x.size(); ++i) CHECK(Values(back, 5)[i] == (y[i] ? x[i] : Cell{}));
+    CHECK(Values(back, 6) == y && Values(back, 7) == y && Values(back, 8) == none && Values(back, 9) == one);
+  }
+}
+
+// Structs and lists of lists that a query makes from stored and computed values, which another query reads.
+void ComputedStructsAreColumns() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  std::vector<Cell> xs, ys;
+  for (int64_t x = 0; x < 100; ++x) xs.push_back(x), ys.push_back(x % 7 ? Cell{x + 1} : Cell{});
+  const auto numbers = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {xs, ys}, 3)}));
+  const auto text = Col("y").Cast(Type::Utf8);
+  const auto pair = StructPack({{"a", Col("y")}, {"b", text}});
+  // First the stored columns: a list, a struct, and a list of such structs.
+  const auto stored = session.FromTable(numbers.Select({Col("x"), Col("y"), ListPack({Col("x"), Col("y"), Col("x")}).Alias("l"), pair.Alias("s"),
+                                                        ListPack({pair, pair}).Alias("p")}).Collect());
+  const auto even = Col("x").Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0}));
+  for (const bool filtered : {false, true}) {
+    const auto rows = filtered ? stored.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : stored;
+    const auto made = rows.Select({
+        StructPack({{"a", Col("x")}, {"l", Col("l").Slice(Lit(int64_t{2}))}, {"s", pair}}).Alias("mixed"),
+        ListPack({Col("l"), ListPack({Col("x").Add(Lit(int64_t{1}))})}).Alias("lists"),
+        IfElse(even, Col("s"), pair).Alias("choice"),
+        IfElse(even, Col("p"), ListPack({pair, Col("s")})).Alias("structs")}).Collect();
+    std::vector<Expr> reads{
+        Col("mixed").StructField("a"), Col("mixed").StructField("l").ListElement(0), Col("mixed").StructField("l").ListElement(1),
+        Col("mixed").StructField("s").StructField("b").Cast(Type::Int64), Col("lists").ListElement(0).ListElement(1),
+        Col("lists").ListElement(1).ListElement(0).Subtract(Lit(int64_t{1})), Col("choice").StructField("a"),
+        Col("choice").StructField("b").Cast(Type::Int64), Col("structs").ListElement(0).StructField("a"),
+        Col("structs").ListElement(1).StructField("b").Cast(Type::Int64)};
+    for (size_t i = 0; i < reads.size(); ++i) reads[i] = reads[i].Alias("c" + std::to_string(i));
+    const auto back = session.FromTable(made).Select(reads).Collect();
+    std::vector<Cell> x, y;
+    for (int64_t i = filtered; i < 100; i += filtered ? 3 : 1) x.push_back(i), y.push_back(ys[i]);
+    const std::vector<bool> is_x{true, false, true, false, false, true, false, false, false, false};
+    for (size_t i = 0; i < is_x.size(); ++i) CHECK(Values(back, i) == (is_x[i] ? x : y));
+  }
 }
 
 // The lengths of a foreign list column whose first row is not at the start of a
@@ -1363,6 +1476,46 @@ void QueriesOverFewRowsTakeFewThreads() {
   CHECK(contexts(few.Join(twenty, {"x"}, {"x"}, JoinType::LeftSemi, less)) == 7);
 
   CHECK(contexts(few.UnionAll(few)) == 1 && contexts(twenty.UnionAll(twenty)) == 2 && contexts(twenty.Intersect(twenty)) == 2);
+  // The arms of a union run one after another, so its largest arm says how many threads have something to do.
+  const auto arms = [](Query query, int doublings) {
+    while (doublings--) query = query.UnionAll(query);
+    return query;
+  };
+  const auto small_arms = arms(some, 10), large_arms = arms(twenty, 6), million = arms(table(1'000'000), 0);
+  CHECK(contexts(small_arms, up_to_30) == 1 && contexts(large_arms, up_to_30) == 5);
+  // A step above works on the rows of all arms. But each change of the arm wakes all threads, which takes longer
+  // than what more of them save if the arms are small.
+  const auto counted = [](const Query& rows) { return rows.GroupBy({Col("x")}, {CountRows().Alias("c")}); };
+  const auto above = [&](const Query& rows) {
+    std::vector<size_t> threads;
+    for (const auto& query : {rows.Sort({{"x"}}), counted(rows), rows.Distinct(), rows.Except(few),
+                              rows.Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}), rows.Filter(Col("x").Less(Lit(int64_t{5})))})
+      threads.push_back(contexts(query, up_to_30));
+    return threads;
+  };
+  CHECK(std::ranges::all_of(above(small_arms), [](size_t threads) { return threads >= 8 && threads <= 11; }));
+  CHECK(above(large_arms) == std::vector<size_t>(6, 30));
+  // A large arm beside many small ones: the fewer changes, the more threads.
+  CHECK(contexts(million.UnionAll(few), up_to_30) == 30 && contexts(million.UnionAll(arms(few, 8)), up_to_30) == 16);
+  // With a limit, the first arm can be the only one that runs, so nothing is known about the changes. A sort, or a group,
+  // needs the rows of all arms.
+  const auto mixed = million.UnionAll(arms(few, 8));
+  CHECK(contexts(mixed.Limit(1), up_to_30) == 30 && contexts(counted(mixed.Limit(1)), up_to_30) == 30);
+  CHECK(contexts(mixed.Sort({{"x"}}).Limit(1), up_to_30) < 30 && contexts(counted(mixed).Limit(1), up_to_30) < 30);
+
+  // Nobody knows what a row costs in these: a function that goes row by row, a window, a join, in an arm or above.
+  // They keep the threads that they have without this rule, one for each arm if there are enough.
+  const auto matches = [](const Query& rows) { return rows.Select({Col("x").Cast(Type::Utf8).RegexpLike("1+").Alias("x")}); };
+  const auto lower = [](const Query& rows) { return rows.Filter(Col("x").Cast(Type::Utf8).Lower().Equal(LitUtf8("a"))); };
+  const auto pairs = [&](const Query& rows) { return rows.Join(some, {}, {}, JoinType::Inner, less).Select({Col("x")}); };
+  const auto cross = [&](const Query& rows) { return rows.Join(some, {}, {}, JoinType::Cross).Select({Col("x")}); };
+  const auto keyed = [&](const Query& rows) { return join(rows, some); };
+  for (const auto& step : std::vector<std::function<Query(const Query&)>>{matches, lower, numbered, pairs, cross, keyed})
+    CHECK(contexts(step(small_arms), up_to_30) == 30 && contexts(arms(step(some), 10).Distinct(), up_to_30) == 30);
+  CHECK(contexts(matches(million).UnionAll(matches(arms(few, 8))), up_to_30) == 30);
+  const auto structs = session.FromTable(Table::FromBatches({}, {Batch::WithoutColumns({}, 1000)})).Select({StructPack({{"a", Lit(int64_t{1})}}).Alias("l")}).Collect();
+  CHECK(contexts(arms(session.FromTable(structs), 10).Distinct(), up_to_30) == 30);
+
   // An aggregate without keys gives one row, also for none, and so does a subquery that stands for a value.
   // A limit gives no more than it says. What they read counts.
   const auto sum = many.Select({Col("x").Sum().Alias("s")});
@@ -1417,11 +1570,14 @@ void LongTextsTakeThreadsForFewRows() {
     return detail::InputContexts(detail::QueryAccess::Data(query), options);
   };
   const auto one = table(1, detail::kTextPerContext), three = table(3, detail::kTextPerContext), small = table(3, 10);
-  CHECK(contexts(one.UnionAll(one)) == 2 && contexts(three.UnionAll(one)) == 4 && contexts(small.UnionAll(small)) == 1);
+  // One arm of a union after the other goes to the threads, but a step above can have the texts of all.
+  const auto distinct = [](const Query& a, const Query& b) { return a.UnionAll(b).Distinct(); };
+  CHECK(contexts(one.UnionAll(one)) == 1 && contexts(three.UnionAll(one)) == 3 && contexts(small.UnionAll(small)) == 1);
+  CHECK(contexts(distinct(one, one)) == 2 && contexts(distinct(three, one)) == 4 && contexts(distinct(small, small)) == 1);
   CHECK(contexts(one.Join(small, {"x"}, {"x"})) == 1 && contexts(small.Join(three, {"x"}, {"x"}).Limit(1)) == 3);
   // One batch with much text is still work for one thread, and many batches with little are, too.
   const auto large = table(1, 3 * detail::kTextPerContext), quarters = table(4, detail::kTextPerContext / 4);
-  CHECK(contexts(large.UnionAll(small)) == 1 && contexts(quarters.UnionAll(quarters)) == 2);
+  CHECK(contexts(distinct(large, small)) == 1 && contexts(distinct(quarters, quarters)) == 2);
   CHECK(contexts(three.UnionAll(three), {.max_contexts = 2}) == 2);
   // Looking at very many batches would take longer than the threads save. Without texts there is nothing to look at.
   const auto numbers = session.FromTable(Table::FromBatches({}, std::vector<Batch>(5000, Batch::WithoutColumns({}, 2))));
@@ -2730,6 +2886,32 @@ void CancelEndsALongExpression() {
   CHECK(cancelled);
 }
 
+// A single text can have very many parts.
+void CancelEndsTheSplitOfAText() {
+  using namespace quixote::detail;
+  Session session(Runtime::Make({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 20}), 1 << 20);
+  for (const char* separator : {"", ","}) {
+    const auto plan = BindSelect(BindInput(Schema{{{"s", Type::Utf8}}}), {ExprAccess::Split(Col("s"), LitUtf8(separator)).Alias("p")});
+    uint64_t parts = 0;
+    bool cancelled = false;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+      BudgetResource resource(state.budget());
+      KernelScratch scratch(&resource);
+      scratch.query = &state;
+      const auto text = MakeStrings(state.budget(), 1, 4, [&](size_t) { return StringValue("a,b,c"); });
+      const auto evaluate = [&] { return ListSize(CellAt(plan.values.front()->type, Evaluate(scratch, *plan.values.front(), {&text, 1}, 0, 1, {}), 0).nested); };
+      parts = evaluate();
+      state.Cancel();
+      try { evaluate(); }
+      catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+      return InvokeResult::Finished;
+    });
+    try { query->Wait(); }
+    catch (const EngineError& e) { if (e.code() != ErrorCode::Cancelled) throw; }
+    CHECK(parts == (*separator ? 3 : 5) && cancelled);
+  }
+}
+
 void ConditionalStringScratchAcrossBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
@@ -2806,6 +2988,67 @@ void DateAndStringExpressions() {
   CHECK(Values(out, 4) == (std::vector<Cell>{1, 1, 1, 1}));
   CHECK(Values(out, 5) == (std::vector<Cell>{3, 3, 3, 3}));
   CHECK(Values(out, 6) == (std::vector<Cell>{5, 5, 5, 5}));
+}
+
+// A sanitizer build finds overflow here that a result does not show.
+void DatesAtTheEndsOfTheirTypes() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 2 << 20);
+  const auto x = Col("x");
+  {
+    // What a failed row leaves in storage goes through the next function, too.
+    const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, false}}};
+    const auto years = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{30'000'000'000'000'000}, {-30'000'000'000'000'000}})}));
+    const auto one = Lit(int64_t{1});
+    const auto days = MakeDate(x, one, one).DateDiff("day", MakeDate(Col("y"), one, one));
+    bool failed = false;
+    try { (void)years.Select({days}).Collect(); }
+    catch (const EngineError& error) { failed = std::string_view(error.what()).find("make_date") != std::string_view::npos; }
+    CHECK(failed);
+  }
+  {
+    // Constants have no storage, also not for the rows after the first block.
+    const Schema schema{{{"x", Type::Int64, false}}};
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(600, 1)})}));
+    const auto constant = LitTicks(86400'000'000 + 3723'000'000, Type::TimestampUs()), null = LitNull(Type::TimestampUs());
+    for (const auto& [part, expected] : std::vector<std::pair<Expr, Cell>>{
+             {constant.Hour(), 1}, {constant.Minute(), 2}, {constant.Second(), 3}, {constant.Day(), 2}, {null.Hour(), {}}, {null.Day(), {}}})
+      CHECK(Values(rows.Select({part.Cast(Type::Int64)}).Collect()) == std::vector<Cell>(600, expected));
+  }
+  struct Case { Type type; int64_t least, greatest; std::vector<Cell> month, day, hour, minute, second; };
+  for (const auto& test : std::vector<Case>{
+           {Type::Date32, INT32_MIN, INT32_MAX, {6, 1, 7}, {23, 1, 11}, {}, {}, {}},
+           {Type::Timestamp(TimeUnit::Second), INT64_MIN, INT64_MAX, {1, 1, 12}, {27, 1, 4}, {8, 0, 15}, {29, 0, 30}, {52, 0, 7}},
+           {Type::Timestamp(TimeUnit::Milli), INT64_MIN, INT64_MAX, {5, 1, 8}, {16, 1, 17}, {16, 0, 7}, {47, 0, 12}, {4, 0, 55}},
+           {Type::Timestamp(TimeUnit::Micro), INT64_MIN, INT64_MAX, {12, 1, 1}, {21, 1, 10}, {19, 0, 4}, {59, 0, 0}, {5, 0, 54}},
+           {Type::Timestamp(TimeUnit::Nano), INT64_MIN, INT64_MAX, {9, 1, 4}, {21, 1, 11}, {0, 0, 23}, {12, 0, 47}, {43, 0, 16}}}) {
+    const Schema schema{{{"x", test.type, false}}};
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{test.least, 0, test.greatest}})}));
+    const auto values = [&](const Expr& expression) { return Values(rows.Select({expression.Cast(Type::Int64)}).Collect()); };
+    const auto fails = [&](const Expr& expression) {
+      try { rows.Select({expression}).Collect(); }
+      catch (const EngineError& error) { return std::string_view(error.what()) == "expression overflow"; }
+      return false;
+    };
+    CHECK(values(x.Month()) == test.month);
+    CHECK(values(x.Day()) == test.day);
+    if (!test.hour.empty()) {
+      CHECK(values(x.Hour()) == test.hour);
+      CHECK(values(x.Minute()) == test.minute);
+      CHECK(values(x.Second()) == test.second);
+    }
+    // The other parts exist for every value, too.
+    rows.Select({x.Year(), x.Quarter(), x.Week(), x.DayOfWeek(), x.IsoDayOfWeek(), x.DayOfYear(), x.Epoch(), x.Cast(Type::Utf8)}).Collect();
+    const auto year = x.Year().Cast(Type::Utf8), week = x.Week().Cast(Type::Utf8), day = x.DayOfYear().Cast(Type::Utf8);
+    CHECK(values(x.Strftime("%-j").Equal(day)) == (std::vector<Cell>{1, 1, 1}));
+    CHECK(values(x.Strftime("%Y %V").Equal(year.Concat(LitUtf8(" ")).Concat(week.LPad(Lit(int64_t{2}), LitUtf8("0"))))) == (std::vector<Cell>{1, 1, 1}));
+    for (const auto* unit : {"year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"}) {
+      CHECK(values(x.DateDiff(unit, x)) == (std::vector<Cell>{0, 0, 0}));
+      CHECK(fails(x.DateAddInterval(unit, Lit(INT64_MAX))) && fails(x.DateAddInterval(unit, Lit(INT64_MIN))));
+    }
+    // The first of these months began before the range of the type.
+    for (const auto* unit : {"year", "quarter", "month"}) CHECK(fails(x.DateTrunc(unit)));
+  }
 }
 
 void FixedWidthIntegers() {
@@ -3572,9 +3815,11 @@ int main() {
     NonfiniteStatisticalPartials();
     RemappedColumnsKeepSharedParts();
     CancelEndsALongExpression();
+  CancelEndsTheSplitOfAText();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();
+    DatesAtTheEndsOfTheirTypes();
     StringSearchParity();
     CompletedCollectionDoesNotNeedAnotherWorker();
     FiniteScalarReductionFitsWideBudget();
@@ -3706,6 +3951,9 @@ int main() {
     TryCastTests();
     CastsBetweenTextAndBytes();
     CastsOfNestedValues();
+    ListsOfValues();
+  ComputedListsAreColumns();
+  ComputedStructsAreColumns();
     LengthsOfAForeignListColumn();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();

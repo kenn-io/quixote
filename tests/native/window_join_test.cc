@@ -240,7 +240,7 @@ void Rejects() {
   CHECK(code({Col("v").Sum()}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").Sum().Alias("sym")}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").AnyValue().Alias("x"), Col("v").NthValue(2).Alias("y")}, {-1, 0}) == std::nullopt);
-  for (const auto& other : {Col("v").Lag(), RowNumber(), Rank(), Col("v").Add(Col("v")), Col("v")})
+  for (const auto& other : {Col("v").Lag(), RowNumber(), Rank(), Col("v").EwmMean(0.5), Col("v").Add(Col("v")), Col("v")})
     CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
 }

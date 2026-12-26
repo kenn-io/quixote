@@ -443,7 +443,7 @@ void TheFirstErrorCounts() {
       void RequestCancel() noexcept override {}
       std::latch& latch;
     };
-    f.session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] { return std::make_shared<Wait>(asked); });
+    f.session.RegisterFunction("acme_wait", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<Wait>(asked); }});
     f.AddFeed([&](int call) -> std::optional<Batch> {
       if (call == 0) return Fixture::Rows({1, 2});
       asked.count_down();

@@ -14,6 +14,8 @@ bool ValidUtf8Avx2(const uint8_t* data, size_t size, size_t readable) noexcept;
 // Whether the bytes from begin to size are well-formed UTF-8 without this ASCII character, which is not zero. Those
 // before begin are readable, which saves a copy of the last ones.
 bool ValidUtf8Without(uint8_t excluded, const uint8_t* data, size_t begin, size_t size) noexcept;
+// Whether it looks at whole blocks on this CPU. Otherwise it goes twice over single bytes.
+bool Utf8BlocksAreFast() noexcept;
 bool ValidUtf8WithoutAvx2(uint8_t excluded, const uint8_t* data, size_t begin, size_t size) noexcept;
 
 // Whether each of these adjacent Parquet PLAIN strings is valid. A four-byte
