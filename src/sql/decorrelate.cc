@@ -1852,14 +1852,19 @@ bool QuotedStringCoercesTo(const Type& t) {
          t == Type::Boolean || t.is_binary();
 }
 
-// list[position], which counts from one, or from the end if it is negative. There is no element at 0.
-static BoundVal ListItem(const BoundVal& list, int64_t position) {
-  const auto index = position > 0 ? position - 1 : position < 0 ? position : std::numeric_limits<int64_t>::max();
+// `value`, an element of a list.
+BoundVal ElementOf(const BoundVal& list, Expr value) {
   const auto type = list.type.value_field().type;
   auto open = PartOf(list.untyped_parts, "");
   // All elements are NULL without a type, so this one is too. The list can still fail, so it stays.
-  if (HasNoType(open)) return {list.expr.ListElement(index), type, true, nullptr, open->params, list.has_param};
-  return {list.expr.ListElement(index), type, false, nullptr, {}, list.has_param, type.is_nested() ? std::move(open) : nullptr};
+  if (HasNoType(open)) return {std::move(value), type, true, nullptr, open->params, list.has_param};
+  return {std::move(value), type, false, nullptr, {}, list.has_param, type.is_nested() ? std::move(open) : nullptr};
+}
+
+// list[position], which counts from one, or from the end if it is negative. There is no element at 0.
+static BoundVal ListItem(const BoundVal& list, int64_t position) {
+  const auto index = position > 0 ? position - 1 : position < 0 ? position : std::numeric_limits<int64_t>::max();
+  return ElementOf(list, list.expr.ListElement(index));
 }
 
 // The type that the values compared with this one can expect. None if it, or a part of it, takes its type from them.
