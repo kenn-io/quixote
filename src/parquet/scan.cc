@@ -667,13 +667,16 @@ class State final : public ScanState {
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uint64_t part_bytes);
   struct Range { size_t group; uint64_t begin, end; bool split; };
   std::optional<Range> RangeAt(size_t ticket) const;
-  bool ClaimRange(Context&, bool whole);
-  bool MayRead(Context&);
+  // What a reader can take next: the ticket, the one behind it, and the rows. No rows if none are left that the query needs.
+  struct Part { size_t ticket, next; std::optional<Range> range; };
+  Part NextPart(bool whole) const;
+  // Takes exactly this part. False if another reader has done so.
+  bool Claim(Context&, const Part&);
+  std::optional<Part> MayRead(Context&, bool whole);
   // Whether a reader that needs `bytes` can start beside those that need `starting` in all. What the others take goes up
   // and down as they get to the next page. So as much as this one needs has to stay free, and some for the next stages.
   bool HasRoom(uint64_t starting, uint64_t bytes) const;
-  // What a reader needs for the next part, or nothing if there is none, or none that the query needs.
-  std::optional<uint64_t> NextNeeds() const;
+  uint64_t Needs(const Range&) const;
   void EndRead(Context&);
   void NoteRoom(QueryState&);
   void CheckUnopened(const Context&);
@@ -1915,42 +1918,33 @@ std::optional<State::Range> State::RangeAt(size_t ticket) const {
   return range;
 }
 
-// Take the next range. With `whole`, take all that is left of its row group: one
-// reader does with less work what several do sooner.
-bool State::ClaimRange(Context& context, bool whole) {
-  auto ticket = next_ticket_.load(std::memory_order_relaxed);
-  std::optional<Range> range;
-  size_t next;
-  do {
-    range = RangeAt(ticket);
-    if (!range) {
-      // A limit that the rows of the scan satisfy does not need the files behind them.
-      const auto& groups = plan_.metadata.groups;
-      if (groups.empty() || end_row_ > groups.back().ordinal + groups.back().rows) CheckEmpty();
-      return false;
-    }
-    // Others may have taken the last rows that anybody wants since this context looked.
-    if (plan_.metadata.groups[range->group].ordinal + range->begin >= end_row_) return false;
-    next = ticket + 1;
-    if (whole && range->split) {
-      for (auto more = RangeAt(next); more && more->group == range->group; more = RangeAt(++next)) range->end = more->end;
-      range->split = range->begin != 0;
-    }
-  } while (!next_ticket_.compare_exchange_weak(ticket, next, std::memory_order_seq_cst, std::memory_order_relaxed));
-  if (!range->begin) CheckEmptyBefore(range->group);
-  context.group = range->group;
-  context.begin = range->begin;
-  context.end = range->end;
-  context.split = range->split;
+// With `whole`, this is all that is left of a row group: one reader does with less work what several do sooner.
+State::Part State::NextPart(bool whole) const {
+  const auto ticket = next_ticket_.load(std::memory_order_seq_cst);
+  Part part{ticket, ticket + 1, RangeAt(ticket)};
+  auto& range = part.range;
+  if (range && plan_.metadata.groups[range->group].ordinal + range->begin >= end_row_) range.reset();
+  if (range && whole && range->split) {
+    for (auto more = RangeAt(part.next); more && more->group == range->group; more = RangeAt(++part.next)) range->end = more->end;
+    range->split = range->begin != 0;
+  }
+  return part;
+}
+
+bool State::Claim(Context& context, const Part& part) {
+  auto ticket = part.ticket;
+  if (!next_ticket_.compare_exchange_strong(ticket, part.next, std::memory_order_seq_cst, std::memory_order_relaxed)) return false;
+  const auto& range = *part.range;
+  if (!range.begin) CheckEmptyBefore(range.group);
+  context.group = range.group;
+  context.begin = range.begin;
+  context.end = range.end;
+  context.split = range.split;
   return true;
 }
 
-std::optional<uint64_t> State::NextNeeds() const {
-  const auto range = RangeAt(next_ticket_.load(std::memory_order_seq_cst));
-  if (!range) return {};
-  const auto& group = plan_.metadata.groups[range->group];
-  if (group.ordinal + range->begin >= end_row_) return {};
-  return plan_.ReaderBytes(group, selected_, range->end - range->begin);
+uint64_t State::Needs(const Range& range) const {
+  return plan_.ReaderBytes(plan_.metadata.groups[range.group], selected_, range.end - range.begin);
 }
 
 bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
@@ -1962,22 +1956,23 @@ bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
   return state.reservation < state.limit;
 }
 
-// Whether a context may take the next range. Each one holds the pages and the values that it works on. So a further one
+// The next part if a context may take it. Each one holds the pages and the values that it works on. So a further one
 // starts only if there is room for that beside what the others will still take. The first one always starts, and nobody
-// waits with a range in hand: the ranges are taken in the order of their rows, which a stage can need.
-bool State::MayRead(Context& context) {
+// waits with a part in hand: the parts are taken in the order of their rows, which a stage can need.
+std::optional<State::Part> State::MayRead(Context& context, bool whole) {
   EndRead(context);
   if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
   for (bool noted = false;;) {
     const auto room = room_.load(std::memory_order_seq_cst);
-    const auto needs = NextNeeds();
+    const auto part = NextPart(whole);
+    const auto needs = part.range ? Needs(*part.range) : 0;
     context.counted = true;
-    context.starting = needs.value_or(0);
+    context.starting = needs;
     const bool first = readers_.fetch_add(1, std::memory_order_seq_cst) == 0;
     const auto starting = starting_.fetch_add(context.starting, std::memory_order_seq_cst);
-    if (first || !needs || HasRoom(starting, *needs)) {
+    if (first || !part.range || HasRoom(starting, needs)) {
       if (noted) resting_.fetch_sub(1, std::memory_order_seq_cst);
-      return true;
+      return part;
     }
     context.counted = false;
     starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
@@ -1985,7 +1980,7 @@ bool State::MayRead(Context& context) {
     if (readers_.fetch_sub(1, std::memory_order_seq_cst) == 1) continue;
     if (noted) {
       context.rests = room;
-      return false;
+      return {};
     }
     // Look again once the others can see that somebody rests.
     resting_.fetch_add(1, std::memory_order_seq_cst);
@@ -2002,8 +1997,8 @@ void State::EndRead(Context& context) {
 // Wakes the contexts that rest if one of them may go on now, or if there is nothing left for them.
 void State::NoteRoom(QueryState& query) {
   if (!resting_.load(std::memory_order_seq_cst)) return;
-  const auto needs = NextNeeds();
-  if (needs && !HasRoom(starting_.load(std::memory_order_seq_cst), *needs)) return;
+  const auto part = NextPart(parts_ahead_ && query.OthersWork());
+  if (part.range && !HasRoom(starting_.load(std::memory_order_seq_cst), Needs(*part.range))) return;
   room_.fetch_add(1, std::memory_order_seq_cst);
   query.Wake();
 }
@@ -2511,13 +2506,21 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   }
   if (!context.active) {
     do {
-      if (!MayRead(context)) return {ScanStatus::Waiting, {}, 0};
-      // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. Where
-      // there are few row groups, each reader needs a part to have work at all.
-      const bool claimed = ClaimRange(context, parts_ahead_ && query.OthersWork());
-      if (!claimed) EndRead(context);
+      std::optional<Part> part;
+      do {
+        // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. Where
+        // there are few row groups, each reader needs a part to have work at all.
+        part = MayRead(context, parts_ahead_ && query.OthersWork());
+        if (!part) return {ScanStatus::Waiting, {}, 0};
+      } while (part->range && !Claim(context, *part));
+      if (!part->range) {
+        EndRead(context);
+        // A limit that the rows of the scan satisfy does not need the files behind them.
+        const auto& groups = plan_.metadata.groups;
+        if (groups.empty() || end_row_ > groups.back().ordinal + groups.back().rows) CheckEmpty();
+      }
       NoteRoom(query);
-      if (!claimed) return {ScanStatus::Finished, {}, 0};
+      if (!part->range) return {ScanStatus::Finished, {}, 0};
     } while (!context.end);
     if (context.located && (context.located != context.group || !context.split)) {
       context.located.reset();
