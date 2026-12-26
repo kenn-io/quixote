@@ -1,12 +1,16 @@
 """A column that a query only counts is not read in the row groups whose statistics say that it has no NULL."""
 import datetime
 import decimal
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
 from runtime_factory import make_runtime
+
+pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
+                                reason="Parquet-enabled package required")
 
 N = 3000
 GROUP = 1000  # Rows in each row group.
