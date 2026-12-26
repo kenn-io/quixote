@@ -41,6 +41,7 @@ dev = [
     "nanobind==3.1.0",
     "scikit-build-core==1.1.1",
     "pytest==9.1.1",
+    "pytest-xdist==3.9.0",
     "ty==0.0.100",
 ]
 # Windows has no system time zone database for zoneinfo, which pyarrow and duckdb use.

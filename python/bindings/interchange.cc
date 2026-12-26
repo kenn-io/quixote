@@ -240,6 +240,15 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     auto batch = nb::cast<Batch>(input);
     return std::make_unique<PyQuery>(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})), session.value);
   }
+  if (nb::isinstance<PyStream>(input)) {
+    // Threads of a runtime cannot wait for its queries. And to read the stream to its end here could take forever: with
+    // other streams open, its query may not have begun, and wait for their memory. An error now leaves it as it is.
+    auto& stream = nb::cast<PyStream&>(input);
+    Busy busy(stream);
+    if (detail::RuntimeAccess::Bind(*stream.session).runtime == detail::RuntimeAccess::Bind(*session.value).runtime)
+      throw nb::value_error("a Stream cannot be read by a query of the same runtime; use the result of collect() instead, "
+                            "or the query itself in the same session");
+  }
   if (IsPolarsLazyFrame(input)) {
     throw nb::type_error(
         "polars.LazyFrame does not implement the Arrow PyCapsule interface; call .collect() to materialize a DataFrame first");
