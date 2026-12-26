@@ -88,8 +88,20 @@ fit the query budget together with its result, or the query raises
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
 
 A null list and an empty list are distinct. List length counts null elements.
-Element indices start at zero. Negative indices count from the end. An absent
-element returns null. Membership ignores null elements, returns false for an
+Python and C++ count the elements of a list in two ways, and SQL only from 1. A
+negative number counts from the end everywhere. For the list `[10, 20]`:
+{ #positions-in-a-list }
+
+| Expression | First element | Result |
+| --- | --- | --- |
+| `list_element(1)`, C++ `ListElement(1)` | 0 | 20 |
+| `slice(1, 1)`, C++ `Slice`, both ends included | 1 | `[10]` |
+| SQL `l[1]`, `list_element(l, 1)` | 1 | 10 |
+| SQL `l[1:1]`, both ends included | 1 | `[10]` |
+
+An absent element is null, as SQL `l[0]` is, and a slice without elements is empty.
+
+Membership ignores null elements, returns false for an
 empty list, and returns null for a null list or a null needle in a nonempty list.
 Equality compares fields or elements in order. Two null children compare equal.
 A null value at the outermost level gives a null comparison result.
@@ -136,7 +148,14 @@ UInt64 with a signed integer requires an explicit cast for arithmetic, condition
 branches and coalesce. Integer comparisons are exact across all widths. Integer
 division returns Float64. Integer window sums return Decimal128(38, 0).
 Integer remainder (`%` or `modulo`) truncates the quotient toward zero.
-A zero integer divisor raises an error. A zero floating-point divisor gives NaN.
+What a zero divisor does depends on the operator, in SQL too:
+
+| Operator | Integers and decimals | Floating-point numbers |
+| --- | --- | --- |
+| `/` | infinity, or NaN for `0 / 0` | the same |
+| `%`, `modulo()` | an error | NaN |
+| `int_divide()`, SQL `//` | an error | an error |
+
 Integer casts check the destination range. Cast to Utf8 for base-ten text.
 
 Two Float32 operands produce Float32 for addition, subtraction, multiplication and
@@ -225,12 +244,17 @@ whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
 Boolean prints `true` or `false`. A number is false only when it is zero.
 
-Casting a timestamp to Int64 gives its signed microsecond count. Casting that
-count to a naive or UTC timestamp preserves the value.
+Casting a timestamp to Int64 gives its signed count in the unit of its type, since
+1970-01-01 UTC: seconds, milliseconds, microseconds or nanoseconds. Casting an
+Int64 to a timestamp reads it in the unit of the target. So 1 becomes one second
+after midnight as `timestamp("s")` and one nanosecond after it as
+`timestamp("ns")`. Cast through the unit that your numbers have.
 
 Casting Date64 to Date32 floors to the start of the day. For example,
-`-1` millisecond becomes 1969-12-31. Casting to Timestamp preserves the
-milliseconds as microseconds. Casting back floors to the preceding millisecond.
+`-1` millisecond becomes 1969-12-31. Casting to Timestamp converts the
+milliseconds to the unit of the target. For seconds it floors, so `-1`
+millisecond becomes `-1` second. Casting back floors to the preceding
+millisecond.
 Casting Timestamp to Date32 floors to the start of the UTC day, casting Date32
 to Timestamp yields midnight UTC in the destination unit, and casting Timestamp
 to Time32 or Time64 extracts the UTC time of day. All of these casts check the
@@ -489,11 +513,18 @@ otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one
 thread, and so does the whole window if one of its functions needs it.
 
-The sort and the window state must fit the query budget, and windows do not
-spill. A window that runs on one thread without partitions keeps all of its
-input in memory. A distinct aggregate and `ignore_nulls` also keep up to 40
-bytes for each row of the largest partition, and exceeding the budget raises
-`ResourceLimitError`.
+The sort of a window can [spill to disk](#disk-spilling). The rows that a function
+needs at the same time must fit the query budget, or the query raises
+`ResourceLimitError`:
+
+- `row_number()`, `lag()`, `lead()` and aggregates over a `rows_between` frame need
+  few rows at a time.
+- Ranks and running aggregates need all rows with the same order key at once.
+- A total without an order, a `range_between` or `groups_between` frame, a running
+  floating-point total, `nth_value()`, and `last_value()` of the whole partition
+  need the whole partition. Without partitions, that is the whole input.
+- A distinct aggregate and `ignore_nulls` also keep up to 40 bytes for each row of
+  the largest partition.
 
 ## Appending queries
 
@@ -501,12 +532,14 @@ Use `left.union_all(right)`, C++ `left.UnionAll(right)`, or
 `qe.union_all(queries)` for a nonempty iterable. Rows arrive in input order,
 including duplicates. All inputs must belong to the same session. Fields match
 by position and must have identical types, including decimal precision, scale,
-and timestamp timezone. The first input supplies field names and metadata.
-A field is nullable if any input allows nulls there.
+and timestamp timezone. The first input supplies field names and metadata. A
+field is nullable if any input allows nulls there.
 
 Independent inputs stream in sequence. When branches read the same one-shot
 source, they share one cursor on the source. The query budget must cover the
-batches that later branches still need to read.
+batches that later branches still need to read, also with a spill directory. This
+differs from a part of a query that is computed once and read several times, which
+[can go to disk](#disk-spilling).
 
 ## Intersecting and subtracting queries
 
@@ -529,9 +562,10 @@ counts larger than the working memory limit. Stream large results and use
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`
 for shared key names, or pass `left_on` and `right_on` for different names.
-For composite keys, list the columns in matching order. All supported query types
-can serve as join keys. Corresponding types must agree. A null in any key
-prevents a match.
+For composite keys, list the columns in matching order. A key can have any type
+except a list, struct or map. These can be other columns of the join. To join by a
+part of one, take it out first, for example with `struct_field("id")`.
+Corresponding types must agree. A null in any key prevents a match.
 
 For Float32 and Float64 keys, positive and negative zero match, and NaNs match each other.
 The default inner join returns every matching pair. A left join also returns
@@ -646,7 +680,8 @@ upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
 The expressions of the select list right before a limit are computed after it, so
 a row that the limit or its offset leaves out raises no error there either. DuckDB
-does the same. Filters, sort keys, window functions and the inputs of aggregates
+does the same for a `LIMIT`, but raises the error of a row that an `OFFSET` without
+a `LIMIT` leaves out. Filters, sort keys, window functions and the inputs of aggregates
 are computed for all rows that the limit needs to choose from.
 A limit on groups with no sort between them returns any groups, each with all of
 its rows. Quixote groups only the rows it needs for them, and stops reading early
@@ -672,14 +707,17 @@ Closing a runtime drains its sessions and executors. Close is idempotent.
 Each query has a working memory budget. It covers execution state, temporary
 buffers and results that have not been handed to the caller.
 
-In Python and ADBC, an omitted `Runtime` `memory_limit` defaults to 80% of
-available host or container cgroup memory (`R`), and an omitted `Session`
-`query_memory_limit` defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of
-`R` leaves admission headroom for a nested `collect()` while a `stream()` is
-open. In C++, `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1`
-I/O thread, `512 MiB` memory), and `RuntimeOptions::HostDefaults()`,
-`DefaultIoThreads()` and `DefaultQueryMemoryLimit()` compute the same host-sized
-defaults on request.
+In Python and ADBC, an omitted `Runtime` `memory_limit` defaults to 80% of the
+memory of the host, or of the container's cgroup if that is less (`R`). It does
+not depend on how much is free. An omitted `Session` `query_memory_limit`
+defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
+headroom for a nested `collect()` while a `stream()` is open. In C++,
+`RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512
+MiB` memory), and `RuntimeOptions::HostDefaults()`, `DefaultIoThreads()` and
+`DefaultQueryMemoryLimit()` compute the same host-sized defaults on request. A
+C++ `Session(runtime)` always gives each query 128 MiB, also if the runtime has
+the host's defaults. For a quarter, write `Session(runtime,
+RuntimeOptions::DefaultQueryMemoryLimit(runtime->memory_limit()))`.
 
 - `collect()` keeps the whole result inside this budget until completion.
 - `stream()` hands over one batch at a time. Once delivered, a batch belongs to
@@ -690,9 +728,11 @@ defaults on request.
   is read ahead if the budget has less than 64 MiB for each thread. Then a
   stream or `collect()` of a file with large row groups hardly gets faster with
   more threads.
-- `to_arrow()` and `to_polars()` transfer buffers without copying, so Arrow
-  tables and Polars DataFrames backed by Quixote results still count toward
-  `held_bytes` until you release them.
+- `to_arrow()` hands over the buffers without copying, so an Arrow table still counts
+  toward `held_bytes` until you release it. `to_polars()` does the same where Polars
+  can use the buffers, as for integers. Polars copies the types that it stores in
+  another way, such as short strings and timestamps in seconds, and these copies do
+  not count.
 - A slice keeps its entire backing allocation alive; two views of the same
   allocation count it once.
 
@@ -742,6 +782,6 @@ release all exported objects.
 
 ## Disk spilling
 
-Sorts, hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, the sorts of [windows](#window-functions), hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.
