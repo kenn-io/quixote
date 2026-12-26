@@ -389,6 +389,34 @@ void CheckLargeLimitWithoutDisk() {
   }
 }
 
+// The table holds 4 MiB of texts, which are not part of the query. The output of 50 rows takes 200 KiB of the memory, so
+// there is no room for a second copy of the rows that the sort keeps.
+void CheckLargeLimitLeavesRoomForOutput() {
+  SmallLimits limits;
+  sort_step_rows.cut = 16;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 232 << 10);
+  const auto text = Col("id").Cast(Type::Utf8).LPad(Lit(int64_t{4096}), LitUtf8("x"));
+  const auto table = NumberedRows(session, 1024, 16, [](int64_t i) { return i * 5 % 1024; })
+      .Select({Col("k"), text.Alias("s")}).Collect({.memory_limit = 8 << 20});
+  const auto keys = Values(session.FromTable(table).Sort({{"k"}}).Limit(50).Collect({.max_contexts = 1}), 0);
+  CHECK(keys.size() == 50);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+}
+
+// Each batch takes about 300 bytes besides its rows, so 1,000 batches of one row do not fit. The sort would look for a
+// bound at 4,000 rows. It has to go on with a heap long before.
+void CheckLargeLimitOfManyBatches() {
+  SmallLimits limits;
+  sort_step_rows.cut = 100;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 128 << 10);
+  const auto ids = Values(NumberedRows(session, 1000, 1, [](int64_t i) { return -i; })
+      .Sort({{"k"}}).Limit(40).Collect({.max_contexts = 1}), 1);
+  CHECK(ids.size() == 40);
+  for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(999 - i));
+}
+
 void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
   struct VectorSource : BatchSource {
@@ -1022,6 +1050,8 @@ int main() {
     CheckLargeLimitWithLittleMemory(name);
     CheckLargeLimitChoosesHeapFirst();
     CheckLargeLimitWithoutDisk();
+    CheckLargeLimitLeavesRoomForOutput();
+    CheckLargeLimitOfManyBatches();
     CheckNumericPartitionDiskTransitions(name);
     CheckPrepareMergeHeadroomSpill(name);
     CheckLargeTable(name);

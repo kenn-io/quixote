@@ -1601,8 +1601,12 @@ class SortState {
         std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
         indexed_batches_ = 0;
       }
-      if (used() < state.limit / 3 || std::ranges::none_of(batches_, [&](const Batch& batch) { return TakesMemory(batch); }))
-        return false;
+      if (used() < state.limit / 3) return false;
+      // The batches of a table take little themselves. But there can be so many of them that they fill half of the memory
+      // before the sort looks for a bound.
+      const auto bytes = double(batches_.size() * (64 + plan_->schema.fields.size() * sizeof(Column)));
+      const bool many = bytes / double(cut_.rows) * double(cut_times_) * double(limit) > double(state.limit) / 2;
+      if (!many && std::ranges::none_of(batches_, [&](const Batch& batch) { return TakesMemory(batch); })) return false;
     }
     StartHeap();
     return true;
@@ -1826,27 +1830,45 @@ class SortState {
     return KeepBefore(batch, number);
   }
 
-  // Copies the rows of a batch that come before the bound, unless that are most of them. False if there are none. The
-  // copies must leave the room that a heap of 64 bytes for each row can need. Without that, only batches that take memory
-  // themselves are copied.
+  // Copies the rows of a batch that come before the bound, unless that are most of them. False if there are none.
   bool KeepBefore(Batch& batch, uint64_t number) {
     const auto rows = batch.num_rows();
-    const auto& state = *budget_->state();
-    const auto used = state.used.load(std::memory_order_relaxed), room = state.limit / 4;
-    const bool copy = (used < room && *plan_->row_limit < (room - used) / 64) || TakesMemory(batch);
     // To count takes much less time than to visit the rows.
     if (const auto count = CountByFirstKey(*plan_, batch, cut_.bound->keys); count && *count > rows - rows / 4) return true;
     try {
       std::pmr::vector<SortRow> kept(resource_.get());
       VisitBefore(batch, number, *cut_.bound, [&](uint64_t row) { kept.push_back({0, row}); });
       if (kept.empty()) return false;
-      if (copy && kept.size() <= rows - rows / 4)
+      if (kept.size() <= rows - rows / 4 && (TakesMemory(batch) || HasRoomFor(batch, kept)))
         batch = GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1),
                            std::span<const SortRow>(kept), true);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
     }
     return true;
+  }
+
+  // Whether there is room to copy these rows of a table, which take none as long as the sort only refers to them. A heap
+  // may still need 64 bytes for each row of the limit, and the output needs as many rows as wide as these.
+  bool HasRoomFor(const Batch& batch, std::span<const SortRow> rows) const {
+    const auto columns = Columns(batch);
+    double bytes = 0;
+    for (size_t c = 0; c < plan_->schema.fields.size(); ++c) {
+      const auto type = plan_->schema.fields[c].type;
+      const auto& column = columns[c];
+      if (type.has_byte_offsets()) {
+        for (const auto [_, row] : rows) bytes += double(StringOffset(column, column.offset + row + 1) - StringOffset(column, column.offset + row));
+        bytes += double(rows.size() * column.offset_width);
+      } else if (type.is_nested()) {
+        for (const auto [_, row] : rows) bytes += double(ColumnRangeBytes(type, column, row, 1));
+      } else {
+        bytes += double(rows.size() * ((ValueBitWidth(type) + 7) / 8));
+      }
+    }
+    const auto& state = *budget_->state();
+    const auto used = double(state.used.load(std::memory_order_relaxed)) + bytes, limit = double(state.limit);
+    const auto result = double(*plan_->row_limit);
+    return used + result * 64 < limit / 4 && used + result * (64 + bytes / double(rows.size())) < limit * 3 / 4;
   }
 
   void MaybeFlush() {
