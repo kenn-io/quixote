@@ -27,7 +27,9 @@ struct Vector {
   const Column* nested_column = nullptr;
   const NestedRow* nested_rows = nullptr;
   const Vector* packed_fields = nullptr;
-  uint64_t place = 0;  // Of the first row, for a struct that is made row by row. See KernelScratch.
+  // For a struct with packed_fields, the place of its first row (see KernelScratch). It is where numbers have a
+  // constant, because some windows make a vector for each row, and every byte more costs them.
+  uint64_t place() const { return static_cast<uint64_t>(scalar); }
 };
 Vector ColumnVector(const Type&, const Column&, uint64_t begin = 0);
 inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }

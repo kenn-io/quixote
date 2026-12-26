@@ -315,7 +315,7 @@ namespace {
 // Row numbers have less than 48 bits. Less is better.
 constexpr size_t kPlaceBytes = 6;
 uint64_t PlaceOf(const BoundExpr& aggregate, const Vector& values, uint64_t row) {
-  const auto place = values.place + row;
+  const auto place = values.place() + row;
   return (aggregate.decimal & ExprAccess::kLatestPlace ? ~place : place) & ((uint64_t{1} << 48) - 1);
 }
 uint64_t StoredPlace(std::string_view state) {
@@ -417,7 +417,7 @@ RankedNumbers::RankedNumbers(const BoundExpr& aggregate, const Vector& rows)
   flip_ = (floating_ || type_ == Type::UInt64 ? 0 : uint64_t{1} << 63) ^ (descending ? ~uint64_t{0} : 0);
   // A place takes the bits from 1 to 62. The last row has the lowest number there if it is the one to keep.
   const bool latest = (aggregate.decimal & ExprAccess::kLatestPlace) != 0;
-  const uint64_t place = latest ? (uint64_t{1} << 63) - 2 - 2 * rows.place : 2 * rows.place;
+  const uint64_t place = latest ? (uint64_t{1} << 63) - 2 - 2 * rows.place() : 2 * rows.place();
   step_ = latest ? ~uint64_t{1} : 2;  // -2 or 2.
   // Nulls that come last are behind the greatest key, and others before the least one.
   constexpr uint64_t kBehind = uint64_t{1} << 63;
