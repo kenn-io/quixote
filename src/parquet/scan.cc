@@ -765,7 +765,9 @@ class State final : public ScanState {
   const ScanOwner* owner_ = nullptr;
   std::atomic<bool> stopped_{false};
   CancelSource cancel_;  // Of all reads of this execution.
+  // One for each thread, but no more than there are parts to read. Any other one has nothing to do.
   std::pmr::vector<Context> contexts_;
+  const size_t threads_;  // The memory is shared among all of them, also if they do not read.
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
   const HiddenRows* hidden_ = nullptr;  // Null as well if the rows were chosen by an earlier scan.
@@ -1481,7 +1483,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys)
     : plan_(plan),
       predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
-      selected_(&resource_), output_columns_(&resource_), string_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_),
+      selected_(&resource_), output_columns_(&resource_), string_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_), threads_(contexts),
       preserve_storage_(projection.preserve_storage), end_row_(projection.end_row) {
   // The grouped build finishes before the probe opens. Reuse compact rows only
   // when both scans apply exactly the same key test to the same file version.
@@ -1651,6 +1653,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     ProfileSlot::Add(op->op.row_groups_pruned, next_ticket_.load());
   }
   if (plan.ReadsHostFiles()) host_reads_ = std::make_unique<std::atomic<bool>[]>(contexts);
+  contexts = std::clamp<size_t>(plan.metadata.groups.size() + boundaries_.size(), 1, contexts);
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
   for (std::size_t i = 0; i < contexts; ++i) {
@@ -1907,6 +1910,7 @@ void State::UsePages(Context& context) {
 }
 
 std::optional<uint64_t> State::NextOrdinal(size_t index) const {
+  if (index >= contexts_.size()) return no_more_rows;
   const auto& context = contexts_[index];
   if (context.active && context.row != context.end) return plan_.metadata.groups[context.group].ordinal + context.row;
   if (!order_.empty()) return {};
@@ -1951,7 +1955,7 @@ void State::CheckUnopened(const Context& context) {
 
 uint64_t State::ReductionWorkingBytes(uint64_t cap) const {
   return parquet_scan::ReductionWorkingBytes(plan_, selected_, eager_columns_,
-                                             output_columns_.size(), contexts_.size(), cap);
+                                             output_columns_.size(), threads_, cap);
 }
 
 uint64_t ReductionWorkingBytes(const Plan& plan,
@@ -2331,6 +2335,7 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
+  if (index >= contexts_.size()) return {ScanStatus::Finished, {}, 0};
   if (IsReading(index)) return {ScanStatus::Waiting, {}, 0};
   const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
   auto result = ReadNext(query, index, max_rows, work);
@@ -2481,7 +2486,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     if (!nested_selected_ && !replay_ && !group.indexed && eager_columns_) {
       const auto& state = *budget_->state();
       std::lock_guard lock(state.ledger->mutex);
-      const auto share = (state.reservation - state.used) / contexts_.size();
+      const auto share = (state.reservation - state.used) / threads_;
       if (share >= (8U << 20))
         chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
     }
@@ -3467,7 +3472,7 @@ int64_t State::WindowBytes(const Context& context) const {
   constexpr int64_t kLeast = 256 << 10;
   const auto& state = *budget_->state();
   std::lock_guard lock(state.ledger->mutex);
-  const int64_t share = (state.reservation - state.used) / contexts_.size() / 4;
+  const int64_t share = (state.reservation - state.used) / threads_ / 4;
   const auto bytes = std::min(share, HostReadAhead().window.load()) - static_cast<int64_t>(context.windows->bytes());
   return bytes < kLeast ? 0 : bytes;
 }
@@ -3494,7 +3499,7 @@ void State::FetchRanges(QueryState& query, Context& context, std::vector<FileRan
   auto requests = plan(kSmall, limits.cheap);
   if (requests.empty()) requests = plan(0, 0);
   try {
-    context.host->Fetch(requests, needed, budget_, std::clamp<size_t>(kAtOnce / contexts_.size(), 1, 8),
+    context.host->Fetch(requests, needed, budget_, std::clamp<size_t>(kAtOnce / threads_, 1, 8),
                         [&](size_t helpers, const std::function<void()>& work) { query.ShareHostCall(helpers, work); });
   } catch (const EngineError& error) {
     if (!context.CanIgnore(error)) throw;
@@ -3605,7 +3610,7 @@ void State::ReadPending(Context& context) {
   if (context.allow_chunk_read && context.blocking_io.preferred()) {
     const auto& state = *budget_->state();
     std::lock_guard lock(state.ledger->mutex);
-    const auto share = (state.reservation - state.used) / contexts_.size();
+    const auto share = (state.reservation - state.used) / threads_;
     // Leave room for decoding, held filter pages and downstream operators.
     // Divide one eighth of the remaining grant across contexts and columns.
     if (share >= (8U << 20))
