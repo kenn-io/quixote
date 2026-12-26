@@ -352,19 +352,11 @@ void CancellationHookAllowsUnrelatedCompletion() {
   started.wait();
   std::jthread cancel([&] { waiting->Cancel(); });
   hook.entered.wait();
-  std::packaged_task<void()> finish([&] {
-    auto query = RuntimeAccess::Start(other, [](QueryState&, std::size_t) {
-      return InvokeResult::Finished;
-    });
-    query->Wait();
-  });
-  auto done = finish.get_future();
-  std::jthread caller(std::move(finish));
-  const bool progressed = done.wait_for(1s) == std::future_status::ready;
+  // Hangs if this query waits for the hook.
+  RuntimeAccess::Start(other, [](QueryState&, std::size_t) { return InvokeResult::Finished; })->Wait();
   hook.release.count_down();
-  cancel.join(); caller.join();
-  done.get();
-  CHECK(progressed && Failed(waiting, ErrorCode::Cancelled));
+  cancel.join();
+  CHECK(Failed(waiting, ErrorCode::Cancelled));
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
