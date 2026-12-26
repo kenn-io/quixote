@@ -2516,6 +2516,8 @@ class GraceJoin {
 
   bool spilled() const { return spilled_; }
   bool settled() const { return settled_; }
+  // Whether the store has the rows of the build side but not their integer keys.
+  bool keys_wait() const { return keys_wait_; }
   void StartScanFilter(const JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource) {
     // A covering-range observer can open its own gate while the build runs.
     if (filters.probe_gate) return;
@@ -2558,8 +2560,13 @@ class GraceJoin {
     }
     if (!staged_.empty() && (spilled_ || build_eof_)) {
       if (spilled_) return WriteInput(q, index, true, lock);
-      store.Append(staged_.front(), local(0).lookup, q, contexts_ > 1 && store.HasHashedKeys());
-      staged_.pop_front();
+      // The build side stays in memory now. So its integer keys can wait too, until all contexts take them out together.
+      // What is left to do for a batch is so little that one step does it for all.
+      keys_wait_ = contexts_ > 1 && store.CanDeferIntegerKeys();
+      do {
+        store.Append(staged_.front(), local(0).lookup, q, keys_wait_ || (contexts_ > 1 && store.HasHashedKeys()));
+        staged_.pop_front();
+      } while (keys_wait_ && !staged_.empty());
       return InvokeResult::Ready;
     }
     if (build_eof_ && !buffer_.frames.empty()) return Flush(q, index);
@@ -3353,7 +3360,7 @@ class GraceJoin {
   std::shared_ptr<RuntimeFilter> filter_;
   static constexpr size_t index_row_bytes_ = 56;
   uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, chunk_begin_ = 0, hit_offset_ = 0;
-  bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
+  bool spilled_ = false, build_eof_ = false, probe_eof_ = false, keys_wait_ = false;
   bool owned_ = true, may_settle_ = false, settled_ = false;
   uint64_t staged_bytes_ = 0;
   KeyRange range_;  // of the first ranged_ staged batches, which have keys_ keys
@@ -4324,6 +4331,7 @@ class SpillableJoinState final : public JoinState {
       if (filters && filters->probe_gate) *filters->probe_gate = true;
     } else {
       if (grace_.settled()) SettleInScan(built);
+      deferred_keys_ = grace_.keys_wait();
       received_build_batch_ = true;
       in_memory_ = true;
     }
