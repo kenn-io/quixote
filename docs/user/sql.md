@@ -168,6 +168,9 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `[]` and a `NULL` in a list or struct take the type of what they meet: another
   value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
   subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
+  Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
+  no element, `l[i]` is NULL and a slice is empty.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -429,7 +432,7 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
   Negative positions count from the end and either end can be left out: `s[-3:]`.
-  Lists and `BLOB` values cannot be sliced.
+  A `BLOB` cannot be sliced.
 - `substr(s, start, length)` counts from the end when `start` is negative, as in
   DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
   character instead. A negative length returns the characters before `start`.
