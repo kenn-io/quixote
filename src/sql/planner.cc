@@ -323,7 +323,8 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
 
 // Tells the columns of a relation over `files` which ones are missing there. `aliases` are names by position, or null.
 void NoteUnread(const Query& files, std::vector<ColumnRef>& cols, const std::vector<std::string>* aliases, Position pos) {
-  const auto unread = detail::QueryAccess::Data(files).input->scan->unread();
+  const auto& input = detail::QueryAccess::Data(files).input;
+  const auto unread = input && input->scan ? input->scan->unread() : nullptr;
   if (!unread) return;
   if (aliases) Fail(pos, unread->front().why + ". New names for the columns need all of them", ErrorCode::NotImplemented);
   for (auto& c : cols) c.unread = unread;
