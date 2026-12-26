@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "check.h"
+#include "memory.h"
 #include "quixote/error.h"
 #include "runtime.h"
 #include "runtime_factory.h"
@@ -175,6 +176,28 @@ void AReadThatIsOverEndsIt() {
   })->Wait();
 }
 
+// A step lets go of memory of the application, which can be waited for. So it goes before the look, not after it.
+void MemoryOfTheApplicationGoesFirst() {
+  Fixture f(1);
+  std::latch gone{1};
+  std::shared_ptr<std::byte> memory(new std::byte[1], [&](const std::byte* bytes) {
+    delete[] bytes;
+    gone.count_down();
+  });
+  auto rows = Buffer::Import(std::make_shared<MemoryLedger>(), memory, {memory.get(), 1});
+  memory.reset();
+  std::atomic<bool> news{false};
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) {
+    if (news) return InvokeResult::Finished;
+    rows = {};
+    return InvokeResult::Waiting;
+  });
+  gone.wait();
+  news = true;
+  query->Wake();
+  query->Wait();
+}
+
 void TheRuntimeCloses() {
   Fixture f(2);
   Looker looker;
@@ -189,7 +212,7 @@ int main() {
   const std::pair<const char*, void (*)()> tests[]{{"AWakeEndsIt", AWakeEndsIt}, {"AnotherContextGetsTheThread", AnotherContextGetsTheThread},
       {"AnotherQueryGetsTheThread", AnotherQueryGetsTheThread}, {"ACleanupGetsTheThread", ACleanupGetsTheThread},
       {"AHelperGetsTheThread", AHelperGetsTheThread}, {"ACancelEndsIt", ACancelEndsIt}, {"ACancelKeepsItsHook", ACancelKeepsItsHook}, {"AnErrorEndsIt", AnErrorEndsIt},
-      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"TheRuntimeCloses", TheRuntimeCloses}};
+      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"MemoryOfTheApplicationGoesFirst", MemoryOfTheApplicationGoesFirst}, {"TheRuntimeCloses", TheRuntimeCloses}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     std::cerr << name << std::endl;  // At once, so that the log of a run that hangs ends with it.
