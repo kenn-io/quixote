@@ -220,7 +220,7 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
   const auto& types = function->arguments;
   if (call.args.size() != types.size())
     Fail(call.pos, name + " requires " + std::to_string(types.size()) + (types.size() == 1 ? " argument" : " arguments"));
-  Call added{call, {}, needed, false};
+  Call added{call, {}, needed, true};
   std::vector<Expr> arguments;
   for (size_t i = 0; i < types.size(); ++i) {
     ExprAst arg = call.args[i];
@@ -232,6 +232,8 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
       Fail(arg.pos, "an argument of " + name + " cannot contain " + kind + "; compute it in a subquery in FROM",
            ErrorCode::NotImplemented);
     Replace(arg, true);
+    // As it is written. A column that is a bare NULL has no reference left once it is bound.
+    ForEachColumn(arg, [&](const ExprAst& c) { added.constant = added.constant && c.physical.empty() && !ScopeHas(rel_.columns, c); });
     auto value = BindExpr(st_, arg, rel_.columns, nullptr, nullptr, types[i]);
     if (!ConvertsImplicitly(value, types[i]))
       Fail(arg.pos, name + " takes " + types[i].ToString() + " as argument " + std::to_string(i + 1) + ", got " +
@@ -240,9 +242,6 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
   }
   const auto physical = st_.FreshCol("__fn");
   rel_.query = detail::QueryAccess::Call(rel_.query, function, std::move(arguments), physical);
-  added.constant = true;
-  for (const auto& value : detail::QueryAccess::Data(rel_.query).plan->upstream->call->arguments.values)
-    detail::VisitColumnRefs(*value, [&](size_t) { added.constant = false; });
   rel_.columns.push_back({"", "", physical, detail::FoldAscii(physical), physical, function->result, true, true});
   added.column.kind = ExprKind::Column;
   added.column.pos = call.pos;

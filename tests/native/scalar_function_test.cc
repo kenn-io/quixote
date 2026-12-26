@@ -188,6 +188,10 @@ const std::vector<Accepted> kAccepted{
     // Inside expressions, aggregates and window functions.
     {"SELECT id, @(x) + 1 > 3 OR id = 1 FROM t", kEveryX},
     {"SELECT sum(@(x)), count(@(x)) FROM t", kEveryX},
+    // A column that is a bare NULL is a column all the same, and not a constant.
+    {"SELECT sum(@(h)), count(*) FROM (SELECT NULL AS h UNION ALL SELECT NULL) q", {{}, {}}},
+    {"SELECT sum(@(coalesce(h, id))), count(*) FROM (SELECT id, NULL AS h FROM t WHERE id < 3) q", {1, 2}},
+    {"SELECT sum(@(CASE WHEN h IS NULL THEN CAST(-4 AS BIGINT) END)), count(*) FROM (SELECT NULL AS h) q", {-4}},
     {"SELECT g, avg(@(x)) FROM t GROUP BY g", kEveryX},
     {"SELECT sum(@(x)) + sum(x) FILTER (WHERE id > 3) FROM t", kEveryX},
     {"SELECT id, sum(@(x)) OVER (ORDER BY id) FROM t", kEveryX},
