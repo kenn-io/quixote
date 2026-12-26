@@ -389,6 +389,20 @@ void CheckLargeLimitWithoutDisk() {
   }
 }
 
+// Rows that are in order already need no second buffer, so their index of 64 KiB fits. The output of 600 rows takes 10 KB, and
+// so does an index of only these rows. Neither fits beside the index of all rows, so the sort starts again with a heap.
+void CheckLargeLimitOfRowsInOrder() {
+  SmallLimits limits;
+  for (const bool equal : {true, false}) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, 72 << 10);
+    const auto ids = Values(NumberedRows(session, 4096, 4096, [=](int64_t i) { return equal ? 1 : i; })
+        .Sort({{"k"}}).Limit(600).Collect({.max_contexts = 1}), 1);
+    CHECK(ids.size() == 600);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(i));
+  }
+}
+
 // The table holds 4 MiB of texts, which are not part of the query. The output of 50 rows takes 200 KiB of the memory, so
 // there is no room for a second copy of the rows that the sort keeps.
 void CheckLargeLimitLeavesRoomForOutput() {
@@ -1050,6 +1064,7 @@ int main() {
     CheckLargeLimitWithLittleMemory(name);
     CheckLargeLimitChoosesHeapFirst();
     CheckLargeLimitWithoutDisk();
+    CheckLargeLimitOfRowsInOrder();
     CheckLargeLimitLeavesRoomForOutput();
     CheckLargeLimitOfManyBatches();
     CheckNumericPartitionDiskTransitions(name);

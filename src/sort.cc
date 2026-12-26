@@ -819,12 +819,15 @@ class SortState {
       if (keys_) {
         keys_->Keep(rows);
       } else if (order_.rows.size() > rows) {
-        order_.rows.resize(rows);
-        order_.rows.shrink_to_fit();
+        std::pmr::vector<SortRow>(order_.rows.begin(), order_.rows.begin() + rows, resource_.get()).swap(order_.rows);
       }
     } catch (const EngineError& error) {
-      // Then it stays as it is.
-      if (error.code() != ErrorCode::ResourceLimit) throw;
+      // The output may not fit either. The sort starts again if a heap of 64 bytes for each row takes less than this index
+      // of 16 bytes for each. Otherwise the index stays as it is.
+      if (error.code() != ErrorCode::ResourceLimit || rows < cut_.rows / 4) {
+        sorted_ = false;
+        throw;
+      }
     }
   }
 
