@@ -2870,6 +2870,17 @@ void ForEachSubquery(const ExprAst& ast, const F& f) {
 }
 
 // With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.
+// Whether a clause that is planned after FROM and WHERE has a subquery.
+bool HasSubqueryAfterWhere(const SelectAst& sel, const std::vector<OrderAst>& order_by) {
+  const auto in = [](const ExprAst& ast) { return AnyPart(ast, [](const ExprAst& part) { return part.subquery != nullptr; }); };
+  const auto in_any = [&](const auto& list) { return std::ranges::any_of(list, in); };
+  bool in_window = false;
+  for (const auto& window : sel.windows) ForEachPart(window.spec, [&](const ExprAst& part) { in_window = in_window || in(part); });
+  return in_window || std::ranges::any_of(sel.items, in, &SelectItemAst::expr) || std::ranges::any_of(order_by, in, &OrderAst::expr) ||
+         in_any(sel.distinct_on) || in_any(sel.group_by) || std::ranges::any_of(sel.grouping_sets, in_any) ||
+         (sel.having && in(*sel.having)) || (sel.qualify && in(*sel.qualify));
+}
+
 Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows,
                         bool into_subqueries) {
@@ -2880,7 +2891,8 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   // 1. Plan FROM, with the WHERE conjuncts that have no subquery as far down in its joins as they can go.
   Relation rel = [&]() {
     auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {
-      const ExprAst where = ResolveWhereAliases(sel, input);
+      const auto resolved = ResolveWhereAliases(sel, input);
+      const ExprAst& where = resolved ? *resolved : *sel.where;
       RefuseHostCalls(st, where, "WHERE");
       std::vector<const ExprAst*> wcs;
       SplitConjuncts(where, wcs);
@@ -2894,7 +2906,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     return r;
   }();
 
-  planned.from = rel.columns;
+  if (HasSubqueryAfterWhere(sel, order_by)) planned.from = rel.columns;
   RefuseHiddenAliases(st, sel, rel.columns);
   if (aggregate_parent && !st.inferred_params) ShareAggregateInput(rel, *aggregate_parent);
 
@@ -2971,10 +2983,13 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       SetNesting(out);
       return out;
     };
-    for (auto& it : items) it.expr = resolve_window_refs(resolve_window_refs, it.expr);
-    if (qualify_ast) *qualify_ast = resolve_window_refs(resolve_window_refs, *qualify_ast);
-    for (auto& o : eff_order_by) o.expr = resolve_window_refs(resolve_window_refs, o.expr);
-    for (auto& d : eff_distinct_on) d = resolve_window_refs(resolve_window_refs, d);
+    const auto resolve = [&](ExprAst& ast) {
+      if (AnyPart(ast, [](const ExprAst& part) { return part.window != nullptr; })) ast = resolve_window_refs(resolve_window_refs, ast);
+    };
+    for (auto& it : items) resolve(it.expr);
+    if (qualify_ast) resolve(*qualify_ast);
+    for (auto& o : eff_order_by) resolve(o.expr);
+    for (auto& d : eff_distinct_on) resolve(d);
   }
 
   // An item may name an earlier one, and an ORDER BY or DISTINCT ON expression any of them.
@@ -2998,7 +3013,8 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     }
     host_calls.Take(items);
   }
-  const std::vector<bool> repeats = RepeatedOutputs(raw_names, items, rel.columns);
+  std::vector<bool> repeats;
+  if (!eff_order_by.empty() || !eff_distinct_on.empty()) repeats = RepeatedOutputs(raw_names, items, rel.columns);
   for (auto& o : eff_order_by) {
     RequireOneOutput(o.expr, false, raw_names, repeats);
     if (o.expr.kind == ExprKind::Column) continue;
@@ -3800,8 +3816,10 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     for (auto& a : ast.args) self(self, a, in_probe);
   };
   for (auto& it : items) {
-    if (ContainsSubquery(it.expr)) materialize_probe_windows(materialize_probe_windows, it.expr, false);
-    it.expr = DecorrelateScalarSubqueries(st, rel, it.expr);
+    if (ContainsSubquery(it.expr)) {
+      materialize_probe_windows(materialize_probe_windows, it.expr, false);
+      it.expr = DecorrelateScalarSubqueries(st, rel, it.expr);
+    }
   }
   for (auto& o : eff_order_by) {
     if (ContainsSubquery(o.expr)) {

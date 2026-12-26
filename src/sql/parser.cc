@@ -1731,7 +1731,8 @@ class Parser {
       FinalizeExpr(e);
       left = std::move(e);
     }
-    return more.empty() ? std::move(left) : CombineTerms(op, std::move(more));
+    if (!more.empty()) left = CombineTerms(op, std::move(more));
+    return left;  // The only return, so nothing is moved.
   }
 
   ExprAst ParseNot() {

@@ -2243,15 +2243,29 @@ BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
 }
 
 namespace {
+// Which aggregates that are bound in a way of their own are in some expressions, found in one walk.
+struct SpecialAggregates {
+  bool collected = false, distinct = false;
+  bool extreme = false;  // MIN or MAX, which is only special for lists, structs and maps
+};
+void FindSpecial(const ExprNode& node, SpecialAggregates& found) {
+  CheckStack();
+  found.collected |= ReadsCollected(node.op);
+  found.distinct |= IsDistinctAggregate(node.op);
+  found.extreme |= KeepsKey(node.op);
+  for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+    if (child) FindSpecial(*child, found);
+  for (const auto& [name, field] : node.fields) FindSpecial(*field, found);
+}
+SpecialAggregates FindSpecial(const std::vector<Expr>& expressions) {
+  SpecialAggregates found;
+  for (const auto& expr : expressions) FindSpecial(ExprAccess::Get(expr), found);
+  return found;
+}
 bool ReadsCollected(const Expr& expr) {
-  const auto visit = [](auto& self, const ExprNode& node) -> bool {
-    CheckStack();
-    return ReadsCollected(node.op) || (node.left && self(self, *node.left)) || (node.right && self(self, *node.right)) ||
-           (node.otherwise && self(self, *node.otherwise)) || std::ranges::any_of(node.fields, [&](const auto& field) {
-             return self(self, *field.second);
-           });
-  };
-  return visit(visit, ExprAccess::Get(expr));
+  SpecialAggregates found;
+  FindSpecial(ExprAccess::Get(expr), found);
+  return found.collected;
 }
 BoundPlan BindCollected(const BoundPlan&, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 
@@ -2540,10 +2554,12 @@ BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
-  if (std::ranges::any_of(expressions, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, {}, expressions);
+  const auto special = FindSpecial(expressions);
+  if (special.collected) return BindCollected(input, {}, expressions);
   if (NeedsStage(input)) return BindSelect(StageInput(input), expressions);
-  if (const auto keyed = AddExtremeKeys(input, expressions)) return BindSelect(keyed->first, keyed->second);
-  if (std::ranges::any_of(expressions, [](const Expr& e) { return ContainsDistinct(ExprAccess::Get(e)); })) {
+  if (special.extreme)
+    if (const auto keyed = AddExtremeKeys(input, expressions)) return BindSelect(keyed->first, keyed->second);
+  if (special.distinct) {
     if (!std::ranges::all_of(expressions, [](const Expr& e) { return ContainsReduction(ExprAccess::Get(e)); }))
       throw EngineError(ErrorCode::Invalid, "cannot mix reductions and row expressions in select");
     return BindDistinctAggregates(input, {}, expressions);
@@ -3051,7 +3067,8 @@ static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std:
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
-  if (std::ranges::any_of(aggregates, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, keys, aggregates);
+  const auto special = FindSpecial(aggregates);
+  if (special.collected) return BindCollected(input, keys, aggregates);
   // Without keys all rows are one group, also if there are none, as in a select of reductions.
   if (keys.empty()) {
     if (aggregates.empty()) throw EngineError(ErrorCode::Invalid, "group_by needs a key or an aggregate");
@@ -3059,7 +3076,8 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
     return BindSelect(input, aggregates);
   }
   if (NeedsStage(input)) return BindGroupBy(StageInput(input), keys, aggregates);
-  if (const auto keyed = AddExtremeKeys(input, aggregates)) return BindGroupBy(keyed->first, keys, keyed->second);
+  if (special.extreme)
+    if (const auto keyed = AddExtremeKeys(input, aggregates)) return BindGroupBy(keyed->first, keys, keyed->second);
   {
     auto columns = keys;
     NestedKeys types;
@@ -3069,8 +3087,7 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
       return BindNestedValues(BindGroupBy(keyed, columns, aggregates), types);
     }
   }
-  if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))
-    return BindDistinctAggregates(input, keys, aggregates);
+  if (special.distinct) return BindDistinctAggregates(input, keys, aggregates);
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates, true};
   plan.upstream = input.upstream;
   for (const auto& key : keys) {
