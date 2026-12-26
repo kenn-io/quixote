@@ -2197,9 +2197,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // About how much memory a batch keeps alive that the one before it does not. A few rows can hold a large allocation of
   // the application, and many batches are often slices of the same one. The batch is not checked yet, so nothing here
   // follows an offset.
-  uint64_t BatchBytes(const Batch& batch) {
+  static uint64_t BatchBytes(const Batch& batch, std::vector<const void*>& last_buffers) {
     uint64_t bytes = 256;
-    auto last = last_buffers_.begin();
+    auto last = last_buffers.begin();
     for (const auto& column : Columns(batch)) {
       // Each by itself: texts of the same length can share their offsets.
       for (const auto* buffer : {&column.values, &column.offsets, &column.validity})
@@ -2213,16 +2213,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // only a context that has come in vain is woken for them. Returns whether to make another call right away.
   bool ReadOne(QueryState& query) {
     const auto& limits = ReadAheadSettings();
+    auto& source = *source_;
     // Steps wait for this batch, and more of them fall asleep if it comes even a little later. So a query alone does
     // not pay for what calls ahead need, and the look at the other queries comes last, for the next call.
-    const bool ahead = calls_ahead_;
+    const bool ahead = source.calls_ahead;
     const auto began = ahead ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     // Has its place in the queue before there are any rows. If there is no memory for it, no release function runs here,
     // which could wait for a query that does not know of the error yet.
-    std::list<Received> next;
+    std::list<SourceRows::Received> next;
     std::exception_ptr error;
     try {
-      last_buffers_.resize(ahead ? 3 * input_->schema.fields.size() : 0);
+      source.last_buffers.resize(ahead ? 3 * input_->schema.fields.size() : 0);
       auto& batch = next.emplace_back().batch;
       batch = ReadSource(*input_->source, query);
       if (batch && batch->schema() != input_->schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
@@ -2235,31 +2236,31 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (ahead && !error && next.front().batch) {
       // What the source itself has let go of is released when this thread is done here, and its next call can wait for that.
       quick = (std::chrono::steady_clock::now() - began).count() < limits.quick_call && ReleaseScope::Empty();
-      next.front().bytes = BatchBytes(*next.front().batch);
+      next.front().bytes = BatchBytes(*next.front().batch, source.last_buffers);
     }
     bool more = false, wake = false;
     {
       StateLock lock(*this);
       if (error) {
         // Somebody has to need this call first. Until then, rows of the calls before it are on their way to the caller.
-        if (!came_in_vain_ || !received_.empty()) source_error_ = std::exchange(error, nullptr);
+        if (!source.came_in_vain || !source.received.empty()) source.error = std::exchange(error, nullptr);
       } else if (auto& [batch, bytes] = next.front(); !batch) {
-        source_ended_ = wake = true;
+        source.ended = wake = true;
       } else {
-        received_rows_ += std::max<uint64_t>(batch->num_rows(), 1);  // A source can give empty ones for ever.
-        received_bytes_ += bytes;
-        received_.splice(received_.end(), next);
+        source.rows += std::max<uint64_t>(batch->num_rows(), 1);  // A source can give empty ones for ever.
+        source.bytes += bytes;
+        source.received.splice(source.received.end(), next);
         // Never further ahead than the query has got, which may want only the first rows.
         more = quick && !eof_ && !query.IsTerminal() && !output_->stopped &&
-               received_rows_ < std::min(limits.source_rows.load(), used_rows_) &&
-               received_bytes_ < budget_->state()->limit / 16;
+               source.rows < std::min(limits.source_rows.load(), source.used_rows) &&
+               source.bytes < budget_->state()->limit / 16;
       }
-      reading_ = more;
-      if (std::exchange(came_in_vain_, false)) wake = true;
+      source.reading = more;
+      if (std::exchange(source.came_in_vain, false)) wake = true;
     }
     if (error) std::rethrow_exception(error);
     if (wake) query.Wake();
-    calls_ahead_ = ReadsAhead() && (query.OthersWork() || !limits.beside_others);
+    source.calls_ahead = ReadsAhead() && (query.OthersWork() || !limits.beside_others);
     return more;
   }
 
@@ -2297,20 +2298,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             throw EngineError(ErrorCode::Internal, "stage output schema changed");
         } else if (!eof_) return {};
       } else {
-        if (!received_.empty()) {
-          current_.swap(received_.front().batch);
+        if (!source_) source_ = std::allocate_shared<SourceRows>(ResourceAllocator<SourceRows>(resource_));
+        auto& source = *source_;
+        if (!source.received.empty()) {
+          current_.swap(source.received.front().batch);
           const auto rows = std::max<uint64_t>(current_->num_rows(), 1);
-          received_rows_ -= rows;
-          used_rows_ += rows;
-          received_bytes_ -= received_.front().bytes;
-          received_.pop_front();
-        } else if (source_ended_) {
+          source.rows -= rows;
+          source.used_rows += rows;
+          source.bytes -= source.received.front().bytes;
+          source.received.pop_front();
+        } else if (source.ended) {
           eof_ = true;
-        } else if (source_error_) {
-          std::rethrow_exception(source_error_);
+        } else if (source.error) {
+          std::rethrow_exception(source.error);
         } else {
-          came_in_vain_ = true;
-          if (!std::exchange(reading_, true))
+          source.came_in_vain = true;
+          if (!std::exchange(source.reading, true))
             query.StartHostCall([self = shared_from_this(), &query] { while (self->ReadOne(query)) {} });
           return {};
         }
@@ -2835,7 +2838,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
           current_.reset();
-          received_.clear();
+          if (source_) source_->received.clear();
           enough_ = output_->limit_reached = true;
         }
       }
@@ -2856,7 +2859,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   void StopInput() {
     eof_ = true;
     current_.reset();
-    received_.clear();
+    if (source_) source_->received.clear();
     enough_ = output_->limit_reached = true;
   }
 
@@ -4770,23 +4773,29 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<uint64_t> replay_places_;  // Of the first row of each batch, if the plan needs them.
   std::atomic<size_t> replay_index_{0};
   std::optional<Batch> current_;
-  struct Received {
-    std::optional<Batch> batch;
-    uint64_t bytes = 0;
+  // What a source of the application has given and the steps have not used yet.
+  struct SourceRows {
+    struct Received {
+      std::optional<Batch> batch;
+      uint64_t bytes = 0;
+    };
+    std::list<Received> received;
+    std::exception_ptr error;  // Comes after them.
+    std::atomic<bool> calls_ahead{false};  // Whether the next call may be followed by one more at once, if it is quick.
+    std::vector<const void*> last_buffers;  // Of the last batch, only to compare.
+    // An empty batch counts as a row here, so these say nothing about places in the source.
+    uint64_t rows = 0, bytes = 0, used_rows = 0;
+    bool reading = false, ended = false, came_in_vain = false;
   };
-  std::list<Received> received_;  // Of the source, for the next steps.
-  std::exception_ptr source_error_;  // Comes after them.
-  std::atomic<bool> calls_ahead_{false};  // Whether the next call may be followed by one more at once, if it is quick.
-  std::vector<const void*> last_buffers_;  // Of the last batch, only to compare.
-  // An empty batch counts as a row here, so these say nothing about places in the source.
-  uint64_t received_rows_ = 0, received_bytes_ = 0, used_rows_ = 0;
+  // Null without a source. A pipeline counts toward the memory limit of the query, so the others do not pay for it.
+  std::shared_ptr<SourceRows> source_;
   std::size_t table_index_ = 0, active_ = 0;
   std::atomic<std::size_t> finished_inputs_{0};
   uint64_t next_ordinal_ = 0;
   uint64_t position_ = 0;
   uint64_t place_ = 0, taken_rows_ = 0;  // Of the current batch, and how many rows the batches had.
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
-  bool eof_ = false, reading_ = false, source_ended_ = false, came_in_vain_ = false, finished_ = false, ordered_waiting_ = false;
+  bool eof_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
 };
