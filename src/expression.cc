@@ -2100,7 +2100,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         (arithmetic && !Numeric(left.field.type)) ||
         (!arithmetic && !nested && node.op != Op::Equal && node.op != Op::NotEqual &&
          !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
-         !left.field.type.is_date() && !left.field.type.is_time()))) {
+         !left.field.type.is_date() && !left.field.type.is_time() && left.field.type != Type::Boolean))) {
       throw EngineError(ErrorCode::Type, "expression operand types do not match");
     }
     result->left = left.expr;

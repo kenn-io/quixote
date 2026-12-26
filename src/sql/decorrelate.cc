@@ -4191,6 +4191,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, def_t);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), def_t, ast.pos);
         if (v.literal_ast && v.literal_ast->kind == ExprKind::String) v = CoerceTo(st, std::move(v), def_t, ast.pos);
+        // A DATE is midnight. Every DATE fits a TIMESTAMP in milliseconds, and a Date64 keeps its time of day.
+        if (def_t == Type::TimestampUs() && v.type.is_date())
+          v = CoerceTo(st, std::move(v), Type::Timestamp(TimeUnit::Milli), ast.pos);
         if (fn == "year") return {v.expr.Year(), Type::Int64, false, nullptr};
         if (fn == "month") return {v.expr.Month(), Type::Int32, false, nullptr};
         if (fn == "day") return {v.expr.Day(), Type::Int32, false, nullptr};
@@ -4248,6 +4251,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), null_t, ast.pos);
         if (v.literal_ast && v.literal_ast->kind == ExprKind::String)
           v = CoerceTo(st, std::move(v), Type::TimestampUs(), ast.pos);
+        if (null_t == Type::TimestampUs() && v.type.is_date()) {  // See hour() above.
+          const auto date = v.type;
+          v = CoerceTo(st, std::move(v), Type::Timestamp(TimeUnit::Milli), ast.pos);
+          v = {v.expr.DateTrunc(unit), v.type, false, nullptr};
+          return CoerceTo(st, std::move(v), date, ast.pos);
+        }
         return {v.expr.DateTrunc(unit), v.type, false, nullptr};
       }();
       if (fn == "date_add_days") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {

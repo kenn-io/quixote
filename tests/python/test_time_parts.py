@@ -97,5 +97,5 @@ def test_finer_parts_of_constants(session):
                       "microsecond('2024-01-10 13:45:12.345678') AS us, second(TIME '00:00:12.9') AS s, "
                       "extract(microsecond FROM NULL::TIMESTAMP) AS n").to_arrow()
     assert row.to_pydict() == {"ms": [12345], "us": [12345678], "s": [12], "n": [None]}
-    with pytest.raises(TypeError, match="millisecond requires a TIMESTAMP or TIME"):
-        session.sql("SELECT millisecond(DATE '2024-01-10')")
+    with pytest.raises(TypeError, match="millisecond requires a DATE or TIMESTAMP"):
+        session.sql("SELECT millisecond(5)")

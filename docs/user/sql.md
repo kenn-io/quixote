@@ -503,7 +503,8 @@ is special about some of them.
   `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
   names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
-  `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
+  `TIMESTAMP`). Calendar parts and truncation are computed in UTC. A `DATE` is midnight, so its
+  `hour`, `minute` and `second` are 0.
 - `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
   and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
   `millisecond` is 12345.
