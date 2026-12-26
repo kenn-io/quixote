@@ -709,8 +709,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
-    if (input_->table) input_rows_ = input_->table->num_rows();
-    else if (const auto rows = input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows) input_rows_ = *rows;
+    const auto rows = input_->table ? std::optional<uint64_t>(input_->table->num_rows())
+        : input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows;
+    input_rows_known_ = rows.has_value();
+    if (rows) input_rows_ = *rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
@@ -1573,7 +1575,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             NumericPartitionHooks().flush_bytes.load(std::memory_order_relaxed);
         if (flush_first) {
           pressure = true;
-        } else if (flush_override && (!spill_->numeric.empty() || spill_->spilled)) {
+        } else if (flush_override && (!spill_->numeric.empty() || spill_->spilled || (radix_ && radix_->Deferring()))) {
           const auto& state = *budget_->state();
           pressure = state.used.load(std::memory_order_relaxed) >= flush_override;
         } else if (!spill_->numeric.empty()) {
@@ -1639,8 +1641,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           const uint64_t headroom_override =
               NumericPartitionHooks().headroom_per_context.load(std::memory_order_relaxed);
           const uint64_t numeric_headroom = headroom_override ? headroom_override : (128ULL << 20);
-          if (spillable && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
-              g.size() >= seen - seen / 16 && NumericPartitions::Supports(*plan_)) {
+          const bool mostly_new = g.size() >= seen - seen / 16;
+          const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom);
+          // Rows that start a group wait for the end if the query keeps few of them. With a spill directory that is so
+          // only if there is memory for all of them. Else they wait in the form in which they go to disk.
+          const bool rows_wait = mostly_new && GroupLimit() && cfg && (!spillable || RowsCanWait(cfg->first));
+          if (spillable && !rows_wait && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
+              mostly_new && NumericPartitions::Supports(*plan_)) {
             // With one reusable table per context, smaller partitions bound
             // the live group payload without adding publication rounds.
             if (GroupLimit() && !GroupLimit()->keep_ties) {
@@ -1651,7 +1658,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             for (size_t i = 0; i < groups_.size(); ++i)
               spill_->numeric.emplace_back(resource_.get(), budget_, *plan_, spill_->partitions.size());
             NumericPartitionHooks().numeric_activations.fetch_add(1, std::memory_order_relaxed);
-          } else if (const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom)) {
+          } else if (cfg) {
             std::pmr::memory_resource* table_mem = spillable
                 ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
                 : static_cast<std::pmr::memory_resource*>(resource_.get());
@@ -1659,8 +1666,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             radix_ = std::allocate_shared<RadixGroupState>(
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q);
-            // A spill would write the queued rows too, and with them the groups that the limit drops.
-            if (!spillable && GroupLimit() && g.size() >= seen - seen / 16) radix_->Defer();
+            if (rows_wait) radix_->Defer();
             radix_active_.store(true, std::memory_order_release);
           }
         }
@@ -3297,8 +3303,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // as large as it needs after it grows, and the text of its row.
       size_t kept = 0;
       for (const auto& memory : spill_->context_memory) kept += memory.size();
-      const auto free = GroupHeadroom();
-      if (free < 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes() + kept) {
+      auto free = GroupHeadroom();
+      if (const uint64_t cap = NumericPartitionHooks().replay_budget_cap.load(std::memory_order_relaxed))
+        free = std::min(free, cap);
+      // Rows that waited have no text, and the groups that a partition drops make room for the next one.
+      const auto needed = radix->Deferring() ? OnePartitionEach(radix->LongestQueue())
+                                             : 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes();
+      if (free < needed + kept) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
         query.Wake();
@@ -3642,9 +3653,26 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 #endif
   }
 
+  // What the groups of so many waiting rows take while each context groups the rows of one partition. A quarter more,
+  // because the partitions differ.
+  uint64_t OnePartitionEach(uint64_t rows) const { return rows * groups_.size() * GroupRowBytes() / 4 * 5; }
+  // Whether the whole input can wait and be grouped in three quarters of the memory that is left. A filter can only make
+  // it fewer rows. All partitions are grouped before the first one is handed on. So this holds only if each gives its
+  // memory back once the limit has dropped its groups. With a second sort key all groups can tie and stay, and the bytes
+  // of wide keys and the moments of a variance stay in any case.
+  bool RowsCanWait(size_t partitions) const {
+    if (GroupLimit()->keep_ties || moment_bytes_per_group_ ||
+        std::ranges::any_of(plan_->keys, [](const auto& key) { return InternedGroupKey(key->type); })) return false;
+    const auto bytes = input_rows_known_ ? RadixGroupState::DeferredBytes(*plan_, input_rows_) : std::nullopt;
+    const auto room = budget_->state()->Available() / 4 * 3;
+    return bytes && *bytes <= room && OnePartitionEach(input_rows_ / partitions) <= room - *bytes;
+  }
+
   bool RadixMemoryPressure() const {
     const auto free = GroupHeadroom();
     const auto used = spill_->memory.size();
+    // Rows that wait for the end need little more there, because each context groups one partition and keeps few groups.
+    if (radix_ && radix_->Deferring()) return used / 2 >= free;
     if (spill_->parallel_flush && !spill_->oversized_keys.load(std::memory_order_relaxed)) {
       // The same room as GroupMemoryPressure leaves contexts that flush in
       // parallel. No context holds a table of its own share here, so the
@@ -4697,6 +4725,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
+  bool input_rows_known_ = false;
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
