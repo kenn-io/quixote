@@ -784,7 +784,8 @@ class UnnestScope {
 BoundVal BindUnnestCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols, GroupEnv* group_env,
                         std::vector<WindowBinding>* windows);
 // Gives `rel` a row for each element of the lists, side by side, and the columns of the calls.
-void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls);
+// A row of the domain `rows`, if there is one, can have any number of rows then.
+void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls, DomainRows* rows);
 // Whether this is unnest(...) in FROM.
 bool IsUnnest(const TableRefAst& ref);
 // The rows of `left` with the columns of unnest(...) beside them. `keep_empty` is for a LEFT JOIN.

@@ -193,6 +193,12 @@ def test_it_changes_the_number_of_rows(session, duck, query):
     "query",
     [
         "SELECT (SELECT count(*) FROM t WHERE id = 5 GROUP BY unnest(l)) AS x",
+        # Without a FROM of its own, such a subquery has one row, but not with these keys.
+        "SELECT (SELECT t.id GROUP BY unnest([1, 2])) AS x FROM t",
+        "SELECT id FROM t WHERE id = (SELECT t.id GROUP BY unnest([1, 2]))",
+        "SELECT id, (SELECT t.id GROUP BY unnest([1, 1])) AS x FROM t ORDER BY id",
+        "SELECT id, (SELECT t.id GROUP BY unnest([1, 2]) LIMIT 1) AS x FROM t ORDER BY id",
+        "SELECT (SELECT t.id FROM unnest([1, 2])) AS x FROM t",
         "SELECT id, (SELECT count(*) FROM t u WHERE u.id = t.id AND u.id > 1 AND u.id <> 4 GROUP BY unnest(u.l)) AS x FROM t ORDER BY id",
         "SELECT id, (SELECT u.id FROM t u WHERE u.id = t.id AND u.id <> 1 AND u.id <> 4 GROUP BY u.id, unnest(u.l)) AS x FROM t ORDER BY id",
         "SELECT (SELECT count(*) FROM t GROUP BY unnest(l)) AS x",

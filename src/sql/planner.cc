@@ -3093,7 +3093,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                            key_untyped, std::move(key_untyped_params)});
     }
 
-    ApplyUnnestCalls(rel, std::move(unnest_calls));
+    ApplyUnnestCalls(rel, std::move(unnest_calls), rows);
 
     // Each row of a domain has groups of its own. Its keys determine its other columns.
     if (rows) {
@@ -3800,12 +3800,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   } else if (qualify_ast) {
     ApplyConjuncts(st, rel, Conjuncts(*qualify_ast));
   }
-  if (!unnest_calls.empty()) {
-    // From here on a group, or a row of the domain, can have any number of rows.
-    if (rows) rows->single = false;
-    grouped_keys.reset();
-  }
-  ApplyUnnestCalls(rel, std::move(unnest_calls));
+  if (!unnest_calls.empty()) grouped_keys.reset();  // From here on a group can have any number of rows.
+  ApplyUnnestCalls(rel, std::move(unnest_calls), rows);
   if (late_lookup && limit && !sort_keys.empty() && !sel.distinct && distinct_on_cols.empty() &&
       SameQuery(rel.query, late_lookup->groups)) {
     if (auto page = FetchRankedGroups(st, *late_lookup, proj_exprs, sort_keys, *limit, offset)) {
@@ -5257,6 +5253,8 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       RefuseArgumentNames(st, ref);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
+      } else if (IsUnnest(ref)) {
+        for (const auto& arg : ref.func_args) CollectUnboundExprConstraints(st, arg);
       } else {
         (void)PlanSeries(st, ref);  // Needs no other table, and gives its parameters their types.
       }

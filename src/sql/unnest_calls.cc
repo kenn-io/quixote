@@ -61,8 +61,9 @@ BoundVal BindUnnestCall(PlannerState& st, const ExprAst& ast, const std::vector<
   return {Col(found->physical), found->element, false, nullptr};
 }
 
-void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls) {
+void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls, DomainRows* rows) {
   if (calls.empty()) return;
+  if (rows) rows->single = false;
   std::vector<Expr> lists;
   std::vector<std::string> names;
   for (auto& call : calls) {
