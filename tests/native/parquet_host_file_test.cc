@@ -428,6 +428,7 @@ void RowsDoNotWaitForTheNextRead(Way way) {
 // A runtime that can say when it rests, although requests to the application still wait.
 struct Watched {
   static inline detail::Executor* cpu;
+  // Calls so far, and those that run now. Never reset, because a thread can count down after its query is over.
   static inline std::atomic<int> begun, active;
   struct Calls final : detail::Executor {
     bool Submit(std::function<void()> task) override {
@@ -442,7 +443,6 @@ struct Watched {
     std::unique_ptr<detail::Executor> threads = detail::MakeWaitingThreads();
   };
   static std::shared_ptr<Runtime> Make(const RuntimeOptions& options) {
-    begun = active = 0;
     return detail::RuntimeAccess::Make(options, [](size_t threads) {
       auto pool = MakeTestExecutor(threads);
       cpu = pool.get();
