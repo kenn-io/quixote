@@ -207,8 +207,16 @@ def test_execute_query_disables_spilling_and_rejects_transient_spill(tmp_path: P
     assert runtime_kwargs == [{"cpu_threads": 1, "io_threads": 1, "memory_limit": "2 GiB"}]
 
 
+@pytest.mark.parametrize(
+    ("options", "limits"),
+    [
+        ([], ("2 GiB", "1 GiB")),
+        (["--memory-limit", "3 GiB", "--query-memory-limit", "512 MiB"], ("3 GiB", "512 MiB")),
+    ],
+    ids=["limits-by-scale", "given-limits"],
+)
 def test_run_phase_reuses_one_runtime_and_session_per_scale(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], limits: tuple[str, str]
 ) -> None:
     pytest.importorskip("duckdb")
     pytest.importorskip("pyarrow")
@@ -258,13 +266,14 @@ def test_run_phase_reuses_one_runtime_and_session_per_scale(
         "--iterations", "2",
         "--threads", "2",
         "--io-threads", "2",
+        *options,
     ])
 
     runtime_inits = [e for e in events if e[0] == "runtime_init"]
     session_inits = [e for e in events if e[0] == "session_init"]
     lifecycle = [e[0] for e in events if e[0] in ("runtime_enter", "runtime_exit")]
-    assert len(runtime_inits) == 2
-    assert len(session_inits) == 2
+    assert [kwargs["memory_limit"] for _, kwargs in runtime_inits] == [limits[0]] * 2
+    assert [kwargs["query_memory_limit"] for _, kwargs in session_inits] == [limits[1]] * 2
     assert lifecycle == ["runtime_enter", "runtime_exit", "runtime_enter", "runtime_exit"]
 
     records = json.loads((results_dir / "tpch.json").read_text(encoding="utf-8"))

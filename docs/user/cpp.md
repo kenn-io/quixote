@@ -53,7 +53,7 @@ the query uses them.
 - **Dates and text.** Use `Col("shipped").DateDiffDays(Col("ordered"))` for
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
-  to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
+  or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
   `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and

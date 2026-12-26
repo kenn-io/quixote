@@ -63,6 +63,8 @@ class QUIXOTE_EXPORT Expr {
   Expr ListAgg(std::vector<SortKey> order_by = {}) const;
   // The value in the first row of a group, which can be null. Without an order it is any row.
   Expr First(std::vector<SortKey> order_by = {}) const;
+  // The value in the last row of a group in an order, which it needs. It can be null.
+  Expr Last(std::vector<SortKey> order_by) const;
   // The value in the row where `by` is least or greatest. Rows where either is null do not count.
   Expr ArgMin(Expr by) const;
   Expr ArgMax(Expr by) const;
@@ -132,6 +134,9 @@ class QUIXOTE_EXPORT Expr {
   Expr Minute() const;
   Expr Second() const;
   Expr DateTrunc(std::string unit) const;
+  // The start of the bucket that a date or timestamp lies in, such as {15, "minute"}. Buckets of months count from
+  // January 2000 and all others from Monday, 3 January 2000.
+  Expr TimeBucket(int64_t count, std::string unit) const;
   Expr DayOfWeek() const;
   Expr IsoDayOfWeek() const;
   Expr DayOfYear() const;

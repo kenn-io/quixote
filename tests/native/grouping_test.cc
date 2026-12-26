@@ -3897,13 +3897,10 @@ void PartitionedRowsOfOnePlaceInTheOrder() {
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 48 << 20);
   const auto v = Col("v"), o = Col("o");
-  const auto last = [&](const Expr& value) {  // As SQL has it: the first row of the opposite order.
-    return ExprAccess::OrderedAggregate(Op::FirstKept, value, {{o, true, true}}, "last", 0, {}, true);
-  };
   for (int round = 0; round < 5; ++round) {
     const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches)))
-        .GroupBy({Col("k")}, {v.First({{"o"}}).Alias("first"), last(v).Alias("last"), v.ArgMax(o).Alias("greatest"),
-                              v.Cast(Type::Utf8).First({{"o"}}).Alias("first_text"), last(v.Cast(Type::Utf8)).Alias("last_text")})
+        .GroupBy({Col("k")}, {v.First({{"o"}}).Alias("first"), v.Last({{"o"}}).Alias("last"), v.ArgMax(o).Alias("greatest"),
+                              v.Cast(Type::Utf8).First({{"o"}}).Alias("first_text"), v.Cast(Type::Utf8).Last({{"o"}}).Alias("last_text")})
         .Collect({.max_contexts = 2, .profile = true});
     CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
     CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{

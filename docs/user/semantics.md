@@ -45,13 +45,14 @@ nulls included, into a list. Without `order_by` the values can come in any
 order, and it can change between runs. Rows that tie come in any order too.
 
 `first(order_by=...)` returns the value in the first row of a group, which can
-be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
+be null. Without `order_by` it is any row. `last(order_by=...)` takes the last row
+and needs the order. As in a sort, a null key comes last, so it wins unless you use
+`SortKey("ts", nulls_first=True)`. `arg_max(by)` and `arg_min(by)` return
 the value in the row where `by` is greatest or least, leaving out rows where
 either is null.
 
 Where rows tie, these take the one that stands first in the source: files in
-their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
-stands last. So the closing price of a bar is the same in every run, also if
+their order, and rows in theirs. `last` takes the one that stands last. So the closing price of a bar is the same in every run, also if
 several trades have its last time. `first()` in descending order gives the first
 of those trades, and not the last one. This holds for a scan, a table or a stream,
 with or without filters, computed columns and a limit. The rows that `unnest` makes
@@ -250,6 +251,14 @@ on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
 unrepresentable start raises an overflow error.
+
+`ts.time_bucket(timedelta(minutes=15))` returns the start of the bucket that a date or
+timestamp lies in. The width can also be a pair such as `(3, "month")`, with the units of
+`date_add_interval`. As in SQL and DuckDB, buckets of months count from January 2000 and all
+others from Monday, 3 January 2000, in UTC. A day is always 24 hours. The result has the
+type of the input. Only if a column of whole seconds or milliseconds cannot hold the starts, as with
+a width of 1.5 seconds, they come in microseconds. On a date, a width that divides a day gives the date.
+
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.

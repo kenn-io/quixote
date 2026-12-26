@@ -1127,14 +1127,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
         if (!groups_.empty()) {
-          if (!parallel_merge_ && !dense_merge_ && index != 0) return InvokeResult::Waiting;
+          if (!parallel_merge_ && !dense_merge_) {
+            // One context merges, whichever comes first: often the one that has read the last rows and is awake.
+            if (merger_ == UINT32_MAX) merger_ = static_cast<uint32_t>(index);
+            if (merger_ != index) return InvokeResult::Waiting;
+          }
           ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
           InvokeResult result;
           if (parallel_merge_) result = MergePartition(query, index, lock);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
           else if (dense_merge_) result = MergeDenseRange(query, lock);
 #endif
-          else result = FinishGroups(query, lock);
+          else {
+            result = FinishGroups(query, lock);
+            // When there is room again, any context may go on.
+            if (result == InvokeResult::OutputBlocked) merger_ = UINT32_MAX;
+          }
           // Only progress consumes the invocation and wakes the scan contexts.
           if (result == InvokeResult::Ready) remaining = 0;
           if (finished_) query.Wake();
@@ -4682,7 +4690,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     HoldGroups();
     if (!group_output_ && GroupLimit() && target.size() > GroupState::small_groups) {
-      // Only context zero owns this final table.
+      // Only this context has the final table, see merger_.
       lock.unlock();
       const bool done = target.KeepTopK(*GroupLimit());
       lock.lock();
@@ -4847,6 +4855,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::atomic<bool> radix_active_{false};
   std::atomic<bool> enough_{false};  // See enough().
   uint32_t dense_merging_ = 0;
+  uint32_t merger_ = UINT32_MAX;  // The context that merges the groups of all others, if one does it alone.
   std::unique_ptr<ScanState> scan_;
   size_t scan_columns_ = 0;  // How many columns its Next returns.
   const std::shared_ptr<const JoinFilters> join_filters_;  // Has the filters of the next two.
