@@ -200,7 +200,7 @@ ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& 
 
 // The expressions that `sel` groups by. The aliases in its items are resolved, and those in GROUP BY
 // are resolved here. GROUP BY takes an alias only as a whole key.
-static std::vector<ExprAst> ResolveGroupKeys(SelectAst& sel, const std::vector<ColumnRef>& input) {
+std::vector<ExprAst> ResolveGroupKeys(SelectAst& sel, const std::vector<ColumnRef>& input) {
   std::vector<ExprAst> keys;
   auto add_key = [&](ExprAst& g) {
     if (IsUnqualifiedName(g)) ResolveAliases(g, sel.items, input);

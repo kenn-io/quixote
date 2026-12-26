@@ -628,12 +628,19 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   join. Without an equality between the two queries that join tests every pair of
   rows.
 
+- A subquery in its `FROM`, and each part of a `UNION`, `INTERSECT` or `EXCEPT`, can
+  read the outer query too:
+  `(SELECT sum(n) FROM (SELECT o.amount AS n FROM orders o WHERE o.cust = c.id UNION ALL SELECT 1) q)`.
+  It does not see the tables beside it in the same `FROM`. DuckDB takes a name from
+  there first if it is in both places.
+
 Not supported yet, each with an error that names the form: reading the outer query
-from `FROM`, `GROUP BY`, `VALUES`, a set operation, a common table expression or a
-subquery further in. A correlated subquery that is not a plain `EXISTS` on an
+from `GROUP BY`, `VALUES`, a common table expression, the `ON` of a join in `FROM` or
+a subquery further in. A correlated subquery that is not a plain `EXISTS` on an
 equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
 SETS`. An aggregate that reads only outer columns belongs to the outer query, and
-is refused too.
+is refused too. After `GROUP BY`, a subquery reads the keys that are columns. For a
+computed key, group in a subquery in `FROM` first.
 
 ### Joins and common table expressions
 
