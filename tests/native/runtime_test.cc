@@ -1054,20 +1054,21 @@ void HostCallLeavesItsContextFree() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+// Memory of the application, one byte of it.
+Buffer Foreign(std::function<void()> release) {
+  const std::shared_ptr<std::byte> memory(new std::byte{}, [release = std::move(release)](std::byte* data) {
+    release();
+    delete data;
+  });
+  return Buffer::Import(std::make_shared<MemoryLedger>(), memory, {memory.get(), 1});
+}
+
 // A step can be the last one that holds memory of the application. The release function may then wait for whatever the
 // query does next, even in the same context. The query ends after it.
 void ReleaseLeavesTheContextFree() {
   // The release function takes one worker, and the context goes on with the other.
   auto runtime = MakeTestRuntime({2, 1, MiB});
   Session session(runtime, 4096);
-  const auto ledger = std::make_shared<MemoryLedger>();
-  const auto foreign = [&](std::function<void()> release) {
-    const std::shared_ptr<std::byte> memory(new std::byte{}, [release = std::move(release)](std::byte* data) {
-      release();
-      delete data;
-    });
-    return Buffer::Import(ledger, memory, {memory.get(), 1});
-  };
   const auto fail = [] { throw EngineError(ErrorCode::IO, "the disk is full"); };
   enum class Step { Turn, IO, HostCall };
   for (const auto step : {Step::Turn, Step::IO, Step::HostCall}) {
@@ -1085,7 +1086,7 @@ void ReleaseLeavesTheContextFree() {
     int calls = 0;
     RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
       if (++calls == 1) {
-        run(state, index, foreign([&] { called_again.wait(); released = true; }), [] {});
+        run(state, index, Foreign([&] { called_again.wait(); released = true; }), [] {});
         return InvokeResult::Ready;
       }
       called_again.count_down();
@@ -1097,7 +1098,7 @@ void ReleaseLeavesTheContextFree() {
     bool started = false;
     auto finished = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
       if (std::exchange(started, true)) return InvokeResult::Finished;
-      run(state, index, foreign([&] { release(); }), [] {});
+      run(state, index, Foreign([&] { release(); }), [] {});
       return InvokeResult::Ready;
     });
     release.entered.wait();
@@ -1108,12 +1109,37 @@ void ReleaseLeavesTheContextFree() {
     // After an error, the sources are cancelled first.
     std::latch cancelled{1};
     auto failed = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
-      run(state, index, foreign([&] { cancelled.wait(); }), fail);
+      run(state, index, Foreign([&] { cancelled.wait(); }), fail);
       return InvokeResult::Waiting;
     }, {}, [&] { cancelled.count_down(); });
     CHECK(Failed(failed, ErrorCode::IO));
   }
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// While a release function runs, nobody is woken for the context if another worker is busy, which looks for contexts when it
+// is done. If that one runs a cancel hook instead, it has to look before.
+void ABusyWorkerLooksForContextsBeforeAHook() {
+  auto runtime = MakeTestRuntime({3, 1, MiB});
+  Session session(runtime, 4096);
+  std::latch busy{1}, releasing{1}, called_again{1};
+  auto failed = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) -> InvokeResult {
+    busy.count_down();
+    releasing.wait();
+    throw EngineError(ErrorCode::IO, "the disk is full");
+  }, {}, [&] { called_again.wait(); });
+  busy.wait();
+  bool started = false;
+  auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (std::exchange(started, true)) {
+      called_again.count_down();
+      return InvokeResult::Finished;
+    }
+    const auto memory = Foreign([&] { releasing.count_down(); called_again.wait(); });
+    return InvokeResult::Ready;
+  });
+  query->Wait();
+  CHECK(Failed(failed, ErrorCode::IO));
 }
 
 void PendingIOCancellationAndSessionClose() {
@@ -1973,6 +1999,7 @@ int main() {
     BlockedIOAndFirstFailure();
     HostCallLeavesItsContextFree();
     ReleaseLeavesTheContextFree();
+    ABusyWorkerLooksForContextsBeforeAHook();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();
