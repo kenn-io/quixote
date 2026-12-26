@@ -57,6 +57,7 @@ from benchmarks.tpch.suite import (
     forget_outdated,
     has_parts,
     host_environment,
+    keep_failed,
     run_engine,
     runner_environment,
     set_aside,
@@ -201,7 +202,8 @@ def is_complete_report(
         or report.get("rows") != expected_rows
         or summary.get("total") != len(expected_queries)
         or [q.get("query") for q in queries if isinstance(q, dict)] != expected_queries
-        or not isinstance(report.get("total_median_ms"), (int, float))
+        # A report with a failed query has no total.
+        or not (isinstance(report.get("total_median_ms"), (int, float)) or summary.get("failed"))
         or not report.get("version")
     ):
         return False
@@ -243,11 +245,11 @@ def summarize(out_dir: Path) -> str:
         if entry.get("sha256") and hashlib.sha256(raw).hexdigest() != entry["sha256"]:
             continue
         reports.append(json.loads(raw))
-    totals: dict[str, dict[int, tuple[float, int, int]]] = {}
+    totals: dict[str, dict[int, tuple[float | None, int, int]]] = {}
     for r in reports:
         s = r["summary"]
         totals.setdefault(r["engine"], {})[r["threads"]] = (
-            r["total_median_ms"] / 1000.0,
+            r["total_median_ms"],
             s["passed"],
             s["total"],
         )
@@ -278,8 +280,8 @@ def summarize(out_dir: Path) -> str:
             if n not in totals[e]:
                 cells.append("")
             else:
-                sec, passed, tot = totals[e][n]
-                cells.append(f"{sec:.2f} s ({passed}/{tot})")
+                total, passed, tot = totals[e][n]
+                cells.append(f"{'no total' if total is None else f'{total / 1000:.2f} s'} ({passed}/{tot})")
         lines.append(f"| {n} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -492,8 +494,7 @@ def main() -> None:
                     set_aside(out)
             if "status" not in entry:
                 entry.update({"status": "failed", "error": error} if error else {"status": "timeout"})
-                if tmp_out.exists():
-                    tmp_out.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
+                entry.update(keep_failed(tmp_out, out))
             manifest["runs"] = [
                 r for r in manifest["runs"] if (r["engine"], r["threads"]) != (engine, threads)
             ] + [entry]

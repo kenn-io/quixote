@@ -103,8 +103,8 @@ def test_a_first_run_of_quixote_fails_if_python_loads_modules_on_the_clock(front
 def test_a_first_run_with_a_wrong_answer_does_not_count(small_data: Path):
     from benchmarks.tpch import harness
 
-    with pytest.raises(RuntimeError, match="Q14 mismatch"):
-        harness.time_queries(small_data, lambda qid: pa.table({"promo_revenue": [2.6]}), first_run=True, runs=1, queries=[14])
+    (record,) = harness.time_queries(small_data, lambda qid: pa.table({"promo_revenue": [2.6]}), first_run=True, runs=1, queries=[14])
+    assert record["status"] == "fail" and "Q14 mismatch" in record["error"] and "median_ms" not in record
 
 
 def test_a_warm_session_registers_every_table_before_it_runs_anything(small_data: Path):
@@ -120,10 +120,14 @@ def test_a_warm_session_registers_every_table_before_it_runs_anything(small_data
 RUNNER = """
 import argparse, json, os, pathlib, sys
 parser = argparse.ArgumentParser(); parser.add_argument("--first-run", action="store_true")
-for name in ("--runs", "--queries", "--out", "--log", "--break"): parser.add_argument(name)
+for name in ("--runs", "--queries", "--out", "--log", "--break", "--fail"): parser.add_argument(name)
 args = parser.parse_args(); log = pathlib.Path(args.log)
 with log.open("a") as file: print(args.queries, args.runs, args.first_run, os.getpid(), "BENCHMARK_LOCK_FD" in os.environ, file=file)
 if vars(args)["break"] == args.queries: sys.exit("cannot run it")
+if args.fail == args.queries:
+    json.dump({"condition": "first-run", "engine": "e", "version": "1", "threads": 8, "settings": {}, "summary": {"simd_ok": None}, "queries": [
+        {"query": f"Q{args.queries}", "status": "fail", "error": "MemoryError: too large"}]}, open(args.out, "w"))
+    sys.exit("too large")
 n = len(log.read_text().splitlines()); q = int(args.queries)
 json.dump({"condition": "first-run", "engine": "e", "version": "1", "threads": 8, "settings": {}, "summary": {"simd_ok": None}, "queries": [
     {"query": f"Q{q:02d}", "status": "pass", "rows": 1, "samples_ms": [n + 0.5], "register_ms": [0.5], "query_ms": [float(n)], "median_ms": n + 0.5,
@@ -152,7 +156,17 @@ def test_every_query_and_run_gets_a_process_of_its_own(small_data: Path):
     assert report["total_median_ms"] == q6["median_ms"] + q14["median_ms"] and len(q6["disk_read_bytes"]) == 3
 
 
-def test_a_query_that_an_engine_cannot_run_ends_the_first_runs(small_data: Path):
+def test_a_first_run_that_fails_leaves_the_others_their_times(small_data: Path):
+    done = _drive(small_data, small_data, "--fail", "14")
+    assert done.returncode == 1 and done.stderr.splitlines()[-2:] == ["MemoryError: too large", "Query Q14 failed."]
+    report = json.loads((small_data / "report.json").read_text())
+    q6, q14 = report["queries"]
+    assert q6["status"] == "pass" and len(q6["samples_ms"]) == 3
+    assert q14 == {"query": "Q14", "status": "fail", "error": "MemoryError: too large"}
+    assert report["total_median_ms"] is None and (report["summary"]["passed"], report["summary"]["failed"]) == (1, 1)
+
+
+def test_a_process_that_dies_ends_the_first_runs(small_data: Path):
     done = _drive(small_data, small_data, "--break", "14")
     assert done.returncode and "cannot run it" in done.stderr and "The first run of query 14 failed." in done.stderr
     assert not (small_data / "report.json").exists()
@@ -283,6 +297,35 @@ def test_a_suite_starts_first_runs_through_the_driver(benchmark: str, tmp_path: 
         warm, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
         assert "benchmarks/first_run.py" not in warm and ("--one-runtime" in warm) == (engine != "duckdb")
         args.condition = FIRST
+
+
+@pytest.mark.parametrize("benchmark", ["tpch", "clickbench"])
+def test_a_query_that_fails_costs_the_total_and_not_the_times_of_the_others(benchmark: str, tmp_path: Path, monkeypatch, capsys):
+    import importlib
+
+    harness = importlib.import_module(f"benchmarks.{benchmark}.harness")
+    answer = pa.table({"x": [1]})
+    monkeypatch.setattr(harness, "load_manifest", lambda data_dir: {"scale": "1"})
+    if benchmark == "tpch":
+        monkeypatch.setattr(harness.pq, "read_table", lambda path: answer)
+        monkeypatch.setattr(harness, "compare_tables", lambda *args, **kwargs: argparse.Namespace(ok=True))
+    else:
+        monkeypatch.setattr(harness, "verify_query", lambda *args, **kwargs: None)
+
+    def measure(qid: int, runs: int) -> tuple[pa.Table, list[float]]:
+        if qid == 5:
+            raise MemoryError("the limit is 1 GiB")
+        return answer, [float(qid)] * runs
+
+    records = harness.time_queries(tmp_path, measure=measure, runs=3, queries=[4, 5, 6])
+    report = harness.build_report(engine="fake", version="1", data_dir=tmp_path, threads=2, runs=3, records=records)
+    with pytest.raises(SystemExit) as ended:
+        harness.write_report(report, tmp_path / "fake.json")
+    assert ended.value.code == 1 and capsys.readouterr().err == "MemoryError: the limit is 1 GiB\nQuery Q05 failed.\n"
+    written = json.loads((tmp_path / "fake.json").read_text())
+    assert [(q["query"], q["status"], q.get("median_ms")) for q in written["queries"]] == [("Q04", "pass", 4.0), ("Q05", "fail", None), ("Q06", "pass", 6.0)]
+    assert written["queries"][1]["error"] == "MemoryError: the limit is 1 GiB"
+    assert written["total_median_ms"] is None and written["summary"] == {"passed": 2, "failed": 1, "total": 3}
 
 
 @pytest.mark.parametrize("benchmark", ["tpch", "clickbench"])

@@ -277,12 +277,12 @@ def test_a_busy_machine_ends_the_run_and_is_not_a_failed_query(tmp_path: Path, m
     def execute(_qid: int) -> pa.Table:
         raise ValueError("no such column")
 
-    records = harness.time_queries(tmp_path, execute, runs=1, queries=[0, 1], require_all=False)
+    records = harness.time_queries(tmp_path, execute, runs=1, queries=[0, 1])
     assert [(r["status"], r["error"], r["turn"]) for r in records] == [("fail", "ValueError: no such column", {"wall_s": 1.0})] * 2
     assert asked == [False, True]
     machine.busy = True
     with pytest.raises(RuntimeError, match="busy"):
-        harness.time_queries(tmp_path, execute, runs=1, queries=[0, 1], require_all=False)
+        harness.time_queries(tmp_path, execute, runs=1, queries=[0, 1])
 
 
 def test_suite_summarize_reports_query_subset_and_counts(tmp_path: Path) -> None:
@@ -514,7 +514,7 @@ def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path,
     assert 0 <= count["peak_working_bytes"] < grouping["peak_working_bytes"]
 
     # Without room in memory, a query that may write no temporary files fails. It must not write them quietly.
-    tight = {"query_ids": [32], "threads": 1, "runs": 1, "query_memory_limit": "256 KiB", "allow_failures": True}
+    tight = {"query_ids": [32], "threads": 1, "runs": 1, "query_memory_limit": "256 KiB"}
     kept, spilled = (bench_quixote.run_benchmark(data_dir, max_spill_bytes=limit, **tight)["queries"][0] for limit in ("none", "1 GiB"))
     assert kept["status"] == "fail" and "ResourceLimitError" in kept["error"]
     assert spilled["status"] == "pass" and spilled["total_spilled_bytes"] > 0

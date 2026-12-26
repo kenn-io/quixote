@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 import quixote as qe
 from benchmarks import file_reads, first_run as first_runs, prepare_vortex
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION
+from benchmarks.failures import say_failures
 from benchmarks.tpch import harness
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.cpus import Turns
@@ -702,10 +703,7 @@ def main() -> None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2) + "\n")
     s = report["summary"]
-    failed = [q for q in report["queries"] if q["status"] != "pass"]
-    if failed:
-        # A suite records only the end of this, so all names are in the last line.
-        print(*(q["error"] for q in failed), " ".join(f"Query {q['query']} failed." for q in failed), sep="\n", file=sys.stderr)
+    say_failures(report["queries"])
     unsafe = s["simd_ok"] is False
     if unsafe:
         print(f"SIMD audit: {s['simd_status']}", file=sys.stderr)

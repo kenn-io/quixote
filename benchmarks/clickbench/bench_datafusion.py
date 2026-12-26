@@ -69,7 +69,6 @@ def main() -> None:
         runs=args.runs,
         queries=harness.parse_queries(args.queries),
         normalize=harness.normalize_sql_result,
-        require_all=not args.allow_failures,
     )
     report = harness.build_report(
         engine=args.configuration,
@@ -86,7 +85,7 @@ def main() -> None:
             "tokio_worker_threads": os.environ.get("TOKIO_WORKER_THREADS"),
         },
     )
-    harness.write_report(report, args.out)
+    harness.write_report(report, args.out, allow_failures=args.allow_failures)
 
 
 if __name__ == "__main__":

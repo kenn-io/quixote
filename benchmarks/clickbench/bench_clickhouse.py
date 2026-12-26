@@ -58,7 +58,6 @@ def main() -> None:
         runs=args.runs,
         queries=harness.parse_queries(args.queries),
         normalize=harness.normalize_sql_result,
-        require_all=not args.allow_failures,
     )
     report = harness.build_report(
         engine=args.configuration,
@@ -70,7 +69,7 @@ def main() -> None:
         first_run=args.first_run,
         settings={"query_settings": local.settings, "options": CONFIGURATIONS[args.configuration].options},
     )
-    harness.write_report(report, args.out)
+    harness.write_report(report, args.out, allow_failures=args.allow_failures)
 
 
 if __name__ == "__main__":

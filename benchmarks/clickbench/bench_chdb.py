@@ -95,7 +95,6 @@ def main() -> None:
             runs=args.runs,
             queries=harness.parse_queries(args.queries),
             normalize=harness.normalize_sql_result,
-            require_all=not args.allow_failures,
         )
     finally:
         sess.close()
@@ -111,7 +110,7 @@ def main() -> None:
         settings={"chdb_core": importlib.metadata.version("chdb-core"), "query_settings": settings,
                   "options": CONFIGURATIONS[args.configuration].options},
     )
-    harness.write_report(report, args.out)
+    harness.write_report(report, args.out, allow_failures=args.allow_failures)
 
 
 if __name__ == "__main__":
