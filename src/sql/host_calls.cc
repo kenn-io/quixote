@@ -226,6 +226,7 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
     ExprAst arg = call.args[i];
     const auto* kind = ContainsAggregate(arg)  ? "an aggregate function"
                        : ContainsWindow(arg)   ? "a window function"
+                       : ContainsUnnest(arg)   ? "unnest"
                        : ContainsSubquery(arg) ? "a subquery"
                                                : nullptr;
     if (kind)
