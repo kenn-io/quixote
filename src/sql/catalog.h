@@ -41,8 +41,8 @@ struct FileFormatSqlHooks {
   // The last argument may be null. The format has to check that the files are still the same.
   std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
-  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression, bool overwrite,
-                              ExecutionOptions, const std::function<bool()>& cancelled)>
+  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
+                              std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
       write;
 };
 

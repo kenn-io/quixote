@@ -444,6 +444,136 @@ void FirstAndLastValuesAcrossRowRanges() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Ranges of five rows across partitions of any size. A partition can start and end in one range, go
+// on through several, or start and end where a range does. What the rows before a range add up to
+// counts for its first partition alone.
+void PartitionsAcrossRowRanges() {
+  using namespace quixote::detail;
+  Scoped steps(sort_step_rows, SortStepRows{.output = 5});
+  const Schema schema{{{"p", Type::Int64, true, {}}, {"o", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 1, 512 << 20});
+  Session session(runtime, 384 << 20);
+  const auto v = Col("v");
+  using Columns = std::vector<std::vector<Cell>>;
+  for (const auto& sizes : std::vector<std::vector<size_t>>{
+           {41}, {17, 24}, {5, 5, 10, 5}, {1, 1, 1, 23, 1, 1, 1, 1, 1, 1}, {4, 6, 11, 3, 2, 12}, {1, 1, 1, 1, 1, 1, 1}, {16, 1, 15, 1}}) {
+    for (const size_t peers : {1, 3, 8}) {
+      std::vector<Cell> keys, order, values;
+      Columns running(9), by_row(4), framed(3);
+      for (size_t part = 0; part < sizes.size(); ++part) {
+        const auto start = values.size(), end = start + sizes[part];
+        for (auto row = start; row < end; ++row) {
+          keys.push_back(part + 1 == sizes.size() ? Cell{} : Cell{int64_t(part)});  // NULLs come last.
+          order.push_back(int64_t((row - start) / peers));
+          values.push_back(row % 6 == 4 ? Cell{} : Cell{int64_t(7 * row) % 11 - 4});
+        }
+        for (auto row = start; row < end; ++row) {
+          struct Total {
+            int64_t count = 0;
+            Cell sum, least, last;
+          };
+          const auto add_up = [&](size_t from, size_t to) {
+            Total total;
+            for (auto other = from; other < to; ++other) {
+              if (!values[other]) continue;
+              ++total.count;
+              total.sum = total.sum.value_or(0) + *values[other];
+              total.least = std::min(total.least.value_or(*values[other]), *values[other]);
+              total.last = values[other];
+            }
+            return total;
+          };
+          const auto group = (row - start) / peers;
+          const auto first = start + group * peers, next = std::min(end, first + peers);
+          const auto all = add_up(start, next), here = add_up(start, row + 1);
+          const auto around = add_up(std::max(start + 2, row) - 2, std::min(end, row + 2));
+          size_t f = 0;
+          for (const auto value : {Cell{all.count}, all.sum, all.least, Cell{int64_t(next - start)}, Cell{int64_t(first - start + 1)},
+                                   Cell{int64_t(group + 1)}, values[start], values[next - 1], Cell{int64_t(row - start + 1)}})
+            running[f++].push_back(value);
+          f = 0;
+          for (const auto value : {Cell{here.count}, here.sum, here.least, here.last}) by_row[f++].push_back(value);
+          f = 0;
+          for (const auto value : {around.sum, row >= start + 4 ? values[row - 4] : Cell{}, row + 3 < end ? values[row + 3] : Cell{}})
+            framed[f++].push_back(value);
+        }
+      }
+      const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {keys, order, values}, 3, true)});
+      const auto run = [&](std::vector<Expr> functions, WindowFrame frame) {
+        std::vector<Expr> named;
+        for (size_t f = 0; f < functions.size(); ++f) named.push_back(functions[f].Alias("f" + std::to_string(f)));
+        const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+            .Window({"p"}, {{"o"}}, std::move(named), std::move(frame)).Collect({.profile = true});
+        CHECK(EvaluatedByRows(result.profile()));
+        CHECK(Values(result, 0) == keys && Values(result, 1) == order && Values(result, 2) == values);
+        Columns out;
+        for (size_t f = 0; f < functions.size(); ++f) out.push_back(Values(result, 3 + f));
+        return out;
+      };
+      const std::vector<Expr> functions{v.Count(), v.Sum(), v.Min(), CountRows(), Rank(), DenseRank(),
+                                        v.FirstValue(), v.LastValue(), RowNumber()};
+      CHECK(run(functions, {}) == running);
+      for (size_t f = 0; f < functions.size(); ++f) CHECK(run({functions[f]}, {}) == Columns{running[f]});
+      CHECK(run({v.Count(), v.Sum(), v.Min(), v.LastValue(true)}, {WindowFrame::Unit::Rows, {}, 0}) == by_row);
+      CHECK(run({v.Sum(), v.Lag(4), v.Lead(3)}, {WindowFrame::Unit::Rows, -2, 1}) == framed);
+      // A variance is folded in an order that starts with the partition, wherever a range starts.
+      const auto variance = [&](size_t contexts) {
+        const auto real = v.Cast(Type::Float64).Multiply(Lit(1e7 / 3)).Add(Lit(0.1));
+        return Values(session.FromSource(std::make_shared<BatchesSource>(input))
+            .Window({"p"}, {{"o"}}, {real.VarPop().Alias("f")}, {WindowFrame::Unit::Rows, -3, 1})
+            .Collect({.max_contexts = contexts}), 3);
+      };
+      CHECK(variance(4) == variance(1));
+    }
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Rows with so much text that a range of the usual length would not fit the budget. A sort that may
+// spill then gives small batches, and ranges have to be as small. If an offset is longer than each partition,
+// the ranges must not wait for so many rows, or keep them.
+void WideRowsInShortMemory(int64_t offset, bool lead) {
+  using namespace quixote::detail;
+  Scoped steps(sort_step_rows, SortStepRows{.output = 100});
+  const auto spill_dir = MakeTestDirectory("quixote-wide-windows-spill");
+  {
+    constexpr uint64_t kLimit = 8 << 20;
+    constexpr size_t kRows = 200, kWidth = 64 << 10;
+    auto source = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    const Schema schema{{{"p", Type::Int64, false, {}}, {"o", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
+    std::vector<Batch> batches;
+    for (size_t from = 0; from < kRows; from += 10) {
+      const auto numbers = [&](auto value) {
+        auto buffer = MutableBuffer::Allocate(source, 10 * 8);
+        for (size_t i = 0; i < 10; ++i) {
+          const int64_t number = value(kRows - 1 - from - i);
+          std::memcpy(buffer.data() + 8 * i, &number, 8);
+        }
+        return Column(std::move(buffer).Freeze());
+      };
+      const std::string text(kWidth, 'x');
+      const std::vector<Column> columns{numbers([](size_t row) { return row / 4; }), numbers([](size_t row) { return row; }),
+                                        MakeStrings(source, 10, 4, [&](size_t) { return StringValue(text); })};
+      batches.push_back(MakeBatch(source, schema, 10, columns));
+    }
+    const auto input = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({4, 1, 512 << 20, spill_dir});
+    Session session(runtime, kLimit);
+    auto stream = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({"p"}, {{"o"}}, {RowNumber().Alias("n"), (lead ? Col("t").Lead(offset) : Col("t").Lag(offset)).Alias("other")})
+        .Select({Col("o"), Col("n"), Col("other").IsNull().Cast(Type::Int64).Alias("none")}).Stream();
+    size_t row = 0;
+    while (const auto batch = stream.Next()) {
+      const auto table = Table::FromBatches(stream.schema(), {*batch});
+      const auto order = Values(table, 0), number = Values(table, 1), none = Values(table, 2);
+      for (size_t i = 0; i < order.size(); ++i, ++row)
+        CHECK(order[i] == int64_t(row) && number[i] == int64_t(row % 4 + 1) && none[i] == int64_t((lead ? 3 - row % 4 : row % 4) < size_t(offset)));
+    }
+    CHECK(row == kRows);
+  }
+  std::filesystem::remove_all(spill_dir);
+}
+
 // Functions that ask about all rows, or about those from the current one on, on ranges of five rows.
 // The sort before the window has added up every row, so no range has to see the others.
 void TotalsOfAllRowsAcrossRowRanges() {
@@ -666,7 +796,7 @@ void TextAcrossRanges() {
     const auto moved = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({"k"}, {{"o"}}, {RowNumber().Alias("n"), t.Lag(2, LitUtf8("none")).Alias("lag"), t.Lead().Alias("lead")})
         .Collect({.profile = true});
-    CHECK(HasSpan(moved.profile(), "Window.Partition"));
+    CHECK(EvaluatedByRows(moved.profile()));
     CHECK(texts(moved, 0) == keys && Values(moved, 1) == positions && texts(moved, 2) == values);
     CHECK(Values(moved, 3) == numbers);
     CHECK(texts(moved, 4) == lag);
@@ -824,6 +954,8 @@ int main() {
   FramesAcrossRowRanges();
   RunningTotalsAcrossRowRanges();
   FirstAndLastValuesAcrossRowRanges();
+  PartitionsAcrossRowRanges();
+  for (const int64_t offset : {1, 50}) for (const bool lead : {false, true}) WideRowsInShortMemory(offset, lead);
   TotalsOfAllRowsAcrossRowRanges();
   TotalsOfAllRowsBehindASpillingSort();
   TotalsOnlyForWindowsThatReadThem();

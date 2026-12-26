@@ -284,7 +284,9 @@ def test_a_padding_is_not_repeated(runtime):
     with qe.Session(runtime) as session:
         query = session.sql("SELECT length(repeat(rpad('x', 2, p), 1024)) AS x FROM t", tables={"t": data})
         with query.stream(memory_limit="8 MiB", max_contexts=1) as stream:
-            assert rows(pa.record_batch(batch) for batch in stream) == [(2048,)] * 12_288
+            batches = [pa.record_batch(batch) for batch in stream]
+    assert rows(batches) == [(2048,)] * 12_288
+    assert len(batches) < 100
 
 
 def test_other_batches_stay_whole(runtime, table, words):

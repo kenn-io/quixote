@@ -388,30 +388,36 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   std::vector<std::vector<BoundVal>> bound_rows;
   bound_rows.reserve(rows.size());
   std::vector<std::optional<Type>> unified(ncols);
+  const bool given = column_types && column_types->size() == ncols;
   for (const auto& r : rows) {
     std::vector<BoundVal> br;
     br.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-      if (column_types && column_types->size() == ncols) {
+      if (given) {
         const Type& target = (*column_types)[c];
         auto bv = BindExpr(st, r[c], empty_cols, nullptr, nullptr, target);
-        Expr cast = bv.is_untyped_null
-                        ? CoerceTo(st, std::move(bv), target, r[c].pos).expr
-                        : SqlCast(std::move(bv.expr), bv.type, target, r[c].pos, bv.literal_ast);
+        Expr cast = CastTo(st, std::move(bv), target, r[c].pos, false).expr;
         unified[c] = target;
         br.push_back({std::move(cast), target, false, nullptr});
         continue;
       }
-      auto bv = BindExpr(st, r[c], empty_cols);
-      if (!bv.is_untyped_null && !IsQuotedStringLiteral(bv))
-        unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
-      br.push_back(std::move(bv));
+      br.push_back(BindExpr(st, r[c], empty_cols));
     }
     bound_rows.push_back(std::move(br));
   }
-  for (size_t r = 0; !column_types && r < rows.size(); ++r)
-    for (size_t c = 0; c < ncols; ++c)
-      if (IsQuotedStringLiteral(bound_rows[r][c])) unified[c] = WithQuotedLiteral(unified[c], bound_rows[r][c], rows[r][c].pos);
+  for (size_t c = 0; !given && c < ncols; ++c) {
+    std::vector<std::pair<const BoundVal*, Position>> values;
+    for (size_t r = 0; r < rows.size(); ++r) values.emplace_back(&bound_rows[r][c], rows[r][c].pos);
+    const auto nested = [](const auto& v) { return !v.first->is_untyped_null && v.first->type.is_nested(); };
+    if (std::ranges::any_of(values, nested)) {
+      unified[c] = CommonResultType(values);
+      continue;
+    }
+    for (const auto& [v, vpos] : values)
+      if (!v->is_untyped_null && !IsQuotedStringLiteral(*v)) unified[c] = unified[c] ? CommonSqlType(*unified[c], v->type, vpos) : v->type;
+    for (const auto& [v, vpos] : values)
+      if (IsQuotedStringLiteral(*v)) unified[c] = WithQuotedLiteral(unified[c], *v, vpos);
+  }
 
   std::vector<std::string> phys_names;
   phys_names.reserve(ncols);
@@ -2040,8 +2046,10 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
 
     // Without partitions one function that needs a single thread would keep the others there too.
     // Those of each kind get a window, which costs one more sort. A function that only runs on ranges
-    // because the sort knows the totals is not worth that sort, so it goes where there is a window
-    // anyway. So does a total of all rows.
+    // because the sort knows the totals is not worth that sort, nor the memory to take its results
+    // through it. So it goes with the functions that need a single thread, if there are any. The same
+    // goes for a total of all rows. The window on one thread comes last, because it holds all rows: a
+    // sort after it would have to go to disk much sooner.
     enum Kind { Ranges, Totals, Serial };
     std::vector<Kind> kinds;
     for (const auto& function : stage) {
@@ -2055,11 +2063,10 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       const auto runs = [&](bool totals) { return detail::RunsOnRanges(plan->upstream->schema, *plan->window, totals); };
       kinds.push_back(runs(false) ? Ranges : runs(true) ? Totals : Serial);
     }
-    const auto has = [&](Kind kind) { return std::ranges::find(kinds, kind) != kinds.end(); };
-    const bool with_ranges = has(Ranges) || !has(Serial);
+    const bool all_run = std::ranges::find(kinds, Serial) == kinds.end();
     std::array<Functions, 2> parts;
     for (size_t i = 0; i < stage.size(); ++i)
-      parts[kinds[i] == Ranges || (kinds[i] == Totals && with_ranges) ? 0 : 1].push_back(stage[i]);
+      parts[kinds[i] == Ranges || (kinds[i] == Totals && all_run) ? 0 : 1].push_back(stage[i]);
     for (const auto& part : parts) {
       if (part.empty()) continue;
       std::vector<Functions> frames;
@@ -5075,7 +5082,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });
     check_cancelled();
-    auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
+    auto running = hooks.write(planned, cp->path, cp->compression, cp->compression_level, cp->overwrite, options, cancelled);
     query_runs = true;
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();

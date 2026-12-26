@@ -160,6 +160,17 @@ while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
 
+Write a list as `[1, 2]` or `ARRAY[1, 2]` and a struct as `{'name': 'a', 'size': 1}`, with
+any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the same.
+
+- The elements of a list get one common type, as the arms of a `CASE` do. Structs in a
+  list can have different fields, and a missing one is null.
+- `[]` and a `NULL` in a list or struct take the type of what they meet: another
+  value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
+  subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- Two structs that you compare need the same fields. DuckDB gives null to a field that
+  only one of them has.
+
 `INTEGER[]` is a list, `STRUCT(name VARCHAR, size INTEGER)` a struct and
 `MAP(VARCHAR, INTEGER)` a map. They can contain each other, name the type of a
 column in `CREATE TABLE`, and work in casts:
@@ -375,6 +386,9 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
   names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
+- `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
+  and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
+  `millisecond` is 12345.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
   `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,

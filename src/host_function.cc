@@ -30,8 +30,9 @@ class CallStep {
     bool wake = false;
     Dropped dropped;
     const auto result = Prepare(wake, dropped);
-    dropped = {};
+    // The others first: what goes here can wait for them.
     if (wake) query.Wake();
+    dropped = {};
     if (result) return *result;
     // Nobody else touches rows_ and position_ while calling_ is set.
     const auto position = position_, count = std::min(max_rows_, rows_->num_rows() - position);
