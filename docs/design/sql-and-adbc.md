@@ -469,6 +469,16 @@ correlated subquery is not checked for the rows they remove.
       `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
       `USING` and the check for ungrouped columns do not see it.
 
+    A subquery can also read a query more than one step further out. Looking for that
+    takes time in every nested query, and few do it, so the planner first plans
+    without. Such a read then fails, and notes in `PlannerState::reads` where the
+    subquery begins that has to pass the column on. `PlanSelectQuery` plans the
+    `SELECT` around that subquery again. `SettleReadsFurtherIn` now gives the column
+    its physical name in there, and it becomes one of the columns that the subquery
+    reads, so its domain has it. Each place is noted once, so the work grows with the
+    number of subqueries and does not double with each level. Aggregates and computed
+    group keys that a subquery reads are found in the same way.
+
     DuckDB also puts the outer column first in `QUALIFY`, in the windows it uses,
     and in the text of an alias that `HAVING` or `QUALIFY` names. The last one gives
     a condition on another value than the output of that name. `RefuseHiddenAliases`
