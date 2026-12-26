@@ -1052,6 +1052,33 @@ void ATaskWithoutMemoryLeavesTheRestAlone() {
     CHECK(call < 20);
   }
 }
+// A batch does not have the schema that the source had. Its release function waits until the source is cancelled.
+void AChangedSchemaIsToldFirst() {
+  struct Changing final : BatchSource {
+    Changing(int a) : at(a) {}
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override {
+      const bool wrong = calls++ == at;
+      const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(1, 1), [this, wrong](auto* data) { if (wrong) cancelled.wait(); delete data; });
+      std::vector<detail::Column> columns;
+      columns.emplace_back(detail::Buffer::Import(ledger, values, std::as_bytes(std::span(*values))));
+      return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), wrong ? other : kX, 1, columns);
+    }
+    void RequestCancel() noexcept override { cancelled.count_down(); }
+    const Schema other{{{"y", Type::Int64, false, {}}}, {}};
+    const int at;
+    int calls = 0;
+    std::latch cancelled{1};
+    std::shared_ptr<detail::MemoryLedger> ledger = std::make_shared<detail::MemoryLedger>();
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  for (const bool all : {false, true}) for (const int at : {0, 1, 5, 30}) {
+    const Quick quick(all);
+    Session session(runtime, 32 * MiB);
+    CHECK(Fails([&] { (void)session.FromSource(std::make_shared<Changing>(at)).Select({Col("x").Sum()}).Collect(); }).code() == ErrorCode::Type);
+  }
+}
+
 }  // namespace
 
 int main(int count, char** names) {
@@ -1073,6 +1100,7 @@ int main(int count, char** names) {
       {"empty", EmptyBatchesCountToo},
       {"large", LargeArraysDoNotPileUp},
       {"no memory", ABatchNeedsNoMemoryToWait},
+      {"changed", AChangedSchemaIsToldFirst},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
       {"calls end", ACancelEndsTheCalls},
       {"released", AStreamIsReleasedOnce},
