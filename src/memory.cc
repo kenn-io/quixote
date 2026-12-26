@@ -244,6 +244,13 @@ void ProfileLease::Export(uint64_t retained) {
   working_.reset();
 }
 
+// False in a forked child. It does not have the thread that this one would wait for.
+bool BudgetState::WaitForOthers() const noexcept {
+  if (ledger->IsForkedChild()) return false;
+  std::this_thread::yield();
+  return true;
+}
+
 uint64_t BudgetState::Used() const noexcept {
   for (;;) {
     const auto changes = grant_changes_.load(std::memory_order_acquire);
@@ -251,7 +258,7 @@ uint64_t BudgetState::Used() const noexcept {
     const auto left = remaining.load(std::memory_order_seq_cst);
     // A claim that overdraws puts its bytes back in the next moment.
     if (left <= granted && !(changes & 1) && grant_changes_.load(std::memory_order_acquire) == changes) return granted - left;
-    std::this_thread::yield();
+    if (!WaitForOthers()) return 0;
   }
 }
 
@@ -266,7 +273,8 @@ bool BudgetState::AnnouncedFits() const noexcept {
 // Whoever claims or releases changes `remaining` first and then reads `announced`, and this does it the other way round.
 // So one of the two sees the other. When this returns, what the caller claimed is announced.
 void BudgetState::Announce() noexcept {
-  while (!AnnouncedFits()) {
+  // A forked child has no other queries, and `budgets_mutex_` can be locked for ever there.
+  while (!ledger->IsForkedChild() && !AnnouncedFits()) {
     auto version = announcements_.load(std::memory_order_seq_cst);
     if ((version & 1) || !announcements_.compare_exchange_strong(version, version + 1, std::memory_order_seq_cst)) {
       std::this_thread::yield();
@@ -292,7 +300,7 @@ uint64_t BudgetState::Working(uint64_t used) const noexcept {
     const auto others = ledger->working_announced.load(std::memory_order_seq_cst) - announced.load(std::memory_order_seq_cst);
     // Only a pair that did not change in between fits together. It is not enough that `announced` is the same again.
     if (!(version & 1) && announcements_.load(std::memory_order_seq_cst) == version) return others + used;
-    std::this_thread::yield();
+    if (!WaitForOthers()) return used;
   }
 }
 

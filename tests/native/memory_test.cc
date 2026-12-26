@@ -284,6 +284,42 @@ void ClaimsAndReleasesSeeAGrantThatShrinks() {
   CHECK(wrong == 0);
 }
 
+#ifndef _WIN32
+// Threads change the numbers all the time, so one of them is often in the middle of it when the process forks. The child has
+// none of these threads. It must not wait for them when it lets go of its memory.
+void AForkedChildLetsGoOfItsMemory() {
+  constexpr uint64_t kLarge = 8 << 20;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 * kLarge + 1000);
+  const auto state = budget->state();
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> busy;
+  for (int i = 0; i < 6; ++i) busy.emplace_back([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (state->Reserve(kLarge, true)) state->ReleaseWorking(kLarge);
+    }
+  });
+  bool ended = true;
+  for (int i = 0; i < 300 && ended; ++i) {
+    state->Reserve(1000);
+    const auto child = fork();
+    if (child == 0) {
+      alarm(10);
+      state->ReleaseWorking(1000);
+      budget->Close();
+      budget.reset();
+      _exit(0);
+    }
+    state->ReleaseWorking(1000);
+    int status = 0;
+    ended = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }
+  stop = true;
+  for (auto& thread : busy) thread.join();
+  CHECK(ended);
+}
+#endif
+
 void AvailableNeverExposesWrappedOverdraw() {
   constexpr uint64_t limit = 4096, chunk = 512;
   auto ledger = std::make_shared<MemoryLedger>();
@@ -1036,6 +1072,9 @@ int main() {
   AnnouncementsKeepUpWithClaims();
   PeakOfOneQueryIsExact();
   ClaimsAndReleasesSeeAGrantThatShrinks();
+#ifndef _WIN32
+  AForkedChildLetsGoOfItsMemory();
+#endif
     AvailableNeverExposesWrappedOverdraw();
     CloseDuringAllocation();
     return 0;

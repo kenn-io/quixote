@@ -170,6 +170,7 @@ struct BudgetState {
   // How much more than it uses a query announces at once. Small queries take small steps.
   static uint64_t Step(uint64_t used) noexcept { return std::clamp<uint64_t>(used / 8, 64 << 10, 16 << 20); }
   static constexpr uint64_t kSpareSteps = 2;
+  bool WaitForOthers() const noexcept;
   bool AnnouncedFits() const noexcept;
   void Announce() noexcept;
   uint64_t Working(uint64_t used) const noexcept;
