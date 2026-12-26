@@ -294,9 +294,13 @@ The program prints `now=140` and `change=20`.
   Otherwise each statement has its own object, also in a script and on other threads.
 - **Calls inside calls.** While you plan such a view, Quixote asks the same object for its
   tables. So do not hold a lock that your lookup takes.
-- **How long it lives.** Until the statement is planned, or fails. No row has been read then.
+- **How long it lives.** Until the statement is planned, or fails, and before it runs.
   So the queries that you return must keep what they need, for example a pin of the snapshot.
   A plan can run several times or never.
+- **SQL that you run.** Return the query of a view without running it, if you can. If you call
+  `Collect()` in a lookup, rows are read while your object still lives, and the statement reads
+  the same tables again. So they need a source that can be opened several times, as in
+  `FromSource(schema, open)`.
 - **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
   **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression,
   and they stand before the alias.

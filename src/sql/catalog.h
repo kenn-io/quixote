@@ -183,9 +183,10 @@ using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
 using HostAggregates = std::map<std::string, std::shared_ptr<const HostAggregate>>;
 
-// What the host has answered to one statement: a table of one of its catalogs, by "", the case-folded schema and
-// table, and by its version if there is one, or a call of a table function, by "", "", its case-folded name and its
-// arguments. References to one table must read one query, and so must calls with the same values.
+// What the host has answered to one statement: a table of one of its catalogs, by case-folded catalog, schema and table,
+// or a call of a table function, by "", "", its case-folded name and its arguments. In CatalogRead below, the catalog is
+// "", and a version of a table counts as an argument. References to one table must read one query, and so must calls
+// with the same values.
 using HostName = std::array<std::string, 3>;
 struct HostAnswer {
   TableFunctionArguments arguments;

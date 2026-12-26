@@ -263,7 +263,8 @@ struct StatementState {
   const detail::CatalogSnapshot catalog;
   // The wall clock in UTC, for current_date, now() and so on. That of the statement around this one, if any.
   const int64_t time_us;
-  detail::HostTables function_tables;  // calls of table functions
+  // Calls of table functions, and tables of catalogs that do not promise one moment for a statement.
+  detail::HostTables host_tables;
   // Shared with a statement around this one. See ActiveStatement::Reads.
   detail::StatementReads& reads;
   // What registering files has left for the first statement that reads any.

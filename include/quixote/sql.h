@@ -39,7 +39,7 @@ struct TableVersion {
   // Time: AT (TIMESTAMP => TIMESTAMP '2026-01-01 12:00:00'), a TIMESTAMP, with a time zone if it was written with one.
   enum class Kind : uint8_t { Number, Name, Time };
   Kind kind;
-  Value value;
+  Value value;  // Two versions of a table are the same one if these have the same type and value.
 };
 
 // EXPERIMENTAL: this can still change. What a catalog gives to one statement, so that all tables of the statement
@@ -47,8 +47,10 @@ struct TableVersion {
 // come inside another: if an answer needs SQL, such as that of a view, the tables in it are looked up here before
 // the first call has returned. So do not hold a lock of your own for that time, and take the token from the
 // context of each call.
-// Quixote releases the object when the statement is planned, or cannot be, and before it reads any row. So a query
+// Quixote releases the object when the statement is planned, or cannot be, and before the statement runs. So a query
 // must keep what it needs itself, such as a pin of the snapshot. It can be dropped without a run, or run several times.
+// Rows are read earlier only if you run SQL to find an answer, and do not just plan it. The statement shares its tables
+// with that SQL. So give it tables that can be read again, such as those of Session::FromSource(schema, open).
 class QUIXOTE_EXPORT CatalogTransaction {
  public:
   virtual ~CatalogTransaction() = default;

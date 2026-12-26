@@ -673,11 +673,13 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, detail::HostTa
   const auto query = st.statement.active.AskHost([&](const BindContext& context) {
     const ActiveLookup lookup{&st.session, &name, &arguments, host, active_lookup};
     const Scope scope(lookup);
-    return ask(context);
+    auto answer = ask(context);
+    // These count as errors of the host. So the planner does not try something else and asks again.
+    if (!answer) Fail(pos, "unknown table or view: " + shown);
+    if (!detail::QueryAccess::BelongsTo(st.session, *answer))
+      Fail(pos, (function ? "the query from table function '" : "table '") + shown + "' does not belong to this session");
+    return answer;
   });
-  if (!query) Fail(pos, "unknown table or view: " + shown);
-  if (!detail::QueryAccess::BelongsTo(st.session, *query))
-    Fail(pos, (function ? "the query from table function '" : "table '") + shown + "' does not belong to this session");
   auto& of_name = answers[name];
   of_name.push_back({arguments, {name[0], name[1], shown, detail::QueryCatalogEntry{*query}}});
   return of_name.back().table;
@@ -711,7 +713,11 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
     key = {version->value};  // Its type tells a number, a name and a time apart.
     shown += " at " + version->value.ToString();
   }
-  return AnswerOfHost(st, read.tables, {"", detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, catalog.get(), false,
+  // Without a transaction, a statement that the host plans to find an answer asks for its tables itself. It can run, and
+  // a table that can be read only once would then be used up for the statement around it.
+  auto& answers = transaction ? read.tables : st.statement.host_tables;
+  const auto in = transaction ? std::string() : detail::FoldAscii(ref.catalog);
+  return AnswerOfHost(st, answers, {in, detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, catalog.get(), false,
                       shown, ref.pos, [&](const BindContext& context) {
     const TableName name{ref.schema, ref.name};
     if (version) return transaction->ResolveTableAt(context, name, *version);
@@ -728,7 +734,7 @@ Relation CallTableFunction(PlannerState& st, const std::string& name, const Tabl
     if (st.ends_at_unknown) throw UnboundTableParam{};
     Fail(ref.pos, "table function '" + name + "' needs a value for each parameter of the statement in its arguments");
   }
-  const auto& table = AnswerOfHost(st, st.statement.function_tables, {"", "", detail::FoldAscii(name)}, *arguments, &function, true,
+  const auto& table = AnswerOfHost(st, st.statement.host_tables, {"", "", detail::FoldAscii(name)}, *arguments, &function, true,
                                  name, ref.pos, [&](const BindContext& context) {
     return std::optional(detail::TableFunctionAccess::Bind(context, function, *arguments));
   });
