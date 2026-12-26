@@ -76,8 +76,11 @@ cmake --preset dev
 cmake --build --preset dev
 ctest --preset dev --output-on-failure
 uv pip install --no-build-isolation --no-deps -e .
-QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile
 ```
+
+`-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
+of them. Leave both out to stop in a debugger.
 
 The `check` stops you before a build that the disk has no room for. See
 [workspace upkeep](#workspace-upkeep) for the limits and how to make room.
