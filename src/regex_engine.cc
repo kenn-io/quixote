@@ -83,16 +83,20 @@ void Fold(Ranges& set) {
   }
 }
 
-enum class Code { Consume, Split, Save, Begin, End, Accept };
+enum class Code { Consume, Split, Save, Begin, End, Word, Accept };
 struct Inst { Code code; int out, arg; bool disjoint = false; };
 struct Piece { int group; std::string literal; };
-enum class Kind { Symbol, Begin, End, Seq, Alt, Group, Repeat };
+enum class Kind { Symbol, Begin, End, Word, Seq, Alt, Group, Repeat };
 struct Node {
   Kind kind;
   int arg = 0, min = 0, max = 0;
   bool lazy = false, nullable = false;
   std::vector<int> children;
 };
+// The characters of \w. All others end a word, also letters that are not ASCII.
+bool IsWordCharacter(int c) {
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 'a' && c <= 'z');
+}
 struct Flags { bool fold = false, dotall = false, multiline = false; };
 struct SymbolSet {
   std::array<uint64_t, 2> ascii{0, 0};
@@ -238,7 +242,7 @@ struct RegexProgram {
   std::optional<CharacterClasses> classes;
   // All matches begin with this. Only set if the pattern has no anchor for a beginning.
   std::string search_prefix;
-  bool has_begin = false, has_line_begin = false;
+  bool has_begin = false, has_line_begin = false, has_word = false;
   int start = 0;
   int prefix_pc = 0;
   size_t num_slots = 2;
@@ -278,7 +282,7 @@ class Compiler {
       program_.anchored_prefix = LiteralRun(p);
       if (!program_.anchored_prefix.empty()) program_.prefix_pc = p;
     }
-    while (program_.code[pc].code == Code::Save || program_.code[pc].code == Code::Begin)
+    while (program_.code[pc].code == Code::Save || program_.code[pc].code == Code::Begin || program_.code[pc].code == Code::Word)
       pc = program_.code[pc].out;
     auto inst = program_.code[pc];
     if (inst.code == Code::Consume) {
@@ -291,6 +295,7 @@ class Compiler {
     }
     if (!program_.first_byte) program_.first_bytes = FirstBytes();
     for (const auto& inst : program_.code) {
+      program_.has_word |= inst.code == Code::Word;
       if (inst.code != Code::Begin) continue;
       program_.has_begin = true;
       program_.has_line_begin |= inst.arg != 0;
@@ -339,6 +344,8 @@ class Compiler {
   std::optional<CharacterClasses> Classes() const {
     const auto& symbols = program_.symbols;
     std::vector<int> starts{0, '\n', '\n' + 1, 128};
+    if (program_.has_word)
+      starts.insert(starts.end(), {'0', '9' + 1, 'A', 'Z' + 1, '_', '_' + 1, 'a', 'z' + 1});
     for (const auto& symbol : symbols) {
       for (auto [lo, hi] : symbol.ranges) {
         starts.push_back(lo);
@@ -352,9 +359,10 @@ class Compiler {
     std::map<std::vector<bool>, int> classes;
     for (size_t i = 0; i < starts.size(); ++i) {
       const int c = starts[i];
-      std::vector<bool> matches(symbols.size() + 1);
+      std::vector<bool> matches(symbols.size() + 2);
       for (size_t s = 0; s < symbols.size(); ++s) matches[s] = symbols[s].matches(c);
-      matches.back() = c == '\n';
+      matches[symbols.size()] = c == '\n';
+      matches.back() = program_.has_word && IsWordCharacter(c);
       const auto [found, added] = classes.emplace(std::move(matches), static_cast<int>(classes.size()));
       if (added) result.example.push_back(c);
       if (classes.size() > 250) return {};
@@ -596,6 +604,10 @@ class Compiler {
     }
     if (Eat('^')) return Add({Kind::Begin, flags.multiline, 0, 0, false, true});
     if (Eat('$')) return Add({Kind::End, flags.multiline, 0, 0, false, true});
+    if (s_.starts_with("\\b")) {
+      s_.remove_prefix(2);
+      return Add({Kind::Word, 0, 0, 0, false, true});
+    }
     if (Eat('.')) return Symbol(flags.dotall ? Ranges{{0,end_rune-1}} : Ranges{{0,9},{11,end_rune-1}});
     if (Eat('[')) return CharacterClass(flags.fold);
     if (std::string_view("*+?{").find(s_.front()) != missing) Invalid("nothing to repeat");
@@ -621,6 +633,7 @@ class Compiler {
       case Kind::Symbol: return Emit(Code::Consume, next, n.arg);
       case Kind::Begin: return Emit(Code::Begin, next, n.arg);
       case Kind::End: return Emit(Code::End, next, n.arg);
+      case Kind::Word: return Emit(Code::Word, next);
       case Kind::Seq:
         for (auto it = n.children.rbegin(); it != n.children.rend(); ++it) next = Compile(*it, next);
         return next;
@@ -674,9 +687,15 @@ class Compiler {
   int groups_ = 0, visits_ = 0;
 };
 
+// Not inline, because the loops around it are the same for patterns without it then.
+[[gnu::noinline]] bool AtWordBoundary(std::string_view text, size_t pos) {
+  const auto word = [&](size_t at) { return IsWordCharacter(static_cast<unsigned char>(text[at])); };
+  return (pos > 0 && word(pos - 1)) != (pos < text.size() && word(pos));
+}
 bool AtAnchor(Inst inst, std::string_view text, size_t pos) {
   if (inst.code == Code::Begin) return pos == 0 || (inst.arg && text[pos-1] == '\n');
   if (inst.code == Code::End) return pos == text.size() || (inst.arg && text[pos] == '\n');
+  if (inst.code == Code::Word) return AtWordBoundary(text, pos);
   return true;
 }
 std::string_view Capture(std::string_view text, const std::array<size_t,20>& slots, int group) {
@@ -740,6 +759,7 @@ Preferred MatchPreferred(const RegexProgram& program, std::string_view text,
         break;
       case Code::Begin:
       case Code::End:
+      case Code::Word:
         if (!AtAnchor(inst, text, pos)) return failure;
         break;
       case Code::Consume:
@@ -1034,10 +1054,11 @@ RegexStates::RegexStates(const RegexProgram& program, std::pmr::memory_resource*
       sets_(r), waiting_(r), next_(r), stack_(r), seen_(program.code.size(), 0, r) {
   ++generation_;
   next_.assign(1, 3);
-  Close(program.start, true, true, false, false, false, next_);
+  Close(program.start, true, true, {}, next_);
   initial_ = matched_ ? kMatch : Intern(next_);
   // Without an anchor for a beginning, the first state is that of all places without a partial match.
-  can_skip_ = initial_ == kFirst && !program.has_begin && (program.first_byte || program.first_bytes);
+  // With an anchor for a word it also depends on the character before.
+  can_skip_ = initial_ == kFirst && !program.has_begin && !program.has_word && (program.first_byte || program.first_bytes);
 }
 
 size_t RegexStates::Skip(std::string_view text, size_t pos) const {
@@ -1051,8 +1072,8 @@ size_t RegexStates::Skip(std::string_view text, size_t pos) const {
 }
 
 // Adds what can wait for the next character from `pc` on. The caller says which anchors hold here. If it does
-// not know the next character yet, an anchor for an end waits as well. Sets matched_ at the end of the pattern.
-void RegexStates::Close(int pc, bool begin, bool line_begin, bool end, bool line_end, bool ahead, Set& set) {
+// not know the next character yet, the anchors that look at it wait as well. Sets matched_ at the end of the pattern.
+void RegexStates::Close(int pc, bool begin, bool line_begin, std::optional<Ahead> ahead, Set& set) {
   stack_.assign(1, pc);
   while (!stack_.empty()) {
     ++work_;
@@ -1066,7 +1087,11 @@ void RegexStates::Close(int pc, bool begin, bool line_begin, bool end, bool line
       case Code::Begin: if (!(inst.arg ? line_begin : begin)) continue; break;
       case Code::End:
         if (!ahead) set.push_back(pc);
-        if (!ahead || !(inst.arg ? line_end : end)) continue;
+        if (!ahead || !(inst.arg ? ahead->line_end : ahead->end)) continue;
+        break;
+      case Code::Word:
+        if (!ahead) set.push_back(pc);
+        if (!ahead || !ahead->word_boundary) continue;
         break;
       case Code::Split: stack_.push_back(inst.arg); break;
       case Code::Save: break;
@@ -1075,12 +1100,12 @@ void RegexStates::Close(int pc, bool begin, bool line_begin, bool end, bool line
   }
 }
 
-// The state of a set. Its first element says whether the text or a line begins here. Only an anchor that
-// waits needs that, so that other sets are equal without it.
+// The state of a set. Its first element says whether the text or a line begins here, and whether the last character
+// was one of a word. Only an anchor that waits needs that, so that other sets are equal without it.
 uint32_t RegexStates::Intern(Set& set) {
   // With nothing left, a match can only begin on a later line.
   if (set.size() == 1 && !program_.has_line_begin) return kDead;
-  if (std::ranges::none_of(std::span(set).subspan(1), [&](int pc) { return program_.code[pc].code == Code::End; })) set[0] = 0;
+  if (std::ranges::all_of(std::span(set).subspan(1), [&](int pc) { return program_.code[pc].code == Code::Consume; })) set[0] = 0;
   std::sort(set.begin() + 1, set.end());
   if (const auto found = states_.find(set); found != states_.end()) return found->second;
   if (steps_.size() - used_ < width_) return kUnknown;
@@ -1117,6 +1142,9 @@ uint32_t RegexStates::AddStep(uint32_t state, uint32_t symbol_class) {
   const auto& classes = *program_.classes;
   const auto& set = *sets_[(state - kFirst) / width_];
   const bool end = symbol_class == uint32_t(classes.count), newline = symbol_class == uint32_t(classes.newline);
+  const int c = classes.example[std::min<size_t>(symbol_class, classes.example.size() - 1)];
+  const bool word = program_.has_word && !end && IsWordCharacter(c);
+  const Ahead ahead{end, end || newline, word != ((set[0] & 4) != 0)};
   // First the anchors that waited to see this character.
   ++generation_;
   matched_ = false;
@@ -1126,20 +1154,19 @@ uint32_t RegexStates::AddStep(uint32_t state, uint32_t symbol_class) {
     const auto inst = program_.code[set[i]];
     if (inst.code == Code::Consume) {
       if (std::exchange(seen_[set[i]], generation_) != generation_) waiting_.push_back(set[i]);
-    } else if (end || (inst.arg && newline)) {
-      Close(inst.out, set[0] & 1, set[0] & 2, end, end || newline, true, waiting_);
+    } else if (inst.code == Code::Word ? ahead.word_boundary : end || (inst.arg && newline)) {
+      Close(inst.out, set[0] & 1, set[0] & 2, ahead, waiting_);
     }
   }
   uint32_t to = kDead;
   if (!matched_ && !end) {
     ++generation_;
-    next_.assign(1, newline ? 2 : 0);
-    const int c = classes.example[symbol_class];
+    next_.assign(1, (newline ? 2 : 0) | (word ? 4 : 0));
     for (const int pc : waiting_) {
       const auto inst = program_.code[pc];
-      if (program_.symbols[inst.arg].matches(c)) Close(inst.out, false, newline, false, false, false, next_);
+      if (program_.symbols[inst.arg].matches(c)) Close(inst.out, false, newline, {}, next_);
     }
-    Close(program_.start, false, newline, false, false, false, next_);
+    Close(program_.start, false, newline, {}, next_);
     if (!matched_) to = Intern(next_);
   }
   return matched_ ? kMatch : to;
