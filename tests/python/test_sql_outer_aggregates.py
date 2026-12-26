@@ -48,6 +48,12 @@ CONDITIONS = [
     "EXISTS (SELECT 1 FROM u WHERE v > 6 GROUP BY g HAVING sum(v) > sum(id))",
     "(SELECT sum(v) FROM u) > sum(t.v)",
     "sum(t.v) FILTER (WHERE t.h = 'a') = (SELECT min(u.v) FROM u WHERE u.v >= sum(t.v) FILTER (WHERE t.h = 'a'))",
+    # In the FILTER of an aggregate of the subquery.
+    "(SELECT count(*) FILTER (WHERE u.v < sum(t.v)) FROM u) > 3",
+    "(SELECT max(u.g) FILTER (WHERE u.v < max(t.v)) FROM u WHERE u.g >= count(t.v)) > 1",
+    # A derived table has a column with a name that the outer query has too.
+    "EXISTS (SELECT 1 FROM (SELECT sum(t.v) AS v, u.g FROM u) q WHERE v > 9 AND q.g = count(t.id))",
+    "(SELECT max(v) FROM (SELECT sum(t.v) + u.g AS v FROM u UNION ALL SELECT 7) q) > 8",
 ]
 
 
@@ -80,7 +86,16 @@ def test_computed_keys(connections, key, condition):
     "SELECT (SELECT sum(t.v)) AS s FROM t",
     "SELECT (SELECT sum(t.v) FROM u WHERE u.v = 12) AS s, max(t.v) AS m FROM t",
     "SELECT EXISTS (SELECT 1 FROM u WHERE u.v = count(t.v)) AS e FROM none AS t",
-    "SELECT t.h FROM t GROUP BY t.h ORDER BY (SELECT count(*) FROM u WHERE u.v > sum(t.v)), t.h",
+    # A group key is still there after grouping, and the aggregate of it belongs to the outer query all the same. So the
+    # subquery does not have the one row of an aggregate.
+    "SELECT t.g FROM t GROUP BY t.g HAVING EXISTS (SELECT max(t.g) FROM u WHERE u.g = t.g AND u.v > 9)",
+    "SELECT t.g FROM t GROUP BY t.g HAVING NOT EXISTS (SELECT count(t.g) FROM u WHERE u.g = t.g AND u.v > 9)",
+    "SELECT t.g, EXISTS (SELECT 1 FROM u WHERE u.g = t.g AND u.v > 9 ORDER BY max(t.g)) AS e FROM t GROUP BY t.g",
+    "SELECT t.g, EXISTS (SELECT max(t.g) + max(u.v) FROM u WHERE u.g = t.g AND u.v > 9) AS e FROM t GROUP BY t.g",
+    # An alias of the subquery with the name of an outer column.
+    "SELECT t.id + 1 AS k FROM t GROUP BY t.id + 1 HAVING EXISTS (SELECT u.v AS id FROM u WHERE u.v < sum(t.v) + 5 GROUP BY u.v HAVING id + 1 = 4)",
+    "SELECT t.g FROM t GROUP BY t.g HAVING (SELECT u.g AS id FROM u WHERE u.v < sum(t.v) + 5 GROUP BY u.g ORDER BY sum(id) DESC NULLS LAST, u.g LIMIT 1) > 1",
+    "SELECT t.g, (SELECT max(m) FROM (SELECT u.v AS id, max(id) AS m FROM u WHERE u.v < sum(t.v) + 5 GROUP BY u.v) q) AS m FROM t GROUP BY t.g",
     "SELECT t.g % 2 AS k, (SELECT max(u.v) FROM u WHERE u.g = t.g % 2) AS m FROM t GROUP BY 1",
     "SELECT t.h, rank() OVER (ORDER BY sum(t.v)) AS r FROM t GROUP BY t.h QUALIFY r <= (SELECT count(*) FROM u WHERE u.v < sum(t.v))",
     # A grouped subquery is the outer query of the one inside it.
@@ -94,6 +109,12 @@ def test_places(connections, query):
     compare(connections, query)
 
 
+def test_order(connections):
+    session, duck = connections
+    query = "SELECT t.h FROM t GROUP BY t.h ORDER BY (SELECT count(*) FROM u WHERE u.v > sum(t.v)) DESC, t.h"
+    assert pa.table(session.sql(query).collect())["h"].to_pylist() == [h for h, in duck.execute(query).fetchall()]
+
+
 def test_names_of_columns(connections):
     query = "SELECT (SELECT max(\"sum(t.v)\") FROM (SELECT sum(t.v) FROM u) q) AS m FROM t"
     compare(connections, query)
@@ -101,6 +122,8 @@ def test_names_of_columns(connections):
 
 @pytest.mark.parametrize("query, kind, message", [
     ("SELECT t.h FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.v > sum(t.v))", NotImplementedError, "belongs to the outer query"),
+    ("SELECT t.id FROM t WHERE EXISTS (SELECT max(t.v) FROM u WHERE u.g = t.g)", NotImplementedError, "belongs to the outer query"),
+    ("SELECT t.h FROM t GROUP BY t.h HAVING (SELECT count(*) FILTER (WHERE max(u.v) > 3) FROM u) > 1", ValueError, "not allowed in FILTER"),
     ("SELECT t.h FROM t, LATERAL (SELECT sum(t.v) AS s FROM u) l", NotImplementedError, "belongs to the outer query"),
     ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM u w WHERE w.v = u.v AND w.v > sum(t.v)))",
      NotImplementedError, "belongs to the outer query|more than one query"),

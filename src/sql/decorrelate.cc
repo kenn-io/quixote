@@ -551,6 +551,7 @@ void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vect
     if (outer && !other) FailOuterAggregate(st, ast, *outer);
   }
   for (const auto& a : ast.args) RefuseOuterAggregates(st, a, own);
+  if (ast.filter) RefuseOuterAggregates(st, *ast.filter, own);
 }
 
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
@@ -2078,23 +2079,25 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   // Suspend GroupEnv while binding aggregate arguments (disallow nested aggregates).
   GroupEnv nested_guard;
   nested_guard.active = false;
+  const auto refuse_aggregates = [&](const ExprAst& in, const char* error) {
+    if (!ContainsAggregate(in)) return;
+    const auto refuse_outer = [&](auto& self, const ExprAst& e) -> void {
+      if (IsAggregateCall(e)) return RefuseOuterAggregate(st, e, cols);
+      for (const auto& arg : e.args) self(self, arg);
+    };
+    if (!st.outer_scopes.empty()) refuse_outer(refuse_outer, in);
+    Fail(in.pos, error);
+  };
   auto bind_arg = [&](const ExprAst& a, std::optional<Type> expected = std::nullopt) -> BoundVal {
     if (ContainsWindow(a)) Fail(a.pos, "aggregate function calls cannot contain window function calls");
-    if (ContainsAggregate(a)) {
-      const auto refuse_outer = [&](auto& self, const ExprAst& e) -> void {
-        if (IsAggregateCall(e)) return RefuseOuterAggregate(st, e, cols);
-        for (const auto& arg : e.args) self(self, arg);
-      };
-      if (!st.outer_scopes.empty()) refuse_outer(refuse_outer, a);
-      Fail(a.pos, "nested aggregate functions are not allowed");
-    }
+    refuse_aggregates(a, "nested aggregate functions are not allowed");
     return BindExpr(st, a, cols, &nested_guard, nullptr, expected);
   };
 
   std::optional<Expr> filter_cond;
   if (ast.filter) {
     if (ContainsWindow(*ast.filter)) Fail(ast.filter->pos, "window function is not allowed in FILTER");
-    if (ContainsAggregate(*ast.filter)) Fail(ast.filter->pos, "aggregate function not allowed in FILTER");
+    refuse_aggregates(*ast.filter, "aggregate function not allowed in FILTER");
     auto fb = BindExpr(st, *ast.filter, cols, &nested_guard, nullptr, Type::Boolean);
     fb = CoerceTo(st, std::move(fb), Type::Boolean, ast.filter->pos);
     filter_cond = std::move(fb.expr);
@@ -4706,7 +4709,8 @@ class JoinableSubquery {
     if (!from) from = from_->columns;
     const OuterReads reads = find_reads();
     if (reads.columns.empty()) return;
-    if (reads.sel.where) RefuseOuterAggregates(st, *reads.sel.where, *from);
+    // Also those that EXISTS does not evaluate: with an aggregate of its own the subquery always has a row.
+    ForEachClause(reads.sel, reads.order_by, [&](const ExprAst& e) { RefuseOuterAggregates(st, e, *from); });
     if (JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
       columns_ = *from;
       return;

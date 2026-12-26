@@ -757,13 +757,59 @@ QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& qu
 
 namespace {
 
+// Adds the names of the columns in a FROM with a derived table that cannot be planned yet, because of what it reads of an
+// outer query. They can be more than there are, but none is missing. False if they are not easy to tell.
+bool AddNames(PlannerState& st, const QueryAst& query, std::vector<ColumnRef>& out);
+bool AddNames(PlannerState& st, const TableRefAst& ref, std::vector<ColumnRef>& out) {
+  detail::CheckStack(ref.nesting);
+  if (ref.kind == TableRefKind::Join) return AddNames(st, *ref.left, out) && AddNames(st, *ref.right, out);
+  if (ref.lateral || ref.parenthesized) return false;
+  std::vector<ColumnRef> columns;
+  if (ref.kind != TableRefKind::Subquery || ref.planned) {
+    columns = PlanFromClause(st, &ref).columns;
+  } else {
+    if (!AddNames(st, *ref.subquery, columns) || ref.column_aliases.size() > columns.size()) return false;
+    std::set<std::string> names;
+    for (size_t i = 0; i < columns.size(); ++i) {
+      auto& c = columns[i];
+      c.qualifier = ref.alias;
+      c.folded_qualifier = detail::FoldAscii(c.qualifier);
+      if (i < ref.column_aliases.size()) c.name = ref.column_aliases[i];
+      c.folded_name = detail::FoldAscii(c.name);
+      if (!names.insert(c.folded_name).second) return false;  // one of them gets another name
+    }
+  }
+  std::ranges::move(columns, std::back_inserter(out));
+  return true;
+}
+bool AddNames(PlannerState& st, const QueryAst& query, std::vector<ColumnRef>& out) {
+  detail::CheckStack(query.nesting);
+  if (const auto* op = std::get_if<SetOpAst>(&query.body)) return !op->by_name && AddNames(st, *op->left, out);
+  const auto* sel = std::get_if<SelectAst>(&query.body);
+  if (!sel || !query.ctes.empty() || ContainsUnnest(*sel, query.order_by)) return false;
+  for (const auto& it : sel->items) {
+    if (it.expr.kind == ExprKind::Star) {
+      if (!it.exclude.empty() || !it.expr.qualifier.empty() || !sel->from || !AddNames(st, *sel->from, out)) return false;
+      continue;
+    }
+    ColumnRef c;
+    c.name = it.alias.empty() ? ExprDefaultName(it.expr, {}) : it.alias;
+    c.type = Type::Struct({{"field", Type::Int64}});  // it could be one, and then its name can stand before that of a field
+    out.push_back(std::move(c));
+  }
+  return true;
+}
+
 // The walk behind ReplaceOuterParts over the clauses of one SELECT.
 class OuterParts {
  public:
   // `own` gives the columns of the tables of the SELECT, or null if they are not known. That takes some planning, so it
   // is asked only for a name that the outer query has.
-  OuterParts(const std::vector<ColumnRef>& outer, std::function<const std::vector<ColumnRef>*()> own, const ReplaceOuter& replace)
-      : outer_(outer), own_(std::move(own)), replace_(replace) {}
+  OuterParts(const std::vector<ColumnRef>& outer, const SelectAst& sel, std::function<const std::vector<ColumnRef>*()> own, const ReplaceOuter& replace)
+      : outer_(outer), own_(std::move(own)), replace_(replace) {
+    for (const auto& it : sel.items)
+      if (!it.alias.empty()) aliases_.insert(detail::FoldAscii(it.alias));
+  }
 
   bool Visit(ExprAst& ast) {
     detail::CheckStack(ast.nesting);
@@ -805,13 +851,18 @@ class OuterParts {
     if (!some || !all) return false;
     const auto* own = own_();
     if (!own) return false;
-    ForEachColumn(ast, [&](const ExprAst& c) { all = all && !ScopeHas(*own, c); });
+    // An alias of the SELECT list goes first in some clauses. So a name that could mean one is left to the planning of
+    // the subquery, which knows, and fails if it is the outer column after all.
+    ForEachColumn(ast, [&](const ExprAst& c) {
+      all = all && !ScopeHas(*own, c) && !(c.qualifier.empty() && aliases_.contains(detail::FoldAscii(c.text)));
+    });
     return all;
   }
 
   const std::vector<ColumnRef>& outer_;
   const std::function<const std::vector<ColumnRef>*()> own_;
   const ReplaceOuter& replace_;
+  std::set<std::string> aliases_;
 };
 
 // The same for the derived tables of a FROM. Null if nothing changes.
@@ -855,16 +906,25 @@ std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_
   if (sel->from)
     if (auto from = ReplaceInTables(st, *sel->from, outer, replace)) sel->from = std::move(from), changed = true;
 
+  std::vector<ColumnRef> names;
+  std::optional<const std::vector<ColumnRef>*> columns;
   const auto own = [&]() -> const std::vector<ColumnRef>* {
+    if (columns) return *columns;
     auto& from = st.FactsOf(sub).from;
     if (!from) {
-      auto planned = scope.PlanFromAlone(sub);
-      if (!planned) return nullptr;
-      from = std::move(planned->columns);
+      const bool outer_read = st.outer_read;
+      try {
+        from = scope.PlanFrom(*sub).columns;
+      } catch (const EngineError&) {  // comes again if it has to
+        st.outer_read = outer_read;
+        st.grouped_read = nullptr;
+      }
+      st.statement.active.CheckHost();
     }
-    return &*from;
+    columns = from ? &*from : AddNames(st, *std::get<SelectAst>(sub->body).from, names) ? &names : nullptr;
+    return *columns;
   };
-  OuterParts parts(outer, own, replace);
+  OuterParts parts(outer, *sel, own, replace);
   for (auto& it : sel->items) {
     // The item keeps the name that it has from its text.
     const auto name = it.alias.empty() && it.expr.kind != ExprKind::Star ? ExprDefaultName(it.expr, outer) : "";

@@ -794,6 +794,17 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
 using ReplaceOuter = std::function<std::optional<ExprAst>(const ExprAst&)>;
 std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
                                             const ReplaceOuter& replace);
+// Calls `f` for each expression in the clauses of a SELECT that a subquery can stand in, apart from its FROM.
+template <class Select, class Orders, class F>
+void ForEachClause(Select& sel, Orders& order_by, const F& f) {
+  for (auto& it : sel.items) f(it.expr);
+  if (sel.where) f(*sel.where);
+  for (auto& e : sel.group_by) f(e);
+  if (sel.having) f(*sel.having);
+  if (sel.qualify) f(*sel.qualify);
+  for (auto& e : sel.distinct_on) f(e);
+  for (auto& o : order_by) f(o.expr);
+}
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
