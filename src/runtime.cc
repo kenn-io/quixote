@@ -474,10 +474,14 @@ struct RuntimeState : MemoryObserver {
   }
 
   void AddRunning(QueryState& query) noexcept {
-    if (!query.cpu_running_++) cpu_queries.fetch_add(1, std::memory_order_relaxed);
+    if (query.cpu_running_++) return;
+    query.works_.store(true, std::memory_order_relaxed);
+    cpu_queries.fetch_add(1, std::memory_order_relaxed);
   }
   void DropRunning(QueryState& query) noexcept {
-    if (!--query.cpu_running_) cpu_queries.fetch_sub(1, std::memory_order_relaxed);
+    if (--query.cpu_running_) return;
+    query.works_.store(false, std::memory_order_relaxed);
+    cpu_queries.fetch_sub(1, std::memory_order_relaxed);
   }
 
   void LaunchLocked(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
@@ -1079,7 +1083,7 @@ void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
 bool QueryState::OthersWork() const noexcept {
   const auto owner = runtime_->runnable.load(std::memory_order_acquire);
   return (owner && owner != reinterpret_cast<uintptr_t>(this)) ||
-      runtime_->cpu_queries.load(std::memory_order_relaxed) > 1;
+      runtime_->cpu_queries.load(std::memory_order_relaxed) > (works_.load(std::memory_order_relaxed) ? 1 : 0);
 }
 
 bool QueryState::ShouldYield() const {

@@ -2230,8 +2230,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         received_bytes_ += bytes;
         received_.splice(received_.end(), next);
         // Never further ahead than the query has got, which may want only the first rows.
-        more = quick && ReadsAhead() && !eof_ && !query.IsTerminal() && !output_->stopped &&
-               received_rows_ < std::min(limits.source_rows.load(), used_rows_) && received_bytes_ < budget_->state()->limit / 16;
+        more = quick && ReadsAhead() && (query.OthersWork() || !limits.beside_others) && !eof_ && !query.IsTerminal() &&
+               !output_->stopped && received_rows_ < std::min(limits.source_rows.load(), used_rows_) &&
+               received_bytes_ < budget_->state()->limit / 16;
       }
       reading_ = more;
       if (std::exchange(came_in_vain_, false)) wake = true;

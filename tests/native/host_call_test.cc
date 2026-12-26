@@ -333,12 +333,15 @@ Query From(const Session& session, std::shared_ptr<BatchSource> source) {
   return session.FromSource(kX, [source = std::move(source)](const ScanRequest&) { return source; });
 }
 
-// Whatever the clock says, each call of a source counts as quick, or none does.
+// Whatever the clock says, each call of a source counts as quick, or none does. Also without another query.
 struct Quick {
-  explicit Quick(bool all) { limit = all ? INT64_MAX : 0; }
-  ~Quick() { limit = before; }
-  std::atomic<int64_t>& limit = detail::ReadAheadSettings().quick_call;
-  const int64_t before = limit;
+  explicit Quick(bool all, bool beside_others = false) {
+    settings.quick_call = all ? INT64_MAX : 0;
+    settings.beside_others = beside_others;
+  }
+  ~Quick() { settings.quick_call = before, settings.beside_others = true; }
+  detail::ReadAheadLimits& settings = detail::ReadAheadSettings();
+  const int64_t before = settings.quick_call;
 };
 
 // While the calls are quick, a thread makes as many of them as the query has already taken. Otherwise each may wait, and
@@ -353,6 +356,30 @@ void QuickCallsStayOnOneThread() {
     if (all) CHECK(Observed::calls <= 9);  // One, one, two, four and so on.
     else CHECK(Observed::calls == 101);
   }
+}
+
+// A query alone waits for each batch anyway. Beside another one that works, its source is asked ahead.
+void OneQueryAloneAsksForOneBatch() {
+  const Quick quick(true, true);
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  const auto calls = [&] {
+    Session session(runtime, 16 * MiB);
+    Observed::calls = 0;
+    CHECK(Values(From(session, std::make_shared<Source>(Cells(100, Cell(1)), [] {})).Select({Col("x").Sum()}).Collect()) == Cells{100});
+    return Observed::calls.load();
+  };
+  CHECK(calls() == 101);
+  Session other(runtime, 16 * MiB);
+  std::atomic<bool> stop{false};
+  std::latch works(1);
+  const auto busy = detail::RuntimeAccess::Start(other, [&, first = true](detail::QueryState&, std::size_t) mutable {
+    if (std::exchange(first, false)) works.count_down();
+    return stop ? detail::InvokeResult::Finished : detail::InvokeResult::Ready;
+  });
+  works.wait();
+  CHECK(calls() <= 9);
+  stop = true;
+  busy->Wait();
 }
 
 // The caller gets the rows of all calls before, although the next one waits and nobody knew that it would.
@@ -1038,6 +1065,7 @@ int main(int count, char** names) {
       {"publish", AResultWaitsForTheCall},
       {"refused", WithoutAThreadTheQueryFails},
       {"quick", QuickCallsStayOnOneThread},
+      {"alone", OneQueryAloneAsksForOneBatch},
       {"rows first", RowsDoNotWaitForTheNextCall},
       {"ahead", ASourceIsAskedOnlySoFarAhead},
       {"limit", ALimitAsksForNoMoreRows},
