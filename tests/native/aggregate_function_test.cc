@@ -340,6 +340,28 @@ void FilteredRowsStayAway() {
   CHECK(Read(f.Run(with("acme_count(x)")), false) == Read(f.Run(with("count(*)")), false));
 }
 
+// first and last go by the place of a row among equal ones, also beside a function of the host, which runs in a step
+// that groups the rows itself, and behind one that computes a column. Each batch has four rows, and all have the
+// same time.
+void PlacesGoOnInTheNextBatch() {
+  struct Same : FunctionEvaluator {
+    Batch Evaluate(const Batch& arguments) override { return arguments; }
+    void RequestCancel() noexcept override {}
+  };
+  for (const size_t threads : {1, 4}) {
+    Fixture f(64 << 20, threads);
+    f.session.RegisterTable("few", Input(64, 4));
+    f.session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Same>(); }});
+    for (const auto& [rows, first] : {std::pair<std::string, int64_t>{"few", 1}, {"(SELECT * FROM few WHERE id % 8 <> 1)", 3},
+                                      {"(SELECT acme_same(id) AS id FROM few)", 1}})
+      for (const std::string sum : {"acme_sum", "sum"})
+        for (int round = 0; round < 3; ++round)
+          CHECK(Read(f.Run("SELECT id % 2 AS k, first(id ORDER BY id * 0) AS a, last(id ORDER BY id * 0) AS b, "
+                           "arg_max(id, id * 0) AS c, CAST(" + sum + "(id * 0) AS BIGINT) AS s FROM " + rows + " AS u GROUP BY k", threads),
+                     false) == (Rows{{0, 0, 62, 0, 0}, {1, first, 63, first, 0}}));
+  }
+}
+
 struct HostError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
@@ -814,6 +836,7 @@ int main(int argc, char** argv) {
       {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged},
       {"FewRowsKeepAllThreads", FewRowsKeepAllThreads},
       {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
+      {"PlacesGoOnInTheNextBatch", PlacesGoOnInTheNextBatch},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
       {"CancelBeforeTheMerge", CancelBeforeTheMerge}, {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
       {"ALimitEndsTheStates", ALimitEndsTheStates}, {"ALimitWaitsForTheLastThread", ALimitWaitsForTheLastThread},

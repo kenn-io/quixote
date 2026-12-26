@@ -628,6 +628,7 @@ struct ParallelGroupMerge {
 
 // Whether an aggregate keeps one of several rows with equal keys by its place in the input. See collected.h.
 bool KeepsRowByPlace(const BoundPlan& plan) {
+  if (plan.host_groups) return KeepsRowByPlace(plan.host_groups->groups);
   return plan.aggregate && std::ranges::any_of(plan.values, [](const auto& value) {
     return (value->op == Op::KeepNumber || value->op == Op::KeepFirst) && value->left->type.fields().size() > 2;
   });
