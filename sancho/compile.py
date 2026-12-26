@@ -276,12 +276,11 @@ class Frame:
         self.order: list[tuple[str, bool]] = []
         self.further: list[tuple[str, bool]] | None = None  # What decides between such rows before their number does.
         self._ties: list[tuple[str, bool]] = []
-        self.mixed = False  # Whether such rows may have changed places. If not, their place decides as well.
         self.group: list[str] | None = None  # The columns of the group keys.
         self.before: list[tuple[str, bool]] = []
         self.identity: tuple[int, list] | None = None  # The number of an opened table.
         self.untouched: qe.Query | None = None  # The rows of an opened table, before anything is done to them.
-        self.moved = False  # Whether the rows can come in another order on another run.
+        self.moved = False  # Whether the rows can have left the places that they had in the input. Then only a column can tell them.
 
     @property
     def ties(self) -> list[tuple[str, bool]]:
@@ -553,13 +552,11 @@ class Frame:
         self.replace(self.query.window(*(expr.alias(name) for expr, name in zip(exprs, names)), partition_by=partition or None,
                                        order_by=keys or None, frame=frame), names)
         self.moved = True
-        if partition != self.series or order[:len(self.order)] != self.order:  # Rows with the same time stay as they are only along the series.
-            self.mixed = True
         return names
 
     def along(self) -> list[tuple[str, bool]]:
-        """The order of the rows of a series."""
-        return [*self.order, *(self.ties if self.mixed else [])]
+        """The order of the rows of a series, with every tie decided. Where the engine has left a row says nothing."""
+        return [*self.order, *self.ties]
 
     def sequence(self) -> list[tuple[str, bool]]:
         """The order of all rows, with every tie decided."""
@@ -593,17 +590,14 @@ class Frame:
                 others.append(e)
                 continue
             (partition, order, frame, how), piece, full = made
-            batches.setdefault((tuple(partition), tuple(order), how), []).append((e, piece, full, frame, order))
-        # Windows along the series first: the others change the places of rows with the same time.
-        def along(items: list) -> int:
-            e, order = items[0][0], items[0][4]
-            return 2 if isinstance(e, Aggregate) and e.line.way == "within" else int(order[:len(self.order)] != self.order)
-
-        for (partition, order, _), items in sorted(batches.items(), key=lambda batch: along(batch[1])):
-            exprs = [part for _, piece, full, *_ in items for part in [*piece.parts, *(full or [])]]
+            batches.setdefault((tuple(partition), tuple(order), how), []).append((e, piece, full, frame))
+        for (partition, order, _), items in batches.items():
+            if isinstance(items[0][0], Aggregate) and self.by_time(items[0][0]):
+                self.settle()
+            exprs = [part for _, piece, full, _ in items for part in [*piece.parts, *(full or [])]]
             names = iter(self.add_window(exprs, list(partition), list(order), items[0][3]))
             finished = []
-            for e, piece, full, *_ in items:
+            for e, piece, full, _ in items:
                 mine = [next(names) for _ in piece.parts]
                 whole = None
                 if full:
@@ -639,15 +633,13 @@ class Frame:
             size = e.options["half_life"]
             if size % 1000:
                 return None
-            self.settle_ties()
             stamp = self.moments(self.order[0][0])
             return (partition, [(stamp, False)], None, "none"), Piece([value.ewm_mean(half_life=(size // 1000, "microsecond"))], lambda c: c[0]), None
         try:
             frame = self.frame_of(line)
         except LookupError:
             return None
-        if line.span is not None:  # Such a frame has room for one order key.
-            self.settle_ties()
+        if line.span is not None:
             order = self.order[:1]
         if line.way == "within" and e.function in IN_ORDER:
             frame = qe.rows_between(None, None)
@@ -670,13 +662,15 @@ class Frame:
             time = day_plus(time, zone(self.clock.zone).end, found() if found and found() else (FIRST_DAY, LAST_DAY))
         return self.add(time.cast(qe.Type.timestamp("ns")))
 
-    def settle_ties(self) -> None:
-        """Puts the rows where their place alone decides between those with the same time."""
-        if self.mixed or len(self.order) > 1:
-            keys = [*self.order[1:], *self.ties]
-            if keys:
-                self.query = self.query.sort(*(name for name, _ in keys), descending=[down for _, down in keys])
-            self.mixed = len(self.order) > 1
+    @staticmethod
+    def by_time(e: Aggregate) -> bool:
+        """Whether the engine's window goes by the time alone. It has room for one order key and takes rows with the same time as they come."""
+        return e.line.way != "within" and (e.line.span is not None or bool(e.options.get("by_time")))
+
+    def settle(self) -> None:
+        """Puts the rows where their place decides between those with the same time. Only for the very next window."""
+        if keys := [*self.order[1:], *self.ties]:
+            self.query = self.query.sort(*(name for name, _ in keys), descending=[down for _, down in keys])
 
     def rank(self, e: Aggregate):
         line: Own = e.line
@@ -940,7 +934,7 @@ class Frame:
     def copy(self) -> Frame:
         frame = Frame(self.compiler, self.query, self.columns)
         frame.inherit(self)
-        frame.order, frame.group, frame.mixed, frame.identity = self.order, self.group, self.mixed, self.identity
+        frame.order, frame.group, frame.moved, frame.identity = self.order, self.group, self.moved, self.identity
         frame._ties, frame.further = self._ties, self.further
         return frame
 
@@ -954,8 +948,7 @@ class Frame:
         frame.clock, frame.table, frame.most = table.clock, table, self.compiler.table(table).rows
         frame.order = [(names[name], down) for name, down in table.order]
         frame.ties = [key for key in frame.before if key[0] not in {name for name, _ in frame.order}]
-        if frame.ties:  # Their physical order says nothing about rows with the same time.
-            frame.mixed = True
+        frame.moved = bool(frame.ties) or not self.compiler.table(table).steady
         return frame
 
     def analyze(self, line: Rows, further: Expr | None = None) -> Lookup:
@@ -1160,7 +1153,7 @@ class Frame:
     def in_place(self, keys: list[str]) -> None:
         """Sorts the rows if their order does not already decide between those with the same keys and time."""
         further = [key for key in [*self.order[1:], *self.ties] if key[0] not in keys]
-        if further and (self.mixed or len(self.order) > 1):
+        if further and (self.moved or len(self.order) > 1):
             self.query = self.query.sort(*(name for name, _ in further), descending=[down for _, down in further])
 
     @staticmethod
@@ -1402,12 +1395,13 @@ class Frame:
                 raise Unsupported("a window of months back") from None
             partition, order = self.series, self.along()
             if line.span is not None:
-                self.settle_ties()
                 order = self.order[:1]
             if line.way == "within":
                 partition, order, frame = [self.column(part) for part in line.within], self.sequence(), qe.rows_between(None, None)
             value = self.get(e.value.value) if isinstance(e, Pick) else qe.lit(True)
             function = value.first_value() if picked.way == "first" else value.last_value()
+            if line.span is not None:
+                self.settle()
             self.finished[key] = self.add_window([function], partition, order, frame)[0]
         value = qe.col(self.finished[key])
         return value if isinstance(e, Pick) else value.is_not_null()
@@ -1597,10 +1591,10 @@ class Maker:
             same = (source.series, source.order) == (table.own_series, table.own_order)
             known = {*frame.series, *(name for name, _ in frame.order)} if same else set()
             further = [key for key in frame.before if key[0] not in known]
-            frame.further, frame.mixed = further, bool(further)
+            frame.further = further
+            frame.moved |= bool(further)
         elif table.kind == "group" and not frame.order:
             frame.ties = [(name, False) for name in frame.group]
-            frame.mixed = True
         frame.prepare(everything)
         for name, value in table.equations:
             if name not in frame.own:
@@ -1657,7 +1651,7 @@ class Maker:
         table, unique = self.table, self.unique()
         series, order = table.own_series, table.own_order
         sequence = [*((frame.own[name], False) for name in series), *((frame.own[name], down) for name, down in order)]
-        if not unique and frame.mixed:
+        if not unique and (frame.moved or table.sort):
             sequence += frame.ties
         steady = not frame.moved
         sort = [(frame.column(e), down) for e, down in table.sort]
@@ -1673,8 +1667,6 @@ class Maker:
                 frame.query = frame.query.sort(*(name for name, _ in along), descending=[down for _, down in along]).limit(count)
                 steady = True
             sequence = along[len(sort):]
-        elif sort and not frame.mixed:
-            sequence += frame.ties
         first: dict[str, bool] = {}
         for name, down in [*sort, *sequence]:  # A column that comes again decides nothing any more.
             first.setdefault(name, down)
@@ -1774,7 +1766,7 @@ class Maker:
         joined = Frame(self.compiler, *left.join(right.query, [a for a, _ in equal], [b for _, b in equal], test, [*left.columns, *right.columns]))
         joined.sources, joined.reach = left.sources, {**left.reach, **right.reach}
         joined.ties = sequence
-        joined.mixed = joined.moved = True
+        joined.moved = True
         joined.finished["number"] = joined.number(sequence)
         self.where(joined, [part for part in rest if not any(part is other for other in near)])
         return joined
@@ -1815,7 +1807,7 @@ class Maker:
         ends = Call("least", [grid.begin, grid.stop], grid.begin.type)
         frame.reach[name] = functools.cache(lambda: members_reach(frame, ends))
         frame.ties = [*sequence, (number, False)]
-        frame.mixed = frame.moved = True
+        frame.moved = True
         frame.finished["number"] = frame.number(frame.ties)
         self.where(frame)
         return frame
@@ -1832,7 +1824,7 @@ class Maker:
         if table.sources[0].time:
             members.times, members.clock = members.sources[0][table.sources[0].time], table.sources[0].clock
         if table.split is not None:
-            members.series, members.mixed = members.group, True
+            members.series = members.group
             begins = members.add(qe.if_else(qe.coalesce(members.get(table.split), False), 1, 0))
             number = members.add_window([qe.col(begins).sum()], members.group, members.along(), qe.rows_between(None, 0))[0]
             members.series = []
