@@ -450,8 +450,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   }
   if (expr.op == Op::NullIf || expr.op == Op::Between || expr.op == Op::Greatest || expr.op == Op::Least) {
     if (expr.op == Op::NullIf) NullIfByRow(expr, left, right, count, selection, out, result);
-    else if (expr.op == Op::Between) BetweenByRow(expr, left, right, other, count, selection, out, result);
-    else GreatestByRow(expr, left, right, count, selection, out, result);
+    else if (expr.op != Op::Between) GreatestByRow(expr, left, right, count, selection, out, result);
+    else if (!EvaluateBetween(expr, left, right, other, count, selection, out, result))
+      BetweenByRow(expr, left, right, other, count, selection, out, result);
     return result;
   }
   const auto buckets = BucketsOf(expr);

@@ -109,6 +109,10 @@ Float FromLane(int64_t lane) {
 int64_t ToLane(float value) { return std::bit_cast<int32_t>(value); }
 int64_t ToLane(double value) { return std::bit_cast<int64_t>(value); }
 
+// NaN is equal to itself and greater than every number, as in FloatCompare.
+template <class Float>
+bool FloatLess(Float x, Float y) { return (x < y) | ((x == x) & (y != y)); }
+
 // Calls run(value) or run(value, fails), where value(a, b) is the lane of a result and fails(a, b) says that
 // there is none. A value must be defined for all operands, because a null has any in storage.
 template <class Run>
@@ -193,8 +197,7 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
   const auto truth = [&](const auto& value) {
     return run([value](int64_t a, int64_t b) { return int64_t{value(FromLane<Float>(a), FromLane<Float>(b))}; });
   };
-  // NaN is equal to itself and greater than every number, as in FloatCompare.
-  const auto less = [](Float x, Float y) { return (x < y) | ((x == x) & (y != y)); };
+  const auto less = [](Float x, Float y) { return FloatLess(x, y); };
   const auto equal = [](Float x, Float y) { return (x == y) | ((x != x) & (y != y)); };
   switch (expr.op) {
     case Op::Add: return number([](Float x, Float y) { return x + y; });
@@ -247,6 +250,50 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
   }
 }
 }  // namespace
+
+bool EvaluateBetween(const BoundExpr& expr, const Vector& value, const Vector& low, const Vector& high, uint64_t count,
+                     Selection selection, KernelScratch::Slot& out, Vector& result) {
+  const auto &type = expr.left->type, &low_type = expr.right->type, &high_type = expr.otherwise->type;
+  const auto all = [&](const auto& has) { return has(type) && has(low_type) && has(high_type); };
+  const bool decimals = all([&](const Type& t) { return t.id() == TypeId::Decimal128 && t.scale() == type.scale(); });
+  const bool same = all([&](const Type& t) { return t == type; });
+  const bool numbers = all(HasLanes) || (same && (type.is_floating() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp));
+  // SYMMETRIC is rare.
+  if (expr.value || value.errors || low.errors || high.errors) return false;
+  if (!decimals && !(numbers && CanLoad(value) && CanLoad(low) && CanLoad(high))) return false;
+  const auto load = [&](const Vector& from, const LaneRows& rows, LaneBlock& to) {
+    if (decimals) return LoadDecimals(from, rows, to);
+    LoadLanes(from, rows, to);
+    return true;
+  };
+  const bool nulls = value.validity || low.validity || high.validity;
+  if (nulls) out.validity.assign((count + 7) / 8, 0);
+  result.validity = nulls ? out.validity.data() : nullptr;
+  LaneBlock x, from, to, inside;
+  const auto run = [&](const auto& less) {
+    const auto total = selection ? selection->size() : count;
+    for (uint64_t at = 0; at < total; at += kLaneBlock) {
+      const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
+      if (!load(value, rows, x) || !load(low, rows, from) || !load(high, rows, to)) return false;
+      auto* const results = selection ? inside.data() : out.values.data() + at;
+      for (uint64_t i = 0; i < rows.count; ++i) results[i] = !less(x[i], from[i]) & !less(to[i], x[i]);
+      if (nulls) {
+        for (uint64_t i = 0; i < rows.count; ++i) {
+          // One comparison without a NULL is enough if it is false.
+          const auto row = rows[i];
+          const bool present = IsValid(value, row), a = present && IsValid(low, row), b = present && IsValid(high, row);
+          bits::SetBitTo(out.validity.data(), row, (a & b) | (a & less(x[i], from[i])) | (b & less(to[i], x[i])));
+          results[i] &= a & b;
+        }
+      }
+      if (selection) for (uint64_t i = 0; i < rows.count; ++i) out.values[rows[i]] = inside[i];
+    }
+    return true;
+  };
+  if (type == Type::Float64) return run([](int64_t a, int64_t b) { return FloatLess(FromLane<double>(a), FromLane<double>(b)); });
+  if (type == Type::Float32) return run([](int64_t a, int64_t b) { return FloatLess(FromLane<float>(a), FromLane<float>(b)); });
+  return run([](int64_t a, int64_t b) { return a < b; });
+}
 
 bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count,
                       Selection selection, int64_t* values, uint8_t* validity, uint8_t* errors, bool& failed) {
