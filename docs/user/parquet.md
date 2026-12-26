@@ -283,8 +283,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 A string column must hold valid UTF-8, also inside lists and structs. Quixote
 checks every string that a query takes from the file, and raises an error that
 names the column and the file. Damaged text that a query uses only in a filter,
-or only for `octet_length` or `count`, may raise no error. Binary columns can hold any
-bytes.
+or only for `octet_length`, may raise no error. Binary columns can hold any bytes.
 
 A decimal column of up to 18 digits must hold values that fit in 64 bits. If a query
 reads one that does not, it raises an error that names the column and the file.

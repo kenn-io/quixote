@@ -22,11 +22,10 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
   for (std::size_t c = 0; c < columns.size(); ++c) {
     CHECK(columns[c].size() == rows);
     const auto length = rows + offset;
-    const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64 ||
-                             schema.fields[c].type.id() == TypeId::Timestamp;
-    // Of an integer of up to 32 bits, or a date.
-    const std::size_t narrow_bytes = schema.fields[c].type == Type::Date32 ? 4 :
-                                     eight_bytes ? 0 : schema.fields[c].type.integer_bits() / 8;
+    const bool eight_bytes = schema.fields[c].type.id() != TypeId::Decimal128 && ValueBitWidth(schema.fields[c].type) == 64;
+    // Of an integer of up to 32 bits, a date or a time.
+    const std::size_t narrow_bytes = schema.fields[c].type == Type::Date32 || schema.fields[c].type.is_time() ? 4 :
+                                     schema.fields[c].type.integer_bits() / 8;
     const auto bytes = eight_bytes ? length * 8 :
                        narrow_bytes ? length * narrow_bytes :
                        schema.fields[c].type.id() == TypeId::Decimal128 ? length * 16 : (length + 7) / 8;
@@ -69,19 +68,18 @@ inline std::vector<Cell> Values(const quixote::Table& table, std::size_t column 
         values.push_back({});
       } else if (batch.schema().fields[column].type == quixote::Type::Boolean) {
         values.push_back((std::to_integer<unsigned>(data.values.data()[index / 8]) >> (index % 8)) & 1);
-      } else if (batch.schema().fields[column].type == quixote::Type::Date32) {
-        int32_t days;
-        std::memcpy(&days, data.values.data() + index * 4, 4);
-        values.push_back(days);
       } else if (batch.schema().fields[column].type.id() == quixote::TypeId::Decimal128) {
         __int128_t value;
         std::memcpy(&value, data.values.data() + index * 16, 16);
         CHECK(value >= INT64_MIN && value <= INT64_MAX);
         values.push_back(static_cast<int64_t>(value));
       } else {
-        int64_t value;
-        std::memcpy(&value, data.values.data() + index * 8, 8);
-        values.push_back(value);
+        const auto& type = batch.schema().fields[column].type;
+        const auto bits = quixote::detail::ValueBitWidth(type);
+        uint64_t value = 0;
+        std::memcpy(&value, data.values.data() + index * (bits / 8), bits / 8);
+        const auto rest = 64 - bits;  // Moved out and back in, with the sign if the type has one.
+        values.push_back(type.is_unsigned_integer() ? static_cast<int64_t>(value) : static_cast<int64_t>(value << rest) >> rest);
       }
     }
   }

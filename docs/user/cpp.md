@@ -65,7 +65,8 @@ the query uses them.
   remainders, and `Abs()`, `Floor()`, `Ceil()` and `Round(digits)` on numbers.
   In `Select` or `GroupBy`, use `StddevSamp()`, `StddevPop()`, `VarSamp()` and
   `VarPop()` to measure spread, and `AnyValue()` to keep one non-null value in
-  its original type.
+  its original type. `Col("price").First({{"time"}})` and `Col("price").Last({{"time"}})`
+  take the value in the first and in the last row by time.
 - **Set operations, joins and sorting.** Use `left.Intersect(right)` to keep
   common rows and `left.Except(right)` to keep rows found only on the left
   (pass `true` as the second argument to compare duplicate counts).
@@ -76,6 +77,8 @@ the query uses them.
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
   `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
+  `bars.FillGaps("minute", {"sym"}, {1, "minute"}, {.carry = {"close"}, .zero = {"volume"}})` adds the
+  [missing rows of a series](semantics.md#missing-rows-of-a-series).
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only

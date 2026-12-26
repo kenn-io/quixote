@@ -123,6 +123,9 @@ In `FROM` the arguments can also be columns of the tables to the left:
 `unnest(range(...))` count without a list, so that a long series needs no memory. Only with steps of months
 is there a list for each row.
 
+`fill_gaps`, which adds the [missing rows of a series](semantics.md#missing-rows-of-a-series) and
+fills their columns, exists only in Python and C++.
+
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
 `FROM main.sales AS s(day, amount)`.
@@ -611,10 +614,8 @@ specification under `QUALIFY`.
 - `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
-- Where rows still tie, `last` takes the one that stands last in a table or in its
-  files, and the others the one that stands first. The rows of `unnest` stand in the
-  order of the elements. After a join, a grouping, a union, a window or a sort they
-  take any.
+- Where rows still tie, their order in the source decides, by
+  [the same rules as in Python](semantics.md#values-and-reductions).
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
