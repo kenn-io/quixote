@@ -1184,6 +1184,7 @@ void AStreamThatNeedsAllRowsBeginsWithMany() {
   for (const auto& [sql, reads] : {std::pair{"SELECT id FROM t ORDER BY w, id", 32}, {"SELECT k, count(*) FROM t GROUP BY k", 32},
                                    {"SELECT r.range FROM range(1000000) AS r JOIN t ON r.range = t.id", 32},
                                    {"SELECT n FROM (VALUES (0, 1), (1, 2)) AS v(k, n) WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = v.k)", 32},
+                                   {"SELECT id, count(*) OVER () AS n FROM t", 32}, {"SELECT id, row_number() OVER () AS n FROM t", 2},
                                    {"SELECT t.id FROM t LEFT JOIN (VALUES (0, 1), (1, 2)) AS v(k, n) USING (k)", 2},
                                    {"SELECT id FROM t WHERE k < 5 UNION ALL SELECT -1", 2}}) {
     Stops stops;

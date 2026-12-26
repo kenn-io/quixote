@@ -5889,7 +5889,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const auto& stage = plans[p];
     stage_order.push_back(ordered);
     stage_stops.push_back(stops);
-    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty()) stops = 0;
+    // So does a window, for example with the number of all rows. If it has keys, the sort below it needs them anyway.
+    const auto& below = p + 1 < plans.size() ? plans[p + 1]->schema : input->schema;
+    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty() ||
+        (stage->window && !RunsOnRanges(below, *stage->window, false)))
+      stops = 0;
     else if (stage->row_limit) stops |= OutputState::kLimit;
     if (stage->aggregate || stage->host_groups)
       ordered = has_places && KeepsRowByPlace(*stage) &&
