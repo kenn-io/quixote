@@ -36,6 +36,11 @@ Expr ListPack(std::vector<Expr> values) {
 Expr detail::ExprAccess::Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop) {
   return Make({.op = Op::Series, .value = with_stop, .left = start.node_, .right = stop.node_, .otherwise = step.node_, .length = months});
 }
+Expr detail::ExprAccess::WithStrictStep(const Expr& series) {
+  auto node = Get(series);
+  if (node.op == Op::Series) node.value |= kStrictStep;
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
 Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
   return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
@@ -1177,7 +1182,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->length = node.length;
     result->type = Type::List(type);
     result->nullable = left.field.nullable || stop.field.nullable || step.field.nullable;
-    return {result, {std::string(node.value ? "generate_series(" : "range(") + left.field.name + ", " + stop.field.name + ", " + step.field.name + ")",
+    return {result, {std::string(node.value & 1 ? "generate_series(" : "range(") + left.field.name + ", " + stop.field.name + ", " + step.field.name + ")",
                      result->type, result->nullable}};
   }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
@@ -2142,10 +2147,11 @@ BoundPlan BindInput(const Schema& schema) {
 }
 
 // Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
-// values here. Making or reading a key is the whole value of a column and goes into no other expression.
+// values here. Making or reading a key, and the parts of a series, are the whole value of a column and go into no other
+// expression.
 static bool NeedsStage(const BoundPlan& input) {
   return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
-         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey; });
+         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey || value->op == Op::SeriesParts; });
 }
 
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {

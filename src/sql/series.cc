@@ -143,8 +143,14 @@ BoundVal CalendarList(PlannerState& st, const std::string& fn, const std::vector
 }
 }  // namespace
 
-std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& name, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                                        GroupEnv* group_env, std::vector<WindowBinding>* windows) {
+  if (name.starts_with("__")) {
+    auto list = BindSeriesList(st, name.substr(2), ast, cols, group_env, windows);
+    if (list) list->expr = detail::ExprAccess::WithStrictStep(list->expr);
+    return list;
+  }
+  const auto& fn = name;
   const bool with_stop = fn == "generate_series";
   if (!with_stop && fn != "range") return std::nullopt;
   const auto& args = ast.args;

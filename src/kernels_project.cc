@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "kernels_visit.h"
 #include "list_column.h"
+#include "list_series.h"
 #include "nested.h"
 #include "nested_copy.h"
 #include "nested_key.h"
@@ -288,6 +289,10 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
           DecodeKeys(budget, expr.type, rows, [&](size_t i) -> StringValue {
             return IsValid(values, at(i)) ? ReadString(values, at(i)) : std::nullopt;
           }, scratch.query));
+      continue;
+    }
+    if (expr.op == Op::SeriesParts) {
+      columns.push_back(PackSeriesParts(scratch, budget, expr, input, begin, count, selection));
       continue;
     }
     if (expr.type.is_nested() && expr.op != Op::Column) {
