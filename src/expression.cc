@@ -32,6 +32,7 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -1115,6 +1116,16 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     const auto name = lookup ? "map_get" : node.op == Op::MapKeys ? "map_keys" : "map_values";
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::Split) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto separator = Bind(*node.right, input, false, extract);
+    if (!left.field.type.is_text() || !separator.field.type.is_text())
+      throw EngineError(ErrorCode::Type, "split requires UTF-8 text and separator");
+    result->left = left.expr;
+    result->right = separator.expr;
+    result->type = Type::List(left.field.type);
+    result->nullable = left.field.nullable;
+    return {result, {"split(" + left.field.name + ", " + separator.field.name + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
@@ -2552,7 +2563,7 @@ bool ContainsDistinct(const ExprNode& node) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::Split || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });
