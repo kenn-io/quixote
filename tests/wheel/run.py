@@ -86,6 +86,7 @@ def main():
         run(*python, ROOT / "examples/sql_window_frames.py")
         run(*python, ROOT / "examples/asof_join.py")
         run(*python, ROOT / "examples/window_join.py")
+        run(*python, ROOT / "examples/fill_gaps.py")
         run(*python, ROOT / "examples/sql_recursive.py")
         platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]
         counts = manifest["validate_checks"]("checks.xml", platform=platform_name)

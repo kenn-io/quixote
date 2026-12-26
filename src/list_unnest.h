@@ -19,7 +19,7 @@ struct UnnestPlan {
 };
 // See QueryAccess::Unnest.
 BoundPlan BindUnnest(const BoundPlan& input, const std::vector<std::string>& columns, bool keep_empty, const std::string& position);
-// Gives each row as often as GapRows says. The time of the rows after the first one goes on in steps.
+// Gives each row as often as CountGapRows says. The time of the rows after the first one goes on in steps.
 BoundPlan BindGap(const BoundPlan& input, Gap gap, const std::string& position);
 
 // The most rows that a step of `plan` over this table can have, to choose the number of threads. An unnest gives more
