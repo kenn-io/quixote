@@ -36,6 +36,7 @@ struct Size {
   int64_t rows = 100, keys = 10;
   bool texts = false;  // For the keys.
   bool only_keys = false;  // Whether nobody is told when the other column goes. That can be much earlier.
+  int other_schema = -1;   // The batch in which the columns have other names than the source has promised.
 };
 const Schema kSchema{{{"i", Type::Int64, false, {}}, {"k", Type::Int64, false, {}}}, {}};
 // With texts for keys, a join replaces the keys of its build side by copies.
@@ -73,7 +74,9 @@ class ForeignRows final : public BatchSource {
       }
       columns.back().offsets = detail::Buffer::Import(ledger_, offsets, std::as_bytes(std::span(*offsets)));
     }
-    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), schema_, rows, columns);
+    auto schema = schema_;
+    if (batch == size_.other_schema) schema.fields[0].name = "other";
+    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), std::move(schema), rows, columns);
   }
   void RequestCancel() noexcept override { read_(size_.batches + 1); }
 
@@ -215,7 +218,7 @@ void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::strin
   CHECK(!stream.Next());
 }
 
-// A step fails while it holds rows of the application, because there is not enough memory. The release functions that
+// A step fails while it holds rows of the application, for example because there is not enough memory. The release functions that
 // run then wait until the source has nothing more to do. The query has to know of the error before, or nobody tells the
 // source. Returns whether a release function has waited.
 bool Fails(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size) {
@@ -232,7 +235,7 @@ bool Fails(const std::shared_ptr<Runtime>& runtime, const std::string& statement
   session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>(size)));
   RegisterSeriesJoins(session);
   try { Rows(session, statement); }
-  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+  catch (const EngineError& error) { CHECK(error.code() == (size.other_schema < 0 ? ErrorCode::ResourceLimit : ErrorCode::Type)); }
   return waited;
 }
 
@@ -297,13 +300,11 @@ int main(int argc, char** argv) {
       for (uint64_t limit = 12 << 10; limit < (1 << 20); limit += limit / 4)
         waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
     }
-  // The readers of a shared part leave the source to a thread of its own. When that one fails, it holds a batch. This
-  // takes a limit at which nothing has failed before, and there are only a few hundred of them.
-  for (const auto& statement : kStatements) {
-    if (!statement.starts_with("WITH") || statement.find("UNION ALL") == std::string::npos || (!only.empty() && only != statement)) continue;
-    std::cerr << "with a source for several readers: " << statement << "\n";
-    for (uint64_t limit = 5'000; limit < 16'000; limit += 100)
-      Fails(runtime, statement, limit, {.batches = 8, .rows = 330, .keys = 5000, .only_keys = true});
+  // The threads that read a source are no workers. When such a read fails, it holds a batch.
+  for (const std::string statement : {"SELECT i FROM t", "WITH c AS (SELECT i, k FROM t) SELECT i FROM c UNION ALL SELECT k FROM c"}) {
+    if (!only.empty() && only != statement) continue;
+    std::cerr << "with another schema: " << statement << "\n";
+    for (int i = 0; i < 20; ++i) CHECK(Fails(runtime, statement, 32 << 20, {.other_schema = i % 5}));
   }
   std::cerr << waited << " waited\n";
   CHECK(!only.empty() || waited > 0);
