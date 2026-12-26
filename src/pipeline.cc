@@ -1233,6 +1233,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
+      if (distinct_ && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) distinct_->CountInput(index, next.rows);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -1380,6 +1381,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       columns = Columns(work->input);
       begin = work->begin;
       count = filter_input = work->count;
+      if (distinct_) distinct_->CountInput(index, count);
       if (output_->scan_op) {
         output_->scan_op->Input(count);
         output_->scan_op->Output(count);

@@ -1057,7 +1057,6 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
                                 std::span<const Column> input, uint64_t begin,
                                 uint64_t count, Selection selection) {
   auto& w = workers_[worker];
-  const uint64_t read_before = std::exchange(w.rows_read, w.rows_read + count);
   const size_t total_rows = selection ? selection->size() : static_cast<size_t>(count);
   if (!total_rows) return;
 
@@ -1445,8 +1444,9 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
         tbl.InsertBatch(w.local_kbuf, w.local_vbuf, w.local_hbuf);
         wo.local_rows += valid_count;
         if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
-          const double read = double(read_before) + double(count) * double(tile_start + n) / double(total_rows);
-          const double expected = double(input_rows_) * double(wo.local_rows) / read;
+          // Of the last rows, what comes after this tile does not count yet.
+          const double read = double(w.rows_read) - double(w.last_read) * (1 - double(tile_start + n) / double(total_rows));
+          const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);
           TryActivatePartitioned(d, uint64_t(std::min(expected, double(kMostValues))));
         }
         continue;
@@ -1957,7 +1957,7 @@ void DistinctState::ResetAfterSpill() {
   }
   for (size_t w = 0; w < contexts_; ++w) {
     auto& ws = workers_[w];
-    ws.rows_read = 0;
+    ws.rows_read = ws.last_read = 0;
     for (auto& wo : ws.ops) {
       wo.local.reset();
       wo.local_rows = 0;

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
 #include "distinct_group.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+#include "scan.h"
+#include <algorithm>
 #include <array>
 #include <memory_resource>
 #include <set>
@@ -165,8 +171,10 @@ void PartitionsFitTheCache() {
     KernelScratch scratch(&resource);
     // One context gets all rows. With a filter, a tenth of them passes, and it takes nearly all batches until there are
     // enough values for partitions.
-    for (const auto& batch : std::span(input).first(c.filtered ? 10 : 1))
+    for (const auto& batch : std::span(input).first(c.filtered ? 10 : 1)) {
+      state.CountInput(0, rows);
       state.IngestBatch(0, scratch, Columns(batch), 0, rows, c.filtered ? Selection(tenth) : Selection());
+    }
     for (size_t worker = 0; worker < c.contexts; ++worker)
       while (!state.FinishWorkerFlush(worker)) {}
     state.PrepareFinalTasks();
@@ -186,9 +194,57 @@ void PartitionsFitTheCache() {
   CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 32);
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
 }
+
+// Like a file with a filter: one context gets slices of which an eighth passes, packed without the rows between, and
+// skips as many rows after each. The number of partitions has to be that of an input without the other rows.
+struct PackedScan : ScanPlan {
+  static constexpr uint64_t kPassing = 1024, kSlices = 12;
+  uint64_t sparse, claimed_rows;  // One in so many rows passes in a slice.
+  Schema fields{{{"v", Type::Int64, false}}, {}};
+  PackedScan(uint64_t sparse, uint64_t claimed_rows) : sparse(sparse), claimed_rows(claimed_rows) {}
+  const Schema& schema() const override { return fields; }
+  std::optional<uint64_t> EstimatedRows() const override { return claimed_rows; }
+  struct State : ScanState {
+    const PackedScan& plan;
+    std::vector<uint32_t> passing;
+    std::optional<Batch> output;
+    uint64_t step = 0;
+    explicit State(const PackedScan& plan) : plan(plan) {
+      for (uint32_t i = 0; i < kPassing; ++i) passing.push_back(i * plan.sparse);
+    }
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanResult Next(QueryState&, size_t context, uint64_t max_rows, ScanWork&) override {
+      if (context || step == 2 * kSlices) return {ScanStatus::Finished, {}, 0, 0};
+      const auto rows = kPassing * plan.sparse, ordinal = step * rows;
+      CHECK(rows <= max_rows);
+      if (step++ % 2) return {ScanStatus::Skipped, {}, plan.sparse > 1 ? rows : 1, ordinal};
+      return {ScanStatus::Ready, {}, rows, ordinal, passing};
+    }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t> selection) override {
+      std::vector<Cell> values;
+      for (const auto row : selection) values.push_back(int64_t(step * 100'000 + row));
+      output = FixtureBatch(plan.fields, {values});
+      return {Columns(*output), true};
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                  std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
+};
+void PackedRowsCountAsAllThatWereRead() {
+  auto runtime = MakeTestRuntime({2, 1, 256 << 20});
+  const auto final_steps = [&](uint64_t sparse, uint64_t claimed_rows) {
+    Session session(runtime, 128 << 20);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<PackedScan>(sparse, claimed_rows))));
+    const auto result = session.Sql("SELECT count(DISTINCT v) AS n FROM t").Collect({.profile = true});
+    CHECK(Values(result) == std::vector{Cell(PackedScan::kPassing * PackedScan::kSlices)});
+    return std::ranges::count(result.profile()->spans, "Distinct.Drain", &TraceSpan::name);
+  };
+  CHECK(final_steps(8, 4'000'000) == final_steps(1, 4'000'000 / 16));
+}
 }
 
 int main() {
+  PackedRowsCountAsAllThatWereRead();
   LateNullKeys();
   PartitionsFitTheCache();
   PartitionLeftHalfFilledIsNotUsedAgain();

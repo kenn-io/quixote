@@ -205,7 +205,7 @@ class DistinctState {
   };
 
   // `operands` are the plan's, from DistinctOperands, and outlive this state. `input_rows` is an estimate of all rows
-  // that IngestBatch gets, before its selections.
+  // that CountInput gets.
   DistinctState(std::pmr::memory_resource* table_resource,
                 std::shared_ptr<QueryBudget> budget,
                 const BoundPlan& plan,
@@ -221,6 +221,13 @@ class DistinctState {
   size_t num_operands() const noexcept { return operands_.size(); }
   std::span<const Type> tuple_types(size_t d) const noexcept { return operands_[d].layout.tuple_types; }
   size_t group_key_count() const noexcept { return key_count_; }
+
+  // So many rows of the input are behind this context, before any filter and also if nothing of them is left. Comes before
+  // the IngestBatch that gets the rest. A scan can hand that on without the rows between, so nobody else knows.
+  void CountInput(size_t worker, uint64_t rows) {
+    workers_[worker].rows_read += rows;
+    workers_[worker].last_read = rows;
+  }
 
   // Evaluates group keys (once per tile) and each distinct operand, ingesting
   // non-null rows into either the operand's local table or partitioned chunks.
@@ -367,7 +374,7 @@ class DistinctState {
 
   struct alignas(64) WorkerState {
     std::pmr::deque<WorkerOperandState> ops;
-    uint64_t rows_read = 0;  // Before any selection.
+    uint64_t rows_read = 0, last_read = 0;  // See CountInput.
     // Shared per-tile key evaluation buffers (evaluated once across all D operands).
     std::pmr::vector<int64_t> tile_keys;       // n * K
     std::pmr::vector<uint8_t> tile_key_valid;  // n * K
