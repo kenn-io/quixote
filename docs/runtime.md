@@ -120,6 +120,10 @@ once if another context, another query or any other work could use the thread. I
 not begin while the context waits for its own I/O. `LookTime` in `src/runtime.h` holds
 the time, and a test can change it.
 
+With more than 16 CPU threads, only four look at the same time (`kMostLook`), and the others
+sleep at once. All that look go for the next batch. If a query gets one batch at a time,
+such as from a single source, 30 or 60 threads at the same lock cost more than the look gains.
+
 For the same reason, a step that only one context can do should go to the first one
 that comes. If it belongs to a fixed one, such as context zero, all others can wait for
 a thread that sleeps, although one of them is awake.
