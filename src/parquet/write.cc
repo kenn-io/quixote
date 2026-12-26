@@ -1115,7 +1115,7 @@ class Writer final : public QuerySink {
       } else return InvokeResult::Waiting;
     }
     // The next column can need the memory of these batches.
-    std::erase_if(spent_, [&](const Slice& slice) { return !IsForeign(slice.batch, *query.budget()); });
+    spent_.clear();
     const bool last = chunk->final;
     auto write = [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
@@ -1141,9 +1141,6 @@ class Writer final : public QuerySink {
     if (last) query.StartPublish(index, std::move(write));
     else query.StartIO(index, std::move(write));
     query.Wake();
-    // The last reference to a batch of the application can call its release function, which can wait for whatever the
-    // query still has to do. So it goes without the lock, and when the others can go on without this context.
-    spent_.clear();
     return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
