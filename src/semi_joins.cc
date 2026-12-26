@@ -4,6 +4,7 @@
 #include "scan_predicate.h"
 #include "stack_guard.h"
 #include <algorithm>
+#include <optional>
 #include <ranges>
 #include <unordered_map>
 #include <utility>
@@ -37,28 +38,28 @@ class Rewriter {
     });
   }
 
-  // Whether the file has more rows than its keys have values.
-  static bool KeysRepeat(const JoinChild& part, std::vector<size_t> keys) {
+  // Whether a file has more rows than its keys have values. Nothing if the statistics do not tell.
+  static std::optional<bool> KeysRepeat(const JoinChild& part, std::vector<size_t> keys) {
     for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
       if (stage->ExtendsRows() || stage->aggregate || stage->distinct != BoundPlan::Distinct::None || stage->single_row || stage->row_limit)
-        return false;
+        return {};
       if (!stage->order.empty()) continue;
       for (auto& key : keys) {
         const auto& value = *stage->values.at(key);
-        if (value.op != Op::Column) return false;
+        if (value.op != Op::Column) return {};
         key = value.column;
       }
     }
     const auto& input = *part.input;
-    if (!input.scan) return false;
+    if (!input.scan) return {};
     std::vector<bool> wanted(input.schema.fields.size());
     for (const auto key : keys) wanted[key] = true;
     const auto known = input.scan->EstimateScan({}, wanted);
-    if (!known) return false;
+    if (!known) return {};
     double values = 1;
     for (const auto key : keys) {
       const auto& column = known->columns.at(key);
-      if (!column.has_total_bounds) return false;
+      if (!column.has_total_bounds) return {};
       values *= static_cast<double>(column.total_max_int) - static_cast<double>(column.total_min_int) + 1;
     }
     return values < static_cast<double>(known->total_rows);
@@ -98,8 +99,9 @@ class Rewriter {
       if (std::ranges::all_of(output, [&](size_t c) { return c < left_columns; })) {
         // With one partner for each row, an inner join gives the same, and only its hash table is built on several
         // threads. A further condition can look at several partners in any case.
-        if (join.filter || KeysRepeat(join.right, join.right_keys)) type = JoinType::LeftSemi;
-      } else if (std::ranges::all_of(output, [&](size_t c) { return c >= left_columns; })) {
+        if (join.filter || KeysRepeat(join.right, join.right_keys).value_or(false)) type = JoinType::LeftSemi;
+      } else if (std::ranges::all_of(output, [&](size_t c) { return c >= left_columns; }) &&
+                 KeysRepeat(join.left, join.left_keys).value_or(true)) {
         type = JoinType::RightSemi;
         for (auto& c : output) c -= left_columns;
       }
