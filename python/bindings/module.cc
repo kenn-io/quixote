@@ -666,7 +666,7 @@ void Bind(nb::module_& module) {
   module.def("_after_fork_in_child", &AfterForkInChild);
   RegisterErrors(module);
   BindTypes(module);
-  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux keeps memory so far.")
+  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux with 4 KiB pages keeps memory so far.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor, nb::handle directory, nb::handle max_spill, nb::handle kept) {
       auto options = RuntimeOptions::HostDefaults();
@@ -853,7 +853,8 @@ void Bind(nb::module_& module) {
       WithoutGil unlock;
       return std::make_unique<PyQuery>(sql::PlanText(*self.value, statement, extra, resolver), self.value);
     }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "python_tables"_a = false,
-       "Plan one read-only SQL statement as a lazy Query without reading data.\n"
+       "Plan one read-only SQL statement as a lazy Query. Planning can read metadata, such as the\n"
+       "footers of Parquet files, so a missing file raises here. Rows are read when the Query runs.\n"
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
@@ -890,12 +891,13 @@ void Bind(nb::module_& module) {
        "CREATE TABLE AS, DROP TABLE and COPY. Each statement commits on its own.\n"
        "Pass python_tables=True (when tables is omitted) to resolve missing unqualified names\n"
        "from the caller's Python scope (except inside CREATE VIEW).\n"
-       "Returns the last statement's Result, or None when it produces no rows.")
+       "Returns the last statement's Result, or None if that statement is not a query. A query that\n"
+       "finds nothing returns a Result without rows.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
     .def("close", [](PySession& self) { CloseNow(*self.value); })
     .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PySession& self, nb::handle, nb::handle, nb::handle) { CloseNow(*self.value); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
-  nb::class_<Expr>(module, "Expr", "Lazy native expression. Use &, | and ~ for booleans, with parentheses around comparisons.\n\nExpressions have no Python truth value. Types and field names bind when added\nto a query; arithmetic/comparison operands do not receive implicit casts.")
+  nb::class_<Expr>(module, "Expr", "Lazy native expression. Use &, | and ~ for booleans, with parentheses around comparisons.\n\nExpressions have no Python truth value. Types and field names bind when added\nto a query. Integers and floating-point numbers of different types are widened to a common one,\nexcept that UInt64 and a signed integer can only be compared. Other operands must have the same\ntype: use cast().")
     .def("__add__", [](const Expr& self, nb::handle other) { return self.Add(Expression(other)); }, nb::is_operator())
     .def("__radd__", [](const Expr& self, nb::handle other) { return Expression(other).Add(self); }, nb::is_operator())
     .def("__sub__", [](const Expr& self, nb::handle other) { return self.Subtract(Expression(other)); }, nb::is_operator())
@@ -1299,7 +1301,7 @@ void Bind(nb::module_& module) {
       for (nb::handle key : expressions)
         keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
       return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
-    }, "Group by integer, floating-point, UTF-8, boolean or Date32 expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
+    }, "Group by column names or expressions of any type, then call agg. Null keys group together;\noutput order is unspecified. Groups that do not fit the query budget need a spill directory.\nThe values that one group keeps for a quantile, string_agg or list_agg must always fit.")
     .def("union_all", [](const PyQuery& self, const PyQuery& other) {
       return std::make_unique<PyQuery>(self.value->UnionAll(*other.value), self.session);
     }, "other"_a, "Append the rows of another query from the same session in input order.")
@@ -1405,7 +1407,7 @@ void Bind(nb::module_& module) {
       }
       return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
     }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
-       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. Sort state and engine-owned buffers must fit the query budget; no spilling.")
+       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
@@ -1476,9 +1478,9 @@ void Bind(nb::module_& module) {
       auto table = Run([&] { return detail::QueryAccess::StartCollect(*self.value, options); });
       return polars.attr("DataFrame")(nb::cast(std::move(table)));
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
-       "Execute and return a Polars DataFrame (zero-copy via Arrow C Stream). Requires polars.\n"
-       "Uses the same working budget and Ctrl-C handling as collect(). Retained buffers count\n"
-       "toward runtime held_bytes until released.")
+       "Execute and return a Polars DataFrame through the Arrow C Stream interface. Requires polars.\n"
+       "Uses the same working budget and Ctrl-C handling as collect(). Polars copies types that it\n"
+       "stores in another way. Buffers that it shares count toward runtime held_bytes until released.")
     .def("__repr__", [](const PyQuery& self) {
       return "Query(schema=" + FormatSchemaSummary(self.value->schema()) + ")";
     })
@@ -1534,7 +1536,7 @@ void Bind(nb::module_& module) {
     }, "Return a PyArrow Table (zero-copy via Arrow C Stream). Requires pyarrow.\nRetained buffers count toward runtime held_bytes until released.")
     .def("to_polars", [](nb::handle self) {
       return ImportOptional("polars", "to_polars").attr("DataFrame")(self);
-    }, "Return a Polars DataFrame (zero-copy via Arrow C Stream). Requires polars.\nRetained buffers count toward runtime held_bytes until released.")
+    }, "Return a Polars DataFrame through the Arrow C Stream interface. Requires polars.\nPolars copies types that it stores in another way. Buffers that it shares count toward runtime\nheld_bytes until released.")
     .def("__repr__", [](const Table& self) {
       return "Result(num_rows=" + std::to_string(self.num_rows()) +
              ", schema=" + FormatSchemaSummary(self.schema()) + ")";

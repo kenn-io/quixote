@@ -2,7 +2,7 @@
 type: Guide
 title: "Benchmarks"
 description: "Compare analytical benchmark workloads and reproduce their measurements."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-16T14:12:57Z" }
 ---
 
 # Benchmarks
@@ -42,11 +42,12 @@ and ClickBench in **9.59 s** on Parquet and **9.68 s** on Vortex.
     [Issue #357](https://github.com/kenn-io/quixote/issues/357) suggested the
     DuckDB option, and trying it led us to the double read.
 
-The engine comparisons below use Quixote 0.5.0 (`faa130c`, `-O2 -g0 -DNDEBUG`).
-On 64 cores of an AMD EPYC 7763 server, Quixote SQL finishes all 22 TPC-H SF 100
-queries in **13.01 s** (1.8 GiB peak memory inside an 8 GiB per-query budget).
-Hand-written Quixote plans finish the same 22 queries in **10.71 s** (1.4 GiB
-peak memory).
+The engine comparisons below are from December 2026 and use Quixote 0.5.0
+(`faa130c`, `-O2 -g0 -DNDEBUG`). A total is the sum of the median times of all
+queries, with the files in the page cache. On 64 cores of an AMD EPYC 7763
+server, Quixote SQL finishes all 22 TPC-H SF 100 queries in **13.01 s** (1.8 GiB
+peak memory inside an 8 GiB per-query budget). Hand-written Quixote plans finish
+the same 22 queries in **10.71 s** (1.4 GiB peak memory).
 
 On ClickBench (100M rows, 100 Parquet files, 43 queries), Quixote SQL finishes
 in **8.24 s** on an 18-core Apple M5 Max, **25.95 s** on a 12-core AMD Ryzen AI
@@ -83,8 +84,9 @@ subquery structure in Python, while Polars' lazy optimizer (projection and
 predicate pushdown, common subplan elimination, and engine selection) still
 runs inside every timed `.collect(engine="auto")` call. DuckDB, DataFusion,
 [chDB](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_chdb.py),
-and Quixote's SQL frontend take unmodified SQL and plan every query themselves
-from scratch. Closing the remaining 1.21x gap between Quixote's SQL planner and
+and Quixote's SQL frontend take SQL and plan every query themselves from scratch.
+The SQL is the same for all of them, except that chDB needs
+[a cast in Q08](#how-we-measure). Closing the remaining 1.21x gap between Quixote's SQL planner and
 its hand-written plans is tracked in
 [#119](https://github.com/kenn-io/quixote/issues/119)
 (see [open problems](contribute.md#open-problems)).
@@ -162,9 +164,10 @@ its 1-core run; chDB timed out at 1 core after 90 minutes on Q21.
 
 ClickBench tests high-cardinality grouping, string search, regular expressions,
 and wide scans on the 99,997,497-row web analytics `hits` table split into 100
-typed Zstd Parquet files (12 GiB on disk). Every engine runs identical
-unmodified SQL and is verified on all 43 queries (`Q00` to `Q42`) against
-DuckDB reference answers before timing.
+typed Zstd Parquet files (12 GiB on disk). Every engine runs the same SQL,
+except that chDB needs [a cast in Q03 and another regular expression in
+Q28](#how-we-measure). Each is verified on all 43 queries (`Q00` to `Q42`)
+against DuckDB reference answers before timing.
 
 | Machine | Threads | Quixote SQL | DataFusion 55.0 | chDB 4.5.1 | Quixote peak |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -305,8 +308,8 @@ Zstd-compressed Parquet with 65,536 rows per row group (23 GiB at SF 100, 600
 million `lineitem` rows). For ClickBench, `benchmarks/clickbench/prepare.py`
 downloads the official 100-file partitioned `hits` Parquet dataset (99,997,497
 rows) and normalizes binary strings, `EventDate`, and timestamps once into typed
-UTF-8, `date32`, and `timestamp[us]` Zstd Parquet (12 GiB) so every engine runs
-identical standard SQL without dialect casts. Every engine reads the same local
+UTF-8, `date32`, and `timestamp[us]` Zstd Parquet (12 GiB), so that the queries
+need no casts of these columns. Every engine reads the same local
 files with the OS page cache warm.
 
 **The same answers.** DuckDB writes a reference answer for every query. Before

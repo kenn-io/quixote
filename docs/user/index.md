@@ -19,6 +19,13 @@ rules, and a maintainer reviews every change.
 
 </div>
 
+!!! note "This guide describes the `main` branch"
+
+    The latest release, 0.5.1, cannot do all of it: recursive queries, `MERGE`,
+    window frames and `asof_join`, for example, need a
+    [build from source](installation.md#python-from-source). See also the
+    [guide of 0.5.1](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
+
 ## Benchmarks
 
 Every query in both suites runs on local Parquet files and is verified against
@@ -32,6 +39,10 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
     the TPC-H files' footers. We also did not turn on or mention DuckDB's option
     to keep footers in memory. The published DuckDB times were too high, so we
     removed them. We are measuring all engines again. [What went wrong](benchmarks.md#benchmarks)
+
+These times are from December 2026, for Quixote 0.5.0 (`faa130c`), with the files
+already in the page cache. Each is the sum of the median times of all queries. We
+are checking the scripts of the other engines too.
 
 | Workload | Machine | Qx plans | Qx SQL | Polars | DataFusion | chDB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -55,9 +66,17 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
     uv pip install --python .venv/bin/python quixote-engine pyarrow
     ```
 
+    Save this as `orders.py`:
+
     ```python
     --8<-- "examples/sql.py"
     ```
+
+    ```sh
+    uv run --no-project --python .venv/bin/python orders.py
+    ```
+
+    It prints the three regions with their totals: north 200, east 120 and west 75.
 
 === "Python"
 
@@ -66,9 +85,17 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
     uv pip install --python .venv/bin/python quixote-engine pyarrow
     ```
 
+    Save this as `values.py`:
+
     ```python
     --8<-- "examples/getting_started.py"
     ```
+
+    ```sh
+    uv run --no-project --python .venv/bin/python values.py
+    ```
+
+    It prints the plan and a table with the total 36 and 3 rows.
 
 === "ADBC"
 
@@ -79,9 +106,17 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
         uv pip install --python .venv/bin/python quixote-engine adbc-driver-manager pyarrow
         ```
 
+        Save this as `adbc_query.py`:
+
         ```python
         --8<-- "examples/adbc_query.py"
         ```
+
+        ```sh
+        uv run --no-project --python .venv/bin/python adbc_query.py
+        ```
+
+        It prints the totals of two regions: east 120 and west 75.
 
     === "Install with dbc"
 
@@ -91,9 +126,17 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
         uv pip install --python .venv/bin/python adbc-driver-manager pyarrow
         ```
 
+        Save this as `adbc_dbc.py`:
+
         ```python
         --8<-- "examples/adbc_dbc.py"
         ```
+
+        ```sh
+        uv run --no-project --python .venv/bin/python adbc_dbc.py
+        ```
+
+        It prints the totals of two regions: east 120 and west 75.
 
         Once installed with [dbc](https://docs.columnar.tech/dbc/), any ADBC
         driver manager can load `quixote` directly. See
@@ -103,6 +146,9 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
 
 === "C++20"
 
+    Build and install the [C++ SDK](installation.md#c20-sdk) first, then run this in
+    the same checkout:
+
     ```sh
     cmake -S examples/cpp -B build/quickstart -G Ninja -DCMAKE_PREFIX_PATH=/path/to/sdk
     cmake --build build/quickstart && ./build/quickstart/quixote_quickstart
@@ -111,6 +157,10 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
     ```cpp
     --8<-- "examples/cpp/main.cc"
     ```
+
+    It prints `total=36 rows=3`.
+
+On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
 
 ## Built by coding agents
 
@@ -140,9 +190,9 @@ can open pull requests. [Contribute to Quixote](contribute.md) explains both.
 ## What it does
 
 **Takes and returns Arrow data.** Quixote reads Arrow arrays and streams
-through the Arrow C Data Interface and hands results back without copying. It
-works with PyArrow and Polars across 19 scalar types plus Struct, List,
-LargeList, and Map columns.
+through the Arrow C Data Interface and hands results back the same way, so that
+PyArrow and other Arrow libraries can share the memory. Polars converts a few types
+and copies those. See [all types](semantics.md#values-and-reductions).
 
 **Reads and writes Parquet on its own.** The Parquet V1/V2 reader and writer
 need no `libarrow` or `libparquet`. Scans skip row groups and pages using
@@ -160,21 +210,27 @@ with `dbc install quixote`. The
 prunes columns top-down, scopes correlated subqueries, and pushes `BETWEEN` and
 `OR` predicates into Parquet scans.
 
-**Runs the usual query operations.** Filters, projections, every join type,
-grouped aggregates, window functions, set operations, sorting, and bounded
-top-K. Inner loops dispatch to AVX2 on x86-64 and NEON on Arm.
+**Runs the usual query operations.** Filters, projections, inner, left, right,
+full, semi, anti and cross joins, grouped aggregates, window functions, set
+operations, sorting, and bounded top-K. Python and C++ can also
+[match rows by time](python.md#match-rows-by-time). SQL has no `ASOF JOIN` yet.
+Inner loops dispatch to AVX2 on x86-64 and NEON on Arm.
 
-**Stays inside a memory budget.** By default Python and ADBC use available CPU
-cores and 80% of available memory, with a quarter of that per query, and you
-can set explicit bounds on any runtime, session, or query. Sorts, Grace hash
-joins, grouped aggregates, and set operations spill temporary runs to disk when
-working memory fills up. Pass `profile=True` for per-operator time, rows, and
-memory, or export timelines to Perfetto and OTLP.
+**Gives each query a memory budget.** By default Python and ADBC use the CPU
+cores of the process and 80% of the machine's or the container's memory, with a
+quarter of that per query, and you can set explicit bounds on any runtime,
+session, or query. If you set a [spill directory](python.md#disk-spilling),
+sorts, Grace hash joins, grouped aggregates, and set operations write temporary
+runs to disk when the budget is used up. Without one, such a query fails. The
+budget does not limit the whole process: Arrow data that you pass in and results
+that you hold [are outside of it](semantics.md#memory-budgets). Pass
+`profile=True` for per-operator time, rows, and memory, or export timelines to
+Perfetto and OTLP.
 
 ## Status
 
-Quixote is an alpha release (`0.5.1`) running on a single machine. The Python,
-C++, and SQL APIs will change as development continues (see
+Quixote is alpha software and runs on a single machine. The latest release is
+`0.5.1`. The Python, C++, and SQL APIs will change as development continues (see
 [SQL optimizer and known limits](sql.md#query-optimizer)).
 
 For coding agents, the full site is published as [llms.txt](llms.txt) and

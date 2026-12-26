@@ -58,7 +58,7 @@ the files have not changed, and drops the rest.
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
-Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level up to 22,
+Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 to 22,
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
@@ -304,8 +304,10 @@ files are unsupported.
 
 - Row-group null counts and usable min/max bounds can rule out entire groups
   before the scan reads their pages. For example, a date range can exclude a
-  group whose latest date is too early. Quixote writes these statistics for
-  every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
+  group whose latest date is too early. Quixote writes null counts for every
+  column, and bounds for every type. A group has no bounds for a column that holds
+  only nulls or only NaNs, and some very long values have no maximum (see below).
+  Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
 - Bounds of INT96 timestamps are not used, because programs wrote them in different orders.
   A dictionary without any value that passes the filter still lets the scan skip its pages.
