@@ -91,6 +91,9 @@ class QueryState {
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
+  // `complete` becomes true when the caller can take the whole result. From then on no context looks for work. It lives as
+  // long as the contexts, or is null if there is no such moment. Comes before the query starts.
+  void SetComplete(const std::atomic<bool>* complete) noexcept { complete_ = complete; }
   std::size_t UsualContexts() const noexcept { return usual_contexts_; }
   bool HasExtraContexts() const noexcept { return usual_contexts_ < context_count_; }
   // How many may read for a caller that takes the rows as they come, and may want only the first ones.
@@ -152,6 +155,7 @@ class QueryState {
   std::atomic<std::size_t> wanted_contexts_{context_count_};
   std::atomic<const std::atomic<bool>*> caller_waits_{nullptr};  // see CallerAsks()
   std::atomic<std::size_t> begun_parts_{0};                      // since the caller last got rows
+  const std::atomic<bool>* complete_ = nullptr;                  // see SetComplete()
   std::exception_ptr error_;
   std::size_t pending_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
@@ -216,7 +220,8 @@ struct RuntimeAccess {
   static std::shared_ptr<QueryState> Start(const SessionBinding& binding, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
-      std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX);
+      std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
+      const std::atomic<bool>* complete = nullptr);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

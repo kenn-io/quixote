@@ -234,6 +234,9 @@ struct RuntimeState : MemoryObserver {
     const auto self = reinterpret_cast<uintptr_t>(&query);
     for (const auto end = std::chrono::steady_clock::now() + time;;) {
       const auto owner = runnable.load(std::memory_order_acquire);
+      // When the result is complete, only the caller can go on. It ends the query itself if no context runs any more, and
+      // else it has to sleep once more.
+      if (query.complete_ && query.complete_->load(std::memory_order_acquire)) return false;
       if (query.IsTerminal() || cleanup_due.load(std::memory_order_relaxed) || (owner && owner != self) ||
           query.has_cpu_ready_.load(std::memory_order_acquire) ||
           !cpu->CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) return false;
@@ -1490,7 +1493,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
-    std::size_t usual_contexts) {
+    std::size_t usual_contexts, const std::atomic<bool>* complete) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1501,6 +1504,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
   query->SetExtra(usual_contexts);
+  query->SetComplete(complete);
   {
     if (runtime->IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
