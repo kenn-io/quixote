@@ -842,7 +842,7 @@ class OuterParts {
 
  private:
   bool IsOuter(const ExprAst& ast) {
-    if (ast.kind == ExprKind::Column || ContainsSubquery(ast) || ContainsWindow(ast)) return false;
+    if ((ast.kind == ExprKind::Column && !NamesField(outer_, ast)) || ContainsSubquery(ast) || ContainsWindow(ast)) return false;
     bool some = false, all = true;
     ForEachColumn(ast, [&](const ExprAst& c) {
       some = true;

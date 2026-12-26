@@ -2774,12 +2774,7 @@ template <class F>
 void ForEachSubquery(const ExprAst& ast, const F& f) {
   detail::CheckStack(ast.nesting);
   if (ast.subquery) f(ast);
-  for (const auto& a : ast.args) ForEachSubquery(a, f);
-  if (ast.filter) ForEachSubquery(*ast.filter, f);
-  if (ast.window) {
-    for (const auto& p : ast.window->partition_by) ForEachSubquery(p, f);
-    for (const auto& o : ast.window->order_by) ForEachSubquery(o.expr, f);
-  }
+  ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
 }
 
 // With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.

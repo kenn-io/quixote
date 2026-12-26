@@ -7,6 +7,7 @@ import quixote as qe
 
 T = pa.table({"id": range(1, 11), "g": [1, 1, 2, 2, 2, None, 3, 3, None, 4], "h": ["a", "b", "a", "a", None, "b", "b", "b", "a", "c"],
               "v": [5, 7, 1, None, 9, 4, None, None, 12, 3]})
+S = pa.table({"s": [{"a": 1, "b": 2}, {"a": 1, "b": 9}, {"a": 2, "b": 4}, {"a": 7, "b": 5}, None], "v": [1, 2, 3, 4, 5]})
 U = pa.table({"g": [0, 1, 1, 2, 2, None, 3, 5], "h": ["a", "a", "b", "b", None, "a", "c", "b"], "v": [3, 12, 5, 7, 10, 4, 16, 0]})
 
 
@@ -14,7 +15,7 @@ U = pa.table({"g": [0, 1, 1, 2, 2, None, 3, 5], "h": ["a", "a", "b", "b", None, 
 def connections():
     with qe.Session() as session, duckdb.connect() as duck:
         for connection in (session, duck):
-            for name, table in (("t", T), ("u", U), ("none", T.slice(0, 0))):
+            for name, table in (("t", T), ("u", U), ("st", S), ("none", T.slice(0, 0))):
                 connection.register(name, table)
         yield session, duck
 
@@ -80,6 +81,15 @@ def test_computed_keys(connections, key, condition):
     compare(connections, f"SELECT count(*) AS n, sum(t.v) AS s, {condition} AS c FROM t GROUP BY {key}")
 
 
+# With u, and with a table that has only one column, whose name is not the one of the field.
+@pytest.mark.parametrize("table", ["u", "(SELECT g FROM u)", "(SELECT g, g + 1 AS a FROM u)"])
+@pytest.mark.parametrize("key", ["s.a", "st.s.a", "s.a % 2", "s"])
+def test_fields_of_a_struct(connections, key, table):
+    field = key if key != "s" else "s.a"
+    compare(connections, f"SELECT {field} AS k, sum(v) AS n FROM st GROUP BY {key} HAVING EXISTS (SELECT 1 FROM {table} q WHERE q.g = {field})")
+    compare(connections, f"SELECT {field} AS k, (SELECT count(*) FROM {table} q WHERE q.g < {field} AND q.g < sum(s.b)) AS n FROM st GROUP BY {key}")
+
+
 @pytest.mark.parametrize("query", [
     # The aggregate makes a group of all rows.
     "SELECT (SELECT count(*) FROM u WHERE u.v > sum(t.v) / 10) AS c FROM t",
@@ -92,6 +102,9 @@ def test_computed_keys(connections, key, condition):
     "SELECT t.g FROM t GROUP BY t.g HAVING NOT EXISTS (SELECT count(t.g) FROM u WHERE u.g = t.g AND u.v > 9)",
     "SELECT t.g, EXISTS (SELECT 1 FROM u WHERE u.g = t.g AND u.v > 9 ORDER BY max(t.g)) AS e FROM t GROUP BY t.g",
     "SELECT t.g, EXISTS (SELECT max(t.g) + max(u.v) FROM u WHERE u.g = t.g AND u.v > 9) AS e FROM t GROUP BY t.g",
+    "SELECT t.g FROM t GROUP BY t.g HAVING EXISTS (SELECT rank() OVER (ORDER BY max(t.g)) FROM u WHERE u.g = t.g AND u.v > 9)",
+    "SELECT t.g FROM t GROUP BY t.g HAVING NOT EXISTS (SELECT sum(u.v) OVER (PARTITION BY u.h, sum(t.v)) FROM u WHERE u.g = t.g AND u.v > 9)",
+    "SELECT t.g FROM t GROUP BY t.g HAVING EXISTS (SELECT rank() OVER (ORDER BY max(u.v)) FROM u WHERE u.g = t.g AND u.v > 9)",
     "SELECT t.g, EXISTS (SELECT u.v + 1 AS z, count(DISTINCT t.v) FROM u WHERE u.g = t.g ORDER BY z) AS e FROM t GROUP BY t.g",
     # Beside a column of the subquery that is compared with an aggregate.
     "SELECT t.g FROM t GROUP BY t.g HAVING sum(t.v) + 5 IN (SELECT u.v + count(t.v) FROM u WHERE u.g = t.g)",
@@ -132,6 +145,7 @@ def test_names_of_columns(connections):
     ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM u w WHERE w.v = u.v AND w.v > sum(t.v)))",
      NotImplementedError, "belongs to the outer query|more than one query"),
     ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE u.v = t.v)", ValueError, "must appear in the GROUP BY clause"),
+    ("SELECT s.a FROM st GROUP BY s.a HAVING EXISTS (SELECT 1 FROM u WHERE u.v = s.b)", ValueError, "'s.b' must appear in the GROUP BY clause"),
     ("SELECT t.id, (SELECT count(*) FROM u WHERE u.v > sum(t.v)) FROM t", ValueError, "must appear in the GROUP BY clause"),
     ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE sum(u.v) > 3)", ValueError, "'sum' is not allowed here"),
 ])

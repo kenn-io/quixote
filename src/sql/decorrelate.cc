@@ -502,6 +502,11 @@ static bool ScopeHasColumn(const std::vector<ColumnRef>& columns, const ExprAst&
   return ast.physical.empty() ? ScopeHas(columns, ast) : std::ranges::find(columns, ast.physical, &ColumnRef::physical) != columns.end();
 }
 
+bool NamesField(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
+  return ast.kind == ExprKind::Column && ast.physical.empty() && !ast.qualifier.empty() &&
+         !ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true);
+}
+
 // Fails for a name that the grouped query around a subquery has, but not its groups.
 static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
   if (!ScopeHas(around.from, ast)) return;
@@ -511,7 +516,7 @@ static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& arou
   const auto name = detail::FoldAscii(ast.text);
   for (const auto& key : ResolveGroupKeys(sel, around.from)) {
     bool reads = false;
-    if (key.kind != ExprKind::Column) ForEachColumn(key, [&](const ExprAst& c) { reads = reads || detail::FoldAscii(c.text) == name; });
+    if (key.kind != ExprKind::Column || NamesField(around.from, key)) ForEachColumn(key, [&](const ExprAst& c) { reads = reads || detail::FoldAscii(c.text) == name; });
     if (!reads) continue;
     st.grouped_read = &around.sel;
     Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) + "' as a part of a computed group key of the query around it; "
@@ -548,6 +553,7 @@ void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vect
 }
 
 void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
+  detail::CheckStack(ast.nesting);
   if (IsAggregateCall(ast)) {
     bool other = false;
     const ExprAst* outer = nullptr;
@@ -559,8 +565,7 @@ void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vect
     if (outer && !other) FailOuterAggregate(st, ast, *outer);
     if (!outer) RefuseOuterAggregate(st, ast, own);  // its columns are gone after the grouping, and have their names
   }
-  for (const auto& a : ast.args) RefuseOuterAggregates(st, a, own);
-  if (ast.filter) RefuseOuterAggregates(st, *ast.filter, own);
+  ForEachPart(ast, [&](const ExprAst& part) { RefuseOuterAggregates(st, part, own); });
 }
 
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
@@ -2089,7 +2094,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (!ContainsAggregate(in)) return;
     const auto refuse_outer = [&](auto& self, const ExprAst& e) -> void {
       if (IsAggregateCall(e)) return RefuseOuterAggregate(st, e, cols);
-      for (const auto& arg : e.args) self(self, arg);
+      ForEachPart(e, [&](const ExprAst& part) { self(self, part); });
     };
     if (!st.outer_scopes.empty()) refuse_outer(refuse_outer, in);
     Fail(in.pos, error);

@@ -20,25 +20,6 @@ namespace {
                      "; call it in the SELECT list of a subquery in FROM", ErrorCode::NotImplemented);
 }
 
-template <class Visit>
-void ForEachPart(const WindowAst& window, const Visit& visit) {
-  for (const auto& p : window.partition_by) visit(p);
-  for (const auto& o : window.order_by) visit(o.expr);
-  if (const auto& frame = window.frame) {
-    if (frame->start.offset) visit(*frame->start.offset);
-    if (frame->end.offset) visit(*frame->end.offset);
-  }
-}
-
-// Calls `visit` for each expression in `ast` that `ast` evaluates itself. Subqueries are
-// planned on their own, but what IN or ANY compares with one belongs to `ast`.
-template <class Visit>
-void ForEachPart(const ExprAst& ast, const Visit& visit) {
-  for (const auto& arg : ast.args) visit(arg);
-  if (ast.filter) visit(*ast.filter);
-  if (ast.window) ForEachPart(*ast.window, visit);
-}
-
 // Whether `ast` evaluates its argument `i` for every row that it is evaluated for. AND, OR,
 // IN and the rest always evaluate all of them.
 bool AlwaysEvaluates(const ExprAst& ast, size_t i) {

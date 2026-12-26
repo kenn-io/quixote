@@ -639,6 +639,10 @@ class CteScope {
 // supported, are reported when they are bound there.
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
+// Whether `ast`, which names something in `cols`, is a field of a struct column there and not a column. As a group key
+// it is a computed one.
+bool NamesField(const std::vector<ColumnRef>& cols, const ExprAst& ast);
+
 // Settles the names in one condition of the ON of a join, before the tables after it are collected.
 // `starts` holds the first leaf of the join, and before it those of the joins around it that have it on
 // their right side. As in DuckDB, a name that no table of the join has belongs to the nearest table
@@ -703,6 +707,25 @@ class WithoutTablesBeside {
   PlannerState& st_;
   std::vector<PlannerState::OuterColumns> hidden_;
 };
+
+template <class Visit>
+void ForEachPart(const WindowAst& window, const Visit& visit) {
+  for (const auto& p : window.partition_by) visit(p);
+  for (const auto& o : window.order_by) visit(o.expr);
+  if (const auto& frame = window.frame) {
+    if (frame->start.offset) visit(*frame->start.offset);
+    if (frame->end.offset) visit(*frame->end.offset);
+  }
+}
+
+// Calls `visit` for each expression in `ast` that `ast` evaluates itself. Subqueries are
+// planned on their own, but what IN or ANY compares with one belongs to `ast`.
+template <class Visit>
+void ForEachPart(const ExprAst& ast, const Visit& visit) {
+  for (const auto& arg : ast.args) visit(arg);
+  if (ast.filter) visit(*ast.filter);
+  if (ast.window) ForEachPart(*ast.window, visit);
+}
 
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except
 // for the left side of IN, ANY and ALL.
