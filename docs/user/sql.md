@@ -213,8 +213,11 @@ SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
   and `LIMIT`. As a key of `GROUP BY` it runs before the groups.
 - It cannot stand in `WHERE`, in an aggregate, in a window function or before `IN` and
   `ANY` with a subquery. Call it in a subquery in `FROM` and use the column there.
-- Not supported yet: `unnest` of a struct or of an outer query's list, more than one
-  level at a time, and `LEFT JOIN unnest(...)` with another condition than `true`.
+- A subquery can take apart a list of the outer query, as in
+  `(SELECT max(x) FROM unnest(t.scores) AS u(x))`. Its list cannot read a table before it
+  as well. Take what it reads of the outer query into a table then:
+  `FROM (SELECT t.scores AS l) s, other, unnest(s.l[other.n:])`.
+- Not supported yet: `unnest` of a struct, and more than one level at a time.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
@@ -638,6 +641,10 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   join. Without an equality between the two queries that join tests every pair of
   rows.
 
+- An aggregate that reads only outer columns belongs to the outer query, also in a
+  subquery: `HAVING EXISTS (SELECT 1 FROM budgets b WHERE b.amount < sum(o.amount))`.
+  A subquery can read a computed group key in the same way, if it is written as in
+  `GROUP BY`.
 - A subquery in its `FROM`, and each part of a `UNION`, `INTERSECT` or `EXCEPT`, can
   read the outer query too:
   `(SELECT sum(n) FROM (SELECT o.amount AS n FROM orders o WHERE o.cust = c.id UNION ALL SELECT 1) q)`.
@@ -648,9 +655,7 @@ Not supported yet, each with an error that names the form: reading the outer que
 from `GROUP BY`, `VALUES`, a common table expression, the `ON` of a join in `FROM` or
 a subquery further in. A correlated subquery that is not a plain `EXISTS` on an
 equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
-SETS`. An aggregate that reads only outer columns belongs to the outer query, and
-is refused too. After `GROUP BY`, a subquery reads the keys that are columns. For a
-computed key, group in a subquery in `FROM` first.
+SETS`.
 
 ### Joins and common table expressions
 

@@ -1084,21 +1084,134 @@ void ASourceReusesItsMemory() {
   }
 }
 
-// A batch does not have the schema that the source had. Its release function waits until the source is cancelled.
-void AChangedSchemaIsToldFirst() {
+// Until the query knows that a call has failed, its contexts still come by: the other sources wake them all the time. None
+// may call the source again. It has ended, and that would pass for the end of its rows. Without that rule, about every
+// fifth run makes such a call.
+void NobodyCallsASourceThatHasFailed() {
+  auto runtime = Observed::Make({4, 1, 64 * MiB});
+  for (int run = 0; run < 200; ++run) {
+    Session session(runtime, 32 * MiB);
+    std::atomic<int> calls{0};
+    // Not opened by the query, so that each call gets here.
+    session.RegisterQuery("a", session.FromSource(std::make_shared<Endless>(calls, 1, [](int call) {
+      if (call) throw std::out_of_range("the server is gone");
+    })));
+    std::string sql = "SELECT a.x FROM range(10) AS r JOIN a ON a.x = r.range";
+    for (const std::string name : {"b", "c", "d", "e", "f", "g"}) {
+      session.RegisterQuery(name, session.FromSource(std::make_shared<Source>(Cells(50, Cell(2)), [] {})));
+      sql += " JOIN " + name + " ON " + name + ".x = r.range";
+    }
+    bool failed = false;
+    try { (void)session.Sql(sql).Collect(); }
+    catch (const std::out_of_range&) { failed = true; }
+    CHECK(failed);
+    CHECK(calls == 2);
+  }
+}
+
+// The same within one call, which can be one of a function too.
+void ACallWaitsForItsOwnMemory() {
+  const auto lets_go_and_waits = [] {
+    std::latch gone{1};
+    {
+      const std::shared_ptr<int64_t> value(new int64_t(1), [&](auto* data) { gone.count_down(); delete data; });
+      const auto memory = detail::Buffer::Import(std::make_shared<detail::MemoryLedger>(), value, std::as_bytes(std::span(value.get(), 1)));
+    }
+    gone.wait();
+  };
+  struct Waits final : BatchSource {
+    explicit Waits(std::function<void()> body) : body(std::move(body)) {}
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override {
+      body();
+      if (calls++ == 20) return {};
+      return Row(1);
+    }
+    void RequestCancel() noexcept override {}
+    const std::function<void()> body;
+    int calls = 0;
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  Session session(runtime, 32 * MiB);
+  session.RegisterFunction("acme_waits", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<Function>(lets_go_and_waits); }});
+  session.RegisterQuery("t", From(session, std::make_shared<Waits>(lets_go_and_waits)));
+  CHECK(Values(session.Sql("SELECT CAST(sum(acme_waits(x)) AS BIGINT) AS n FROM t").Collect()) == Cells{20});
+}
+
+// A source can also keep memory until it is destroyed, which the engine does at the end of the read. That is no call of the
+// application: the query has to know of the end before a release function runs, which can wait for the result.
+void AResultComesBeforeTheMemoryOfItsSource() {
+  struct Keeps final : BatchSource {
+    explicit Keeps(std::function<void()> release)
+        : value(new int64_t(1), [release = std::move(release)](auto* data) { release(); delete data; }),
+          memory(detail::Buffer::Import(std::make_shared<detail::MemoryLedger>(), value, std::as_bytes(std::span(value.get(), 1)))) {
+      value.reset();
+    }
+    const Schema& schema() const override { return kX; }
+    std::optional<Batch> Next() override { return calls++ < 3 ? std::optional(Row(1)) : std::nullopt; }
+    void RequestCancel() noexcept override {}
+    std::shared_ptr<int64_t> value;
+    const detail::Buffer memory;
+    int calls = 0;
+  };
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  Session session(runtime, 32 * MiB);
+  const auto check = [&](const Query& query, int64_t sum, std::latch& received) {
+    auto stream = query.Select({Col("x").Sum()}).Stream();
+    CHECK(Values(Table::FromBatches(stream.schema(), {*stream.Next()})) == Cells{sum});
+    received.count_down();
+    CHECK(!stream.Next());
+  };
+  {
+    std::latch received{1};
+    check(session.FromSource(kX, [&](const ScanRequest&) { return std::make_shared<Keeps>([&] { received.wait(); }); }), 3, received);
+  }
+  // Memory that goes with a C stream: with the table in it, which our own export drops at the end, or when it is released.
+  for (const bool in_the_table : {true, false}) {
+    struct Stream { ArrowArrayStream rows{}; detail::Buffer memory; };
+    std::latch received{1};
+    auto stream = std::make_unique<Stream>();
+    std::shared_ptr<int64_t> value(new int64_t(7), [&](auto* data) { received.wait(); delete data; });
+    stream->memory = detail::Buffer::Import(std::make_shared<detail::MemoryLedger>(), value, std::as_bytes(std::span(value.get(), 1)));
+    std::vector<detail::Column> columns;
+    columns.emplace_back(stream->memory);
+    ExportTable(in_the_table ? Table::FromBatches(kX, {detail::MakeBatch(std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1 << 20), kX, 1, columns)})
+                             : Table::FromBatches(kX, {Row(7)}), &stream->rows);
+    columns.clear();
+    if (in_the_table) stream->memory = {};
+    value.reset();
+    ArrowArrayStream input{
+        [](ArrowArrayStream* s, ArrowSchema* out) { auto& rows = static_cast<Stream*>(s->private_data)->rows; return rows.get_schema(&rows, out); },
+        [](ArrowArrayStream* s, ArrowArray* out) { auto& rows = static_cast<Stream*>(s->private_data)->rows; return rows.get_next(&rows, out); },
+        [](ArrowArrayStream*) -> const char* { return nullptr; },
+        [](ArrowArrayStream* s) {
+          const std::unique_ptr<Stream> stream(static_cast<Stream*>(s->private_data));
+          stream->rows.release(&stream->rows);
+          s->release = nullptr;
+        },
+        stream.release()};
+    check(session.FromSource(ImportStream(&input)), 7, received);
+  }
+}
+
+// A batch does not have the schema that the source had, or the source throws while it holds one. Its release function waits
+// until the source is cancelled.
+void AnErrorIsToldFirst(bool throws) {
   struct Changing final : BatchSource {
-    Changing(int a) : at(a) {}
+    Changing(int a, bool t) : at(a), throws(t) {}
     const Schema& schema() const override { return kX; }
     std::optional<Batch> Next() override {
       const bool wrong = calls++ == at;
       const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(1, 1), [this, wrong](auto* data) { if (wrong) cancelled.wait(); delete data; });
       std::vector<detail::Column> columns;
       columns.emplace_back(detail::Buffer::Import(ledger, values, std::as_bytes(std::span(*values))));
+      if (wrong && throws) throw EngineError(ErrorCode::Type, "a broken row");
       return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), wrong ? other : kX, 1, columns);
     }
     void RequestCancel() noexcept override { cancelled.count_down(); }
     const Schema other{{{"y", Type::Int64, false, {}}}, {}};
     const int at;
+    const bool throws;
     int calls = 0;
     std::latch cancelled{1};
     std::shared_ptr<detail::MemoryLedger> ledger = std::make_shared<detail::MemoryLedger>();
@@ -1107,7 +1220,7 @@ void AChangedSchemaIsToldFirst() {
   for (const bool all : {false, true}) for (const int at : {0, 1, 5, 30}) {
     const Quick quick(all);
     Session session(runtime, 32 * MiB);
-    CHECK(Fails([&] { (void)session.FromSource(std::make_shared<Changing>(at)).Select({Col("x").Sum()}).Collect(); }).code() == ErrorCode::Type);
+    CHECK(Fails([&] { (void)session.FromSource(std::make_shared<Changing>(at, throws)).Select({Col("x").Sum()}).Collect(); }).code() == ErrorCode::Type);
   }
 }
 
@@ -1132,8 +1245,12 @@ int main(int count, char** names) {
       {"empty", EmptyBatchesCountToo},
       {"large", LargeArraysDoNotPileUp},
       {"no memory", ABatchNeedsNoMemoryToWait},
-      {"changed", AChangedSchemaIsToldFirst},
+      {"changed", [] { AnErrorIsToldFirst(false); }},
+      {"throws", [] { AnErrorIsToldFirst(true); }},
       {"reuses", ASourceReusesItsMemory},
+      {"failed", NobodyCallsASourceThatHasFailed},
+      {"waits for itself", ACallWaitsForItsOwnMemory},
+      {"result first", AResultComesBeforeTheMemoryOfItsSource},
       {"errors", AnErrorComesAfterTheRowsBeforeIt},
       {"calls end", ACancelEndsTheCalls},
       {"released", AStreamIsReleasedOnce},
