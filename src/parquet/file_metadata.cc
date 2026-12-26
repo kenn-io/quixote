@@ -1933,7 +1933,8 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
         const auto& name = roots[index].field.name;
         auto why = "cannot read the Parquet column '" + name + "': " + error.what();
         if (columns) throw EngineError(error.code(), why);
-        left_out.push_back({name, std::move(why)});
+        left_out.push_back({index, name, std::move(why), !roots[index].children.empty() && !IsList(roots[index].field) &&
+            !IsMap(roots[index].field) && roots[index].field.repetition_type != format::FieldRepetitionType::REPEATED});
         continue;
       }
       if (!plan->ids_by_name) throw;

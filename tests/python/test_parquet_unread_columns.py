@@ -46,12 +46,11 @@ def sql(session, text, **paths):
     return rows(session.sql(text))
 
 
-@pytest.mark.parametrize("nested", ["no", "list", "struct", "map"])
-@pytest.mark.parametrize("name", UNREAD)
+# PyArrow writes INT96 for this file only as a column.
+@pytest.mark.parametrize("name, nested", [(name, nested) for name in UNREAD for nested in ("no", "list", "struct", "map")
+                                          if name != "int96" or nested == "no"])
 def test_other_columns_can_be_read(tmp_path, name, nested):
     column, kind = UNREAD[name]
-    if nested != "no" and name == "int96":
-        pytest.skip("PyArrow writes INT96 for this file only as a column")
     if nested == "list":
         column = pa.ListArray.from_arrays(pa.array([0, 1, 2, 3], pa.int32()), column)
     elif nested == "struct":
@@ -90,14 +89,14 @@ def test_no_star_leaves_a_column_out(path):
         for query in ("SELECT * FROM t", "SELECT t.* FROM t", "SELECT * FROM t AS a JOIN u USING (i)", "SELECT a.* FROM t AS a, u",
                       "SELECT * EXCLUDE (i) FROM t", "WITH c AS (SELECT * FROM t) SELECT count(*) AS n FROM c",
                       "SELECT count(*) AS n FROM (SELECT * FROM t) AS q", "TABLE t", "SELECT i, other FROM u UNION ALL SELECT * FROM t",
-                      "SELECT * REPLACE (0 AS i) FROM t", "SELECT * FROM t AS a(p, q)", "SELECT * EXCLUDE (a.x) FROM t AS a, t AS b"):
+                      "SELECT * REPLACE (0 AS i) FROM t", "SELECT * FROM t AS a(p, q)", "SELECT q FROM t AS a(p, q)", "SELECT * EXCLUDE (a.x) FROM t AS a, t AS b"):
             with pytest.raises(NotImplementedError, match=unread):
                 sql(session, query)
         for statement in ("CREATE TABLE c AS SELECT * FROM t", "CREATE VIEW c AS SELECT * FROM t", "INSERT INTO u SELECT * FROM t"):
             with pytest.raises(NotImplementedError, match=unread):
                 session.execute(statement)
         columns = [(row["column_name"], row["column_type"]) for row in sql(session, "DESCRIBE t")]
-        assert columns == [("i", "int64"), ("s", "utf8"), ("x", "cannot be read")]
+        assert columns == [("i", "int64"), ("x", "cannot be read"), ("s", "utf8")]
         assert sql(session, "SELECT u.* FROM t JOIN u USING (i)") == [{"i": 1, "other": 7}]
         assert sql(session, "SELECT * EXCLUDE (x, s) FROM t JOIN u USING (i)") == [{"i": 1, "other": 7}]
         assert sql(session, "SELECT * EXCLUDE (a.x, b.x, s) FROM t AS a, t AS b WHERE a.i + b.i = 6") == [{"i": 3, "i_1": 3}]
@@ -125,15 +124,69 @@ def test_no_other_column_stands_in_for_it(path):
         session.execute("CREATE TABLE u AS SELECT 1::BIGINT AS i, 7::BIGINT AS x")
         with pytest.raises(ValueError, match="ambiguous column reference: x"):
             sql(session, "SELECT x FROM u JOIN t ON u.i = t.i")
-        with pytest.raises(ValueError, match="ambiguous column reference: x"):
-            sql(session, "SELECT t.i FROM u, t WHERE x = 7")
+        for query in ("SELECT t.i FROM u, t WHERE x = 7", "SELECT u.i FROM u JOIN t ON x = 7 AND t.i = 1"):
+            with pytest.raises(ValueError, match="ambiguous column reference: x"):
+                sql(session, query)
         assert sql(session, "SELECT u.x FROM u JOIN t ON u.i = t.i") == [{"x": 7}]
+        # It has a place, so names by position mean the same columns as if it could be read.
+        assert sql(session, "SELECT p, r FROM t AS a(p, q, r) WHERE p = 2") == [{"p": 2, "r": "b"}]
+        assert sql(session, "SELECT * REPLACE ('no' AS x) FROM t WHERE i = 2") == [{"i": 2, "x": "no", "s": "b"}]
         for query in ("SELECT i FROM u WHERE i IN (SELECT x FROM t)", "SELECT (SELECT max(x) FROM t) AS m FROM u", "SELECT i AS x FROM t WHERE x = 1",
-                      "SELECT i AS x FROM t GROUP BY x", "SELECT u.i FROM u JOIN t ON x = 7 AND t.i = 1", "SELECT x.a FROM t", "SELECT x.* FROM t",
+                      "SELECT i AS x FROM t GROUP BY x", "SELECT x.* FROM t",
                       "SELECT i FROM u WHERE i = (SELECT count(*) FROM t WHERE t.x IS NULL)", "SELECT i FROM u WHERE EXISTS (SELECT 1 FROM t WHERE x = 7)", "SELECT u.i FROM u JOIN t USING (x)",
                       "SELECT i FROM u NATURAL JOIN t", "SELECT i FROM t NATURAL JOIN u", "SELECT a.i FROM t AS a NATURAL JOIN t AS b"):
             with pytest.raises(NotImplementedError, match=unread):
                 sql(session, query)
+
+
+def test_a_struct_that_cannot_be_read(tmp_path):
+    """A name with a dot can mean its field, also if another table has a struct of this name that can be read."""
+    unread = "cannot read the Parquet column 'x'"
+    struct = pa.StructArray.from_arrays([pa.array([1, 2, 3]), UNREAD["uuid"][0]], names=["a", "b"])
+    path = write(tmp_path / "t.parquet", struct)
+    with qe.Session() as session:
+        session.register("t", path)
+        session.execute("CREATE TABLE u AS SELECT 1::BIGINT AS i, struct_pack(a := 7) AS x")
+        for query in ("SELECT x.a FROM t", "SELECT x.* FROM t", "SELECT t.i FROM t WHERE x.a = 1", "SELECT i FROM u WHERE EXISTS (SELECT 1 FROM t WHERE x.a = 7)"):
+            with pytest.raises(NotImplementedError, match=unread):
+                sql(session, query)
+        for query in ("SELECT x.a FROM t, u", "SELECT t.i FROM t, u WHERE x.a = 7", "SELECT t.i FROM u JOIN t ON x.a = 7"):
+            with pytest.raises(ValueError, match="ambiguous column reference"):
+                sql(session, query)
+        assert sql(session, "SELECT u.x.a AS a FROM t JOIN u USING (i)") == [{"a": 7}]
+
+
+def test_names_that_differ_only_in_case(tmp_path):
+    path = write(tmp_path / "t.parquet", UNREAD["uuid"][0], X=pa.array([4, 5, 6]))
+    with qe.Session() as session:
+        session.register("t", path)
+        for query in ("SELECT x FROM t", "SELECT X FROM t", "SELECT t.X FROM t", "SELECT i FROM t WHERE t.x = 4"):
+            with pytest.raises(ValueError, match="ambiguous column reference"):
+                sql(session, query)
+        assert sql(session, "SELECT sum(i) AS n FROM t") == [{"n": 6}]
+
+
+def test_a_subquery_that_reads_the_outer_query(path):
+    with qe.Session() as session:
+        session.register("t", path)
+        session.execute("CREATE TABLE u AS SELECT 1::BIGINT AS i, 7::BIGINT AS x")
+        # The x of the subquery is that of u, and nobody reads the other one.
+        assert sql(session, "SELECT i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i = t.i AND x = 7)") == [{"i": 1}]
+        assert sql(session, "SELECT (SELECT sum(x) FROM u WHERE u.i = t.i) AS n FROM t ORDER BY i LIMIT 1") == [{"n": 7}]
+        with pytest.raises(NotImplementedError, match="cannot read the Parquet column 'x'"):
+            sql(session, "SELECT i FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.i = u.i AND x IS NULL)")
+
+
+def test_nobody_reads_it_for_nothing(path):
+    """These carry all columns of the file through several steps."""
+    with qe.Session() as session:
+        session.register("t", path)
+        for query, rows in (("SELECT i, row_number() OVER (PARTITION BY s ORDER BY i) AS n FROM t ORDER BY i LIMIT 1", [{"i": 1, "n": 1}]),
+                            ("SELECT i, (SELECT count(*) FROM t) AS n FROM t WHERE i = 3", [{"i": 3, "n": 3}]),
+                            ("SELECT a.i FROM t AS a FULL JOIN t AS b USING (i) WHERE b.s = 'b'", [{"i": 2}]),
+                            ("SELECT i FROM t WHERE i IN (SELECT i + 1 FROM t) ORDER BY i DESC LIMIT 1", [{"i": 3}]),
+                            ("SELECT DISTINCT ON (s) i FROM t WHERE s = 'a'", [{"i": 1}])):
+            assert sql(session, query) == rows
 
 
 def test_all_files_have_the_same_columns(tmp_path, path):

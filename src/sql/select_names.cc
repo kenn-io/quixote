@@ -41,8 +41,7 @@ uint32_t ChildDepth(const ExprAst& ast) {
 
 // Hidden columns are the planner's own, or repeat a visible one that USING merged.
 bool HasName(const std::vector<ColumnRef>& cols, std::string_view folded) {
-  return std::ranges::any_of(cols, [&](const ColumnRef& c) { return !c.hidden && c.folded_name == folded; }) ||
-         FindUnread(cols, "", folded);
+  return std::ranges::any_of(cols, [&](const ColumnRef& c) { return !c.hidden && c.folded_name == folded; });
 }
 
 bool IsUnqualifiedName(const ExprAst& ast) {

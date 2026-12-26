@@ -929,6 +929,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.type.id() == TypeId::Decimal128) binding.field.name = DecimalString(node.decimal, node.type.scale());
     return binding;
   }();
+  if (node.op == Op::Unreadable) {
+    result->type = node.type;
+    result->nullable = true;
+    result->text = node.name;
+    return {result, {"unreadable", node.type, true, {}}};
+  }
   if (node.op == Op::TypedNull) {
     result->type = node.type;
     result->nullable = true;

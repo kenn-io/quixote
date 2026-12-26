@@ -171,23 +171,38 @@ StatementState::StatementState(const detail::ActiveStatement& active, detail::Ca
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names) {
+                    const std::vector<std::string>* override_names, const detail::UnreadColumns* unread) {
   const auto& sc = q.schema();
-  const size_t named = override_names ? override_names->size() : 0;
-  if (named > sc.fields.size()) throw EngineError(ErrorCode::Invalid, TooManyNames(named, sc.fields.size()));
+  const size_t named = override_names ? override_names->size() : 0, others = unread ? unread->size() : 0;
+  const size_t total = sc.fields.size() + others;
+  if (named > total) throw EngineError(ErrorCode::Invalid, TooManyNames(named, total));
   std::vector<Expr> proj;
-  proj.reserve(sc.fields.size());
+  proj.reserve(total);
   out_cols.clear();
-  out_cols.reserve(sc.fields.size());
+  out_cols.reserve(total);
   const std::string fq = detail::FoldAscii(qualifier);
-  for (size_t i = 0; i < sc.fields.size(); ++i) {
-    const auto& f = sc.fields[i];
-    std::string disp = i < named ? (*override_names)[i] : f.name;
+  for (size_t i = 0, other = 0; i < total; ++i) {
     std::string phys = st.FreshCol("__c");
+    if (other < others && (*unread)[other].place == i) {
+      const auto& column = (*unread)[other++];
+      // A name with a dot can mean a field of a struct. Nothing else depends on the type.
+      auto type = column.is_struct ? Type::Struct({{column.name, Type::Boolean, true, {}}}) : Type::Boolean;
+      proj.push_back(detail::ExprAccess::Unreadable(type, column.why).Alias(phys));
+      const std::string disp = i < named ? (*override_names)[i] : column.name;
+      out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type)});
+      out_cols.back().unreadable = std::make_shared<const std::string>(column.why);
+      continue;
+    }
+    const auto& f = sc.fields[i - other];
+    std::string disp = i < named ? (*override_names)[i] : f.name;
     proj.push_back(Col(f.name).Alias(phys));
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, f.type, f.nullable, false});
   }
   return q.Select(std::move(proj));
+}
+
+void RequireReadable(const ColumnRef& column, Position pos) {
+  if (column.unreadable) Fail(pos, *column.unreadable, ErrorCode::NotImplemented);
 }
 
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
@@ -203,17 +218,6 @@ ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos)
   access.args = {std::move(value), std::move(name)};
   SetNesting(access);
   return access;
-}
-
-const detail::UnreadColumn* FindUnread(const std::vector<ColumnRef>& cols, std::string_view qualifier,
-                                       std::string_view name) {
-  const void* last = nullptr;
-  for (const auto& c : cols) {
-    if (!c.unread || c.unread.get() == last || (!qualifier.empty() && c.folded_qualifier != qualifier)) continue;
-    last = c.unread.get();
-    for (const auto& column : *c.unread) if (detail::FoldAscii(column.name) == name) return &column;
-  }
-  return nullptr;
 }
 
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
@@ -244,13 +248,6 @@ const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_v
           ++hits;
         }
       }
-    }
-  }
-  if (hits == 0 || qualifier.empty()) {
-    if (const auto* unread = FindUnread(cols, fq, fn)) {
-      // Not a column further out either, if this is a subquery: the name is that of this one.
-      if (hits == 0) Fail(pos, unread->why, ErrorCode::NotImplemented);
-      hits = 2;
     }
   }
   if (hits == 1) return match;
@@ -321,13 +318,10 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   return q;
 }
 
-// Tells the columns of a relation over `files` which ones are missing there. `aliases` are names by position, or null.
-void NoteUnread(const Query& files, std::vector<ColumnRef>& cols, const std::vector<std::string>* aliases, Position pos) {
+// The columns that the files behind this query have besides. Null if there are none, or if it does not read files.
+std::shared_ptr<const detail::UnreadColumns> UnreadOf(const Query& files) {
   const auto& input = detail::QueryAccess::Data(files).input;
-  const auto unread = input && input->scan ? input->scan->unread() : nullptr;
-  if (!unread) return;
-  if (aliases) Fail(pos, unread->front().why + ". New names for the columns need all of them", ErrorCode::NotImplemented);
-  for (auto& c : cols) c.unread = unread;
+  return input && input->scan ? input->scan->unread() : nullptr;
 }
 
 // Thrown only while the types of parameters are found, when an argument of a table function has no
@@ -542,9 +536,9 @@ std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, 
 Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject& obj, bool is_temp,
                             std::string qualifier, const std::vector<std::string>* col_aliases, Position pos) {
   // A table, a registered query or a file: every read of it gives the same rows.
-  auto read = [&](Query q) {
+  auto read = [&](Query q, const detail::UnreadColumns* unread = nullptr) {
     std::vector<ColumnRef> cols;
-    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
+    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases, unread);
     auto keys = DeclaredKeys(obj, cols);
     Relation rel{q, std::move(cols), std::move(keys)};
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
@@ -554,9 +548,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) return read(r->query);
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
     const auto files = ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths);
-    auto rel = read(files);
-    NoteUnread(files, rel.columns, col_aliases, pos);
-    return rel;
+    return read(files, UnreadOf(files).get());
   }
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
   const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +
@@ -840,11 +832,12 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
     const auto fn = detail::FoldAscii(ast.text);
     bool matched = false;
     for (size_t i = 0; i < leaves.size(); ++i) {
-      if (FindUnread(leaves[i].columns, fq, fn) || std::ranges::any_of(leaves[i].columns, [&](const ColumnRef& c) {
-            return c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq);
-          })) {
-        deps.insert(i);
-        matched = true;
+      for (const auto& c : leaves[i].columns) {
+        if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
+          deps.insert(i);
+          matched = true;
+          break;
+        }
       }
     }
     // Mirror BindExpr's struct-field fallback (struct_col.field) when no table-qualified column matched.
@@ -1190,14 +1183,6 @@ const detail::BoundPlan* FilteredScan(const Query& query) {
 // The names a NATURAL JOIN of these inputs joins on, in the order of the left one.
 std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation& right, Position pos) {
   std::vector<std::string> names;
-  for (const auto& [side, other] : {std::pair(&left, &right), std::pair(&right, &left)})
-    for (const auto& c : side->columns)
-      if (!c.hidden && !c.second_name)
-        if (const auto* unread = FindUnread(other->columns, "", c.folded_name)) Fail(pos, unread->why, ErrorCode::NotImplemented);
-  for (const auto& c : left.columns)
-    if (c.unread)
-      for (const auto& column : *c.unread)
-        if (FindUnread(right.columns, "", detail::FoldAscii(column.name))) Fail(pos, column.why, ErrorCode::NotImplemented);
   for (const auto& c : left.columns) {
     if (!c.hidden && !c.second_name && std::ranges::any_of(right.columns, [&](const ColumnRef& other) {
           return !other.hidden && !other.second_name && other.folded_name == c.folded_name;
@@ -1237,6 +1222,8 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
     for (const auto& uname : using_cols) {
       const auto* lc = ResolveColumn(left.columns, "", uname, ref.pos);
       const auto* rc = ResolveColumn(right.columns, "", uname, ref.pos);
+      RequireReadable(*lc, ref.pos);
+      RequireReadable(*rc, ref.pos);
       const size_t li = static_cast<size_t>(lc - left.columns.data());
       const size_t ri = static_cast<size_t>(rc - right.columns.data());
       const Type common = lc->untyped_null ? rc->type
@@ -1796,9 +1783,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
-      const Query files = q;
-      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
-      NoteUnread(files, cols, aliases, ref.pos);
+      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases, UnreadOf(q).get());
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Join: {
@@ -1896,9 +1881,9 @@ static std::pair<const ColumnRef*, std::vector<ColumnRef>> FieldsOfStar(const Ex
                                                                        const std::vector<ColumnRef>& cols) {
   const auto folded = detail::FoldAscii(star.qualifier);
   if (folded.empty() || std::ranges::find(cols, folded, &ColumnRef::folded_qualifier) != cols.end()) return {};
-  if (const auto* unread = FindUnread(cols, "", folded)) Fail(star.pos, unread->why, ErrorCode::NotImplemented);
   if (std::ranges::none_of(cols, [&](const auto& c) { return !c.hidden && c.folded_name == folded; })) return {};
   const auto* column = ResolveColumn(cols, "", star.qualifier, star.pos);
+  RequireReadable(*column, star.pos);
   if (column->type.id() != TypeId::kStruct)
     Fail(star.pos, star.qualifier + ".* needs a table or a struct, but the column '" + column->name + "' is " +
                        column->type.ToString(), ErrorCode::Type);
@@ -1943,18 +1928,6 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           return source != cols.end() && exclude(*source);
         });
       };
-      // What the star would leave out without a word.
-      std::vector<std::pair<std::string_view, const void*>> seen;
-      for (const auto& c : cols) {
-        if (value || !c.unread || (!fq.empty() && c.folded_qualifier != fq)) continue;
-        const std::pair<std::string_view, const void*> files(c.folded_qualifier, c.unread.get());
-        if (std::ranges::find(seen, files) != seen.end()) continue;
-        seen.push_back(files);
-        for (const auto& column : *c.unread) {
-          if (exclude({c.qualifier, c.folded_qualifier, column.name, detail::FoldAscii(column.name), {}})) continue;
-          Fail(it.expr.pos, column.why + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
-        }
-      }
       for (const auto& c : value ? fields : cols) {
         if (c.second_name || (!fq.empty() && c.folded_qualifier != fq)) continue;
         if (!c.hidden || !fq.empty()) ++matched;
@@ -1979,6 +1952,8 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           expanded.expr = it.expr.args[i];
           expanded.alias = it.replace[i];
         }
+        if (c.unreadable && expanded.expr.physical == c.physical)
+          Fail(it.expr.pos, *c.unreadable + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
         out.push_back(std::move(expanded));
       }
       if (matched == 0) {
@@ -4450,10 +4425,8 @@ Table BuildDescribe(const Relation& rel, const std::vector<std::string>& key = {
       if (f.name == c.physical) nullable = f.nullable;
     }
     const bool in_key = std::ranges::find(key, c.physical) != key.end();
-    rows.push_back({c.name, c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
+    rows.push_back({c.name, c.unreadable ? "cannot be read" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
   }
-  if (!rel.columns.empty() && rel.columns.front().unread)
-    for (const auto& column : *rel.columns.front().unread) rows.push_back({column.name, "cannot be read", "YES", ""});
   return MakeUtf8Table({"column_name", "column_type", "null", "key"}, std::move(rows));
 }
 

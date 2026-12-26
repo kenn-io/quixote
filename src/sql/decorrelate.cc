@@ -11,7 +11,6 @@
 #include "query.h"
 #include "regex_engine.h"
 #include "temporal.h"
-#include "scan.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <charconv>
@@ -476,7 +475,6 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   for (const auto& c : cols) {
     if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) return true;
   }
-  if (FindUnread(cols, fq, fn) || (!fq.empty() && FindUnread(cols, "", fq))) return true;
   for (const auto& c : cols) {
     if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq && c.type.id() == TypeId::kStruct) return true;
   }
@@ -769,7 +767,6 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
     const size_t end = level + 1 < starts.size() ? starts[level + 1] : leaves.size();
     std::vector<ColumnRef> columns, parents;  // for s.f: f of the table s, or else each column s; for n: the table n
     for (size_t i = starts[level]; i < end; ++i) {
-      if (const auto* unread = FindUnread(leaves[i].columns, fq, fn)) Fail(name.pos, unread->why, ErrorCode::NotImplemented);
       for (const auto& c : leaves[i].columns) {
         if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) columns.push_back(c);
         else if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq) parents.push_back(c);
@@ -2596,7 +2593,8 @@ WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::
 }
 
 namespace {
-BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type) {
+BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type, Position pos = {}) {
+  RequireReadable(c, pos);
   if (c.untyped_null && st.inferred_params && st.params.empty()) {
     ++st.param_refs_seen;
     if (expected_type) {
@@ -2697,7 +2695,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Column: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       if (!ast.physical.empty()) {
         for (const auto& c : cols) {
-          if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type);
+          if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type, ast.pos);
         }
         Fail(ast.pos, "internal error: missing physical column " + ast.physical, ErrorCode::Internal);
       }
@@ -2724,6 +2722,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // Fallback: struct_col.field when qualifier matches an unqualified struct column.
         if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true)) {
           if (sc->type.id() == TypeId::kStruct) {
+            RequireReadable(*sc, ast.pos);
             const auto target_f = detail::FoldAscii(ast.text);
             for (const auto& f : sc->type.fields()) {
               if (detail::FoldAscii(f.name) == target_f) {
@@ -2742,12 +2741,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);
       }
-      return BindColumnRef(st, *c, expected_type);
+      return BindColumnRef(st, *c, expected_type, ast.pos);
     }();
 
     case ExprKind::Outer:
       for (const auto& c : cols) {
-        if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type);
+        if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type, ast.pos);
       }
       Fail(ast.pos, "internal error: missing outer column " + ast.text, ErrorCode::Internal);
 
