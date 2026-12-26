@@ -360,8 +360,8 @@ class ColumnEncoder {
     next_number_ = plain_bytes_ = 0;
     other_share_.reset();
     other_cost_.reset();
-    first_compared_ = 0;
-    clear_ = false;
+    first_compared_ = first_entries_ = 0;
+    clear_ = copied_ = grows_ = false;
     prepared_ = false;
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const EncodingOptions& options) {
@@ -868,6 +868,7 @@ class ColumnEncoder {
       if (entries > most_entries || bytes > most_bytes || loses(entries, bytes)) return false;
     }
 
+    if (!before) first_entries_ = dictionary_->size();
     if (!enough) return true;
     const auto entries = double(dictionary_->size()), bytes = double(dictionary_->bytes(lane));
     // If new ones come more and more seldom, there is an end to them. In a sorted column they keep coming.
@@ -886,22 +887,26 @@ class ColumnEncoder {
     // Of texts nobody knows yet what their prefixes save.
     const auto numbers_size = now * scale * std::bit_width(static_cast<uint64_t>(at_the_end) - 1) / 8;
     clear_ = lane && 5 * (at_the_end * bytes / entries + numbers_size) < plain_bytes_ * scale * other_share_.value_or(1);
-    if (scale <= 1 || other_cost_ || clear_) return true;
-    // Compare this page after compression as well. That saves the work for the others if the dictionary will lose.
-    first_compared_ = before;
-    compared_ = values.size();
-    other_cost_ = OtherCost(type, values, compression);
+    // One or two new values at the end of the first page can be the last ones. The next page will tell.
+    const bool grew = std::exchange(grows_, before ? entries > first_entries_ : entries > known + 2);
+    if (scale <= 1 || clear_) return true;
+    // Compare this page after compression as well. That saves the work for the others if the dictionary will lose. And
+    // compare it again if the first new value on a later page makes it harder to win.
+    if (!other_cost_) {
+      first_compared_ = before;
+      compared_ = values.size();
+      other_cost_ = OtherCost(type, values, compression);
+    } else if (!copied_ || lane != 4 || grew || !grows_) return true;
     return NumbersCost(compression) * now * scale / compared_ + EntriesCost(lane, compression) * at_the_end / entries <
-           1.2 * *other_cost_ * now * scale / compared_;
+           1.2 * *other_cost_ * OtherWeight(lane) * now * scale / compared_;
   }
 
   // What a page costs with the best other encoding. Values that are words have to be in raw_, which changes.
-  // Readers only copy words that are plain and that the codec does not make smaller. With a dictionary they have to look
-  // up each one. So it has to save a third there, and such a page counts for less than it has.
   double OtherCost(Type type, const PageValues& values, ParquetCompression compression) {
     Bytes page(raw_.get_allocator());
     std::shared_ptr<WriteDictionary> none;
     int64_t ignored = 0;
+    copied_ = false;
     const bool plain = EncodePageValues(type, values, false, none, page, raw_, ignored, false) == Plain &&
                        !TryDeltas(type, values.size(), compression);
     const auto size = raw_.size(), compressed = CompressedSize(raw_, compression);
@@ -910,8 +915,14 @@ class ColumnEncoder {
       const auto split = CompressedSize(page, compression);
       if (split < compressed) return PageCost(split, size);
     }
-    return PageCost(compressed, size) * (plain && values.lane && compressed == size ? 2 / 3.0 : 1);
+    copied_ = plain && values.lane && compressed == size;
+    return PageCost(compressed, size);
   }
+  // Readers only copy words that are plain and that the codec does not make smaller. With a dictionary they have to look
+  // up each one. So it has to save a third there, and such a page counts for less than it has. For words of four bytes a
+  // third is not enough: with 3,000 different ones, a sum took 1.2 times the cycles and the write 1.5 times. If the first
+  // page has all of them, a dictionary is no more work than it is for one page. Otherwise it has to save two thirds.
+  double OtherWeight(size_t lane) const { return !copied_ ? 1 : lane == 4 && grows_ ? 1 / 3.0 : 2 / 3.0; }
   // What the numbers of the same page cost, and the dictionary.
   double NumbersCost(ParquetCompression compression) {
     Bytes page(raw_.get_allocator());
@@ -959,7 +970,7 @@ class ColumnEncoder {
       raw_.resize(compared_ * lane);
       other_cost_ = OtherCost(type, PageValues{texts, raw_, lane}.Part(0, compared_), compression);
     }
-    const auto saved = clear_ ? std::numeric_limits<double>::infinity() : *other_cost_ - NumbersCost(compression);
+    const auto saved = clear_ ? std::numeric_limits<double>::infinity() : *other_cost_ * OtherWeight(lane) - NumbersCost(compression);
     if (saved <= 0) return false;
 
     Bytes page(raw_.get_allocator()), compressed(raw_.get_allocator());
@@ -1200,6 +1211,9 @@ class ColumnEncoder {
   std::optional<double> other_cost_;  // Of the page that is compared.
   size_t first_compared_ = 0, compared_ = 0;  // Its first number, and how many it has.
   bool clear_ = false;  // Whether the dictionary wins by so much that nothing has to be compared.
+  bool copied_ = false;  // Whether readers would only copy the values of the page that is compared.
+  size_t first_entries_ = 0;  // How many values the dictionary has after the first page.
+  bool grows_ = false;        // Whether later pages have more of them, as far as is known.
   bool prepared_ = false;
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;

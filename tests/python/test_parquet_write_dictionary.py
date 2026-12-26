@@ -142,8 +142,8 @@ def test_a_new_value_on_a_later_page(tmp_path, name):
     """The dictionary has the values of the whole row group, and each row group has its own."""
     kind, make = KINDS[name]
     generator = random.Random(1)
-    # The values of page p are 50 * p to 50 * p + 99. So half of them are new on every page.
-    order = [50 * (i // 1000) + generator.randrange(100) for i in range(8000)]
+    # The values of page p are 20 * p to 20 * p + 39. So half of them are new on every page.
+    order = [20 * (i // 1000) + generator.randrange(40) for i in range(8000)]
     table = pa.table({"x": pa.array([make(k) for k in order], kind)})
     path = tmp_path / "t.parquet"
     write(path, table, page_rows=1000, row_group_rows=5000, compression="uncompressed")
@@ -190,16 +190,34 @@ def test_a_dictionary_that_is_almost_too_large(tmp_path):
     assert [[footer.row_group(g).column(i).has_dictionary_page for g in range(3)] for i in range(3)] == [[True] * 3, [True] * 3, [False] * 3]
 
 
-@pytest.mark.parametrize("codec", ["uncompressed", "zstd"])
-def test_a_dictionary_saves_a_third_where_readers_only_copy(tmp_path, codec):
-    """The codec does not make these numbers smaller. Dictionaries with 1000 and 1500 of them save 44 and 28 percent."""
-    generator, rows = random.Random(6), 4000
-    table = pa.table({str(n): pa.array(generator.choices([generator.getrandbits(32) for _ in range(n)], k=rows), pa.uint32())
-                      for n in (1000, 1500)})
+@pytest.mark.parametrize("codec, kind, saves, loses", [("uncompressed", pa.uint32(), 200, 500), ("zstd", pa.uint32(), 200, 500),
+                                                       ("uncompressed", pa.timestamp("us"), 1500, 3500)])
+def test_a_dictionary_saves_much_where_readers_only_copy(tmp_path, codec, kind, saves, loses):
+    """The codec does not make these numbers smaller. Of 4 bytes a dictionary has to save two thirds, if the first page does
+    not have all values. These save 70 and 61 percent. Of 8 bytes it has to save a third, and these save 51 and 25. Zstd
+    finds repeated values of 8 bytes, so readers have to unpack them anyway."""
+    generator, rows = random.Random(6), 4500
+    values = {n: pa.array([generator.getrandbits(kind.bit_width - 1) for _ in range(n)], pa.int64()).cast(kind) for n in (saves, loses)}
+    table = pa.table({str(n): column.take(pa.array(generator.choices(range(n), k=rows))) for n, column in values.items()})
     path = tmp_path / "t.parquet"
-    write(path, table, compression=codec, page_rows=1000)
+    write(path, table, compression=codec, page_rows=1500)
     footer = pq.read_metadata(path).row_group(0)
     assert [footer.column(i).has_dictionary_page for i in range(2)] == [True, False]
+
+
+def test_integers_with_a_few_thousand_values_are_copied(tmp_path):
+    """Zstd does not make them smaller, so readers only copy them. Snappy does, and then a dictionary is faster to read. It
+    also stays if the first page has all values."""
+    generator, rows = random.Random(7), 40_000
+    values = {n: generator.sample(range(2**31), n) for n in (900, 1500, 3000, 10_000)}
+    columns = {str(n): generator.choices(known, k=rows) for n, known in values.items()}
+    columns["3000, all at the start"] = values[3000] + generator.choices(values[3000], k=rows - 3000)
+    table = pa.table({name: pa.array(column, pa.int32()) for name, column in columns.items()})
+    for codec, expected in (("zstd", [True, False, False, False, True]), ("snappy", [True] * 5)):
+        path = tmp_path / f"{codec}.parquet"
+        write(path, table, compression=codec)
+        footer = pq.read_metadata(path).row_group(0)
+        assert [footer.column(i).has_dictionary_page for i in range(5)] == expected, codec
 
 
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd"])
