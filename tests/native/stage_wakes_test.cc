@@ -127,43 +127,47 @@ void ALongTextWaitsForMemory() {
   // After the batches without texts, the stage takes whole ones. The next one leaves a block of 512 KiB behind.
   std::vector<Cells> counts(8, Cells(4096, Cell(int64_t{0})));
   counts.insert(counts.end(), {Cells(4096, Cell(int64_t{200})), {kLong, int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}}, Cells(10, Cell(int64_t{5}))});
-  Fixture f(2);
-  f.session.RegisterTable("t", Counts(counts));
-  const auto sql = f.session.Sql("SELECT length(repeat('x', c)) AS x FROM t");
-  const auto& data = QueryAccess::Data(sql);
-  const auto output = std::make_shared<OutputState>();
-  auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit).invoke;
-  const auto ended = [&] {
-    std::lock_guard lock(output->mutex);
-    return output->table.has_value();
-  };
-  // The first context goes on until it keeps that. Then it sleeps, and again after the news of its own step. From there on
-  // the second one goes on, and only the engine wakes anybody.
-  int asleep = 0;
-  bool waited = false;
-  const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-    if (ended()) return InvokeResult::Finished;
-    if (asleep < 2 && index == 1) return InvokeResult::Ready;
-    if (asleep == 1) {
-      ++asleep;
-      return InvokeResult::Waiting;
-    }
-    const auto result = invoke(state, index);
-    if (!asleep) {
-      if (state.budget()->state()->used < 700 << 10) return result;
-      ++asleep;
-      return InvokeResult::Waiting;
-    }
-    waited |= index == 1 && result == InvokeResult::Waiting && !ended();
-    if (!ended()) return result;
-    state.Wake();  // All rows are done. Usually whoever takes the result ends the query.
-    return InvokeResult::Finished;
-  }, kLimit, [output] { output->Fail(); }, 2);
-  f.order->RunToEnd(*query);
-  CHECK(waited);
   Cells all;
   for (const auto& batch : counts) all.insert(all.end(), batch.begin(), batch.end());
-  CHECK(output->table && Values(*output->table) == all);
+  // In about half of the orders, the first context gives its memory back in time.
+  bool waited = false;
+  for (uint64_t seed = 0; !waited; ++seed) {
+    CHECK(seed < 20);
+    Fixture f(2);
+    f.order->Seed(seed);
+    f.session.RegisterTable("t", Counts(counts));
+    const auto sql = f.session.Sql("SELECT length(repeat('x', c)) AS x FROM t");
+    const auto& data = QueryAccess::Data(sql);
+    const auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit).invoke;
+    const auto ended = [&] {
+      std::lock_guard lock(output->mutex);
+      return output->table.has_value();
+    };
+    // The first context goes on until it keeps that. Then it sleeps, and again after the news of its own step. From there on
+    // the second one goes on, and only the engine wakes anybody.
+    int asleep = 0;
+    const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+      if (ended()) return InvokeResult::Finished;
+      if (asleep < 2 && index == 1) return InvokeResult::Ready;
+      if (asleep == 1) {
+        ++asleep;
+        return InvokeResult::Waiting;
+      }
+      const auto result = invoke(state, index);
+      if (!asleep) {
+        if (state.budget()->state()->used < 700 << 10) return result;
+        ++asleep;
+        return InvokeResult::Waiting;
+      }
+      waited |= index == 1 && result == InvokeResult::Waiting && !ended();
+      if (!ended()) return result;
+      state.Wake();  // All rows are done. Usually whoever takes the result ends the query.
+      return InvokeResult::Finished;
+    }, kLimit, [output] { output->Fail(); }, 2);
+    f.order->RunToEnd(*query);
+    CHECK(output->table && Values(*output->table) == all);
+  }
 }
 
 // The first batches make no long texts, so all contexts take whole batches of those that do. Not all of them fit at the same

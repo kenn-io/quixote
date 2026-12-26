@@ -341,6 +341,12 @@ bool ConsecutiveKeys(const Batch& batch, size_t key, int64_t low, QueryState& qu
   return true;
 }
 
+// How many rows an input has before any filter, or zero.
+uint64_t KnownRows(const Input& input) {
+  if (input.table) return input.table->num_rows();
+  return (input.scan ? input.scan->EstimatedRows() : input.estimated_rows).value_or(0);
+}
+
 class IntegerIndex {
   struct Chunk { uint32_t start, count; KeyRange range; };
   struct ExtractTask {
@@ -722,7 +728,9 @@ class IntegerIndex {
     extracted_dup_pair_ = has_dup_pair;
   }
 
-  size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query,
+  // `probe_rows` is how many rows may look something up, zero if nobody knows. Nothing for a join on disk, which has
+  // no room for a large array: it counts the same few bytes for each row of any index.
+  size_t Prepare(size_t contexts, const JoinFilters* filters, std::optional<uint64_t> probe_rows, QueryState& query,
                  RawArray<uint32_t>& next) {
     if (first_.empty()) return 0;
     const auto span = Int128(range_.high) - range_.low + 1;
@@ -770,6 +778,7 @@ class IntegerIndex {
     if (!paired_ && !membership_ && filters && first_.size() >= 65536 &&
         span <= Int128(first_.size()) * 16 && TryWideSlots(span, query))
       return setup_dense_slots();
+    if (!paired_ && probe_rows && SlotsPay(span, *probe_rows) && TryWideSlots(span, query)) return setup_dense_slots();
     // When a composite build has short runs of the leading key, a slot can
     // point directly into the two staged key arrays. Bound both the slot
     // space and the work needed to check the trailing key.
@@ -1071,6 +1080,21 @@ class IntegerIndex {
     for (size_t i = start; i < end; ++i)
       if (second_[i] == second) return static_cast<uint32_t>(i);
     return missing;
+  }
+
+  // Whether an array of slots with gaps is faster than the hash table. A lookup there is one load, but of more memory. In
+  // joins of 1,000 to 1,000,000 keys with 3 million rows on a Threadripper PRO 5995WX, the array took fewer cycles with 1 and
+  // with 32 threads as long as it had at most
+  static constexpr uint64_t kSmallSlots = 4 << 20;  // bytes, whatever the gaps. 10 MB for 10,000 keys took 11 to 31 % more.
+  static constexpr uint64_t kMostSlots = 16 << 20;  // bytes, if there are few gaps. 64 MB for a million keys took 39 % more.
+  // Somebody has to fill the array, so there have to be keys in it and rows that look something up. With 256 bytes for each
+  // row it took 47 % more with 32 threads.
+  static constexpr uint64_t kSlotBytesPerRow = 64;
+  bool SlotsPay(Int128 span, uint64_t probe_rows) const {
+    if (span > Int128(kMostSlots / sizeof(uint32_t))) return false;
+    const auto bytes = static_cast<uint64_t>(span) * sizeof(uint32_t);
+    return (bytes <= kSmallSlots && bytes <= probe_rows) ||
+           (bytes <= first_.size() * kSlotBytesPerRow && (!probe_rows || bytes <= probe_rows * kSlotBytesPerRow));
   }
 
   bool TryWideSlots(Int128 span, QueryState& query) {
@@ -1710,9 +1734,9 @@ class BuildStore {
   }
   void FinishBuild() { integer_.FinishBuild(next_); }
 
-  size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
+  size_t Prepare(size_t contexts, const JoinFilters* filters, std::optional<uint64_t> probe_rows, QueryState& query) {
     if (partitioned_) return partitioned_->parts();
-    const auto partitions = integer_.Prepare(contexts, filters, query, next_);
+    const auto partitions = integer_.Prepare(contexts, filters, probe_rows, query, next_);
     if (partitions && integer_.needs_partition_links()) next_.resize(rows_.size(), missing);
     return partitions;
   }
@@ -3133,7 +3157,7 @@ class GraceJoin {
       });
     }
     if (!part.build_rows) part.build.reset();
-    const auto count = chunk_->Prepare(contexts_, nullptr, q);
+    const auto count = chunk_->Prepare(contexts_, nullptr, {}, q);
     if (count == 1) chunk_->Build(0, p.lookup, q);
     else building_ = count;
     if (building_) q.Wake();
@@ -3437,7 +3461,7 @@ class JoinState {
           SettleInScan(built);
         } else {
           store_->InsertStaged(Local(index).lookup, query);
-          const auto count = store_->Prepare(locals_.size(), filters, query);
+          const auto count = store_->Prepare(locals_.size(), filters, KnownRows(*plan_.left.input), query);
           if (count) {
             partitions_.store(count, std::memory_order_release);
             build_phase_.store(BuildPhase::Build, std::memory_order_release);

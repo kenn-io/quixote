@@ -418,7 +418,7 @@ uv pip install --no-build-isolation --no-deps \
   -C cmake.define.QUIXOTE_BUILD_PARQUET=true -e .
 uv run --no-project benchmarks/clickbench/prepare.py build/clickbench-data/partitioned --download --threads 8
 uv run --no-sync python benchmarks/clickbench/suite.py \
-  --data-dir build/clickbench-data/partitioned \
+  --condition warm-session --data-dir build/clickbench-data/partitioned \
   --out-dir build/clickbench-results/partitioned \
   --engines quixote-sql,duckdb-metadata-cache,datafusion --threads 8 --runs 3
 ```

@@ -362,8 +362,6 @@ def test_invalid_correlated_query(session, db, sql, message):
     # DuckDB reads t.v here and not the alias.
     ("SELECT id, l.v FROM t, LATERAL (SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v) QUALIFY count(*) OVER o = 1) l", "QUALIFY"),
     # An aggregate of outer columns alone belongs to the outer query, also behind an alias.
-    ("SELECT (SELECT sum(t.v) FROM u WHERE u.w = 15) FROM t", "belongs to the outer query"),
-    ("SELECT id, (SELECT count(*) FILTER (WHERE t.v > 10) FROM u WHERE u.k < t.k) FROM t", "belongs to the outer query"),
     ("SELECT id, (SELECT t.v AS a FROM u WHERE u.k < t.k HAVING sum(a) > 0) FROM t", "belongs to the outer query"),
     ("SELECT (SELECT count(*) FILTER (WHERE CAST('2020-01-01' AS DATE) + CAST(t.k AS INTEGER) < current_date) FROM u WHERE u.k = 1) "
      "FROM t", "belongs to the outer query"),
