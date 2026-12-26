@@ -196,7 +196,7 @@ def modulo(a: qe.Expr, b: qe.Expr, kinds: list[Type], kind: Type) -> qe.Expr | N
 def rounded(a: qe.Expr, digits: int, have: Type, kind: Type, fits: bool = False) -> qe.Expr:
     """`round(x, n)`. 999.96 has no room for its result in a decimal(5, 2)."""
     if have.name != "decimal" or digits >= have.scale:
-        return a if have.name in ("int", "decimal") else a.round(digits)
+        return a if have.name in ("int", "decimal") else a.round(min(digits, 1074))  # No float has more of them.
     room = qe.lit(Decimal(f"{10**have.precision - 5 * 10 ** (have.scale - digits - 1)}e-{have.scale}"))
     value = a.round(digits).cast(number_type(kind))
     return value if fits else present(a.abs() < room, value, kind)
@@ -234,6 +234,8 @@ def conversion(name: str, a: qe.Expr, have: Type, kind: Type) -> qe.Expr | None:
 def from_text(name: str, a: qe.Expr, kind: Type) -> qe.Expr:
     plain, number = a.replace("_", ""), looks_like_a_number(a, name)
     value = plain.try_cast(number_type(kind))
+    if name == "to_float":  # The engine has no float for a number beyond them all.
+        value = qe.coalesce(value, qe.if_else(plain.starts_with("-"), -math.inf, math.inf))
     if name == "to_decimal":
         # The engine rounds, and gives nothing for what is too large. Digits that would be lost have to be zeros. An exponent
         # moves the point: 1.50e-3 has one digit after it that counts, and three more places.

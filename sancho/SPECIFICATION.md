@@ -133,7 +133,7 @@ The key says who a row is. The series say which rows stand in one line, and the 
       [key | series | time | order] COLUMN : TYPE[?] [down]
       known TIME + DURATION
 
-A parameter is a constant that the caller sets. Constants, defaults and time zones can only name constants and parameters above them. In an input, `key`, `series` and `order` can stand on several lines, `time` on one. Key and time columns have no `?`. A `time` is an `instant` or a `date in Z`. The sequence of an input is the order of the source. For a set of files that is the files in the order given, and in each file its rows in order, however many threads read them. If the input has series or order it is sorted by S, then O. Two rows with the same key are an error.
+A parameter is a constant that the caller sets. Its value has the stated type, and is missing only if that has a `?`. Constants, defaults and time zones can only name constants and parameters above them. In an input, `key`, `series` and `order` can stand on several lines, `time` on one. Key and time columns have no `?`. A `time` is an `instant` or a `date in Z`. The sequence of an input is the order of the source. For a set of files that is the files in the order given, and in each file its rows in order, however many threads read them. If the input has series or order it is sorted by S, then O. Two rows with the same key are an error.
 
 `known at + 2 h` declares δ = 2 h, a constant ≥ 0: a row arrives at most two hours after its time. Without the line δ = 0. If arrival is a column of its own, make that column the time.
 

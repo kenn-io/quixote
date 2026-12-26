@@ -90,9 +90,17 @@ def of_call(e: Call, inside, itself: bool) -> Expr | None:
 
 
 def of_picked(picked: Picked, inside) -> Expr | None:
-    rows, rest = among(picked.line, picked.condition)
+    line = all_there(picked.line)
+    rows, rest = among(line, picked.condition)
     copies = Call(">", [counted(rows, rest), Literal(1, INT)], BOOL) if picked.way == "single" else None
-    return either(of_line(picked.line, inside), *(some(*among(picked.line, wrong)) for wrong in failing(picked.condition, inside)), copies)
+    return either(of_line(picked.line, inside), *(some(*among(line, wrong)) for wrong in failing(picked.condition, inside)), copies)
+
+
+def all_there(line: Line) -> Line:
+    """The rows of a line, also if they are fewer than a window has. Only for a value is that not enough."""
+    if isinstance(line, Own) and line.full:
+        return replace(line, full=False)
+    return replace(line, last=(line.last[0], False)) if isinstance(line, Rows) and line.last is not None else line
 
 
 def of_line(line: Line, inside) -> Expr | None:

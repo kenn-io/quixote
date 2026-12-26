@@ -15,7 +15,7 @@ import pyarrow as pa
 
 from .core import (Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Line, Literal, Members, Own, Parameter, Pick, Picked,
                    Rows, Shift, TableInfo, Type, fingerprint)
-from .data import RunError, rows_of, table_of
+from .data import RunError, given_values, rows_of, table_of
 from .known import conjuncts
 from .zones import add_period, date_of, floor_date, zone
 
@@ -68,14 +68,10 @@ class Reference:
                  only: dict[TableInfo, set[str]] | None = None):
         """`only` names the columns to compute of each table. By default they are all computed, and an error in any of them counts."""
         self.program, self.inputs, self.only = program, inputs, only
-        self.parameters = {}
+        self.parameters = given_values(program, parameters)
         for name, (_, default) in program.parameters.items():
-            if parameters and name in parameters:
-                self.parameters[name] = parameters[name]
-            elif default is not None:
+            if name not in self.parameters:
                 self.parameters[name] = self.value(default, Current([]), {})
-            else:
-                raise RunError(f"the parameter {name} has no value")
         self.done: dict[TableInfo, list[dict]] = {}
         self.lines: dict = {}
 
@@ -582,7 +578,8 @@ class Reference:
             if isinstance(a, int):
                 return a
             if isinstance(a, float):
-                return a if not math.isfinite(a) else float(Fraction(round_away(Fraction(a) * 10 ** e.detail), 10 ** e.detail))
+                digits = min(e.detail, 1074)  # No float has more of them.
+                return a if not math.isfinite(a) else float(Fraction(round_away(Fraction(a) * 10 ** digits), 10 ** digits))
             return a.quantize(Decimal(1).scaleb(-min(e.detail, e.type.scale)), ROUND_HALF_UP, EXACT)
         if name in ("sqrt", "ln", "log10", "exp"):
             a = float(a)

@@ -116,5 +116,6 @@ moment and looks whether something changed that was known before.
 - `upper` and `lower` change only the letters A to Z on Quixote.
 - Quixote cannot yet run `mod` of decimals that together need more than 38 digits, `decimal(x, 38, n)` of a float with n
   above 21, `text(…)` of an instant or a duration, `replace` with a text that is not constant, `instant(…)` with a time of
-  day that is not constant, and a row of the table itself that is picked with a condition.
+  day that is not constant, a row of the table itself that is picked with a condition, and `prior`, `next` or a window over
+  a value that also reads a row of another table, such as `sum(prior(q.x + y))`.
 - An input that comes sorted is sorted again for windows.

@@ -163,9 +163,13 @@ class Known:
 
     def written_out(self, expr: Expr) -> Expr:
         """The equation in place of a name of this table, unless it is a role."""
-        while isinstance(expr, Column) and expr.row is OWN and expr.name not in self.roles and expr.name not in self.marked:
-            expr = self.equations[expr.name]
-        return expr
+        while True:
+            if isinstance(expr, Call) and expr.name == "present_value":  # That it is there does not make it another time.
+                expr = expr.args[0]
+            elif isinstance(expr, Column) and expr.row is OWN and expr.name not in self.roles and expr.name not in self.marked:
+                expr = self.equations[expr.name]
+            else:
+                return expr
 
     def bounds(self, expr: Expr, mode: str) -> tuple[float, float]:
         """The least and the most that the end of `expr` lies after the end of the time that is measured from."""

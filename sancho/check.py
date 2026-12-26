@@ -135,6 +135,8 @@ class Checker:
             elif item.kind == "parameter":
                 stated = self.type(item.type)
                 default = functions.convert(self.constant(item.value), stated, item.value) if item.value else None
+                if default is not None and default.type.optional and not stated.optional:
+                    raise SanchoError(f"{item.name} is {stated}, and its value can be missing", item.value, f"write `{stated}?`, or give it a value")
                 # The main file has no path here. A private name of another file is no other file's, and nobody can set it from outside.
                 name = f"{item.name} of {self.file}" if item.name.startswith("_") and self.shared.main is not self else item.name
                 if name in self.shared.parameters:
@@ -507,6 +509,7 @@ class TableMaker:
         scope = self.scope("source")
         begin, stop = self.value(node.begin, scope), self.value(node.stop, scope)
         for bound, where in ((begin, node.begin), (stop, node.stop)):
+            self.settled(bound, where, "the points")
             if bound.type.optional:
                 self.fail("the points need a start and an end in every row, and this can be missing", where, "ask `where … is present` or write `otherwise`")
         step = self.size(node.step, "duration", "period")
@@ -530,6 +533,7 @@ class TableMaker:
             scope = self.scope("source")
             value = self.value(key.value or Node("name", key, name=key.name), scope)
             self.no_missing_type(value, key)
+            self.settled(value, key, "a group key")
             self.table.keys.append((key.name, value))
             self.lines[id(value)] = key.line
             self.names[key.name] = Name(key.name, "role", value)
@@ -663,8 +667,7 @@ class TableMaker:
         if line.type is not None:
             value = functions.convert(value, self.checker.type(line.type), line)
         self.no_missing_type(value, line)
-        if self.looks_at_rows(value):
-            self.fail(f"this looks at other rows of the table, and for the {line.role} it is not settled yet which rows there are", line, "make a table of its own first")
+        self.settled(value, line, f"the {line.role}")
         if line.role == "time":
             self.checker.check_clock(value.type, line)
             if value.type.optional:
@@ -680,6 +683,10 @@ class TableMaker:
         self.known.roles.add(line.name)
         self.known.equations[line.name] = value
         self.names[line.name] = Name(line.name, "role", value)
+
+    def settled(self, value: Expr, node: Node, what: str) -> None:
+        if self.looks_at_rows(value):
+            self.fail(f"this looks at other rows of the table, and for {what} it is not settled yet which rows there are", node, "make a table of its own first")
 
     def looks_at_rows(self, value: Expr) -> bool:
         """Whether a value depends on other rows of this table, also by way of the equations above."""
@@ -1195,7 +1202,7 @@ class TableMaker:
             return self.source_ref(scope, table.aliases.index(name))
         elif (above := scope.names.get(name)) and above.kind == "row":
             return above.ref
-        elif len(table.sources) == 1 and name == self.source.name and scope.place != "constant" and not (above and above.kind == "rows"):
+        elif len(table.sources) == 1 and self.is_source(name) and scope.place != "constant" and not (above and above.kind == "rows"):
             return self.source_ref(scope)  # Also below a column of this name: a value has no columns.
         elif above:
             return None
@@ -1208,6 +1215,10 @@ class TableMaker:
         if other is not None and other.key == []:
             return self.picked_ref(Picked("key", Rows(Row("bound", other), other), never_misses=other.exactly_one), there=other.exactly_one)
         return None
+
+    def is_source(self, name: str) -> bool:
+        """Whether a name means the source of this table. In a message the source can have another name, if two files use the same."""
+        return self.tables[name] is self.source if name in self.tables else name == self.source.name
 
     def source_ref(self, scope: Scope, index: int = 0) -> RowRef:
         def read(name: str, node: Node) -> Expr:
@@ -1392,6 +1403,8 @@ class TableMaker:
         if kind == "missing":
             return Literal(None, MISSING)
         if kind == "duration":
+            if node.value >= 2**63:
+                self.fail("this length of time does not fit a duration", node, "the longest one has about 292 years")
             return Literal(node.value, DURATION)
         if kind == "period":
             return Literal(node.value, PERIOD)
@@ -1593,6 +1606,8 @@ class TableMaker:
     def value_minus(self, node: Node, scope: Scope) -> Expr:
         if node.value.kind == "literal" and node.value.type == "int" and int(node.value.text.replace("_", "")) == 2**63:
             return Literal(-2**63, INT)  # The least int, whose counterpart is none.
+        if node.value.kind == "literal" and node.value.type == "duration" and node.value.value == 2**63:
+            return Literal(-2**63, DURATION)
         value = self.value(node.value, scope)
         if value.type.name == "period":
             self.fail("a period cannot be negative", node, "subtract it from a date")

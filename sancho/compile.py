@@ -22,7 +22,7 @@ import quixote as qe
 from . import errors
 from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Literal, Members, Own, Parameter, Pick, Picked,
                    Rows, Shift, TableInfo, Type, fingerprint, walk)
-from .data import RunError, check_dates, check_schema, to_inside, to_outside
+from .data import RunError, check_dates, check_schema, given_values, to_inside, to_outside
 from .known import conjuncts
 from .numeric import INT64, WIDE, as_float, compare, join_keys, looks_like_a_number, summed
 from .scalar import (DATE32, FIRST_DAY, LAST_DAY, Unsupported, all_of, day_plus, either, engine_type, floor_mod, if_present, insist, literal,
@@ -93,7 +93,7 @@ class Compiler:
         self.program, self.session = program, session or qe.Session()
         self.shared = session is not None  # Whether the queries that are given can take part in a larger one.
         self.sources = sources
-        self.parameters = parameters or {}
+        self.parameters = given_values(program, parameters)
         self.done: dict[TableInfo, Compiled] = {}
         # A message, or what makes one of a wrong row, and a query that finds rows only if something is wrong.
         self.checks: list[tuple[str | Callable[[dict], str], qe.Query]] = []
@@ -488,14 +488,12 @@ class Frame:
 
     def parameter(self, e: Parameter) -> qe.Expr:
         kind, default = self.compiler.program.parameters[e.name]
-        if e.name in self.compiler.parameters:
-            return literal(self.compiler.parameters[e.name], kind)
-        if default is None:
-            raise RunError(f"the parameter {e.name} has no value")
-        return self.get(default)
+        return literal(self.compiler.parameters[e.name], kind) if e.name in self.compiler.parameters else self.get(default)
 
     def compute(self, e: Expr) -> None:
         """Makes the column of a window, an aggregate or a lookup."""
+        if (isinstance(e, Shift) or isinstance(e, Aggregate) and e.walks) and reads(e) - {"row"}:
+            raise Unsupported("prior, next or a window over a value that reads a row of another table")
         if isinstance(e, Shift) or isinstance(e, Aggregate) and e.walks:
             self.windows([e])
         elif isinstance(e, Aggregate) and isinstance(e.line, Rows):
@@ -520,7 +518,7 @@ class Frame:
                 return 0
             if isinstance(e, (Literal, Parameter)):
                 return 0
-            batched = isinstance(e, Shift) or isinstance(e, Aggregate) and (e.walks or isinstance(e.line, Rows)) and reads(e) <= {"row"}
+            batched = (isinstance(e, Shift) or isinstance(e, Aggregate) and (e.walks or isinstance(e.line, Rows))) and reads(e) <= {"row"}
             if not batched:
                 return max(map(visit, e.parts()), default=0)
             key = fingerprint(e)
@@ -1109,7 +1107,7 @@ class Frame:
         if isinstance(line, Own):
             return self.picked_own(e)
         if isinstance(e, IsThere) and picked.way in ("first", "last") and not line.cut:
-            count = Aggregate("count", line, [], Type("int"), picked.condition)
+            count = Aggregate("count", errors.all_there(line), [], Type("int"), picked.condition)
             return self.get(count) > 0
         key = fingerprint(picked)
         if key not in self.rows:
@@ -1141,12 +1139,14 @@ class Frame:
         other, table = found.other, found.line.table
         mark = other.add(qe.lit(True), "there")
         left_on, right_on, query = self.key_columns(found)
-        joined, columns = self.join(query, left_on, right_on, None, [*self.columns, *other.columns], "left")
+        self.bound[found.line.row.number] = names
+        # Where two numbers can be the same key only by rounding, the join itself has to tell them apart.
+        near = all_of(*(self.get(part) for part in found.rest)) if found.rest else None
+        joined, columns = self.join(query, left_on, right_on, near, [*self.columns, *other.columns], "left")
         self.query, self.columns = joined, columns
         there = qe.col(mark).is_not_null()
-        if found.cut or found.known or found.rest:
-            self.bound[found.line.row.number] = names
-            there = there & qe.coalesce(all_of(*self.cut_tests(found, names), *(self.get(part) for part in found.rest)), False)
+        if found.cut or found.known:
+            there = there & qe.coalesce(all_of(*self.cut_tests(found, names)), False)
             return self.masked_row(names, there, table)
         return names, self.add(there, "there")
 

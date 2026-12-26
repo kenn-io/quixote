@@ -5,11 +5,14 @@ number of days since 1970-01-01. Both backends use the same form.
 """
 from __future__ import annotations
 
+import datetime
+from decimal import Context, Decimal
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from .core import TableInfo, Type
-from .zones import FIRST_DAY, LAST_DAY
+from .core import Checked, TableInfo, Type
+from .zones import FIRST_DAY, LAST_DAY, day_of
 
 
 class RunError(Exception):
@@ -76,6 +79,50 @@ def check_dates(table: TableInfo, name: str, first: int | None, last: int | None
     """Arrow has room for more dates than the language has."""
     if first is not None and (first < FIRST_DAY or last > LAST_DAY):
         raise RunError(f"{table.name}.{name} has a date that is not between the years 1 and 9999")
+
+
+def given_values(program: Checked, given: dict[str, object] | None) -> dict[str, object]:
+    """The values that the caller gives for parameters, in the inside form."""
+    given = given or {}
+    for name in given:
+        if name not in program.parameters:
+            raise RunError(f"the program has no parameter {name!r}")
+    for name, (_, default) in program.parameters.items():
+        if name not in given and default is None:
+            raise RunError(f"the parameter {name} has no value")
+    return {name: given_value(name, program.parameters[name][0], value) for name, value in given.items()}
+
+
+def given_value(name: str, kind: Type, value: object) -> object:
+    if value is None and kind.optional:
+        return None
+    whole = isinstance(value, int) and not isinstance(value, bool)
+    found = None
+    if kind.name in ("bool", "text"):
+        found = value if isinstance(value, bool if kind.name == "bool" else str) else None
+    elif kind.name == "int" and whole:
+        found = value
+    elif kind.name == "float" and (whole or isinstance(value, float)):
+        found = float(value)
+    elif kind.name == "decimal" and (whole or isinstance(value, Decimal) and value.is_finite()):
+        found = Decimal(value)
+        room = found.copy_abs() < 10 ** (kind.precision - kind.scale)
+        found = found if room and found == found.quantize(Decimal(1).scaleb(-kind.scale), context=Context(prec=100)) else None
+    elif kind.name == "date" and isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+        found = day_of(value)
+    elif kind.name == "instant" and isinstance(value, datetime.datetime) and value.tzinfo is not None:
+        found = nanoseconds(value - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc))
+    elif kind.name == "duration" and isinstance(value, datetime.timedelta):
+        found = nanoseconds(value)
+    elif kind.name == "time_of_day" and isinstance(value, datetime.time) and value.tzinfo is None:
+        found = nanoseconds(datetime.datetime.combine(datetime.date.min, value) - datetime.datetime.min)
+    if found is None or kind.name in ("int", "instant", "duration") and not -2**63 <= found < 2**63:
+        raise RunError(f"the parameter {name} is {kind}, and {value!r} is none")
+    return found
+
+
+def nanoseconds(length: datetime.timedelta) -> int:
+    return length // datetime.timedelta(microseconds=1) * 1000
 
 
 def rows_of(table: TableInfo, data: pa.Table) -> list[dict]:

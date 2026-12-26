@@ -34,7 +34,7 @@ COLUMNS = {
     "g": ("decimal(38, 0)", pa.decimal128(38, 0), [Decimal(x) for x in ("1", "-9007199254740993", "99999999999999999999999999999999999999")]),
     "h": ("decimal(38, 38)", pa.decimal128(38, 38), [Decimal("0.5"), Decimal("-0.12345678901234567890123456789012345678")]),
     "t": ("text", pa.string(), ["", "a", "Abc", " x\t", "naïve ☃", "50%", "a_b"]),
-    "n": ("text", pa.string(), ["12", "-7", "1.25", "1_000", "1e3", "1e-20", "9223372036854775808", "0.1", "x1", "-", " 5"]),
+    "n": ("text", pa.string(), ["12", "-7", "1.25", "1_000", "1e3", "1e-20", "9223372036854775808", "0.1", "1e400", "-1e400", "1e-400", "x1", "-", " 5"]),
     "day": ("date", pa.date32(), [dt.date(1, 1, 1), dt.date(1969, 12, 31), dt.date(2024, 2, 29), dt.date(2026, 3, 8), dt.date(2026, 10, 31), dt.date(9999, 12, 31)]),
     "at": ("instant", pa.timestamp("ns", "UTC"), [dt.datetime(1970, 1, 1, tzinfo=UTC), dt.datetime(1950, 6, 1, 13, tzinfo=UTC), dt.datetime(2026, 3, 8, 7, tzinfo=UTC),
                                                   dt.datetime(2026, 11, 1, 5, 59, 59, tzinfo=UTC), dt.datetime(2199, 12, 31, 23, tzinfo=UTC), dt.datetime(2230, 1, 1, tzinfo=UTC),
@@ -42,7 +42,7 @@ COLUMNS = {
     "du": ("duration", pa.duration("ns"), [0, 1, -1, 90 * 10**9, -24 * HOUR, 2**63 - 1]),
     "clock": ("time_of_day", pa.time64("ns"), [0, 9 * HOUR + HOUR // 2, 24 * HOUR - 1]),
 }
-CONSTANTS = ["0", "1", "-1", "2", "4", "38", "0.5", "1.5e0", "true", '"a"', '"%b_"', '""', '"b"', "5 min", "24 h", "1 day", "1 week", "1 month", "1 year", "09:30", "02:30", "NY",
+CONSTANTS = ["0", "1", "-1", "2", "4", "38", "9223372036854775807", "200000000000 s", "0.5", "1.5e0", "true", '"a"', '"%b_"', '""', '"b"', "5 min", "24 h", "1 day", "1 week", "1 month", "1 year", "09:30", "02:30", "NY",
              "2026-03-08", "2026-03-08T07:00Z", "missing"]
 OPERATORS = ["+", "-", "*", "/", "^", "==", "!=", "<", "<=", ">", ">=", "same as", "like", "otherwise", "and", "or"]
 SHAPES = ["-{0}", "not {0}", "{0} is missing", "{0} is present", "{0} in ({1}, {2})", "{0} from {1} before {2}", "{0} after {1} through {2}", "{1} if ({0} otherwise false) else {2}"]
@@ -214,6 +214,8 @@ def differs(expression: str) -> str | None:
         got = answer(Compiler, checked, data.take(rows)) if rows else []
         if isinstance(got, RunError):
             return f"only Quixote fails: {got}"
+        if not len(got) == len(want) == len(rows):
+            return f"Quixote gives {len(got)} rows and the interpreter {len(want)}, for {len(rows)}"
         for row, a, b in zip(rows, got, want):
             if not same(a, b):
                 return f"Quixote gives {a!r} and the interpreter {b!r} in row {row}"
@@ -259,9 +261,11 @@ def aggregate_differs(name: str, text: str, columns: tuple[str, ...], seed: int)
 
 # Two windows in one table, next to each other and one inside the other
 
+MOST = 2**63 - 1
 WINDOWS = ["prior({0})", "prior({0}, 2)", "next({0})", "sum(history of {0})", "sum(last 2 rows of {0})", "sum(last up to 2 rows of {0})", "sum(last 1 s of {0})", "last(last 1 s of {0})", "sum(next 2 rows of {0})",
            "first(history of {0})", "last(history of {0})", "median(history of {0})", "decayed_mean(history of {0}, span: 3)", "decayed_mean(history of {0}, half_life: 2 s)", "rank({0} within k)", "place({0} within k)",
            "rank({0} within s)", "place({0} within s)", "place({0} down within all)", "sum({0} within k)", "first({0} within k)", "last({0} within all)", "rank(history of {0})", "place(last 3 rows of {0})",
+           f"prior({{0}}, {MOST})", f"next({{0}}, {MOST})", f"sum(last up to {MOST} rows of {{0}})", f"sum(next {MOST} rows of {{0}})", f"median(last up to {MOST} rows of {{0}})", f"decayed_mean(history of {{0}}, span: {MOST})",
            "last(e of k before s).v + {0}", "sum((e of k through s).v) + {0}", "first(e as o where o.v > {0}).v"]
 
 
@@ -279,7 +283,7 @@ MADE = {
 }
 GROUPED = ["first(v)", "last(v)", "sum(v)", "sum(distinct v)", "mean(distinct v)", "median(v)", "arg_max(v, s)", "arg_min(v, v)", "decayed_mean(v, half_life: 2 s)", "decayed_mean(v, span: 3)", "count(distinct v)",
            "last(v where v > 0)", "first(v / 2)", "max(v)", "std(v)"]
-SPANS = ["1 s", "2 h", "300 days", "1 day", "3 days", "1 month", "1 year"]
+SPANS = ["1 s", "2562047 h", "100000 days", "100000 months", "2 h", "300 days", "1 day", "3 days", "1 month", "1 year"]
 SPANNED = ["sum(last {1} of {0})", "sum(next {1} of {0})", "last(last {1} of {0})", "median(last {1} of {0})", "first(next {1} of {0})", "rank(last {1} of {0})", "count(next {1} of {0})", "min(last {1} of {0})"]
 
 
@@ -321,8 +325,9 @@ def windows_differ(text: str, seed: int) -> str | None:
 
 # Lookups in another table
 
-CUTS = ["", " through {0}", " before {0}", " from {0}", " from {0} - 1 h through {0}", " from {0} - 24 h before {0}", " after {0} before {0} + 2 h", " known by ts", " from {0} - 48 h known by ts", " known by ts last 2 rows", " through {0} last up to 2 rows"]
-FOUND = ["count({0})", "sum({0}.v)", "first({0}.v)", "last({0}.v)", "max({0}.v)", "decayed_mean({0}.v, half_life: 3 h)", "decayed_mean({0}.v, span: 3)", "median({0}.v)", "last({0}).v", "first({0}).v", "max({0}.v + 1)", "last({0}.v * 2)", "count({0} where {0}.v + 1 > 3)"]
+CUTS = ["", " through {0}", " before {0}", " from {0}", " from {0} - 1 h through {0}", " from {0} - 24 h before {0}", " after {0} before {0} + 2 h", " known by ts", " from {0} - 48 h known by ts", " known by ts last 2 rows", " through {0} last up to 2 rows", " last 3 rows", " last up to 2 rows", f" last up to {MOST} rows", " from {0} - 2562047 h"]
+FOUND = ["count({0})", "sum({0}.v)", "first({0}.v)", "last({0}.v)", "max({0}.v)", "decayed_mean({0}.v, half_life: 3 h)", "decayed_mean({0}.v, span: 3)", "median({0}.v)", "last({0}).v", "first({0}).v", "max({0}.v + 1)", "last({0}.v * 2)", "count({0} where {0}.v + 1 > 3)",
+         "1 if exists({0}) else 0", "single({0}).v", "1 if single({0}) is present else 0", "sum({0}.v + prior(w))", "sum(prior({0}.v + w))", "count({0} where prior({0}.v) > 2)", "sum({0}.v * count(last 2 rows of w))"]
 TESTS = ["", " where o.v != 3", " where o.v > w", " where o.j == k and o.v < 5", " where o.v + 1 > 3", " where o.v * w > 3", " where o.v < 9 and o.v + w > 3"]
 
 
@@ -338,10 +343,16 @@ def lookup_programs() -> list[str]:
                     f"{f'  known at + {delay}' + chr(10) if delay else ''}  v : int\nhindsight table a: each row of e\n  let r = {rows}{cut.format(me)}{test}\n  x = ")
             # The README names one limit: an argument that fails counts on Quixote also in a window that is not full.
             found += [head + function.format("r") for function in FOUND if not (cut.endswith("last 2 rows") and any(sign in function for sign in "+*"))]
+            wide = head[:head.index("  let r = ")].removesuffix("\n")
+            found += [f"{wide} where {test_}({rows}{cut.format(me)}{test})\n  x = w" for test_ in ("exists", "not exists")]
             if rows == "q as o" and cut == "":
                 pairs = head[:head.index("table a: ")] + "table a: each pair of e as a, q as o where "
                 found += [pairs + conditions + "\n  x = o.v" for conditions in ("a.k == o.j and o.v + 1 > 3", "o.v + 1 > 3 and a.k == o.j", "o.v + a.w > 3", "o.v < 9 and a.w * o.v > 3", "o.v + 1 > 3\n  where a.k == o.j")]
     return found
+
+
+def shown(table: pa.Table) -> dict:
+    return {name: results(table.select([name]).rename_columns(["x"])) for name in table.column_names}
 
 
 def lookups_differ(text: str, seed: int) -> str | None:
@@ -368,12 +379,12 @@ def lookups_differ(text: str, seed: int) -> str | None:
         return None
     if isinstance(want, RunError) or isinstance(got, RunError):
         return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only one fails: {want if isinstance(want, RunError) else got}; the other gives {got if isinstance(want, RunError) else want}"
-    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want} for {data['e'].to_pydict()} and {data['q'].to_pydict()}"
+    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want} for {shown(data['e'])} and {shown(data['q'])}"
 
 
 # Errors: every place of a program where a value can stand, with values that are an error for some rows
 
-FAILING = ["int({0}f)", "TYPED", "{0}i + 1", "round({0}d, 1)", "decimal({0}f, 3, 1)", "floor({0}f)", "year({0}day + 1 month)", "{0}i * {0}i", "sum(history of i)", "int(decimal({0}f, 4, 1))"]
+FAILING = ["int({0}f)", "TYPED", "prior({0}i)", "{0}i + 1", "round({0}d, 1)", "decimal({0}f, 3, 1)", "floor({0}f)", "year({0}day + 1 month)", "{0}i * {0}i", "sum(history of i)", "int(decimal({0}f, 4, 1))"]
 PLACES = {
     "row": ["x = {x}", "x = {x} if b else 0", "x = 1 if b else {x}", "x = j otherwise {x}", "x = {x} otherwise 1", "x = ({x}) is missing", "x = prior({x})", "x = next({x}) if b else 0", "x = sum(last 2 rows of {x})",
             "x = sum(last up to 2 rows of {x} where b)", "x = count(history of j where {x} > 1)", "x = count(history of j where b and {x} > 1)", "x = max({x} within k)", "x = count(j within {x})", "x = rank({x} within k)",
@@ -449,6 +460,7 @@ def compared(text: str, data: dict[str, pa.Table]) -> str | None:
 KEYS = {
     "int": (pa.int64(), [0, 1, 2, 2**53, 2**53 + 1, -3, 2**63 - 1]), "decimal(6, 2)": (pa.decimal128(6, 2), [Decimal(x) for x in ("0.00", "1.00", "0.10", "2.50", "-3.00", "0.50")]),
     "decimal(8, 3)": (pa.decimal128(8, 3), [Decimal(x) for x in ("1.000", "0.100", "2.500", "2.505", "-3.000")]), "decimal(38, 38)": (pa.decimal128(38, 38), [Decimal(x) for x in ("0.1", "0.5", "0")]),
+    "decimal(38, 20)": (pa.decimal128(38, 20), [Decimal(x) for x in ("9007199254740992", "9007199254740993", "9007199254740992.5", "1", "0.1")]),
     "decimal(38, 0)": (pa.decimal128(38, 0), [Decimal(x) for x in ("1", "9007199254740993", "9223372036854775807", "99999999999999999999999999999999999999", "0")]),
     "float": (pa.float64(), [0.0, 1.0, 0.1, 0.5, 2.5, 2.0**53, 2.0**63, 1e38, -3.0, math.nan, math.inf]),
 }

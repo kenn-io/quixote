@@ -396,6 +396,59 @@ def test_a_product_whose_factors_are_large_in_different_rows(run):
         run(program, pa.table({"id": ids(2), "p": decimals(30, 2, large, small), "q": decimals(30, 2, large, small)}))
 
 
+def test_exists_and_single_need_no_full_window(run):
+    line = "t of sym last 3 rows"
+    data = trades().slice(0, 4)  # Three rows of A and one of B
+    assert run(SERIES + f"hindsight table a: each row of t where exists({line})\n  x = size", data) == [1, 2, 3, 4]
+    assert run(SERIES + f"hindsight table a: each row of t\n  x = count({line})\n  y = first({line}).size", data, "x", "y") == [[3, 3, 3, None], [1, 1, 1, 4]]
+    with pytest.raises(RunError, match="single"):
+        run(SERIES + f"hindsight table a: each row of t\n  x = single({line}).size", trades().slice(1, 2))
+
+
+def test_two_keys_that_are_one_as_floats(run):
+    tables = {"t": pa.table({"id": [2**53 + 1, 7]}), "u": pa.table({"y": decimals(38, 20, "9007199254740992", "9007199254740993"), "n": [1, 2]})}
+    assert run("input u\n  key y : decimal(38, 20)\n  n : int\n" + ONE + "table a: each row of t\n  x = u[id].n", tables) == [2, None]
+
+
+def test_numbers_in_a_text_beyond_all_floats(run):
+    program = ONE + "  s : text\ntable a: each row of t\n  x = float(s)"
+    assert run(program, pa.table({"id": ids(4), "s": ["1e400", "-1e400", "1e-400", "1e4x"]})) == [math.inf, -math.inf, 0.0, None]
+
+
+def test_a_time_that_is_known_to_be_there_is_still_earlier(run):
+    program = SERIES + "table a: each row of t\n  let p = prior(ts)\n  x = last(t of sym through p).size if p is present else 0"
+    assert run(program, trades()) == [0, 1, 2, 0, 4]
+
+
+def test_values_for_parameters():
+    from sancho.check import check
+    from sancho.compile import Compiler
+    from sancho.reference import Reference
+    kinds = {"int": (3, 3), "float": (2, 2.0), "decimal(5, 2)": (Decimal("1.50"), Decimal("1.50")), "text": ("a", "a"), "bool": (False, False), "date": (dt.date(2026, 1, 5),) * 2, "int?": (None, None),
+             "instant": (dt.datetime(2026, 1, 5, 12, tzinfo=UTC),) * 2, "duration": (dt.timedelta(minutes=-1),) * 2}
+    for kind, (value, wanted) in kinds.items():
+        checked = check(f"parameter n : {kind}\ninput t\n  key id : int\ntable a: each row of t\n  x = n")
+        assert [backend(checked, {"t": pa.table({"id": [1]})}, {"n": value}).run("a")["x"].to_pylist() for backend in (Reference, Compiler)] == [[wanted]] * 2
+    wrong = {"int": (None, True, 1.0, 2**63), "float": ("1",), "decimal(5, 2)": (Decimal("1.555"), 1000), "date": (dt.datetime(2026, 1, 5),), "instant": (dt.datetime(2026, 1, 5),), "text": (b"a",)}
+    for kind, values in wrong.items():
+        checked = check(f"parameter n : {kind}\ninput t\n  key id : int\ntable a: each row of t\n  x = n")
+        for value in values:
+            for backend in (Reference, Compiler):
+                with pytest.raises(RunError, match="the parameter n is"):
+                    backend(checked, {"t": pa.table({"id": [1]})}, {"n": value})
+    with pytest.raises(RunError, match="no parameter 'm'"):
+        Compiler(checked, {}, {"n": "a", "m": 1})
+
+
+def test_private_tables_of_two_files():
+    from sancho.check import check
+    files = {name: f"input _t\n  key id : int\n  v : int\ntable {name}: each row of _t\n  x = _t.v" for name in ("one", "two")}
+    checked = check('use one from "one"\nuse two from "two"\ntable a: each row of one\n  y = x + two[id].x', None, files.__getitem__)
+    from sancho.compile import Compiler
+    data = {"_t": pa.table({"id": [1], "v": [7]}), "_t of two": pa.table({"id": [1], "v": [5]})}
+    assert Compiler(checked, data).run("a")["y"].to_pylist() == [12]
+
+
 def test_a_query_beside_other_data(run):
     """It has a session of its own, and can run only once."""
     program = ONE + "  d : date\ninput u\n  key id : int\ntable b: each row of t, at from d through d + 1 day every 1 day\n  y = u[id] is present\ntable a: each row of b\n  x = y"
@@ -451,6 +504,10 @@ def test_the_least_int(run):
     ("input u\n  key id : int\n  v : float\ntable a: one group of u\n  x = decayed_mean(v, half_life: 1 min)", "needs the time of the rows"),
     ("input u\n  key id : int\n  at : instant?\ntable a: each group of u by time d = date(at, \"UTC\")\n  x = count()", "a time cannot be missing"),
     ("table a: each row of t\n  x = 9223372036854775808", "does not fit an int"),
+    ("table a: each row of t\n  x = 0 if size > 0 else 1 if 200_000_000 h > 1 s else 2", "does not fit a duration"),
+    ("table a: each group of t by sym, time ts, g = prior(size)\n  x = count()", "looks at other rows"),
+    ("table a: each row of t, at from prior(ts) otherwise ts through ts every 1 s\n  x = size", "looks at other rows"),
+    ("parameter n : int = missing\ntable a: each row of t\n  x = size + n", "can be missing"),
 ])
 def test_refused(line, reason):
     with pytest.raises(SanchoError, match=reason):

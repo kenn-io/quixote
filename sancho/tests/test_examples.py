@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import functools
 import math
+import re
 from decimal import Decimal
 from pathlib import Path
 
@@ -154,3 +155,24 @@ def test_tpch(path, run):
     names = [name if name in got.column_names else "quantity" if name.startswith("sum(") else name.split("_", 1)[1] for name in columns]
     assert want and want != [(None,)]
     assert_same(rows_of(got, names), want, in_order=True)
+
+
+@pytest.mark.parametrize("path", [*examples("series"), *examples("select")])
+def test_the_same_from_two_files(path):
+    """Two files with the same private names for their tables. Each means its own, and gives the same rows as the program itself."""
+    text = re.sub(r'use "(.*?)"\n', lambda found: (path.parent / found[1]).read_text(), path.read_text())
+    program = check(text)
+    *others, last = program.names
+
+    def renamed(name: str) -> str:
+        """The program with a public name for its last table, and private ones for all others."""
+        names = {**{other: f"_{other}" for other in others}, last: name}
+        return re.sub(r"(?<![\w.])(" + "|".join(map(re.escape, names)) + r")\b", lambda found: names[found[1]], text)
+    files = {"one": renamed("one_result"), "two": renamed("two_result")}
+    both = check('use one_result from "one"\nuse two_result from "two"\ninput nothing\n  key id : int', None, files.__getitem__)
+    data = samples.research() if path.stem == "13_research" else samples.market() if path.parent.name == "series" else samples.shop(1)
+    inputs = {table.name: data[table.name.removesuffix(" of two").removeprefix("_")] for table in both.inputs if table.name != "nothing"}
+    both.names |= {name: both.tables[name] for name in ("one_result", "two_result")}
+    tables = [run_quixote(program, data, last), *(run_quixote(both, inputs, name) for name in ("one_result", "two_result"))]
+    want, *found = ([column.to_pylist() for column in table.columns] for table in tables)  # A column with the name of a table has another one.
+    assert found == [want, want]
