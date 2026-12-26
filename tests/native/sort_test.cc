@@ -23,6 +23,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -1202,8 +1203,9 @@ void WindowRangesFinishOutOfOrder(bool cancel) {
   input->PushBatch(FixtureBatch(schema, {{2, {}, {}}, {3, 1, 2}}, 1, true));
   input->finished = true;
   input->Notify();
+  // A distinct count needs the whole partition, so ranges end where partitions do.
   auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}},
-      {Col("v").Sum().Alias("s"), Rank().Alias("r"), Col("v").Lead().Alias("next")}).upstream;
+      {Col("v").Sum().Alias("s"), Rank().Alias("r"), Col("v").Lead().Alias("next"), Col("v").CountDistinct().Alias("d")}).upstream;
   auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 2);
   std::vector<Batch> batches;
   bool second_ready = false;
@@ -1278,7 +1280,8 @@ void WindowContextGoesOnBeforeEarlierRanges() {
   }
   input->finished = true;
   input->Notify();
-  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Lag().Alias("prev"), RowNumber().Alias("n")}).upstream;
+  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}},
+      {Col("v").Lag().Alias("prev"), RowNumber().Alias("n"), Col("v").CountDistinct().Alias("d")}).upstream;
   auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
   std::vector<Batch> batches;
   bool started = false;
@@ -2616,6 +2619,66 @@ void ParallelTopKWideRowBudgetTests() {
     std::filesystem::remove_all(spill_dir);
   }
 
+  // 2d. Something else of the query takes half of its memory until the end. If a stage below says that it holds this, as a
+  //     grouping does, ten small rows have no reason to go to disk. If none does, as with a scan, they still do.
+  for (const bool says_so : {true, false}) for (const bool collect : {true, false}) {
+    constexpr int64_t kBatches = 40;
+    const auto spill_dir = MakeTestDirectory("quixote-parallel-topk-held");
+    {
+      auto runtime = MakeTestRuntime({4, 1, 128 << 20, spill_dir});
+      Session session(runtime, 64 << 20);
+      auto below = std::make_shared<OutputState>(), channel = std::make_shared<OutputState>();
+      channel->ordered_output = true;
+      channel->internal_sink = true;
+      channel->max_buffered = kBatches + 1;
+      channel->below[0] = below;
+      auto output = std::make_shared<OutputState>();
+      auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(str_schema), {{"k", true, false}}));
+      plan->row_limit = 10;
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(str_schema, channel), plan, output, collect, 4);
+      std::optional<Buffer> held;
+      std::vector<int64_t> keys;
+      auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+        if (index == 0 && !held) {
+          held = MutableBuffer::Allocate(state.budget(), 32 << 20).Freeze();
+          if (says_so) below->Hold(std::make_shared<BudgetResource>(state.budget()), 32 << 20);
+          std::lock_guard lock(channel->mutex);
+          for (int64_t b = 0; b < kBatches; ++b)
+            channel->PushBatch(make_charged_string_batch(state.budget(), {b, 100 + b}, 16), uint64_t(b) * 2);
+          channel->finished = true;
+          channel->Notify();
+          state.Wake();
+        }
+        const auto result = invoke(state, index);
+        std::lock_guard lock(output->mutex);
+        if (output->batch) {
+          const auto& column = Columns(*output->batch)[0];
+          const size_t rows = output->batch->num_rows(), before = keys.size();
+          keys.resize(before + rows);
+          std::memcpy(keys.data() + before, column.values.data() + column.offset * sizeof(int64_t), rows * sizeof(int64_t));
+          output->batch.reset();
+          state.Wake();
+          return InvokeResult::Ready;
+        }
+        if (!output->table && !output->finished) return result;
+        state.Wake();
+        return InvokeResult::Finished;
+      }, std::nullopt, {}, 4);
+      query->Wait();
+      held.reset();
+      const std::vector<int64_t> expected{139, 138, 137, 136, 135, 134, 133, 132, 131, 130};
+      if (collect) {
+        CHECK(output->table.has_value());
+        check_string_results(*output->table, expected, 16);
+        output->table.reset();
+      } else {
+        CHECK(keys == expected);
+      }
+      CHECK((runtime->stats().total_spilled_bytes == 0) == says_so);
+    }
+    std::filesystem::remove_all(spill_dir);
+  }
+
   // 3. Wide fixed-width schema (64 Int64 columns, ~576 B/row) with K = 1000
   //    (~576 KiB final result) under a 4 MiB budget with 8 contexts: MakeSortPipeline
   //    must account for actual schema row width instead of a fixed 128 B/row guess.
@@ -3945,7 +4008,7 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
   std::filesystem::remove_all(spill_dir);
 }
 
-int main() {
+void SortsWithParallelOutput() {
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
   ParallelSortMaterializeCollectAndStream();
@@ -3955,6 +4018,9 @@ int main() {
   ParallelSortMaterializeSkewedTightBudgetFallback();
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
+}
+
+void Windows() {
   ShortQueryRunsDuringWindowReduction(false);
   ShortQueryRunsDuringWindowReduction(true);
   WindowPeersAcrossBatches();
@@ -3983,6 +4049,9 @@ int main() {
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
   WindowTypedNarrowDecimalsAndEdgeValues();
+}
+
+void Sorts() {
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   TopKSpansOutputBatches();
@@ -4015,4 +4084,16 @@ int main() {
   SlicesMeasureAcrossUnevenBatches();
   SortedRowsCopyWithoutRoomForTheBatchTable();
   MergeWorkspaceUsesQueryBudget();
+}
+
+// Two tests, because under sanitizers all of this takes longer than one test may: `windows` runs the windows, and without
+// an argument the program runs the rest.
+int main(int argc, char** argv) {
+  if (argc > 1) {
+    CHECK(argc == 2 && std::string_view(argv[1]) == "windows");
+    Windows();
+    return 0;
+  }
+  SortsWithParallelOutput();
+  Sorts();
 }

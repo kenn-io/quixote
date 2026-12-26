@@ -2,6 +2,7 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "nested_key.h"
 #include "kernels_output.h"
 #include "grouping.h"
 #include "string_ops_view.h"
@@ -35,8 +36,6 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
-// From this many groups on, a grouping no longer fits the nearest caches.
-constexpr size_t kLargeGrouping = 4096;
 }  // namespace
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -629,7 +628,7 @@ Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
 }
 
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count, const QueryState* query) {
   auto columns = ReduceKeys(budget, resource, plan, groups, begin, count);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
@@ -637,6 +636,13 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const bool sum = plan.values[c]->op == Op::Sum;
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
+    if (field.type.is_nested() && KeepsKey(expr.op)) {
+      columns.push_back(DecodeKeys(budget, field.type, count, [&](size_t r) -> StringValue {
+        const auto& a = state[r*aggregates];
+        return a.count ? StringValue(groups.aggregate_storage.strings[a.sum]) : std::nullopt;
+      }, query));
+      continue;
+    }
     if (field.type.is_nested()) {
       columns.push_back(PackCells(budget, field.type, count, [&](size_t r) {
         const auto& a = state[r*aggregates];

@@ -23,9 +23,13 @@ namespace quixote::detail {
 
 uint64_t CurrentForkEpoch() noexcept;
 
+class QueryBudget;
 struct MemoryObserver {
   virtual ~MemoryObserver() = default;
   virtual void MemoryChanged() noexcept = 0;
+  // A budget of this size for work outside of a query, or null if so much is not free right now or a query waits for
+  // memory. Whoever has closed it calls MemoryLedger::NotifyRelease, because a query can be waiting by then.
+  virtual std::shared_ptr<QueryBudget> TryReserve(uint64_t) { return {}; }
 };
 
 // Output retains accounting, but only a weak reference to an admission observer.
@@ -182,6 +186,8 @@ class BudgetResource : public std::pmr::memory_resource {
       std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
   uint64_t Export();  // as for a Buffer
   bool SameBudget(const BudgetResource& other) const noexcept { return state_ == other.state_; }
+  // What is allocated through this resource right now.
+  uint64_t live() const noexcept { return live_bytes_.load(std::memory_order_relaxed); }
   const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
  private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;
@@ -225,6 +231,44 @@ struct ResourceAllocator {
   std::shared_ptr<BudgetResource> resource;
 };
 
+// While a thread has one of these, memory of the application that it lets go of stays in `kept`. The runtime has one around
+// each step of a query, and frees `kept` afterwards. When the last reference to such memory goes, a release function runs,
+// which is code of the application: it can wait for what other steps do, or cancel the query. In the middle of a step
+// that could be under any lock, or with an error on its way that nobody knows of yet.
+class ReleaseScope {
+ public:
+  explicit ReleaseScope(std::vector<std::shared_ptr<void>>& kept) noexcept;
+  ~ReleaseScope();
+  ReleaseScope(const ReleaseScope&) = delete;
+  ReleaseScope& operator=(const ReleaseScope&) = delete;
+  // Whether this thread keeps nothing.
+  static bool Empty() noexcept;
+  // Hands `owner` to the scope of this thread, if there is one.
+  static void Keep(std::shared_ptr<void>& owner) noexcept;
+
+ private:
+  friend class ApplicationCall;
+  ReleaseScope* const outer_;
+  std::vector<std::shared_ptr<void>>& kept_;
+  int in_application_ = -1;  // See ApplicationCall.
+};
+
+// Around a call of the application that can wait, such as the next read of a source. It can let go of memory of its own
+// and then wait for that in the same call, so this memory goes at once. But while an exception leaves the call, a
+// ReleaseScope keeps it: the query does not know of the error yet.
+class ApplicationCall {
+ public:
+  // With false, for the part of a source or a file that is code of the engine again.
+  explicit ApplicationCall(bool application = true) noexcept;
+  ~ApplicationCall();
+  ApplicationCall(const ApplicationCall&) = delete;
+  ApplicationCall& operator=(const ApplicationCall&) = delete;
+
+ private:
+  ReleaseScope* const scope_;
+  const int outer_;
+};
+
 class Allocation;
 
 // Immutable views share one allocation owner, including its original full charge.
@@ -242,6 +286,8 @@ class Buffer {
     std::size_t bytes = 0;
   };
   Storage storage() const noexcept;
+  // Whether another view keeps the same allocation alive too.
+  bool shared() const noexcept { return owner_.use_count() > 1; }
   bool ChargedTo(const QueryBudget& budget) const noexcept;
   bool ChargedTo(const BudgetResource& resource) const noexcept;  // to the budget of the resource
   Buffer Slice(std::size_t offset, std::size_t length) const;

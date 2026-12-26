@@ -171,10 +171,11 @@ void EachFileHasItsOwnValue() {
         (Lines{"1|none|2500|3123750", "2|none|2500|3123750", "5|x|2500|3123750", "9|none|2500|3123750", "null|none|2500|3123750"}));
   CHECK(Ask(session, "SELECT min(p), max(p), count(p), count(*) FROM t") == Lines{"1|9|10000|12500"});
   // The statistics rule out every other file, and prove the condition for each row of this one. A file has 18
-  // pages for each of its own columns. The profile does not count those that the scan makes up.
+  // pages for each of its own columns. The profile does not count those that the scan makes up, and those of `p` are
+  // not read, since the statistics settle the condition.
   struct Case { std::string condition; uint64_t files, pages; };
-  for (const auto& [condition, matching, pages] : std::vector<Case>{{"p = 2", 1, 18}, {"p = 5", 1, 36}, {"p IS NULL", 1, 18},
-           {"p = 4", 0, 0}, {"p > 2", 2, 54}, {"p = 9 AND s = 'none'", 1, 18}}) {
+  for (const auto& [condition, matching, pages] : std::vector<Case>{{"p = 2", 1, 18}, {"p = 5", 1, 18}, {"p IS NULL", 1, 18},
+           {"p = 4", 0, 0}, {"p > 2", 2, 36}, {"p = 9 AND s = 'none'", 1, 18}}) {
     const auto table = session.Sql("SELECT count(*), sum(id) FROM t WHERE " + condition).Collect({.profile = true});
     CHECK(Rows(table) == Lines{matching ? std::to_string(matching * 2500) + "|" + std::to_string(matching * 3123750) : "0|null"});
     const auto profile = *table.profile();
@@ -218,6 +219,8 @@ void EveryTypeCanHaveAValue() {
       Value::Utf8(""), Value::Utf8(text), Value::LargeUtf8(text), Value::Binary("\xff\xfe"), Value::LargeBinary(""),
       Value::Temporal(Type::Date32, -1), Value::Temporal(Type::Timestamp(TimeUnit::Micro), 1766664000123456),
       Value::Temporal(Type::Timestamp(TimeUnit::Nano, "UTC"), -1), Value::Temporal(Type::Timestamp(TimeUnit::Milli, "Europe/Berlin"), 7),
+      Value::Temporal(Type::Time(TimeUnit::Second), 86399), Value::Temporal(Type::Time(TimeUnit::Milli), 0),
+      Value::Temporal(Type::Time(TimeUnit::Micro), 86399999999), Value::Temporal(Type::Time(TimeUnit::Nano), 86399999999999),
       Value::Decimal(Type::Decimal128(9, 9), -1, ~uint64_t{0}), Value::Decimal(Type::Decimal128(18, 0), 0, 999999999999999999),
       Value::Decimal(Type::Decimal128(38, 5), -(int64_t{1} << 60), 12345)};
   for (const auto& value : values) {
@@ -243,7 +246,8 @@ void EveryTypeCanHaveAValue() {
       // The file that comes out of it has the column.
       const auto written = (folder.dir / "written.parquet").string();
       WriteParquet(given, written, {.overwrite = true});
-      CHECK(count(ScanParquet(session, written).Filter(Col("v").Equal(literal))) == 1500);
+      const auto stored = ScanParquet(session, written);  // Parquet has milliseconds in place of seconds.
+      CHECK(count(stored.Filter(Col("v").Equal(literal.Cast(stored.schema().fields[1].type)))) == 1500);
     } catch (const std::exception& error) { throw std::runtime_error(name + ": " + error.what()); }
   }
 }

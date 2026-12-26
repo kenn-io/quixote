@@ -169,6 +169,9 @@ struct NamedWindowAst {
 struct SelectItemAst {
   ExprAst expr;
   std::string alias;
+  // Set only by the planner, for an item without an alias whose expression it has replaced: the name of the output, which
+  // came from the text. Unlike an alias, no clause of the same SELECT can mean the item by it.
+  std::string label;
   // For a star: * EXCLUDE (column, ...) REPLACE (expression AS name, ...). The
   // expressions are the star's args, where every walk over the tree finds them.
   std::vector<ExprAst> exclude;
@@ -186,7 +189,8 @@ struct TableRefAst {
   std::string alias;
   std::vector<std::string> column_aliases;
   detail::TreePtr<QueryAst> subquery;
-  bool lateral = false;  // the subquery can read the tables to its left
+  bool lateral = false;  // the subquery, or the list of unnest, can read the tables to its left
+  bool with_ordinality = false;  // unnest(...) WITH ORDINALITY
   bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
@@ -371,6 +375,7 @@ struct CopyAst {
   std::string path;
   std::string format = "parquet";
   std::string compression;  // Empty: the format's default.
+  std::optional<int> compression_level;
   bool overwrite = true;
 };
 

@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <deque>
 #include <future>
 #include <latch>
 #include <limits>
+#include <numeric>
 #include <semaphore>
+#include <thread>
 #include "test_platform.h"
 #include <utility>
 #include "array_fixture.h"
 #include "join.h"
+#include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "runtime_factory.h"
 #include "runtime_filter.h"
+#include "shared_subplan.h"
+#include "sink.h"
 #include "quixote/query.h"
 #include "string_ops.h"
+#include "utf8.h"
 
 using namespace quixote;
 
@@ -320,6 +328,72 @@ void RepeatedSubplanEvaluatedOnce(size_t threads) {
   auto both = session.FromSource(std::make_shared<Once>(batch)).Limit(5);
   CHECK(both.UnionAll(both).Distinct().Collect().num_rows() == 5);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// If the scan has already dropped all rows without a partner, the join only passes on what is left. The scan's contexts also
+// take the lock of the channel between them, only to see if there is room, and wake nobody after that. If a context of the
+// join leaves a batch there because of that, all of them can sleep, and the batch stays there for ever.
+void ABatchIsPassedOnWhileTheScanLooksForRoom() {
+  struct SettlingScan final : ScanPlan {
+    const Schema fields{{{"k", Type::Int64, false, {}}}, {}};
+    const Schema& schema() const override { return fields; }
+    std::optional<uint64_t> EstimatedRows() const override { return 1 << 20; }
+    bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const override { return true; }
+    std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                    std::span<const ScanKeyFilter>) const override {
+      throw std::logic_error("this test is the scan");
+    }
+  };
+  const auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  const auto scan = std::make_shared<SettlingScan>();
+  const auto rows = [&](std::vector<Cell> keys) { return FixtureBatch(scan->fields, {std::move(keys)}); };
+  const auto probe = QueryAccess::Make(session, std::make_shared<Input>(scan));
+  const auto keys = session.FromTable(Table::FromBatches(scan->fields, {rows({1, 2, 3})}));
+  const auto plan = QueryAccess::Data(probe.Join(keys, {"k"}, {"k"}, JoinType::LeftSemi)).input->join;
+  const auto filters = std::make_shared<JoinFilters>();
+  filters->scan = scan;
+  filters->keys.push_back({0, 0, {}});
+  const auto channel = [] {
+    auto made = std::make_shared<OutputState>();
+    made->internal_sink = true;
+    return made;
+  };
+  const auto left = channel(), right = channel(), output = channel();
+  const auto put = [](OutputState& to, Batch batch) {
+    std::lock_guard lock(to.mutex);
+    to.PushBatch(std::move(batch));
+    to.Notify();
+  };
+  put(*right, rows({1, 2, 3}));
+  right->finished = true;
+  const auto built = std::make_shared<std::atomic<bool>>(false);
+  auto result = InvokeResult::Cancelled;
+  const auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(plan, left, right, output, built, 1, filters)](
+                                                       QueryState& state, size_t) {
+    if (!*built) return join(state, 0);
+    put(*left, rows({3, 1}));
+    std::binary_semaphore locked{0};
+    std::atomic<bool> asks = false, answered = false;
+    std::thread looks([&] {
+      std::lock_guard lock(left->mutex);
+      locked.release();
+      asks.wait(false);
+      // The join cannot answer before this thread gives the lock back. One that does not wait for it has time to do so.
+      for (int i = 0; i < 2000 && !answered; ++i) std::this_thread::yield();
+    });
+    locked.acquire();
+    asks = true;
+    asks.notify_one();
+    result = join(state, 0);
+    answered = true;
+    looks.join();
+    return InvokeResult::Finished;
+  }, 8 << 20, [output] { output->Fail(); }, 1);
+  query->Wait();
+  CHECK(filters->keys.front().filter);
+  CHECK(result == InvokeResult::Ready);
+  CHECK(output->batch && (Values(Table::FromBatches(scan->fields, {*output->batch})) == std::vector<Cell>{3, 1}));
 }
 
 void SparseBuildRejectsBloomCollision() {
@@ -701,6 +775,184 @@ void SpillEmitsBuildRowsInOrder(JoinType type) {
     CHECK(stats.total_spilled_bytes && !stats.spilled_bytes && stats.peak_working_bytes <= (16 << 20));
   }
   CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
+
+// A batch of matches takes about 600 KiB here, and each of sixteen contexts could
+// hold several. With a small limit fewer of them take part, and the rows and
+// their order stay those of a single context.
+void LimitedJoinTakesFewerContexts(JoinType type, bool filtered) {
+  Schema schema;
+  for (auto name : {"k", "a", "b", "c", "d", "e", "f", "g"}) schema.fields.push_back({name, Type::Int64, true, {}});
+  const auto table = [&](int64_t rows, int64_t step) {
+    std::vector<Batch> batches;
+    for (int64_t start = 0; start < rows; start += 16000) {
+      std::vector<Cell> keys, ids;
+      for (auto i = start; i < std::min(rows, start + 16000); ++i) {
+        keys.push_back(i * step % 4100);
+        ids.push_back(i);
+      }
+      batches.push_back(FixtureBatch(schema, {keys, ids, ids, ids, ids, ids, ids, ids}));
+    }
+    return Table::FromBatches(schema, batches);
+  };
+  const auto build_rows = table(4000, 1), probe_rows = table(32000, 7);
+  std::vector<std::vector<Cell>> single;
+  for (std::size_t contexts : {1, 16}) {
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 3 << 20);
+    auto probe = session.FromTable(probe_rows), build = session.FromTable(build_rows);
+    auto query = filtered ? probe.Join(build, {"k"}, {"k"}, type, Col("a").Less(Col("a_right").Multiply(Lit(int64_t{30}))))
+                          : probe.Join(build, {"k"}, {"k"}, type);
+    std::vector<std::vector<Cell>> columns(2);
+    {
+      auto stream = query.Stream();
+      while (auto part = stream.Next()) {
+        const auto rows = Table::FromBatches(part->schema(), {*part});
+        const std::size_t last = part->schema().fields.size() - 1;
+        for (std::size_t c = 0; c < 2; ++c)
+          for (auto value : Values(rows, c ? last : 1)) columns[c].push_back(value);
+      }
+    }
+    CHECK(!columns[0].empty() && runtime->stats().working_live_bytes == 0);
+    if (contexts == 1) single = columns;
+    CHECK(columns == single);
+  }
+}
+
+// If all rows of a batch stay, a semi join hands it on. A copy of these texts would be larger than its usual batches, and
+// it makes that a part at a time if some rows do not stay.
+void SemiJoinHandsOnABatchWhoseRowsAllStay() {
+  constexpr int64_t kRows = 500;
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto keys_of = [&](int64_t rows, int64_t different) {
+    std::vector<std::string> keys;
+    for (int64_t i = 0; i < rows; ++i) keys.push_back(std::to_string(i % different));
+    return MakeStrings(budget, rows, 4, [&](size_t i) { return StringValue(keys[i]); });
+  };
+  std::vector<Cell> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  const Schema numbers{{{"id", Type::Int64, false, {}}}, {}}, key{{{"k", Type::Utf8, false, {}}}, {}},
+      schema{{{"id", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
+  const std::string text(1000, 'x');
+  const std::vector<Column> columns{Columns(FixtureBatch(numbers, {ids}))[0], keys_of(kRows, 50),
+                                    MakeStrings(budget, kRows, 4, [&](size_t) { return StringValue(text); })};
+  const auto held = MakeBatch(budget, schema, kRows, columns);
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  // With `charged`, the rows are in memory of the query, since a sort has made them.
+  const auto run = [&](uint64_t kib, int64_t keys, bool charged) {
+    Session session(runtime, kib << 10);
+    const std::vector<Column> build{keys_of(keys, keys)};
+    const auto table = session.FromTable(Table::FromBatches(schema, {held}));
+    const auto probe = charged ? table.Sort({{"id"}}) : table;
+    auto stream = probe.Join(session.FromTable(Table::FromBatches(key, {MakeBatch(budget, key, keys, build)})), {"k"}, {"k"}, JoinType::LeftSemi).Stream();
+    std::size_t parts = 0;
+    std::vector<Cell> found;
+    while (auto part = stream.Next()) {
+      ++parts;
+      if (!charged && keys == 50) CHECK(Columns(*part)[2].values.data() == columns[2].values.data());
+      for (auto value : Values(Table::FromBatches(part->schema(), {*part}))) found.push_back(value);
+    }
+    auto expected = ids;
+    std::erase_if(expected, [&](Cell id) { return *id % 50 >= keys; });
+    CHECK(found == expected);
+    return parts;
+  };
+  // These belong to somebody else, so they take no memory of the query, whatever its limit is.
+  CHECK(run(4 << 10, 50, false) == 1 && run(400, 50, false) == 1);
+  CHECK(run(1 << 10, 49, false) > 1);
+  // The query pays for these. Each thread has to have room for such a batch, since the next step keeps it for a while.
+  CHECK(run(4 << 10, 50, true) == 1 && run(1200, 50, true) > 1);
+}
+
+// Keeps the last batches, like threads of a next step that hold one each while they wait for a core.
+class KeepingSink final : public QuerySink {
+ public:
+  KeepingSink(std::size_t batches, uint64_t& rows) : most_(batches), rows_(rows) {}
+  InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t) override {
+    std::optional<Batch> batch, oldest;
+    bool wake = false;
+    {
+      std::lock_guard lock(output.mutex);
+      batch = output.TakeBatch(&wake);
+      if (!batch && !output.finished) return InvokeResult::Waiting;
+    }
+    if (!batch) {
+      done_ = true;
+      query.Wake();
+      return InvokeResult::Finished;
+    }
+    rows_ += batch->num_rows();
+    kept_.push_back(std::move(*batch));
+    if (kept_.size() > most_) {
+      oldest = std::move(kept_.front());
+      kept_.pop_front();
+    }
+    oldest.reset();
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+  InvokeResult Write(QueryState&, std::size_t) override { return done_ ? InvokeResult::Finished : InvokeResult::Waiting; }
+  void RequestCancel() noexcept override {}
+
+ private:
+  const std::size_t most_;
+  uint64_t& rows_;
+  std::deque<Batch> kept_;
+  std::atomic<bool> done_{false};
+};
+
+// The join is in memory here, and its result takes several times the limit.
+void LeavesRoomForBatchesOfTheNextStep() {
+  Schema schema;
+  for (auto name : {"k", "a", "b", "c", "d", "e", "f", "g"}) schema.fields.push_back({name, Type::Int64, true, {}});
+  const auto keys = [&](int64_t first, int64_t count) {
+    std::vector<Cell> values(count);
+    std::iota(values.begin(), values.end(), first);
+    return FixtureBatch(schema, std::vector(8, values));
+  };
+  const auto build = keys(0, 5000);
+  const auto matches = Table::FromBatches(schema, {build, build, build, build});
+  const auto none = Table::FromBatches(schema, {keys(5000, 10)});  // a right join adds nulls to all build rows
+  auto runtime = MakeTestRuntime({16, 1, 64 << 20});
+  for (const auto type : {JoinType::Inner, JoinType::Right})
+    for (const uint64_t kib : {700, 1000, 1500}) {
+      Session session(runtime, kib << 10);
+      const auto probe = session.FromTable(type == JoinType::Inner ? matches : none);
+      uint64_t rows = 0;
+      QueryAccess::StartSink(probe.Join(session.FromTable(Table::FromBatches(schema, {build})), {"k"}, {"k"}, type),
+          [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(15, rows); }, 1).Finish();
+      CHECK(rows == (type == JoinType::Inner ? 20000 : 5000));
+    }
+}
+
+// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight.
+void LeavesRoomBehindAJoinOnDisk() {
+  const auto directory = MakeTestDirectory("quixote-join-room");
+  const struct { int columns; std::size_t kept; uint64_t kib; } cases[]{
+      {8, 127, 2400}, {8, 127, 3072},  // with the second limit it just stays in memory
+      // Without any row, a batch of 24 columns takes 3 KiB. The next step keeps so many that this is more than an eighth
+      // of the limit.
+      {12, 180, 2400}};
+  for (const auto& [columns, kept, kib] : cases) {
+    Schema schema;
+    for (int c = 0; c < columns; ++c) schema.fields.push_back({c ? "c" + std::to_string(c) : "k", Type::Int64, true, {}});
+    const auto rows_of = [&, columns = columns](int64_t step, int64_t count) {
+      std::vector<Cell> keys(count), values(count);
+      std::iota(values.begin(), values.end(), 0);
+      for (int64_t i = 0; i < count; ++i) keys[i] = i * step % 2500;
+      std::vector<std::vector<Cell>> cells(columns, values);
+      cells[0] = std::move(keys);
+      return Table::FromBatches(schema, {FixtureBatch(schema, cells)});
+    };
+    auto runtime = MakeTestRuntime({128, 1, 64 << 20, directory});
+    Session session(runtime, kib << 10);
+    uint64_t rows = 0;
+    QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
+        [&, kept = kept](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(kept, rows); }, 1).Finish();
+    CHECK(rows == 80000 && (runtime->stats().total_spilled_bytes > 0) == (kib < 3072));
+  }
   std::filesystem::remove(directory);
 }
 
@@ -1152,6 +1404,7 @@ int main() {
   RepeatedStringOffsets();
   CancelDuringBuild();
   ConcurrentNestedBuilds();
+  ABatchIsPassedOnWhileTheScanLooksForRoom();
   SparseBuildRejectsBloomCollision();
   SharedLeafKeepsProbeFilters();
   SharedInput(1);
@@ -1174,6 +1427,11 @@ int main() {
   SpillSkewedFullJoin();
   SpillEmitsBuildRowsInOrder(JoinType::Full);
   SpillEmitsBuildRowsInOrder(JoinType::RightSemi);
+  for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
+    for (bool filtered : {false, true}) LimitedJoinTakesFewerContexts(type, filtered);
+  SemiJoinHandsOnABatchWhoseRowsAllStay();
+  LeavesRoomForBatchesOfTheNextStep();
+  LeavesRoomBehindAJoinOnDisk();
   RightSemiAndRightAntiTests();
   ColumnPruningTests();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};

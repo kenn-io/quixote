@@ -27,6 +27,9 @@ struct Vector {
   const Column* nested_column = nullptr;
   const NestedRow* nested_rows = nullptr;
   const Vector* packed_fields = nullptr;
+  // For a struct with packed_fields, the place of its first row (see KernelScratch). It is where numbers have a
+  // constant, because some windows make a vector for each row, and every byte more costs them.
+  uint64_t place() const { return static_cast<uint64_t>(scalar); }
 };
 Vector ColumnVector(const Type&, const Column&, uint64_t begin = 0);
 inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }
@@ -52,6 +55,8 @@ bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, c
 // `otherwise` is the last operand of a CASE.
 Selection RowsThatNeed(KernelScratch&, Op, const BoundExpr& operand, bool otherwise, const Vector& decides, uint64_t begin,
                        uint64_t count, Selection, bool narrow_decimals);
+// Whether the operator computes many rows at once. All others go row by row.
+bool RunsInBlocks(Op);
 // Whether AND or OR should compute its second operand first, because only the first one is expensive.
 bool SecondGoesFirst(const KernelScratch&, const BoundExpr& expr, uint64_t begin, uint64_t count, Selection, bool narrow_decimals);
 // The rows where a simple condition is true, as bits. An unknown one is not. False if it is not that simple.
@@ -84,13 +89,28 @@ inline double RoundHalfToEven(double x) noexcept {
   return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
 }
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round = false);
+// Parts of dates and timestamps, their truncation to years, quarters and months, intervals added to them, and their
+// differences. False for all others.
+bool EvaluateDates(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
+                   Vector& result);
+// Numbers, dates and timestamps as text, also with a time format. False for all others.
+bool EvaluateFormat(const BoundExpr&, const Vector& from, uint64_t count, Selection, KernelScratch::Slot&, Vector& result);
+// The characters or bytes of texts. False for all others.
+bool EvaluateLengths(const BoundExpr&, const Vector& from, uint64_t count, Selection, KernelScratch::Slot&, Vector& result);
+// The days of a date since 1970, or false if there is no such date or it is out of the range of a Date32.
+bool MakeDate(Int128 year, Int128 month, Int128 day, int64_t& days);
 // ABS and rounding of decimals and floating-point numbers, and functions of one or two numbers that give a
 // DOUBLE. False for all others.
 bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
                   Vector& result);
-Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
+// With `most` it copies nothing if there are more bytes, and the column has no offsets then.
+Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>, uint64_t most = UINT64_MAX);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
+// BETWEEN in blocks, for numbers, dates and times of up to 64 bits. Returns false, and leaves the rows to a slower loop, for
+// all else.
+bool EvaluateBetween(const BoundExpr&, const Vector& value, const Vector& low, const Vector& high, uint64_t count, Selection,
+                     KernelScratch::Slot& out, Vector& result);
 // Evaluates an operator on integers or floating-point numbers, or returns false if number_ops.cc does not have it.
 // `validity` has a bit for each row, or is null if no operand has nulls. So has `errors`, where bits are only
 // set, or it is null for an operator that cannot fail.
@@ -152,6 +172,21 @@ using LaneBlock = std::array<int64_t, kLaneBlock>;
 // Loads what ReadLane has for each row, for a vector of any type but Boolean, DECIMAL, text and nested ones.
 // A lane of a UInt64 has its bits.
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
+// The same for a decimal, if all of these rows fit 64 bits.
+bool LoadDecimals(const Vector&, const LaneRows&, LaneBlock& to);
+// The same lanes, where they are in memory if possible, and otherwise in `space`.
+inline const int64_t* LanesOf(const Vector& from, const LaneRows& rows, LaneBlock& space) {
+  // A constant has no memory to compute an address in.
+  if (from.kind == Vector::Integers && !rows.selected) {
+    const auto* values = from.values + (from.offset + rows.begin) * sizeof(int64_t);
+    if (reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) return reinterpret_cast<const int64_t*>(values);
+  }
+  LoadLanes(from, rows, space);
+  return space.data();
+}
+using Doubles = std::array<double, kLaneBlock>;
+// Loads numbers of any type as DOUBLEs.
+void LoadDoubles(const Vector&, const Type&, const LaneRows&, Doubles& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
@@ -190,6 +225,8 @@ void MergeCollected(const BoundExpr&, Accumulator& state, AggregateStorage& stor
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
 void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
                         KeptStrings* kept = nullptr);
+// From this many groups on, a grouping no longer fits the nearest caches.
+inline constexpr size_t kLargeGrouping = 4096;
 // The states of the rows of a batch: that of row r is states[ids[r] * stride], and its wide part, for a
 // WideAggregate, wide[ids[r] * wide_stride]. Without `ids`, all rows have the first.
 struct RowStates {

@@ -31,7 +31,8 @@ creating a separate runtime. Pass `primary_key=[...]` to
 [declare the table's key](#declare-a-primary-key).
 
 To use a source for one statement only, pass `tables={"name": source}` to
-`sql()` or `execute()`.
+`sql()` or `execute()`. From an Arrow table or stream, the statement then takes
+only the columns that it needs.
 
 ## Query Polars and Arrow variables directly
 
@@ -106,6 +107,17 @@ FROM generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) t(d);
 A step of months is added to the value before it, as in DuckDB and PostgreSQL. After
 31 January and 29 February comes 29 March.
 
+Both functions also make a list where an expression can stand. The start, the stop and an
+integer step can then be columns:
+
+```sql
+SELECT range(3), generate_series(10, 1, -4);    -- [0, 1, 2], [10, 6, 2]
+SELECT id, unnest(generate_series(first_day, last_day, INTERVAL 1 DAY)) AS day FROM trips;
+```
+
+If an argument is NULL, so is the list. A step of zero gives an empty list, as in DuckDB, while it
+is an error in `FROM`. All lists of a batch of rows are in memory at the same time, also below `unnest`.
+
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
 `FROM main.sales AS s(day, amount)`.
@@ -144,10 +156,10 @@ operation that would appear more than eight times gets a number, as in
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
-`UPDATE` expressions cannot use aggregate or window functions directly; use a
-scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new version of the
-table, which shares what does not change with the old one. They fail if another
-statement modified the table meanwhile.
+`UPDATE` expressions cannot use aggregate or window functions or `unnest`
+directly; use a scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new
+version of the table, which shares what does not change with the old one. They
+fail if another statement modified the table meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
@@ -158,6 +170,30 @@ one digit. `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_US`, `TIMESTAMP_NS` and
 while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
+
+Write a list as `[1, 2]` or `ARRAY[1, 2]` and a struct as `{'name': 'a', 'size': 1}`, with
+any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the same.
+
+- The elements of a list get one common type, as the arms of a `CASE` do. Structs in a
+  list can have different fields, and a missing one is null.
+- `[]` and a `NULL` in a list or struct take the type of what they meet: another
+  value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
+  subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
+  Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
+  no element, `l[i]` is NULL and a slice is empty.
+- `x IN l` is true if the list has the value, as `list_contains(l, x)` and `array_has(l, x)`
+  are, and `list_position(l, x)` says where: from 1, or NULL if it is not there.
+- `x = ANY(l)` and `x < ALL(l)` compare with the elements as with the rows of a subquery, so
+  the result is NULL if a NULL among them could change it. Without elements `ANY` is false and
+  `ALL` is true.
+- `len(l)` and `cardinality(l)` count the elements.
+- `l || m` joins two lists and is NULL if one of them is. `list_concat(l, m, ...)` takes any number, and a
+  NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
+  `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
+  `list_concat(l || NULL)` is NULL and not an empty list.
+- Two structs that you compare need the same fields. DuckDB gives null to a field that
+  only one of them has.
 
 `INTEGER[]` is a list, `STRUCT(name VARCHAR, size INTEGER)` a struct and
 `MAP(VARCHAR, INTEGER)` a map. They can contain each other, name the type of a
@@ -171,6 +207,28 @@ column in `CREATE TABLE`, and work in casts:
   becomes null if one of its keys cannot be converted.
 - There is no cast between nested types and text, and no array of a fixed size.
   `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
+
+`unnest(list)` gives a row for each element of a list, and the rest of the row repeats:
+
+```sql
+SELECT id, unnest(tags) AS tag FROM posts;
+SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag;
+SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
+```
+
+- A row whose list is empty or NULL gives no rows. In `FROM`,
+  `LEFT JOIN unnest(tags) AS u(tag) ON true` keeps it.
+- Several calls in one `SELECT` list go side by side, and the shorter lists end with
+  NULL. In `FROM` every element meets every other one.
+- In a `SELECT` list it runs after window functions, and before `DISTINCT`, `ORDER BY`
+  and `LIMIT`. As a key of `GROUP BY` it runs before the groups.
+- It cannot stand in `WHERE`, in an aggregate, in a window function or before `IN` and
+  `ANY` with a subquery. Call it in a subquery in `FROM` and use the column there.
+- A subquery can take apart a list of the outer query, as in
+  `(SELECT max(x) FROM unnest(t.scores) AS u(x))`. Its list cannot read a table before it
+  as well. Take what it reads of the outer query into a table then:
+  `FROM (SELECT t.scores AS l) s, other, unnest(s.l[other.n:])`.
+- Not supported yet: `unnest` of a struct, and more than one level at a time.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
@@ -374,6 +432,9 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
   names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
+- `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
+  and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
+  `millisecond` is 12345.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
   `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
@@ -411,13 +472,16 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 ### Strings and patterns
 
-- `concat(...)` skips nulls; `a || b` returns null when either side is null.
+- `concat(...)` skips nulls; `a || b` returns null when either side is null. Both join lists too.
 - `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
   Negative positions count from the end and either end can be left out: `s[-3:]`.
-  Lists and `BLOB` values cannot be sliced.
+  A `BLOB` cannot be sliced.
 - `substr(s, start, length)` counts from the end when `start` is negative, as in
   DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
   character instead. A negative length returns the characters before `start`.
+- `string_split(s, ',')` is the list of the parts between the separators, and with
+  `''` of the characters. `str_split`, `split` and `string_to_array` do the same.
+  `split_part(s, ',', 2)` is faster if you need one part.
 - `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
   given characters.
 - `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return
@@ -531,11 +595,15 @@ specification under `QUALIFY`.
   value itself.
 - `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
   from the row with the greatest or least `y`, ignoring rows where either is
-  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
-  without the `ORDER BY` it takes any.
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them in that
+  order.
 - `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
+- Where rows still tie, `last` takes the one that stands last in a table or in its
+  files, and the others the one that stands first. The rows of `unnest` stand in the
+  order of the elements. After a join, a grouping, a union, a window or a sort they
+  take any.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
@@ -575,7 +643,8 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
 - A subquery can compare its rows with the outer query in any way, not only with
   `=`. It can also use outer columns in its `SELECT` list, in `HAVING`,
   in `ORDER BY` and inside an aggregate, as in
-  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`.
+  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`. A subquery
+  inside another one can read every query around it.
 - For the latest row of each key, write
   `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
   Use `LATERAL` for several columns or rows.
@@ -584,19 +653,28 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   join. Without an equality between the two queries that join tests every pair of
   rows.
 
+- An aggregate that reads only outer columns belongs to the outer query, also in a
+  subquery: `HAVING EXISTS (SELECT 1 FROM budgets b WHERE b.amount < sum(o.amount))`.
+  A subquery can read a computed group key in the same way, if it is written as in
+  `GROUP BY`.
+- A subquery in its `FROM`, and each part of a `UNION`, `INTERSECT` or `EXCEPT`, can
+  read the outer query too:
+  `(SELECT sum(n) FROM (SELECT o.amount AS n FROM orders o WHERE o.cust = c.id UNION ALL SELECT 1) q)`.
+  It does not see the tables beside it in the same `FROM`. DuckDB takes a name from
+  there first if it is in both places.
+
 Not supported yet, each with an error that names the form: reading the outer query
-from `FROM`, `GROUP BY`, `VALUES`, a set operation, a common table expression or a
-subquery further in. A correlated subquery that is not a plain `EXISTS` on an
-equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
-SETS`. An aggregate that reads only outer columns belongs to the outer query, and
-is refused too.
+from `GROUP BY`, `VALUES`, a common table expression or the `ON` of a join in `FROM`.
+A correlated subquery that is not a plain `EXISTS` on an equality also cannot use
+window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 ### Joins and common table expressions
 
 - `ON` takes any comparison for every kind of join. Without an equality between
   the two tables, a join tests every pair of rows, so its time grows with the
-  product of their row counts. It keeps one of the tables in memory and does not
-  spill. An outer join keeps the one it estimates to be smaller.
+  product of their row counts. Comparisons of numbers, dates and times are much
+  faster there than functions and texts. The join keeps one of the tables in memory
+  and does not spill. An outer join keeps the one it estimates to be smaller.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as

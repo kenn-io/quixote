@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "kernels_visit.h"
+#include "list_column.h"
 #include "nested.h"
 #include "nested_copy.h"
 #include "nested_key.h"
@@ -111,7 +112,8 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
   }
   const bool pair = predicate.left && predicate.right &&
       predicate.left->op == Op::Column && predicate.right->op == Op::Column;
-  if (pair || predicate.op == Op::And || predicate.op == Op::Or ||
+  const bool text = (predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets();
+  if (pair || text || predicate.op == Op::And || predicate.op == Op::Or ||
       predicate.op == Op::Not || predicate.op == Op::IsIn) {
     if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))
       return *matched;
@@ -195,18 +197,19 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   }
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
-  bool first = !prefix;
+  // Whether the next condition sees every row. Then it needs no list of rows, which costs more than a loop over a block.
+  bool all = !prefix;
   const auto predicates = std::span(plan.predicates).first(std::min(end, plan.predicates.size()));
-  const auto ranges = first ? BindScanRanges(predicates, input, begin) : FilterRanges{};
+  const auto ranges = all ? BindScanRanges(predicates, input, begin) : FilterRanges{};
   if (ranges.size) {
     active = SelectRanges(ranges.view(), count, reinterpret_cast<std::byte*>(selection.data()));
     if (!active) return {};
-    first = false;
+    all = active == count;
   }
   for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
-    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), first ? count : active, first);
+    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), active, all);
     if (!active) break;
-    first = false;
+    all = active == count;
   }
   return {selection.data(), active};
 }
@@ -292,7 +295,8 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       auto value = Evaluate(scratch, expr, input, begin, count, selection);
       if (const auto row = FirstError(value, {}, count, selection, false))
         ThrowFailure(scratch, expr, input, begin, count, *row);
-      columns.push_back(PackCells(budget, expr.type, rows, [&](size_t i) {
+      auto packed = PackNested(budget, expr.type, value, count, selection, scratch.query);
+      columns.push_back(packed ? std::move(*packed) : PackCells(budget, expr.type, rows, [&](size_t i) {
         return CellAt(expr.type, value, filtered ? (*selection)[i] : i);
       }));
       continue;

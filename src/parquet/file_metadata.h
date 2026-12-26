@@ -23,8 +23,9 @@ struct ValueEncoding {
   // footer each bound, so that whatever comes after them only sees numbers of `bytes`.
   uint8_t stored = 0;
 };
-// Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
-void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
+// Turns INT32 into INT64, FLOAT into DOUBLE, or FLOAT16 into either of FLOAT and DOUBLE, for a column of the wide type.
+// `stored` is the width of the numbers in the file.
+void WidenNumbers(Type wide, uint8_t stored, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
@@ -49,6 +50,8 @@ struct ColumnRange {
   bool extremes = false;      // Both are the least and the greatest value of the chunk. A bound need not be.
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
+  int64_t data_pages = 0;  // Zero if the footer does not tell.
+  int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
   void Validate(int64_t rows, int64_t footer_start) const;
   bool operator==(const ColumnRange&) const = default;
 };
@@ -154,6 +157,8 @@ struct FileLayout {
   int64_t footer_start;
   std::vector<std::vector<NestedLeaf>> leaves;
   std::shared_ptr<const FooterColumns> columns;
+  // The other columns of the file, if nobody has chosen some and Quixote cannot read these.
+  std::shared_ptr<const UnreadColumns> unread;
 };
 struct FileMetadata : FileLayout {
   std::vector<RowGroup> groups;
@@ -178,7 +183,7 @@ class FooterReader {
   size_t used_ = 0, size_ = 0;
 };
 // Decodes the footers of one data set. The first file sets the column order when no
-// projection is supplied. Then every other file must have the same columns.
+// projection is supplied. Then every other file must have the same columns, also those that cannot be read.
 // With the columns of a `table`, every file must have those instead or a value for them.
 struct TableFile {
   std::string_view name;  // for errors
@@ -203,6 +208,8 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
                  const HiddenRows* hidden = nullptr,
                  const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);
+// A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
+Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);

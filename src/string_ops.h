@@ -2,13 +2,17 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <memory_resource>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "decimal.h"
 
 namespace quixote::detail {
-void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends);
+// Whether the selected texts have at most `most` bytes. Throws if they have not and `most` exceeds 32-bit offsets.
+bool GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends,
+                         uint64_t most = UINT64_MAX);
 using ByteSearch = size_t (*)(std::string_view, char);
 size_t FindByteScalar(std::string_view text, char byte);
 size_t FindByteAvx2(std::string_view text, char byte);
@@ -41,6 +45,9 @@ bool LikeStringDynamic(std::string_view text, std::string_view pattern, char esc
 std::string_view TrimSpaces(std::string_view text, bool left, bool right);
 std::string_view TrimCharacters(std::string_view text, std::string_view characters, bool left, bool right);
 std::string_view SplitPart(std::string_view text, std::string_view delimiter, int64_t part);
+// Appends the parts of `text` between the separators, or its characters if the separator is empty.
+class StopCheck;
+void SplitText(std::string_view text, std::string_view separator, std::pmr::vector<std::string_view>& parts, StopCheck& stop);
 // `start` counts from one, or from the end when it is negative; zero is before the first
 // character. A negative length takes the characters before `start`.
 std::string_view Substring(std::string_view text, int64_t start, int64_t length);

@@ -20,25 +20,6 @@ namespace {
                      "; call it in the SELECT list of a subquery in FROM", ErrorCode::NotImplemented);
 }
 
-template <class Visit>
-void ForEachPart(const WindowAst& window, const Visit& visit) {
-  for (const auto& p : window.partition_by) visit(p);
-  for (const auto& o : window.order_by) visit(o.expr);
-  if (const auto& frame = window.frame) {
-    if (frame->start.offset) visit(*frame->start.offset);
-    if (frame->end.offset) visit(*frame->end.offset);
-  }
-}
-
-// Calls `visit` for each expression in `ast` that `ast` evaluates itself. Subqueries are
-// planned on their own, but what IN or ANY compares with one belongs to `ast`.
-template <class Visit>
-void ForEachPart(const ExprAst& ast, const Visit& visit) {
-  for (const auto& arg : ast.args) visit(arg);
-  if (ast.filter) visit(*ast.filter);
-  if (ast.window) ForEachPart(*ast.window, visit);
-}
-
 // Whether `ast` evaluates its argument `i` for every row that it is evaluated for. AND, OR,
 // IN and the rest always evaluate all of them.
 bool AlwaysEvaluates(const ExprAst& ast, size_t i) {
@@ -220,18 +201,21 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
   const auto& types = function->arguments;
   if (call.args.size() != types.size())
     Fail(call.pos, name + " requires " + std::to_string(types.size()) + (types.size() == 1 ? " argument" : " arguments"));
-  Call added{call, {}, needed, false};
+  Call added{call, {}, needed, true};
   std::vector<Expr> arguments;
   for (size_t i = 0; i < types.size(); ++i) {
     ExprAst arg = call.args[i];
     const auto* kind = ContainsAggregate(arg)  ? "an aggregate function"
                        : ContainsWindow(arg)   ? "a window function"
+                       : ContainsUnnest(arg)   ? "unnest"
                        : ContainsSubquery(arg) ? "a subquery"
                                                : nullptr;
     if (kind)
       Fail(arg.pos, "an argument of " + name + " cannot contain " + kind + "; compute it in a subquery in FROM",
            ErrorCode::NotImplemented);
     Replace(arg, true);
+    // As it is written. A column that is a bare NULL has no reference left once it is bound.
+    ForEachColumn(arg, [&](const ExprAst& c) { added.constant = added.constant && c.physical.empty() && !ScopeHas(rel_.columns, c); });
     auto value = BindExpr(st_, arg, rel_.columns, nullptr, nullptr, types[i]);
     if (!ConvertsImplicitly(value, types[i]))
       Fail(arg.pos, name + " takes " + types[i].ToString() + " as argument " + std::to_string(i + 1) + ", got " +
@@ -240,9 +224,6 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
   }
   const auto physical = st_.FreshCol("__fn");
   rel_.query = detail::QueryAccess::Call(rel_.query, function, std::move(arguments), physical);
-  added.constant = true;
-  for (const auto& value : detail::QueryAccess::Data(rel_.query).plan->upstream->call->arguments.values)
-    detail::VisitColumnRefs(*value, [&](size_t) { added.constant = false; });
   rel_.columns.push_back({"", "", physical, detail::FoldAscii(physical), physical, function->result, true, true});
   added.column.kind = ExprKind::Column;
   added.column.pos = call.pos;

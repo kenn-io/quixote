@@ -65,28 +65,31 @@ bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
 }
 }  // namespace
 
-void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends) {
+bool GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends, uint64_t most) {
   ends[0] = 0;
   for (size_t i = 0; i < selection.size(); ++i) {
     int32_t pair[2];
     std::memcpy(pair, offsets + 4 * size_t(selection[i]), 8);
     const auto length = pair[1] - pair[0];
-    if (length > std::numeric_limits<int32_t>::max() - ends[i])
+    if (length > std::numeric_limits<int32_t>::max() - ends[i]) {
+      if (most <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
       throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+    }
     ends[i + 1] = ends[i] + length;
   }
+  return static_cast<uint64_t>(ends[selection.size()]) <= most;
 }
 
 Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& column,
-                     std::span<const uint32_t> selection) {
+                     std::span<const uint32_t> selection, uint64_t most) {
   assert(!Dictionary(column));
   if (column.offset_width == 8 || selection.empty() || column.validity.size())
-    return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); });
+    return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); }, most);
   const auto* src = column.values.data();
   const auto* offsets = column.offsets.data() + 4 * column.offset;
   auto out_offsets = MutableBuffer::Allocate(budget, CheckedSize(selection.size() + 1, 4));
   auto* ends = reinterpret_cast<int32_t*>(out_offsets.data());
-  GatherStringOffsets(offsets, selection, ends);
+  if (!GatherStringOffsets(offsets, selection, ends, most)) return {};
   auto values = MutableBuffer::Allocate(budget, ends[selection.size()]);
   auto* dest = values.data();
   for (size_t i = 0; i < selection.size(); ++i) {
@@ -439,7 +442,12 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
                         DecimalSum* wide, AggregateStorage& aggregate_storage, KeptStrings* kept) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
   if (e.op == Op::KeepNumber) {
-    if (RankedNumber next; RankedNumbers(e, v).Read(row, next)) KeepNumber(a, *wide, next);
+    const RankedNumbers numbers(e, v);
+    if (RankedNumbers::Key key; numbers.Read(row, key)) {
+      Int128 value;
+      const bool valid = numbers.Value(row, value);
+      KeepNumber(a, *wide, {numbers.Rank(row, key), value, valid});
+    }
     return;
   }
   if (StoresBytes(e.op)) {
@@ -453,13 +461,13 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
     ++a.count;
     return;
   }
-  if (e.type.is_nested()) {
+  if (e.type.is_nested() && e.op == Op::AnyValue) {
     if (!a.count) {
       a.sum = aggregate_storage.strings.size();
       auto& saved = aggregate_storage.strings.emplace_back();
       AppendCell(saved, e.type, CellAt(e.type, v, row));
     }
-  } else if (e.type.has_byte_offsets()) {
+  } else if (e.type.has_byte_offsets() || e.type.is_nested()) {  // the least or greatest list has the least or greatest key
     UpdateStringExtremum(e, *ReadString(v, row), a, aggregate_storage, kept);
   } else {
     auto value = ReadLane(v, row);
@@ -489,7 +497,69 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   ++a.count;
 }
+namespace {
+// One step of Welford's method for a state that has `count` values.
+inline void AddToMoments(double& mean, double& m2, uint64_t count, double x) {
+  const double delta = x - mean, next = mean + delta / static_cast<double>(count + 1), sum = m2 + delta * (x - next);
+  const bool finite = std::isfinite(next) && std::isfinite(sum);
+  // Two stores and no copy of a Moments. A load of both halves at once would wait for the stores of the row before.
+  mean = finite ? next : kNaN;
+  m2 = finite ? sum : kNaN;
+}
+
+void AccumulateMoments(const Type& type, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  auto& numbers = to.storage.numbers;
+  const auto valid = [bits = v.validity, offset = v.offset](uint64_t row) { return !bits || bits::GetBit(bits, offset + row); };
+  Doubles values;
+  for (uint64_t at = 0; at < rows; at += kLaneBlock) {
+    const LaneRows block{at, std::min(kLaneBlock, rows - at), selection ? selection->data() + at : nullptr};
+    LoadDoubles(v, type, block, values);
+    if (!to.ids) {
+      // All rows wait for the row before them, so the state stays in registers.
+      auto& state = *to.states;
+      uint64_t i = 0;
+      while (!state.count && i < block.count) {
+        if (valid(block[i])) {
+          state.sum = to.storage.Keep({.moments = {values[i], 0.}});
+          state.count = 1;
+        }
+        ++i;
+      }
+      if (i == block.count) continue;
+      auto& kept = numbers[state.sum].moments;
+      double mean = kept.mean, m2 = kept.m2;
+      uint64_t count = state.count;
+      for (; i < block.count; ++i)
+        if (valid(block[i])) AddToMoments(mean, m2, count++, values[i]);
+      kept = {mean, m2};
+      state.count = count;
+      continue;
+    }
+    const bool prefetch = numbers.size() >= kLargeGrouping;
+    const auto of = [&](uint64_t row) -> Accumulator& { return to.states[size_t{to.ids[std::min(row, rows - 1)]} * to.stride]; };
+    for (uint64_t i = 0; i < block.count; ++i) {
+      if (prefetch) {
+        // As in PrefetchStored, but the numbers are two loads away.
+        __builtin_prefetch(&of(at + i + 16), 1, 1);
+        if (const auto& later = of(at + i + 8); later.count) __builtin_prefetch(&numbers[later.sum], 1, 1);
+      }
+      if (!valid(block[i])) continue;
+      auto& state = of(at + i);
+      if (state.count) {
+        auto& kept = numbers[state.sum].moments;
+        AddToMoments(kept.mean, kept.m2, state.count, values[i]);
+      } else {
+        state.sum = to.storage.Keep({.moments = {values[i], 0.}});
+      }
+      ++state.count;
+    }
+  }
+}
+}  // namespace
+
 bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  if (e.op == Op::CoMoments) return AddPairs(e, v, rows, selection, to), true;
+  if (IsVariance(e.op)) return AccumulateMoments(e.left->type, v, rows, selection, to), true;
   // By value, here and below: the loops write to memory that a compiler cannot tell from what is behind a reference.
   const auto type = e.left->type;
   const auto* ids = to.ids;

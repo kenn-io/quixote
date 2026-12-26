@@ -25,6 +25,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "host_aggregate.h"
+#include "list_unnest.h"
 #include "query.h"
 #include "quixote/aggregate_function.h"
 #include "quixote/error.h"
@@ -194,6 +195,9 @@ void SameAsSum() {
       {"SELECT g, @(CAST('1' || CASE WHEN x > 0 THEN '' ELSE 'z' END AS BIGINT)) FILTER (WHERE x > 0) FROM t GROUP BY g"},
       {"SELECT g, @(x) FROM t GROUP BY g HAVING @(x) > 100 ORDER BY @(x) DESC, g LIMIT 7", true},
       {"SELECT g, @(x), length(list(x)), median(x) FROM t GROUP BY g"},
+      {"SELECT g, @(x), struct_extract(min(struct_pack(a := x, b := id)), 'b'), struct_extract(max(struct_pack(a := id, b := x)), 'b') FROM t GROUP BY g"},
+      {"SELECT @(x), struct_extract(max(struct_pack(a := g, b := id)), 'b') + 1, count(x) FROM t"},
+      {"SELECT @(x + 1), struct_extract(min(struct_pack(a := id)), 'a') FROM t GROUP BY struct_pack(a := g), id % 2"},
       {"SELECT g % 3, id % 2, @(x) FROM t GROUP BY ROLLUP (g % 3, id % 2)"},
       {"SELECT g % 3, id % 2, @(x), grouping(g % 3) FROM t GROUP BY GROUPING SETS ((1), (2), ())"},
       {"SELECT @(x) FROM t"},
@@ -204,6 +208,9 @@ void SameAsSum() {
       {"SELECT count(*), sum(s) FROM (SELECT g, @(x) AS s FROM t GROUP BY g)"},
       {"WITH s AS (SELECT g, @(x) AS v FROM t GROUP BY g) SELECT a.g, a.v, b.v FROM s a JOIN s b ON a.g = b.g + 1"},
       {"SELECT @(x) FROM t UNION ALL SELECT @(id) FROM t"},
+      {"SELECT g, @(x), unnest(list(x)) FROM t GROUP BY g"},
+      {"SELECT s, unnest(l) FROM (SELECT @(x) AS s, list(id) AS l FROM t GROUP BY g)"},
+      {"WITH s AS (SELECT g, @(x) AS v FROM t GROUP BY g) SELECT v, unnest([g, v]) FROM s UNION ALL SELECT g, v FROM s"},
       {"SELECT g, @(x) - (SELECT @(x) FROM t) FROM t GROUP BY g"},
       {"SELECT t.g, @(u.x) FROM t JOIN t u ON t.id = u.g GROUP BY t.g"},
       {"SELECT DISTINCT @(x) > 0 FROM t GROUP BY g"},
@@ -335,6 +342,37 @@ void FilteredRowsStayAway() {
     return sql;
   };
   CHECK(Read(f.Run(with("acme_count(x)")), false) == Read(f.Run(with("count(*)")), false));
+}
+
+// first and last go by the place of a row among equal ones, also beside a function of the host, which runs in a step
+// that groups the rows itself, and behind one that computes a column. All rows have the same time. They come from a
+// stream with four in each batch, because a small table gets only one thread.
+void PlacesGoOnInTheNextBatch() {
+  struct Same : FunctionEvaluator {
+    Batch Evaluate(const Batch& arguments) override { return arguments; }
+    void RequestCancel() noexcept override {}
+  };
+  for (const size_t threads : {1, 4}) {
+    Fixture f(64 << 20, threads);
+    f.session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Same>(); }});
+    const auto run = [&](const std::string& sql) {
+      f.session.RegisterQuery("few", f.session.FromSource(std::make_shared<BatchesSource>(Input(64, 4))));
+      return Read(f.Run(sql, threads), false);
+    };
+    const std::string kept = "first(id ORDER BY id * 0) AS a, last(id ORDER BY id * 0) AS b, arg_max(id, id * 0) AS c";
+    // A key that is a list is computed in one more step. There the batch before the last one takes longest.
+    const std::string slow =
+        "[id % 2 + length(replace(repeat('ab', CASE WHEN id = 57 THEN 500000 ELSE 1 END), 'a', 'xyz')) * 0]";
+    for (const auto& [rows, first] : {std::pair<std::string, int64_t>{"few", 1}, {"(SELECT * FROM few WHERE id % 8 <> 1)", 3},
+                                      {"(SELECT acme_same(id) AS id FROM few)", 1}})
+      for (const std::string sum : {"acme_sum", "sum"})
+        for (int round = 0; round < 2; ++round) {
+          const auto also = ", CAST(" + sum + "(id * 0) AS BIGINT) AS s FROM " + rows + " AS u GROUP BY ";
+          const Rows expected{{0, 0, 62, 0, 0}, {1, first, 63, first, 0}};
+          CHECK(run("SELECT id % 2 AS k, " + kept + also + "k") == expected);
+          CHECK(run("SELECT k[1] AS k, a, b, c, s FROM (SELECT " + slow + " AS k, " + kept + also + slow + ") AS v") == expected);
+        }
+  }
 }
 
 struct HostError : std::runtime_error {
@@ -708,6 +746,47 @@ Batch TextResult(size_t rows, size_t length) {
 
 // When the copy of a result does not fit, Quixote asks for fewer groups at a time, and for some of them again.
 // An error of the host is final, also one about memory.
+// The host can give other results when it is asked again, so both sides of a union read the same ones.
+void ACommonPartRunsOnce() {
+  Fixture f;
+  std::atomic<uint64_t> rows{0};
+  auto counted = Summing(f.host);
+  counted.update = [&rows, update = counted.update](const Batch& arguments, AggregateStates<Values64> states) {
+    rows += arguments.num_rows();
+    update(arguments, states);
+  };
+  f.session.RegisterAggregate("acme_counted", counted);
+  const std::string groups = "SELECT g, acme_counted(x) AS s FROM t GROUP BY g";
+  for (const size_t contexts : {1, 4}) {
+    const auto given = [&](const std::string& sql) {
+      (void)f.Run(sql, contexts);
+      return rows.exchange(0);
+    };
+    const auto once = given(groups);
+    CHECK(once && given("WITH q AS (" + groups + ") SELECT s FROM q UNION ALL SELECT g + s FROM q") == once);
+  }
+}
+
+// The number of threads for an unnest comes from the length of its lists. No column of the table tells it for the
+// lists that the host makes, whose columns have other places than those of the input.
+void NobodyKnowsHowLongAListOfTheHostIs() {
+  Fixture f;
+  f.session.RegisterAggregate("acme_items", Aggregate<int>{
+      .arguments = {Type::Int64},
+      .result = Type::List(Type::Int64),
+      .create = [](const AggregateRequest&) { return 0; },
+      .update = [](const Batch&, AggregateStates<int>) {},
+      .merge = [](auto, auto) {},
+      .finish = [](AggregateStates<const int>) -> Batch { throw std::logic_error("no query runs here"); },
+  });
+  for (const char* sql : {"SELECT unnest(acme_items(x)) FROM t GROUP BY g", "SELECT unnest(acme_items(x)) FROM t",
+                          "SELECT unnest(l) FROM (SELECT g, acme_sum(x), acme_sum(id), count(x), acme_items(x) AS l FROM t GROUP BY g)"}) {
+    const auto query = f.session.Sql(sql);
+    const auto& data = detail::QueryAccess::Data(query);
+    CHECK(data.input->table && !detail::MostRows(*data.plan, *data.input->table));
+  }
+}
+
 void ResultsAreAskedForAgain() {
   Fixture f(256 << 10);
   std::atomic<size_t> asked{0}, most{0};
@@ -811,11 +890,13 @@ int main(int argc, char** argv) {
       {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged},
       {"FewRowsKeepAllThreads", FewRowsKeepAllThreads},
       {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
+      {"PlacesGoOnInTheNextBatch", PlacesGoOnInTheNextBatch},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
       {"CancelBeforeTheMerge", CancelBeforeTheMerge}, {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
       {"ALimitEndsTheStates", ALimitEndsTheStates}, {"ALimitWaitsForTheLastThread", ALimitWaitsForTheLastThread},
       {"StopsEarly", StopsEarly},
-      {"MemoryLimit", MemoryLimit}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
+      {"MemoryLimit", MemoryLimit}, {"ACommonPartRunsOnce", ACommonPartRunsOnce},
+      {"NobodyKnowsHowLongAListOfTheHostIs", NobodyKnowsHowLongAListOfTheHostIs}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
       {"WrongResults", WrongResults}, {"Names", Names}, {"Refusals", Refusals}};
   int failed = 0;
   for (const auto& [name, test] : tests) {

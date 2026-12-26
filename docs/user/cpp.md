@@ -163,6 +163,10 @@ you already have an Arrow C Stream of the requested columns, return
   `RuntimeOptions::io_threads` limits only local files. If a server allows a certain number of
   requests, count them in your code, for example with a semaphore. The wait for it must
   end when the query is cancelled.
+- **Reading ahead.** While other queries are at work and `Next()` answers within 50 µs,
+  Quixote calls it again at once, for up to 32,768 rows more than the query needs at the
+  moment. So small batches cost less then. If a `LIMIT` can end the query early, it asks
+  for one batch at a time.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
   of a pool. Quixote calls the other source again only when its query needs more rows,
@@ -589,7 +593,8 @@ describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
 Pass a `Field` to either list constructor to preserve the item name, nullability
 and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
 on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
-constructs a non-null struct in the given order.
+constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
+makes a list of these values in each row. They need a common type.
 
 Build a map with `Type::Map(key_type, item_type)`. The overload taking two
 fields preserves their names, nullability and metadata. The key field must

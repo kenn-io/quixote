@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -116,6 +117,31 @@ struct OutputState {
     if (wake_producer && first) *wake_producer |= std::exchange(producer_blocked, false);
     return first;
   }
+  // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the
+  // next stage takes rows. The stage before this one calls Hold() once it has got that far. `batches` is what it holds
+  // beside its resource, until it calls ReleaseBatches(). What it allocates later does not count.
+  void Hold(std::shared_ptr<const BudgetResource> resource, uint64_t batches = 0) {
+    held_state = std::move(resource);
+    held_at_most = held_state->live();
+    held_batches.store(batches, std::memory_order_relaxed);
+    holds.store(true, std::memory_order_release);
+  }
+  void ReleaseBatches() noexcept { held_batches.store(0, std::memory_order_relaxed); }
+  // What that stage and those before it hold in this way right now. A plan can have any number of stages, so this looks at
+  // 64 of them, and what it does not reach counts as if it were not held.
+  uint64_t Held() const noexcept {
+    size_t stages = 64;
+    return HeldWithin(stages);
+  }
+  uint64_t HeldWithin(size_t& stages) const noexcept {
+    if (!stages) return 0;
+    --stages;
+    uint64_t bytes = 0;
+    if (holds.load(std::memory_order_acquire))
+      bytes = std::min(held_state->live(), held_at_most) + held_batches.load(std::memory_order_relaxed);
+    for (const auto& channel : below) if (const auto input = channel.lock()) bytes += input->HeldWithin(stages);
+    return bytes;
+  }
   std::mutex mutex;
   std::condition_variable changed;
   std::optional<Batch> batch;
@@ -134,6 +160,9 @@ struct OutputState {
   // may combine batches. Off unless the consumer says so: a sort places batches
   // by their ordinals and would return combined ones in the wrong order.
   bool accepts_gathered = false;
+  // The ordinal of a batch is the place of its first row among all rows that the stage reads, and the consumer
+  // reads it. Only behind a scan or a table.
+  bool has_places = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
@@ -157,9 +186,15 @@ struct OutputState {
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
+  // The channels that the stage before this one reads. Set during planning. This one can live longer than the query.
+  std::array<std::weak_ptr<const OutputState>, 2> below;
+  std::shared_ptr<const BudgetResource> held_state;
+  uint64_t held_at_most = 0;
+  std::atomic<uint64_t> held_batches{0};
+  std::atomic<bool> holds{false};
 };
 
-// When and how far an ordered scan reads ahead. A test can lower the numbers.
+// When and how far an ordered scan reads ahead, and a source of the application. A test can change the numbers.
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
@@ -168,6 +203,12 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> ahead_bytes{16 << 20};
   // A query with less memory for each context does not read ahead. It needs all of it to get by.
   std::atomic<uint64_t> query_bytes{64 << 20};
+  // How many rows of a source may wait for the steps, about as many as one step takes.
+  std::atomic<uint64_t> source_rows{32768};
+  // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
+  std::atomic<int64_t> quick_call{50'000};
+  // And only if other queries are at work. Otherwise a CPU worker waits for each batch and has nothing else to do.
+  std::atomic<bool> beside_others{true};
 };
 ReadAheadLimits& ReadAheadSettings();
 // What an ordered scan may read ahead, in bytes.
@@ -266,6 +307,15 @@ class OrderedBatches {
     reserved.extent = extent;
     ++count_;
   }
+  // The batch in this slot gets only the first `extent` rows. The others come in another one.
+  void Shorten(std::size_t slot, uint64_t extent) { At(slot).extent = extent; }
+  // There is no batch for this slot yet after all.
+  void Cancel(std::size_t slot) {
+    At(slot) = {};
+    --count_;
+  }
+  // Whether the batch in this slot is ready and cannot go out before the one with this ordinal.
+  bool WaitsFor(std::size_t slot, uint64_t ordinal) const { return ordered_ && At(slot).ready && At(slot).ordinal > ordinal; }
   // `bytes` is what the batch takes, for waiting_bytes().
   void Publish(std::size_t slot, std::optional<Batch> batch, uint64_t bytes = 0) {
     auto& target = At(slot);

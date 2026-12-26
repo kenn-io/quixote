@@ -256,7 +256,7 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
   if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type.has_byte_offsets() && !encoding.bytes) return;
   if ((!type.integer_bits() && !type.is_floating() && type.id() != TypeId::Timestamp && type != Type::Date32 &&
-       type.id() != TypeId::Decimal128) ||
+       !type.is_time() && type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
@@ -277,6 +277,10 @@ bool ColumnReader::owns_decoder() const {
 bool ColumnReader::decoding() const { return assembled_ ? assembled_->computing() : decoding_; }
 
 bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t skip_rows) {
+  if (constant()) {
+    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+    return true;
+  }
   if (assembled_) {
     if (!assembled_->Prepare(input, decode_bytes)) return false;
     page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
@@ -405,7 +409,7 @@ uint32_t ColumnReader::CountPresent(uint32_t rows) const {
   if (page_levels_) return std::ranges::count(std::span(page_levels_->definitions).first(rows), page_levels_->max_def);
   uint32_t present = 0;
   if (legacy_levels_) {
-    for (uint32_t i = 0; i < rows; ++i)
+    for (uint32_t i = legacy_offset_; i < legacy_offset_ + rows; ++i)
       present += (legacy_levels_[i / 8] >> (7 - i % 8)) & 1;
   } else {
     auto levels = definitions_;
@@ -477,6 +481,7 @@ void ColumnReader::FinishPage(Page page) {
     if (type_.has_byte_offsets()) {
       std::span entries(data, page_.size());
       dictionary_size_ = page.num_values;
+      longest_entry_.reset();
       seen_dictionary_ = true;
       if (type_.is_text()) CheckDictionaryText(entries);
       if (!string_filters_.empty() && !MostlyDistinct()) {
@@ -508,7 +513,7 @@ void ColumnReader::FinishPage(Page page) {
     dictionary_size_ = page.num_values;
     if (physical_.stored && dictionary_size_) {
       auto wide = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * encoding_.bytes);
-      WidenNumbers(type_, {dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
+      WidenNumbers(type_, physical_.stored, {dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
       dictionary_ = std::move(wide).Freeze();
     }
     // A decimal dictionary often uses INT64 for precision even when every
@@ -701,14 +706,14 @@ void ColumnReader::FinishPage(Page page) {
         for (uint32_t done = 0; done < present;) {
           const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
           delta_.Read(part);
-          WidenNumbers(type_, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+          WidenNumbers(type_, physical_.stored, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
           done += static_cast<uint32_t>(part.size());
         }
       });
     } else {
       if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
       replace(present, encoding_.bytes, [&](std::byte* dest) {
-        WidenNumbers(type_, {reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
+        WidenNumbers(type_, physical_.stored, {reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
       });
     }
     delta_active_ = false;
@@ -876,6 +881,12 @@ ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
 }
 
 Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers) {
+  if (constant()) {
+    if (count > BatchSize() || count * size_t{StorageWidth()} > constant_.size()) Invalid("invalid Parquet read count");
+    rows_left_ -= count;
+    page_left_ -= count;
+    return {constant_, {}, 0, PrivateWidth()};
+  }
   if (assembled_) {
     if (count > page_left_) Invalid("invalid nested Parquet read count");
     auto col = assembled_->column();
@@ -1810,6 +1821,58 @@ Column ColumnReader::ReadLengths(uint32_t count, std::optional<std::span<const u
   rows_left_ -= count;
   page_left_ -= count;
   return {std::move(lengths).Freeze(), std::move(validity).Freeze()};
+}
+
+uint32_t ColumnReader::EntryBytes(uint32_t entry) const {
+  return static_cast<uint32_t>(StringOffset(string_dictionary_, entry + 1) - StringOffset(string_dictionary_, entry));
+}
+
+uint64_t ColumnReader::MostTextBytes(uint32_t rows) {
+  // Without a needed row, a page is not loaded. What is here is then from the one before.
+  if (!type_.has_byte_offsets() || !page_left_ || skipped_page_) return 0;
+  if (dictionary_indices_) {
+    if (!longest_entry_) {
+      longest_entry_ = 0;
+      // Without offsets, only the filter needs the entries.
+      for (uint32_t i = 0; string_dictionary_.offsets.size() && i < dictionary_size_; ++i)
+        longest_entry_ = std::max(*longest_entry_, EntryBytes(i));
+    }
+    return uint64_t{rows} * *longest_entry_;
+  }
+  if (plain_strings_) return plain_strings_->size();
+  if (delta_strings_) return delta_strings_->size();
+  return string_index_ < string_count_ ? StringOffset(strings_, string_count_) - StringOffset(strings_, string_index_) : 0;
+}
+
+uint64_t ColumnReader::NextTextBytes(uint32_t rows) {
+  if (!MostTextBytes(rows)) return 0;
+  auto left = CountPresent(rows);
+  uint64_t bytes = 0;
+  std::array<uint32_t, 256> block;
+  if (dictionary_indices_) {
+    // Reading the rows checks the numbers.
+    for (auto indices = indices_; left;) {
+      const auto ids = std::span(block).first(std::min<size_t>(left, block.size()));
+      indices.Read(ids);
+      for (const auto id : ids)
+        if (id < dictionary_size_) bytes += EntryBytes(id);
+      left -= ids.size();
+    }
+  } else if (plain_strings_) {
+    for (auto data = *plain_strings_; left; --left) bytes += TakePlainString(data).size();
+  } else if (delta_strings_) {
+    left = std::min(left, delta_.remaining());
+    for (auto lengths = delta_; left;) {
+      const auto part = std::span(reinterpret_cast<int32_t*>(block.data()), std::min<size_t>(left, block.size()));
+      lengths.Read(part);
+      for (const auto length : part) bytes += static_cast<uint32_t>(length);
+      left -= part.size();
+    }
+  } else {
+    const auto end = std::min(string_index_ + left, string_count_);
+    bytes = StringOffset(strings_, end) - StringOffset(strings_, string_index_);
+  }
+  return bytes;
 }
 
 Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,

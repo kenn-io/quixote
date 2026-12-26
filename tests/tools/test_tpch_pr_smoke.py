@@ -87,10 +87,10 @@ def _eval_report(
 
 
 class _PrHeads:
-    """For a client whose pull requests get no new commit during a run."""
+    """For a client whose pull requests stay open and get no new commit during a run."""
 
-    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]:
-        return next((pr.head_sha, pr.base_ref) for pr in self.list_open_prs(repo) if pr.number == number)
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]:
+        return next((pr.head_sha, pr.base_ref, True) for pr in self.list_open_prs(repo) if pr.number == number)
 
 
 def _make_pr(
@@ -427,7 +427,9 @@ def test_the_head_of_a_pr_and_its_files_with_the_origin_of_a_rename() -> None:
             elif self.path == "/repos/acme/quixote/pulls/6/files?per_page=100":
                 self._send(200, [{"filename": "docs/new.md", "previous_filename": "docs/old.md"}])
             elif self.path == "/repos/acme/quixote/pulls/5":
-                self._send(200, {"head": {"sha": "abc", "ref": "fix/scan"}, "base": {"sha": "def", "ref": "main"}})
+                self._send(200, {"state": "open", "head": {"sha": "abc", "ref": "fix/scan"}, "base": {"sha": "def", "ref": "main"}})
+            elif self.path == "/repos/acme/quixote/pulls/6":
+                self._send(200, {"state": "closed", "head": {"sha": "123", "ref": "docs/new"}, "base": {"sha": "def", "ref": "next"}})
             else:
                 self._send(404, {"message": self.path})
 
@@ -436,7 +438,8 @@ def test_the_head_of_a_pr_and_its_files_with_the_origin_of_a_rename() -> None:
     thread.start()
     try:
         client = pr_smoke.GitHubClient(api_base=f"http://127.0.0.1:{server.server_port}", token="ghp_alice")
-        assert client.get_pr_head("acme/quixote", 5) == ("abc", "main")
+        assert client.get_pr_head("acme/quixote", 5) == ("abc", "main", True)
+        assert client.get_pr_head("acme/quixote", 6) == ("123", "next", False)
         # Rename from src/ -> docs/ must NOT be treated as docs-only; docs/ -> docs/ IS docs-only.
         files_moved_src = client.list_pr_files("acme/quixote", 5)
         assert pr_smoke.is_docs_only(files_moved_src) is False
@@ -2118,6 +2121,7 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
             return number
 
     def compare(*args: Any, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        kwargs["before_step"]()
         order.append(head_sha)
         return pr_smoke.SmokeResult(
             status="inconclusive" if head_sha in noisy else "no_regression", base_sha=base_sha, head_sha=head_sha,
@@ -2143,10 +2147,56 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
     assert order[2:] == ["sha_1", "sha_3", "sha_2"]
 
 
-def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_run_that_is_stopped_while_it_waits_for_the_machine_is_no_attempt(tmp_path: Path) -> None:
+    building = False
+    compared: list[str] = []
+
+    class Client(_PrHeads):
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return [_make_pr(1, "one"), _make_pr(2, "two")]
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+    def fake_compare(*args: Any, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        if building:
+            kwargs["before_step"]()
+        raise SystemExit(143)
+
+    def tick(now: float) -> None:
+        with pytest.raises(SystemExit):
+            pr_smoke.poll_once(
+                Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+                state_path=tmp_path / "state.json", settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+                now_fn=lambda: now, compare_fn=fake_compare,
+                fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+            )
+
+    tick(1000)
+    building = True
+    tick(1120)
+    # The second stop came during a build. So the first PR waits now, and the next one runs.
+    tick(1240)
+    assert compared == ["one", "one", "two"]
+
+
+def test_a_push_or_a_closed_pr_ends_the_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     heads = {1: ("one-a", "main"), 2: ("two-a", "main")}
     pushed: list[tuple[int, tuple[str, str]]] = []
     pushed_last: list[tuple[int, tuple[str, str]]] = []
+    closing: list[int] = []
+    closing_last: list[int] = []
+    closed: list[int] = []
     finished: list[str] = []
     comments: list[str] = []
     unreachable: list[Exception] = []
@@ -2156,12 +2206,12 @@ def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.Ca
             return "ghs_stub"
 
         def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
-            return [_make_pr(number, sha, base_ref=base) for number, (sha, base) in heads.items()]
+            return [_make_pr(number, sha, base_ref=base) for number, (sha, base) in heads.items() if number not in closed]
 
-        def get_pr_head(self, repo: str, number: int) -> tuple[str, str]:
+        def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]:
             if unreachable:
                 raise unreachable[0]
-            return heads[number]
+            return *heads[number], number not in closed
 
         def list_pr_files(self, repo: str, number: int) -> list[str]:
             return ["src/a.cc"]
@@ -2186,7 +2236,11 @@ def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.Ca
         kwargs["before_step"]()
         if pushed:
             number, heads[number] = pushed.pop()
+        if closing:
+            closed.append(closing.pop())
         kwargs["before_step"]()
+        if closing_last:
+            closed.append(closing_last.pop())
         if pushed_last:
             number, heads[number] = pushed_last.pop()
         else:
@@ -2228,12 +2282,23 @@ def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.Ca
     assert tick(1800) == ["one-d"]
     assert tick(1900) == []
     assert tick(2300) == ["three-b"]
-    # The run goes on if GitHub does not answer.
-    heads[2] = ("two-b", "main")
+    # A PR that is merged or closed during its run leaves the time to the next one.
+    heads[1], heads[2] = ("one-e", "main"), ("two-b", "main")
     assert tick(2400) == []
-    pushed.append((2, ("two-c", "main")))
+    closing.append(1)
+    assert tick(2800) == ["two-b"] and comments[-1] == "two-b"
+    assert "PR #1: closed during the run of one-e" in capsys.readouterr().out
+    # In the last round its result is there, and is posted.
+    heads[2] = ("two-c", "main")
+    assert tick(2900) == []
+    closing_last.append(2)
+    assert tick(3300) == ["two-c"] and comments[-1] == "two-c"
+    # The run goes on if GitHub does not answer.
+    heads[3] = ("three-c", "main")
+    assert tick(3400) == []
+    pushed.append((3, ("three-d", "main")))
     unreachable.append(TimeoutError("timed out"))
-    assert tick(2800) == ["two-b"]
+    assert tick(3800) == ["three-c"]
 
 
 def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path) -> None:
@@ -2488,6 +2553,91 @@ def test_labeled_prs_go_first_and_keep_their_order(tmp_path: Path, labeled: set[
     open_prs[:] = [_make_pr(pr.number, pr.head_sha, base_ref=pr.base_ref, goes_first=True) for pr in open_prs]
     tick(20_000)
     assert compared == order
+
+
+def test_other_benchmarks_are_asked_to_wait_while_a_pr_waits(tmp_path: Path) -> None:
+    go_first = tmp_path / "go-first"
+    during_runs: list[float] = []
+    statuses = ["no_regression", "busy", "no_regression", "no_regression"]
+    rate_limit: list[float] = []
+
+    class Client(_PrHeads):
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return [_make_pr(1, "first"), _make_pr(2, "second"), _make_pr(3, "just-pushed"), _make_pr(4, "pushed-later")]
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            if rate_limit:
+                raise pr_smoke.GitHubAPIError(403, "rate limited", rate_limit_reset=rate_limit[0])
+            return number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        during_runs.append(float(go_first.read_text()))
+        return pr_smoke.SmokeResult(
+            status=statuses.pop(0), base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    pr_smoke.PollerState(
+        prs={
+            str(number): pr_smoke.PRRecord(last_seen_sha=sha, sha_first_seen_at=seen, last_seen_base_ref="main")
+            for number, sha, seen in (
+                (1, "first", 100.0), (2, "second", 200.0), (3, "just-pushed", 9_950.0), (4, "pushed-later", 9_960.0)
+            )
+        }
+    ).save(state_path)
+
+    def tick(now: float, **kwargs: Any) -> float:
+        pr_smoke.poll_once(
+            Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=state_path, settle_seconds=300, max_runs=1, go_first_file=go_first,
+            now_fn=lambda: now, compare_fn=fake_compare,
+            fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None, **kwargs,
+        )
+        return float(go_first.read_text())
+
+    assert tick(10_000) > 10_000, "the second PR still waits"
+    assert tick(10_010) > 10_010, "the machine was too busy for it"
+    assert tick(10_020) <= 10_020, "nobody waits, and the pushes have not settled"
+    assert tick(10_030) <= 10_030
+    rate_limit.append(11_000.0)
+    assert tick(10_300) <= 10_300, "one more PR waits, but GitHub does not answer"
+    assert tick(10_310) <= 10_310
+    assert [until > now for until, now in zip(during_runs, (10_000, 10_010, 10_020, 10_300), strict=True)] == [True] * 4
+    rate_limit.clear()
+    tick(12_000, dry_run=True)
+    assert float(go_first.read_text()) <= 12_000, "a dry run asks for nothing"
+
+
+def test_a_poll_that_fails_lets_other_benchmarks_go_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    go_first = tmp_path / "go-first"
+    go_first.write_text(f"{int(time.time()) + 3600}\n")
+
+    class Client:
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            raise pr_smoke.GitHubAPIError(503, "unavailable")
+
+    monkeypatch.setattr(pr_smoke, "_build_github_client", lambda args: Client())
+    with pytest.raises(pr_smoke.GitHubAPIError):
+        pr_smoke.main([
+            "poll", "--repo", "acme/quixote", "--data-dir", str(tmp_path), "--work-dir", str(tmp_path / "work"),
+            "--go-first-file", str(go_first),
+        ])
+    assert float(go_first.read_text()) <= time.time()
 
 
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:

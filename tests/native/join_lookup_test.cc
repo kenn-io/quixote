@@ -17,5 +17,16 @@ int main() {
         CHECK(out[i] == (keys[i] >= low && keys[i] <= low + 4 ? slots[keys[i] - low] : UINT32_MAX));
       CHECK(out[n] == 0);
     }
+    // Keys that lie outside, on both sides, in all four places that are looked up together, and beside others.
+    for (unsigned inside = 0; inside < 16; ++inside) {
+      std::array<int64_t, 4> four;
+      std::array<uint32_t, 4> out{};
+      for (unsigned i = 0; i < 4; ++i) {
+        const auto beyond = static_cast<uint64_t>(low) + (i % 2 ? 5 + i : uint64_t{0} - 1 - i);
+        four[i] = inside >> i & 1 ? low + i : static_cast<int64_t>(beyond);
+      }
+      LookupJoinSlots(slots, low, four, out.data());
+      for (unsigned i = 0; i < 4; ++i) CHECK(out[i] == (inside >> i & 1 ? slots[i] : UINT32_MAX));
+    }
   }
 }

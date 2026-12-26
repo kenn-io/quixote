@@ -16,6 +16,8 @@ struct QueryStats {
   bool has_parquet_probe = false;
   // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
+  // Sets of output columns in which no two rows agree, as far as the plan tells.
+  std::vector<std::vector<size_t>> unique;
 };
 
 struct JoinCardEstimate {

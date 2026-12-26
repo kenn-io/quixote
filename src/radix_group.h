@@ -35,14 +35,18 @@ struct RadixGroupLayout {
     // What Op::KeepNumber keeps after this row alone: the value, whether it is valid, and its rank.
     KeptNumber,
   };
+  // An integer takes four bytes if every value of its type fits, and so does the sum of all rows that a staged row can
+  // stand for. Any other number has eight or more.
   struct KeySlot {
     KeyKind kind;
-    size_t offset;
+    uint8_t bytes;
+    size_t offset = 0;
   };
   struct AggSlot {
     AggKind kind;
-    size_t offset;
+    uint8_t bytes;
     bool input_wide128 = false;
+    size_t offset = 0;
   };
   struct StrRef {
     uint32_t offset;
@@ -65,7 +69,9 @@ struct RadixGroupLayout {
   // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
   struct ExtremeText { size_t text, bit; bool largest; };
   std::vector<ExtremeText> extreme_texts;
+  // The keys start with so many words, and may end with half of one.
   size_t key_words = 0;
+  bool key_half = false;
 
   static bool Supports(const BoundPlan& plan);
   static RadixGroupLayout Build(const BoundPlan& plan);
@@ -78,12 +84,48 @@ struct RadixGroupLayout {
 // query runs.
 std::atomic<size_t>& PartitionedGroupingActivationGroups();
 
+// Counts the groups that all contexts of a grouping have met so far, while each
+// still has a table of its own. If there are many, the partitions can start long
+// before one context holds kActivateGroups of them.
+//
+// One context alone cannot tell. If the keys come in turn, such as one row for each
+// of 40,000 devices every minute, its first rows look as if no key ever repeats. The
+// contexts together have read many times as many rows, and find the same keys.
+//
+// Each group sets the bit of its hash. The share of bits that no group has set tells
+// how many groups there are, to about 1 percent for as many as there can be here.
+class GroupCensus {
+ public:
+  // Fewer rows for each context do not repay the partitions, which take memory and
+  // time to set up.
+  static constexpr uint64_t kFewestContextRows = 81920;
+
+  explicit GroupCensus(std::pmr::memory_resource* resource) : bits_(kWords, resource) {}
+
+  // Adds the groups that the context has started since its last call. It grouped
+  // `rows` rows since then, and read context.read_rows before the filter.
+  void Add(GroupContext& context, uint64_t rows);
+  // Whether there are more than `limit` groups, and `contexts` contexts will group
+  // enough of the `input_rows` rows if the filter goes on as it began. False until
+  // the rows are twice the limit: then keys that come in turn have come again, if
+  // there are fewer.
+  bool ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const;
+  // Whether the rows are so many that the count will hardly change the answer. It
+  // costs each batch a few microseconds, so it ends then.
+  bool Done(size_t limit) const { return rows_.load(std::memory_order_relaxed) >= 8 * uint64_t{limit}; }
+
+ private:
+  static constexpr size_t kWords = 1024, kBits = 64 * kWords;
+  std::pmr::vector<std::atomic<uint64_t>> bits_;
+  std::atomic<uint64_t> rows_{0}, read_rows_{0};
+};
+
 // High-cardinality hash-partitioned grouping state.
 //
 // Contexts start in ordinary local GroupStates; once any context exceeds
 // kActivateGroups (131,072, or kTightActivateGroups = 16,384 under tight
-// budgets) without hitting a dense/ordered fast path, Pipeline activates
-// RadixGroupState. Each context flushes its initial local groups once,
+// budgets) without hitting a dense/ordered fast path, or a GroupCensus finds
+// more groups than that in all contexts, Pipeline activates RadixGroupState. Each context flushes its initial local groups once,
 // then scatters incoming rows into P hash-disjoint partitions using compact
 // fixed-stride staged chunks. A row whose key is still in the context's chunks
 // joins the row that is there. Partitions drain incrementally via non-blocking try_claim into
@@ -112,9 +154,6 @@ class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
   static constexpr size_t kTightActivateGroups = 16384;
-  // See PartitionEarly.
-  static constexpr size_t kPredictedGroups = 32768;
-  static constexpr uint64_t kEarlyContextRows = 81920;
   // Where a context looks for the staged row of a key. They fill half of the
   // first-level cache.
   static constexpr size_t kRecentSlots = 4096;
@@ -160,14 +199,6 @@ class RadixGroupState {
   RadixGroupState& operator=(const RadixGroupState&) = delete;
 
   static bool Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter);
-  // Whether to make the partitions before a context reaches its limit of groups,
-  // because its first `rows` rows show that it would. They hold `groups` groups,
-  // more than the first rows would if there were kPredictedGroups in all, each as
-  // likely as the others. Keys that repeat more often than others make it wait.
-  //
-  // Partitions cost memory and time to set up. An input that brings a context fewer
-  // than kEarlyContextRows rows is too small to repay that.
-  static bool PartitionEarly(size_t groups, uint64_t rows, double expected_rows);
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
 
@@ -176,6 +207,11 @@ class RadixGroupState {
   // partition is grouped, and the limit does not free the text of the groups
   // it drops.
   void Defer();
+  bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
+  // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
+  static std::optional<uint64_t> DeferredBytes(const BoundPlan& plan, uint64_t rows);
+  // The most rows that wait in one partition.
+  size_t LongestQueue() const;
 
   // Whether the worker has handed over all the groups it held when the
   // partitions were made, and how many groups of its current state it has
@@ -316,6 +352,7 @@ class RadixGroupState {
     uint32_t tiles_without_look = 0, look_backoff = 0;
     std::pmr::vector<std::byte> tile_rows;
     std::pmr::vector<uint64_t> tile_h64;
+    std::array<int64_t, 1024> tile_lanes;  // One column of the tile.
     std::pmr::vector<uint8_t> tile_part;
     std::pmr::vector<TileStr> tile_strs;
     std::pmr::string tile_text_copy;

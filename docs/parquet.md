@@ -295,12 +295,13 @@ establish a throughput improvement.
 `query.sink_parquet(path, *, compression="zstd", row_group_rows=131072,
 page_rows=8192, overwrite=False, memory_limit=None, max_contexts=None)` executes
 the query and returns None after footer, close and publication complete. Native
-callers use `WriteParquet(query, path, ParquetWriteOptions, ExecutionOptions)`.
+callers use `WriteParquet(query, path, ParquetWriteOptions, ExecutionOptions)`, or
+pass an `OutputFile` of their own instead of the path.
 Both entry points use the same scheduled sink. `max_contexts` limits producers
 and, independently, column preparation. Preparation is also capped by the number
 of columns and runtime CPU capacity; `max_contexts=1` is a serial encoding control.
 
-The writer supports flat required/nullable int32/int64, float64, UTF-8, Date32, timestamps and decimal128. It uses PLAIN, adaptive dictionary or delta encoding on V2 data pages, Zstandard level
+The writer supports flat required/nullable int32/int64, float64, UTF-8, Date32, times, timestamps and decimal128. It uses PLAIN, adaptive dictionary or delta encoding on V2 data pages, Zstandard level
 1 and explicit `compression="uncompressed"`. Row-group and page row counts must
 be positive, with page_rows no larger than row_group_rows. Schema names and
 nullability survive; Date32 output uses INT32 with DATE annotations. Decimal

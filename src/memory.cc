@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -614,6 +615,29 @@ uint64_t BudgetResource::Export() {
   return bytes;
 }
 
+namespace {
+thread_local ReleaseScope* release_scope = nullptr;
+}
+
+ReleaseScope::ReleaseScope(std::vector<std::shared_ptr<void>>& kept) noexcept : outer_(std::exchange(release_scope, this)), kept_(kept) {}
+// The memory goes after this. So what a release function itself lets go of is not kept here any more.
+ReleaseScope::~ReleaseScope() { release_scope = outer_; }
+bool ReleaseScope::Empty() noexcept { return !release_scope || release_scope->kept_.empty(); }
+void ReleaseScope::Keep(std::shared_ptr<void>& owner) noexcept {
+  if (!release_scope) return;
+  // How many exceptions were on their way when the code of the application began, or -1 outside of it.
+  if (const int before = release_scope->in_application_; before >= 0 && std::uncaught_exceptions() <= before) return;
+  try { release_scope->kept_.push_back(std::move(owner)); }
+  catch (const std::bad_alloc&) {}  // Then it goes at once.
+}
+
+ApplicationCall::ApplicationCall(bool application) noexcept
+    : scope_(release_scope),
+      outer_(scope_ ? std::exchange(scope_->in_application_, application ? std::uncaught_exceptions() : -1) : -1) {}
+ApplicationCall::~ApplicationCall() {
+  if (scope_) scope_->in_application_ = outer_;
+}
+
 class Allocation {
  public:
   Allocation(std::shared_ptr<BudgetState> state, std::size_t bytes,
@@ -633,7 +657,8 @@ class Allocation {
   Allocation(std::shared_ptr<MemoryLedger> ledger, std::shared_ptr<void> owner,
              std::span<const std::byte> bytes)
       : foreign_ledger_(std::move(ledger)), ledger_(foreign_ledger_.get()), external_owner_(std::move(owner)),
-        origin(external_owner_.get()), data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
+        origin(external_owner_.get()), data(const_cast<std::byte*>(bytes.data())), size(bytes.size()),
+        from_application(external_owner_ != nullptr) {
     if (!ledger_) throw EngineError(ErrorCode::Invalid, "missing memory ledger");
     if (bytes.size() != 0 && (external_owner_.use_count() == 0 || !data)) {
       throw EngineError(ErrorCode::Invalid, "imported bytes need an owner and data");
@@ -655,6 +680,7 @@ class Allocation {
     }
     if (kept) ledger_->MakeRoom(working);
     if (exported_) ledger_->NotifyRelease();
+    if (from_application) ReleaseScope::Keep(external_owner_);
   }
   uint64_t Export() {
     std::lock_guard lock(ledger_->mutex);
@@ -672,6 +698,7 @@ class Allocation {
   const void* origin = this;  // Buffer::Storage
   std::byte* data = nullptr;
   std::size_t size;
+  bool from_application = false;  // A release function of the application frees it.
   std::size_t alignment_ = 1;
   bool exported_ = false;
 };
@@ -726,6 +753,8 @@ Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
   if (it == owners.end()) {
     auto imported = Import(ledger, owner_, {owner_->data, owner_->size});
     imported.owner_->origin = owner_->origin;
+    // For this ledger, memory that the engine has allocated for another one is foreign too. No release function runs for it.
+    imported.owner_->from_application = owner_->from_application;
     it = owners.emplace(owner_.get(), std::move(imported)).first;
   }
   return it->second.Slice(offset_, length_);

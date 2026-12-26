@@ -41,10 +41,13 @@ struct FileFormatSqlHooks {
   // The last argument may be null. The format has to check that the files are still the same.
   std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
-  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression, bool overwrite,
-                              ExecutionOptions, const std::function<bool()>& cancelled)>
+  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
+                              std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
       write;
 };
+
+// The most bytes of a batch that joins small ones when rows are appended to a table. Tests lower it on their thread.
+inline thread_local uint64_t joined_batch_bytes = 1 << 20;
 
 struct TableCatalogEntry {
   Table table;
@@ -131,10 +134,19 @@ class DatabaseCatalog {
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  // A table with new rows at its end, made from one version of it before any lock was taken.
+  struct Appended {
+    uint64_t version;
+    Table table;
+  };
   // `retired`, when given, receives the replaced version so the caller can release it
-  // (and any foreign data it holds) after its own locks.
+  // (and any foreign data it holds) after its own locks. An append needs exactly the schema
+  // of the table. `rows`, when given, is `data` with that schema; a new table takes `data`.
+  // `appended` is the table with these rows, made from one version of it, and counts only
+  // while the table still has that version.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
-                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr);
+                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr,
+                           const Appended* appended = nullptr, const Table* rows = nullptr);
 
   // Replaces a table only while it is still `expected_version`, the version an UPDATE
   // or DELETE read; a concurrent change makes the rewrite fail instead of being lost.
@@ -202,8 +214,9 @@ struct CatalogSnapshot {
 // shared with other sessions.
 class SessionCatalog {
  public:
-  // A null shared database gives the session its own, cleared on Close().
-  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {});
+  // A null shared database gives the session its own, cleared on Close(). The memory of what
+  // the catalog stores itself counts in the ledger. Without one, it only keeps what it gets.
+  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {}, std::shared_ptr<MemoryLedger> ledger = {});
   std::shared_ptr<DatabaseCatalog> database;
   std::shared_ptr<DatabaseCatalog> temp;
 
@@ -220,6 +233,8 @@ class SessionCatalog {
                  const std::function<bool()>& cancelled = {});
   // INSERT, bulk ingest, UPDATE and DELETE publish through the session as CREATE and
   // DROP do, so a closed session cannot change a shared catalog.
+  // Rows appended to a table take its schema: they may differ in which fields may be null and in metadata. A null
+  // where the table allows none throws Invalid.
   DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
                                        DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {});
   DatabaseCatalog::RewriteStatus Rewrite(DatabaseCatalog& target, std::string_view schema, std::string_view name,
@@ -272,6 +287,7 @@ class SessionCatalog {
   template <class Map>
   bool Remove(std::shared_ptr<const Map>& entries, std::string_view name);
   bool owns_database_;
+  const std::shared_ptr<MemoryLedger> ledger_;
   mutable std::mutex admission_;
   bool closed_ = false;
   std::shared_ptr<const HostCatalogs> hosts_;

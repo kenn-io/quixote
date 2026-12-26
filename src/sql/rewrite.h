@@ -73,12 +73,12 @@ struct TableChanges {
   Table rows;
   std::vector<size_t> columns;  // columns of the table, in order; all of them if there is a new row
   std::vector<bool> updated;    // for each column of the table, whether a change can give a row another value
-  bool tidy = false;            // whether later queries should find no small batches, and no memory that few rows use
+  bool tidy = false;            // whether the statement can afford to look at all batches, and to join small ones
 };
 // The table with its changes. Rows that stay keep their order, and new ones come behind them. Batches in which
 // nothing changes are shared, and so are columns that do not change, unless rows of the batch go away. Neighbors that
-// lose rows are joined. With `tidy`, small neighbors are joined as well, and all rows are copied if the shared ones
-// would keep four times the memory alive that they need. Fails if two changes have the same place.
+// lose rows are joined, and with `tidy` also small ones. All rows are copied if the shared ones would keep four times
+// the memory alive that they need. Without `tidy`, that can happen later. Fails if two changes have the same place.
 Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRunner& run);
 
 // --- UPDATE, DELETE and MERGE --------------------------------------------------
@@ -122,7 +122,6 @@ struct TargetRows {
 };
 TargetRows ReadTarget(PlannerState& st, const std::string& name, bool places);
 ExprAst PhysicalColumn(const std::string& physical, Position pos);
-std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
 // One change for each of `rows`: at `place`, or a new row without one. `values` are those of the changed columns.
 Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, bool removes, std::vector<ExprAst> values,
                     const PreparedChanges& prepared, Position pos);
