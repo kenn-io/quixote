@@ -385,16 +385,27 @@ def test_rejected_key_changes_nothing(runtime, tmp_path, source, key, message):
         assert keyed(session, "customer") == []
 
 
-def test_rejected_key_leaves_a_stream_unread(runtime):
+@pytest.mark.parametrize("native", [False, True], ids=["reader", "native"])
+@pytest.mark.parametrize("key, message", [("id", "not found in orders: id"), (["oid", "OID"], "listed twice"), ("total", "ambiguous")])
+def test_rejected_key_leaves_a_stream_unread(runtime, native, key, message):
     # A stream can be read only once, so the key is checked before that.
-    reader = pa.RecordBatchReader.from_batches(ORDERS.schema, ORDERS.to_batches(max_chunksize=2))
-    with qe.Session(runtime) as session:
-        with pytest.raises(ValueError, match="primary key column not found in orders: id"):
-            session.register("orders", reader, primary_key="id")
-        assert session.tables() == []
-        session.register("orders", reader, primary_key="oid")
+    data = ORDERS.append_column("total", ORDERS.column("oid")).append_column("TOTAL", ORDERS.column("oid"))
+    batches = data.to_batches(max_chunksize=2)
+    with qe.Session(runtime) as session, make_runtime() as other, qe.Session(other) as producer:
+        def stream():
+            reader = pa.RecordBatchReader.from_batches(data.schema, batches)
+            return producer.from_arrow(reader).stream() if native else reader
+
+        with stream() as first, stream() as second:
+            for source in (first, second):
+                with pytest.raises(ValueError, match=message):
+                    session.register("orders", source, primary_key=key)
+            assert session.tables() == []
+            assert pa.Table.from_batches([pa.record_batch(batch) for batch in first]).equals(data)
+            session.register("orders", second, primary_key="oid")
         assert keyed(session, "orders") == ["oid"]
-        assert pa.table(session.sql("FROM orders").collect()).equals(ORDERS)
+        # SQL tells TOTAL from total by another name.
+        assert pa.table(session.sql("FROM orders").collect()).rename_columns(data.column_names).equals(data)
 
 
 def test_alter_table_declares_a_key(runtime):

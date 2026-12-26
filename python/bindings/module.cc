@@ -490,9 +490,17 @@ void RegisterSource(PySession& session, std::string name, nb::handle source, con
 #endif
   }
   // Arrow producers may be one-shot streams; materialize so the name can be queried repeatedly.
+  // The key is checked before the only read of a stream. A caller with a wrong key can then still use it.
+  const auto check_key = [&](const Schema& schema) {
+    if (!primary_key.empty()) (void)detail::ResolvePrimaryKey(name, schema, primary_key);
+  };
+  if (nb::isinstance<PyStream>(source)) {  // It is closed once it is imported.
+    auto& stream = nb::cast<PyStream&>(source);
+    Busy busy(stream);
+    check_key(stream.value->schema());
+  }
   auto imported = FromArrow(session, source);
-  // Before the only read of a stream. A caller with a wrong key can then still use it.
-  if (!primary_key.empty()) (void)detail::ResolvePrimaryKey(name, imported->value->schema(), primary_key);
+  check_key(imported->value->schema());
   auto table = Materialize(*imported->value);
   imported.reset();
   WithoutGil unlock;
