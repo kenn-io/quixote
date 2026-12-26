@@ -119,9 +119,10 @@ void ConcurrentWorkingCeilings() {
   }
 }
 
-// A claim that cannot fit lowers the balance for an instant before it puts the
-// bytes back. Claims that do fit must not see that dip: two that fill the
-// budget exactly always succeed, however many oversized claims fail beside them.
+// A claim that finds too little left lowers the balance for an instant before it
+// puts the bytes back. Claims that do fit must not see that dip. Threads that
+// want `large` get in each other's way, because it fits only once. `small`
+// always fits beside it.
 void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
   constexpr uint64_t limit = 4096, large = 3072, small = limit - large;
   auto ledger = std::make_shared<MemoryLedger>();
@@ -130,21 +131,21 @@ void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
   std::atomic<bool> stop{false};
   std::atomic<int> refused{0}, oversized{0};
   std::vector<std::thread> workers;
-  for (int i = 0; i < 6; ++i) workers.emplace_back([&, i] {
-    while (!stop.load(std::memory_order_relaxed)) {
+  for (int i = 0; i < 2; ++i) workers.emplace_back([&, i] {
+    do {
       if (state->Reserve(limit + 1 + i, true)) refused.fetch_add(1);  // Must never be granted.
       oversized.fetch_add(1, std::memory_order_relaxed);
+    } while (!stop.load(std::memory_order_relaxed));
+  });
+  for (int i = 0; i < 6; ++i) workers.emplace_back([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (state->Reserve(large, true)) state->ReleaseWorking(large);
     }
   });
-  auto fits = [&](uint64_t bytes) {
-    for (int i = 0; i < 20000; ++i) {
-      if (state->Reserve(bytes, true)) state->ReleaseWorking(bytes);
-      else refused.fetch_add(1);
-    }
-  };
-  std::thread first(fits, large), second(fits, small);
-  first.join();
-  second.join();
+  for (int i = 0; i < 20000; ++i) {
+    if (state->Reserve(small, true)) state->ReleaseWorking(small);
+    else refused.fetch_add(1);
+  }
   stop = true;
   for (auto& worker : workers) worker.join();
   CHECK(oversized.load() > 0 && refused.load() == 0);
