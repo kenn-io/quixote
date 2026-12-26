@@ -565,7 +565,7 @@ void TestLittleMemory() {
   Expect(none.code == 0 && Contains(none.out, "0 queries wrote to disk and 1 needed more memory"), "a sort without memory", none);
 
   const auto wrong = Call({"--little-memory", Write("wrong.test", "statement ok\nCREATE TABLE t AS SELECT i FROM range(20000) AS r(i)\n\nquery\nSELECT 1 AS x\n----\nx int64\n2\n")});
-  Expect(wrong.code == 1 && Contains(wrong.out, "the rows differ (with --memory 64)") && Contains(wrong.out, "again: sqltest --memory 64 "), "a wrong answer with little memory", wrong);
+  Expect(wrong.code == 1 && Contains(wrong.out, "the rows differ (with --memory 256)") && Contains(wrong.out, "again: sqltest --memory 256 "), "a wrong answer with little memory", wrong);
   // The table is made without a limit. The query that has to fail does so, or needs more memory.
   const auto errors = Call({"--little-memory", Write("errors.test", "statement ok\nCREATE TABLE t AS SELECT i, i::VARCHAR || 'x' AS s FROM range(20000) AS r(i)\n\nstatement error Invalid\nSELECT s::INTEGER FROM t\n----\n"
                                                                     "cannot be converted to int32\n\nstatement error Type\nSELECT 1 + nothing\n----\nx\n")});

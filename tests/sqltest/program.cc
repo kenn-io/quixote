@@ -27,7 +27,7 @@ constexpr const char* kUsage = R"(usage: sqltest [options] FILE[:LINE] or FOLDER
 With a line, only the test on this line runs, after all statements before it.
 
   --stress          divide even a few rows among all threads, once with 2 and once with 3 of them
-  --little-memory   run each query with 64, 32 and 16 KiB: it gives the right answer or says that it needs more
+  --little-memory   run each query with 256, 64, 32 and 16 KiB: it gives the right answer or says that it needs more
   --threads N       threads of the engine (4)
   --memory N        only this limit, in KiB
   -j N              files at a time (one for each core)
@@ -93,7 +93,7 @@ struct Command {
     if (list && (complete || std::ranges::any_of(targets, [](const Target& target) { return target.line; }))) throw Usage("--list needs whole files");
     if (little && settings.memory) throw Usage("--little-memory has its own limits");
     if (complete && (settings.stress || little || settings.memory)) throw Usage("--complete takes the answers of an ordinary run");
-    for (const std::size_t memory : little ? std::vector<std::size_t>{64, 32, 16} : std::vector{settings.memory})
+    for (const std::size_t memory : little ? std::vector<std::size_t>{256, 64, 32, 16} : std::vector{settings.memory})
       for (const std::size_t count : threads ? std::vector{threads} : settings.stress ? std::vector<std::size_t>{2, 3} : std::vector<std::size_t>{4}) {
         settings.memory = memory, settings.threads = count;
         runs.push_back(settings);

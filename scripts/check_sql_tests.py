@@ -12,6 +12,7 @@ INTEGER in DuckDB.
 """
 import argparse
 from decimal import Decimal
+import functools
 import json
 import math
 import re
@@ -178,12 +179,17 @@ class Quixote:
 
 
 class QuixoteFiles(Quixote):
-    """The package again, but each query reads copies of the tables from Parquet files that PyArrow wrote, with one row in each
-    row group. So the rows come in many batches, and in the forms that other programs store."""
-    name = "The package with Parquet files"
+    """The package again, but each query reads copies of the tables from Parquet files that PyArrow wrote. A row group has one
+    row or a few, so the rows come in many batches, and in forms that Quixote reads but does not write."""
+    FORMS = {
+        "one row in a group": {"row_group_size": 1},
+        "decimals as integers": {"row_group_size": 1, "store_decimal_as_integer": True, "data_page_version": "2.0"},
+        "dictionaries that end early": {"row_group_size": 5, "store_decimal_as_integer": True, "dictionary_pagesize_limit": 8, "write_batch_size": 1},
+    }
 
-    def __init__(self):
+    def __init__(self, form):
         super().__init__()
+        self.name, self.form = f"The package with Parquet files, {form},", self.FORMS[form]
         self.folder, self.files, self.copies = tempfile.TemporaryDirectory(), 0, None
 
     def copy(self):
@@ -199,7 +205,7 @@ class QuixoteFiles(Quixote):
                         continue  # Only the other schema has it.
                     self.files += 1
                     path = f"{self.folder.name}/{self.files}.parquet"
-                    pq.write_table(table, path, row_group_size=1, store_decimal_as_integer=self.files % 2 == 0)
+                    pq.write_table(table, path, **self.form)
                     self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {quoted} AS SELECT * FROM read_parquet('{path}')")
         return self.copies
 
@@ -241,7 +247,27 @@ def difference(engine, test):
     return f"{len(rows)} rows, and {len(expected)} in the file. Row {at + 1} is the first other one\n    file:   {show[0]}\n    engine: {show[1]}"
 
 
-ENGINES = {"duckdb": DuckDB, "quixote": Quixote, "quixote-parquet": QuixoteFiles}
+# What makes a new engine for each file. All files run with one after the other.
+ENGINES = {"duckdb": [DuckDB], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS]}
+
+
+def compare(make, files):
+    """Runs all files and says what differs. Returns in how many tests."""
+    same = explained = wrong = 0
+    for path, tests in files.items():
+        engine = make()
+        for test in tests:
+            found, reason = difference(engine, test), test["duckdb_differs"] if make is DuckDB else ""
+            if bool(found) == bool(reason):
+                same, explained = same + (not found), explained + bool(found)
+                continue
+            wrong += 1
+            where = f" with {test['loop']}" if test["loop"] else ""
+            print(f"{path}:{test['line']}{where}: {found or 'DuckDB agrees, so leave out `skipif duckdb`'}\n    {test['sql'][:500]}\n")
+    if files:
+        print(f"{engine.name} agrees with {same} tests in {len(files)} files" + (f", differs in {explained} that say why" if explained else "") +
+              (f", and differs in {wrong}" if wrong else ""))
+    return wrong
 
 
 def main():
@@ -255,21 +281,7 @@ def main():
     for line in listed.stdout.splitlines():
         test = json.loads(line)
         files.setdefault(test["file"], []).append(test)
-    make = ENGINES[arguments.engine]
-    same = explained = wrong = 0
-    for path, tests in files.items():
-        engine = make()
-        for test in tests:
-            found, reason = difference(engine, test), test["duckdb_differs"] if make is DuckDB else ""
-            if bool(found) == bool(reason):
-                same, explained = same + (not found), explained + bool(found)
-                continue
-            wrong += 1
-            where = f" with {test['loop']}" if test["loop"] else ""
-            print(f"{path}:{test['line']}{where}: {found or 'DuckDB agrees, so leave out `skipif duckdb`'}\n    {test['sql'][:500]}\n")
-    print(f"{make.name} agrees with {same} tests in {len(files)} files" + (f", differs in {explained} that say why" if explained else "") +
-          (f", and differs in {wrong}" if wrong else ""))
-    return 1 if wrong or not files else 0
+    return 1 if sum([compare(make, files) for make in ENGINES[arguments.engine]]) or not files else 0
 
 
 if __name__ == "__main__":
