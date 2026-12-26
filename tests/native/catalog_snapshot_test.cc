@@ -286,6 +286,16 @@ void ACatalogBeginsOnce() {
   CHECK(f.Ask("SELECT x.v, y.v FROM lake.s.replace x, lake.s.b y") == (Cells{2, 6}));
   CHECK(columns == 2);
   f.session.RegisterCatalog("lake", f.lake);
+  // A statement that is wrong in any case does not begin with the new one.
+  later->TakeCalls();
+  f.lake->replace = [&] {
+    f.session.RegisterCatalog("lake", later);
+    CHECK(Has(Fails([&] { f.session.Execute("CREATE VIEW kept AS SELECT * FROM lake.s.a"); }), "persistent view cannot reference catalog"));
+    CHECK(Has(Fails([&] { f.session.Sql("SELECT * FROM lake.s.a AT (VERSION => NULL)"); }), "not NULL"));
+    CHECK(later->TakeCalls().empty());
+  };
+  CHECK(f.Ask("SELECT * FROM lake.s.replace") == Cells{2});
+  f.session.RegisterCatalog("lake", f.lake);
   f.lake->replace = [&] { f.session.UnregisterCatalog("lake"); };
   CHECK(Has(Fails([&] { f.Ask("SELECT * FROM lake.s.replace"); }), "unknown catalog: lake"));
   f.session.RegisterCatalog("lake", f.lake);

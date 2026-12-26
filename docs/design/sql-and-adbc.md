@@ -140,10 +140,11 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
   `Query`. Every planner state of a statement shares the answers. Looking up a name that
-  the thread is already looking up is an error, as a cyclic view is.
-  `Catalog::BeginStatement` can return an object for the statement that answers instead, so
-  that all tables come from one snapshot. `StatementReads` has these objects and their answers until the last
-  planning ends, and with them the registered catalogs and the time of the statement. A
+  the thread is already looking up is an error, as a cyclic view is, unless a lookup has
+  put another catalog with transactions in its place. `Catalog::BeginStatement` can return
+  an object for the statement that answers instead, so that all tables come from one
+  snapshot. `StatementReads` has these objects and their answers until the last planning
+  ends, and with them the registered catalogs and the time of the statement. A
   statement that the host plans to find an answer uses those of the statement around it,
   which it finds through `ActiveStatement::Reads`. A version in `AT (...)` is part of
   the key of an answer, like the arguments of a table function. A list of tables
