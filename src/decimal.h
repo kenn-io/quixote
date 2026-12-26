@@ -58,6 +58,10 @@ inline double DecimalToFloat64(Int128 coefficient, int scale) noexcept {
   return WideDecimalToFloat64(coefficient, scale);
 }
 
+// The one conversion of a FLOAT or DOUBLE to a decimal; false if there is no result. cast() cuts the exact value off.
+// A SQL CAST rounds to the nearest decimal, and a half away from zero.
+bool FloatToDecimal(double number, Type to, bool round, Int128& result) noexcept;
+
 inline int CompareDecimal(Int128 left, int left_scale, Int128 right, int right_scale) noexcept {
   if (left_scale < right_scale) return -CompareDecimal(right, right_scale, left, left_scale);
   if (left_scale != right_scale) {

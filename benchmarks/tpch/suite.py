@@ -45,6 +45,7 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks import bench_client, file_reads, kept_queries, prepare_vortex
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
 from benchmarks.engines import CONFIGURATIONS, ran_as_configured
+from benchmarks.failures import total_ms
 from benchmarks.first_run import disk_bytes_read
 from benchmarks.tpch import harness
 from benchmarks.tpch.spec import TPCH_SPECS
@@ -145,7 +146,7 @@ def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None, *, 
         version=quixote.__version__,
         runs=args.runs,
         host={**harness.host_info(), **({"visible_cpus": cpus} if cpus else {})},
-        total_median_ms=round(sum(q["median_ms"] for q in report["queries"]), 3),
+        total_median_ms=total_ms(report["queries"]),
         settings={
             "io_threads": args.io_threads,
             "memory_limit": args.memory_limit,
@@ -369,6 +370,17 @@ def last_words(text: str) -> str:
 def set_aside(path: Path) -> None:
     """Keep a report that no longer counts, under a name that nothing takes for a result."""
     path.replace(path.with_name(f"{path.stem}.failed{path.suffix}"))
+
+
+def keep_failed(report: Path, out: Path) -> dict:
+    """Keep what a run measured before and after its query that failed, and return what suite.json says about it.
+
+    A runner whose process died has written nothing.
+    """
+    if not report.exists():
+        return {}
+    kept = report.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
+    return {"report": kept.name, "report_sha256": hashlib.sha256(kept.read_bytes()).hexdigest()}
 
 
 def forget_outdated(out_dir: Path, manifest: dict, measured: Callable[[str, int], bool]) -> None:
@@ -682,12 +694,12 @@ def main() -> None:
             except subprocess.CalledProcessError as exc:
                 if kept:
                     kept.unlink(missing_ok=True)
+                if engine in QUIXOTE_ENGINES and tmp_out.exists():
+                    normalize_quixote(tmp_out, args, len(pinned) or None, engine=engine, audit=audit)
                 # One engine that cannot run a query says nothing about the others.
-                if tmp_out.exists():
-                    tmp_out.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
                 print(f"{engine} {threads}t failed: {exc.stderr}", flush=True)
                 failed.append(f"{engine} at {threads} threads")
-                manifest["runs"].append({**record, "status": "failed", "error": exc.stderr})
+                manifest["runs"].append({**record, "status": "failed", "error": exc.stderr, **keep_failed(tmp_out, out)})
                 save_manifest()
                 continue
             except Exception:

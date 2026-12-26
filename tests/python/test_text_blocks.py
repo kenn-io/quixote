@@ -120,13 +120,15 @@ def test_time_formats(session):
     iso_year = lambda m: f"{m.isocalendar().year:04}"
     for column in ("d", "tn"):
         at = lambda m: m if isinstance(m, datetime.datetime) else datetime.datetime.combine(m, datetime.time())
+        # On Windows, strftime() of older Pythons refuses %y for years before 1900.
+        text = lambda m, form: at(m).strftime(form.replace("%y", f"{m.year % 100:02}"))
         together = " ".join(fields)
-        check(session, "t", column, f"strftime({column}, '{together}')", lambda m: at(m).strftime(" ".join(fields.values())))
+        check(session, "t", column, f"strftime({column}, '{together}')", lambda m: text(m, " ".join(fields.values())))
         check(session, "t", column, f"strftime({column}, '%Y-%m')", lambda m: f"{year(m)}-{m.month:02}")
         check(session, "t", column, f"strftime({column}, '%G, week %V%z%Z')", lambda m: f"{iso_year(m)}, week {m.isocalendar().week:02}+00")
         check(session, "t", column, f"strftime({column}, '%g %n %x %c')", lambda m: f"{at(m).microsecond // 1000:03} {at(m).microsecond * 1000:09} {iso(m)[:10]} {at(m).replace(microsecond=0)}")
         # Python has no such fields on every system.
-        check(session, "t", column, f"strftime({column}, '{' '.join(unpadded).replace('%', '%-')}')", lambda m: " ".join(str(int(at(m).strftime(field))) for field in unpadded))
+        check(session, "t", column, f"strftime({column}, '{' '.join(unpadded).replace('%', '%-')}')", lambda m: " ".join(str(int(text(m, field))) for field in unpadded))
         # Far longer than what is reserved for a block of rows, and with fields that may leave no text.
         check(session, "t", column, f"strftime({column}, '%d{'%Z' * 3000}{'long ' * 300}%m')", lambda m: f"{m.day:02}{'long ' * 300}{m.month:02}")
     check(session, "t", "z", "strftime(z, '%Z%z')", lambda m: "UTC+00")

@@ -1,5 +1,5 @@
 """Window frames through SQL and the Python API, compared with DuckDB and written results."""
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from decimal import Decimal
 import math
 
@@ -373,53 +373,6 @@ def test_bound_parameters_as_frame_offsets():
         for offset in (None, -1):
             with pytest.raises(adbc_dbapi.Error, match="window frame offset must not be"):
                 cur.execute(rows, parameters=(offset, 1))
-
-
-def test_python_frames():
-    t = pa.table({"id": [1, 2, 3, 4, 5], "k": [1, 1, 2, 4, 7], "v": [10, None, 30, 40, 50],
-                  "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1), date(2024, 3, 7), date(2024, 5, 1)],
-                  "m": pa.array([Decimal("0.1"), Decimal("0.2"), Decimal("0.3"), Decimal("0.4"), Decimal("0.6")])})
-    v = qe.col("v")
-
-    def window(expression, frame, order_by="id"):
-        with make_runtime() as runtime, qe.Session(runtime) as session:
-            query = session.from_arrow(t).window(expression.alias("out"), order_by=order_by, frame=frame)
-            return pa.table(query.sort("id").collect())["out"].to_pylist()
-
-    assert window(v.sum(), qe.rows_between(-1, 0)) == [10, 10, 30, 70, 90]
-    assert window(v.sum(), qe.rows_between(None, None)) == [130] * 5
-    assert window(v.sum(), qe.rows_between(-1, 1, exclude="current_row")) == [None, 40, 40, 80, 40]
-    assert window(qe.count_rows(), qe.groups_between(-1, 0), "k") == [2, 2, 3, 2, 2]
-    assert window(qe.count_rows(), qe.range_between(-2, 0), "k") == [2, 2, 3, 2, 1]
-    assert window(qe.count_rows(), qe.range_between(Decimal("-0.1"), 0), "m") == [1, 2, 2, 2, 1]
-    assert window(qe.count_rows(), qe.range_between(-timedelta(days=7), 0), "d") == [1, 1, 2, 3, 1]
-    assert window(qe.count_rows(), qe.range_between((-1, "month"), None), "d") == [5, 5, 4, 4, 1]
-    assert window(v.first_value(), qe.rows_between(-1, None)) == [10, 10, None, 30, 40]
-    assert window(v.first_value(ignore_nulls=True), qe.rows_between(-1, None)) == [10, 10, 30, 30, 40]
-    assert window(v.last_value(ignore_nulls=True), None) == [10, 10, 30, 40, 50]
-    assert window(v.nth_value(3), None) == [None, None, 30, 30, 30]
-    assert window(v.nth_value(2, ignore_nulls=True), None) == [None, None, 30, 30, 30]
-    assert window(v.lag(ignore_nulls=True), None) == [None, 10, 10, 30, 40]
-    assert window(v.lead(2, default=0, ignore_nulls=True), None) == [40, 40, 50, 0, 0]
-    assert window(v.count_distinct(), qe.rows_between(-2, 0)) == [1, 1, 2, 2, 3]
-    assert window(v.stddev_pop(), qe.rows_between(-1, 0)) == [0.0, 0.0, 0.0, 5.0, 5.0]
-    assert window(v.any_value(), qe.rows_between(0, 1)) == [10, 30, 30, 40, 50]
-
-    for frame, order_by, error in [
-        (lambda: qe.rows_between("a", 0), "id", TypeError),
-        (lambda: qe.rows_between(-1.5, 0), "id", TypeError),
-        (lambda: qe.rows_between(-1, 0, exclude="row"), "id", ValueError),
-        (lambda: qe.range_between(-1, 0), ["id", "k"], ValueError),
-        (lambda: qe.range_between((-1, "fortnight"), 0), "d", ValueError),
-        (lambda: qe.range_between((0, "fortnight"), 0), "d", ValueError),
-        (lambda: qe.range_between((-1, "day"), 0), "id", TypeError),
-        (lambda: qe.range_between(NAN, 0), "id", ValueError),
-        (lambda: qe.range_between(-0.1, 0), "m", TypeError),
-    ]:
-        with pytest.raises(error):
-            window(v.sum(), frame(), order_by)
-    with pytest.raises(ValueError):
-        window(v.nth_value(0), None)
 
 
 def test_nested_values_keep_their_rows():

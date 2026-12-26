@@ -40,31 +40,6 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
 
 double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
 
-namespace {
-
-bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
-  const auto exponent = (bits >> 23) & 255;
-  if (exponent == 255) return false;
-  const auto mantissa = (bits & 0x7fffff) + (exponent ? 1u << 23 : 0);
-  if (!mantissa) { result = 0; return true; }
-  // Scale the exact binary fraction by 5^scale and a power of two. The
-  // 24-bit significand times 5^38 fits in 113 bits on both supported hosts.
-  UInt128 magnitude = mantissa * static_cast<UInt128>(DecimalPower(to.scale()) >> to.scale());
-  int shift = static_cast<int>(exponent ? exponent : 1) - 150 + to.scale();
-  const UInt128 limit = DecimalPower(to.precision()) - 1;
-  if (shift >= 0) {
-    if (shift >= 128 || magnitude > (limit >> shift)) return false;
-    magnitude <<= shift;
-  } else {
-    magnitude = shift <= -128 ? 0 : magnitude >> -shift;
-    if (magnitude > limit) return false;
-  }
-  result = static_cast<Int128>(magnitude);
-  if (bits >> 31) result = -result;
-  return true;
-}
-}  // namespace
-
 bool GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends, uint64_t most) {
   ends[0] = 0;
   for (size_t i = 0; i < selection.size(); ++i) {
@@ -176,18 +151,11 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
   }
-  if (!round && from == Type::Float32 && to.id() == TypeId::Decimal128)
-    return Float32ToDecimal(static_cast<uint32_t>(input), to, result);
   if (from.is_floating()) {
+    const double x = FloatValue(input, from);
+    if (!std::isfinite(x)) return false;
+    if (to.id() == TypeId::Decimal128) return FloatToDecimal(x, to, round, result);
     if (round) {
-      const double x = FloatValue(input, from);
-      if (!std::isfinite(x)) return false;
-      if (to.id() == TypeId::Decimal128) {
-        const double v = std::round(x * static_cast<double>(DecimalPower(to.scale())));
-        if (!std::isfinite(v) || std::fabs(v) >= static_cast<double>(DecimalPower(to.precision()))) return false;
-        result = static_cast<Int128>(v);
-        return FitsDecimal(result, to);
-      }
       const double r = RoundHalfToEven(x);
       if (to == Type::UInt64) {
         if (r < 0.0 || r >= std::ldexp(1.0, 64)) return false;
@@ -198,9 +166,8 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
       result = static_cast<int64_t>(r);
       return to.integer_bits() ? FitsInteger(result, to) : true;
     }
-    auto v = std::trunc(static_cast<long double>(Number(input, from)) * DecimalPower(to.scale()));
-    if (!std::isfinite(v) || v < -std::ldexp(1.L, 127) || v >= std::ldexp(1.L, 127)) return false;
-    result = static_cast<Int128>(v);
+    if (std::fabs(x) >= 0x1p127) return false;
+    result = static_cast<Int128>(x);
   } else if (from.scale() > to.scale()) {
     const auto divisor = DecimalPower(from.scale() - to.scale());
     result = input / divisor;
@@ -497,7 +464,69 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   ++a.count;
 }
+namespace {
+// One step of Welford's method for a state that has `count` values.
+inline void AddToMoments(double& mean, double& m2, uint64_t count, double x) {
+  const double delta = x - mean, next = mean + delta / static_cast<double>(count + 1), sum = m2 + delta * (x - next);
+  const bool finite = std::isfinite(next) && std::isfinite(sum);
+  // Two stores and no copy of a Moments. A load of both halves at once would wait for the stores of the row before.
+  mean = finite ? next : kNaN;
+  m2 = finite ? sum : kNaN;
+}
+
+void AccumulateMoments(const Type& type, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  auto& numbers = to.storage.numbers;
+  const auto valid = [bits = v.validity, offset = v.offset](uint64_t row) { return !bits || bits::GetBit(bits, offset + row); };
+  Doubles values;
+  for (uint64_t at = 0; at < rows; at += kLaneBlock) {
+    const LaneRows block{at, std::min(kLaneBlock, rows - at), selection ? selection->data() + at : nullptr};
+    LoadDoubles(v, type, block, values);
+    if (!to.ids) {
+      // All rows wait for the row before them, so the state stays in registers.
+      auto& state = *to.states;
+      uint64_t i = 0;
+      while (!state.count && i < block.count) {
+        if (valid(block[i])) {
+          state.sum = to.storage.Keep({.moments = {values[i], 0.}});
+          state.count = 1;
+        }
+        ++i;
+      }
+      if (i == block.count) continue;
+      auto& kept = numbers[state.sum].moments;
+      double mean = kept.mean, m2 = kept.m2;
+      uint64_t count = state.count;
+      for (; i < block.count; ++i)
+        if (valid(block[i])) AddToMoments(mean, m2, count++, values[i]);
+      kept = {mean, m2};
+      state.count = count;
+      continue;
+    }
+    const bool prefetch = numbers.size() >= kLargeGrouping;
+    const auto of = [&](uint64_t row) -> Accumulator& { return to.states[size_t{to.ids[std::min(row, rows - 1)]} * to.stride]; };
+    for (uint64_t i = 0; i < block.count; ++i) {
+      if (prefetch) {
+        // As in PrefetchStored, but the numbers are two loads away.
+        __builtin_prefetch(&of(at + i + 16), 1, 1);
+        if (const auto& later = of(at + i + 8); later.count) __builtin_prefetch(&numbers[later.sum], 1, 1);
+      }
+      if (!valid(block[i])) continue;
+      auto& state = of(at + i);
+      if (state.count) {
+        auto& kept = numbers[state.sum].moments;
+        AddToMoments(kept.mean, kept.m2, state.count, values[i]);
+      } else {
+        state.sum = to.storage.Keep({.moments = {values[i], 0.}});
+      }
+      ++state.count;
+    }
+  }
+}
+}  // namespace
+
 bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  if (e.op == Op::CoMoments) return AddPairs(e, v, rows, selection, to), true;
+  if (IsVariance(e.op)) return AccumulateMoments(e.left->type, v, rows, selection, to), true;
   // By value, here and below: the loops write to memory that a compiler cannot tell from what is behind a reference.
   const auto type = e.left->type;
   const auto* ids = to.ids;

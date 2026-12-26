@@ -286,6 +286,29 @@ void LiteralQueries() {
   CHECK(Values(chained) == (std::vector<Cell>{12, 14}));
 }
 
+// All sizes of a DOUBLE at all scales. The Python tests compare the digits with exact fractions.
+void FloatToDecimalSizes() {
+  using namespace quixote::detail;
+  for (int exponent = 0; exponent < 2047; ++exponent) {
+    for (const uint64_t mantissa : {uint64_t{0}, uint64_t{1}, uint64_t{0x8000000000000}, uint64_t{0xfffffffffffff}}) {
+      const auto number = std::bit_cast<double>(static_cast<uint64_t>(exponent) << 52 | mantissa);
+      for (int scale = 0; scale <= 38; ++scale) {
+        const auto type = Type::Decimal128(38, scale);
+        Int128 cut = 0, rounded = 0, negative = 0;
+        const bool fits = FloatToDecimal(number, type, false, cut);
+        if (!fits || !FloatToDecimal(number, type, true, rounded)) {
+          CHECK(number >= std::pow(10.0, 38 - scale) * 0.999999999999999);
+          continue;
+        }
+        CHECK(number <= std::pow(10.0, 38 - scale));
+        CHECK(rounded - cut == 0 || rounded - cut == 1);
+        CHECK(FloatToDecimal(-number, type, true, negative) && negative == -rounded);
+        if (!scale) CHECK(cut == static_cast<Int128>(number));
+      }
+    }
+  }
+}
+
 void DecimalFloat32Limits() {
   using namespace quixote::detail;
   // Nearest binary32 values for coefficient / 10 and coefficient / 10^38.
@@ -675,6 +698,42 @@ void ComputedListsAreColumns() {
     CHECK(Values(back, 0) == x && Values(back, 1) == y && Values(back, 2) == x && Values(back, 3) == y && Values(back, 4) == three);
     for (size_t i = 0; i < x.size(); ++i) CHECK(Values(back, 5)[i] == (y[i] ? x[i] : Cell{}));
     CHECK(Values(back, 6) == y && Values(back, 7) == y && Values(back, 8) == none && Values(back, 9) == one);
+  }
+}
+
+// Structs and lists of lists that a query makes from stored and computed values, which another query reads.
+void ComputedStructsAreColumns() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  std::vector<Cell> xs, ys;
+  for (int64_t x = 0; x < 100; ++x) xs.push_back(x), ys.push_back(x % 7 ? Cell{x + 1} : Cell{});
+  const auto numbers = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {xs, ys}, 3)}));
+  const auto text = Col("y").Cast(Type::Utf8);
+  const auto pair = StructPack({{"a", Col("y")}, {"b", text}});
+  // First the stored columns: a list, a struct, and a list of such structs.
+  const auto stored = session.FromTable(numbers.Select({Col("x"), Col("y"), ListPack({Col("x"), Col("y"), Col("x")}).Alias("l"), pair.Alias("s"),
+                                                        ListPack({pair, pair}).Alias("p")}).Collect());
+  const auto even = Col("x").Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0}));
+  for (const bool filtered : {false, true}) {
+    const auto rows = filtered ? stored.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : stored;
+    const auto made = rows.Select({
+        StructPack({{"a", Col("x")}, {"l", Col("l").Slice(Lit(int64_t{2}))}, {"s", pair}}).Alias("mixed"),
+        ListPack({Col("l"), ListPack({Col("x").Add(Lit(int64_t{1}))})}).Alias("lists"),
+        IfElse(even, Col("s"), pair).Alias("choice"),
+        IfElse(even, Col("p"), ListPack({pair, Col("s")})).Alias("structs")}).Collect();
+    std::vector<Expr> reads{
+        Col("mixed").StructField("a"), Col("mixed").StructField("l").ListElement(0), Col("mixed").StructField("l").ListElement(1),
+        Col("mixed").StructField("s").StructField("b").Cast(Type::Int64), Col("lists").ListElement(0).ListElement(1),
+        Col("lists").ListElement(1).ListElement(0).Subtract(Lit(int64_t{1})), Col("choice").StructField("a"),
+        Col("choice").StructField("b").Cast(Type::Int64), Col("structs").ListElement(0).StructField("a"),
+        Col("structs").ListElement(1).StructField("b").Cast(Type::Int64)};
+    for (size_t i = 0; i < reads.size(); ++i) reads[i] = reads[i].Alias("c" + std::to_string(i));
+    const auto back = session.FromTable(made).Select(reads).Collect();
+    std::vector<Cell> x, y;
+    for (int64_t i = filtered; i < 100; i += filtered ? 3 : 1) x.push_back(i), y.push_back(ys[i]);
+    const std::vector<bool> is_x{true, false, true, false, false, true, false, false, false, false};
+    for (size_t i = 0; i < is_x.size(); ++i) CHECK(Values(back, i) == (is_x[i] ? x : y));
   }
 }
 
@@ -3905,6 +3964,7 @@ int main() {
       expect_type_err(Lit(int64_t{1}).Translate(LitUtf8("a"), LitUtf8("b")));
     }
     FixedWidthIntegers();
+    FloatToDecimalSizes();
     DecimalFloat32Limits();
     DecimalFloat64Limits();
     DecimalQueries();
@@ -3917,6 +3977,7 @@ int main() {
     CastsOfNestedValues();
     ListsOfValues();
   ComputedListsAreColumns();
+  ComputedStructsAreColumns();
     LengthsOfAForeignListColumn();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();

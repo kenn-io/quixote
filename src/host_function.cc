@@ -2,6 +2,7 @@
 #include "host_function.h"
 #include "cancel_token.h"
 #include "kernels.h"
+#include "memory.h"
 #include "profile.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -186,7 +187,10 @@ class CallStep {
   // Nothing when the query stopped needing rows meanwhile.
   std::optional<Batch> Call(const QueryState& query, Batch arguments, uint64_t rows) {
     try {
-      auto result = Open(query).Evaluate(arguments);
+      auto result = [&] {
+        const ApplicationCall call;
+        return Open(query).Evaluate(arguments);
+      }();
       if (output_->stopped) return {};
       const auto& fields = result.schema().fields;
       const auto& type = plan_->call->function->result;

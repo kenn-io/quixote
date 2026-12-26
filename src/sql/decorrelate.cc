@@ -498,8 +498,23 @@ static void FailToResolve(const std::vector<ColumnRef>& cols, const ExprAst& ast
 
 static std::string WrittenName(const ExprAst& ast) { return ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text; }
 
+// Notes for `select` that a subquery reads more of it than the ordinary way of planning gives. It is planned again if that
+// is news.
+static void PlanAgain(PlannerState& st, PlannerState::FailedReads::Places& places, Position place, const SelectAst* select) {
+  if (select && places.emplace(place.line, place.column).second) st.reads.plan_again = select;
+}
+
+static bool ScopeHasColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast) {
+  return ast.physical.empty() ? ScopeHas(columns, ast) : std::ranges::find(columns, ast.physical, &ColumnRef::physical) != columns.end();
+}
+
+bool NamesField(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
+  return ast.kind == ExprKind::Column && ast.physical.empty() && !ast.qualifier.empty() &&
+         !ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true);
+}
+
 // Fails for a name that the grouped query around a subquery has, but not its groups.
-static void RefuseUngroupedOuterRead(const PlannedSelect& around, const ExprAst& ast) {
+static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
   if (!ScopeHas(around.from, ast)) return;
   SelectAst sel = around.sel;
   sel.items = ExpandSelectStars(sel.items, around.from);
@@ -507,44 +522,83 @@ static void RefuseUngroupedOuterRead(const PlannedSelect& around, const ExprAst&
   const auto name = detail::FoldAscii(ast.text);
   for (const auto& key : ResolveGroupKeys(sel, around.from)) {
     bool reads = false;
-    if (key.kind != ExprKind::Column) ForEachColumn(key, [&](const ExprAst& c) { reads = reads || detail::FoldAscii(c.text) == name; });
+    if (key.kind != ExprKind::Column || NamesField(around.from, key)) ForEachColumn(key, [&](const ExprAst& c) { reads = reads || detail::FoldAscii(c.text) == name; });
     if (!reads) continue;
+    PlanAgain(st, st.reads.aggregates, around.sel.pos, &around.sel);
     Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) + "' as a part of a computed group key of the query around it; "
                   "compute the key in a subquery in FROM and group by its column", ErrorCode::NotImplemented);
   }
   Fail(ast.pos, "column '" + WrittenName(ast) + "' must appear in the GROUP BY clause or be used in an aggregate function");
 }
 
-void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own) {
+void FailGrouping(const ExprAst& call) {
+  Fail(call.pos, "GROUPING() can only be used in SELECT, HAVING, or ORDER BY with a GROUP BY clause");
+}
+
+// `column` is one that the aggregate reads.
+[[noreturn]] static void FailOuterAggregate(PlannerState& st, const ExprAst& call, const ExprAst& column) {
+  // The nearest query that has it. The derived tables in a subquery have scopes of their own, without a SELECT.
+  bool found = false;
+  for (const auto& scope : std::views::reverse(st.outer_scopes)) {
+    found = found || ScopeHasColumn(*scope.columns, column) || (scope.select && ScopeHas(scope.select->from, column));
+    if (!found || !scope.select) continue;
+    PlanAgain(st, st.reads.aggregates, scope.select->sel.pos, &scope.select->sel);
+    break;
+  }
+  if (IsGroupingCall(call)) FailGrouping(call);
+  Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + column.text +
+                     "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
+}
+
+// Whether a query around this one has a column, or had it before its grouping. Such a one has no physical name.
+static bool AroundHas(const PlannerState& st, const ExprAst& column) {
+  return std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
+    return ScopeHasColumn(*scope.columns, column) || (scope.select && column.physical.empty() && ScopeHas(scope.select->from, column));
+  });
+}
+
+void RefuseOuterAggregate(PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own) {
   bool other = false;
   const ExprAst* outer = nullptr;
   ForEachColumn(call, [&](const ExprAst& c) {
-    const bool around = c.physical.empty() && !ScopeHas(own, c) && std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
-      return ScopeHas(*scope.columns, c) || (scope.select && ScopeHas(scope.select->from, c));
-    });
-    if (around) outer = &c;
-    else other = true;
+    if (ScopeHasColumn(own, c)) other = true;
+    else if (!AroundHas(st, c)) other = other || !IsCurrentDateOrTimestamp(c);
+    else if (!outer || c.physical.empty()) outer = &c;  // a group key can be a column of the queries in between by now
   });
-  if (outer && !other) {
-    Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + outer->text +
-                       "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
+  if (outer && !other) FailOuterAggregate(st, call, *outer);
+}
+
+void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
+  detail::CheckStack(ast.nesting);
+  if (IsAggregateCall(ast) || IsGroupingCall(ast)) {
+    bool other = false;
+    const ExprAst* outer = nullptr;
+    ForEachColumn(ast, [&](const ExprAst& c) {
+      if (ScopeHasColumn(own, c)) other = true;  // current_date without parentheses is neither
+      else if (c.physical.empty() ? AroundHas(st, c) : !outer) outer = &c;
+    });
+    if (outer && !other && !outer->physical.empty()) FailOuterAggregate(st, ast, *outer);
+    RefuseOuterAggregate(st, ast, own);  // a column that is gone after the grouping has only its name
   }
+  ForEachPart(ast, [&](const ExprAst& part) { RefuseOuterAggregates(st, part, own); });
 }
 
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
-  if (ast.kind != ExprKind::Column || ScopeHas(own, ast)) return;
+  if (ast.kind != ExprKind::Column || ScopeHasColumn(own, ast)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
     const auto& columns = st.outer_scopes[i].columns;
     const auto& reader = st.outer_scopes[i].reader;
-    if (!ScopeHas(*columns, ast)) {
-      if (st.outer_scopes[i].select) RefuseUngroupedOuterRead(*st.outer_scopes[i].select, ast);
+    if (!ScopeHasColumn(*columns, ast)) {
+      if (st.outer_scopes[i].select && ast.physical.empty()) RefuseUngroupedOuterRead(st, *st.outer_scopes[i].select, ast);
       continue;
     }
     // The clauses of the subquery itself are bound already, so this is another mistake.
-    if (reader.empty() && i + 1 == st.outer_scopes.size()) return;
-    st.outer_read = true;
+    const bool nearest = i + 1 == st.outer_scopes.size();
+    if (reader.empty() && nearest && !st.outer_scopes[i].only_from) return;
+    st.reads.outer = true;
+    PlanAgain(st, st.reads.further_in, st.outer_scopes[i].subquery, st.outer_scopes[i].part_of);
     Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) +
-                      "' " + (reader.empty() ? "from more than one query further out" : std::string(reader)),
+                      "' " + (!reader.empty() ? std::string(reader) : nearest ? "in FROM" : "from more than one query further out"),
          ErrorCode::NotImplemented);
   }
 }
@@ -857,6 +911,10 @@ bool IsAggregateCall(const ExprAst& ast) {
   return ast.kind == ExprKind::Call && !ast.window && (ast.host_aggregate || IsAggregateName(detail::FoldAscii(ast.text)));
 }
 
+bool IsGroupingCall(const ExprAst& ast) {
+  return ast.kind == ExprKind::Call && !ast.window && detail::FoldAscii(ast.text) == "grouping";
+}
+
 bool ContainsAggregate(const ExprAst& ast) {
   if (IsAggregateCall(ast)) return true;
   if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
@@ -1064,6 +1122,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::TypedNull:
       return true;
     case Op::ListPack:
+    case Op::ListConcat:
     case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
@@ -1445,6 +1504,13 @@ std::shared_ptr<const Untyped> UntypedPart(std::string name, std::shared_ptr<con
   whole->parts.emplace_back(std::move(name), std::move(part));
   return whole;
 }
+std::shared_ptr<const Untyped> UntypedMap(std::shared_ptr<const Untyped> key, std::shared_ptr<const Untyped> value) {
+  if (!key && !value) return nullptr;
+  auto whole = std::make_shared<Untyped>();
+  if (key) whole->parts.emplace_back("key", std::move(key));
+  if (value) whole->parts.emplace_back("value", std::move(value));
+  return whole;
+}
 Shaped ShapeOf(const BoundVal& value) {
   if (!value.is_untyped_null) return {value.type, value.untyped_parts};
   auto untyped = std::make_shared<Untyped>();
@@ -1502,10 +1568,11 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
   if (all([](const Type& t) { return t.id() == TypeId::kMap; })) {
     std::vector<Shaped> keys, items;
     for (const auto* v : typed) {
-      keys.push_back({v->type.key_field().type, nullptr});
-      items.push_back({v->type.item_field().type, nullptr});
+      keys.push_back({v->type.key_field().type, PartOf(v->untyped, "key")});
+      items.push_back({v->type.item_field().type, PartOf(v->untyped, "value")});
     }
-    return {Type::Map(CommonShape(keys, pos).type, CommonShape(items, pos).type), nullptr};
+    const auto key = CommonShape(keys, pos), item = CommonShape(items, pos);
+    return {Type::Map(key.type, item.type), UntypedMap(key.untyped, item.untyped)};
   }
   // Beside a DOUBLE, decimals are doubles from the start. On their own they may need too many digits.
   const bool floats = std::ranges::any_of(typed, [](const Shaped* v) { return v->type.is_floating(); });
@@ -1528,6 +1595,9 @@ void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>&
   } else if (type.id() == TypeId::kStruct) {
     for (const auto& field : type.fields())
       if (const auto part = PartOf(untyped, field.name)) RecordUntypedParams(st, part, field.type);
+  } else if (type.id() == TypeId::kMap) {
+    if (const auto key = PartOf(untyped, "key")) RecordUntypedParams(st, key, type.key_field().type);
+    if (const auto item = PartOf(untyped, "value")) RecordUntypedParams(st, item, type.item_field().type);
   }
 }
 
@@ -1540,6 +1610,9 @@ Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& unty
     const auto item = ResolveUntyped(from.value_field().type, PartOf(untyped, ""), to.value_field().type);
     return from.offset_width() == 8 ? Type::LargeList(item) : Type::List(item);
   }
+  if (from.id() == TypeId::kMap && to.id() == TypeId::kMap)
+    return Type::Map(ResolveUntyped(from.key_field().type, PartOf(untyped, "key"), to.key_field().type),
+                     ResolveUntyped(from.item_field().type, PartOf(untyped, "value"), to.item_field().type));
   if (from.id() != TypeId::kStruct || to.id() != TypeId::kStruct) return from;
   std::vector<Field> fields(from.fields().begin(), from.fields().end());
   for (auto& field : fields)
@@ -1581,6 +1654,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       return known == type ? value : cast(value);
     }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
+    case detail::Op::ListConcat: return detail::ExprAccess::ListConcat(child(node.left), child(node.right), node.value != 0);
     case detail::Op::Slice: {
       // The elements outside of the slice stay as they are. One of them may not fit the type.
       const auto known = ResolveUntyped(from, untyped, type);
@@ -1630,6 +1704,14 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       std::vector<Expr> items;
       for (const auto& [_, value] : node.fields) items.push_back(CastUntyped(detail::ExprAccess::Share(value), from.value_field().type, PartOf(untyped, ""), type.value_field().type, try_cast));
       return cast(ListPack(std::move(items)));
+    }
+    case detail::Op::MapPack: {
+      if (type.id() != TypeId::kMap) return cast(expr);
+      const auto list = [&](const auto& of, const char* part, const Field& own, const Field& to) {
+        return CastUntyped(detail::ExprAccess::Make(*of), Type::List(own.type), UntypedPart("", PartOf(untyped, part)), Type::List(to.type), try_cast);
+      };
+      return cast(detail::ExprAccess::MapPack(list(node.left, "key", from.key_field(), type.key_field()),
+                                              list(node.right, "value", from.item_field(), type.item_field())));
     }
     case detail::Op::StructPack: {
       if (type.id() != TypeId::kStruct) return cast(expr);
@@ -1850,14 +1932,19 @@ bool QuotedStringCoercesTo(const Type& t) {
          t == Type::Boolean || t.is_binary();
 }
 
-// list[position], which counts from one, or from the end if it is negative. There is no element at 0.
-static BoundVal ListItem(const BoundVal& list, int64_t position) {
-  const auto index = position > 0 ? position - 1 : position < 0 ? position : std::numeric_limits<int64_t>::max();
+// `value`, an element of a list.
+BoundVal ElementOf(const BoundVal& list, Expr value) {
   const auto type = list.type.value_field().type;
   auto open = PartOf(list.untyped_parts, "");
   // All elements are NULL without a type, so this one is too. The list can still fail, so it stays.
-  if (HasNoType(open)) return {list.expr.ListElement(index), type, true, nullptr, open->params, list.has_param};
-  return {list.expr.ListElement(index), type, false, nullptr, {}, list.has_param, type.is_nested() ? std::move(open) : nullptr};
+  if (HasNoType(open)) return {std::move(value), type, true, nullptr, open->params, list.has_param};
+  return {std::move(value), type, false, nullptr, {}, list.has_param, type.is_nested() ? std::move(open) : nullptr};
+}
+
+// list[position], which counts from one, or from the end if it is negative. There is no element at 0.
+static BoundVal ListItem(const BoundVal& list, int64_t position) {
+  const auto index = position > 0 ? position - 1 : position < 0 ? position : std::numeric_limits<int64_t>::max();
+  return ElementOf(list, list.expr.ListElement(index));
 }
 
 // The type that the values compared with this one can expect. None if it, or a part of it, takes its type from them.
@@ -1979,6 +2066,168 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   return list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
 }
 
+// MAP {'a': 1, 'b': 2}[key] is CASE key WHEN 'a' THEN 1 WHEN 'b' THEN 2 END, which compares blocks of rows and makes no
+// map. Nothing if the keys could be wrong, if a value could fail, or if the keys have another type than `key`.
+static std::optional<Expr> LookUpConstantKey(const BoundVal& map, const BoundVal& key) {
+  using detail::Op;
+  constexpr size_t kMost = 64;
+  const auto& type = map.type.key_field().type;
+  const auto& node = detail::ExprAccess::Get(map.expr);
+  if (node.op != Op::MapPack || node.left->op != Op::ListPack || node.right->op != Op::ListPack || key.type != type || type.is_nested() || type.is_floating()) return {};
+  const auto &keys = node.left->fields, &items = node.right->fields;
+  if (keys.empty() || keys.size() > kMost || keys.size() != items.size()) return {};
+  std::vector<Expr> when_then;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto& own = *keys[i].second;
+    const auto same = [&](const auto& other) { return other.second->value == own.value && other.second->decimal == own.decimal && other.second->name == own.name; };
+    if (own.op != Op::Literal || std::any_of(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(i), same)) return {};
+    if (const auto item = items[i].second->op; item != Op::Literal && item != Op::TypedNull && item != Op::Column) return {};
+    when_then.push_back(detail::ExprAccess::Share(keys[i].second));
+    when_then.push_back(detail::ExprAccess::Share(items[i].second));
+  }
+  return detail::ExprAccess::SimpleCase(key.expr, std::move(when_then), LitNull(map.type.item_field().type));
+}
+
+// The item that a map has for a key.
+static BoundVal MapItem(PlannerState& st, const BoundVal& map, BoundVal key, Position pos) {
+  const auto &type = map.type.key_field().type, &item = map.type.item_field().type;
+  if (!key.is_untyped_null) {
+    // Keys that are written as numbers are BIGINT, which has all smaller integers.
+    const bool widens = type == Type::Int64 && key.type.integer_bits() && key.type != Type::UInt64;
+    if (const auto found = LookUpConstantKey(map, widens ? CoerceTo(st, key, type, pos) : key)) return {*found, item, false, nullptr};
+  }
+  return {FindIn(st, detail::Op::MapGet, map.expr, std::move(key), type, pos), item, false, nullptr};
+}
+
+// A list and a value, so that the elements and the value have one type in which they can be compared.
+std::pair<BoundVal, BoundVal> UnifyWithElements(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  // The elements of NULL, [] and [NULL] have the type of the value.
+  if (list.is_untyped_null || (HasNoType(PartOf(list.untyped_parts, "")) && !value.is_untyped_null))
+    list = CoerceTo(st, std::move(list), Type::List(value.is_untyped_null ? Type::Int32 : value.type), pos);
+  const Type type = list.type.value_field().type;
+  BoundVal element{LitNull(type), type, false, nullptr, {}, false, PartOf(list.untyped_parts, "")};
+  if (value.is_untyped_null) value = CoerceTo(st, std::move(value), type, pos);
+  NarrowComparisonLiterals(element, {&value, 1});
+  std::tie(value, element) = UnifyForCompare(st, std::move(value), std::move(element), pos);
+  if (element.type != type) list = CoerceTo(st, std::move(list), Type::List(element.type), pos);
+  return {std::move(list), std::move(value)};
+}
+
+static Expr IsOneOf(PlannerState& st, BoundVal probe, std::vector<BoundVal> items, Position pos);
+
+// value = ANY(list) for a list of constants, as the faster value IN (...). They have become elements of the list by now:
+// [1, '1.5'] is [1, 2]. Nothing if there are others, or if the value and the elements have types that a list compares in
+// another way. With `contains` it is list_contains(list, value), which finds no NULL and does not round.
+static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, const BoundVal& list, bool contains, Position pos) {
+  if (list.is_untyped_null || value.is_untyped_null || HasNoType(PartOf(list.untyped_parts, "")) || (st.inferred_params && st.params.empty())) return {};
+  const auto& node = detail::ExprAccess::Get(list.expr);
+  const Type type = list.type.value_field().type;
+  const bool numbers = IsNumeric(value.type) && IsNumeric(type) && (type != Type::Float32 || value.type.is_floating());
+  const bool comparable = value.type == type || numbers || (value.type.is_text() && type.is_text()) || (value.type.is_binary() && type.is_binary());
+  if (node.op != detail::Op::ListPack || node.fields.empty() || type.is_nested() || !comparable) return {};
+  // FindIn() looks for the exact value of a DOUBLE, but IN makes the constants a DOUBLE. For up to 15 digits it is the same,
+  // but not for a FLOAT, which has fewer: 0.3 as a FLOAT is in [0.3].
+  const bool exact = contains && value.type.is_floating() && !type.is_floating();
+  if (exact && value.type == Type::Float32 && type.id() == TypeId::Decimal128) return {};
+  constexpr detail::Int128 kDigits = 1'000'000'000'000'000;
+  std::vector<BoundVal> items;
+  bool fit = value.type.integer_bits() && type.integer_bits();
+  for (const auto& [_, field] : node.fields) {
+    items.push_back(FoldConstantVal(st, {detail::ExprAccess::Share(field), type}));
+    const auto& item = detail::ExprAccess::Get(items.back().expr);
+    if (item.op == detail::Op::TypedNull && !contains) continue;
+    if (item.op != detail::Op::Literal) return {};
+    const auto number = type.id() == TypeId::Decimal128 ? item.decimal : type == Type::UInt64 ? detail::Int128{static_cast<uint64_t>(item.value)} : detail::Int128{item.value};
+    if (exact && (number <= -kDigits || number >= kDigits)) return {};
+    fit = fit && type != Type::UInt64 && detail::FitsInteger(item.value, value.type);
+  }
+  // Integers get the type of the value, so that a column is compared as it is stored.
+  if (fit)
+    for (auto& item : items) item = CoerceTo(st, std::move(item), value.type, pos);
+  return IsOneOf(st, value, std::move(items), pos);
+}
+
+// Whether a list contains a value.
+Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  // IN does not know the answer if there is a NULL, but a list does not contain it.
+  if (auto in = InConstants(st, value, list, true, pos)) return std::move(*in);
+  const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
+  if (!open && !list.type.value_field().type.is_nested())
+    return FindIn(st, detail::Op::ListContains, list.expr, std::move(value), list.type.value_field().type, pos);
+  std::tie(list, value) = UnifyWithElements(st, std::move(list), std::move(value), pos);
+  return list.expr.ListContains(value.expr);
+}
+
+// value op ANY(list) and value op ALL(list), with the rules of a subquery that has the elements as its rows.
+Expr CompareWithElements(PlannerState& st, BoundVal value, const std::string& op, bool all, BoundVal list, Position pos) {
+  using enum detail::ExprAccess::Order;
+  if (!list.is_untyped_null && !list.type.is_list()) Fail(pos, "ANY, SOME and ALL require a subquery or a list, got " + list.type.ToString(), ErrorCode::Type);
+  if (op == (all ? "!=" : "="))
+    if (auto in = InConstants(st, value, list, false, pos)) return all ? in->Not() : std::move(*in);
+  std::tie(list, value) = UnifyWithElements(st, std::move(list), std::move(value), pos);
+  const int64_t orders = op == "=" ? kSame : op == "!=" ? kBefore | kAfter : op == "<" ? kBefore : op == "<=" ? kBefore | kSame : op == ">" ? kAfter : kAfter | kSame;
+  if (!all) return detail::ExprAccess::ListAny(list.expr, value.expr, orders);
+  // All are in the order if none is in another one.
+  return detail::ExprAccess::ListAny(list.expr, value.expr, (kBefore | kSame | kAfter) & ~orders).Not();
+}
+
+// A list of these values.
+static BoundVal ListOf(PlannerState& st, std::vector<BoundVal> values, std::span<const Position> at) {
+  std::vector<std::pair<const BoundVal*, Position>> refs;
+  for (size_t i = 0; i < values.size(); ++i) refs.emplace_back(&values[i], at[i]);
+  std::shared_ptr<const Untyped> item_parts;
+  const auto common = CommonResultType(refs, &item_parts);
+  auto untyped = std::make_shared<Untyped>();
+  if (!common)
+    for (const auto& value : values) CollectUntypedParams(value, untyped->params);
+  const Type item = common.value_or(untyped->params.empty() ? Type::Int32 : PlaceholderType(st));
+  std::vector<Expr> items;
+  bool has_param = false;
+  for (size_t i = 0; i < values.size(); ++i) {
+    has_param |= values[i].has_param;
+    if (!common) RecordParamDefault(st, values[i], Type::Int32);
+    items.push_back(common ? CoerceTo(st, std::move(values[i]), item, at[i]).expr
+                           : RewriteUntypedNullExpr(std::move(values[i].expr), item));
+  }
+  if (!common) item_parts = std::move(untyped);
+  return {ListPack(std::move(items)), Type::List(item), false, nullptr, {}, has_param, UntypedPart("", std::move(item_parts))};
+}
+
+// The elements of lists, one list after the other. A NULL list makes the result NULL, or has no elements.
+static BoundVal JoinLists(PlannerState& st, std::vector<BoundVal> lists, std::span<const Position> at, const std::string& fn, bool skips_nulls) {
+  std::vector<std::pair<const BoundVal*, Position>> values;
+  for (size_t i = 0; i < lists.size(); ++i) {
+    if (!lists[i].is_untyped_null && !lists[i].type.is_list()) Fail(at[i], fn + " joins lists only with lists, got " + lists[i].type.ToString(), ErrorCode::Type);
+    values.emplace_back(&lists[i], at[i]);
+  }
+  std::shared_ptr<const Untyped> untyped;
+  const auto type = CommonResultType(values, &untyped);
+  if (!type) {
+    // All are NULL without a type, and so is the result. But each one can still fail.
+    BoundVal none = lists.front();
+    std::vector<Expr> values;
+    for (const auto& list : lists) {
+      values.push_back(list.expr);
+      // A parameter is a list if nothing else decides, so that a NULL can be bound to it.
+      RecordParamDefault(st, list, Type::List(Type::Int32));
+      CollectUntypedParams(list, none.untyped_params);
+      none.has_param |= list.has_param;
+    }
+    if (values.size() > 1) none.expr = Coalesce(std::move(values));
+    none.literal_ast = nullptr;
+    return none;
+  }
+  std::optional<Expr> joined;
+  bool has_param = false;
+  for (size_t i = 0; i < lists.size(); ++i) {
+    has_param |= lists[i].has_param;
+    auto list = CoerceTo(st, std::move(lists[i]), *type, at[i]).expr;
+    joined = joined ? detail::ExprAccess::ListConcat(std::move(*joined), std::move(list), skips_nulls) : std::move(list);
+  }
+  if (lists.size() == 1) joined = detail::ExprAccess::ListConcat(std::move(*joined), LitNull(*type), skips_nulls);
+  return {std::move(*joined), *type, false, nullptr, {}, has_param, std::move(untyped)};
+}
+
 namespace {
 
 // Binds an argument that has to be a constant. Its subqueries are columns by now.
@@ -2058,16 +2307,25 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   // Suspend GroupEnv while binding aggregate arguments (disallow nested aggregates).
   GroupEnv nested_guard;
   nested_guard.active = false;
+  const auto refuse_aggregates = [&](const ExprAst& in, const char* error) {
+    if (!ContainsAggregate(in)) return;
+    const auto refuse_outer = [&](auto& self, const ExprAst& e) -> void {
+      if (IsAggregateCall(e)) return RefuseOuterAggregate(st, e, cols);
+      ForEachPart(e, [&](const ExprAst& part) { self(self, part); });
+    };
+    if (!st.outer_scopes.empty()) refuse_outer(refuse_outer, in);
+    Fail(in.pos, error);
+  };
   auto bind_arg = [&](const ExprAst& a, std::optional<Type> expected = std::nullopt) -> BoundVal {
     if (ContainsWindow(a)) Fail(a.pos, "aggregate function calls cannot contain window function calls");
-    if (ContainsAggregate(a)) Fail(a.pos, "nested aggregate functions are not allowed");
+    refuse_aggregates(a, "nested aggregate functions are not allowed");
     return BindExpr(st, a, cols, &nested_guard, nullptr, expected);
   };
 
   std::optional<Expr> filter_cond;
   if (ast.filter) {
     if (ContainsWindow(*ast.filter)) Fail(ast.filter->pos, "window function is not allowed in FILTER");
-    if (ContainsAggregate(*ast.filter)) Fail(ast.filter->pos, "aggregate function not allowed in FILTER");
+    refuse_aggregates(*ast.filter, "aggregate function not allowed in FILTER");
     auto fb = BindExpr(st, *ast.filter, cols, &nested_guard, nullptr, Type::Boolean);
     fb = CoerceTo(st, std::move(fb), Type::Boolean, ast.filter->pos);
     filter_cond = std::move(fb.expr);
@@ -2684,6 +2942,27 @@ FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFram
 }
 }  // namespace
 
+// Whether `probe` is one of `items`, or NULL if it is not and one of them is.
+static Expr IsOneOf(PlannerState& st, BoundVal probe, std::vector<BoundVal> items, Position pos) {
+  NarrowComparisonLiterals(probe, items);
+  const auto type = UnifyComparisonList(st, probe, items, pos);
+  if (type && (type->id() == TypeId::Timestamp || type->is_time()))
+    if (auto ticks = InTicks(probe.expr, *type, items)) return std::move(*ticks);
+  // Prefer fast Expr::IsIn when all items are literals of a supported type.
+  if (type && IsIsInSupportedType(*type)) {
+    std::vector<InValue> values;
+    for (const auto& item : items) {
+      auto value = TryExprToInValue(item, *type);
+      if (!value) break;
+      values.push_back(std::move(*value));
+    }
+    if (values.size() == items.size()) return probe.expr.IsIn(std::move(values));
+  }
+  std::vector<Expr> exprs;
+  for (auto& item : items) exprs.push_back(std::move(item.expr));
+  return detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
+}
+
 WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
                             std::optional<Type> order_type) {
   if (!spec.frame) return {};
@@ -2815,6 +3094,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         for (const auto& c : cols) {
           if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type, ast.pos);
         }
+        RefuseOuterRead(st, ast, cols);
         Fail(ast.pos, "internal error: missing physical column " + ast.physical, ErrorCode::Internal);
       }
       if (group_env && group_env->active && !group_env->allow_bare_cols) {
@@ -3003,8 +3283,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {op == "and" ? l.expr.And(r.expr) : l.expr.Or(r.expr), Type::Boolean, false, nullptr};
       }();
       if (op == "||") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        auto l = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
-        auto r = CoerceTo(st, BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
+        // A NULL can be a list or a text.
+        auto l = BindExpr(st, ast.args[0], cols, group_env, windows), r = BindExpr(st, ast.args[1], cols, group_env, windows);
+        const auto is_list = [](const BoundVal& value) { return !value.is_untyped_null && value.type.is_list(); };
+        if (is_list(l) || is_list(r)) {
+          const Position at[] = {ast.args[0].pos, ast.args[1].pos};
+          std::vector<BoundVal> lists;
+          lists.push_back(std::move(l));
+          lists.push_back(std::move(r));
+          return JoinLists(st, std::move(lists), at, op, false);
+        }
+        l = CoerceTo(st, std::move(l), Type::Utf8, ast.pos);
+        r = CoerceTo(st, std::move(r), Type::Utf8, ast.pos);
         return {l.expr.Concat(r.expr), Type::Utf8, false, nullptr};
       }();
       if (op == "~" || op == "!~" || op == "~*" || op == "!~*" ||
@@ -3408,42 +3698,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr res = ticks->In();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
-      NarrowComparisonLiterals(probe, items);
-      const std::optional<Type> unified = UnifyComparisonList(st, probe, items, ast.pos);
-      if (!unified) {
-        std::vector<Expr> exprs;
-        exprs.reserve(items.size());
-        for (auto& it : items) exprs.push_back(std::move(it.expr));
-        Expr res = detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
-        if (ast.flag) res = res.Not();
-        return {std::move(res), Type::Boolean, false, nullptr};
-      }
-      const Type target = *unified;
-
-      if (auto ticks = target.id() == TypeId::Timestamp || target.is_time() ? InTicks(probe.expr, target, items) : std::nullopt)
-        return {ast.flag ? ticks->Not() : std::move(*ticks), Type::Boolean, false, nullptr};
-      // Prefer fast Expr::IsIn when all items are literals of a supported type.
-      bool can_use_isin = IsIsInSupportedType(target);
-      std::vector<InValue> in_vals;
-      if (can_use_isin) {
-        in_vals.reserve(items.size());
-        for (const auto& it : items) {
-          auto iv = TryExprToInValue(it, target);
-          if (!iv) { can_use_isin = false; break; }
-          in_vals.push_back(std::move(*iv));
-        }
-      }
-      Expr res = Lit(false);
-      if (can_use_isin) {
-        res = probe.expr.IsIn(std::move(in_vals));
-      } else {
-        std::vector<Expr> exprs;
-        exprs.reserve(items.size());
-        for (auto& it : items) exprs.push_back(std::move(it.expr));
-        res = detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
-      }
-      if (ast.flag) res = res.Not();
-      return {std::move(res), Type::Boolean, false, nullptr};
+      Expr res = IsOneOf(st, std::move(probe), std::move(items), ast.pos);
+      return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
     }();
 
     case ExprKind::Case: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -3493,7 +3749,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                                    : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
                                               else_val.literal_ast})
                              .expr;
-        return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
+        const auto makes_series = [](const Expr& e) { return detail::MakesSeries(detail::ExprAccess::Get(e)); };
+        if (makes_series(else_expr) || std::ranges::any_of(when_then, makes_series)) {
+          // A CASE of conditions computes the list of a series only for the rows that take it.
+          for (size_t i = when_then.size(); i; i -= 2) else_expr = IfElse(operand.expr.Equal(when_then[i - 2]), when_then[i - 1], std::move(else_expr));
+        } else {
+          else_expr = detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr));
+        }
+        return {std::move(else_expr),
                 target, !has_type, nullptr, std::move(untyped_params), false, std::move(untyped_parts)};
       }
 
@@ -3563,7 +3826,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
         auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        return {FindIn(st, detail::Op::MapGet, container.expr, std::move(key), kt, ast.args[1].pos), container.type.item_field().type, false, nullptr};
+        return MapItem(st, container, std::move(key), ast.args[1].pos);
       }
       if (container.type.id() == TypeId::kStruct) {
         const auto& name = ast.args[1];
@@ -4054,12 +4317,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "concat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         // SQL CONCAT ignores NULL arguments (unlike || which propagates NULL).
         if (ast.args.empty()) return {LitUtf8(""), Type::Utf8, false, nullptr};
-        std::vector<Expr> parts;
-        parts.reserve(ast.args.size());
+        std::vector<BoundVal> values;
+        std::vector<Position> at;
         for (const auto& a : ast.args) {
-          auto v = CoerceTo(st, BindExpr(st, a, cols, group_env, windows, Type::Utf8), Type::Utf8, a.pos);
-          parts.push_back(Coalesce({std::move(v.expr), LitUtf8("")}));
+          values.push_back(BindExpr(st, a, cols, group_env, windows));
+          at.push_back(a.pos);
         }
+        if (std::ranges::any_of(values, [](const BoundVal& value) { return !value.is_untyped_null && value.type.is_list(); }))
+          return JoinLists(st, std::move(values), at, fn, true);
+        std::vector<Expr> parts;
+        for (size_t i = 0; i < values.size(); ++i)
+          parts.push_back(Coalesce({CoerceTo(st, std::move(values[i]), Type::Utf8, at[i]).expr, LitUtf8("")}));
         return {FoldBalanced(std::move(parts), &Expr::Concat), Type::Utf8, false, nullptr};
       }();
       if (fn == "concat_ws") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4241,26 +4509,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       // Nested functions
       if (fn == "__list_literal" || fn == "list_value" || fn == "list_pack") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         std::vector<BoundVal> values;
-        values.reserve(ast.args.size());
-        for (const auto& a : ast.args) values.push_back(BindExpr(st, a, cols, group_env, windows));
-        std::vector<std::pair<const BoundVal*, Position>> refs;
-        for (size_t i = 0; i < values.size(); ++i) refs.emplace_back(&values[i], ast.args[i].pos);
-        std::shared_ptr<const Untyped> item_parts;
-        const auto common = CommonResultType(refs, &item_parts);
-        auto untyped = std::make_shared<Untyped>();
-        if (!common)
-          for (const auto& value : values) CollectUntypedParams(value, untyped->params);
-        const Type item = common.value_or(untyped->params.empty() ? Type::Int32 : PlaceholderType(st));
-        std::vector<Expr> items;
-        bool has_param = false;
-        for (size_t i = 0; i < values.size(); ++i) {
-          has_param |= values[i].has_param;
-          if (!common) RecordParamDefault(st, values[i], Type::Int32);
-          items.push_back(common ? CoerceTo(st, std::move(values[i]), item, ast.args[i].pos).expr
-                                 : RewriteUntypedNullExpr(std::move(values[i].expr), item));
+        std::vector<Position> at;
+        for (const auto& a : ast.args) {
+          values.push_back(BindExpr(st, a, cols, group_env, windows));
+          at.push_back(a.pos);
         }
-        if (!common) item_parts = std::move(untyped);
-        return {ListPack(std::move(items)), Type::List(item), false, nullptr, {}, has_param, UntypedPart("", std::move(item_parts))};
+        return ListOf(st, std::move(values), at);
       }();
       if (fn == "struct_pack") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, "STRUCT_PACK requires at least 1 field");
@@ -4289,12 +4543,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return BindField(std::move(value), RequireConstString(ast.args[1], fn + " field name"), ast.args[1].pos);
       }();
       if (fn == "unnest" || fn == "unlist") return BindUnnestCall(st, ast, cols, group_env, windows);
-      if (fn == "list_length" || fn == "array_length" || fn == "len") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+      if (fn == "list_length" || fn == "array_length" || fn == "len" || fn == "cardinality") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (v.type.is_list()) return {v.expr.ListLength(), Type::Int64, false, nullptr};
-        if (v.type.is_text()) return {v.expr.Length(), Type::Int64, false, nullptr};
-        Fail(ast.pos, fn + " requires a list or string", ErrorCode::Type);
+        // A parameter gets a type that the function takes, so that a NULL can be bound to it.
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), fn == "len" ? Type::Utf8 : Type::List(Type::Int32), ast.args[0].pos);
+        if (v.type.is_list() || (fn == "cardinality" && v.type.id() == TypeId::kMap)) return {v.expr.ListLength(), Type::Int64, false, nullptr};
+        if (v.type.is_text() && fn != "cardinality") return {v.expr.Length(), Type::Int64, false, nullptr};
+        Fail(ast.pos, fn + " requires a list or " + (fn == "cardinality" ? "map" : "string"), ErrorCode::Type);
       }();
       if (fn == "list_element" || fn == "list_extract" || fn == "array_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
@@ -4307,16 +4563,59 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
         return BindListElement(st, l, ast.args[1], cols, group_env, windows);
       }();
-      if (fn == "list_contains" || fn == "array_contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+      const bool in_list = fn == "__in_list", contains = in_list || fn == "list_contains" || fn == "array_contains" || fn == "list_has" || fn == "array_has";
+      if (contains || fn == "list_position" || fn == "list_indexof" || fn == "array_position" || fn == "array_indexof") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
-        // The elements of [] and [NULL] have the type of the value.
-        const bool open = HasNoType(PartOf(l.untyped_parts, ""));
-        auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
-        if (open && !needle.is_untyped_null) l = CoerceTo(st, std::move(l), Type::List(needle.type), ast.args[0].pos);
-        const Type et = l.type.value_field().type;
-        return {FindIn(st, detail::Op::ListContains, l.expr, std::move(needle), et, ast.args[1].pos), Type::Boolean, false, nullptr};
+        if (!l.is_untyped_null && !l.type.is_list())
+          Fail(ast.args[0].pos, in_list ? "IN requires values in parentheses, a subquery or a list, got " + l.type.ToString() : fn + " requires a list", ErrorCode::Type);
+        const bool open = l.is_untyped_null || HasNoType(PartOf(l.untyped_parts, ""));
+        auto value = BindExpr(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
+        const auto pos = ast.args[1].pos;
+        if (contains) return {FindInList(st, std::move(l), std::move(value), pos), Type::Boolean, false, nullptr};
+        const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
+        return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int64, false, nullptr};
+      }();
+      if (auto series = BindSeriesList(st, fn, ast, cols, group_env, windows)) return std::move(*series);
+      if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");
+        std::vector<BoundVal> lists;
+        std::vector<Position> at;
+        for (const auto& a : ast.args) {
+          lists.push_back(BindExpr(st, a, cols, group_env, windows));
+          at.push_back(a.pos);
+        }
+        return JoinLists(st, std::move(lists), at, fn, true);
+      }();
+      const bool prepends = fn == "list_prepend" || fn == "array_prepend" || fn == "array_push_front";
+      if (prepends || fn == "list_append" || fn == "array_append" || fn == "array_push_back") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        const size_t list = fn == "list_prepend" || fn == "array_prepend";  // The value comes first.
+        const Position at[] = {ast.args[0].pos, ast.args[1].pos};
+        std::vector<BoundVal> parts;
+        for (const auto& a : ast.args) parts.push_back(BindExpr(st, a, cols, group_env, windows));
+        std::vector<BoundVal> value;
+        value.push_back(std::move(parts[1 - list]));
+        parts[1 - list] = ListOf(st, std::move(value), {&at[1 - list], 1});
+        if (prepends && !list) std::swap(parts[0], parts[1]);
+        return JoinLists(st, std::move(parts), at, fn, true);
+      }();
+      if ((fn == "__compare_any" || fn == "__compare_all") && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);
+        return {CompareWithElements(st, std::move(value), ast.extra, fn == "__compare_all", std::move(l), ast.args[0].pos), Type::Boolean, false, nullptr};
+      }();
+      if (fn == "map") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (!ast.args.empty() && ast.args.size() != 2) Fail(ast.pos, "MAP requires a list of keys and a list of values");
+        std::vector<BoundVal> lists;
+        for (size_t i = 0; i < 2; ++i) {
+          lists.push_back(ast.args.empty() ? ListOf(st, {}, {}) : BindExpr(st, ast.args[i], cols, group_env, windows));
+          auto& list = lists.back();
+          if (list.is_untyped_null) list = CoerceTo(st, std::move(list), Type::List(Type::Int32), ast.args[i].pos);
+          if (!list.type.is_list()) Fail(ast.args[i].pos, "MAP requires a list of keys and a list of values, got " + list.type.ToString(), ErrorCode::Type);
+        }
+        const auto type = Type::Map(lists[0].type.value_field().type, lists[1].type.value_field().type);
+        return {detail::ExprAccess::MapPack(std::move(lists[0].expr), std::move(lists[1].expr)), type, false, nullptr, {},
+                lists[0].has_param || lists[1].has_param, UntypedMap(PartOf(lists[0].untyped_parts, ""), PartOf(lists[1].untyped_parts, ""))};
       }();
       if (fn == "map_keys") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
@@ -4336,11 +4635,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
         const Type kt = m.type.key_field().type;
         auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        return {FindIn(st, detail::Op::MapGet, m.expr, std::move(k), kt, ast.args[1].pos), m.type.item_field().type, false, nullptr};
+        return MapItem(st, m, std::move(k), ast.args[1].pos);
       }();
 
       if (fn == "grouping") {
-        Fail(ast.pos, "GROUPING() can only be used in SELECT, HAVING, or ORDER BY with a GROUP BY clause");
+        if (!st.outer_scopes.empty()) RefuseOuterAggregate(st, ast, cols);
+        FailGrouping(ast);
       }
 
       // The clauses of a SELECT that is planned on its own never get here with one.
@@ -4551,7 +4851,7 @@ OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std
   };
   if (raw.having) bind_aggregates(bind_aggregates, *raw.having);
   RefuseHiddenAliases(st, raw, own);
-  OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}, own, std::ranges::any_of(raw.windows, is_used)};
+  OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}, own, false, std::ranges::any_of(raw.windows, is_used)};
   std::set<std::string> read;
   auto note = [&](const ExprAst& e) { read.insert(e.physical); };
   for (auto& o : out.order_by) {
@@ -4586,10 +4886,43 @@ OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std
     note_all(w.spec.partition_by);
     for (const auto& o : w.spec.order_by) ForEachColumn(o.expr, note);
   }
+  if (!st.reads.further_in.empty() || !st.reads.aggregates.empty()) {
+    ForEachClause(sel, out.order_by, [&](ExprAst e) {
+      (void)MapColumnsFurtherIn(e, [&](const ExprAst& c) -> std::optional<ExprAst> {
+        if (ScopeHasColumn(outer, c)) {
+          read.insert(c.physical);
+          out.further_in = true;
+        }
+        return std::nullopt;
+      });
+    });
+  }
   for (size_t i = 0; i < outer.size(); ++i) {
     if (read.contains(outer[i].physical)) out.columns.push_back(i);
   }
   return out;
+}
+
+std::shared_ptr<QueryAst> SettleReadsFurtherIn(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer, bool lateral) {
+  if (!st.reads.further_in.contains({sub->pos.line, sub->pos.column})) return sub;
+  std::optional<ExprAst> aggregate;
+  auto settled = ReplaceOuterParts(st, sub, outer, [&](const ExprAst& part, size_t further_in) -> std::optional<ExprAst> {
+    if (!further_in) return std::nullopt;
+    if (!aggregate && IsAggregateCall(part)) aggregate = part;
+    if (part.kind != ExprKind::Column) return std::nullopt;
+    ExprAst column = part;
+    BindOuterRefsToPhysical(column, {}, outer);
+    if (column.kind == ExprKind::Column && column.physical.empty()) return std::nullopt;
+    return column;
+  });
+  if (aggregate) {
+    // The outer query has to compute it. With a physical name for its column it would look like one of the subquery.
+    const OuterScope scope(st, outer, *sub, lateral);
+    const ExprAst* column = nullptr;
+    ForEachColumn(std::as_const(*aggregate), [&](const ExprAst& c) { column = &c; });
+    FailOuterAggregate(st, *aggregate, *column);
+  }
+  return settled ? settled : sub;
 }
 
 namespace {
@@ -4664,17 +4997,18 @@ class OnlyNames {
 class JoinableSubquery {
  public:
   JoinableSubquery(PlannerState& st, Relation& rel, const std::shared_ptr<QueryAst>& subquery, SubqueryUse use)
-      : st_(st), names_(rel, subquery->on_scope.get()), sub_(*subquery), scope_(st, rel.columns, sub_) {
-    auto& facts = st.FactsOf(subquery);
+      : st_(st), names_(rel, subquery->on_scope.get()), settled_(SettleReadsFurtherIn(st, subquery, rel.columns, false)), sub_(*settled_),
+        scope_(st, rel.columns, sub_) {
+    auto& facts = st.FactsOf(settled_);
     auto& from = facts.from;
     const auto find_reads = [&] { return FindOuterReads(st, query(), *from, rel.columns); };
     if (std::holds_alternative<SelectAst>(sub_.body)) {
       if (facts.parts_read_outer != true && from && find_reads().columns.empty()) return;
-    } else if (!PartsReadOuter(st, subquery, rel.columns, false)) {
+    } else if (!PartsReadOuter(st, settled_, rel.columns, false)) {
       return;
     }
     const CteScope ctes = scope_.PlanCtes(sub_);
-    if (!from && facts.parts_read_outer != true) from_ = scope_.PlanFromAlone(subquery);
+    if (!from && facts.parts_read_outer != true) from_ = scope_.PlanFromAlone(settled_);
     if (facts.parts_read_outer == true) {
       with_parts_ = PlanPartsForOuter(st, rel, sub_);
       if (!from) from_ = scope_.PlanFrom(query());
@@ -4682,7 +5016,9 @@ class JoinableSubquery {
     if (!from) from = from_->columns;
     const OuterReads reads = find_reads();
     if (reads.columns.empty()) return;
-    if (JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
+    // Also those that EXISTS does not evaluate: with an aggregate of its own the subquery always has a row.
+    ForEachClause(reads.sel, reads.order_by, [&](const ExprAst& e) { RefuseOuterAggregates(st, e, *from); });
+    if (!reads.further_in && JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
       columns_ = *from;
       return;
     }
@@ -4714,6 +5050,7 @@ class JoinableSubquery {
  private:
   PlannerState& st_;
   OnlyNames names_;
+  const std::shared_ptr<QueryAst> settled_;
   const QueryAst& sub_;
   OuterScope scope_;
   std::optional<QueryAst> with_parts_;  // from PlanPartsForOuter

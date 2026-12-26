@@ -57,6 +57,10 @@ std::span<const Column> Columns(const Batch& batch);
 bool IsForeign(const Batch&, const QueryBudget&);
 // Whether the query that made the batch also made the storage of a column, and did not take it from a table.
 bool HasOwnStorage(const Batch& batch, size_t column);
+// How much memory the query gets back when this batch or column goes. What something else keeps as well, such as the result
+// of a WITH that is read twice, does not count.
+uint64_t OwnedBytes(const Batch&, const QueryBudget&);
+uint64_t OwnedBytes(const Column&, const QueryBudget&);
 // Both return the bytes that the caller holds now and did not before (Buffer::Export).
 uint64_t ExportBatch(const Batch& batch);
 // The first `known` batches have this schema already, as those of another table with it do.
