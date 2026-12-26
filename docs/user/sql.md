@@ -332,6 +332,9 @@ breaks it can return wrong results. Declare a key only when no two rows share
 its values and none of them is null, and not while another thread is writing
 to the same table.
 
+If you write a registered file again, the key stays with the columns that have
+its names, wherever they are in the new file.
+
 The planner uses the key in `GROUP BY`. When the keys of a `GROUP BY` include a
 table's primary key, the other columns of that table cannot split a group, so
 Quixote compares the key alone and keeps one value of each other column per

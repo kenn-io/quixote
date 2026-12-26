@@ -355,6 +355,26 @@ def test_declared_key_lasts_until_the_table_changes(runtime, tmp_path):
             assert group_keys(session.sql(sql.format(name))) == [1]
 
 
+def test_a_key_of_a_file_that_is_written_again(runtime, tmp_path):
+    import pyarrow.parquet as pq
+    path = tmp_path / "customer.parquet"
+    rows = {"id": [1, 2, 3], "city": [10, 10, 20], "since": [5, 5, 6]}
+    with qe.Session(runtime) as session:
+        session.register("orders", pa.table({"customer": [1, 1, 2, 2, 3]}))
+        pq.write_table(pa.table(rows), path)
+        session.register("customer", str(path), primary_key=["id"])
+        sql = "SELECT c.city, c.id, count(*) AS n FROM orders JOIN customer AS c ON orders.customer = c.id GROUP BY c.city, c.id ORDER BY 1, 2"
+        expected = {"city": [10, 10, 20], "id": [1, 2, 3], "n": [2, 2, 1]}
+        # The key goes with the name of its column, wherever the file has it now.
+        for names in (["id", "city", "since"], ["city", "id", "since"], ["since", "city", "id"], ["city", "id"]):
+            pq.write_table(pa.table({name: rows[name] for name in names}), path)
+            assert pa.table(session.sql(sql).collect()).to_pydict() == expected
+        # Without the column there is no key, and the other columns do not determine each other.
+        pq.write_table(pa.table({"city": [10, 10, 20], "item": [1, 2, 3], "since": [5, 5, 6]}), path)
+        got = session.sql("SELECT c.city, c.item, count(*) AS n FROM orders JOIN customer AS c ON orders.customer = c.item GROUP BY c.city, c.item ORDER BY 1, 2")
+        assert pa.table(got.collect()).to_pydict() == {"city": [10, 10, 20], "item": [1, 2, 3], "n": [2, 2, 1]}
+
+
 @pytest.mark.parametrize("key,message", [
     (["missing"], "primary key column not found"), (["id", "ID"], "listed twice"), ([], "at least one column"),
     # Two columns differ only by case, and SQL could not tell which one a query means either.

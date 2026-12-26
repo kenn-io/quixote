@@ -17,6 +17,7 @@
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
+#include "quixote/table_function.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 
@@ -177,6 +178,37 @@ void APathIsTakenAsItIs() {
   const auto output = (files.dir / "missing" / "x.parquet").string();
   CHECK(Fails(ErrorCode::IO, [&] { WriteParquet(session.Sql("SELECT 1 AS a"), output); }).ends_with(": '" + output + "'"));
 }
+// A statement can be planned several times, as an INSERT that has to count the columns of its query first. It looks at the
+// files that a pattern finds only once. swap() changes them in between.
+void AStatementReadsTheSameFiles() {
+  const Files files;
+  const auto file = [&](const char* name) { return (files.dir / name).string(); };
+  const std::string insert = "INSERT INTO t SELECT p.* FROM read_parquet('" + file("new_*.parquet") + "') AS p, swap()";
+  const auto after = [&](const std::string& other, bool rename) {
+    Session session(MakeTestRuntime());
+    EnableParquetSql(session);
+    std::filesystem::remove(file("new_2.parquet"));
+    WriteParquet(session.Sql("SELECT 1 AS a, 2 AS b"), file("new_1.parquet"), {.overwrite = true});
+    session.RegisterTableFunction("swap", {.parameters = {}, .bind = [&](const BindContext& context, const TableFunctionCall&) {
+      WriteParquet(session.Sql(other), file("new_2.parquet"));
+      if (rename) std::filesystem::rename(file("new_1.parquet"), file("old.parquet"));
+      return context.session().Sql("SELECT 0 AS z");
+    }});
+    session.Execute("CREATE TABLE t (a BIGINT, b BIGINT)");
+    try {
+      session.Execute(insert);
+    } catch (const EngineError& error) {
+      CHECK(rename && error.code() == ErrorCode::IO);  // The file is gone.
+    }
+    return Rows(session.Sql("SELECT * FROM t").Collect());
+  };
+  const std::vector<std::string> first{"1|2"};
+  CHECK(after("SELECT 3 AS a, 4 AS b", false) == first);
+  for (const std::string other : {"SELECT 44 AS b, 55 AS a", "SELECT 66 AS c, 55 AS a, 44 AS b"}) {
+    const auto rows = after(other, true);
+    CHECK(rows.empty() || rows == first);
+  }
+}
 }  // namespace
 
 int main() {
@@ -186,6 +218,7 @@ int main() {
       {"lifetime", AQueryKeepsTheBytes},
       {"mistakes", MistakesAreErrors},
       {"literal paths", APathIsTakenAsItIs},
+      {"the same files", AStatementReadsTheSameFiles},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
