@@ -420,6 +420,7 @@ def aggregate(maker, name: str, node: Node, args: list[Expr], options: dict[str,
         return INT, {}, True
     if name in ("sum", "mean", "std", "median"):
         if name == "sum" and args and args[0].type.name == "duration":
+            take(name, node, args, "duration")
             return DURATION, {}, True
         take(name, node, args, "number")
         if name == "sum":

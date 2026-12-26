@@ -676,7 +676,7 @@ def add_floats(values: list[float]) -> float:
         try:
             return math.fsum(values)
         except OverflowError:
-            return math.inf if sum(map(Fraction, values)) > 0 else -math.inf
+            return nearest(sum(map(Fraction, values)))  # What goes beyond all floats on the way can come back.
     return sum(values)
 
 

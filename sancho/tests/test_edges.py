@@ -11,6 +11,8 @@ import quixote as qe
 import sancho
 from sancho import RunError, SanchoError, Unsupported
 
+from .every_function import turned
+
 ONE = "input t\n  key id : int\n"
 SERIES = "input t\n  series sym : text\n  time ts : instant\n  price : float\n  size : int\n"
 UTC = dt.timezone.utc
@@ -75,6 +77,36 @@ def test_a_day_without_a_value_can_lie_outside_of_the_years_of_zones(run):
     program = 'input t\n  time day : date in "UTC"\n  v : int?\n'
     assert run(program + "table a: each row of t\n  x = decayed_mean(history of v, half_life: 24 h)", data) == [None, 1.0, 3.0, 3.0]
     assert run(program + "table a: one group of t\n  x = decayed_mean(v, half_life: 24 h)", data) == [3.0]
+    # The last day of those years ends in the next one here.
+    west = pa.table({"day": pa.array([dt.date(2199, 12, 31), dt.date(2230, 1, 1)], pa.date32()), "v": pa.array([1, None], pa.int64())})
+    assert run(program.replace("UTC", "Etc/GMT+5") + "table a: each row of t\n  x = decayed_mean(history of v, half_life: 24 h)", west) == [1.0, 1.0]
+
+
+def test_a_join_that_moves_rows(monkeypatch):
+    """A join that goes to disk gives its rows in another order. A session with a folder for that can only come from the caller."""
+    monkeypatch.setattr("sancho.compile.join_rows", turned)
+    head = "input t\n  id : int\n  k : int\ninput u\n  key k : int\n  w : int\n"
+    data = {"t": pa.table({"id": ids(4), "k": [2, 1, 2, 3]}), "u": pa.table({"k": [1, 2], "w": [10, 20]})}
+
+    def run(program, column="x"):
+        return sancho.run(head + program, data, session=qe.Session())[column].to_pylist()
+    assert run("table a: each row of t\n  x = id\n  w = u[k].w") == [0, 1, 2, 3]
+    assert run("table a: each row of t where exists(u as o where o.k == k)\n  x = id") == [0, 1, 2]
+    assert run("table m: each row of t where exists(u as o where o.k == k)\n  keep id, k\ntable a: one group of m\n  x = first(id) * 10 + last(id)") == [2]
+    assert run("table m: each row of t\n  series s = 0\n  order o = 0\n  keep k\n  w = u[k].w\nhindsight table a: each row of u\n  let r = m of 0 last 2 rows\n  x = first(r.k) * 10 + last(r.k)") == [23, 23]
+
+
+def test_a_missing_value_behind_a_dictionary(run):
+    """It is in the values that the column points to, and not in the column."""
+    data = pa.table({"id": ids(3), "c": pa.DictionaryArray.from_arrays(pa.array([0, 1, 0]), pa.array(["a", None]))})
+    assert run(ONE + "  c : text?\ntable a: each row of t\n  x = c", data) == ["a", None, "a"]
+    with pytest.raises(RunError, match="t.c has missing values"):
+        run(ONE + "  c : text\ntable a: each row of t\n  x = c", data)
+
+
+def test_a_sum_that_goes_beyond_all_floats_on_the_way():
+    data = {"t": pa.table({"id": ids(3), "f": [1e308, 1e308, -1e308]})}
+    assert sancho.run(ONE + "  f : float\ntable a: one group of t\n  x = sum(f)", data, reference=True)["x"].to_pylist() == [1e308]
 
 
 def test_the_share_of_a_group_in_all_rows(run):

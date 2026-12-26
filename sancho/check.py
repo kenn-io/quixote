@@ -233,7 +233,7 @@ class Checker:
         template = self.templates[node.name]
         parameters = template.table.parameters
         if len(node.arguments) > len(parameters):
-            raise SanchoError(f"{node.name} takes {len(parameters)} arguments, not {len(node.arguments)}", node)
+            raise SanchoError(f"{node.name} takes {len(parameters)} argument{'s' if len(parameters) != 1 else ''}, not {len(node.arguments)}", node)
         given = dict(zip((parameter for parameter, _ in parameters), node.arguments))
         for option, value in node.named.items():
             if option in given or option not in dict(parameters):
@@ -344,7 +344,8 @@ class Checker:
             if part.options or part.window or part.within is not None or part.condition or part.distinct or part.down:
                 raise SanchoError(f"{part.function} is a function of this program and takes only values", part)
             if len(part.arguments) != len(definition.parameters):
-                raise SanchoError(f"{part.function} takes {len(definition.parameters)} values", part)
+                count = len(definition.parameters)
+                raise SanchoError(f"{part.function} takes {count} value{'s' if count != 1 else ''}, not {len(part.arguments)}", part)
             return self.put(definition.body, dict(zip(definition.parameters, node.arguments)))
         if isinstance(part, list):
             return [self.expand(value) for value in part]
@@ -660,6 +661,8 @@ class TableMaker:
             for name in line.left_out:
                 if name not in self.source.columns:
                     self.fail(f"{self.source.name} has no column {name!r}", line)
+                if name in self.inherited():
+                    self.fail(f"{name} is the {self.role_of(name)} of this table and always in it", line, "to leave it out write `keep only` with the other columns, at the end of the table")
             taken = {*self.names, *self.inherited(), *line.left_out}
             names = [name for name in self.source.result if name not in taken]
         for name in names:
@@ -1829,7 +1832,8 @@ class TableMaker:
         if name == "decayed_mean" and options["by_time"]:
             self.by_time.append((node, line))
         if node.distinct and (len(args) != 1 or name in ("rank", "place", "first", "last", "decayed_mean")):
-            self.fail(f"`distinct` does not go with {name}" if len(args) == 1 else "`distinct` is for one argument", node)
+            self.fail(f"`distinct` does not go with {name}" if len(args) == 1 else "`distinct` is for one argument", node,
+                      "it is for results that do not depend on an order, such as count and sum" if len(args) == 1 else None)
         return result
 
     @staticmethod

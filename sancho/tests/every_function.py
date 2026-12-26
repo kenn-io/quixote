@@ -7,16 +7,19 @@ The tests take a sample. This runs all of them, about ten minutes of one CPU, an
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import functools
 import itertools
 import math
 import random
 import re
+import unittest.mock
 from decimal import Decimal
 
 import pyarrow as pa
 
+import quixote as qe
 from sancho import functions
 from sancho.check import check
 from sancho.compile import Compiler, Unsupported
@@ -398,7 +401,7 @@ def windows_differ(text: str, seed: int) -> str | None:
     data = pa.table({"k": pa.array([k for k, _ in rows], pa.int64()), "s": times,
                      "v": pa.array([None if pick.random() < (.95 if sooner else .15) else pick.randrange(-9, 10) for sooner in early], pa.int64())})
     tables = {"e": data, "f": data.set_column(2, "v", pa.array([pick.randrange(-9, 10) for _ in rows], pa.int64()))} if "\ninput f\n" in text else {"e": data}
-    return compared(*dressed(text, tables, seed % 3))
+    return compared(*dressed(text, tables, seed % 4), seed % 4 == 3)
 
 
 # Lookups in another table
@@ -452,7 +455,7 @@ def lookups_differ(text: str, seed: int) -> str | None:
     data = {"e": pa.table({"k": pa.array([pick.randrange(1, 3) for _ in ours], pa.int64()), "ts": pa.array(ours, pa.timestamp("ns", "UTC")), "w": pa.array([pick.randrange(8) for _ in ours], pa.int64())}),
             "u": pa.table({"id": pa.array([1, 2, 4, 5, 7], pa.int64()), "n": pa.array([10, 20, 40, 50, 70], pa.int64())}),
             "q": pa.table({"j": pa.array([pick.randrange(1, 3) for _ in theirs], pa.int64()), "at": pa.array(theirs, kind), "v": pa.array([pick.choice(values) for _ in theirs], pa.int64())})}
-    found = compared(*dressed(text, data, seed % 3))
+    found = compared(*dressed(text, data, seed % 4), seed % 4 == 3)
     return f"{found} for {shown(data['e'])} and {shown(data['q'])}" if found else None
 
 
@@ -518,13 +521,26 @@ def errors_differ(text: str, seed: int) -> str | None:
         "b": pa.array([pick.random() < .6 for _ in rows]), "w": pa.array([pick.choice([True, True, False, None]) for _ in rows], pa.bool_()),
         "day": pa.array([one([dt.date(2026, 1, 31), dt.date(2026, 2, 1)], [dt.date(9999, 12, 5)]) for _ in rows], pa.date32())}),
         "u": pa.table({"id": pa.array([1, 2, 3, 7], pa.int64()), "v": pa.array([10, 20, 30, 70], pa.int64())})}
-    return compared(*dressed(text, data, seed % 3))
+    return compared(*dressed(text, data, seed % 4), seed % 4 == 3)
 
 
-def compared(text: str, data: dict[str, pa.Table]) -> str | None:
+def turned(left: qe.Query, right: qe.Query, left_on: list[str], right_on: list[str], how: str, near: qe.Expr | None) -> qe.Query:
+    """A join that gives its rows in the opposite order, as one that goes to disk may do."""
+    joined = left.join(right, left_on=left_on, right_on=right_on, how=how, filter=near)
+    return joined.window(qe.row_number().alias("turned#")).sort("turned#", descending=True).select(*(f.name for f in joined.schema.fields))
+
+
+def on_a_given_session(checked, data: dict[str, pa.Table]) -> Compiler:
+    return Compiler(checked, data, session=qe.Session())
+
+
+def compared(text: str, data: dict[str, pa.Table], turn: bool = False) -> str | None:
+    """How they differ. With `turn` every join by keys gives its rows in the opposite order."""
     checked = check(text)
     try:
-        want, got = answer(Reference, checked, data), answer(Compiler, checked, data)
+        with unittest.mock.patch("sancho.compile.join_rows", turned) if turn else contextlib.nullcontext():
+            got = answer(on_a_given_session if turn else Compiler, checked, data)
+        want = answer(Reference, checked, data)
     except Unsupported:
         return None
     if isinstance(want, RunError) or isinstance(got, RunError):
@@ -566,9 +582,10 @@ def keys_differ(text: str, seed: int) -> str | None:
     own = list(dict.fromkeys(KEYS[kinds[1]][1]))
     data = {"e": pa.table({"id": ids(6), "x": column(kinds[0], 6)}), "q": pa.table({"id": ids(8), "y": column(kinds[1], 8)}),
             "u": pa.table({"y": pa.array(own, KEYS[kinds[1]][0]), "id2": ids(len(own))}), "p": pa.table({"y": column(kinds[1], 8, True), "id": ids(8)})}
-    text, tables = dressed(text, data, seed % 3)
+    text, tables = dressed(text, data, seed % 4)
     checked = check(text)
-    want, got = (backend(checked, tables).run("a")["r"].to_pylist() for backend in (Reference, Compiler))
+    with unittest.mock.patch("sancho.compile.join_rows", turned) if seed % 4 == 3 else contextlib.nullcontext():
+        want, got = (backend(checked, tables).run("a")["r"].to_pylist() for backend in (Reference, on_a_given_session))
     return None if want == got else f"Quixote gives {got} and the interpreter {want} for {data['e']['x'].to_pylist()} and {data['q']['y'].to_pylist()}"
 
 

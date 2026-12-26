@@ -72,6 +72,7 @@ GUESSES = [
     (ROW + "  x = NOT (size > 1)", "`not`", ROW + "  x = not (size > 1)"),
     (ROW + "  x = depts[id].name == null", "`missing`", ROW + "  x = depts[id].name is missing"),
     (ROW + "  x = depts[id].name is not null", "`x is present`", ROW + "  x = depts[id].name is present"),
+    (ROW + "  x = depts[id].name is not present", "`x is missing`", ROW + "  x = depts[id].name is missing"),
     (ROW + "  x = True", "`true`", ROW + "  x = true"),
     (ROW + "  x = size as float", "`float(x)`", ROW + "  x = float(size)"),
     (ROW + "  x = last(quotes of sym as of ts).bid", "`before ts`", ROW + "  x = last(quotes of sym before ts).bid"),

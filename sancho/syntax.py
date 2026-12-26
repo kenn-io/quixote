@@ -48,7 +48,7 @@ GUESSES = {
     "* *": "a power is `x ^ 2`", "%": "write `mod(a, b)`", "/ /": "write `floor(a / b)`", "( *": "write `count()`", ": :": "a type is a function, as in `float(x)`",
     "'": "a text stands in double quotes", "“": "a text stands in plain double quotes", "`": "names need no quotes",
     ";": "a line ends without a mark", "#": "a comment begins with `--`", "in [": "write `x in (1, 2)`",
-    **dict.fromkeys(("when", "then", "if", "?"), CHOICE), "between": "write `x from 1 through 2`", "is not": "write `x is present`",
+    **dict.fromkeys(("when", "then", "if", "?"), CHOICE), "between": "write `x from 1 through 2`", "not present": "write `x is missing`", "is not": "write `x is present`",
     "as of": "write `through ts`, or `before ts` without that instant", "until": "write `before ts`, or `through ts` with that instant",
     "as": "a name stands first, as in `name = value`, and a type is a function, as in `float(x)`",
     "over": "write `sum(size within sym)`, `sum(history of size)` or `sum(last 20 rows of size)`", "filter": "the condition stands inside: `count(where size > 1)`",
@@ -73,7 +73,7 @@ def guess(found: str, before: str = "", after: str = "", hint: str | None = None
     word = found.lower()
     if found != word and (word in RESERVED or word in LINES):
         return f"write `{word}` in small letters"
-    return GUESSES.get(f"{before} {word}") or GUESSES.get(f"{word} {after}") or hint or GUESSES.get(word) or VALUES.get(word)
+    return GUESSES.get(f"{word} {after}") or GUESSES.get(f"{before} {word}") or hint or GUESSES.get(word) or VALUES.get(word)
 
 
 @dataclass
@@ -555,6 +555,8 @@ class Parser:
         while True:
             if self.token.kind == "name" and self.ahead().text == ":":
                 option = self.name("a parameter")
+                if option in named:
+                    raise SanchoError(f"{option!r} is given twice", name)
                 self.need(":")
                 named[option] = self.expression()
             else:
@@ -775,6 +777,8 @@ def declaration(parser: Parser, program: Program, names: dict[str, int]) -> Inpu
     elif word.text == "function":
         parser.need("(")
         parameters = parser.names("a parameter")
+        if len(set(parameters)) < len(parameters):
+            raise SanchoError("two parameters have the same name", token)
         parser.need(")")
         parser.need("=")
         result = program.functions[name] = Node("function", token, name=name, parameters=parameters, body=parser.expression())

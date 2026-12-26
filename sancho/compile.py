@@ -90,6 +90,10 @@ class Piece:
     finish: Callable[[list[qe.Expr]], qe.Expr]
 
 
+def join_rows(left: qe.Query, right: qe.Query, left_on: list[str], right_on: list[str], how: str, near: qe.Expr | None) -> qe.Query:
+    return left.join(right, left_on=left_on, right_on=right_on, how=how, filter=near)
+
+
 class Compiler:
     def __init__(self, program: Checked, sources: dict[str, object], parameters: dict[str, object] | None = None,
                  session: qe.Session | None = None):
@@ -177,11 +181,10 @@ class Compiler:
         units: dict[str, pa.DataType] = {}
         if isinstance(source, pa.Table):
             check_schema(table, source.schema)
-            for column in table.columns.values():
-                if not column.type.optional and source.column(column.name).null_count:
-                    raise RunError(f"{table.name}.{column.name} has missing values, and its type {column.type} allows none; write `{column.type}?`")
             inside = pa.table({name: to_inside(source.column(name), column.type.base) for name, column in table.columns.items()})
             for column in table.columns.values():
+                if not column.type.optional and inside[column.name].null_count:
+                    raise RunError(f"{table.name}.{column.name} has missing values, and its type {column.type} allows none; write `{column.type}?`")
                 if column.type.name == "date":
                     check_dates(table, column.name, *pc.min_max(inside[column.name].cast(pa.int32())).as_py().values())
             name = new_name(table.name)
@@ -388,11 +391,18 @@ class Frame:
         self.identity: tuple[int, list] | None = None  # The number of an opened table.
         self.untouched: qe.Query | None = None  # The rows of an opened table, before anything is done to them.
         self.moved = False  # Whether the rows can have left the places that they had in the input. Then only a column can tell them.
+        self.joined = False  # Whether a join has moved the rows of an opened table, whose places decided until then.
 
     @property
     def ties(self) -> list[tuple[str, bool]]:
         """What decides between rows that are the same in series and order. Asks for numbered rows if it needs them."""
-        return self._ties if self.further is None else [*self.further, (self.numbered(), False)]
+        if self.further is None and not (self.joined and self.identity is not None):
+            return self._ties
+        return self.numbers_last(self._ties if self.further is None else self.further)
+
+    def numbers_last(self, ties: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+        number = (self.numbered(), False)
+        return ties if number in ties else [*ties, number]
 
     @ties.setter
     def ties(self, ties: list[tuple[str, bool]]) -> None:
@@ -796,7 +806,8 @@ class Frame:
         One outside of the years of its zone is an error if its row takes part. Any other row only needs a place on the right side of them."""
         time = qe.col(column)
         if self.clock is not None and self.clock.name == "date":
-            sides = qe.if_else(time < date_of(FIRST // 86_400), FIRST * SECOND, LAST * SECOND)
+            # No day ends as late as two days after the last one begins in UTC, or as early as two before the first.
+            sides = qe.if_else(time < date_of(FIRST // 86_400), (FIRST - 2 * 86_400) * SECOND, (LAST + 2 * 86_400) * SECOND)
             time = qe.coalesce(end_of_day(time, self.clock, self.span()), sides)
         return self.add(time.cast(qe.Type.timestamp("ns")))
 
@@ -963,7 +974,7 @@ class Frame:
 
     def join(self, query: qe.Query, left_on: list[str], right_on: list[str], near: qe.Expr | None, columns: list[str], how: str = "inner"):
         if left_on:
-            joined = self.query.join(query, left_on=left_on, right_on=right_on, how=how, filter=near)
+            joined = self.matched(query, left_on, right_on, how, near)
         elif near is not None:
             joined = self.query.join(query, how=how, filter=near)
         elif how == "inner":
@@ -971,10 +982,17 @@ class Frame:
         else:
             one = new_name("one")
             other = new_name("one")
-            left = self.query.select(*self.columns, qe.lit(1).alias(one))
-            joined = left.join(query.select(*(f.name for f in query.schema.fields), qe.lit(1).alias(other)), left_on=one, right_on=other, how=how)
+            self.query = self.query.select(*self.columns, qe.lit(1).alias(one))
+            joined = self.matched(query.select(*(f.name for f in query.schema.fields), qe.lit(1).alias(other)), [one], [other], how)
         names = [f.name for f in joined.schema.fields if f.name in set(columns)]
         return joined.select(*names), names
+
+    def matched(self, query: qe.Query, left_on: list[str], right_on: list[str], how: str, near: qe.Expr | None = None) -> qe.Query:
+        """A join by keys. One that needs more memory than there is goes to disk, and then the rows leave their places. Only a session
+        that the caller gives can do that, as others have no folder for it."""
+        if self.compiler.shared:
+            self.moved = self.joined = True
+        return join_rows(self.query, query, left_on, right_on, how, near)
 
     def attach(self, pairs: Frame, nodes: list[tuple[Aggregate, Aggregate]], me: str, full: int | None) -> None:
         """Groups pairs of a row and the rows that it looks at, and gives each row its results."""
@@ -996,7 +1014,7 @@ class Frame:
             *(part.alias(name) for piece, mine in zip(exprs, names) for part, name in zip(piece.parts, mine)),
             *(count.alias(name) for count, name in zip(counts, count_names) if count is not None)])
         added = [name for mine in names for name in mine] + [name for name in count_names if name]
-        joined = self.query.join(grouped, left_on=me, right_on=key, how="left").select(*self.columns, *added)
+        joined = self.matched(grouped, [me], [key], "left").select(*self.columns, *added)
         self.replace(joined, added)
         items = []
         for i, (e, piece) in enumerate(zip(made, exprs)):
@@ -1077,7 +1095,7 @@ class Frame:
         frame = Frame(self.compiler, self.query, self.columns)
         frame.inherit(self)
         frame.order, frame.group, frame.apart, frame.moved, frame.identity = self.order, self.group, self.apart, self.moved, self.identity
-        frame._ties, frame.further = self._ties, self.further
+        frame._ties, frame.further, frame.joined = self._ties, self.further, self.joined
         return frame
 
     # Rows of other tables
@@ -1304,13 +1322,13 @@ class Frame:
         key, mark = new_name("key"), new_name("there")
         chosen = pairs.query.filter(qe.col(number) == 1).select(qe.col(me).alias(key), *names.values(), qe.lit(True).alias(mark))
         columns = [*self.columns, *names.values(), mark]
-        self.query = self.query.join(chosen, left_on=me, right_on=key, how="left").select(*columns)
+        self.query = self.matched(chosen, [me], [key], "left").select(*columns)
         self.columns = columns
         return names, self.add(qe.col(mark).is_not_null(), "there")
 
     def whole_order(self) -> list[tuple[str, bool]]:
         """The order of the rows, with every tie decided by a column."""
-        return [*self.order, *self.ties, (self.numbered(), False)]
+        return [*self.order, *self.numbers_last(self.ties)]
 
     @staticmethod
     def keep_last(pairs: Frame, me: str, order: list[tuple[str, bool]], count: int) -> None:
@@ -1402,7 +1420,7 @@ class Frame:
         other = found.other
         other.group = [b for _, b, _ in found.equal]
         if any(e.function in IN_ORDER or e.distinct for e in nodes):
-            other.ties = [*other.ties, (other.numbered(), False)]
+            other.ties = other.numbers_last(other.ties)
         pieces = [other.group_piece(e) for e in nodes]
         names = [[new_name("g") for _ in piece.parts] for piece in pieces]
         parts = [part.alias(name) for piece, mine in zip(pieces, names) for part, name in zip(piece.parts, mine)]
@@ -1784,10 +1802,8 @@ class Maker:
         frame.bound[line.row.number] = lookup.other.bound[line.row.number]
         near = all_of(*(frame.get(rest) for rest in lookup.rest)) if lookup.rest else None
         left_on, right_on, query = frame.key_columns(lookup)
-        if not left_on and near is None:
-            near = qe.lit(True)
-        frame.query = frame.query.join(query, left_on=left_on or None, right_on=right_on or None, how="semi" if found is part else "anti",
-                                       filter=near)
+        how = "semi" if found is part else "anti"
+        frame.query = frame.matched(query, left_on, right_on, how, near) if left_on else frame.query.join(query, how=how, filter=qe.lit(True) if near is None else near)
         return True
 
     def pair(self) -> Frame:

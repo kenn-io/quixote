@@ -58,6 +58,11 @@ ACCEPTED = {
     "a value that was asked for": "table a: each row of E where y is present\n  z = prior(y) otherwise y\n  w : int = y",
 }
 REFUSED = {
+    "an argument of a table that is given twice": ("table f(T, n): each row of T\n  x = v * n\ntable a = f(customer, n: 1, n: 5)", "'n' is given twice"),
+    "two parameters of a function with one name": ("function f(x, x) = x + x\ntable a: each row of customer\n  y = f(v, 1)", "two parameters have the same name"),
+    "a sum of two durations": ("table a: one group of E\n  z = sum(t - t, t - t)", "sum takes 1 value, not 2"),
+    "the key among the columns that are left out": ("table a: each row of customer\n  keep all except id", "always in it"),
+    "the last of distinct values": ("table a: one group of E\n  z = last(distinct x)", "does not go with last"),
     "a period where a value stands": ("table a: each row of customer\n  x = 1 day is present", "a period is no value"),
     "a period behind a condition": ("table a: each row of customer\n  x = 2026-01-31 + (1 day if v > 0 else 2 days)", "a period is no value"),
     "a sort by a period": ("table a: each row of customer\n  sort by 1 day", "a period is no value"),
