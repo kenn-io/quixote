@@ -27,6 +27,7 @@
 #include "runtime.h"
 #include "kernels.h"
 #include "kernels_visit.h"
+#include "nested.h"
 #include "pipeline.h"
 #include "range_selection.h"
 #include "set_ops.h"
@@ -624,6 +625,13 @@ void ListsOfValues() {
   const auto ends = query.Select({pair.Min().Alias("a"), pair.Max().Alias("b")})
                         .Select({Col("a").ListElement(1), Col("b").ListElement(0)}).Collect();
   CHECK(Values(ends, 0) == std::vector<Cell>{10} && Values(ends, 1) == std::vector<Cell>{3});
+  // The parts of a string, from a computed one as well.
+  using detail::ExprAccess;
+  const auto text = ExprAccess::Split(Col("x").Cast(Type::Utf8).Concat(LitUtf8(",b,,")), LitUtf8(","));
+  const auto parts = query.Select({text.ListLength(), text.ListElement(0).Cast(Type::Int64), text.ListElement(-1).ByteLength(),
+                                   ExprAccess::Split(LitUtf8("abc"), LitUtf8("")).ListLength()}).Collect();
+  CHECK(Values(parts, 0) == (std::vector<Cell>{4, 4, 4}) && Values(parts, 1) == (std::vector<Cell>{1, 2, 3}));
+  CHECK(Values(parts, 2) == (std::vector<Cell>{0, 0, 0}) && Values(parts, 3) == (std::vector<Cell>{3, 3, 3}));
   // An error of an element counts only in a row that is read.
   const auto quotient = ListPack({Lit(int64_t{10}).IntDivide(Col("x").Subtract(Lit(int64_t{1})))}).ListElement(0);
   CHECK(Values(query.Filter(Lit(int64_t{1}).Less(Col("x"))).Select({quotient}).Collect()) == (std::vector<Cell>{10, 5}));
@@ -2808,6 +2816,32 @@ void CancelEndsALongExpression() {
   CHECK(cancelled);
 }
 
+// A single text can have very many parts.
+void CancelEndsTheSplitOfAText() {
+  using namespace quixote::detail;
+  Session session(Runtime::Make({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 20}), 1 << 20);
+  for (const char* separator : {"", ","}) {
+    const auto plan = BindSelect(BindInput(Schema{{{"s", Type::Utf8}}}), {ExprAccess::Split(Col("s"), LitUtf8(separator)).Alias("p")});
+    uint64_t parts = 0;
+    bool cancelled = false;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+      BudgetResource resource(state.budget());
+      KernelScratch scratch(&resource);
+      scratch.query = &state;
+      const auto text = MakeStrings(state.budget(), 1, 4, [&](size_t) { return StringValue("a,b,c"); });
+      const auto evaluate = [&] { return ListSize(CellAt(plan.values.front()->type, Evaluate(scratch, *plan.values.front(), {&text, 1}, 0, 1, {}), 0).nested); };
+      parts = evaluate();
+      state.Cancel();
+      try { evaluate(); }
+      catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+      return InvokeResult::Finished;
+    });
+    try { query->Wait(); }
+    catch (const EngineError& e) { if (e.code() != ErrorCode::Cancelled) throw; }
+    CHECK(parts == (*separator ? 3 : 5) && cancelled);
+  }
+}
+
 void ConditionalStringScratchAcrossBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
@@ -3711,6 +3745,7 @@ int main() {
     NonfiniteStatisticalPartials();
     RemappedColumnsKeepSharedParts();
     CancelEndsALongExpression();
+  CancelEndsTheSplitOfAText();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();

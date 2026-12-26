@@ -159,11 +159,12 @@ void OthersTakeTheRestOfABatch() {
 }  // namespace
 
 int main() {
-  const std::pair<const char*, void (*)()> tests[]{{"NothingStandsStill", [] {
-        for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
-      }},
+  const std::pair<const char*, void (*)()> tests[]{
       {"SharedRowsAreTaken", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) SharedRowsAreTaken(contexts);
+      }},
+      {"NothingStandsStill", [] {
+        for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
       {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}};
   int failed = 0;
