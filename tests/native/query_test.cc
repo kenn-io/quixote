@@ -1594,8 +1594,8 @@ void ColumnsThatAreHandedOnTakeOneThread() {
   };
   const auto [loose, loose_pairs] = pair(true);
   const auto [strict, strict_pairs] = pair(false);
-  const Schema schema{{{"n", Type::Int64, false, {}}, {"t", Type::Utf8, true, {}}, {"p", loose, true, {}}, {"q", strict, true, {}}}, {}};
-  const auto batch = MakeUncheckedBatch(budget, schema, rows, std::vector{numbers, texts, loose_pairs, strict_pairs});
+  const Schema schema{{{"n", Type::Int64, false, {}}, {"t", Type::Utf8, true, {}}, {"p", loose, true, {}}, {"q", strict, true, {}}, {"r", loose, false, {}}}, {}};
+  const auto batch = MakeUncheckedBatch(budget, schema, rows, std::vector{numbers, texts, loose_pairs, strict_pairs, loose_pairs});
   const auto table = Table::FromBatches(schema, {batch});
   const auto threads = [&](const Query& query, bool collect = true) {
     return detail::InputContexts(detail::QueryAccess::Data(query), {}, collect);
@@ -1605,9 +1605,9 @@ void ColumnsThatAreHandedOnTakeOneThread() {
     CHECK(threads(query) == 1 && threads(query, false) == 2);
     CHECK(detail::InputContexts(detail::QueryAccess::Data(query), {.max_contexts = 1}, false) == 1);
   }
-  // Each of these looks at the rows. The nulls of a required column inside a struct are looked for row by row.
+  // Each of these looks at the rows. The nulls of a required struct, or in one, are looked for row by row.
   const auto some = Col("n").Less(Lit(int64_t{5}));
-  for (const auto& query : {all, all.Select({Col("q")}), all.Filter(some), all.Select({Col("t"), Col("n").Add(Col("n")).Alias("m")}),
+  for (const auto& query : {all, all.Select({Col("q")}), all.Select({Col("r")}), all.Filter(some), all.Select({Col("t"), Col("n").Add(Col("n")).Alias("m")}),
                             all.Select({Col("n").Sum().Alias("s")}), all.Sort({{"n"}}), all.Select({Col("n")}).Distinct(),
                             all.Filter(some).Select({Col("t")}).Limit(rows)})
     CHECK(threads(query) == 8 && threads(query, false) == 8);

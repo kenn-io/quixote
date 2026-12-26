@@ -317,10 +317,10 @@ class UnionThreads {
 // Whether nobody has to look at the rows of a column to hand it on. The offsets in a table were checked when it was made.
 bool IsReady(const Field& field, bool in_table) {
   if (!in_table && (field.type.has_byte_offsets() || field.type.is_nested())) return false;
-  // A required column inside a nested one is tested row by row for the nulls that the outer one allows.
-  return !field.type.is_nested() || std::ranges::all_of(field.type.fields(), [&](const Field& inner) {
+  // Around and inside of nested columns, nulls that must not be there are looked for row by row.
+  return !field.type.is_nested() || (field.nullable && std::ranges::all_of(field.type.fields(), [&](const Field& inner) {
     return inner.nullable && IsReady(inner, in_table);
-  });
+  }));
 }
 
 // Whether a query only hands on columns of a table or a stream, without a look at any row. Then a step takes a few
