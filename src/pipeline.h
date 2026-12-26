@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -116,6 +117,32 @@ struct OutputState {
     if (wake_producer && first) *wake_producer |= std::exchange(producer_blocked, false);
     return first;
   }
+  // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the
+  // next stage takes rows. The stage before this one calls Hold() once it has got that far. `batches` is what it holds
+  // beside its resource, until it calls ReleaseBatches(). What it allocates later does not count.
+  void Hold(std::shared_ptr<const BudgetResource> resource, uint64_t batches = 0) {
+    held_state = std::move(resource);
+    held_at_most = held_state->live();
+    held_batches.store(batches, std::memory_order_relaxed);
+    holds.store(true, std::memory_order_release);
+  }
+  void ReleaseBatches() noexcept { held_batches.store(0, std::memory_order_relaxed); }
+  // What that stage and those before it hold in this way right now. A plan can have any depth, so this looks at the
+  // nearest 64 stages, and what is further down counts as if it were not held.
+  uint64_t Held() const noexcept {
+    std::array<std::shared_ptr<const OutputState>, 64> stages;
+    size_t found = 0;
+    uint64_t bytes = 0;
+    const auto add = [&](const OutputState& stage) {
+      if (stage.holds.load(std::memory_order_acquire))
+        bytes += std::min(stage.held_state->live(), stage.held_at_most) + stage.held_batches.load(std::memory_order_relaxed);
+      for (const auto& channel : stage.below)
+        if (found < stages.size()) if (auto input = channel.lock()) stages[found++] = std::move(input);
+    };
+    add(*this);
+    for (size_t i = 0; i < found; ++i) add(*stages[i]);
+    return bytes;
+  }
   std::mutex mutex;
   std::condition_variable changed;
   std::optional<Batch> batch;
@@ -160,6 +187,12 @@ struct OutputState {
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
+  // The channels that the stage before this one reads. Set during planning. This one can live longer than the query.
+  std::array<std::weak_ptr<const OutputState>, 2> below;
+  std::shared_ptr<const BudgetResource> held_state;
+  uint64_t held_at_most = 0;
+  std::atomic<uint64_t> held_batches{0};
+  std::atomic<bool> holds{false};
 };
 
 // When and how far an ordered scan reads ahead, and a source of the application. A test can change the numbers.

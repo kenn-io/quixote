@@ -3431,8 +3431,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Claim disjoint ranges of the finalized groups. OrderedBatches bounds
   // speculative output to one batch per context and retains slice order.
+  // Called with mutex_ held when all groups are there and the first ones go out. Groups on disk come back one part after
+  // the other, so they do not stay.
+  void HoldGroups() {
+    if (!output_->holds.load(std::memory_order_relaxed) && !(spill_ && spill_->spilled)) output_->Hold(resource_);
+  }
+
   InvokeResult PublishGroupSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     ProfileScope phase(output_->op);
+    HoldGroups();
     if (group_slices_.empty() || !ordered_.available(index)) {
       {
         std::lock_guard output_lock(output_->mutex);
@@ -4621,6 +4628,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       merged_ = true;
       return InvokeResult::Ready;
     }
+    HoldGroups();
     if (!group_output_ && GroupLimit() && target.size() > GroupState::small_groups) {
       // Only context zero owns this final table.
       lock.unlock();
@@ -5125,6 +5133,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     input->scan->DropSettled(rest->predicates);
     if (rest->predicates.size() < count) plan = std::move(rest);
   }
+  if (input->channel) output->below[0] = input->channel;
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
@@ -6308,6 +6317,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       Connect(right->op, joined->op);
     }
     left->consumer = right->consumer = stages.size();
+    joined->below = {left, right};
     stages.push_back({join->asof && join->asof->aggregates ? MakeWindowJoinPipeline(join, left, right, joined, built, contexts)
                       : join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts)
                                    : MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters),

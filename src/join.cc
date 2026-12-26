@@ -1767,6 +1767,14 @@ class BuildStore {
 
   size_t row_count() const { return rows_.size(); }
 
+  // How much memory the query gets back with the build rows, without what is in the resource of the join.
+  uint64_t OwnedBytes(const QueryBudget& budget) const {
+    uint64_t bytes = 0;
+    for (const auto& batch : batches_) bytes += detail::OwnedBytes(batch, budget);
+    for (const auto& column : key_columns_) bytes += detail::OwnedBytes(column, budget);
+    return bytes;
+  }
+
   // The bytes of these columns in all build rows.
   uint64_t AllBytes(std::span<const uint32_t> columns) const {
     uint64_t bytes = 0;
@@ -3425,6 +3433,7 @@ class JoinState {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
           store_->FinishBuild();
+          output.Hold(resource_, store_->OwnedBytes(*budget_));
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
         }
@@ -3950,6 +3959,7 @@ class JoinState {
       announce();
       query.Wake();
     }
+    output.ReleaseBatches();
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
