@@ -84,6 +84,7 @@ void NothingStandsStill(size_t contexts) {
   }
 }
 
+<<<<<<< HEAD
 // If only one certain context could do a step, all others would wait until its thread has got up, in every small join and
 // grouping. So these end without any work of the first context.
 void TheOthersDoNotWaitForTheFirst() {
@@ -112,6 +113,83 @@ void TheOthersDoNotWaitForTheFirst() {
   }
 }
 
+||||||| 314bb869c
+=======
+Table Counts(const std::vector<Cells>& counts) {
+  const Schema schema{{{"c", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  for (const auto& batch : counts) batches.push_back(FixtureBatch(schema, {batch}));
+  return Table::FromBatches(schema, std::move(batches));
+}
+
+// Between its steps a thread keeps the memory that it works with. A long text of another one may need that, although the
+// stage thought that the text is short. The thread with the text waits, and only the engine wakes it.
+void ALongTextWaitsForMemory() {
+  constexpr uint64_t kLimit = 8 << 20;
+  constexpr int64_t kLong = 7'750'000;
+  // After the batches without texts, the stage takes whole ones. The next one leaves a block of 512 KiB behind.
+  std::vector<Cells> counts(8, Cells(4096, Cell(int64_t{0})));
+  counts.insert(counts.end(), {Cells(4096, Cell(int64_t{200})), {kLong, int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}}, Cells(10, Cell(int64_t{5}))});
+  Fixture f(2);
+  f.session.RegisterTable("t", Counts(counts));
+  const auto sql = f.session.Sql("SELECT length(repeat('x', c)) AS x FROM t");
+  const auto& data = QueryAccess::Data(sql);
+  const auto output = std::make_shared<OutputState>();
+  auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit).invoke;
+  const auto ended = [&] {
+    std::lock_guard lock(output->mutex);
+    return output->table.has_value();
+  };
+  // The first context goes on until it keeps that. Then it sleeps, and again after the news of its own step. From there on
+  // the second one goes on, and only the engine wakes anybody.
+  int asleep = 0;
+  bool waited = false;
+  const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+    if (ended()) return InvokeResult::Finished;
+    if (asleep < 2 && index == 1) return InvokeResult::Ready;
+    if (asleep == 1) {
+      ++asleep;
+      return InvokeResult::Waiting;
+    }
+    const auto result = invoke(state, index);
+    if (!asleep) {
+      if (state.budget()->state()->used < 700 << 10) return result;
+      ++asleep;
+      return InvokeResult::Waiting;
+    }
+    waited |= index == 1 && result == InvokeResult::Waiting && !ended();
+    if (!ended()) return result;
+    state.Wake();  // All rows are done. Usually whoever takes the result ends the query.
+    return InvokeResult::Finished;
+  }, kLimit, [output] { output->Fail(); }, 2);
+  f.order->RunToEnd(*query);
+  CHECK(waited);
+  Cells all;
+  for (const auto& batch : counts) all.insert(all.end(), batch.begin(), batch.end());
+  CHECK(output->table && Values(*output->table) == all);
+}
+
+// The first batches make no long texts, so all contexts take whole batches of those that do. Not all of them fit at the same
+// time. Some contexts take their rows again, while others wait for the turn of these rows or for the end.
+void LongTextsAfterAQuietStretch() {
+  Fixture f(3, {}, 8 << 20);
+  std::vector<Cells> counts(14, Cells(20, Cell(int64_t{100'000})));
+  std::fill_n(counts.begin(), 8, Cells(20, Cell(int64_t{1})));
+  f.session.RegisterTable("t", Counts(counts));
+  const std::pair<const char*, uint64_t> queries[]{{"SELECT repeat('x', c) AS x FROM t", 280},
+                                                   {"SELECT repeat('x', c) AS x FROM t WHERE c > 1", 120},
+                                                   // The limit ends a stage that still keeps rows.
+                                                   {"SELECT c FROM t WHERE length(repeat('x', c)) + length(repeat('y', c)) > 2 LIMIT 47", 47}};
+  for (const auto& [sql, expected] : queries)
+    for (const auto threads : {size_t{1}, size_t{3}})
+      for (uint64_t seed = 0; seed < 25; ++seed) {
+        f.order->Seed(seed);
+        auto stream = f.session.Sql(sql).Stream();
+        CHECK(f.order->TakeAll(stream, threads) == expected);
+      }
+}
+
+>>>>>>> origin/main
 // A thread can take a batch that nobody else has heard of, since it has made it itself. If the batch is too large for one
 // step, the others get a part. With little memory and a place to spill, a step takes less than 100 rows.
 void OthersTakeTheRestOfABatch() {
@@ -156,13 +234,108 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
 }
+// Between its steps a thread keeps the memory that it works with. A long text of another one may need that. The query must
+// not fail because the steps come in an unlucky order: whoever has too little waits until the others give theirs back.
+// Only that wakes it here. The test wakes nobody while a context waits, so the query stands still if the engine does not.
+void LongTextsWaitForRoom() {
+  constexpr int64_t kStep = 32768, kEach = 2 * kStep + 1;  // Three steps for each of two contexts.
+  constexpr uint64_t kLimit = 3 << 20;
+  const Schema schema{{{"c", Type::Int64, false, {}}}, {}};
+  const auto run = [&](Fixture& f, const Cells& counts, size_t threads, const auto& in_order) {
+    const auto values = std::make_shared<std::vector<int64_t>>();
+    for (const auto& count : counts) values->push_back(*count);
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    const Column column(Buffer::Import(budget->state()->ledger, values, std::as_bytes(std::span(*values))));
+    f.session.RegisterTable("t", Table::FromBatches(schema, {MakeBatch(budget, schema, values->size(), std::span(&column, 1))}));
+    const auto sql = f.session.Sql("SELECT length(repeat('x', c)) AS x FROM t WHERE c > 0");
+    const auto& data = QueryAccess::Data(sql);
+    const auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit, {}, true).invoke;
+    const auto ended = [&] {
+      std::lock_guard lock(output->mutex);
+      return output->table.has_value();
+    };
+    const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+      if (ended()) return InvokeResult::Finished;
+      const auto result = in_order(state, index, [&] { return invoke(state, index); });
+      if (!ended()) return result;
+      state.Wake();  // All rows are done. Usually whoever takes the result ends the query.
+      return InvokeResult::Finished;
+    }, kLimit, [output] { output->Fail(); }, 2);
+    f.order->RunToEnd(*query, threads);
+    CHECK(output->table && Values(*output->table) == counts);
+  };
+
+  // A text of 2 million letters fits beside the results. It does not fit beside the memory for a step with short texts.
+  constexpr int64_t kLong = 2'000'000;
+  Cells counts(2 * kEach, Cell(1));
+  counts[kEach] = kLong;
+  {
+    Fixture f(2);
+    // Whose turn it is. The first context makes a step and keeps its memory. The second one goes on until it has to wait.
+    // Then one more step of the first one, and the second one can go on before the first one has finished.
+    const size_t turns[]{0, 1, 0, 1};
+    size_t turn = 0;
+    run(f, counts, 1, [&](QueryState& state, size_t index, const auto& step) {
+      // Until the second one waits, the other one is asked again and again. From then on it sleeps between its turns.
+      if (turn < std::size(turns) && index != turns[turn]) return turn < 2 ? InvokeResult::Ready : InvokeResult::Waiting;
+      const auto result = step();
+      if (turn == std::size(turns) || (turn == 1 && result == InvokeResult::Ready)) return result;
+      CHECK(result == (turn == 1 ? InvokeResult::Waiting : InvokeResult::Ready));
+      if (++turn == std::size(turns)) state.Wake();  // The first one. The second one has its memory.
+      return turn == 3 ? InvokeResult::Waiting : result;
+    });
+    CHECK(turn == std::size(turns));
+  }
+  // The query is cancelled, or the first context fails, while the second one waits for memory. Then it ends.
+  for (const auto code : {ErrorCode::Cancelled, ErrorCode::Type}) {
+    Fixture f(2);
+    size_t turn = 0;
+    try {
+      run(f, counts, 1, [&](QueryState& state, size_t index, const auto& step) {
+        if (index != turn % 2) return InvokeResult::Ready;
+        if (turn == 2) {  // The second context sleeps.
+          if (code == ErrorCode::Type) throw EngineError(code, "another step failed");
+          state.Cancel();
+          return InvokeResult::Waiting;
+        }
+        const auto result = step();
+        if (turn == 1 && result == InvokeResult::Ready) return result;
+        CHECK(result == (turn ? InvokeResult::Waiting : InvokeResult::Ready));
+        ++turn;
+        return result;
+      });
+      CHECK(!"an error is missing");
+    } catch (const EngineError& error) {
+      CHECK(turn == 2 && error.code() == code);
+    }
+  }
+  // In any order, also if both have a long text, for which there is never room at the same time.
+  for (const bool both : {false, true}) {
+    if (both) counts[0] = kLong;
+    for (uint64_t seed = 0; seed < 6; ++seed) {
+      Fixture f(2);
+      f.order->Seed(seed);
+      run(f, counts, 1 + seed % 2, [](QueryState&, size_t, const auto& step) { return step(); });
+    }
+  }
+}
 }  // namespace
 
 int main() {
-  const std::pair<const char*, void (*)()> tests[]{{"NothingStandsStill", [] {
+  const std::pair<const char*, void (*)()> tests[]{
+      {"ALongTextWaitsForMemory", ALongTextWaitsForMemory}, {"LongTextsAfterAQuietStretch", LongTextsAfterAQuietStretch},
+      {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
+<<<<<<< HEAD
       {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}};
+||||||| 314bb869c
+      {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}};
+=======
+      {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
+      {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
+>>>>>>> origin/main
   int failed = 0;
   for (const auto& [name, test] : tests) {
     try { test(); }

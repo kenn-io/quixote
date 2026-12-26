@@ -200,6 +200,61 @@ def test_dropped_rows_are_not_taken_one_by_one(threads, value, condition, long, 
     assert batches < 200 + 40 * threads
 
 
+def quiet_first(quiet, loud, rows=1024):
+    """Batches that make no long text, and then some that do. `k` tells them apart, and `n` is how long a text can get."""
+    parts = [(0, quiet), (1, loud)]
+    n = rows * (quiet + loud)
+    data = pa.table({"i": pa.array(range(n), pa.int64()), "k": pa.array([k for k, many in parts for _ in range(rows * many)], pa.int64()),
+                     "n": pa.array([k * 2 * LETTERS for k, many in parts for _ in range(rows * many)], pa.int64()), "s": [text(i) for i in range(n)]})
+    return pa.Table.from_batches(data.to_batches(max_chunksize=rows))
+
+
+@pytest.mark.parametrize("threads", [1, 3, 16])
+@pytest.mark.parametrize("value,condition,expected", [
+    ("concat(s, s)", "WHERE k = 1", lambda i: text(i) * 2),
+    ("length(concat(s, s, s, s))", "WHERE k = 1", lambda i: 4 * LETTERS),
+    ("length(CASE WHEN k = 1 THEN concat(s, s, s, s) ELSE '' END)", "", lambda i: 4 * LETTERS * (i >= 4096)),
+    ("repeat('a', n)", "", lambda i: "a" * (2 * LETTERS * (i >= 4096))),
+], ids=["behind a filter", "a number behind a filter", "in a branch", "length from a column"])
+def test_long_texts_after_a_quiet_stretch(threads, value, condition, expected):
+    """The batches before say that the next one makes little. Taken whole, it makes 16 MiB and needs more than the limit."""
+    data = quiet_first(4, 3)
+    with make_runtime(cpu_threads=threads, io_threads=1) as rt:
+        got = run(rt, f"SELECT i, {value} AS x FROM t {condition}", "14 MiB", t=data)
+    first = 4096 if condition else 0
+    assert rows(got) == [(i, expected(i)) for i in range(first, data.num_rows)]
+
+
+@pytest.mark.parametrize("threads", [1, 16])
+@pytest.mark.parametrize("limit,offset", [(1, 0), (700, 0), (1500, 1100), (0, 0)])
+def test_a_limit_ends_within_rows_that_are_taken_again(threads, limit, offset):
+    """The stage below the limit ends while its threads keep rows that they have not computed yet. The long texts are in the
+    filter, because the values of a query are only computed behind its limit."""
+    query = f"SELECT i, s FROM t WHERE k = 1 AND length(concat(s, s, s, s)) > 5 LIMIT {limit} OFFSET {offset}"
+    with make_runtime(cpu_threads=threads, io_threads=1) as rt:
+        got = run(rt, query, "14 MiB", t=quiet_first(4, 3))
+    assert rows(got) == [(i, text(i)) for i in range(4096 + offset, 4096 + offset + limit)]
+
+
+@pytest.mark.parametrize("threads", [1, 16])
+def test_the_profile_counts_rows_once(threads):
+    """Also those that the filter saw again after there was not enough memory for their texts."""
+    data = quiet_first(4, 3)
+    with make_runtime(cpu_threads=threads, io_threads=1) as rt, qe.Session(rt) as session:
+        query = session.sql("SELECT i FROM t WHERE k = 1 AND i % 2 = 0 AND length(concat(s, s, s, s, s, s, s, s)) > 5 LIMIT 10000", tables={"t": data})
+        result = query.collect(memory_limit="14 MiB", profile=True)
+    assert result.to_arrow().column("i").to_pylist() == list(range(4096, data.num_rows, 2))
+    (op,) = [op for op in result.profile.to_dict()["operators"] if op["name"] == "Filter"]
+    assert (op["rows_in"], op["rows_out"]) == (data.num_rows, 1536)
+
+
+def test_a_row_that_is_too_large_for_the_query(runtime):
+    """It is an error, whatever else the threads do, and not a query that waits forever."""
+    data = pa.Table.from_batches(pa.table({"n": pa.array([1] * 3000 + [20 << 20] + [1] * 3000, pa.int64())}).to_batches(max_chunksize=1000))
+    with pytest.raises(qe.ResourceLimitError):
+        run(runtime, "SELECT repeat('a', n) AS x FROM t", "14 MiB", t=data)
+
+
 def test_a_padding_counts_after_many_results(runtime):
     """The first rows are as long as the padding, so their results do not show it. All rows behind them take 16 MiB."""
     word = lambda i: "z" * LETTERS if i < 200 else "a"
