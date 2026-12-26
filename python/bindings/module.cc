@@ -25,6 +25,7 @@
 #include <limits>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/optional.h>
@@ -1347,7 +1348,8 @@ void Bind(nb::module_& module) {
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
-                            const std::string& compression, nb::typed<nb::handle, int> row_group_rows,
+                            const std::string& compression, nb::handle compression_level,
+                            nb::typed<nb::handle, int> row_group_rows,
                             nb::typed<nb::handle, int> page_rows, bool overwrite, nb::handle memory, nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_PARQUET
       const auto native_path = FilePath(path);
@@ -1359,6 +1361,14 @@ void Bind(nb::module_& module) {
       else if (compression == "gzip") options.compression = ParquetCompression::Gzip;
       else if (compression == "lz4") options.compression = ParquetCompression::Lz4Raw;
       else if (compression != "zstd") throw nb::value_error("compression must be zstd, snappy, lz4, gzip or uncompressed");
+      if (!compression_level.is_none()) {
+        if (!PyLong_Check(compression_level.ptr()) || PyBool_Check(compression_level.ptr()))
+          throw nb::type_error("compression_level must be an integer or None");
+        int overflow = 0;
+        const auto level = PyLong_AsLongAndOverflow(compression_level.ptr(), &overflow);
+        // The writer rejects zero with the levels that it takes.
+        options.compression_level = overflow || !std::in_range<int>(level) ? 0 : static_cast<int>(level);
+      }
       return Run([&] {
         using namespace detail::parquet_write;
         return StartWrite(*self.value, OpenWriteFile(native_path, overwrite), options, execution);
@@ -1366,9 +1376,9 @@ void Bind(nb::module_& module) {
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
-    }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "row_group_rows"_a = 131072,
+    }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "compression_level"_a = nb::none(), "row_group_rows"_a = 131072,
        "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
-       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
+       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\ncompression_level is for zstd only, from 1 (the default) to 22.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
     .def("sink_vortex", [](const PyQuery& self, nb::handle path, bool overwrite, nb::handle memory,
                            nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_VORTEX
