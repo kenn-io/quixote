@@ -40,6 +40,7 @@
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "stack_guard.h"
 
 using namespace quixote;
 using detail::Executor;
@@ -47,6 +48,9 @@ using detail::MakeWaitingThreads;
 
 namespace {
 constexpr uint64_t MiB = 1 << 20;
+// A sanitizer makes a new thread, an exception and most of all a fork far slower. Some tests here do the same many times,
+// and then do so less often.
+constexpr int Rounds(int usual, int sanitized) { return detail::kFrameScale > 1 ? sanitized : usual; }
 using Cells = std::vector<Cell>;
 const Schema kX{{{"x", Type::Int64, false, {}}}, {}};
 
@@ -300,7 +304,7 @@ void WithoutAThreadTheQueryFails() {
   const int needed = Observed::calls;
   CHECK(needed >= 24);
   for (const auto& sql : {join, std::string("SELECT acme_same(x) FROM s0")}) {
-    for (int allowed = 0; allowed < (sql == join ? 24 : 3); ++allowed) {
+    for (int allowed = 0; allowed < (sql == join ? 24 : 3); allowed += sql == join ? Rounds(1, 5) : 1) {
       Observed::allowed = allowed;
       const auto error = Fails([&] { (void)session.Sql(sql).Collect(); });
       CHECK(error.code() == ErrorCode::ResourceLimit);
@@ -676,7 +680,7 @@ void ALimitAsksForNoMoreRows() {
 }
 
 void ALongUnionOfSources() {
-  constexpr int kSources = 2'000;
+  constexpr int kSources = Rounds(2'000, 400);
   auto runtime = Observed::Make({4, 1, 256 * MiB});
   Session session(runtime, 128 * MiB);
   std::atomic<int> ended{0};
@@ -875,7 +879,7 @@ void AForkedChildEnds() {
     }
     begun.wait();
     bool ended = true;
-    for (int i = 0; i < 40 && ended; ++i) {
+    for (int i = 0; i < Rounds(40, 8) && ended; ++i) {
       const auto child = fork();
       if (child == 0) {
         alarm(10);
