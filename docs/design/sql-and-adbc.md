@@ -190,7 +190,7 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   `FROM`, by position or by name, into the order of the declaration and evaluates them to
   literals of the declared types. Nothing stands for an argument that the call leaves
   out, which is not the same as NULL. `CallTableFunction` asks the host for a `Query`. It
-  is kept in `StatementState::function_tables`, by the function's name and the exact
+  is kept in `StatementState::host_tables`, by the function's name and the exact
   values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
   when the planner plans a part of the statement twice, and a call that is already
   running on the thread is an error. If a parameter has no value yet, the planner records

@@ -254,6 +254,23 @@ void ACatalogBeginsOnce() {
   f.lake->before_answer = [](const std::string&) {};
   CHECK(f.Ask("SELECT x.v, y.v FROM lake.s.runs_once x, lake.s.once y") == (Cells{6, 6}));
   CHECK(f.lake->TakeCalls() == (Calls{"begin", "plain s.runs_once", "plain s.once", "plain s.once"}));
+  // And what the host registers in the middle counts at once, for a table and for the columns of a view.
+  auto later = std::make_shared<Lake>();
+  later->version = 1000;
+  later->transactions = false;
+  f.session.Execute("CREATE TEMP VIEW seen AS SELECT * FROM lake.s.renamed");
+  size_t columns = 0;
+  f.lake->replace = [&] {
+    f.session.RegisterCatalog("lake", later);
+    columns = f.session.GetTableSchema("seen").fields.size();
+  };
+  CHECK(f.Ask("SELECT x.v, y.v FROM lake.s.replace x, lake.s.b y") == (Cells{1000, 6}));
+  CHECK(columns == 3);
+  f.session.RegisterCatalog("lake", f.lake);
+  f.lake->replace = [&] { f.session.UnregisterCatalog("lake"); };
+  CHECK(Has(Fails([&] { f.Ask("SELECT * FROM lake.s.replace"); }), "unknown catalog: lake"));
+  f.session.RegisterCatalog("lake", f.lake);
+  f.lake->TakeCalls();
   // No catalog, no Begin().
   CHECK(f.Ask("SELECT 1") == Cells{1});
   f.session.Sql("SHOW TABLES");

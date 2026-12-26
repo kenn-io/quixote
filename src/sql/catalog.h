@@ -204,10 +204,12 @@ struct CatalogRead {
 // What a statement shares with those that the host plans on its thread and session to find an answer, such as the
 // SQL of a view. All of them together read one moment.
 struct StatementReads {
-  std::shared_ptr<const HostCatalogs> hosts;  // Those that are registered when the statement starts.
+  std::shared_ptr<const HostCatalogs> hosts;  // Those that are registered when the first of them starts.
   int64_t time_us;
   std::list<CatalogRead> catalogs = {};
 };
+
+std::shared_ptr<Catalog> FindHost(const std::shared_ptr<const HostCatalogs>& hosts, std::string_view catalog);
 
 // One consistent view of a session's temporary and main schemas, its host functions and
 // its host catalogs, taken once per statement so every table reference in it reads the same
@@ -219,6 +221,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
+  bool only_listed = false;  // Asks no catalog of the host, also none that a statement around this one reads.
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;

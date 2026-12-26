@@ -49,8 +49,8 @@ struct TableVersion {
 // context of each call.
 // Quixote releases the object when the statement is planned, or cannot be, and before the statement runs. So a query
 // must keep what it needs itself, such as a pin of the snapshot. It can be dropped without a run, or run several times.
-// Rows are read earlier only if you run SQL to find an answer, and do not just plan it. The statement shares its tables
-// with that SQL. So give it tables that can be read again, such as those of Session::FromSource(schema, open).
+// Rows are read earlier only if you run SQL to find an answer, and do not just plan it. The statement can read the
+// same tables again. So give it some that can be opened several times, such as those of Session::FromSource(schema, open).
 class QUIXOTE_EXPORT CatalogTransaction {
  public:
   virtual ~CatalogTransaction() = default;
@@ -68,7 +68,8 @@ class QUIXOTE_EXPORT Catalog {
   virtual ~Catalog() = default;
   // EXPERIMENTAL: this can still change. Comes before the first table of this catalog that a statement names. All
   // tables of the statement come from what it returns, also those of statements that the host plans or runs on the
-  // same thread and session to find a table, such as a view. Statements can overlap, so each has its own.
+  // same thread and session to find a table, such as a view. A table that it has given is not asked for again. One
+  // that it did not have can be, if such a view goes on without it. Statements can overlap, so each has its own.
   // Unless this is overridden, or if it returns nothing, Quixote asks ResolveTable() below.
   virtual std::shared_ptr<CatalogTransaction> Begin(const BindContext& context);
   // Returns the table as a query of `context.session()`, or nothing if there is no such table. Quixote calls
