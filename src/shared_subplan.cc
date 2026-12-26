@@ -5,6 +5,7 @@
 #include "host_function.h"
 #include "iterate.h"
 #include "scan_predicate.h"
+#include "semi_joins.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
@@ -696,6 +697,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   auto [root, producers] = BuildPlan(data, collect, contexts);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
+  UseSemiJoins(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);
 }
