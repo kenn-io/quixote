@@ -145,7 +145,9 @@ divisions, floating-point sums and averages return Float64. A decimal becomes th
 Float64, in a cast, a comparison, a division and an average. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
-between numeric types; reducing a decimal's scale truncates toward zero. Use
+between numeric types; reducing a decimal's scale truncates toward zero, and so
+does a cast from a floating-point number to a decimal: 0.29 is stored as a little
+less, and becomes 0.28 with two digits. Use
 `try_cast(type)` to return null instead of raising when a conversion or
 overflow fails; errors from the input expression still propagate.
 
@@ -617,7 +619,8 @@ An added row has the keys and its own time. For the other columns, say what it g
 - Any column that you do not name is null.
 
 The times of a series must lie whole steps apart. A time in between is an error that
-names the series, so round times first, as with `date_trunc`. Several rows can have the same
+names the series. For timestamps, and for dates with a step of whole days, `time_bucket` with the
+width of the step gives times that fit. Its days begin at midnight UTC, also in a column with another time zone. Several rows can have the same
 time. All of them stay, and the last one in the order of the input is carried on. Rows without
 a time stay too and count for nothing. Null in a key is a series of its own.
 
