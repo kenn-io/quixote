@@ -276,30 +276,32 @@ struct Together {
     return {{.file = std::make_shared<Remote>(files[0], [this](const CancelToken&) { if (planned) second_asked.wait(); })},
             {.file = std::make_shared<Remote>(files[1], [this, second](const CancelToken& cancel) {
               if (!planned) return;
-              if (!asked.exchange(true)) second_asked.count_down();
+              if (!asked.exchange(true) && !second_asked.try_wait()) second_asked.count_down();
               second(cancel);
             })}};
   }
 };
 
-// The first file has all rows that are needed. The reads of the second one hang until somebody says so.
+// The first file has all rows that are needed. The reads of the second one hang until somebody says so. If the rows of
+// the limit are the first ones of the scan, nobody asks for it at all. Else the first file waits until somebody has.
 void ALimitEndsTheReads() {
   auto& rows_per_context = detail::RoundRowsPerContext();
   const auto before = rows_per_context.exchange(1);
-  const std::pair<const char*, Strings> queries[] = {
-      {"SELECT id FROM t LIMIT 3", {"0", "1", "2"}},
-      {"SELECT id FROM t WHERE k >= 0 LIMIT 3", {"0", "1", "2"}},
-      {"SELECT sum(id) FROM (SELECT id FROM t LIMIT 3)", {"3"}},
-      {"(SELECT id FROM t LIMIT 2) UNION ALL SELECT -1", {"0", "1", "-1"}},
-      {"SELECT id FROM (SELECT id FROM t UNION ALL SELECT id FROM t) LIMIT 3", {"0", "1", "2"}},
+  struct Case { const char* sql; Strings rows; bool asks; };
+  const Case queries[] = {
+      {"SELECT id FROM t LIMIT 3", {"0", "1", "2"}, false},
+      {"SELECT id FROM t WHERE k >= 0 LIMIT 3", {"0", "1", "2"}, false},  // The footers say that all rows pass.
+      {"SELECT sum(id) FROM (SELECT id FROM t LIMIT 3)", {"3"}, false},
+      {"(SELECT id FROM t LIMIT 2) UNION ALL SELECT -1", {"0", "1", "-1"}, false},
+      {"SELECT id FROM (SELECT id FROM t UNION ALL SELECT id FROM t) LIMIT 3", {"0", "1", "2"}, true},
       {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT n + 1 + id FROM r, (SELECT id FROM t LIMIT 1) AS one WHERE n < 3)"
-       " SELECT n FROM r", {"0", "1", "2", "3"}},
+       " SELECT n FROM r", {"0", "1", "2", "3"}, false},
       {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL (SELECT t.id + 1 AS n FROM t JOIN r ON t.k = r.n LIMIT 1)) SELECT n FROM r LIMIT 2",
-       {"0", "1"}},
+       {"0", "1"}, true},
   };
   for (const size_t threads : {1, 4}) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
-    for (const auto& [sql, rows] : queries) {
+    for (const auto& [sql, rows, asks] : queries) {
       Session session(runtime, 64 * MiB);
       Together files;
       session.RegisterQuery("t", ScanParquet(session, files.Files([](const CancelToken& cancel) {
@@ -307,8 +309,9 @@ void ALimitEndsTheReads() {
         throw StoreError(1);
       })));
       files.planned = true;
+      if (!asks) files.second_asked.count_down();
       CHECK(Rows(session.Sql(sql).Collect({.max_contexts = 2})) == rows);
-      CHECK(files.asked);
+      CHECK(files.asked == asks);
     }
     CheckIdle(*runtime);
   }
@@ -409,6 +412,7 @@ void RowsDoNotWaitForTheNextRead(Way way) {
 void NobodyWorksWhileAReadWaits() {
   // The threads of the runtime, to see when they rest.
   static detail::Executor* cpu;
+  // Calls so far, and those that run now. Never reset, because a thread can count down after its query is over.
   static std::atomic<int> begun, active;
   struct Calls final : detail::Executor {
     bool Submit(std::function<void()> task) override {
@@ -447,7 +451,6 @@ void NobodyWorksWhileAReadWaits() {
     session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
     session.RegisterQuery("u", session.Sql("SELECT range AS n, range * 2 AS z FROM range(1000)"));
     const auto rows = session.Sql(sql).Collect({.max_contexts = 8}).num_rows();
-    begun = active = 0;
     file->hold = true;
     auto stream = session.Sql(sql).Stream({.max_contexts = 8});
     file->call.entered.wait();

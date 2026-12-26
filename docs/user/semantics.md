@@ -100,11 +100,12 @@ so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
 These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
 where a group has only one row. That holds for plain floating-point keys too.
 
-Sorts, the keys of a window, `min` and `max` order them element by element, and
-structs field by field. A shorter list goes before a longer one that starts the
-same, and a map is a list of its entries. A null inside a value is greater than
-anything else, whatever `NULLS FIRST` says about values that are null as a whole.
-`min` and `max` return 0.0 for -0.0 inside such a value.
+Sorts, the keys of a window, `min` and `max`, `greatest` and `least`, and
+comparisons with `<` or `between` order them element by element, and structs field
+by field. A shorter list goes before a longer one that starts the same, and a map
+is a list of its entries. A null inside a value is greater than anything else,
+whatever `NULLS FIRST` says about values that are null as a whole. `min` and `max`
+return 0.0 for -0.0 inside such a value.
 
 Nested types support up to 32 levels, including the entries struct in a map.
 Join by a scalar key to carry nested data through a query.
@@ -441,8 +442,9 @@ the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
-Partitions run on several threads. Without partitions these do as well:
-`row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
+Partitions run on several threads. Several threads also share one large
+partition, or a window without partitions, if all of its functions are among
+these: `row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,
@@ -595,6 +597,10 @@ Results, exported Arrow objects and delivered batches remain valid after closing
 their stream, session or runtime. Keep borrowed input storage immutable until
 released. A `Result` has repeatable batch cursors/exports; a `Stream` is one
 single-consumer cursor, so choose iteration or an Arrow consumer for that cursor.
+
+A query over an Arrow stream, such as a table that it gets with `tables=`, imports
+and checks only the columns that it reads. Damaged data in another column, like
+offsets that descend, is not an error then. Registering a table checks all of it.
 
 The first execution failure is preserved; unpublished output is discarded and
 accepted work drains. Already delivered batches remain valid. `Session.cancel()`

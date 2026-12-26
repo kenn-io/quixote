@@ -81,12 +81,12 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
-  src/iterate.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
+  src/iterate.cc src/date_ops.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
@@ -136,6 +136,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   target_sources(quixote_core PRIVATE src/simd_filter_avx2.cc)
   set_source_files_properties(src/simd_filter_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/simd_filter.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_RANGE_AVX2=1)
+  target_sources(quixote_core PRIVATE src/date_lanes_avx2.cc)
+  set_source_files_properties(src/date_lanes_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+  set_source_files_properties(src/date_lanes.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_DATE_AVX2=1)
   target_sources(quixote_core PRIVATE src/join_lookup_avx2.cc)
   set_source_files_properties(src/join_lookup_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/join_lookup.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_JOIN_AVX2=1)
@@ -230,7 +233,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Zstd.cmake)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
-    src/parquet/write.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
+    src/parquet/write.cc src/parquet/output_file.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
     src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/constant_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_dictionary.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
@@ -272,6 +275,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(write_file_test PRIVATE Quixote::parquet)
     add_test(NAME write_file COMMAND write_file_test)
     set_tests_properties(write_file PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(parquet_output_file_test tests/native/parquet_output_file_test.cc)
+    target_include_directories(parquet_output_file_test PRIVATE src tests/support)
+    target_link_libraries(parquet_output_file_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_output_file COMMAND parquet_output_file_test)
+    set_tests_properties(parquet_output_file PROPERTIES LABELS parquet TIMEOUT 10)
   endif()
   foreach(component Development Python)
     if(component STREQUAL "Python")
@@ -364,6 +372,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_missing_columns_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_missing_columns COMMAND parquet_missing_columns_test)
     set_tests_properties(parquet_missing_columns PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(parquet_filter_pushdown_test tests/native/parquet_filter_pushdown_test.cc)
+    target_include_directories(parquet_filter_pushdown_test PRIVATE src tests/support)
+    target_link_libraries(parquet_filter_pushdown_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_filter_pushdown COMMAND parquet_filter_pushdown_test)
+    set_tests_properties(parquet_filter_pushdown PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(parquet_hidden_rows_test tests/native/parquet_hidden_rows_test.cc)
     target_include_directories(parquet_hidden_rows_test PRIVATE src tests/support)
     target_link_libraries(parquet_hidden_rows_test PRIVATE Quixote::parquet)
@@ -410,6 +423,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(build_order_test PRIVATE Quixote::parquet)
     add_test(NAME build_order COMMAND build_order_test)
     set_tests_properties(build_order PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(row_group_parts_test tests/native/row_group_parts_test.cc)
+    target_include_directories(row_group_parts_test PRIVATE src tests/support)
+    target_link_libraries(row_group_parts_test PRIVATE Quixote::parquet)
+    add_test(NAME row_group_parts COMMAND row_group_parts_test)
+    set_tests_properties(row_group_parts PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(read_ahead_test tests/native/read_ahead_test.cc)
     target_include_directories(read_ahead_test PRIVATE src tests/support)
     target_link_libraries(read_ahead_test PRIVATE Quixote::parquet)
@@ -901,6 +919,11 @@ if(BUILD_TESTING)
   target_link_libraries(look_for_wake_test PRIVATE Quixote::core)
   add_test(NAME look_for_wake COMMAND look_for_wake_test)
   set_tests_properties(look_for_wake PROPERTIES LABELS core TIMEOUT 60)
+  add_executable(filter_pushdown_test tests/native/filter_pushdown_test.cc)
+  target_include_directories(filter_pushdown_test PRIVATE src tests/support)
+  target_link_libraries(filter_pushdown_test PRIVATE Quixote::core)
+  add_test(NAME filter_pushdown COMMAND filter_pushdown_test)
+  set_tests_properties(filter_pushdown PROPERTIES LABELS core TIMEOUT 10)
   add_executable(stage_wakes_test tests/native/stage_wakes_test.cc)
   target_include_directories(stage_wakes_test PRIVATE src tests/support)
   target_link_libraries(stage_wakes_test PRIVATE Quixote::core)
@@ -1006,6 +1029,10 @@ if(BUILD_TESTING)
       add_test(NAME cancellation_parallel COMMAND cancellation_test 4 4 2)
       set_tests_properties(cancellation_parallel PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
     endif()
+    if(name STREQUAL "sort")
+      add_test(NAME sort_windows COMMAND sort_test windows)
+      set_tests_properties(sort_windows PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
+    endif()
     if(name STREQUAL "grouping")
       foreach(part distinct-failures distinct-sets distinct-counts distinct-sums)
         string(REPLACE "-" "_" part_name ${part})
@@ -1033,6 +1060,10 @@ if(BUILD_TESTING)
       set_tests_properties(${name}_tbb PROPERTIES LABELS tbb TIMEOUT 20)
       if(name IN_LIST quixote_multithreaded_core_tests)
         set_tests_properties(${name}_tbb PROPERTIES PROCESSORS 4)
+      endif()
+      if(name STREQUAL "sort")
+        add_test(NAME sort_windows_tbb COMMAND sort_tbb_test windows)
+        set_tests_properties(sort_windows_tbb PROPERTIES LABELS tbb TIMEOUT 20 PROCESSORS 4)
       endif()
       if(name STREQUAL "cancellation")
         add_test(NAME cancellation_tbb_parallel COMMAND cancellation_tbb_test 4 4 2)

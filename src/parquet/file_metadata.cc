@@ -858,6 +858,12 @@ bool ContradictoryRanges(const ScanProjection& projection) {
   return false;
 }
 
+Int128 ValueWithinBounds(const ColumnRange& stats, ValueEncoding encoding) {
+  for (const auto& bound : {stats.lower, stats.upper})
+    if (bound && bound->size() == encoding.bytes) return DecodeBound(*bound, encoding.big_endian);
+  return 0;
+}
+
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
   const auto stats_at = [&](size_t slot) { return kept ? kept->Column(filters[slot]) : group.Column(filters[slot]); };
@@ -1938,6 +1944,10 @@ ColumnRange MakeRange(const Chunk& chunk) {
       ReadCodec(static_cast<format::CompressionCodec::type>(chunk.codec)),
       chunk.external, chunk.encrypted, chunk.supported_encodings};
   range.wire_codec = chunk.codec;
+  range.data_pages = chunk.data_pages;
+  // Nobody has checked these numbers yet.
+  if (const auto from = chunk.dictionary_page_offset.value_or(-1); from >= 0 && chunk.data_page_offset > from)
+    range.dictionary_bytes = std::max<int64_t>(std::min(chunk.data_page_offset - from, chunk.compressed_bytes), 0);
   return range;
 }
 

@@ -14,6 +14,11 @@ class RangePublisher {
   RangePublisher(size_t ranges, uint64_t parked_rows, std::pmr::memory_resource* resource)
       : capacity_(ranges), max_parked_rows_(parked_rows), ranges_(resource) {}
 
+  // How many ranges there have been.
+  uint64_t assigned() const { return assigned_; }
+  // What the parked batches take, as the owner counted them.
+  uint64_t parked_bytes() const { return parked_bytes_; }
+
   // Whether every range is finished and published.
   bool Idle() const { return next_ == assigned_; }
 
@@ -39,7 +44,9 @@ class RangePublisher {
   }
 
   // Takes `batch` to publish or park it. Returns false if there is no room for it, and leaves it then.
-  bool Add(uint64_t ordinal, std::optional<Batch>& batch, OutputState& output, bool ordered) {
+  // `size` gives the bytes of a batch to park, or nothing if there is no memory for it.
+  template <class Size>
+  bool Add(uint64_t ordinal, std::optional<Batch>& batch, OutputState& output, bool ordered, Size size) {
     auto* range = ordered ? &At(ordinal) : nullptr;
     if (!ordered || (ordinal == next_ && range->next == range->batches.size())) {
       std::lock_guard out(output.mutex);
@@ -48,9 +55,10 @@ class RangePublisher {
         return false;
       }
       Push(std::move(*batch), output);
-    } else if (parked_rows_ < max_parked_rows_) {
+    } else if (const auto bytes = parked_rows_ < max_parked_rows_ ? size(*batch) : std::nullopt) {
       parked_rows_ += batch->num_rows();
-      range->batches.emplace_back(std::move(*batch));
+      parked_bytes_ += *bytes;
+      range->batches.push_back({std::move(*batch), *bytes});
     } else {
       waiting_ = true;
       return false;
@@ -78,8 +86,9 @@ class RangePublisher {
             front.DropPublished();
             return progress && std::exchange(waiting_, false);
           }
-          auto& batch = front.batches[front.next++];
+          auto& [batch, bytes] = front.batches[front.next++];
           parked_rows_ -= batch->num_rows();
+          parked_bytes_ -= bytes;
           Push(std::move(*batch), output);
           batch.reset();
           progress = true;
@@ -95,12 +104,16 @@ class RangePublisher {
   }
 
  private:
+  struct Parked {
+    std::optional<Batch> batch;
+    uint64_t bytes;
+  };
   struct Range {
     explicit Range(std::pmr::memory_resource* resource) : batches(resource) {}
     // A published batch is emptied at once: the consumer may free its storage long before this range
     // finishes. Emptied entries are dropped once they are half of the vector, so it stays in proportion
     // to what is waiting.
-    std::pmr::vector<std::optional<Batch>> batches;
+    std::pmr::vector<Parked> batches;
     size_t next = 0;  // batches[next] is the first one not yet published
     bool finished = false;
     void DropPublished() {
@@ -116,11 +129,12 @@ class RangePublisher {
   }
   Range& At(uint64_t ordinal) { return ranges_[ordinal % ranges_.size()]; }
 
+  // Every range changes these. An owner can place them next to its lock.
+  uint64_t assigned_ = 0, next_ = 0, parked_rows_ = 0, parked_bytes_ = 0;
+  bool waiting_ = false;
   const size_t capacity_;
   const uint64_t max_parked_rows_;
   // A ring with an entry for each open range, from next_ up to assigned_.
   std::pmr::vector<Range> ranges_;
-  uint64_t assigned_ = 0, next_ = 0, parked_rows_ = 0;
-  bool waiting_ = false;
 };
 }  // namespace quixote::detail

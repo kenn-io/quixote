@@ -71,6 +71,13 @@ class ColumnReader {
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // For errors. The names must outlive the reader.
   void SetSource(std::string_view column, std::string_view file) { name_ = column; file_ = file; }
+  // Delivers these values, which are all alike, in place of those in the file, and never needs a page. They
+  // have the width of StorageWidth and are enough for one batch.
+  void SetConstant(Buffer values) {
+    constant_ = std::move(values);
+    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+  }
+  bool constant() const { return constant_.size() != 0; }
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   void StartAt(int64_t row, int64_t page_start = 0) {
@@ -111,7 +118,13 @@ class ColumnReader {
     entry_filters_ = entry_filters;
     filter_rows_ = rows_left_;
   }
+  // How long the next `rows` texts of the loaded page are together. The first is a limit that costs nothing. The second
+  // looks at each of them. Zero for other types, and for nested values: their reader decodes a row group before it
+  // gives the first row.
+  uint64_t MostTextBytes(uint32_t rows);
+  uint64_t NextTextBytes(uint32_t rows);
   uint32_t DictionarySize() const { return dictionary_size_; }
+  uint32_t EntryBytes(uint32_t entry) const;
   // Testing entries costs more than testing rows when few entries repeat. The
   // number of rows is that of the whole chunk, some of which may be PLAIN.
   bool MostlyDistinct() const { return entry_filters_ && dictionary_size_ > filter_rows_ / 4 * 3; }
@@ -131,7 +144,7 @@ class ColumnReader {
   }
   // Whether Skip needs nothing from the page: it was skipped, or ends there.
   bool CanSkipUnread(uint32_t count) const {
-    return skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
+    return constant() || skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
   }
   // Rows left in a page that was skipped because every one of them is rejected.
   uint32_t RejectedRows() const { return rejected_page_ ? page_left_ : 0; }
@@ -177,6 +190,7 @@ class ColumnReader {
   Column PackNarrow(Column physical, size_t rows) const;
   Column ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& levels,
                       std::optional<std::span<const uint32_t>> selection = {});
+  Buffer constant_;
   bool boolean_rle_ = false;
   uint32_t boolean_offset_ = 0;
   std::shared_ptr<NestedReader> assembled_;
@@ -210,6 +224,7 @@ class ColumnReader {
   Column Coded(MutableBuffer numbers, MutableBuffer validity);
   int64_t coded_rows_ = 0;
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
+  std::optional<uint32_t> longest_entry_;  // Of string_dictionary_, once somebody has asked.
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;

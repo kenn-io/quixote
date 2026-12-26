@@ -937,6 +937,40 @@ void ReviewRegressionTests() {
     CHECK(std::get<detail::TableCatalogEntry>(kept->payload).table.num_rows() == 2);
   }
 
+  // Another session can change the table after an append gave its rows the schema of it. Then the rows take the
+  // schema that the table has now, and a table that is gone is made from the data as it came.
+  {
+    using Status = detail::DatabaseCatalog::IngestStatus;
+    const auto data = IntTable("x", {7, 8});
+    const Schema required{{{"x", Type::Int64, false, {{"unit", "m"}}}}, {}}, renamed{{{"y", Type::Int64}}, {}};
+    // Appends `data` to a table with `before` as its schema. `change` runs between the two looks at the table.
+    const auto append = [&](const Schema& before, const auto& change) {
+      detail::SessionCatalog catalog;
+      catalog.database->Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(before, {})});
+      bool changed = false;
+      const auto status = catalog.Ingest(*catalog.database, "main", "t", data, detail::DatabaseCatalog::IngestMode::CreateAppend, [&] {
+        if (!std::exchange(changed, true)) change(*catalog.database);
+        return false;
+      });
+      const auto stored = catalog.database->Lookup("main", "t");
+      CHECK(changed && stored);
+      return std::pair(status, std::get<detail::TableCatalogEntry>(stored->payload).table);
+    };
+    const auto become = [](const Schema& schema) {
+      return [&schema](detail::DatabaseCatalog& db) {
+        db.Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(schema, {})}, true);
+      };
+    };
+    for (const auto& [before, after] : {std::pair(data.schema(), required), std::pair(required, data.schema())}) {
+      const auto [status, table] = append(before, become(after));
+      CHECK(status == Status::Ok && table.schema() == after && table.num_rows() == 2);
+    }
+    const auto [refused, other] = append(required, become(renamed));
+    CHECK(refused == Status::SchemaMismatch && other.schema() == renamed && other.num_rows() == 0);
+    const auto [made, table] = append(required, [](detail::DatabaseCatalog& db) { CHECK(db.Drop("main", "t")); });
+    CHECK(made == Status::Ok && table.schema() == data.schema() && table.num_rows() == 2);
+  }
+
   // A rewrite publishes only over the version it read, even when the table is empty and
   // was replaced by another empty table with the same schema.
   {
@@ -1379,7 +1413,7 @@ void ReviewRegressionTests() {
       };
       Session copy_s(rt, 4 << 20);
       detail::FileFormatSqlHooks hooks;
-      hooks.write = [](const Query& query, const std::string&, std::string_view, bool, ExecutionOptions opts,
+      hooks.write = [](const Query& query, const std::string&, std::string_view, std::optional<int>, bool, ExecutionOptions opts,
                        const std::function<bool()>&) {
         return detail::QueryAccess::StartSink(
             query, [](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) {
@@ -1477,7 +1511,7 @@ void ReviewRegressionTests() {
       auto sink = std::make_shared<PublishedThenHoldSink>();
       Session pub_s(rt, 4 << 20);
       detail::FileFormatSqlHooks hooks;
-      hooks.write = [sink](const Query& query, const std::string&, std::string_view, bool, ExecutionOptions opts,
+      hooks.write = [sink](const Query& query, const std::string&, std::string_view, std::optional<int>, bool, ExecutionOptions opts,
                            const std::function<bool()>&) {
         return detail::QueryAccess::StartSink(
             query, [sink](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) { return sink; }, 1, opts);

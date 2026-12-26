@@ -61,6 +61,8 @@ class QueryState {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
   bool IsTerminal() const noexcept;
+  // A different query has a CPU task, or is ready for one. A thread that idles now will soon be needed then.
+  bool OthersWork() const noexcept;
   // A different query has runnable CPU work without an I/O dependency, and the time slice of the
   // context on this thread is over.
   bool ShouldYield() const;

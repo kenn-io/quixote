@@ -49,6 +49,8 @@ struct ColumnRange {
   bool extremes = false;      // Both are the least and the greatest value of the chunk. A bound need not be.
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
+  int64_t data_pages = 0;  // Zero if the footer does not tell.
+  int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
   void Validate(int64_t rows, int64_t footer_start) const;
   bool operator==(const ColumnRange&) const = default;
 };
@@ -203,6 +205,8 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
                  const HiddenRows* hidden = nullptr,
                  const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);
+// A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
+Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);

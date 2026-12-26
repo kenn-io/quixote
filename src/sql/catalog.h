@@ -41,8 +41,8 @@ struct FileFormatSqlHooks {
   // The last argument may be null. The format has to check that the files are still the same.
   std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
-  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression, bool overwrite,
-                              ExecutionOptions, const std::function<bool()>& cancelled)>
+  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
+                              std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
       write;
 };
 
@@ -140,11 +140,13 @@ class DatabaseCatalog {
     Table table;
   };
   // `retired`, when given, receives the replaced version so the caller can release it
-  // (and any foreign data it holds) after its own locks. An append takes `appended` if the
-  // table still has that version, and otherwise adds the batches of `data` as they are.
+  // (and any foreign data it holds) after its own locks. An append needs exactly the schema
+  // of the table. `rows`, when given, is `data` with that schema; a new table takes `data`.
+  // `appended` is the table with these rows, made from one version of it, and counts only
+  // while the table still has that version.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
                            const std::function<bool()>& cancelled = {}, Version* retired = nullptr,
-                           const Appended* appended = nullptr);
+                           const Appended* appended = nullptr, const Table* rows = nullptr);
 
   // Replaces a table only while it is still `expected_version`, the version an UPDATE
   // or DELETE read; a concurrent change makes the rewrite fail instead of being lost.
@@ -231,6 +233,8 @@ class SessionCatalog {
                  const std::function<bool()>& cancelled = {});
   // INSERT, bulk ingest, UPDATE and DELETE publish through the session as CREATE and
   // DROP do, so a closed session cannot change a shared catalog.
+  // Rows appended to a table take its schema: they may differ in which fields may be null and in metadata. A null
+  // where the table allows none throws Invalid.
   DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
                                        DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {});
   DatabaseCatalog::RewriteStatus Rewrite(DatabaseCatalog& target, std::string_view schema, std::string_view name,
