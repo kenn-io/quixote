@@ -16,6 +16,7 @@ SECOND = 10**9
 DAY = 86_400 * SECOND
 EPOCH = datetime.date(1970, 1, 1).toordinal()
 LAST_DATE = datetime.date.max.toordinal()
+FIRST_DAY, LAST_DAY = datetime.date.min.toordinal() - EPOCH, LAST_DATE - EPOCH
 FIRST = (datetime.date(1970, 1, 1).toordinal() - EPOCH) * 86_400
 LAST = (datetime.date(2200, 1, 1).toordinal() - EPOCH) * 86_400
 STEP = 6 * 3600  # No zone changes its offset twice within six hours.

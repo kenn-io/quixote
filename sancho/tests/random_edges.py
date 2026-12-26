@@ -125,7 +125,7 @@ class EdgeWriter:
         counted = self.one("steps as s where s.n == f", "odd as o where o.f == i", "odd as o where o.i == f and o.id >= id", "odd as o where o.j same as j", "calendar as s where s.at == day")
         return self.one("1 if single(steps as s where s.v >= small) is present else 0", "1 if small > 0 and single(steps as s where s.v >= 1) is present else 0", f"{way}({line}).v", f"{way}({dated}).v", f"{way}({line}).n", f"count({counted})", f"1 if exists({counted}) else 0",
                         f"single(steps as s where s.v == {self.one('small', '1')}).n", f"single(steps as s where s.v >= small).v if small > {self.one('1', '9')} else 0",
-                        "int(f) if f from -9 through 9 and f == floor(f) else 0", "sum(steps.v)" if False else "small")
+                        "int(f) if f from -9 through 9 and f == floor(f) else 0", "small")
 
     def odd_table(self) -> str:
         lines = [f"table t: each row of odd{self.one('', '', ' where small > 0', ' where i <= f')}"]
@@ -170,9 +170,9 @@ class EdgeWriter:
         down = self.one("", " down")
         return self.one(
             f"{self.one('rank', 'place')}({way} {self.one('price', 'size')}{down})", f"{self.one('rank', 'place')}(price{down} within {self.one('sym', 'ts', 'size')})",
-            f"{self.one('sum', 'count', 'first', 'last', 'max')}({way} size)", f"prior({self.one('price', 'size')})", "next(size)" if False else "prior(price, 2)", "count(history of size)",
+            f"{self.one('sum', 'count', 'first', 'last', 'max')}({way} size)", f"prior({self.one('price', 'size')})", "prior(price, 2)", "count(history of size)",
             f"decayed_mean(history of price, half_life: {self.one('2 min', 'w')})", "decayed_mean(history of price, span: 3)", "times(size)", "more(size)", "trail(size)", "trail(times(size))",
-            "date(ts, NY)", "time_of_day(ts, NY)", "floor(ts, 1 day, NY)", f"last(trades of sym {self.one('before', 'through')} ts).size", "last(trades as o where o.c > size and o.ts < ts).size" if False else "size")
+            "date(ts, NY)", "time_of_day(ts, NY)", "floor(ts, 1 day, NY)", f"last(trades of sym {self.one('before', 'through')} ts).size", "size")
 
     def trades_table(self) -> str:
         lines, names = [f"table t: each row of trades{self.one('', '', ' where size > 0')}"], []

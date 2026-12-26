@@ -16,6 +16,7 @@ import pyarrow as pa
 from .core import (Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Line, Literal, Members, Own, Parameter, Pick, Picked,
                    Rows, Shift, TableInfo, Type, fingerprint)
 from .data import RunError, rows_of, table_of
+from .known import conjuncts
 from .zones import add_period, date_of, floor_date, zone
 
 EXACT = Context(prec=100)
@@ -124,7 +125,7 @@ class Reference:
 
     def make(self, table: TableInfo) -> list[dict]:
         rows = self.bindings(table)
-        rows = [row for row in rows if all(self.value(e, row, {}) is True for e in table.where)]
+        rows = [row for row in rows if all(self.holds(e, row, {}) for e in table.where)]
         if table.is_group:
             rows = self.groups(table, rows)
         for _, name, value, _ in table.roles:
@@ -141,9 +142,9 @@ class Reference:
                 row.own[name] = result
         rows = self.ordered
         for condition, line in table.expects:
-            if not all(self.value(condition, row, {}) is True for row in rows):
+            if not all([self.holds(condition, row, {}) for row in rows]):
                 raise RunError(f"line {line}: `expect` is not true for a row of {table.name}")
-        rows = [row for row in rows if all(self.value(e, row, {}) is True for e in table.having)]
+        rows = [row for row in rows if all(self.holds(e, row, {}) for e in table.having)]
         if table.sort:
             keys = [({id(row): self.value(e, row, {}) for row in rows}, down) for e, down in table.sort]
             rows = sort_rows(rows, [(lambda row, values=values: values[id(row)], down) for values, down in keys])
@@ -200,7 +201,7 @@ class Reference:
             for place, member in enumerate(members):
                 member.line, member.place = members, place
             for place, member in enumerate(members):
-                if place == 0 or self.value(table.split, member, {}) is True:
+                if self.holds(table.split, member, {}) or place == 0:
                     groups.append(Current([], [], dict(own)))
                 groups[-1].members.append(member.sources[0])
         return groups
@@ -220,6 +221,10 @@ class Reference:
         self.table, self.ordered, self.peers = table, rows, {}
 
     # Expressions (section 6). `bound` has the walked rows of the aggregates around.
+
+    def holds(self, condition: Expr, row: Current, bound: dict[int, object]) -> bool:
+        """Whether a condition is true. The first operand of an `and` that is not true settles it."""
+        return all(self.value(part, row, bound) is True for part in conjuncts(condition))
 
     def value(self, e: Expr, row: Current, bound: dict[int, object]):
         if isinstance(e, Literal):
@@ -250,7 +255,7 @@ class Reference:
         rows = self.line(picked.line, row, bound)
         if picked.condition is not None:
             number = picked.line.row.number
-            rows = [r for r in rows if self.value(picked.condition, row, {**bound, number: r}) is True]
+            rows = [r for r in rows if self.holds(picked.condition, row, {**bound, number: r})]
         if picked.way == "single" and len(rows) > 1:
             raise RunError("`single` found two rows")
         if not rows:
@@ -317,13 +322,13 @@ class Reference:
             sign = -1 if down else 1
             rows = [r for r in rows if r[name] is not None and test(sign * compare(r[name], limit))]
         if line.condition is not None:
-            rows = [r for r in rows if self.value(line.condition, row, {**bound, line.row.number: r}) is True]
+            rows = [r for r in rows if self.holds(line.condition, row, {**bound, line.row.number: r})]
         return rows[-line.last[0]:] if line.last else rows
 
     @staticmethod
     def known(table: TableInfo, row: dict) -> int:
         time = row[table.time]
-        return (zone(table.clock.zone).end(time) if table.clock.name == "date" else time) + table.delay
+        return (end_of_day(time, table.clock) if table.clock.name == "date" else time) + table.delay
 
     # Aggregates (section 6.2)
 
@@ -332,20 +337,21 @@ class Reference:
         full = e.line.rows if isinstance(e.line, Own) and e.line.full else e.line.last[0] if isinstance(e.line, Rows) and e.line.last and e.line.last[1] else 0
         if full and len(rows) < full:
             return None
-        steps, mine = [], None
+        steps, mine, gap = [], None, False
         number = e.line.row.number
         for place, other in enumerate(rows):
             now, inside = (other, bound) if e.walks else (row, {**bound, number: other})
-            if e.condition is not None and self.value(e.condition, now, inside) is not True:
+            if e.condition is not None and not self.holds(e.condition, now, inside):
                 continue
             args = [self.value(arg, now, inside) for arg in e.args]
             if any(arg is None for arg in args):
-                if full:
-                    return None
+                gap = True
                 continue
             if other is row:
                 mine = len(steps)
             steps.append((place, other, args))
+        if full and gap:
+            return None
         if e.distinct:
             seen, first = set(), []
             for step in steps:
@@ -379,7 +385,7 @@ class Reference:
                 source = e.line.table if isinstance(e.line, Rows) else self.table.sources[0]
                 clock, times = source.clock, [other[source.time] for other in rows]
             if clock.name == "date":
-                times = [zone(clock.zone).end(day) for day in times]  # A day is over at its end, and not all are equally long.
+                times = [end_of_day(day, clock) for day in times]  # A day is over at its end, and not all are equally long.
             latest = max(times[place] for place, _, _ in steps)  # Members of several series do not come in the order of time.
             ages = [latest - times[place] for place, _, _ in steps]
             weights = [2.0 ** (-age / e.options["half_life"]) for age in ages]
@@ -426,7 +432,7 @@ class Reference:
                 total = add_floats([float(w) for _, w in steps])
                 return add_floats([float(x) * float(w) for x, w in steps]) / total if total else None
             total = sum(Fraction(w) for _, w in steps)
-            return float(sum(Fraction(x) * Fraction(w) for x, w in steps) / total) if total else None
+            return nearest(sum(Fraction(x) * Fraction(w) for x, w in steps) / total) if total else None
         values = [float(v) for v in first]
         if name in ("mean", "std") and any(not math.isfinite(v) for v in values):
             return None if name == "std" and len(values) < 2 else math.nan if name == "std" else add_floats(values) / len(values)
@@ -673,6 +679,21 @@ def add_floats(values: list[float]) -> float:
         except OverflowError:
             return math.inf if sum(map(Fraction, values)) > 0 else -math.inf
     return sum(values)
+
+
+def end_of_day(day: int, clock: Type) -> int:
+    try:
+        return zone(clock.zone).end(day)
+    except ValueError as error:
+        raise RunError(str(error)) from None
+
+
+def nearest(value: Fraction) -> float:
+    """The nearest float, or infinity for what is beyond them all."""
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
 
 
 def round_away(value: Fraction) -> int:

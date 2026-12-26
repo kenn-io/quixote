@@ -94,25 +94,23 @@ table by_region: each group of lineitem by region = order.buyer.nation.region.na
 | `syntax.py`, `check.py`, `functions.py`, `known.py`, `zones.py` | reading and checking |
 | `core.py` | the small core that every program is written out into |
 | `reference.py` | an interpreter that follows the definition step by step, slow and simple |
-| `compile.py`, `scalar.py` | from the core to Quixote plans |
+| `compile.py`, `scalar.py`, `numeric.py` | from the core to Quixote plans |
+| `errors.py` | when a program is an error, for those plans |
 | `examples/` | 66 programs with the same question in SQL: time series, TPC-H, and the patterns of SELECT |
 | `bench/` | made-up ticks, ten questions about them, and the comparison with DuckDB |
 
 The tests run every example on the interpreter and on Quixote, and compare both with DuckDB. Random programs compare the
 two with each other. So does a sample of every function and aggregate with every combination of types, of all pairs of
-windows, and of all kinds of lookups; `python -m sancho.tests.every_function` runs all of them. Another test changes all
-data after a random moment and looks whether something changed that was known before.
+windows, of all kinds of lookups, of numbers of all types that have to find each other, and of errors in every place where
+a value can stand; `python -m sancho.tests.every_function` runs all of them. Another test changes all data after a random
+moment and looks whether something changed that was known before.
 
 ## Not yet
 
 - Quixote divides, computes `mean`, `std`, `corr` and the like, and multiplies a duration by a float, after it has turned
   whole numbers and decimals into floats. Whole numbers beyond 2^53 and decimals with more than 15 digits lose their last
-  digits there. A comparison of a decimal with a float goes by floats too. The interpreter does all of this exactly.
-- An error inside an argument of an aggregate, such as `sum(int(x))`, counts on Quixote also if nobody needs the result:
-  in a branch that is not taken, or for a window that is not full.
-- Of several conditions, Quixote evaluates one that can fail last. So it reports no error for a row that another condition
-  leaves out. The interpreter goes from left to right.
-- Quixote does not compute a column that nobody reads, so it does not report an error in it. The interpreter does.
+  digits there. `std` and `corr` need the squares of numbers, which floats hold only for sizes between about 10^-150 and
+  10^150. The interpreter does all of this exactly.
 - The last digits of a sum of floats can differ from run to run on Quixote, because it adds in parallel. The interpreter
   adds exactly.
 - `upper` and `lower` change only the letters A to Z on Quixote.

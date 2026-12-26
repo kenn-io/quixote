@@ -3,8 +3,8 @@ import pytest
 
 from sancho.functions import AGGREGATES
 
-from .every_function import (EVERY, LIMITS, accepted, accepts, aggregate_differs, aggregates, candidates, differs, lookup_programs, lookups_differ,
-                             some, window_programs, windows_differ)
+from .every_function import (EVERY, LIMITS, accepted, accepts, aggregate_differs, aggregates, candidates, differs, error_programs, errors_differ, key_programs,
+                             keys_differ, lookup_programs, lookups_differ, some, window_programs, windows_differ)
 
 
 @pytest.mark.parametrize("name", EVERY)
@@ -21,7 +21,8 @@ def test_an_aggregate(name):
     assert {text: found for number, (text, columns) in enumerate(chosen) if (found := aggregate_differs(name, text, columns, number))} == {}
 
 
-@pytest.mark.parametrize("programs, compare", [(window_programs, windows_differ), (lookup_programs, lookups_differ)], ids=["windows", "lookups"])
+@pytest.mark.parametrize("programs, compare", [(window_programs, windows_differ), (lookup_programs, lookups_differ), (error_programs, errors_differ), (key_programs, keys_differ)],
+                         ids=["windows", "lookups", "errors", "keys"])
 def test_what_is_combined(programs, compare):
     chosen = some(programs(), 400, compare.__name__, lambda text: accepts((text, ())))
     assert len(chosen) == 400

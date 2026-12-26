@@ -336,10 +336,6 @@ def walk(expr: Expr):
         yield from walk(part)
 
 
-def column_reads(expr: Expr, row: Row) -> set[str]:
-    return {e.name for e in walk(expr) if isinstance(e, Column) and e.row is row}
-
-
 def fingerprint(expr: Expr | Picked | Line, bound: dict[int, int] | None = None) -> str:
     """The same text for two expressions that have the same value for every row."""
     bound = bound or {}

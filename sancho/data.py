@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from .core import TableInfo, Type
+from .zones import FIRST_DAY, LAST_DAY
 
 
 class RunError(Exception):
@@ -71,6 +72,12 @@ def to_outside(table: TableInfo, data: pa.Table) -> pa.Table:
     return pa.table(columns, schema=pa.schema(fields))
 
 
+def check_dates(table: TableInfo, name: str, first: int | None, last: int | None) -> None:
+    """Arrow has room for more dates than the language has."""
+    if first is not None and (first < FIRST_DAY or last > LAST_DAY):
+        raise RunError(f"{table.name}.{name} has a date that is not between the years 1 and 9999")
+
+
 def rows_of(table: TableInfo, data: pa.Table) -> list[dict]:
     """The rows of an input as Python values in the inside form."""
     check_schema(table, data.schema)
@@ -79,6 +86,7 @@ def rows_of(table: TableInfo, data: pa.Table) -> list[dict]:
         array = to_inside(data.column(column.name), column.type.base)
         if column.type.name == "date":
             array = array.cast(pa.int32())
+            check_dates(table, column.name, *pc.min_max(array).as_py().values())
         if not column.type.optional and array.null_count:
             raise RunError(f"{table.name}.{column.name} has missing values, and its type {column.type} allows none; write `{column.type}?`")
         columns[column.name] = array.to_pylist()

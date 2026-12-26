@@ -89,7 +89,7 @@ An operation is ⊥ if an operand is ⊥. The exceptions are `same as`, and:
 - `x in (a, b)` is true if x equals a member, else ⊥ if x or a member is ⊥, else false.
 - `least` and `greatest` skip ⊥. They are ⊥ only if all operands are.
 
-`where`, `having` and `f(… where c)` take exactly what is true.
+`where`, `having`, `split when`, `expect` and `f(… where c)` take exactly what is true. So there the first operand of an `and` that is not true settles it, also if it is ⊥.
 
 ### 2.4 Arithmetic
 
@@ -261,7 +261,7 @@ The result of an `if` has a `?` if one of the two has one. That of `otherwise`, 
 
 `x in (a, b)` and `not in` are comparisons and give a `bool`: each member must be comparable with x (2.2), and nothing is converted or rounded. It has a `?` if x or a member has one: `2 in (1, missing)` is ⊥, `1 in (1, missing)` is true. `T₁ or T₂` needs common types too, but never an int or decimal with a float. A column has a `?` there if it has one in any of them.
 
-The expression for a key or series column, in `T[…]` and `T of …`, has the type of that column, or one that it holds without loss: an int for a decimal, never a float for an int. It may have a `?` where the column has none, and ⊥ then finds nothing.
+The expression for a key or series column, in `T[…]` and `T of …`, has the type of that column, or one that it holds without loss: an int for a decimal, never a float for an int. It may have a `?` where the column has none, and ⊥ then finds nothing. Neither does a number that the column has no room for.
 
 **Where a `?` comes from.** An expression has no `?` only if a rule here shows that it is never ⊥. In particular it has one:
 
@@ -351,7 +351,7 @@ They pick rows of the table being made as they are in step 5: those that passed 
 
 ### 6.6 Errors when a program runs
 
-A result outside its type, a violated key, a second row for `single`, a zone function outside of its years, a lossy conversion, and a violated `expect` make the program fail. An error counts if and only if the evaluation described here meets it: rows dropped by `where` compute no columns, and a `let` that nothing uses is not computed.
+A result outside its type, a violated key, a second row for `single`, a zone function outside of its years, a lossy conversion, and a violated `expect` make the program fail. An error counts if and only if the evaluation described here meets it: rows dropped by `where` compute no columns, and a `let` that nothing uses is not computed. A column of a table counts, also if no other table reads it.
 If there are several errors, it is open which one is reported.
 
 ## 7. What a row may know

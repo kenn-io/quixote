@@ -17,7 +17,7 @@ from .core import (BOOL, DATE, DURATION, FLOAT, INSTANT, INT, MISSING, OWN, PERI
                    Column, ColumnInfo, Definition, Expr, Grid, IsThere, Line, Literal, Members, Own, Parameter, Pick, Picked, Row, Rows,
                    Shift, TableInfo, Type, walk)
 from .known import Known, settle
-from .syntax import Input, Node, Program, SanchoError, Table, parse
+from .syntax import Input, Node, SanchoError, Table, parse
 from .zones import day_of, exists
 
 SIMPLE = {t.name: t for t in (BOOL, INT, FLOAT, TEXT, INSTANT, DURATION, TIME, DATE)}
@@ -1055,7 +1055,8 @@ class TableMaker:
         if value.type.base == wanted.base:
             return value
         if functions.holds(wanted, value.type):
-            return functions.convert(value, wanted.may_miss(value.type.optional), node)
+            # A number is compared as it is. One that the column has no room for finds nothing.
+            return value if value.type.is_number else functions.convert(value, wanted.may_miss(value.type.optional), node)
         self.fail(f"{table.name} is found by {wanted.base}, and this is {value.type.base}", node)
 
     def cut(self, parts: list[tuple[str, Node]], line: Rows, scope: Scope) -> None:
@@ -1492,9 +1493,6 @@ class TableMaker:
             value = Pick(picked, value, value.type.may_miss(optional))
         return value
 
-    def column_of(self, table: TableInfo, name: str, node: Node) -> ColumnInfo:
-        return table.columns.get(name) or self.fail(f"{table.name} has no column {name!r}", node, self.similar(name, table.columns))
-
     def walked_column(self, node: Node, row: Row, names: dict[str, Name] | None, scope: Scope) -> Expr:
         if names is None:
             return self.read(RowRef(row.table, self.reader(row, scope.facts)), node.name, node, scope)
@@ -1600,7 +1598,7 @@ class TableMaker:
             self.fail("a period cannot be negative", node, "subtract it from a date")
         if not value.type.is_number and value.type.name != "duration":
             self.fail(f"{value.type} has no negative", node)
-        if isinstance(value, Literal):
+        if isinstance(value, Literal) and value.value != -2**63:  # The least int has no counterpart, and that is an error where it is asked for.
             # A Decimal of Python rounds a minus to 28 digits.
             return Literal(value.value.copy_negate() if isinstance(value.value, Decimal) else -value.value, value.type)
         return Call("negate", [value], value.type)

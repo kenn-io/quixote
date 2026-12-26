@@ -16,18 +16,20 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import quixote as qe
 
+from . import errors
 from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, Literal, Members, Own, Parameter, Pick, Picked,
                    Rows, Shift, TableInfo, Type, fingerprint, walk)
-from .data import RunError, check_schema, to_inside, to_outside
+from .data import RunError, check_dates, check_schema, to_inside, to_outside
 from .known import conjuncts
-from .scalar import (BOOLEAN, DATE32, FIRST_DAY, INT64, LAST_DAY, WIDE, Unsupported, alike, all_of, as_float, can_fail, compare, day_plus, either,
-                     engine_type, floor_mod, if_present, insist, literal, reach_of, scalar)
-from .zones import date_of, zone
+from .numeric import INT64, WIDE, as_float, compare, join_keys, looks_like_a_number, summed
+from .scalar import (DATE32, FIRST_DAY, LAST_DAY, Unsupported, all_of, day_plus, either, engine_type, floor_mod, if_present, insist, literal,
+                     reach_of, scalar, surely)
+from .zones import FIRST, LAST, date_of, zone
 
-SUM = Type("decimal", 38, 0)
-REACHED = {"instant", "date", "int", "duration"}  # The types with a range that the compiler looks for.
+REACHED = {"instant", "date", "int", "duration", "decimal"}  # The types with a range that the compiler looks for.
 WIDE_TYPE = Type("decimal", 19, 0)
 IN_ORDER = {"first", "last", "arg_min", "arg_max", "decayed_mean", "place"}  # Their result depends on the order of the rows.
 _numbers = itertools.count()
@@ -83,19 +85,19 @@ class Piece:
     """An aggregate in terms of the engine: what it computes, and what to make of these columns."""
     parts: list[qe.Expr]
     finish: Callable[[list[qe.Expr]], qe.Expr]
-    wide: Type | None = None  # The type of what `finish` makes, if a row that needs the result has to see first whether it fits.
 
 
 class Compiler:
     def __init__(self, program: Checked, sources: dict[str, object], parameters: dict[str, object] | None = None,
                  session: qe.Session | None = None):
         self.program, self.session = program, session or qe.Session()
+        self.shared = session is not None  # Whether the queries that are given can take part in a larger one.
         self.sources = sources
         self.parameters = parameters or {}
         self.done: dict[TableInfo, Compiled] = {}
         # A message, or what makes one of a wrong row, and a query that finds rows only if something is wrong.
         self.checks: list[tuple[str | Callable[[dict], str], qe.Query]] = []
-        self.reasons: list[tuple[str, qe.Query]] = []  # The same for what is wrong only if a row needs it. Asked after an error.
+        self.reasons: list[Callable[[], str | None]] = []  # Asked after an error: what the program did wrong, if it was this.
         self.once: dict[TableInfo, tuple[qe.Query, dict[str, str]]] = {}
         self.opened = 0  # Counts the tables that were opened for the table that is being made,
         self.numbered: set[int] = set()  # and says which of them need numbered rows.
@@ -124,15 +126,15 @@ class Compiler:
 
     def reason(self, error: ValueError) -> str | None:
         """What the program did to make the engine fail."""
-        for message, check in self.reasons:
+        for ask in self.reasons:
             try:
-                if check.limit(1).collect().num_rows:
-                    return message
+                if found := ask():
+                    return found
             except ValueError:
                 continue  # Something else fails before it.
-        if "integer division" in str(error):  # This is how `insist` and `require` fail.
-            return "a conversion would change a number, or a date is outside of the years that it can have here"
-        return None
+        if "already been executed" in str(error):
+            return "the query for an input can run only once; give the table itself, or register it in the session"
+        return "a date is outside of the years 1970 to 2199, for which time zones are defined" if "integer division" in str(error) else None
 
     def table(self, table: TableInfo) -> Compiled:
         if table not in self.done:
@@ -165,18 +167,29 @@ class Compiler:
         if table.name not in self.sources:
             raise RunError(f"there are no data for the input {table.name}")
         source = self.sources[table.name]
+        if isinstance(source, qe.Query) and not self.shared:
+            # It belongs to a session of its own, and may run only once.
+            there = {f.name for f in source.schema.fields}
+            source = (source.select(*table.columns) if there >= set(table.columns) else source.limit(0)).to_arrow()
         if isinstance(source, pa.Table):
             check_schema(table, source.schema)
             for column in table.columns.values():
                 if not column.type.optional and source.column(column.name).null_count:
                     raise RunError(f"{table.name}.{column.name} has missing values, and its type {column.type} allows none; write `{column.type}?`")
             inside = pa.table({name: to_inside(source.column(name), column.type.base) for name, column in table.columns.items()})
+            for column in table.columns.values():
+                if column.type.name == "date":
+                    check_dates(table, column.name, *pc.min_max(inside[column.name].cast(pa.int32())).as_py().values())
             name = new_name(table.name)
             self.session.register(name, inside)
             given = query = self.session.sql(f'FROM "{name}"')
         else:
             query = source if isinstance(source, qe.Query) else self.session.scan_parquet(source)
             given, query = query, self.converted(table, query)
+            for column in table.columns.values():
+                if column.type.name == "date":
+                    day, first, last = qe.col(column.name), date_of(FIRST_DAY), date_of(LAST_DAY)
+                    self.checks.append((f"{table.name}.{column.name} has a date that is not between the years 1 and 9999", given.select(day).filter((day < first) | (day > last))))
             empty = [f.name for f in query.schema.fields if f.nullable and not table.columns[f.name].type.optional]
             if empty:  # Asked of the data as they are, where the statistics of a file can answer.
                 self.checks.append((functools.partial(self.missing, table), given.select(*empty).filter(either(*(qe.col(name).is_null() for name in empty)))))
@@ -193,7 +206,7 @@ class Compiler:
             limits = given.select(qe.col(name).min().alias("low"), qe.col(name).max().alias("high")).collect().to_arrow()
             ends = limits if isinstance(source, pa.Table) else pa.table({end: to_inside(limits[end], kind) for end in ("low", "high")})
             low, high = (ends[end].cast(pa.int32()) if kind.name == "date" else ends[end] for end in ("low", "high"))
-            return (low[0].as_py(), high[0].as_py()) if low[0].is_valid else (0, 0)
+            return (math.floor(low[0].as_py()), math.ceil(high[0].as_py())) if low[0].is_valid else (0, 0)
 
         rows = functools.cache(lambda: given.select(qe.count_rows().alias("rows")).collect().to_arrow()["rows"][0].as_py())
         return Compiled(query, [*((name, False) for name in table.series), *table.order], reach=reach, rows=rows)
@@ -253,6 +266,48 @@ class Compiler:
         return [(name, down) for name, down in compiled.sort if name not in known]
 
 
+class Ranges:
+    """What the values of a table that is being made can be, from the ranges of the data that it is made of."""
+
+    def __init__(self, compiler: Compiler, table: TableInfo):
+        self.compiler, self.table = compiler, table
+        self.values = {**dict(table.keys), **{name: value for _, name, value, _ in table.roles}, **dict(table.equations)}
+        self.own = functools.cache(self.own)
+
+    def of(self, e: Expr) -> tuple[int, int] | None:
+        """The least and the largest value of an expression, or None if nothing is known of them."""
+        return reach_of(e, self.column, self.rows)
+
+    def own(self, name: str) -> tuple[int, int] | None:
+        """Of a column of the table itself."""
+        grid = self.table.grid
+        if grid is not None and name == grid.name:
+            return self.of(Call("least", [grid.begin, grid.stop], grid.begin.type))
+        return self.of(self.values[name]) if name in self.values else None
+
+    def column(self, column: Column) -> tuple[int, int] | None:
+        if isinstance(column, Held):
+            return self.of(column.value) if column.value is not None else None
+        if column.type.name not in REACHED:
+            return None
+        if column.row.kind == "own":
+            return self.own(column.name)
+        table = self.table.sources[column.row.index] if column.row.kind == "source" else column.row.table
+        return self.compiler.table(table).reach(column.name) if table is not None else None
+
+    def rows(self, e: Aggregate) -> int | None:
+        """How many rows the line of an aggregate can have at most."""
+        table = e.line.table if isinstance(e.line, Rows) else e.line.row.table
+        return self.compiler.table(table).rows() if table is not None else self.most_rows()
+
+    def most_rows(self) -> int | None:
+        """How many rows the table can have."""
+        found = [self.compiler.table(source).rows() for source in self.table.sources]
+        if self.table.kind == "grid" or None in found:
+            return None
+        return 1 if self.table.kind == "one" else math.prod(found)
+
+
 class Frame:
     """A query whose rows are the current rows of expressions."""
 
@@ -262,16 +317,13 @@ class Frame:
         self.own: dict[str, str] = {}
         self.bound: dict[int, dict[str, str]] = {}
         self.equations: dict[str, Expr] = {}
-        self.finished: dict[str, str] = {}  # Fingerprints of windows and aggregates, and their columns.
-        self.wide: dict[str, Type] = {}  # Such columns that hold a number in a wider type, and the type of the result.
+        self.finished: dict[str, str] = {}  # Fingerprints of what is computed already, above all windows and aggregates, and their columns.
+        self.kept = False  # Whether functions of a row are among them.
         self.clock: Type | None = None  # Of the first order column.
-        self.table: TableInfo | None = None  # The table that is being made of these rows.
-        self.most: Callable[[], int | None] = lambda: None  # How many rows it can have.
+        self.ranges: Ranges | None = None  # What the values of the table that is being made can be.
         self.rows: dict[str, tuple[dict[str, str], str | None]] = {}  # Picked rows: their columns, and whether they are there.
-        self.copies: dict[str, str] = {}  # How many rows `single` has found.
-        self.doubtful: dict[str, list[str]] = {}  # The limits of picked rows that can fail.
         self.times: str | None = None  # The time of the rows, if it is not the first column of their order.
-        self.reach: dict[str, Callable[[], tuple[int, int] | None]] = {}  # By column; asked only if something depends on it.
+        self.span: Callable[[], tuple[int, int] | None] = lambda: None  # The least and the largest time.
         self.series: list[str] = []
         self.order: list[tuple[str, bool]] = []
         self.further: list[tuple[str, bool]] | None = None  # What decides between such rows before their number does.
@@ -317,19 +369,9 @@ class Frame:
             name = self.finished.get(key)
             if name is None:
                 value = self.get(e)
-                name = self.finished.get(key)
-                if name is None or name in self.wide:
-                    name = self.add(value)
+                name = self.finished.get(key) or self.add(value)
                 self.finished[key] = name
-        return self.settled(name)
-
-    def settled(self, name: str) -> str:
-        """The column of a finished result in its own type."""
-        return self.add(self.result(name)) if name in self.wide else name
-
-    def result(self, name: str) -> qe.Expr:
-        """A finished result. A sum that does not fit is an error only here, where a row needs it."""
-        return qe.col(name).cast(engine_type(self.wide[name])) if name in self.wide else qe.col(name)
+        return name
 
     def number(self, order: list[tuple[str, bool]]) -> str:
         """A column that counts the rows from 1, in an order that is the same on every run."""
@@ -341,35 +383,11 @@ class Frame:
         if e.row.kind == "own":
             if e.name not in self.own:
                 self.own[e.name] = self.column(self.equations[e.name])
-                self.remember_reach(self.own[e.name], self.equations[e.name])
             return self.own[e.name]
         return (self.sources[e.row.index] if e.row.kind == "source" else self.bound[e.row.number])[e.name]
 
     def reach_of(self, e: Expr) -> tuple[int, int] | None:
-        def column(c: Column):
-            if c.row.kind == "bound" and c.row.number not in self.bound:
-                return self.compiler.table(c.row.table).reach(c.name) if c.row.table is not None else None
-            found = self.reach.get(self.where(c))
-            return found() if found else None
-        return reach_of(e, column, self.rows_of)
-
-    def rows_of(self, e: Aggregate) -> int | None:
-        """How many rows the line of an aggregate can have at most."""
-        line = e.line
-        table = line.table if isinstance(line, Rows) else line.row.table if isinstance(line, Members) else self.table
-        return self.compiler.table(table).rows() if table is not None and table in self.compiler.done else self.most() if table is self.table else None
-
-    def can_fail(self, e: Expr) -> bool:
-        return can_fail(e, self.reach_of)
-
-    def remember_reach(self, column: str, e: Expr) -> None:
-        if e.type.name in REACHED and column not in self.reach:
-            self.reach[column] = functools.cache(lambda: self.reach_of(e))
-
-    def sum_fits(self, e: Aggregate) -> bool:
-        """Whether no sum of these values can leave its type: if all rows together, each with the largest value, stay in it."""
-        found = self.reach_of(e)
-        return found is not None and -2**63 < found[0] and found[1] < 2**63
+        return self.ranges.of(e)
 
     # Expressions
 
@@ -381,17 +399,56 @@ class Frame:
         if isinstance(e, Column):
             return qe.col(self.where(e))
         if isinstance(e, Call):
+            if self.kept and (name := self.finished.get(fingerprint(e))) is not None:
+                return qe.col(name)
+
             def reach(part: Expr) -> tuple[int, int]:
                 found = self.reach_of(part)
                 every = (-2**63, 2**63 - 1)
                 return found or (every if part.type.name == "instant" else (-10**7, 10**7))
-            return scalar(e, [self.get(arg) for arg in e.args], reach, lambda: self.reach_of(e))
+            if e.name == "fails":
+                return self.fails(e.args[0])
+            return scalar(e, [self.get(arg) for arg in e.args], reach, lambda: surely(e, self.reach_of))
         if isinstance(e, (Pick, IsThere)):
             return self.picked(e)
         key = fingerprint(e)
         if key not in self.finished:
             self.compute(e)
-        return self.result(self.finished[key])
+        return qe.col(self.finished[key])
+
+    def fails(self, step: Call) -> qe.Expr:
+        """Whether a function has no result although all its arguments are there."""
+        there = [self.get(arg).is_not_null() for arg in step.args if arg.type.optional]
+        if step.args[0].type.name == "text":  # What is no number at all is missing, and no error.
+            there.append(looks_like_a_number(self.get(step.args[0]), step.name))
+        if reads(step) <= {"row", *(number for number, names in self.bound.items() if set(names.values()) <= set(self.columns))}:
+            self.kept = True  # Who asks whether there is a result will ask for the result as well.
+            self.column(step)
+        return qe.coalesce(all_of(self.get(step).is_null(), *there), False)
+
+    def doubtful(self, step: Expr) -> bool:
+        """Whether a step that can fail can do so with these data."""
+        return not surely(step, self.reach_of) if isinstance(step, (Call, Aggregate)) else True
+
+    def error(self, e: Expr, condition: bool = False) -> Expr | None:
+        return (errors.of_condition if condition else errors.error)(e, self.doubtful)
+
+    def demand(self, parts: list[tuple[str, Expr]], condition: bool = False) -> None:
+        """Lets the query fail if the evaluation of one of these is an error for a row. Until then the value is missing there."""
+        found = [(what, e, wrong) for what, e in parts if (wrong := self.error(e, condition)) is not None]
+        if not found:
+            return
+        bad = self.get(errors.either(*(wrong for *_, wrong in found)))
+        before = self.copy()
+        self.filter(qe.lit(1).int_divide(qe.if_else(bad, 0, 1)) == 1)
+
+        def reason() -> str | None:
+            """What was wrong, if it was one of these."""
+            for what, e, wrong in found:
+                if before.query.filter(before.get(wrong)).limit(1).collect().num_rows:
+                    return f"{what}: {' or '.join(dict.fromkeys(errors.describe(step) for step in walk(e) if errors.can_fail(step) and self.doubtful(step)))}"
+            return None
+        self.compiler.reasons.append(reason)
 
     def parameter(self, e: Parameter) -> qe.Expr:
         kind, default = self.compiler.program.parameters[e.name]
@@ -482,11 +539,10 @@ class Frame:
                 some = qe.count_rows() if takes is None else qe.if_else(takes, 1, qe.lit_null(INT64)).count()
                 return Piece([some], lambda c: qe.coalesce(c[0], 0))
             return Piece([first.count()], lambda c: qe.coalesce(c[0], 0))
-        if name == "sum":
-            if e.type.name in ("int", "duration") and not current.sum_fits(e):  # The engine adds an Int64 without a look at what no longer fits.
-                return Piece([first.cast(WIDE).sum()], lambda c: qe.coalesce(c[0].cast(engine_type(SUM)), literal(0, SUM)), SUM)
-            zero = literal(0 if e.type.name != "float" else 0.0, e.type.base)
-            return Piece([first.sum()], lambda c: qe.coalesce(c[0].cast(engine_type(e.type)), zero))
+        if name in ("sum", "overflows"):
+            kind = Type("decimal", 38, kinds[0].scale) if kinds[0].name == "decimal" else kinds[0].base
+            parts, total, too_large = summed(first, kind, surely(Aggregate("sum", e.line, e.args, kind), current.reach_of))
+            return Piece(parts, total if name == "sum" else too_large)
         if name in ("mean", "std"):
             values = [as_float(arg, kind) for arg, kind in zip(args, kinds)]
             if e.options.get("weighted"):  # The product is missing if one of the two is, so only the weight must know.
@@ -511,26 +567,7 @@ class Frame:
             return Piece([as_float(first, kinds[0]).quantile_cont(e.options.get("share", 0.5))], lambda c: c[0])
         if name == "corr":
             x, y = (as_float(arg, kind) for arg, kind in zip(args, kinds))
-            varies = lambda c: (c[0] != c[1]) & (c[2] != c[3])
-            ends = [x.min(), x.max(), y.min(), y.max()]
-            if way == "group":
-                return Piece([*ends, x.corr(y)], lambda c: if_present(varies(c), c[4], e.type))
-            if way != "window":
-                return None
-            # The variance of the sum has the covariance in it, if both sides count about alike. One side is taken at a few
-            # scales, and each row chooses the one that suits its own window. Nothing outside of that window can matter.
-            scales = [2.0**k for k in range(-60, 61, 20)]
-
-            def correlation(c: list[qe.Expr]) -> qe.Expr:
-                sx, sy, sums = c[4], c[5], c[6:]
-                wanted, scale, both = sy / sx, qe.lit(scales[-1]), sums[-1]
-                for k in reversed(range(len(scales) - 1)):
-                    near = wanted < scales[k] * 2.0**10
-                    scale, both = qe.if_else(near, scales[k], scale), qe.if_else(near, sums[k], both)
-                a = sx * scale
-                value = (both * both - a * a - sy * sy) / (a * sy * 2.0)
-                return if_present(varies(c), qe.if_else(value.is_nan(), value, qe.greatest(qe.least(value, 1.0), -1.0)), e.type)
-            return Piece([*ends, x.stddev_samp(), y.stddev_samp(), *((x * scale + y).stddev_samp() for scale in scales)], correlation)
+            return Piece([x.min(), x.max(), y.min(), y.max(), x.corr(y)], lambda c: if_present((c[0] != c[1]) & (c[2] != c[3]), c[4], e.type)) if way == "group" else None
         return None
 
     def finish(self, items: list[tuple[Aggregate, Piece, list[str], qe.Expr | None]]) -> None:
@@ -538,11 +575,9 @@ class Frame:
         exprs = []
         for e, piece, names, full in items:
             value = piece.finish([qe.col(name) for name in names])
-            exprs.append(value if full is None else if_present(full, value, piece.wide or e.type))
-        for (e, piece, *_), name in zip(items, self.add_all(exprs, "agg")):
+            exprs.append(value if full is None else if_present(full, value, e.type))
+        for (e, *_), name in zip(items, self.add_all(exprs, "agg")):
             self.finished[fingerprint(e)] = name
-            if piece.wide:
-                self.wide[name] = e.type
 
     # Windows over the rows of this table
 
@@ -643,7 +678,7 @@ class Frame:
             order = self.order[:1]
         if line.way == "within" and e.function in IN_ORDER:
             frame = qe.rows_between(None, None)
-        piece = self.piece(e, self, "window", partition)
+        piece = self.correlation(e, partition, order, frame) if e.function == "corr" else self.piece(e, self, "window", partition)
         if piece is None:
             return None
         full = None
@@ -654,12 +689,49 @@ class Frame:
                 full.append(qe.if_else(gap, 1, qe.lit_null(INT64)).count())
         return (partition, order, frame, how), piece, full
 
+    def correlation(self, e: Aggregate, partition: list[str], order: list[tuple[str, bool]], frame) -> Piece:
+        """The engine has no correlation for windows. But the variance of a sum has the covariance in it, exactly enough if both
+        sides vary about alike. So each side is taken at some scales, powers of 1024, and each row chooses those that suit its own
+        window. Which ones occur is asked beforehand. Nothing outside of a window can matter for its result."""
+        x, y = (as_float(arg, a.type) for arg, a in zip(self.masked(e, self)[0], e.args))
+        ends = [x.min(), x.max(), y.min(), y.max()]
+
+        def spread(low: qe.Expr, high: qe.Expr) -> qe.Expr:
+            return qe.if_else(qe.greatest(-low, high) > 1e307, high / 2.0 - low / 2.0, high - low)
+
+        def level(low: qe.Expr, high: qe.Expr) -> qe.Expr:
+            return spread(low, high).ln() / (10 * math.log(2.0))
+        asked = self.copy()
+        if self.by_time(e):
+            asked.settle()
+        low_x, high_x, low_y, high_y = (qe.col(name) for name in asked.add_window(ends, partition, order, frame))
+        varying = (low_x != high_x) & (low_y != high_y) & spread(low_x, high_x).is_finite() & spread(low_y, high_y).is_finite()
+        found = asked.query.filter(varying).select(level(low_x, high_x).floor().alias("x"), level(low_y, high_y).floor().alias("y")).distinct().collect().to_arrow()
+        scales = sorted(zip(found["x"].to_pylist(), found["y"].to_pylist())) or [(0.0, 0.0)]
+
+        def scaled(side: qe.Expr, k: float) -> qe.Expr:
+            """The side with a spread between 1 and 1024. No window with such a spread has a number beyond 2^64."""
+            power = int(-10 * k)
+            value = side * 2.0 ** (power // 2) * 2.0 ** (power - power // 2)
+            return qe.if_else(value.abs() >= 2.0**64, 0.0, value)
+        xs, ys = (sorted({pair[side] for pair in scales}) for side in (0, 1))
+        parts = [*ends, *(scaled(x, k).stddev_samp() for k in xs), *(scaled(y, k).stddev_samp() for k in ys), *((scaled(x, a) + scaled(y, b)).stddev_samp() for a, b in scales)]
+
+        def result(c: list[qe.Expr]) -> qe.Expr:
+            at_x, at_y, value = level(c[0], c[1]), level(c[2], c[3]), qe.lit(math.nan)
+            for n, (a, b) in enumerate(scales):
+                sx, sy, both = c[4 + xs.index(a)], c[4 + len(xs) + ys.index(b)], c[4 + len(xs) + len(ys) + n]
+                near = (at_x >= a - 1e-6) & (at_x < a + 1 + 1e-6) & (at_y >= b - 1e-6) & (at_y < b + 1 + 1e-6)
+                value = qe.if_else(near, qe.greatest(qe.least((both * both - sx * sx - sy * sy) / (sx * sy * 2.0), 1.0), -1.0), value)
+            finite = spread(c[0], c[1]).is_finite() & spread(c[2], c[3]).is_finite()
+            return if_present((c[0] != c[1]) & (c[2] != c[3]), qe.if_else(finite, value, math.nan), e.type)
+        return Piece(parts, result)
+
     def moments(self, column: str) -> str:
         """The times of a column as the engine's timestamps. A day is over at its end, and not all are equally long."""
         time = qe.col(column)
         if self.clock is not None and self.clock.name == "date":
-            found = self.reach.get(column)
-            time = day_plus(time, zone(self.clock.zone).end, found() if found and found() else (FIRST_DAY, LAST_DAY))
+            time = end_of_day(time, self.clock, self.span())
         return self.add(time.cast(qe.Type.timestamp("ns")))
 
     @staticmethod
@@ -773,8 +845,7 @@ class Frame:
         sign = -1 if line.way == "last" else 1
         if isinstance(line.span, int):
             limit = mine + sign * line.span
-            found = self.reach.get(self.order[0][0])
-            low, high = found and found() or (-2**63, 2**63 - 1)
+            low, high = self.span() or (-2**63, 2**63 - 1)
             if low < line.span - 2**63 if sign < 0 else high > 2**63 - 1 - line.span:  # Where there is no such instant, there is no limit.
                 return (mine < line.span - 2**63) | (other > limit) if sign < 0 else (mine > 2**63 - 1 - line.span) | (other <= limit)
         else:
@@ -791,9 +862,9 @@ class Frame:
         return self.finished["number"]
 
     def inherit(self, other: Frame) -> None:
-        for name in ("sources", "own", "equations", "finished", "wide", "rows", "copies", "doubtful", "reach", "series"):
+        for name in ("sources", "own", "equations", "finished", "rows", "series"):
             setattr(self, name, getattr(other, name).copy())
-        self.times, self.clock, self.table, self.most = other.times, other.clock, other.table, other.most
+        self.times, self.span, self.clock, self.ranges, self.kept = other.times, other.span, other.clock, other.ranges, other.kept
         self.bound = dict(other.bound)
 
     # Joins
@@ -945,7 +1016,7 @@ class Frame:
         table = line.table
         frame, names = open_table(self.compiler, table)
         frame.bound = {**self.bound, line.row.number: names}
-        frame.clock, frame.table, frame.most = table.clock, table, self.compiler.table(table).rows
+        frame.clock, frame.ranges, frame.span = table.clock, self.ranges, lambda: self.compiler.table(table).reach(table.order[0][0])
         frame.order = [(names[name], down) for name, down in table.order]
         frame.ties = [key for key in frame.before if key[0] not in {name for name, _ in frame.order}]
         frame.moved = bool(frame.ties) or not self.compiler.table(table).steady
@@ -957,42 +1028,37 @@ class Frame:
         found = Lookup(line, other)
         names = other.bound[line.row.number]
         for column, value in line.keys:
-            found.equal.append((self.column(value), names[column], table.columns[column].type.optional and value.type.optional))
+            theirs = Column(line.row, column, table.columns[column].type)
+            self.match(found, value, theirs, Call("same", [value, theirs], Type("bool")))
         parts = conjuncts(line.condition) if line.condition is not None else []
         if further is not None and line.last is None:
             parts += conjuncts(further)
         elif further is not None:
             found.later.append(further)
-        careful = [part for part in parts if self.can_fail(part)]  # Only for the rows that all the others leave.
         for part in parts:
-            if part in careful:
-                continue
             if reads(part) <= mine:
                 other.filter(other.get(part))
             elif isinstance(part, Call) and part.name in ("==", "same") and (sides := self.sides(part, mine)):
-                left, right = sides
-                a, b = self.get(left), other.get(right)
-                if left.type.base != right.type.base:
-                    if {left.type.name, right.type.name} == {"int", "float"}:
-                        found.rest.append(part)  # Two different ints can be the same float.
-                    a, b = alike(a, b, left.type, right.type)
-                    pair = self.add(a), other.add(b)
-                else:
-                    pair = self.column(left), other.column(right)
-                found.equal.append((*pair, part.name == "same" and left.type.optional and right.type.optional))
+                self.match(found, *sides, part)
             else:
                 found.rest.append(part)
-        if careful:
-            found.careful = in_turn(careful)
-            found.rest.append(found.careful)
         for op, value in line.cut:
-            if self.can_fail(value):
-                found.limits.append(self.column(value))
             if op == "known":
                 found.known.append(value)
             else:
                 found.cut.append((op, value))
         return found
+
+    def match(self, found: Lookup, left: Expr, right: Expr, part: Call) -> None:
+        """Joins by an equation of a value of this row and one of the other."""
+        if left.type.base == right.type.base:
+            pair = self.column(left), found.other.column(right)
+        else:
+            a, b, exact = join_keys(self.get(left), found.other.get(right), left.type, right.type)
+            pair = self.add(a), found.other.add(b)
+            if not exact:
+                found.rest.append(part)
+        found.equal.append((*pair, part.name == "same" and left.type.optional and right.type.optional))
 
     @staticmethod
     def sides(part: Call, mine: frozenset) -> tuple[Expr, Expr] | None:
@@ -1013,20 +1079,16 @@ class Frame:
         if key not in self.rows:
             self.rows[key] = self.find(picked)
         columns, there = self.rows[key]
-        sure = [qe.coalesce(qe.col(self.copies[key]), 1) == 1] if key in self.copies else []  # A second row is an error only where someone asks.
-        once = all_of(*sure, *map(works, self.doubtful.get(key, []))) if sure or self.doubtful.get(key) else None
         if isinstance(e, IsThere):
-            return qe.col(there) if once is None else insist(qe.col(there), once, BOOLEAN)
+            return qe.col(there)
         self.bound[line.row.number] = columns
         value = self.get(e.value)
-        value = value if isinstance(e.value, Column) and e.value.row is line.row else if_present(qe.col(there), value, e.type)
-        return value if once is None else insist(value, once, engine_type(e.type))
+        return value if isinstance(e.value, Column) and e.value.row is line.row else if_present(qe.col(there), value, e.type)
 
     def find(self, picked: Picked) -> tuple[dict[str, str], str]:
         """Joins the row that is picked. Gives its columns, and a column that says whether there is one."""
         line = picked.line
         found = self.analyze(line, picked.condition)
-        self.doubtful[fingerprint(picked)] = found.limits
         names = found.other.bound[line.row.number]
         if picked.way == "key":
             return self.find_by_key(found, names)
@@ -1037,9 +1099,6 @@ class Frame:
     def masked_row(self, names: dict[str, str], there: qe.Expr, table: TableInfo) -> tuple[dict[str, str], str]:
         """The columns of a row, missing where it is not there."""
         made = self.add_all([if_present(there, qe.col(new), table.columns[name].type) for name, new in names.items()] + [there], "p")
-        for (name, new), mine in zip(names.items(), made):
-            if new in self.reach:
-                self.reach[mine] = self.reach[new]
         return dict(zip(names, made)), made[-1]
 
     def find_by_key(self, found: Lookup, names: dict[str, str]) -> tuple[dict[str, str], str]:
@@ -1048,11 +1107,10 @@ class Frame:
         left_on, right_on, query = self.key_columns(found)
         joined, columns = self.join(query, left_on, right_on, None, [*self.columns, *other.columns], "left")
         self.query, self.columns = joined, columns
-        self.reach |= other.reach
         there = qe.col(mark).is_not_null()
         if found.cut or found.known or found.rest:
             self.bound[found.line.row.number] = names
-            there = there & qe.coalesce(self.together(there, *self.cut_tests(found, names), parts=found.rest, careful=found.careful), False)
+            there = there & qe.coalesce(all_of(*self.cut_tests(found, names), *(self.get(part) for part in found.rest)), False)
             return self.masked_row(names, there, table)
         return names, self.add(there, "there")
 
@@ -1076,7 +1134,7 @@ class Frame:
         for value in found.known:
             time = qe.col(names[table.time])
             if table.clock.name == "date":
-                time = day_plus(time, zone(table.clock.zone).end, self.compiler.table(table).reach(table.time) or (-10**6, 10**6))
+                time = end_of_day(time, table.clock, self.compiler.table(table).reach(table.time))
             tests.append(time <= self.earlier(value, table.delay))
         return tests
 
@@ -1140,7 +1198,6 @@ class Frame:
             joined = joined.select(*self.columns, *(qe.col(right.get(name, name)).alias(name) for name in names.values()))
             columns = [*self.columns, *names.values()]
         self.query, self.columns = joined.select(*columns), columns
-        self.reach |= other.reach
         there = qe.col(time).is_not_null()
         if not far and not extra:
             return names, self.add(there, "there")
@@ -1172,17 +1229,11 @@ class Frame:
             pairs.filter(pairs.get(part))
         along = reverse(order) if picked.way == "last" else order
         number = pairs.add_window([qe.row_number()], [me], along, None)[0]
-        copies = []
-        if picked.way == "single":
-            copies = pairs.add_window([qe.count_rows()], [me], [], None)
-            self.compiler.reasons.append((f"line {table.line}: `single` found two rows of {table.name}", pairs.query.filter(qe.col(number) == 2)))
-            self.copies[fingerprint(picked)] = copies[0]
         key, mark = new_name("key"), new_name("there")
-        chosen = pairs.query.filter(qe.col(number) == 1).select(qe.col(me).alias(key), *names.values(), *copies, qe.lit(True).alias(mark))
-        columns = [*self.columns, *names.values(), *copies, mark]
+        chosen = pairs.query.filter(qe.col(number) == 1).select(qe.col(me).alias(key), *names.values(), qe.lit(True).alias(mark))
+        columns = [*self.columns, *names.values(), mark]
         self.query = self.query.join(chosen, left_on=me, right_on=key, how="left").select(*columns)
         self.columns = columns
-        self.reach |= found.other.reach
         return names, self.add(qe.col(mark).is_not_null(), "there")
 
     def whole_order(self) -> list[tuple[str, bool]]:
@@ -1208,7 +1259,6 @@ class Frame:
             left_on, right_on, query = left.bucket(found, names, left_on, right_on, query)
         pairs = Frame(self.compiler, *left.join(query, left_on, right_on, near, [*self.columns, *other.columns]))
         pairs.inherit(self)
-        pairs.reach |= other.reach
         pairs.bound[line.row.number] = names
         pairs.group = [self.numbered()]
         for part in found.after:
@@ -1219,23 +1269,16 @@ class Frame:
         simple, found.after = [], []
         for part in found.rest:
             is_simple = all(isinstance(x, (Column, Call, Literal, Parameter)) or fingerprint(x) in self.finished for x in walk(part))
-            (simple if is_simple and not (part is found.careful and found.after) else found.after).append(part)
-        return self.together(*self.cut_tests(found, names), parts=simple, careful=found.careful)
-
-    def together(self, *tests: qe.Expr, parts: list[Expr], careful: Expr | None) -> qe.Expr | None:
-        """All tests and conditions, and the careful one only where the others are true."""
-        tests = [*tests, *(self.get(part) for part in parts if part is not careful)]
-        if any(part is careful for part in parts):
-            last = self.get(careful)
-            return qe.if_else(qe.coalesce(all_of(*tests), False), last, False) if tests else last
+            (simple if is_simple else found.after).append(part)
+        tests = [*self.cut_tests(found, names), *(self.get(part) for part in simple)]
         return all_of(*tests) if tests else None
 
     def hoist(self, e: Expr, number: int) -> None:
+        """Computes the windows, aggregates and lookups inside that do not depend on the walked row, while there is one row for each."""
         if isinstance(e, (Literal, Parameter, Column)):
             return
-        if number not in reads(e):
-            if not isinstance(e, Call):
-                self.get(e)
+        if not isinstance(e, Call) and reads(e) <= {"row", *self.bound} - {number}:
+            self.get(e)
             return
         for part in e.parts():
             self.hoist(part, number)
@@ -1263,24 +1306,13 @@ class Frame:
 
     def of_rows(self, nodes: list[Aggregate]) -> None:
         """Aggregates of the same rows of another table."""
-        found = self.analyze(nodes[0].line)
-        self.of_found(found, nodes)
-        if found.limits:  # A limit that is an error counts, whether there are rows to compare with it or not.
-            for e in nodes:
-                key = fingerprint(e)
-                name = self.finished[key]
-                self.finished[key] = made = self.add(insist(qe.col(name), all_of(*map(works, found.limits)), engine_type(SUM if name in self.wide else e.type)))
-                if name in self.wide:
-                    self.wide[made] = self.wide[name]
-
-    def of_found(self, found: Lookup, nodes: list[Aggregate]) -> None:
-        line = found.line
+        line = nodes[0].line
+        found = self.analyze(line)
         names = found.other.bound[line.row.number]
         mine = frozenset([line.row.number])
         nodes = [node if node.line is line else rebind(node, line) for node in nodes]
         inside = [part for e in nodes for part in [*e.args, *([e.condition] if e.condition is not None else [])]]
-        # What can fail is only for the rows of the line. A sum of ints is checked where someone asks for it, one of decimals at once.
-        alone = all(reads(part) <= mine and not self.can_fail(part) for part in inside) and not any(e.type.name == "decimal" and self.can_fail(e) for e in nodes)
+        alone = all(reads(part) <= mine for part in inside)
         full = line.last[0] if line.last is not None and line.last[1] else None
         if alone and not found.rest:
             if not found.cut and not found.known and line.last is None:
@@ -1349,19 +1381,16 @@ class Frame:
             walked.append(copy)
         other.windows(walked)
         columns = {f"agg {i}": other.finished[fingerprint(copy)] for i, copy in enumerate(walked)}
-        kinds = [SUM if columns[f"agg {i}"] in other.wide else e.type for i, e in enumerate(nodes)]
         rows, there = self.find_asof(found, {**names}, False)
         exprs = []
         for i, e in enumerate(nodes):
             value = qe.col(columns[f"agg {i}"])
-            nothing = {"count": 0, "sum": 0, "any": False, "every": True}.get(e.function) if not full else None
+            nothing = {"count": 0, "sum": 0, "any": False, "every": True, "overflows": False}.get(e.function) if not full else None
             if nothing is not None:
-                value = qe.coalesce(value, literal(float(nothing) if e.type.name == "float" else nothing, kinds[i].base))
+                value = qe.coalesce(value, literal(float(nothing) if e.type.name == "float" else nothing, e.type.base))
             exprs.append(value)
-        for e, kind, name in zip(nodes, kinds, self.add_all(exprs, "agg")):
+        for e, name in zip(nodes, self.add_all(exprs, "agg")):
             self.finished[fingerprint(e)] = name
-            if kind is SUM:
-                self.wide[name] = e.type
         return True
 
     def of_pairs(self, found: Lookup, names: dict[str, str], nodes: list[Aggregate], full: int | None) -> None:
@@ -1376,7 +1405,7 @@ class Frame:
         if line.last is not None:
             self.keep_last(pairs, me, order, line.last[0])
         pairs.series, pairs.order, pairs.ties = [], order, []
-        pairs.times, pairs.clock = names.get(line.table.time), line.table.clock
+        pairs.times, pairs.clock, pairs.span = names.get(line.table.time), line.table.clock, lambda: self.compiler.table(line.table).reach(line.table.time)
         self.attach(pairs, [(e, e) for e in nodes], me, full)
 
     # Picked rows of this table
@@ -1418,8 +1447,6 @@ class Lookup:
     rest: list[Expr] = field(default_factory=list)
     after: list[Expr] = field(default_factory=list)  # Those of `rest` that need more than the two rows.
     later: list[Expr] = field(default_factory=list)  # A condition on the last n rows.
-    careful: Expr | None = None  # The part of `rest` that can fail, as one condition.
-    limits: list[str] = field(default_factory=list)  # Columns with the limits of the cut that can fail.
 
     def range(self):
         """The cut as distances from one time: (time, start, end, which ends count), if it has this form."""
@@ -1467,8 +1494,9 @@ def distance(e: Expr) -> tuple[Expr, int]:
 class Held(Column):
     """A value that already stands in a column of the frame."""
 
-    def __init__(self, name: str, kind: Type):
+    def __init__(self, name: str, kind: Type, value: Expr | None = None):
         super().__init__(_HELD, name, kind)
+        self.value = value
 
 
 class _Held:
@@ -1480,22 +1508,16 @@ _where = Frame.where
 Frame.where = lambda self, e: e.name if isinstance(e, Held) else _where(self, e)
 
 
-def in_turn(parts: list[Expr]) -> Expr:
-    """Conditions as one. Each is only evaluated where those before it are true."""
-    return parts[0] if len(parts) == 1 else Call("and", parts, Type("bool", optional=any(part.type.optional for part in parts)))
-
-
-def works(column: str) -> qe.Expr:
-    """True, and an error where the column is one."""
-    return qe.coalesce(qe.col(column).is_not_null(), True)
+def end_of_day(x: qe.Expr, clock: Type, reach: tuple[int, int] | None) -> qe.Expr:
+    """The end of the date of a row. That its zone has none is an error for every row."""
+    low, high = reach or (FIRST_DAY, LAST_DAY)
+    end = day_plus(x, zone(clock.zone).end, (low, high))
+    first, last = FIRST // 86_400, LAST // 86_400 - 1
+    return end if first <= low and high <= last else insist(end, (x >= date_of(first)) & (x <= date_of(last)), INT64)
 
 
 def floor_to(x: qe.Expr, size: int) -> qe.Expr:
     return x - floor_mod(x, size)
-
-
-def members_reach(frame: Frame, ends: Call) -> tuple[int, int] | None:
-    return frame.reach_of(ends)
 
 
 def walk_all(exprs: Iterable[Expr]) -> Iterable[Expr]:
@@ -1550,7 +1572,6 @@ def open_table(compiler: Compiler, table: TableInfo) -> tuple[Frame, dict[str, s
     hidden = [name for name, _ in compiled.sort if name not in table.columns]
     names = {name: new_name(name) for name in [*table.columns, *hidden]}
     frame = Frame(compiler, compiled.query.select(*(qe.col(name).alias(new) for name, new in names.items())), names.values())
-    frame.reach = {names[name]: functools.partial(compiled.reach, name) for name, column in table.columns.items() if column.type.name in REACHED}
     frame.before = [(names[name], down) for name, down in compiled.sort]
     frame.identity = compiler.opened, [] if compiled.steady else list(frame.before)
     if compiler.opened in compiler.numbered:
@@ -1568,24 +1589,28 @@ class Maker:
     """Compiles one table: the eight steps of section 4."""
 
     def __init__(self, compiler: Compiler, table: TableInfo):
-        self.compiler, self.table = compiler, table
+        self.compiler, self.table, self.ranges = compiler, table, Ranges(compiler, table)
 
     def make(self) -> Compiled:
         table = self.table
         frame = {"pair": self.pair, "grid": self.grid}.get(table.kind, self.rows)()
-        frame.equations = {**dict(table.keys), **{name: value for _, name, value, _ in table.roles}, **dict(table.equations)}
+        frame.equations = self.ranges.values
+        # An error counts in every column, also if nobody reads it.
+        values = [*((name, value) for _, name, value, _ in table.roles), *table.equations]
+        conditions, sorts = [("a condition", part) for e in table.having for part in conjuncts(e)], [("a sort", e) for e, _ in table.sort]
+        everything = [e for _, e in [*values, *conditions, *sorts]] + [e for e, _ in table.expects]
+        everything = [*(wrong for e in everything if (wrong := frame.error(e)) is not None), *everything]  # First what the values can be kept of.
         if table.is_group:
-            frame = self.group(frame)
-        everything = [*(e for _, e in table.equations), *table.having, *(e for e, _ in table.sort), *(e for e, _ in table.expects)]
+            frame = self.group(frame, everything)
         for _, name, value, _ in table.roles:
             frame.own[name] = frame.column(value)
-            frame.remember_reach(frame.own[name], value)
         if table.stated_key and not self.follows(table):
             twice = frame.query.group_by([frame.own[name] for name in table.own_key], [qe.count_rows().alias("copies#")]).filter(qe.col("copies#") > 1)
             self.compiler.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.own_key)})", twice))
         frame.series = [frame.own[name] for name in table.own_series]
         frame.order = [(frame.own[name], down) for name, down in table.own_order]
-        frame.clock, frame.table, frame.most = table.own_clock, table, self.most_rows
+        frame.clock = table.own_clock
+        frame.span = lambda: self.ranges.own(table.own_order[0][0])
         if table.kind == "row":
             source = table.sources[0]
             same = (source.series, source.order) == (table.own_series, table.own_order)
@@ -1599,19 +1624,16 @@ class Maker:
         for name, value in table.equations:
             if name not in frame.own:
                 frame.own[name] = frame.column(value)
-                frame.remember_reach(frame.own[name], value)
+        frame.demand([(f"{table.name}.{name}", value) for name, value in values])
         for condition, line in table.expects:
+            frame.demand([(f"line {line}", condition)], condition=True)
             wrong = frame.query.filter(~qe.coalesce(frame.get(condition), False))
             self.compiler.checks.append((f"line {line}: `expect` is not true for a row of {table.name}", wrong))
-        for condition in table.having:
+        for what, condition in conditions:
+            frame.demand([(f"{table.name}, {what}", condition)])
             frame.filter(frame.get(condition))
+        frame.demand([(f"{table.name}, {what}", e) for what, e in sorts])
         return self.publish(frame)
-
-    def most_rows(self) -> int | None:
-        found = [self.compiler.table(source).rows() for source in self.table.sources]
-        if self.table.kind == "grid" or None in found:
-            return None
-        return 1 if self.table.kind == "one" else math.prod(found)
 
     def follows(self, table: TableInfo) -> bool:
         """Whether a stated key needs no check: if it tells the rows of every source apart, it tells apart what is made of them."""
@@ -1670,19 +1692,13 @@ class Maker:
             names.setdefault(frame.own[name], name)
         hidden = [column for column, _ in keys if column not in names]
         query = frame.query.select(*(qe.col(frame.own[name]).alias(name) for name in table.columns), *hidden)
-        own, reaches = dict(frame.own), dict(frame.reach)
-
-        def reach(name: str) -> tuple[int, int] | None:
-            found = reaches.get(own[name])
-            return found() if found else None
-
-        return Compiled(query, [(names.get(column, column), down) for column, down in keys], unique and not sort, steady, reach, self.most_rows)
+        return Compiled(query, [(names.get(column, column), down) for column, down in keys], unique and not sort, steady, self.ranges.own, self.ranges.most_rows)
 
     # Steps 1 and 2
 
     def rows(self) -> Frame:
         frame, names = open_table(self.compiler, self.table.sources[0])
-        frame.sources = [names]
+        frame.sources, frame.ranges = [names], self.ranges
         frame.moved = not self.compiler.table(self.table.sources[0]).steady
         if self.table.is_group:  # The members keep the sequence of the source.
             frame.order, frame.further = frame.before, []
@@ -1692,6 +1708,7 @@ class Maker:
     def where(self, frame: Frame, conditions: list[Expr] | None = None) -> None:
         for condition in conditions if conditions is not None else self.table.where:
             for part in conjuncts(condition):
+                frame.demand([(f"{self.table.name}, `where`", part)])
                 if not self.semi_join(frame, part):
                     frame.filter(frame.get(part))
 
@@ -1699,7 +1716,7 @@ class Maker:
     def semi_join(frame: Frame, part: Expr) -> bool:
         """`where exists(…)` keeps rows with a partner, without looking for all of them."""
         found = part.args[0] if isinstance(part, Call) and part.name == "not" else part
-        if not isinstance(found, IsThere) or not isinstance(found.picked.line, Rows) or found.picked.way in ("key", "single"):
+        if not isinstance(found, IsThere) or not isinstance(found.picked.line, Rows) or found.picked.way == "key":
             return False
         line = found.picked.line
         if line.cut or line.last is not None:
@@ -1708,7 +1725,7 @@ class Maker:
         if any(not isinstance(x, (Column, Call, Literal, Parameter)) for rest in lookup.rest for x in walk(rest)):
             return False
         frame.bound[line.row.number] = lookup.other.bound[line.row.number]
-        near = frame.together(parts=lookup.rest, careful=lookup.careful)
+        near = all_of(*(frame.get(rest) for rest in lookup.rest)) if lookup.rest else None
         left_on, right_on, query = frame.key_columns(lookup)
         if not left_on and near is None:
             near = qe.lit(True)
@@ -1724,7 +1741,7 @@ class Maker:
             sequence += [*frame.before, (frame.numbered(), False)]
             frames.append((frame, names))
         (left, left_names), (right, right_names) = frames
-        left.sources = [left_names, right_names]
+        left.sources, left.ranges, right.ranges = [left_names, right_names], self.ranges, self.ranges
         rows = table.source_rows
         equal, rest = [], []
 
@@ -1733,9 +1750,9 @@ class Maker:
 
         simple = (Column, Call, Literal, Parameter)
         parts = [part for condition in table.where for part in conjuncts(condition)]
-        left.reach |= right.reach
-        careful = [part for part in parts if left.can_fail(part)]  # Only for the pairs that all the others leave.
-        for part in (part for part in parts if part not in careful):
+        # From the first condition that can be an error on, they are asked one after the other, of the pairs that are left.
+        first = next((i for i, part in enumerate(parts) if left.error(part) is not None), len(parts))
+        for part in parts[:first]:
             is_simple = all(isinstance(x, simple) for x in walk(part))
             if is_simple and side(part) == {0}:
                 left.filter(left.get(part))
@@ -1745,30 +1762,28 @@ class Maker:
             elif is_simple and isinstance(part, Call) and part.name == "==" and sorted(map(sorted, map(side, part.args))) == [[0], [1]]:
                 a, b = part.args if side(part.args[0]) == {0} else part.args[::-1]
                 right.sources = left.sources
-                x, y = alike(left.get(a), right.get(b), a.type, b.type) if a.type.base != b.type.base else (left.get(a), right.get(b))
+                x, y, exact = join_keys(left.get(a), right.get(b), a.type, b.type)
                 equal.append((left.add(x), right.add(y)))
-                if {a.type.name, b.type.name} == {"int", "float"}:
-                    rest.append(part)  # Two different ints can be the same float.
+                if not exact:
+                    rest.append(part)
             else:
                 rest.append(part)
         del rows
         near = [part for part in rest if all(isinstance(x, simple) for x in walk(part))]
-        last = in_turn(careful) if careful else None
-        if last is not None:
-            (near if len(near) == len(rest) and all(isinstance(x, simple) for x in walk(last)) else rest).append(last)
-        test = left.together(parts=near, careful=last)
+        test = all_of(*(left.get(part) for part in near)) if near else None
         joined = Frame(self.compiler, *left.join(right.query, [a for a, _ in equal], [b for _, b in equal], test, [*left.columns, *right.columns]))
-        joined.sources, joined.reach = left.sources, {**left.reach, **right.reach}
+        joined.sources, joined.ranges = left.sources, self.ranges
         joined.ties = sequence
         joined.moved = True
         joined.finished["number"] = joined.number(sequence)
-        self.where(joined, [part for part in rest if not any(part is other for other in near)])
+        self.where(joined, [*(part for part in rest if not any(part is other for other in near)), *parts[first:]])
         return joined
 
     def grid(self) -> Frame:
         table, grid = self.table, self.table.grid
         frame, names = open_table(self.compiler, table.sources[0])
-        frame.sources = [names]
+        frame.sources, frame.ranges = [names], self.ranges
+        frame.demand([(f"{table.name}.{grid.name}", grid.begin), (f"{table.name}.{grid.name}", grid.stop)])
         sequence = [*frame.before, (frame.numbered(), False)]
         begin, stop = frame.column(grid.begin), frame.column(grid.stop)
         a, b = qe.col(begin), qe.col(stop)
@@ -1798,8 +1813,6 @@ class Maker:
         else:
             frame.filter(qe.col(name) <= b if grid.closed else qe.col(name) < b)
         frame.own[grid.name] = name
-        ends = Call("least", [grid.begin, grid.stop], grid.begin.type)
-        frame.reach[name] = functools.cache(lambda: members_reach(frame, ends))
         frame.ties = [*sequence, (number, False)]
         frame.moved = True
         frame.finished["number"] = frame.number(frame.ties)
@@ -1808,22 +1821,22 @@ class Maker:
 
     # Step 3
 
-    def group(self, members: Frame) -> Frame:
+    def group(self, members: Frame, everything: list[Expr]) -> Frame:
         table = self.table
+        members.demand([(f"{table.name}.{name}", value) for name, value in table.keys])
         keys = {name: members.column(value) for name, value in table.keys}
-        for name, value in table.keys:
-            members.remember_reach(keys[name], value)
         members.own = dict(keys)
         members.group = list(dict.fromkeys(keys.values()))
         if table.sources[0].time:
-            members.times, members.clock = members.sources[0][table.sources[0].time], table.sources[0].clock
+            source = table.sources[0]
+            members.times, members.clock, members.span = members.sources[0][source.time], source.clock, lambda: self.compiler.table(source).reach(source.time)
         if table.split is not None:
             members.series = members.group
+            members.demand([(f"{table.name}, `split when`", table.split)], condition=True)
             begins = members.add(qe.if_else(qe.coalesce(members.get(table.split), False), 1, 0))
             number = members.add_window([qe.col(begins).sum()], members.group, members.along(), qe.rows_between(None, 0))[0]
             members.series = []
             members.group = [*members.group, members.add(qe.col(number).cast(INT64), "session")]
-        everything = [*(e for _, _, e, _ in table.roles), *(e for _, e in table.equations), *table.having, *(e for e, _ in table.sort), *(e for e, _ in table.expects)]
         nodes: dict[str, Aggregate] = {}
 
         def collect(e: Expr) -> None:
@@ -1849,13 +1862,9 @@ class Maker:
             query = members.query.select(*parts)
             names = [f.name for f in query.schema.fields]
         frame = Frame(self.compiler, query, names)
-        frame.moved = True
+        frame.moved, frame.ranges = True, self.ranges
         frame.group = members.group
         frame.own = dict(keys)
         frame.equations = {name: value for name, value in members.equations.items() if name not in keys}
-        frame.reach = {name: reach for name, reach in members.reach.items() if name in names}
         frame.finish([(e, pieces[key], columns[key], None) for key, e in nodes.items()])
-        for key, e in nodes.items():
-            if e.type.name in REACHED:
-                frame.reach[frame.finished[key]] = functools.cache(lambda e=e: members.reach_of(e))
         return frame

@@ -371,6 +371,116 @@ def lookups_differ(text: str, seed: int) -> str | None:
     return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want} for {data['e'].to_pydict()} and {data['q'].to_pydict()}"
 
 
+# Errors: every place of a program where a value can stand, with values that are an error for some rows
+
+FAILING = ["int({0}f)", "TYPED", "{0}i + 1", "round({0}d, 1)", "decimal({0}f, 3, 1)", "floor({0}f)", "year({0}day + 1 month)", "{0}i * {0}i", "sum(history of i)", "int(decimal({0}f, 4, 1))"]
+PLACES = {
+    "row": ["x = {x}", "x = {x} if b else 0", "x = 1 if b else {x}", "x = j otherwise {x}", "x = {x} otherwise 1", "x = ({x}) is missing", "x = prior({x})", "x = next({x}) if b else 0", "x = sum(last 2 rows of {x})",
+            "x = sum(last up to 2 rows of {x} where b)", "x = count(history of j where {x} > 1)", "x = count(history of j where b and {x} > 1)", "x = max({x} within k)", "x = count(j within {x})", "x = rank({x} within k)",
+            "x = b and {x} > 1", "x = b or {x} > 1", "x = w and {x} > 1", "x = w or {x} > 1", "x = {x} > 1 and b", "x = not ({x} > 1)", "x = least({x}, 1)", "x = {x} in (1, j)", "x = {x} same as j", "let p = {x}\n  x = p if b else 0",
+            "let p = {x}\n  x = 1", "y = {x}\n  x = 1", "y = {x}\n  x = y if b else 0", "x = 1\n  sort by {x}", "x = 1\n  having {x} > 1", "x = 1\n  having b\n  having {x} > 1", "x = 1\n  having b and {x} > 1",
+            "x = 1\n  having w and {x} > 1", "x = {x}\n  having b", "x = 1\n  expect {x} > -100", "key kk = {x}\n  x = 1", "order o = {x}\n  x = 1", "x = first(e as o where o.i == {x}).i", "x = u[{x}].v", "x = u[{x}].v if b else 0",
+            "x = count(u as o where o.id < {x})", "x = decayed_mean(history of {x}, span: 3)", "x = first(last 2 s of {x})", "x = median({x} within k)"],
+    "where": ["where {x} > 1", "where b and {x} > 1", "where b\n  where {x} > 1", "where {x} > 1 and b", "where {x} > 1\n  where b", "where w and {x} > 1", "where b or {x} > 1", "where w or {x} > 1", "where exists(u as o where o.id == {x})",
+              "where b and exists(u as o where o.id < {x})"],
+    "other": ["x = count(e as o where o.k == k and {x} > 1)", "x = count(e as o where {x} > 1 and o.k == k)", "x = count(e as o where o.w and {x} > 1)", "x = first(e as o where o.b and {x} > 1).i", 
+              "let r = e of k as o through s\n  x = sum(r.j where {x} > 1)", "let r = e of k as o before s last 2 rows\n  x = max({x})", "let r = e as o where o.k == k\n  x = max({x})",
+              "let r = e as o where o.k == k\n  x = max({x} where r.b)", "let r = e of k as o from s - 1 s through s\n  x = max({x})", "x = single(e as o where o.j == i).i", "x = single(e as o where o.j == i and o.b).i if b else 0",
+              "x = 1 if exists(e as o where o.k != k and {x} > 1) else 0", "x = 1 if b and not exists(e as o where {x} > 1) else 0"],
+    "group": ["each group of e by k\n  x = sum({x})", "each group of e by k\n  x = max({x} where b)", "each group of e by k\n  x = count(j where b and {x} > 1)", "each group of e by k\n  x = 1 if count() > 2 else max({x})",
+              "each group of e by k\n  x = sum(distinct {x})", "each group of e by k, g = {x}\n  x = count()", "each group of e by k split when {x} > 1\n  x = count()", "each group of e by k split when b and {x} > 1\n  x = count()",
+              "each group of e by k\n  where b and {x} > 1\n  x = count()", "each group of e by k\n  y = max({x})\n  x = count()\n  having x > 1", "each group of e by k\n  x = count()\n  having max({x}) > 1", "one group of e\n  x = last({x})",
+              "one group of e\n  x = arg_max(j, {x})", "one group of e\n  x = mean({x}, weight: j)", "one group of e\n  x = corr({x}, f)"],
+    "pair": ["each pair of e as a, e as b where a.k == b.k and {x} > 1\n  x = a.i", "each pair of e as a, e as b where {x} > 1 and a.k == b.k\n  x = a.i", "each pair of e as a, e as b where a.k == b.k and a.b and {x} > b.i\n  x = a.i",
+             "each pair of e as a, e as b where a.w and a.s == b.s and {x} > 1\n  x = a.i", "each pair of e as a, e as b where a.k == b.k\n  x = {x}"],
+    "points": ["each row of e, at from s through s + i * 1 s every 1 s\n  x = i"],
+}
+
+
+def error_programs() -> list[str]:
+    head = 'let NY = "America/New_York"\ninput u\n  key id : int\n  v : int\ninput e\n  series k : int\n  time s : instant\n  i : int\n  j : int?\n  f : float\n  d : decimal(4, 2)\n  b : bool\n  w : bool?\n  day : date\n'
+    found = []
+    for name in FAILING:
+        if name == "TYPED":  # A column with a type of its own
+            found.append(f"{head}hindsight table a: each row of e\n  x : decimal(4, 1) = i")
+            continue
+        here, there = name.format(""), name.format("o.")
+        found += [f"{head}hindsight table a: each row of e\n  {place.format(x=here)}" for place in PLACES["row"]]
+        found += [f"{head}hindsight table a: each row of e\n  {place.format(x=here)}\n  x = {end}" for place in PLACES["where"] for end in ("i", "prior(j)")]
+        found += [f"{head}hindsight table a: each row of e\n  {place.format(x=name.format('r.') if 'let r' in place else there)}" for place in PLACES["other"]]
+        found += [f"{head}hindsight table a: {place.format(x=here)}" for place in PLACES["group"]]
+        found += [f"{head}hindsight table a: {place.format(x=name.format('a.'))}" for place in PLACES["pair"]]
+        found.append(f"{head}hindsight table m: each row of e\n  keep k, b\n  y = {here}\nhindsight table a: each row of m\n  x = 1")
+        found.append(f"{head}hindsight table m: each row of e\n  keep b\n  y = {here}\nhindsight table a: each row of m where b\n  x = y")
+    return found + [f"{head}hindsight table a: {place}" for place in PLACES["points"]]
+
+
+def errors_differ(text: str, seed: int) -> str | None:
+    """Whether the backends fail for the same data, and give the same rows for all others."""
+    pick = random.Random(f"{seed} {text}")
+    rows = sorted((pick.randrange(1, 3), pick.randrange(4)) for _ in range(pick.randrange(1, 6)))
+    rare = pick.choice([0, .15, .15, .4])  # How often a value is one that has no result.
+
+    def one(good: list, bad: list):
+        return pick.choice(bad if pick.random() < rare else good)
+    data = {"e": pa.table({
+        "k": pa.array([k for k, _ in rows], pa.int64()), "s": pa.array([1_772_442_000 * 10**9 + s * 10**9 for _, s in rows], pa.timestamp("ns", "UTC")),
+        "i": pa.array([one([0, 1, 2, 3], [2**63 - 1, 2**62]) for _ in rows], pa.int64()), "j": pa.array([one([1, 2, 5], [None]) for _ in rows], pa.int64()),
+        "f": pa.array([one([1.0, 2.0, 7.0], [1.5, math.nan, 1e30]) for _ in rows]), "d": pa.array([one([Decimal("1.25"), Decimal("-3.50")], [Decimal("99.99")]) for _ in rows], pa.decimal128(4, 2)),
+        "b": pa.array([pick.random() < .6 for _ in rows]), "w": pa.array([pick.choice([True, True, False, None]) for _ in rows], pa.bool_()),
+        "day": pa.array([one([dt.date(2026, 1, 31), dt.date(2026, 2, 1)], [dt.date(9999, 12, 5)]) for _ in rows], pa.date32())}),
+        "u": pa.table({"id": pa.array([1, 2, 3, 7], pa.int64()), "v": pa.array([10, 20, 30, 70], pa.int64())})}
+    return compared(text, data)
+
+
+def compared(text: str, data: dict[str, pa.Table]) -> str | None:
+    checked = check(text)
+    try:
+        want, got = answer(Reference, checked, data), answer(Compiler, checked, data)
+    except Unsupported:
+        return None
+    if isinstance(want, RunError) or isinstance(got, RunError):
+        return None if isinstance(want, RunError) and isinstance(got, RunError) else f"only {'the interpreter' if isinstance(want, RunError) else 'Quixote'} fails: {want if isinstance(want, RunError) else got}"
+    return None if len(got) == len(want) and all(map(same, got, want)) else f"Quixote gives {got} and the interpreter {want}"
+
+
+# Numbers of two types that have to find each other
+
+KEYS = {
+    "int": (pa.int64(), [0, 1, 2, 2**53, 2**53 + 1, -3, 2**63 - 1]), "decimal(6, 2)": (pa.decimal128(6, 2), [Decimal(x) for x in ("0.00", "1.00", "0.10", "2.50", "-3.00", "0.50")]),
+    "decimal(8, 3)": (pa.decimal128(8, 3), [Decimal(x) for x in ("1.000", "0.100", "2.500", "2.505", "-3.000")]), "decimal(38, 38)": (pa.decimal128(38, 38), [Decimal(x) for x in ("0.1", "0.5", "0")]),
+    "decimal(38, 0)": (pa.decimal128(38, 0), [Decimal(x) for x in ("1", "9007199254740993", "9223372036854775807", "99999999999999999999999999999999999999", "0")]),
+    "float": (pa.float64(), [0.0, 1.0, 0.1, 0.5, 2.5, 2.0**53, 2.0**63, 1e38, -3.0, math.nan, math.inf]),
+}
+MATCHES = ["each pair of e as a, q as b where a.x == b.y\n  r = a.id * 100 + b.id", "each pair of e as a, q as b where a.x same as b.y\n  r = a.id * 100 + b.id", "each pair of e as a, q as b where a.x < b.y\n  r = a.id * 100 + b.id",
+           "each row of e\n  r = count(q as o where o.y == x)", "each row of e\n  r = count(q as o where o.y same as x)", "each row of e\n  r = count(q as o where o.y >= x)", "each row of e where exists(q as o where o.y == x)\n  r = id",
+           "each row of e where not exists(q as o where o.y == x)\n  r = id", "each row of e\n  r = first(q as o where o.y == x).id", "each row of e\n  r = u[x].id2", "each row of e\n  r = count(p of x)", "each row of e\n  r = last(p of x).id"]
+
+
+def key_programs() -> list[str]:
+    found = []
+    for (one, other), place, missing in itertools.product(itertools.product(KEYS, KEYS), MATCHES, ("", "?")):
+        inputs = f"input e\n  key id : int\n  x : {one}{missing}\ninput q\n  key id : int\n  y : {other}{missing}\ninput u\n  key y : {other}\n  id2 : int\ninput p\n  series y : {other}\n  order id : int\n"
+        found.append(f"{inputs}hindsight table a: {place}")
+    return found
+
+
+def keys_differ(text: str, seed: int) -> str | None:
+    pick = random.Random(f"{seed} {text}")
+    kinds = [line.split(" : ")[1].removesuffix("?") for line in text.splitlines() if line.startswith(("  x : ", "  y : "))]
+    missing = " : " + kinds[0] + "?" in text
+
+    def column(kind: str, count: int, sure: bool = False) -> pa.Array:
+        return pa.array([None if missing and not sure and pick.random() < .2 else pick.choice(KEYS[kind][1]) for _ in range(count)], KEYS[kind][0])
+    ids = lambda count: pa.array(range(count), pa.int64())
+    own = list(dict.fromkeys(KEYS[kinds[1]][1]))
+    data = {"e": pa.table({"id": ids(6), "x": column(kinds[0], 6)}), "q": pa.table({"id": ids(8), "y": column(kinds[1], 8)}),
+            "u": pa.table({"y": pa.array(own, KEYS[kinds[1]][0]), "id2": ids(len(own))}), "p": pa.table({"y": column(kinds[1], 8, True), "id": ids(8)})}
+    checked = check(text)
+    want, got = (backend(checked, data).run("a")["r"].to_pylist() for backend in (Reference, Compiler))
+    return None if want == got else f"Quixote gives {got} and the interpreter {want} for {data['e']['x'].to_pylist()} and {data['q']['y'].to_pylist()}"
+
+
 def main() -> None:
     import sys
     part, parts = map(int, sys.argv[1:3]) if len(sys.argv) > 2 else (0, 1)
@@ -387,7 +497,7 @@ def main() -> None:
                 if found := aggregate_differs(name, text, columns, number * 100 + seed):
                     print(f"{text}\n    {found}")
                     break
-    for programs, compare in ((window_programs(), windows_differ), (lookup_programs(), lookups_differ)):
+    for programs, compare in ((window_programs(), windows_differ), (lookup_programs(), lookups_differ), (error_programs(), errors_differ), (key_programs(), keys_differ)):
         for text in filter(lambda text: accepts((text, ())), programs[part::parts]):
             for seed in range(4):
                 count += 1

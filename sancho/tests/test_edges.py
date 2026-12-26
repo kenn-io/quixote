@@ -321,6 +321,96 @@ def test_a_limit_that_is_no_instant(run, value):
         run(inputs + f"hindsight table a: each row of t\n  x = {value}", {"t": pa.table({"id": ids(1), "at": moments(FIRST)}), "q": none})
 
 
+def decimals(precision: int, scale: int, *values: str | None) -> pa.Array:
+    return pa.array([None if value is None else Decimal(value) for value in values], pa.decimal128(precision, scale))
+
+
+def test_a_new_key_and_a_coarser_time_with_the_old_name(run):
+    data = pa.table({"sym": ["A"] * 3, "ts": at(1, 2, 3), "price": [1.0] * 3, "size": [5, 9, 7]})
+    bars = "table bars: each group of t by sym, ts\n  total = sum(size)\n"
+    program = SERIES + bars + "hindsight table a: each row of bars\n  key old = ts\n  key sym\n  time ts = floor(ts, 1 min)\n  r = rank(total within sym)\n  x = prior(total)"
+    assert run(program.replace("  key sym\n", "  key s = sym\n"), data, "r", "x") == [[1, 3, 2], [None, 5, 9]]
+
+
+def test_a_condition_on_other_rows_that_reads_only_this_one(run):
+    data = pa.table({"sym": ["A"] * 3, "ts": at(1, 2, 3), "price": [1.0] * 3, "size": [1, 0, 5]})
+    program = SERIES + "hindsight table a: each row of t\n  x = count(t as o where o.sym == sym and sum(history of size) > 1)\n  y = count(t as o where o.sym == sym and prior(size) > 0)"
+    assert run(program, data, "x", "y") == [[0, 0, 3], [0, 3, 0]]
+
+
+def test_a_correlation_of_large_and_small_numbers(run):
+    data = pa.table({"id": ids(6), "u": [1.0, 2.0, 3.0, 1e200, 1.0, 2.0], "v": [1e-40, 2e-40, 1e-40, 5.0, 3e250, 1e250]})
+    program = ONE + "  u : float\n  v : float\ntable a: each row of t\n  order o = id\n  x = corr(last 2 rows of u, v)"
+    assert run(program, data) == [None, *(pytest.approx(x) for x in (1.0, -1.0, 1.0, -1.0, -1.0))]
+
+
+def test_numbers_of_two_types_find_each_other(run):
+    inputs = "input u\n  key y : decimal(4, 1)\n  v : int\n" + ONE + "  n : int\n  d : decimal(6, 2)\n  f : float\n"
+    tables = {"u": pa.table({"y": decimals(4, 1, "2.0", "0.1", "0.5"), "v": [20, 1, 5]}),
+              "t": pa.table({"id": ids(3), "n": [2, 2**53, 0], "d": decimals(6, 2, "0.10", "0.50", "2.01"), "f": [0.5, 0.1, 2.0]})}
+    program = inputs + "table a: each row of t\n  x = u[n].v\n  y = count(u as o where o.y == d)\n  z = count(u as o where o.y == f)\n  w = count(u as o where o.y <= f)"
+    # The float 0.1 is a little more than the decimal.
+    assert run(program, tables, "x", "y", "z", "w") == [[20, None, None], [1, 1, 0], [1, 0, 1], [2, 1, 3]]
+    assert run(inputs + "table a: each pair of t as a, u as b where a.d == b.y\n  x = b.v", tables) == [1, 5]
+
+
+@pytest.mark.parametrize("value, rows, wanted", [
+    ("prior(int(v))", [1.0, 2.0, 2.5], [None, 1, 2]), ("next(int(v))", [1.5, 2.0, 3.0], [2, 3, None]), ("sum(int(v) within all) if id < 0 else 0", [1.5, 2.0], [0, 0]),
+    ("sum(last 3 rows of int(v))", [1.5, 2.0], [None, None]), ("count(history of v where v != 1.5e0 and int(v) > 1)", [1.5, 2.0], [0, 1]), ("0 if v > 0 else int(v)", [1.5, 2.0], [0, 0]),
+])
+def test_an_error_that_nobody_needs(run, value, rows, wanted):
+    data = pa.table({"id": ids(len(rows)), "v": rows})
+    assert run(ONE + f"  v : float\nhindsight table a: each row of t\n  order o = id\n  x = {value}", data) == wanted
+
+
+@pytest.mark.parametrize("line", ["x = prior(int(v))", "x = sum(last 2 rows of int(v))", "x = 1\n  sort by int(v)", "x = 1\n  having int(v) > 1", "y = int(v)\n  x = 1\n  having id > 0", "x = count(t as p where int(p.v) > 1)",
+                                  "x : decimal(2, 1) = id + 9"])
+def test_an_error_that_counts(run, line):
+    data = pa.table({"id": ids(2), "v": [1.5, 2.0]})
+    with pytest.raises(RunError):
+        run(ONE + f"  v : float\nhindsight table a: each row of t\n  order o = id\n  {line}", data)
+
+
+def test_an_error_in_a_column_that_no_table_reads(run):
+    data = pa.table({"id": ids(2), "v": [1.5, 2.0]})
+    with pytest.raises(RunError):
+        run(ONE + "  v : float\ntable b: each row of t\n  y = int(v)\ntable a: each row of b\n  x = 1", data)
+    assert run(ONE + "  v : float\ntable b: each row of t\n  let y = int(v)\n  z = 2\ntable a: each row of b\n  x = 1", data) == [1, 1]
+
+
+def test_decimals_up_to_the_last_digit(run):
+    program = ONE + "  d : decimal(38, 38)\ntable a: one group of t\n  x = sum(d) if count() < 3 else sum(d where id < 2)"
+    most = "0." + "9" * 38
+    assert run(program, pa.table({"id": ids(2), "d": decimals(38, 38, most[:-1] + "8", "1e-38")})) == [Decimal(most)]
+    assert run(program, pa.table({"id": ids(3), "d": decimals(38, 38, "0.5", "0.25", "0.5")})) == [Decimal("0.75")]
+    with pytest.raises(RunError, match="fit"):
+        run(program, pa.table({"id": ids(2), "d": decimals(38, 38, most, "1e-38")}))
+
+
+def test_a_query_beside_other_data(run):
+    """It has a session of its own, and can run only once."""
+    program = ONE + "  d : date\ninput u\n  key id : int\ntable b: each row of t, at from d through d + 1 day every 1 day\n  y = u[id] is present\ntable a: each row of b\n  x = y"
+    query = qe.Session().from_arrow(pa.table({"id": ids(2), "d": [dt.date(2026, 1, 1)] * 2}))
+    assert run(program, {"t": query, "u": pa.table({"id": ids(1)})}) == [True, True, False, False]
+
+
+def test_a_date_after_the_last_one(run):
+    data = pa.table({"id": ids(1), "d": pa.array([2932897], pa.int32()).cast(pa.date32())})
+    with pytest.raises(RunError, match="1 and 9999"):
+        run(ONE + "  d : date\ntable a: each row of t\n  x = year(d)", data)
+
+
+def test_the_least_int_has_no_counterpart(run):
+    data = pa.table({"id": ids(1)})
+    assert run(ONE + "table a: each row of t\n  x = 1 if id == 0 else -(-9223372036854775808)", data) == [1]
+    with pytest.raises(RunError):
+        run(ONE + "table a: each row of t\n  x = -(-9223372036854775808) - id", data)
+
+
+def test_a_weighted_mean_beyond_all_floats(run):
+    assert run(ONE + "  v : float\n  w : float\ntable a: one group of t\n  x = mean(v, weight: w)", pa.table({"id": ids(2), "v": [1e308, 0.0], "w": [2.0, -1.0]})) == [math.inf]
+
+
 def test_points_up_to_the_last_date(run):
     data = pa.table({"id": ids(1), "d": [dt.date(9999, 12, 30)]})
     assert run(ONE + "  d : date\ntable a: each row of t, at from d through 9999-12-31 every 1 day\n  x = at", data) == [dt.date(9999, 12, 30), dt.date(9999, 12, 31)]
