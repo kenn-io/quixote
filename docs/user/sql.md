@@ -632,7 +632,8 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
 - A subquery can compare its rows with the outer query in any way, not only with
   `=`. It can also use outer columns in its `SELECT` list, in `HAVING`,
   in `ORDER BY` and inside an aggregate, as in
-  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`.
+  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`. A subquery
+  inside another one can read every query around it.
 - For the latest row of each key, write
   `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
   Use `LATERAL` for several columns or rows.
@@ -652,10 +653,9 @@ Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
   there first if it is in both places.
 
 Not supported yet, each with an error that names the form: reading the outer query
-from `GROUP BY`, `VALUES`, a common table expression, the `ON` of a join in `FROM` or
-a subquery further in. A correlated subquery that is not a plain `EXISTS` on an
-equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
-SETS`.
+from `GROUP BY`, `VALUES`, a common table expression or the `ON` of a join in `FROM`.
+A correlated subquery that is not a plain `EXISTS` on an equality also cannot use
+window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 ### Joins and common table expressions
 

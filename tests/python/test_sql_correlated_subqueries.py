@@ -337,10 +337,9 @@ def test_invalid_correlated_query(session, db, sql, message):
 @pytest.mark.parametrize("sql, message", [
     ("SELECT id, (SELECT count(*) FROM u LEFT JOIN x ON x.k = u.k AND x.m > t.v) FROM t", "'t.v' in FROM"),
     ("SELECT id, (SELECT count(*) FROM u, LATERAL (SELECT 1 WHERE t.v > u.w) l) FROM t", "'t.v' in FROM"),
-    ("SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM x WHERE x.m < t.v)) FROM t",
-     "'t.v' from more than one query"),
-    ("SELECT id, (SELECT count(*) + (SELECT t.k) FROM u WHERE u.k < t.k) FROM t", "'t.k' from more than one query"),
-    ("SELECT id, (SELECT max(w) FROM u WHERE u.k IN (SELECT x.k FROM x WHERE x.m > v)) FROM t", "'v' from more than one query"),
+    ("SELECT id, l.w FROM t, LATERAL (SELECT u.w FROM u JOIN x ON x.k = u.k AND x.m > t.v) l", "'t.v' in FROM"),
+    # It could mean the alias in the query between the two.
+    ("SELECT id FROM t WHERE EXISTS (SELECT u.w AS id FROM u WHERE EXISTS (SELECT 1 FROM x WHERE x.m < id))", "'id' from more than one query"),
     ("SELECT id, (WITH c AS (SELECT * FROM u WHERE u.k = t.k) SELECT count(*) FROM c) FROM t",
      "'t.k' in a common table expression"),
     ("SELECT id, z FROM t, LATERAL (VALUES (t.k), (t.v)) l(z)", "'t.k' in VALUES"),
