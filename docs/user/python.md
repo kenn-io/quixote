@@ -99,7 +99,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `result.iter_batches()` goes through its batches.
   To read incrementally, use `with query.stream() as stream:` and call
   `batch.to_arrow()` (or `pa.record_batch(batch)`). The context manager closes
-  the stream even if you stop early.
+  the stream even if you stop early. A query cannot read a stream of its own
+  runtime: use the first query itself in the same session, or its `collect()`.
 
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
