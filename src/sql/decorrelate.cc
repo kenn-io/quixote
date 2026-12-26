@@ -1974,6 +1974,45 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   return list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
 }
 
+// A list and a value, so that the elements and the value have one type in which they can be compared.
+std::pair<BoundVal, BoundVal> UnifyWithElements(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  // The elements of NULL, [] and [NULL] have the type of the value.
+  if (list.is_untyped_null || (HasNoType(PartOf(list.untyped_parts, "")) && !value.is_untyped_null))
+    list = CoerceTo(st, std::move(list), Type::List(value.is_untyped_null ? Type::Int32 : value.type), pos);
+  const Type type = list.type.value_field().type;
+  BoundVal element{LitNull(type), type, false, nullptr, {}, false, PartOf(list.untyped_parts, "")};
+  if (value.is_untyped_null) value = CoerceTo(st, std::move(value), type, pos);
+  NarrowComparisonLiterals(element, {&value, 1});
+  std::tie(value, element) = UnifyForCompare(st, std::move(value), std::move(element), pos);
+  if (value.type != element.type) {  // decimals of two scales
+    const auto common = CommonSqlType(value.type, element.type, pos);
+    value = CoerceTo(st, std::move(value), common, pos);
+    element.type = common;
+  }
+  if (element.type != type) list = CoerceTo(st, std::move(list), Type::List(element.type), pos);
+  return {std::move(list), std::move(value)};
+}
+
+// Whether a list contains a value.
+Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
+  if (!open && !list.type.value_field().type.is_nested())
+    return FindIn(st, detail::Op::ListContains, list.expr, std::move(value), list.type.value_field().type, pos);
+  std::tie(list, value) = UnifyWithElements(st, std::move(list), std::move(value), pos);
+  return list.expr.ListContains(value.expr);
+}
+
+// value op ANY(list) and value op ALL(list), with the rules of a subquery that has the elements as its rows.
+Expr CompareWithElements(PlannerState& st, BoundVal value, const std::string& op, bool all, BoundVal list, Position pos) {
+  using enum detail::ExprAccess::Order;
+  if (!list.is_untyped_null && !list.type.is_list()) Fail(pos, "ANY, SOME and ALL require a subquery or a list, got " + list.type.ToString(), ErrorCode::Type);
+  std::tie(list, value) = UnifyWithElements(st, std::move(list), std::move(value), pos);
+  const int64_t orders = op == "=" ? kSame : op == "!=" ? kBefore | kAfter : op == "<" ? kBefore : op == "<=" ? kBefore | kSame : op == ">" ? kAfter : kAfter | kSame;
+  if (!all) return detail::ExprAccess::ListAny(list.expr, value.expr, orders);
+  // All are in the order if none is in another one.
+  return detail::ExprAccess::ListAny(list.expr, value.expr, (kBefore | kSame | kAfter) & ~orders).Not();
+}
+
 namespace {
 
 // Binds an argument that has to be a constant. Its subqueries are columns by now.
@@ -4280,12 +4319,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return BindField(std::move(value), RequireConstString(ast.args[1], fn + " field name"), ast.args[1].pos);
       }();
       if (fn == "unnest" || fn == "unlist") return BindUnnestCall(st, ast, cols, group_env, windows);
-      if (fn == "list_length" || fn == "array_length" || fn == "len") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+      if (fn == "list_length" || fn == "array_length" || fn == "len" || fn == "cardinality") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (v.type.is_list()) return {v.expr.ListLength(), Type::Int64, false, nullptr};
-        if (v.type.is_text()) return {v.expr.Length(), Type::Int64, false, nullptr};
-        Fail(ast.pos, fn + " requires a list or string", ErrorCode::Type);
+        if (v.is_untyped_null) return {CoerceTo(st, std::move(v), Type::Int64, ast.args[0].pos).expr, Type::Int64, false, nullptr};
+        if (v.type.is_list() || (fn == "cardinality" && v.type.id() == TypeId::kMap)) return {v.expr.ListLength(), Type::Int64, false, nullptr};
+        if (v.type.is_text() && fn != "cardinality") return {v.expr.Length(), Type::Int64, false, nullptr};
+        Fail(ast.pos, fn + " requires a list or " + (fn == "cardinality" ? "map" : "string"), ErrorCode::Type);
       }();
       if (fn == "list_element" || fn == "list_extract" || fn == "array_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
@@ -4298,16 +4338,22 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
         return BindListElement(st, l, ast.args[1], cols, group_env, windows);
       }();
-      if (fn == "list_contains" || fn == "array_contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+      const bool in_list = fn == "__in_list", contains = in_list || fn == "list_contains" || fn == "array_contains" || fn == "list_has" || fn == "array_has";
+      if (contains || fn == "list_position" || fn == "list_indexof" || fn == "array_position" || fn == "array_indexof") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
-        // The elements of [] and [NULL] have the type of the value.
-        const bool open = HasNoType(PartOf(l.untyped_parts, ""));
-        auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
-        if (open && !needle.is_untyped_null) l = CoerceTo(st, std::move(l), Type::List(needle.type), ast.args[0].pos);
-        const Type et = l.type.value_field().type;
-        return {FindIn(st, detail::Op::ListContains, l.expr, std::move(needle), et, ast.args[1].pos), Type::Boolean, false, nullptr};
+        if (!l.is_untyped_null && !l.type.is_list())
+          Fail(ast.args[0].pos, in_list ? "IN requires values in parentheses, a subquery or a list, got " + l.type.ToString() : fn + " requires a list", ErrorCode::Type);
+        const bool open = l.is_untyped_null || HasNoType(PartOf(l.untyped_parts, ""));
+        auto value = BindExpr(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
+        const auto pos = ast.args[1].pos;
+        if (contains) return {FindInList(st, std::move(l), std::move(value), pos), Type::Boolean, false, nullptr};
+        const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
+        return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int32, false, nullptr};
+      }();
+      if ((fn == "__compare_any" || fn == "__compare_all") && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);
+        return {CompareWithElements(st, std::move(value), ast.extra, fn == "__compare_all", std::move(l), ast.args[0].pos), Type::Boolean, false, nullptr};
       }();
       if (fn == "map_keys") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
