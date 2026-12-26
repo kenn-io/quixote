@@ -117,7 +117,7 @@ enum class Op {
   Minute,
   Second,
   DateTrunc,
-  TimeBucket,  // of `value` ticks, or days for a Date32
+  TimeBucket,  // of `value` ticks, or days for a Date32. A negative one counts months, two or more, from January 2000.
   LastDay,     // of the month of a Date32
   DayOfWeek,
   IsoDayOfWeek,
