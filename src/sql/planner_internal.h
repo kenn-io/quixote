@@ -429,7 +429,7 @@ Table MakeDummyOneRowTable();
 // 32-bit offset limit the Utf8 result can hold, and tests lower it.
 Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
                     size_t max_column_bytes = size_t(INT32_MAX));
-// Rows in which every value is a literal, or a null, of its column's type. The fields of `schema` become
+// Rows in which every value is a literal, or a null, of its column's type. One of a nested type is from TryFoldNested. The fields of `schema` become
 // nullable where there is a null. A batch ends before it has more than so many bytes of text, whose offsets
 // can be 32-bit. Its rows are one thread's share of the work.
 Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
@@ -758,6 +758,8 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
 // The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
+// The literal of a nested value that is constant, for TableOfLiterals.
+std::optional<Expr> FoldNestedVal(PlannerState& st, const BoundVal& val);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 bool IsQuotedStringLiteral(const BoundVal& v);

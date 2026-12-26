@@ -6,6 +6,7 @@
 #include "expression.h"
 #include "kernels.h"
 #include "kernels_ext.h"
+#include "nested.h"
 #include "runtime.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -495,8 +496,8 @@ constexpr size_t kMaxFoldedStringBytes = 64 * 1024;
 constexpr uint64_t kMaxFoldBudgetBytes = 16ULL << 20;
 
 std::optional<Expr> EvaluateConstant(const Session& session, Expr expr, Type target_type,
-                                     bool return_null_expr, std::optional<size_t> max_string_bytes) {
-  if (target_type.is_nested()) return std::nullopt;
+                                     bool return_null_expr, std::optional<size_t> max_string_bytes, bool nested = false) {
+  if (target_type.is_nested() != nested) return std::nullopt;
   const auto& node = detail::ExprAccess::Get(expr);
   if (node.op == detail::Op::TypedNull) {
     return return_null_expr ? std::optional<Expr>(LitNull(target_type)) : std::nullopt;
@@ -524,7 +525,11 @@ std::optional<Expr> EvaluateConstant(const Session& session, Expr expr, Type tar
     return return_null_expr ? std::optional<Expr>(LitNull(target_type)) : std::nullopt;
   }
   detail::ExprNode lit{detail::Op::Literal, {}, 0, target_type};
-  if (target_type.has_byte_offsets()) {
+  if (nested) {
+    std::pmr::string bytes(&resource);
+    detail::AppendCell(bytes, target_type, detail::CellAt(target_type, vec, 0));
+    lit.name = bytes;
+  } else if (target_type.has_byte_offsets()) {
     const auto str = *detail::ReadString(vec, 0);
     if (max_string_bytes && str.size() > *max_string_bytes) return std::nullopt;
     lit.name = std::string(str);
@@ -544,6 +549,14 @@ std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_
 std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type) {
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, kMaxFoldedStringBytes);
+  } catch (const EngineError&) {
+    return std::nullopt;
+  }
+}
+
+std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target_type) {
+  try {
+    return EvaluateConstant(session, std::move(expr), std::move(target_type), true, {}, true);
   } catch (const EngineError&) {
     return std::nullopt;
   }
