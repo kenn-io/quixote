@@ -1505,11 +1505,24 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       return known == type ? value : cast(value);
     }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
+    case detail::Op::Slice: {
+      // The elements outside of the slice stay as they are. One of them may not fit the type.
+      const auto known = ResolveUntyped(from, untyped, type);
+      const auto slice = CastUntyped(detail::ExprAccess::Make(*node.left), from, untyped, known, try_cast)
+                             .Slice(detail::ExprAccess::Make(*node.right), detail::ExprAccess::Make(*node.otherwise));
+      return known == type ? slice : cast(slice);
+    }
     case detail::Op::ListElement: {
-      // The other elements stay as they are. One of them may not fit the type.
+      // So do the other elements here.
       const auto known = ResolveUntyped(from, untyped, type);
       const auto list = CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(from), UntypedPart("", untyped), Type::List(known), try_cast);
       return known == type ? list.ListElement(node.value) : cast(list.ListElement(node.value));
+    }
+    case detail::Op::StructField: {
+      const auto known = ResolveUntyped(from, untyped, type);
+      const auto field = CastUntyped(detail::ExprAccess::Make(*node.left), Type::Struct({{node.name, from}}), UntypedPart(node.name, untyped),
+                                     Type::Struct({{node.name, known}}), try_cast).StructField(node.name);
+      return known == type ? field : cast(field);
     }
     case detail::Op::Greatest: case detail::Op::Least: case detail::Op::NullIf: {
       // These compare the values. So the parts that have a type keep it until then: 9 is less than 10, but '9' is not.
@@ -1605,8 +1618,8 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
     case detail::Op::Least:
     case detail::Op::NullIf:
       return node.left && node.right && IsPureUntypedNullNode(*node.left) && IsPureUntypedNullNode(*node.right);
-    case detail::Op::ListElement:
-      return node.left && node.left->op == detail::Op::ListPack &&
+    case detail::Op::ListElement: case detail::Op::StructField:
+      return node.left && (node.left->op == detail::Op::ListPack || node.left->op == detail::Op::StructPack) &&
              std::ranges::all_of(node.left->fields, [](const auto& value) { return IsPureUntypedNullNode(*value.second); });
     default:
       return false;
@@ -1668,6 +1681,9 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
     case detail::Op::ListElement:
       return CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(Type::Int32), UntypedPart("", std::make_shared<Untyped>()),
                          Type::List(target), false).ListElement(node.value);
+    case detail::Op::StructField:
+      return CastUntyped(detail::ExprAccess::Make(*node.left), Type::Struct({{node.name, Type::Int32}}), UntypedPart(node.name, std::make_shared<Untyped>()),
+                         Type::Struct({{node.name, target}}), false).StructField(node.name);
     default:
       return LitNull(target);
   }
@@ -2660,6 +2676,17 @@ Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const) {
 
 namespace {
 
+// list[index], which counts from one, or from the end if it is negative.
+BoundVal BindListElement(PlannerState& st, const BoundVal& list, const ExprAst& index, const std::vector<ColumnRef>& cols,
+                         GroupEnv* group_env, std::vector<WindowBinding>* windows) {
+  const Expr at = BindStringPosition(st, index, cols, group_env, windows);
+  const auto& node = detail::ExprAccess::Get(at);
+  if (node.op == detail::Op::Literal && node.type != Type::UInt64) return ListItem(list, node.value);
+  auto one = list;
+  one.expr = list.expr.Slice(at, at);
+  return ListItem(one, 1);
+}
+
 // The field `name` of a struct, or the value of that key in a map with text keys.
 BoundVal BindField(BoundVal value, const std::string& name, Position pos) {
   if (value.is_untyped_null) return value;
@@ -2673,8 +2700,12 @@ BoundVal BindField(BoundVal value, const std::string& name, Position pos) {
          ErrorCode::Type);
   const auto folded = detail::FoldAscii(name);
   for (const auto& f : type.fields())
-    if (detail::FoldAscii(f.name) == folded)
-      return {value.expr.StructField(f.name), f.type, false, nullptr, {}, value.has_param};
+    if (detail::FoldAscii(f.name) == folded) {
+      auto open = PartOf(value.untyped_parts, f.name);
+      // A field that is NULL without a type. The struct can still fail, so it stays.
+      if (HasNoType(open)) return {value.expr.StructField(f.name), f.type, true, nullptr, open->params, value.has_param};
+      return {value.expr.StructField(f.name), f.type, false, nullptr, {}, value.has_param, f.type.is_nested() ? std::move(open) : nullptr};
+    }
   Fail(pos, "struct has no field '" + name + "'");
 }
 
@@ -3435,8 +3466,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       auto container = BindExpr(st, ast.args[0], cols, group_env, windows);
       if (container.is_untyped_null && ast.args[1].kind == ExprKind::String) return container;
       if (container.is_untyped_null) container = CoerceTo(st, std::move(container), Type::Utf8, ast.args[0].pos);
-      if (container.type.is_list())
-        return ListItem(container, RequireConstInt(ast.args[1], "list subscript"));
+      if (container.type.is_list()) return BindListElement(st, container, ast.args[1], cols, group_env, windows);
       if (container.type.is_text()) {
         const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
         return {container.expr.Slice(at, at), container.type, false, nullptr};
@@ -4159,7 +4189,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (v.type.is_text()) return {v.expr.Length(), Type::Int64, false, nullptr};
         Fail(ast.pos, fn + " requires a list or string", ErrorCode::Type);
       }();
-      if (fn == "list_element" || fn == "array_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+      if (fn == "list_element" || fn == "list_extract" || fn == "array_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (l.is_untyped_null && fn == "array_extract") l = CoerceTo(st, std::move(l), Type::Utf8, ast.args[0].pos);
@@ -4168,7 +4198,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           return {l.expr.Slice(at, at), l.type, false, nullptr};
         }
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
-        return ListItem(l, RequireConstInt(ast.args[1], fn + " index"));
+        return BindListElement(st, l, ast.args[1], cols, group_env, windows);
       }();
       if (fn == "list_contains" || fn == "array_contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");

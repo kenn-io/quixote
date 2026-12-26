@@ -1102,6 +1102,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto name = lookup ? "map_get" : node.op == Op::MapKeys ? "map_keys" : "map_values";
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto first = Bind(*node.right, input, false, extract), last = Bind(*node.otherwise, input, false, extract);
+    if (!first.field.type.integer_bits() || !last.field.type.integer_bits())
+      throw EngineError(ErrorCode::Type, "slice requires integer positions");
+    result->left = left.expr;
+    result->right = first.expr;
+    result->otherwise = last.expr;
+    result->type = left.field.type;
+    result->nullable = left.field.nullable || first.field.nullable || last.field.nullable;
+    return {result, {"slice(" + left.field.name + ", " + first.field.name + ", " + last.field.name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
