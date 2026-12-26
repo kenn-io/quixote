@@ -1912,7 +1912,9 @@ class PartitionWindows : public WindowRanges {
     return true;
   }
 
-  static constexpr size_t kBatches = 8;
+  // Of `quantum` rows, of a range with a large partition. Each time they leave, all threads wake, although a cheap step
+  // after the window is done with them in microseconds.
+  static constexpr size_t kBatches = WindowState::kBatchesInOneCall;
 
   // What a range with this batch and those before it needs beyond what each range has anyway. Null
   // if that is not there, or not enough for the ranges of all contexts besides it.
