@@ -204,7 +204,7 @@ struct UnnestCall {
   ExprAst written;
   std::string physical;  // the column with the elements
   Expr list;             // under that name
-  Type element;
+  BoundVal element;      // what the call is in its expression
 };
 
 struct GroupEnv {
@@ -882,6 +882,7 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+BoundVal ElementOf(const BoundVal& list, Expr value);
 // The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
 // The literal of a nested value that is constant, for TableOfLiterals.

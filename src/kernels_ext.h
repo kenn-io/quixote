@@ -221,6 +221,8 @@ void MergeCollected(const BoundExpr&, Accumulator& state, AggregateStorage& stor
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
 void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
                         KeptStrings* kept = nullptr);
+// From this many groups on, a grouping no longer fits the nearest caches.
+inline constexpr size_t kLargeGrouping = 4096;
 // The states of the rows of a batch: that of row r is states[ids[r] * stride], and its wide part, for a
 // WideAggregate, wide[ids[r] * wide_stride]. Without `ids`, all rows have the first.
 struct RowStates {
