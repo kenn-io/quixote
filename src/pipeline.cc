@@ -6784,10 +6784,9 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         i = stage.begin;
         continue;
       }
-      // At a subtree boundary the next stage belongs to a sibling. A channel
-      // wait can fall through, but a context with a pending read must yield.
-      if (result == InvokeResult::Waiting && i == stage.begin && i != 0 &&
-          query.HasOutstandingIO(index)) return InvokeResult::Waiting;
+      // The next stage can read a file of its own: that of a sibling, or that of a part a recursion keeps. A
+      // channel wait can fall through, but a context with a pending read must yield.
+      if (result == InvokeResult::Waiting && query.HasOutstandingIO(index)) return InvokeResult::Waiting;
     }
     flush_deferred();
     return InvokeResult::Waiting;
