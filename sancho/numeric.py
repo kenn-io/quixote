@@ -259,8 +259,8 @@ def summed(x: qe.Expr, kind: Type, fits: bool):
     # them are added apart, which has room for all rows that there can be.
     whole, x, scale = number_type(kind), x.cast(number_type(kind)), kind.scale
     if scale < 19:
-        low = x % units(10**19, scale)
-        high, one = shifted((x - low).cast(whole), 19, scale).cast(whole), units(1, scale)
+        high, one = shifted(x, 19, scale).cast(whole), units(1, scale)  # Cut off
+        low = (x - (high * qe.lit(Decimal(10**19))).cast(whole)).cast(whole)
         room = lambda c: sum_fits(c[0].cast(whole), shifted(c[1], 19, scale), [scale, scale + 19], 19 - scale)
         back = lambda head: (head * qe.lit(Decimal(10**19))).cast(whole)
         carry = lambda rest: shifted(rest, 19, scale).cast(whole)

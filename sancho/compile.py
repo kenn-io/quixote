@@ -273,10 +273,11 @@ class Ranges:
         self.compiler, self.table = compiler, table
         self.values = {**dict(table.keys), **{name: value for _, name, value, _ in table.roles}, **dict(table.equations)}
         self.own = functools.cache(self.own)
+        self.sizes: dict[str, int | None] = {}  # Of products that were asked for.
 
     def of(self, e: Expr) -> tuple[int, int] | None:
         """The least and the largest value of an expression, or None if nothing is known of them."""
-        return reach_of(e, self.column, self.rows)
+        return reach_of(e, self.column, self.rows, self.size)
 
     def own(self, name: str) -> tuple[int, int] | None:
         """Of a column of the table itself."""
@@ -294,6 +295,35 @@ class Ranges:
             return self.own(column.name)
         table = self.table.sources[column.row.index] if column.row.kind == "source" else column.row.table
         return self.compiler.table(table).reach(column.name) if table is not None else None
+
+    def size(self, e: Call) -> int | None:
+        """At most how large a product of decimals gets, asked of all rows of the table that its columns come from."""
+        tables, columns = [], {}
+
+        def about(part: Expr) -> qe.Expr:
+            """How large it is at most, as a float."""
+            if isinstance(part, Literal):
+                return qe.lit(float(abs(part.value)))
+            if isinstance(part, Column) and part.row is OWN and part.name in self.values:
+                return about(self.values[part.name])
+            if isinstance(part, Column) and part.type.is_number and part.row.kind in ("source", "bound"):
+                table = self.table.sources[part.row.index] if part.row.kind == "source" else part.row.table
+                if table is not None and tables in ([], [table]):
+                    tables[:] = [table]
+                    return columns.setdefault(part.name, qe.col(part.name)).cast(qe.Type.float64).abs()
+            if isinstance(part, Call) and part.name in ("add", "subtract", "multiply", "negate", "abs", "convert"):
+                inside = [about(arg) for arg in part.args]
+                return inside[0] * inside[1] if part.name == "multiply" else inside[0] + inside[1] if len(inside) == 2 else inside[0]
+            raise LookupError
+        key = fingerprint(e)
+        if key not in self.sizes:
+            try:
+                expr = about(e).max()
+                found = self.compiler.table(tables[0]).query.select(expr.alias("size")).collect().to_arrow()["size"][0].as_py() if tables else None
+                self.sizes[key] = math.ceil(found * (1 + 1e-9)) + 1 if found is not None and math.isfinite(found) else None
+            except LookupError:
+                self.sizes[key] = None
+        return self.sizes[key]
 
     def rows(self, e: Aggregate) -> int | None:
         """How many rows the line of an aggregate can have at most."""
@@ -416,12 +446,18 @@ class Frame:
             self.compute(e)
         return qe.col(self.finished[key])
 
+    def here(self, e: Expr) -> bool:
+        """Whether all that an expression reads stands in columns of this query, so that it can become one of them."""
+        there = set(self.columns)
+        return (reads(e) <= {"row", *(number for number, names in self.bound.items() if there.issuperset(names.values()))}
+                and all(there.issuperset(names.values()) for names in self.sources))
+
     def fails(self, step: Call) -> qe.Expr:
         """Whether a function has no result although all its arguments are there."""
         there = [self.get(arg).is_not_null() for arg in step.args if arg.type.optional]
         if step.args[0].type.name == "text":  # What is no number at all is missing, and no error.
             there.append(looks_like_a_number(self.get(step.args[0]), step.name))
-        if reads(step) <= {"row", *(number for number, names in self.bound.items() if set(names.values()) <= set(self.columns))}:
+        if self.here(step):
             self.kept = True  # Who asks whether there is a result will ask for the result as well.
             self.column(step)
         return qe.coalesce(all_of(self.get(step).is_null(), *there), False)

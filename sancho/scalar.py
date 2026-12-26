@@ -324,33 +324,35 @@ def time(name: str, e: Call, args: list[qe.Expr], reach) -> qe.Expr:
     return part().cast(INT64)
 
 
-def reach_of(e: Expr, column, rows=lambda e: None) -> tuple[int, int] | None:
+def reach_of(e: Expr, column, rows=lambda e: None, size=lambda e: None) -> tuple[int, int] | None:
     """The least and largest value that a number, an instant, a date or a duration can have; None if it cannot be said. `column`
-    gives them for a column, and `rows` says how many rows an aggregate can have."""
-    found = reach_inside(e, column, rows)
+    gives them for a column, `rows` says how many rows an aggregate can have, and `size` asks the data how large a product gets."""
+    found = reach_inside(e, column, rows, size)
     if e.type.name != "decimal":
         return found
     most = 10 ** (e.type.precision - e.type.scale)  # The type has no room for more.
+    if found is not None and isinstance(e, Call) and e.name == "multiply" and max(-found[0], found[1]) >= most and (asked := size(e)) is not None:
+        found = -asked, asked
     return (max(found[0], -most), min(found[1], most)) if found is not None else (-most, most)
 
 
-def reach_inside(e: Expr, column, rows) -> tuple[int, int] | None:
+def reach_inside(e: Expr, column, rows, size) -> tuple[int, int] | None:
     from .core import AtRow, Column, Shift
     if isinstance(e, Literal):
         return (math.floor(e.value), math.ceil(e.value)) if isinstance(e.value, (int, Decimal)) else None
     if isinstance(e, Column):
         return column(e)
     if isinstance(e, (Shift, AtRow, Pick)):
-        return reach_of(e.value, column, rows)
+        return reach_of(e.value, column, rows, size)
     if isinstance(e, Aggregate):
         if e.function in ("min", "max", "first", "last", "arg_min", "arg_max"):
-            return reach_of(e.args[0], column, rows)
+            return reach_of(e.args[0], column, rows, size)
         count = rows(e) if e.function in ("sum", "count", "rank", "place") else None
-        found = (0, 1) if e.function != "sum" else reach_of(e.args[0], column, rows) if count is not None else None
+        found = (0, 1) if e.function != "sum" else reach_of(e.args[0], column, rows, size) if count is not None else None
         return None if count is None or found is None else (min(found[0] * count, 0), max(found[1] * count, 0))
     if not isinstance(e, Call):
         return None
-    inside = [reach_of(arg, column, rows) for arg in e.args]
+    inside = [reach_of(arg, column, rows, size) for arg in e.args]
     name = e.name
     if name in ("least", "greatest", "otherwise", "if", "present_value", "strip_zone"):
         inside = inside[1:] if name == "if" else inside

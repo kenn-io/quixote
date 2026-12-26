@@ -387,6 +387,15 @@ def test_decimals_up_to_the_last_digit(run):
         run(program, pa.table({"id": ids(2), "d": decimals(38, 38, most, "1e-38")}))
 
 
+def test_a_product_whose_factors_are_large_in_different_rows(run):
+    """The ranges of the factors allow 10^40, and no row has more than 10^20."""
+    program = ONE + "  p : decimal(30, 2)\n  q : decimal(30, 2)\ntable a: each row of t\n  x = p * q\ntable b: one group of a\n  y = sum(x)"
+    large, small = "100000000000000000000.00", "0.50"
+    assert run(program, pa.table({"id": ids(2), "p": decimals(30, 2, large, small), "q": decimals(30, 2, small, "-" + large)}), "y") == [[Decimal("0.0000")]]
+    with pytest.raises(RunError, match="fit"):
+        run(program, pa.table({"id": ids(2), "p": decimals(30, 2, large, small), "q": decimals(30, 2, large, small)}))
+
+
 def test_a_query_beside_other_data(run):
     """It has a session of its own, and can run only once."""
     program = ONE + "  d : date\ninput u\n  key id : int\ntable b: each row of t, at from d through d + 1 day every 1 day\n  y = u[id] is present\ntable a: each row of b\n  x = y"
