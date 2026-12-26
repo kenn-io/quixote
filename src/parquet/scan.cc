@@ -2723,7 +2723,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     auto eager = deferred ? filters : cursors;
     auto status = Prepare(query, context, index, eager, work, row - context.row);
     if (status != ScanStatus::Ready) return {status, {}, 0};
-    const auto count = page_rows(eager, std::min<uint64_t>(row - context.row, max_rows));
+    const auto count = page_rows(eager, std::min<uint64_t>(row - context.row, std::max(max_rows, work.unseen_rows)));
     for (auto& c : eager) c.reader.Skip(count, context.levels, context.indices);
     context.row += count;
     return {ScanStatus::Skipped, {}, count, group.ordinal + context.row - count};
@@ -3005,6 +3005,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   // are independent of the payload pages and of the next CPU quantum.
   auto payload = cursors.subspan(eager_columns_);
   uint32_t count = std::min<uint64_t>(context.filter_rows, max_rows);
+  // Long texts can have made max_rows small since the filter ran. The rows before its next match go at once: they take no
+  // room, and a slice without a match does not tell the stage that its rows are short again.
+  if (!context.fused)
+    count = std::max<uint32_t>(count, context.matches.empty() ? context.filter_rows : context.matches.front() - context.filter_offset);
   work.text_bytes = context.filter_text;
   const auto ordinal = group.ordinal + context.row;
   if (context.fused && !first_match)
