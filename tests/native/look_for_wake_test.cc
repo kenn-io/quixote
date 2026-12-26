@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT
+// A context that finds nothing looks for a wake before its thread sleeps. Here it looks for an hour. So a query ends in
+// these tests only if the look ends as soon as there is a wake or somebody else has work.
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <latch>
+#include <thread>
+
+#include "check.h"
+#include "memory.h"
+#include "quixote/error.h"
+#include "runtime.h"
+#include "runtime_factory.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+struct LookForAnHour {
+  LookForAnHour() { LookTime() = std::chrono::nanoseconds(std::chrono::hours(1)).count(); }
+  ~LookForAnHour() { LookTime() = before; }
+  const int64_t before = LookTime();
+};
+
+struct Fixture {
+  explicit Fixture(std::size_t threads) : runtime(MakeTestRuntime({threads, 1, 16 << 20})), session(runtime, 1 << 20) {}
+  std::shared_ptr<Runtime> runtime;
+  Session session;
+};
+
+// Waits until a context looks. It has returned Waiting then, and is about to look or does so already.
+struct Looker {
+  InvokeResult operator()() {
+    if (!told.exchange(true)) waits.count_down();
+    return InvokeResult::Waiting;
+  }
+  std::atomic<bool> told{false};
+  std::latch waits{1};
+};
+
+void AWakeEndsIt() {
+  Fixture f(2);
+  Looker looker;
+  std::atomic<bool> news{false};
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, std::size_t index) {
+    if (index == 0) return news ? InvokeResult::Finished : looker();
+    looker.waits.wait();
+    news = true;
+    state.Wake();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  query->Wait();
+}
+
+// Both contexts have one thread. The second one brings the news.
+void AnotherContextGetsTheThread() {
+  Fixture f(1);
+  std::atomic<bool> news{false};
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, std::size_t index) {
+    if (index == 0) return news ? InvokeResult::Finished : InvokeResult::Waiting;
+    news = true;
+    state.Wake();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  query->Wait();
+}
+
+void AnotherQueryGetsTheThread() {
+  Fixture f(1);
+  Looker looker;
+  std::atomic<bool> news{false};
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return news ? InvokeResult::Finished : looker(); });
+  looker.waits.wait();
+  RuntimeAccess::Start(f.session, [](QueryState&, std::size_t) { return InvokeResult::Finished; })->Wait();
+  news = true;
+  query->Wake();
+  query->Wait();
+}
+
+// A query that sleeps is cancelled. Its cleanup needs a thread, and another query looks on the only one.
+void ACleanupGetsTheThread() {
+  Fixture f(1);
+  Looker first, second;
+  const auto asleep = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return first(); });
+  first.waits.wait();
+  const auto looks = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return second(); });
+  second.waits.wait();
+  for (const auto& query : {asleep, looks}) {
+    query->Cancel();
+    try { query->Wait(); }
+    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+  }
+}
+
+// Work that belongs to no query, such as the planning of another one. Both threads look.
+void AHelperGetsTheThread() {
+  Fixture f(2);
+  Looker lookers[2];
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t index) { return lookers[index](); }, {}, {}, 2);
+  for (auto& looker : lookers) looker.waits.wait();
+  std::latch both{2};
+  RuntimeAccess::Share(RuntimeAccess::Bind(f.session), 1, [&] { both.arrive_and_wait(); });
+  query->Cancel();
+  try { query->Wait(); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+}
+
+void ACancelEndsIt() {
+  Fixture f(1);
+  Looker looker;
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return looker(); });
+  looker.waits.wait();
+  query->Cancel();
+  try { query->Wait(); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+  CHECK(f.runtime->stats().active_reserved_bytes == 0);
+}
+
+// The thread that cancels runs the hook, not the only worker, which sees the cancel at once.
+void ACancelKeepsItsHook() {
+  Fixture f(1);
+  for (int i = 0; i < 40; ++i) {
+    Looker looker;
+    std::thread::id hook;
+    const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return looker(); }, {},
+                                            [&] { hook = std::this_thread::get_id(); });
+    looker.waits.wait();
+    query->Cancel();
+    try { query->Wait(); }
+    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+    CHECK(hook == std::this_thread::get_id());
+  }
+}
+
+void AnErrorEndsIt() {
+  Fixture f(2);
+  Looker looker;
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t index) {
+    if (index == 0) return looker();
+    looker.waits.wait();
+    throw EngineError(ErrorCode::IO, "broken");
+  }, {}, {}, 2);
+  try { query->Wait(); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::IO); }
+}
+
+// A context does not look while it reads, since the end of its read is no wake. The end of another one's is seen.
+void AReadEndsIt() {
+  Fixture f(1);
+  std::atomic<int> reads{0};
+  int steps[2]{};
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, std::size_t index) {
+    if (steps[index]++ == 0) {
+      state.StartIO(index, [&] { ++reads; });
+      return InvokeResult::Waiting;
+    }
+    if (index == 0 && reads < 2) return InvokeResult::Waiting;
+    if (index == 1) state.Wake();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  query->Wait();
+  CHECK(reads == 2);
+}
+
+// The read ends before the context says that it waits for it.
+void AReadThatIsOverEndsIt() {
+  Fixture f(1);
+  bool started = false;
+  RuntimeAccess::Start(f.session, [&](QueryState& state, std::size_t index) {
+    if (started) return InvokeResult::Finished;
+    started = true;
+    state.StartIO(index, [] {});
+    while (state.HasOutstandingIO(index)) std::this_thread::yield();
+    return InvokeResult::Waiting;
+  })->Wait();
+}
+
+// A step lets go of memory of the application, which can be waited for. So it goes before the look, not after it.
+void MemoryOfTheApplicationGoesFirst() {
+  Fixture f(1);
+  std::latch gone{1};
+  std::shared_ptr<std::byte> memory(new std::byte[1], [&](const std::byte* bytes) {
+    delete[] bytes;
+    gone.count_down();
+  });
+  auto rows = Buffer::Import(std::make_shared<MemoryLedger>(), memory, {memory.get(), 1});
+  memory.reset();
+  std::atomic<bool> news{false};
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) {
+    if (news) return InvokeResult::Finished;
+    rows = {};
+    return InvokeResult::Waiting;
+  });
+  gone.wait();
+  news = true;
+  query->Wake();
+  query->Wait();
+}
+
+void TheRuntimeCloses() {
+  Fixture f(2);
+  Looker looker;
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return looker(); }, {}, {}, 2);
+  looker.waits.wait();
+  f.runtime->Close();
+}
+}  // namespace
+
+int main() {
+  const LookForAnHour look;
+  const std::pair<const char*, void (*)()> tests[]{{"AWakeEndsIt", AWakeEndsIt}, {"AnotherContextGetsTheThread", AnotherContextGetsTheThread},
+      {"AnotherQueryGetsTheThread", AnotherQueryGetsTheThread}, {"ACleanupGetsTheThread", ACleanupGetsTheThread},
+      {"AHelperGetsTheThread", AHelperGetsTheThread}, {"ACancelEndsIt", ACancelEndsIt}, {"ACancelKeepsItsHook", ACancelKeepsItsHook}, {"AnErrorEndsIt", AnErrorEndsIt},
+      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"MemoryOfTheApplicationGoesFirst", MemoryOfTheApplicationGoesFirst}, {"TheRuntimeCloses", TheRuntimeCloses}};
+  int failed = 0;
+  for (const auto& [name, test] : tests) {
+    std::cerr << name << std::endl;  // At once, so that the log of a run that hangs ends with it.
+    try { for (int run = 0; run < 50; ++run) test(); }
+    catch (const std::exception& error) {
+      std::cerr << "  failed: " << error.what() << std::endl;
+      ++failed;
+    }
+  }
+  return failed;
+}
