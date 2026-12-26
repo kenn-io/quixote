@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "grouping.h"
+#include "host_defaults.h"
 #include "swiss_table.h"
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -176,11 +179,16 @@ struct DistinctReducer {
 class DistinctState {
  public:
   static constexpr size_t kPartitionThreshold = 8192;
-  // A context adds the rows of a partition to its table once so many wait there: the fewest with groups, or if memory
-  // is scarce.
-  static constexpr size_t kFewestPassRows = 4096, kPassRows = 16384;
-  // So many rows are worth a partition of their own, up to so many partitions.
-  static constexpr size_t kPartitionRows = 16384, kMostPartitions = 256;
+  // A context adds the rows of a partition to its table once so many wait there: 64 for each partition if there are more
+  // than usual. The smaller the tables, the more often one is loaded again, and a pass has to be worth that.
+  static constexpr size_t kFewestPassRows = 4096, kPassRowsOfAll = 64;
+  // How many partitions it takes until the table of each fits into the cache of a thread, if all these numbers are
+  // different. They are counted up to 128 MiB of tables. Often there are fewer, and partitions that are not needed cost
+  // time, on an Apple M2 much of it.
+  static constexpr uint64_t kTableBytes = 24, kMostValues = (128 << 20) / kTableBytes;
+  static size_t PartitionsThatFit(uint64_t values, size_t cache_bytes) {
+    return std::bit_ceil(static_cast<size_t>(std::min(values, kMostValues) * kTableBytes / cache_bytes));
+  }
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
@@ -202,7 +210,7 @@ class DistinctState {
                 std::shared_ptr<QueryBudget> budget,
                 const BoundPlan& plan,
                 std::span<const DistinctOperand> operands,
-                size_t contexts, uint64_t input_rows = 0);
+                size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes());
   ~DistinctState() = default;
 
   DistinctState(const DistinctState&) = delete;
@@ -322,6 +330,7 @@ class DistinctState {
     unsigned part_shift = 0;
     size_t chunk_rows = 0;
     size_t pass_rows = 0;
+    bool more_partitions = false;  // Than usual, for a table each that fits into a cache.
     size_t max_queued_bytes = 0;
     size_t max_recycled_chunks = 0;
     std::atomic<size_t> queued_bytes{0};
@@ -396,7 +405,6 @@ class DistinctState {
   };
 
   DistinctTable* NextSpillTable(size_t d, size_t& drain_rows);
-  // `expected_rows` is at most what fills the most partitions.
   void TryActivatePartitioned(size_t d, uint64_t expected_rows);
   template <bool Filter>
   bool StageFixed(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
@@ -418,6 +426,7 @@ class DistinctState {
   const BoundPlan& plan_;
   size_t contexts_;
   uint64_t input_rows_;
+  size_t cache_bytes_;
   size_t key_count_;
   std::vector<LaneKind> key_kinds_;
   size_t key_text_count_ = 0;

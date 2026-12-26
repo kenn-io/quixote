@@ -129,60 +129,67 @@ void PartitionLeftHalfFilledIsNotUsedAgain() {
   CHECK(failures > 0);
 }
 
-// Without groups, there are as many partitions as the rows that are likely to come can fill. The estimate counts only
-// the share that passed the filter so far.
-void PartitionsFollowTheRows() {
+// Numbers without groups get as many partitions as it takes until the table of each fits into the cache of a thread.
+void PartitionsFitTheCache() {
   const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, false}}, {}};
   constexpr int64_t rows = 10'000;
-  std::vector<Cell> keys, values;
   std::vector<uint32_t> tenth;
-  for (int64_t i = 0; i < rows; ++i) {
-    keys.push_back(i % 3);
-    values.push_back(i * 7);
-  }
   for (uint32_t i = 0; i < rows; i += 10) tenth.push_back(i);
-  const auto batch = FixtureBatch(schema, {keys, values});
-  std::vector<Batch> filtered_batches;
-  for (int64_t b = 1; b < 10; ++b) {
-    for (int64_t i = 0; i < rows; ++i) values[i] = b * 100'000 + i;
-    filtered_batches.push_back(FixtureBatch(schema, {keys, values}));
+  std::vector<Batch> input;
+  for (int64_t b = 0; b < 10; ++b) {
+    std::vector<Cell> keys, values;
+    for (int64_t i = b * rows; i < (b + 1) * rows; ++i) {
+      keys.push_back(i % 3);
+      values.push_back(i);
+    }
+    input.push_back(FixtureBatch(schema, {keys, values}));
   }
-  const auto partitions = [&](bool groups, uint64_t input_rows, bool filtered, size_t contexts = 2, uint64_t limit = 1 << 30) {
-    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(
-        BindGroupBy(BindInput(schema), groups ? std::vector<Expr>{Col("k")} : std::vector<Expr>{}, {Col("v").CountDistinct(), CountRows()}));
+  struct Case {
+    uint64_t input_rows;
+    size_t cache_bytes = 512 << 10;
+    bool groups = false, filtered = false;
+    size_t contexts = 2;
+    uint64_t limit = 1 << 30;
+    Expr counted = Col("v");
+  };
+  const auto partitions = [&](const Case& c) {
+    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(
+        BindInput(schema), c.groups ? std::vector<Expr>{Col("k")} : std::vector<Expr>{}, {c.counted.CountDistinct(), CountRows()}));
     while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
     CHECK(plan);
     const auto storage = DistinctStoragePlan(plan);
     const auto operands = DistinctOperands(*plan, *storage);
-    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), c.limit);
     BudgetResource resource(budget);
-    DistinctState state(&resource, budget, *plan, operands, contexts, input_rows);
+    DistinctState state(&resource, budget, *plan, operands, c.contexts, c.input_rows, c.cache_bytes);
     KernelScratch scratch(&resource);
-    // One context gets all rows. If a tenth of each batch passes, it has enough values for partitions after nine.
-    if (filtered) {
-      for (const auto& part : filtered_batches) state.IngestBatch(0, scratch, Columns(part), 0, rows, tenth);
-    } else {
-      state.IngestBatch(0, scratch, Columns(batch), 0, rows, {});
-    }
-    for (size_t worker = 0; worker < contexts; ++worker)
+    // One context gets all rows. With a filter, a tenth of them passes, and it takes nearly all batches until there are
+    // enough values for partitions.
+    for (const auto& batch : std::span(input).first(c.filtered ? 10 : 1))
+      state.IngestBatch(0, scratch, Columns(batch), 0, rows, c.filtered ? Selection(tenth) : Selection());
+    for (size_t worker = 0; worker < c.contexts; ++worker)
       while (!state.FinishWorkerFlush(worker)) {}
     state.PrepareFinalTasks();
     return state.TotalFinalTasks();
   };
-  CHECK(partitions(false, 100'000'000, false) == 256 && partitions(false, UINT64_MAX, false) == 256);
-  CHECK(partitions(false, 64 * 16384, false) == 64);
-  CHECK(partitions(false, 0, false) == 16);  // As many as the contexts need.
-  CHECK(partitions(false, 0, false, 20) == 128);
-  CHECK(partitions(false, 320 * 16384, true) == 32);
-  CHECK(partitions(true, 100'000'000, false) == 16);
+  // 24 bytes for a value: 24 MB take 46 parts of 512 KiB, or 6 of 4 MiB.
+  CHECK(partitions({1'000'000}) == 64 && partitions({1'000'000, 4 << 20}) == 16);
+  CHECK(partitions({5'000'000, 4 << 20}) == 32);
+  CHECK(partitions({UINT64_MAX}) == 256 && partitions({UINT64_MAX, 4 << 20}) == 32);
+  CHECK(partitions({0}) == 16 && partitions({.input_rows = 0, .contexts = 20}) == 128);  // As many as the contexts need.
+  CHECK(partitions({.input_rows = 10'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
+  // Groups and texts keep theirs.
+  CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 16);
+  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 16);
   // With a small limit, additional ones have to be small beside it.
-  CHECK(partitions(false, 100'000'000, false, 2, 60 << 20) == 32 && partitions(false, 100'000'000, false, 2, 20 << 20) == 16);
+  CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 32);
+  CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
 }
 }
 
 int main() {
   LateNullKeys();
-  PartitionsFollowTheRows();
+  PartitionsFitTheCache();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {
     SpillAcrossContexts(type, 3, 1024, {3, 2});

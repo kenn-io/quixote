@@ -711,12 +711,13 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
                              std::shared_ptr<QueryBudget> budget,
                              const BoundPlan& plan,
                              std::span<const DistinctOperand> operands,
-                             size_t contexts, uint64_t input_rows)
+                             size_t contexts, uint64_t input_rows, size_t cache_bytes)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
       contexts_(contexts),
       input_rows_(input_rows),
+      cache_bytes_(cache_bytes),
       key_count_(plan.keys.size()),
       operands_(table_resource),
       workers_(table_resource),
@@ -791,9 +792,10 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
     headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
   }
   const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
-  // The more partitions, the more likely the table of each fits into a cache. Groups gain nothing by that. Each
-  // partition has a part of most groups, and these have to be added up in the end.
-  const size_t max_p = key_count_ ? usual_p : std::max<size_t>(usual_p, std::bit_floor(expected_rows / kPartitionRows));
+  // The more partitions, the more likely the table of each fits into a cache. Texts gain nothing by that, and groups
+  // neither: each partition has a part of most groups, and these have to be added up in the end.
+  const bool single_numbers = !key_count_ && op.layout.val_kind == LaneKind::Fixed64;
+  const size_t max_p = single_numbers ? std::max(usual_p, PartitionsThatFit(expected_rows, cache_bytes_)) : usual_p;
   size_t chosen_p = 0;
   size_t chosen_chunk = 0;
   for (size_t p = max_p; p >= 16; p >>= 1) {
@@ -803,7 +805,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
       // More than usual are only for speed. So those of all operands and the rows that wait in them may take just a
       // small share of the memory.
       const uint64_t waiting = static_cast<uint64_t>(p) * kFewestPassRows * op.layout.row_stride;
-      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 16 * operands_.size() : (staging + per_part) * 3)) {
+      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 * operands_.size() : (staging + per_part) * 3)) {
         chosen_p = p;
         chosen_chunk = chunk;
         break;
@@ -816,7 +818,8 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   op.num_partitions = chosen_p;
   op.part_shift = 64 - static_cast<unsigned>(std::countr_zero(chosen_p));
   op.chunk_rows = chosen_chunk;
-  op.pass_rows = key_count_ ? kFewestPassRows : kPassRows;
+  op.more_partitions = chosen_p > usual_p;
+  op.pass_rows = op.more_partitions ? std::max(kFewestPassRows, kPassRowsOfAll * chosen_p) : kFewestPassRows;
   op.max_queued_bytes = std::clamp<size_t>(headroom / 8, 256ULL << 10, 32ULL << 20);
   op.max_recycled_chunks = std::clamp<size_t>(
       op.max_queued_bytes / std::max<size_t>(1, chosen_p * chosen_chunk * op.layout.row_stride * 2),
@@ -1444,7 +1447,7 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
         if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
           const double read = double(read_before) + double(count) * double(tile_start + n) / double(total_rows);
           const double expected = double(input_rows_) * double(wo.local_rows) / read;
-          TryActivatePartitioned(d, uint64_t(std::min(expected, double(kPartitionRows * kMostPartitions))));
+          TryActivatePartitioned(d, uint64_t(std::min(expected, double(kMostValues))));
         }
         continue;
       }
@@ -1607,8 +1610,11 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   auto& part = op.partitions[p];
   if (!part.table) part.table.emplace(table_resource_, op.layout.tuple_types, key_count_);
   auto& tbl = *part.table;
+  // More partitions than usual have smaller tables, which take fewer bytes for a value. With half the share, they stop
+  // growing in large steps where the larger ones do.
   const auto& memory = *budget_->state();
-  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)), op.num_partitions);
+  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)),
+                  op.num_partitions * (op.more_partitions ? 2 : 1));
 
   const size_t K = key_count_;
   const size_t width = K + 1;
@@ -1941,6 +1947,7 @@ void DistinctState::ResetAfterSpill() {
     op.part_shift = 0;
     op.chunk_rows = 0;
     op.pass_rows = 0;
+    op.more_partitions = false;
     op.max_queued_bytes = 0;
     op.max_recycled_chunks = 0;
     op.queued_bytes.store(0, std::memory_order_relaxed);
