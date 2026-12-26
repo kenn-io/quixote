@@ -652,6 +652,14 @@ class WindowState {
       frames_.emplace(resource_, budget_, input_.schema, spec_, frame_block_bits);
   }
 
+  // Lets a batch have up to `rows` rows, for a range that has room for all of its results. Each batch takes its turn at
+  // the locks of the steps after the window, and wakes threads. A text can be long, and a frame much work for each row.
+  void AllowBatches(size_t rows) {
+    const auto flat = [](const Field& field) { return !field.type.has_byte_offsets() && !field.type.is_nested(); };
+    if (!frames_ && std::ranges::all_of(std::span(plan_.schema.fields).last(spec_.functions.size()), flat))
+      batch_rows_ = std::max(rows, quantum);
+  }
+
   InvokeResult Invoke(QueryState& query, OutputState& output) {
     if (output.stopped) return InvokeResult::Finished;
     if (!CanEmit() && !sealed_) {
@@ -715,7 +723,7 @@ class WindowState {
   // The rows of the next batch.
   size_t NextRows() const {
     const size_t b = RangeIndex(starts_, position_);
-    return std::min({quantum, size_t(batches_[b].num_rows() - (position_ - starts_[b])), ReadyRows() - position_});
+    return std::min({batch_rows_, size_t(batches_[b].num_rows() - (position_ - starts_[b])), ReadyRows() - position_});
   }
 
   // Whether the output may get another batch before the last ones have left. A result can repeat a
@@ -1479,6 +1487,7 @@ class WindowState {
   }
 
   static constexpr size_t quantum = 4096;
+  size_t batch_rows_ = quantum;
   static constexpr size_t kMeasuredRows = 32768;  // In one step of Measure().
   static constexpr size_t kBatchesInOneCall = 32;  // Of `quantum` rows, by Invoke().
   // Bits of changed_: the row starts a peer group, and it starts a partition.
@@ -1563,7 +1572,7 @@ class WindowRanges {
       if (job.state->CanEmit())
         if (auto batch = job.state->Emit(query)) job.ready.push_back(std::move(*batch));
       if (!job.state->CanEmit()) job.state.reset();
-      else if (!job.at_once && job.ready.size() < job.batches) return InvokeResult::Ready;
+      else if (!job.at_once && job.ReadyRows() < job.rows) return InvokeResult::Ready;
     }
     return HandOver(query, output, job);
   }
@@ -1581,8 +1590,13 @@ class WindowRanges {
     // Results leave batch by batch, not after the whole range. That is for short memory: it needs
     // less, and wakes the consumer more often.
     bool at_once = false;
-    // Otherwise they leave after so many. The consumer of a large range need not wait for its end.
-    size_t batches = SIZE_MAX;
+    // Otherwise they leave after so many rows. The consumer of a large range need not wait for its end.
+    size_t rows = SIZE_MAX;
+    size_t ReadyRows() const {
+      size_t sum = 0;
+      for (const auto& batch : ready) sum += batch.num_rows();
+      return sum;
+    }
     bool prepared = false, serial = false, last = false;
     // Whether the results are on their way out, and the next one. Only for output that needs no order.
     bool leaving = false;
@@ -1873,13 +1887,13 @@ class PartitionWindows : public WindowRanges {
           batch.emplace(std::move(next));
         }
         promised_ += job.promised = *promise;
-        job.batches = tail_rows_ > 2 * chunk_ ? kBatches : SIZE_MAX;
+        job.rows = tail_rows_ > 2 * chunk_ ? kRows : SIZE_MAX;
         TakeTail(job);
         Collect(std::move(*batch));
       }
     } else if (issued) {
       job.last = true;
-      job.batches = kBatches;
+      job.rows = kRows;
       TakeTail(job);
     }
     if (issued) job.ordinal = issued_++;
@@ -1894,6 +1908,7 @@ class PartitionWindows : public WindowRanges {
     // Input without rows still has to end.
     if (job.input.empty()) return HandOver(query, output, job);
     job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
+    job.state->AllowBatches(chunk_);
     (void)Prepare(query, job);
     return InvokeResult::Ready;
   }
@@ -1912,9 +1927,9 @@ class PartitionWindows : public WindowRanges {
     return true;
   }
 
-  // Of `quantum` rows, of a range with a large partition. Each time they leave, all threads wake, although a cheap step
-  // after the window is done with them in microseconds.
-  static constexpr size_t kBatches = WindowState::kBatchesInOneCall;
+  // Of a range with a large partition. Each time they leave, all threads wake, although a cheap step after the window is
+  // done with them in microseconds.
+  static constexpr size_t kRows = 262144;
 
   // What a range with this batch and those before it needs beyond what each range has anyway. Null
   // if that is not there, or not enough for the ranges of all contexts besides it.
@@ -2122,6 +2137,7 @@ class RowWindows : public WindowRanges {
           for (const auto& one : std::span(held_).first(held)) bytes += TextBytes(one, one.num_rows());
           need_ = std::max(need_, bytes);
           job.at_once = Room() / 2 < need_;
+          if (!job.at_once) job.state->AllowBatches(chunk_);
           job.prepared = !needs_.totals && !needs_.peers && !partitioned_;
         }
         rows_ = chunk_;

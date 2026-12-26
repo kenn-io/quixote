@@ -6,6 +6,7 @@ import os
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -307,6 +308,30 @@ def test_peer_pairs_at_every_position_of_several_batches(shift, nulls):
         expected = db.sql("""select rank() over w r, dense_rank() over w d, count(*) over w n
           from t window w as (order by k nulls first) order by id""").to_arrow_table()
     assert actual.to_pydict() == expected.to_pydict()
+
+
+@pytest.mark.parametrize("sizes", [[70_000], [3] * 5_000 + [50_000] + [7] * 1_000, [4_095, 4_097, 40_000, 1]])
+def test_large_batches_have_the_rows_of_small_ones(sizes):
+    """Several threads hand on more rows of numbers in one batch than one thread does."""
+    keys = [key for key, size in enumerate(sizes) for _ in range(size)]
+    rows = len(keys)
+    order = pc.sort_indices(pc.random(rows, initializer=1))
+    values = [None if i % 11 == 0 else i * 7919 % 10_007 for i in range(rows)]
+    table = pa.table({"p": keys, "o": range(rows), "v": values, "t": [str(i % 13) for i in range(rows)]}).take(order)
+    v, most = qe.col("v"), {}
+    whole = [v.sum().alias("s"), v.min().alias("lo"), qe.count_rows().alias("n")]
+    running = [v.sum().alias("s"), qe.row_number().alias("n"), v.lag(3).alias("before"), v.max().alias("hi")]
+    for functions, order_by in [(whole, []), (running, ["o"]), ([*running, qe.col("t").lag(1).alias("text")], ["o"])]:
+        answers = []
+        for workers in 1, 8:
+            with make_runtime(memory_limit="2 GiB", cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+                with session.from_arrow(table).window(*functions, partition_by=["p"], order_by=order_by).stream() as stream:
+                    batches = [pa.record_batch(batch) for batch in stream]
+            most[len(functions), workers] = max(batch.num_rows for batch in batches)
+            answers.append(pa.Table.from_batches(batches).sort_by([("p", "ascending"), ("o", "ascending")]).combine_chunks())
+        assert answers[0].equals(answers[1])
+    # A batch with texts can take much memory, so it stays small.
+    assert most[3, 8] > 4096 and most[4, 8] > 4096 and most[5, 8] == most[4, 1] == 4096
 
 
 def test_many_partitions_and_multi_batch_partition_stream():
