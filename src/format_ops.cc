@@ -93,6 +93,10 @@ class Texts {
       const auto needs = [&](uint64_t i) { return status_.Needs(rows[i]); };
       uint64_t texts = 0;
       for (auto i = from; i < to; ++i) texts += needs(i);
+      if (!texts) {  // Nulls alone need no storage.
+        for (auto i = from; i < to; ++i) out_.strings[rows[i]] = {};
+        continue;
+      }
       WriteRows(rows, from, to, texts, most, put, needs);
     }
   }

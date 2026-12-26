@@ -22,6 +22,7 @@
 #include "simd_filter.h"
 #include "topk_cutoff.h"
 #include <bit>
+#include <cmath>
 #include <filesystem>
 #include "pipeline.h"
 #include "query.h"
@@ -572,6 +573,7 @@ struct Context {
   size_t hidden_at = 0;  // The next range of hidden rows.
   int64_t hidden_until = 0;  // Where a long range ends that is being skipped.
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
+  double filter_text = 0, search_text = 0;  // The length of the texts in a row of `filters`, and of the late search.
   std::span<uint32_t> matches;
   size_t slice = 0, saved_offset = 0;
   size_t pos_index = 0, pos_end = 0;
@@ -2659,6 +2661,33 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     for (const auto& c : columns) count = std::min<uint64_t>(count, c.reader.BatchSize());
     return static_cast<uint32_t>(count);
   };
+  // Fewer rows if their texts are long. The pages of the columns are loaded. A text that is only tested in its page or
+  // dictionary takes no room, and neither does one of which only the length is read.
+  auto rows_with_room = [&](auto columns, uint32_t count) {
+    if (std::isinf(work.room)) return count;
+    const auto reads_text = [&](const ColumnCursor& c) {
+      const size_t slot = &c - context.columns.data();
+      if (deferred && slot < eager_columns_ && !c.reader.CanFilterStrings()) return true;
+      return !OutputsLength(slot) &&
+             (!deferred || slot >= eager_columns_ || std::ranges::find(output_columns_, slot) != output_columns_.end());
+    };
+    const auto texts = [&](auto bytes_of) {
+      uint64_t bytes = 0;
+      for (auto& c : columns)
+        if (reads_text(c)) bytes += (c.reader.*bytes_of)(count);
+      return static_cast<double>(bytes);
+    };
+    // Most batches fit even if all their texts are as long as they can be.
+    auto bytes = texts(&ColumnReader::MostTextBytes);
+    if (!work.Fits(count, bytes)) bytes = texts(&ColumnReader::NextTextBytes);
+    while (count > 1 && !work.Fits(count, bytes)) {
+      count = (count + 1) / 2;
+      work.cut = true;
+      bytes = texts(&ColumnReader::NextTextBytes);
+    }
+    if (count) work.text_bytes += bytes / count;
+    return count;
+  };
   auto rejected_rows = [](auto columns) {
     uint32_t count = 0;
     for (const auto& c : columns) count = std::max(count, c.reader.RejectedRows());
@@ -2858,7 +2887,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       }
       rows = page_rows(eager, rows);
     }
-    const auto count = static_cast<uint32_t>(rows);
+    // If the keys exclude all of these rows, the pages of the other columns can be from before them.
+    const auto count = candidate < rows ? rows_with_room(eager, rows) : static_cast<uint32_t>(rows);
+    context.filter_text = work.text_bytes;
     if (key_first) {
       const auto begin = context.key_begin;
       context.key_values = context.key;
@@ -2884,6 +2915,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       if (candidate >= count) return skip_to(context.row + count);
       if (key_filter_) context.key_row = context.row + count;
     }
+    if (deferred) work.tested_rows = count;
     context.key_ready = key_first;
     if (cutoff_) context.filter_row = context.row + count;
     context.filters.reserve(eager_columns_);
@@ -2973,6 +3005,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   // are independent of the payload pages and of the next CPU quantum.
   auto payload = cursors.subspan(eager_columns_);
   uint32_t count = std::min<uint64_t>(context.filter_rows, max_rows);
+  work.text_bytes = context.filter_text;
   const auto ordinal = group.ordinal + context.row;
   if (context.fused && !first_match)
     first_match = FirstRangeMatch(work, context.filters, count);
@@ -2983,7 +3016,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       auto search = cursors.subspan(EarlyColumns(), 1);
       auto status = align(search, context.search_row, first, Reading::Search);
       if (status != ScanStatus::Ready) return {status, {}, 0};
-      count = page_rows(search, count);
+      count = rows_with_room(search, page_rows(search, count));
+      context.search_text = work.text_bytes - context.filter_text;
       if (first < count) {
         ProfileScope filter(work.filter_profile);
         FilterSearch(context, count);
@@ -2993,6 +3027,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     } else {
       // Payload I/O can suspend or split an already filtered search page.
       count = std::min<uint64_t>(count, context.search_row - context.row);
+      work.text_bytes += context.search_text;
     }
   }
   bool matched = first < count;
@@ -3014,7 +3049,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     auto status = align(payload, context.payload_row, first, Reading::Payload);
     if (joined) context.key_row = context.payload_row;
     if (status != ScanStatus::Ready) return {status, {}, 0};
-    count = page_rows(payload, count);
+    count = rows_with_room(payload, page_rows(payload, count));
     matched = first < count;
   }
   const auto end = std::lower_bound(context.matches.begin(), context.matches.end(),
@@ -3152,16 +3187,27 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
       fresh.push_back(id);
     }
   }
-  if (!fresh.empty()) {
-    const auto passed = passing(reader.DictionaryEntries(fresh), fresh.size());
-    for (const auto i : passed) answers.passes[fresh[i] / 32] |= 1u << (fresh[i] % 32);
-    answers.entries_known += fresh.size();
-    if (fresh.size() == active) {
-      // Every row brought a new entry, so the answers are in row order.
-      for (size_t i = 0; i < passed.size(); ++i) rows[i] = rows[passed[i]];
-      return passed.size();
+  // If every row brings a new entry, the answers are in row order.
+  const bool in_order = fresh.size() == active;
+  size_t kept = 0;
+  for (size_t begin = 0; begin < fresh.size();) {
+    // The condition can make long texts of the entries, so it gets as many at a time as fit.
+    auto end = begin;
+    double bytes = 0;
+    for (; end < fresh.size(); ++end) {
+      const auto size = work.row_bytes + reader.EntryBytes(fresh[end]);
+      if (end > begin && bytes + size > work.entry_room) break;
+      bytes += size;
     }
+    const auto part = std::span(fresh).subspan(begin, end - begin);
+    for (const auto i : passing(reader.DictionaryEntries(part), part.size())) {
+      answers.passes[part[i] / 32] |= 1u << (part[i] % 32);
+      if (in_order) rows[kept++] = rows[begin + i];
+    }
+    answers.entries_known += part.size();
+    begin = end;
   }
+  if (in_order && active) return kept;
   if (null_row && !answers.null) test_null();
   if (answers.entries_known == entries && !answers.null && !answers.null_fails) {
     // With an answer for null as well, later batches need no row loop. A
@@ -3174,7 +3220,6 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
       answers.null_fails = true;
     }
   }
-  size_t kept = 0;
   for (const auto row : rows) {
     const auto id = ids[row];
     rows[kept] = row;
@@ -4035,9 +4080,10 @@ void EnableParquetSql(Session& session) {
     return ScanExpandedParquet(s, paths, std::nullopt, Reader::Sql).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
-                   bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
+                   std::optional<int> compression_level, bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
     ParquetWriteOptions wo;
     wo.overwrite = overwrite;
+    wo.compression_level = compression_level;
     if (compression.empty() || compression == "zstd") wo.compression = ParquetCompression::Zstd;
     else if (compression == "uncompressed" || compression == "none") wo.compression = ParquetCompression::Uncompressed;
     else if (compression == "snappy") wo.compression = ParquetCompression::Snappy;
