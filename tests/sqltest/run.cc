@@ -2,7 +2,11 @@
 #include "run.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <memory>
+#include <optional>
+#include <random>
+#include <system_error>
 #include <utility>
 
 #include "cells.h"
@@ -13,6 +17,8 @@
 
 namespace sqltest {
 namespace {
+namespace fs = std::filesystem;
+
 const char* KindName(quixote::ErrorCode code) {
   switch (code) {
     case quixote::ErrorCode::Invalid: return "Invalid";
@@ -26,10 +32,38 @@ const char* KindName(quixote::ErrorCode code) {
   return "unknown";
 }
 
+// A new directory for what a run writes to disk.
+class SpillDirectory {
+ public:
+  SpillDirectory() : path_(fs::canonical(fs::temp_directory_path()) / ("quixote sqltest spill " + std::to_string(std::random_device{}()))) {
+    fs::create_directory(path_);
+  }
+  ~SpillDirectory() {
+    std::error_code ignored;
+    fs::remove_all(path_, ignored);
+  }
+  SpillDirectory(const SpillDirectory&) = delete;
+  SpillDirectory& operator=(const SpillDirectory&) = delete;
+  const fs::path& path() const { return path_; }
+
+ private:
+  fs::path path_;
+};
+
 // The same on every machine, so not the defaults for a host, which has more threads or fewer.
-std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings) {
-  const quixote::RuntimeOptions options{.cpu_threads = settings.threads, .memory_limit = uint64_t{1} << 30};
+std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const std::optional<SpillDirectory>& spill) {
+  quixote::RuntimeOptions options{.cpu_threads = settings.threads, .memory_limit = uint64_t{1} << 30};
+  if (spill) options.spill_directory = spill->path(), options.max_spill_bytes = uint64_t{1} << 30;
   return settings.stress ? MakeTestRuntime(options) : quixote::Runtime::Make(options);
+}
+
+// Whether a record only reads: a query, or one that has to fail.
+bool Reads(const Record& record) {
+  if (record.query) return true;
+  std::string word;
+  for (const char c : record.sql.substr(0, 8))
+    if (c != '(' && c != ' ' && c != '\n') word += static_cast<char>(c | 0x20);
+  return !record.error_kind.empty() && (word.starts_with("select") || word.starts_with("with"));
 }
 
 struct Answer {
@@ -38,10 +72,12 @@ struct Answer {
   std::string error_kind{}, error{};
 };
 
-Answer Execute(quixote::Session& session, const std::string& sql) {
+Answer Execute(quixote::Session& session, const std::string& sql, std::size_t memory) {
   Answer answer;
   try {
-    const auto result = session.Execute(sql);
+    quixote::ExecutionOptions options;
+    if (memory) options.memory_limit = uint64_t{memory} << 10;
+    const auto result = session.Execute(sql, {}, options);
     answer.rows_affected = result.rows_affected;
     if (result.table) answer.rows = TableRows(*result.table);
   } catch (const quixote::EngineError& error) {
@@ -100,13 +136,22 @@ Result RunLines(const Lines& lines, std::size_t only, const Settings& settings, 
     records.erase(last, records.end());
     std::erase_if(records, [&](const Record& record) { return record.query && !chosen(record); });
   }
-  const auto runtime = MakeRuntime(settings);
+  std::optional<SpillDirectory> spill;
+  if (settings.stress || settings.memory) spill.emplace();
+  const auto runtime = MakeRuntime(settings, spill);
   auto session = std::make_unique<quixote::Session>(runtime);
   for (std::size_t i = 0; i < records.size(); ++i) {
     auto& record = records[i];
     at(record.line);
-    auto answer = Execute(*session, record.sql);
+    const auto written = runtime->stats().total_spilled_bytes;
+    const std::size_t memory = Reads(record) ? settings.memory : 0;
+    auto answer = Execute(*session, record.sql, memory);
     ++(record.query ? result.queries : result.statements);
+    result.spilled += runtime->stats().total_spilled_bytes > written;
+    if (memory && answer.error_kind == "ResourceLimit") {
+      ++result.limited;
+      continue;
+    }
     auto message = record.query ? Check(record, answer) : Check(std::as_const(record), answer);
     if (message.empty()) continue;
     // What follows can need the tables as they should be now. A query that did not fail as it should has changed nothing.
@@ -125,6 +170,8 @@ Result RunLines(const Lines& lines, std::size_t only, const Settings& settings, 
   session.reset();
   if (const auto stats = runtime->stats(); stats.working_live_bytes || stats.active_reserved_bytes || stats.held_bytes)
     result.failures.push_back({.line = lines.size(), .message = "memory is still in use after the last test"});
+  if (spill && (runtime->stats().spilled_bytes || !fs::is_empty(spill->path())))
+    result.failures.push_back({.line = lines.size(), .message = "there are still files on disk after the last test"});
   return result;
 }
 }  // namespace sqltest

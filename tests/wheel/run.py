@@ -79,7 +79,8 @@ def main():
         tests = (["tests/python"] if abi == manifest["FULL_SUITE_ABI"] else
                  [f"tests/python/{name}.py" for name in manifest["BINDING_TESTS"]])
         run(*python, "-m", "pytest", *tests, "-q", "--junitxml=checks.xml")
-        run(*python, ROOT / "scripts/check_sql_tests.py", "quixote", build / ("sqltest.exe" if sys.platform == "win32" else "sqltest"), ROOT / "tests/sql")
+        for engine in ("quixote", "quixote-parquet"):
+            run(*python, ROOT / "scripts/check_sql_tests.py", engine, build / ("sqltest.exe" if sys.platform == "win32" else "sqltest"), ROOT / "tests/sql")
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
         run(*python, ROOT / "examples/sql.py")

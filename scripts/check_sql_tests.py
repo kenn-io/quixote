@@ -3,6 +3,7 @@
 
     uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
+    uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
 
 The second argument is the test program, which reads the files. The names, types and values of a result have to be the same,
 and a statement that fails in the file has to fail. Where DuckDB has another answer, a comment above `skipif duckdb` says why.
@@ -17,8 +18,10 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 UNITS = {"s": 0, "ms": 3, "us": 6, "ns": 9}
 
@@ -150,10 +153,14 @@ class Quixote:
         self.errors, self.fault = Exception, ()
         self.kinds = {"Invalid": ValueError, "Type": TypeError, "NotImplemented": NotImplementedError,
                       "ResourceLimit": quixote.ResourceLimitError, "IO": OSError}
-        self.session = quixote.Session(quixote.Runtime(cpu_threads=4))
+        self.make_session = lambda: quixote.Session(quixote.Runtime(cpu_threads=4))
+        self.session = self.make_session()
 
     def query(self, sql):
-        table = pa.table(self.session.sql(sql).collect())
+        return self.collect(self.session, sql)
+
+    def collect(self, session, sql):
+        table = pa.table(session.sql(sql).collect())
         table.validate(full=True)  # The offsets, the counts of NULLs and the texts, which no row shows.
         return table
 
@@ -168,6 +175,43 @@ class Quixote:
 
     def same_names(self, ours, theirs):
         return ours == theirs
+
+
+class QuixoteFiles(Quixote):
+    """The package again, but each query reads copies of the tables from Parquet files that PyArrow wrote, with one row in each
+    row group. So the rows come in many batches, and in the forms that other programs store."""
+    name = "The package with Parquet files"
+
+    def __init__(self):
+        super().__init__()
+        self.folder, self.files, self.copies = tempfile.TemporaryDirectory(), 0, None
+
+    def copy(self):
+        """A session that has a view of a file in the place of each table and view."""
+        if self.copies is None:
+            self.copies = self.make_session()
+            for name in sorted(set(self.session.tables())):
+                for schema in ("main", "temp"):
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    try:
+                        table = super().query(f"SELECT * FROM {schema}.{quoted}")
+                    except ValueError:
+                        continue  # Only the other schema has it.
+                    self.files += 1
+                    path = f"{self.folder.name}/{self.files}.parquet"
+                    pq.write_table(table, path, row_group_size=1, store_decimal_as_integer=self.files % 2 == 0)
+                    self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {quoted} AS SELECT * FROM read_parquet('{path}')")
+        return self.copies
+
+    def query(self, sql):
+        return self.collect(self.copy(), sql)
+
+    def execute(self, sql):
+        if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.
+            self.query(sql)
+            return
+        self.copies = None
+        super().execute(sql)
 
 
 def difference(engine, test):
@@ -197,9 +241,12 @@ def difference(engine, test):
     return f"{len(rows)} rows, and {len(expected)} in the file. Row {at + 1} is the first other one\n    file:   {show[0]}\n    engine: {show[1]}"
 
 
+ENGINES = {"duckdb": DuckDB, "quixote": Quixote, "quixote-parquet": QuixoteFiles}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("engine", choices=["duckdb", "quixote"])
+    parser.add_argument("engine", choices=ENGINES)
     parser.add_argument("sqltest", help="the test program")
     parser.add_argument("paths", nargs="+", help="files or folders")
     arguments = parser.parse_args()
@@ -208,7 +255,7 @@ def main():
     for line in listed.stdout.splitlines():
         test = json.loads(line)
         files.setdefault(test["file"], []).append(test)
-    make = DuckDB if arguments.engine == "duckdb" else Quixote
+    make = ENGINES[arguments.engine]
     same = explained = wrong = 0
     for path, tests in files.items():
         engine = make()

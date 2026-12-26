@@ -26,11 +26,13 @@ constexpr const char* kUsage = R"(usage: sqltest [options] FILE[:LINE] or FOLDER
 
 With a line, only the test on this line runs, after all statements before it.
 
-  --stress      divide even a few rows among all threads
-  --threads N   threads of the engine (4)
-  -j N          files at a time (one for each core)
-  --complete    write a patch with the answers that are still missing in a file
-  --list        write the tests as JSON, one in each line, and run none
+  --stress          divide even a few rows among all threads, once with 2 and once with 3 of them
+  --little-memory   run each query with 64, 32 and 16 KiB: it gives the right answer or says that it needs more
+  --threads N       threads of the engine (4)
+  --memory N        only this limit, in KiB
+  -j N              files at a time (one for each core)
+  --complete        write a patch with the answers that are still missing in a file
+  --list            write the tests as JSON, one in each line, and run none
 
 tests/sql/README.md says how to write a test.
 )";
@@ -57,13 +59,16 @@ std::string Count(std::size_t number, const std::string& what, const std::string
 }
 
 struct Command {
-  Settings settings{};
+  std::vector<Settings> runs{};  // Of each file, one after the other.
   std::size_t jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, kMostRunning);
   bool complete = false, list = false, help = false;
   std::vector<Target> targets{};
-  std::string again{};  // The command without files.
+  std::string name{}, mode{};  // The program, and what `runs` came from.
 
-  Command(const std::string& name, const std::vector<std::string>& arguments) : again(name) {
+  Command(const std::string& program, const std::vector<std::string>& arguments) : name(program) {
+    Settings settings;
+    std::size_t threads = 0;
+    bool little = false;
     for (std::size_t i = 0; i < arguments.size(); ++i) {
       const auto& word = arguments[i];
       const auto number = [&] {
@@ -75,8 +80,10 @@ struct Command {
       else if (word == "--complete") complete = true;
       else if (word == "--list") list = true;
       else if (word == "-j") jobs = std::min(number(), kMostRunning);
-      else if (word == "--stress") settings.stress = true, again += " --stress";
-      else if (word == "--threads") settings.threads = number(), again += " --threads " + arguments[i];
+      else if (word == "--stress") settings.stress = true;
+      else if (word == "--little-memory") little = true;
+      else if (word == "--threads") threads = number();
+      else if (word == "--memory") settings.memory = number();
       else if (word.starts_with("-")) throw Usage("no such option: " + word);
       else Add(word);
     }
@@ -84,6 +91,20 @@ struct Command {
     if (targets.empty()) throw Usage("which files?");
     if (complete && targets.size() != 1) throw Usage("--complete needs one file");
     if (list && (complete || std::ranges::any_of(targets, [](const Target& target) { return target.line; }))) throw Usage("--list needs whole files");
+    if (little && settings.memory) throw Usage("--little-memory has its own limits");
+    if (complete && (settings.stress || little || settings.memory)) throw Usage("--complete takes the answers of an ordinary run");
+    for (const std::size_t memory : little ? std::vector<std::size_t>{64, 32, 16} : std::vector{settings.memory})
+      for (const std::size_t count : threads ? std::vector{threads} : settings.stress ? std::vector<std::size_t>{2, 3} : std::vector<std::size_t>{4}) {
+        settings.memory = memory, settings.threads = count;
+        runs.push_back(settings);
+      }
+    mode = std::string(settings.stress ? " --stress" : "") + (little ? " --little-memory" : "");
+  }
+
+  // What repeats one of the runs.
+  static std::string Options(const Settings& run) {
+    return std::string(run.stress ? " --stress" : "") + (run.threads != 4 ? " --threads " + std::to_string(run.threads) : "") +
+           (run.memory ? " --memory " + std::to_string(run.memory) : "");
   }
 
  private:
@@ -180,7 +201,9 @@ class Run {
          << Count(command_.targets.size(), "file", "files");
     if (failed_) out_ << ": " << failed_ << " failed in " << Count(failed_files_, "file", "files");
     else out_ << " passed";
-    out_ << (command_.settings.stress ? ", with --stress" : "") << std::endl;
+    if (!command_.mode.empty()) out_ << ", with" << command_.mode;
+    if (command_.runs.front().memory) out_ << ". In " << Count(command_.runs.size(), "run", "runs") << ", " << Count(spilled_, "query", "queries") << " wrote to disk and " << limited_ << " needed more memory";
+    out_ << std::endl;
     return failed_ ? 1 : 0;
   }
 
@@ -191,15 +214,21 @@ class Run {
 
   void File(const Target& target) {
     Result result;
-    std::string patch;
+    std::string patch, options;
     std::optional<Running> running(std::in_place, target.path.c_str());
     if (alone_ && !terminal_ && !command_.complete) out_ << target.path << ":" << std::flush;
     try {
       const auto lines = ReadLines(target.path);
-      result = RunLines(lines, target.line, command_.settings, [&](std::size_t line) {
-        running->At(line);
-        At(line);
-      });
+      for (const auto& run : command_.runs) {
+        const auto spilled = result.spilled, limited = result.limited;
+        result = RunLines(lines, target.line, run, [&](std::size_t line) {
+          running->At(line);
+          At(line);
+        });
+        result.spilled += spilled, result.limited += limited;
+        // The other runs would mostly show the same.
+        if (options = Command::Options(run); !result.failures.empty()) break;
+      }
       if (command_.complete && result.failures.size() == result.unanswered.size()) {
         if (result.unanswered.empty()) throw FormatError(1, "no answer is missing");
         result.failures.clear();
@@ -216,10 +245,11 @@ class Run {
     Clear();
     if (alone_ && !terminal_ && !command_.complete) out_ << "\n";
     queries_ += result.queries, statements_ += result.statements, failed_ += result.failures.size(), failed_files_ += !result.failures.empty();
+    spilled_ += result.spilled, limited_ += result.limited;
     for (std::size_t i = 0; i < std::min(result.failures.size(), kBlocks); ++i) {
       const auto place = target.path + ":" + std::to_string(result.failures[i].line);
-      if (command_.settings.stress) result.failures[i].message += " (with --stress)";
-      out_ << (i ? "" : "\n") << Show(place, result.failures[i], command_.again + " " + place, terminal_);
+      if (!options.empty()) result.failures[i].message += " (with" + options + ")";
+      out_ << (i ? "" : "\n") << Show(place, result.failures[i], command_.name + options + " " + place, terminal_);
     }
     if (result.failures.size() > kBlocks) out_ << "... and " << result.failures.size() - kBlocks << " more in " << target.path << "\n\n";
     if (!patch.empty() && result.failures.empty()) {
@@ -252,7 +282,7 @@ class Run {
   const bool terminal_, alone_;
   std::mutex mutex_;
   std::atomic<std::size_t> next_ = 0;
-  std::size_t ended_ = 0, queries_ = 0, statements_ = 0, failed_ = 0, failed_files_ = 0;
+  std::size_t ended_ = 0, queries_ = 0, statements_ = 0, failed_ = 0, failed_files_ = 0, spilled_ = 0, limited_ = 0;
 };
 }  // namespace
 
