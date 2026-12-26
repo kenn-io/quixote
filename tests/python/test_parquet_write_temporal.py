@@ -89,10 +89,9 @@ def test_type_and_values(tmp_path, kind):
     assert ours == theirs and len(ours) == len(values)
     assert ours[0][0].startswith("TIMESTAMP" if timestamp else "TIME")
 
-    if timestamp:
-        with qe.Session() as session:
-            again = session.scan_parquet(path).collect().to_arrow()["t"]
-        assert again.type == written(kind, unit) and ticks(again) == want
+    with qe.Session() as session:
+        again = session.scan_parquet(path).collect().to_arrow()["t"]
+    assert again.type == written(kind, unit) and ticks(again) == want
 
 
 def test_readers_that_know_only_the_old_annotations(tmp_path, kind):
@@ -133,13 +132,12 @@ def test_statistics_and_page_index(tmp_path, kind):
     if unit in ("s", "ms"):
         with duckdb.connect() as db:
             assert [i for i, in db.execute(f"SELECT i FROM '{path}' WHERE t >= {at} ORDER BY i").fetchall()] == [i for i in range(250, 400) if i % 10 != 3]
-    if pa.types.is_timestamp(kind):
-        with qe.Session() as session:
-            session.register("t", path)
-            for low in (0, 199, 200, 251, 399, 400):
-                bound = pa.table({"b": as_type([low], kind)})
-                got = session.sql("SELECT i FROM t WHERE t >= (SELECT b FROM bound) ORDER BY i", tables={"bound": bound}).to_arrow()
-                assert got["i"].to_pylist() == [i for i in range(low, 400) if i % 10 != 3]
+    with qe.Session() as session:
+        session.register("t", path)
+        for low in (0, 199, 200, 251, 399, 400):
+            bound = pa.table({"b": as_type([low], kind)})
+            got = session.sql("SELECT i FROM t WHERE t >= (SELECT b FROM bound) ORDER BY i", tables={"bound": bound}).to_arrow()
+            assert got["i"].to_pylist() == [i for i in range(low, 400) if i % 10 != 3]
 
 
 @pytest.mark.parametrize("values,encodings", [

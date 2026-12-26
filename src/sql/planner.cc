@@ -2046,8 +2046,10 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
 
     // Without partitions one function that needs a single thread would keep the others there too.
     // Those of each kind get a window, which costs one more sort. A function that only runs on ranges
-    // because the sort knows the totals is not worth that sort, so it goes where there is a window
-    // anyway. So does a total of all rows.
+    // because the sort knows the totals is not worth that sort, nor the memory to take its results
+    // through it. So it goes with the functions that need a single thread, if there are any. The same
+    // goes for a total of all rows. The window on one thread comes last, because it holds all rows: a
+    // sort after it would have to go to disk much sooner.
     enum Kind { Ranges, Totals, Serial };
     std::vector<Kind> kinds;
     for (const auto& function : stage) {
@@ -2061,11 +2063,10 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       const auto runs = [&](bool totals) { return detail::RunsOnRanges(plan->upstream->schema, *plan->window, totals); };
       kinds.push_back(runs(false) ? Ranges : runs(true) ? Totals : Serial);
     }
-    const auto has = [&](Kind kind) { return std::ranges::find(kinds, kind) != kinds.end(); };
-    const bool with_ranges = has(Ranges) || !has(Serial);
+    const bool all_run = std::ranges::find(kinds, Serial) == kinds.end();
     std::array<Functions, 2> parts;
     for (size_t i = 0; i < stage.size(); ++i)
-      parts[kinds[i] == Ranges || (kinds[i] == Totals && with_ranges) ? 0 : 1].push_back(stage[i]);
+      parts[kinds[i] == Ranges || (kinds[i] == Totals && all_run) ? 0 : 1].push_back(stage[i]);
     for (const auto& part : parts) {
       if (part.empty()) continue;
       std::vector<Functions> frames;

@@ -168,6 +168,9 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `[]` and a `NULL` in a list or struct take the type of what they meet: another
   value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
   subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
+  Positions work as in strings and can be computed: `l[i]`, `l[i:]`. Where there is
+  no element, `l[i]` is NULL and a slice is empty.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -386,6 +389,9 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
   names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
+- `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
+  and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
+  `millisecond` is 12345.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
   `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
@@ -426,7 +432,7 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
   Negative positions count from the end and either end can be left out: `s[-3:]`.
-  Lists and `BLOB` values cannot be sliced.
+  A `BLOB` cannot be sliced.
 - `substr(s, start, length)` counts from the end when `start` is negative, as in
   DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
   character instead. A negative length returns the characters before `start`.

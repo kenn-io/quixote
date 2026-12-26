@@ -116,6 +116,14 @@ Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, 
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
   return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
 }
+Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
+  auto node = Get(expr);
+  node.type = std::move(type);
+  return Make(std::move(node));
+}
+Expr detail::ExprAccess::SliceAt(Expr value, Expr position) {
+  return Make({Op::Slice, {}, 0, Type::Utf8, value.node_, position.node_});
+}
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -146,6 +154,9 @@ Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
 Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
+Expr detail::ExprAccess::PartsOfMinute(Expr value, int64_t parts) {
+  return Make({Op::Second, {}, parts, Type::Int64, value.node_});
+}
 Expr detail::ExprAccess::SumDistinct(Expr value) {
   return Make({Op::SumDistinct, {}, 0, Type::Int64, value.node_});
 }
@@ -838,21 +849,30 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     return !value || (*value)->op == Op::TypedNull ? LitNull(to) : CastAs(ExprAccess::Share(*value), to, mode);
   };
   ExprNode cast{pack.op};
-  if (pack.op == Op::ListPack) {
+  // Elements whose types must be known first. The cast reads them from here, because binding them once more would double
+  // the work with every level.
+  BoundPlan elements;
+  const auto packs = [](const auto& field) { return field.second->op == Op::ListPack || field.second->op == Op::StructPack; };
+  if (pack.op == Op::ListPack && pack.fields.size() > 1 && std::ranges::none_of(pack.fields, packs)) {
     // Numbers of different types take their common one first, as in a list that is not cast at once: 1 beside 2.5 is
     // '1.0'. Nested elements of different types have no common one.
     std::vector<Binding> values;
-    if (pack.fields.size() > 1)
-      for (const auto& [_, value] : pack.fields)
-        values.push_back(Bind(*value, input, false, extract));
+    for (const auto& [_, value] : pack.fields) {
+      values.push_back(Bind(*value, input, false, extract));
+      elements.values.push_back(values.back().expr);
+      elements.schema.fields.push_back(values.back().field);
+    }
     std::optional<Type> common;
     const auto differs = [&](const Binding& value) { return value.field.type != values.front().field.type; };
-    if (!values.empty() && !values.front().field.type.is_nested() && std::ranges::any_of(values, differs))
-      common = UnifyTerms(values, pack.op);
-    for (const auto& [_, value] : pack.fields) {
-      const auto unified = common && value->op != Op::TypedNull ? ExprAccess::Node(CastAs(ExprAccess::Share(value), *common, mode)) : value;
+    if (!values.front().field.type.is_nested() && std::ranges::any_of(values, differs)) common = UnifyTerms(values, pack.op);
+    for (size_t i = 0; i < pack.fields.size(); ++i) {
+      const auto element = ExprAccess::ColumnAt(i);
+      const auto unified = pack.fields[i].second->op == Op::TypedNull ? pack.fields[i].second
+                                                                      : ExprAccess::Node(common ? CastAs(element, *common, mode) : element);
       ExprAccess::AddField(cast, {}, cast_to(&unified, type.value_field().type));
     }
+  } else if (pack.op == Op::ListPack) {
+    for (const auto& [_, value] : pack.fields) ExprAccess::AddField(cast, {}, cast_to(&value, type.value_field().type));
   } else {
     std::vector<Field> given;
     for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
@@ -864,7 +884,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     }
     if (taken != given.size()) return std::nullopt;
   }
-  auto bound = Bind(cast, input, false, extract);
+  auto bound = elements.values.empty() ? Bind(cast, input, false, extract) : Bind(cast, elements, false);
   // The type says that each part can be null, even if none of these values can.
   for (size_t i = 0; i < cast.fields.size(); ++i)
     if (bound.expr->fields[i]->nullable && !type.fields()[pack.op == Op::ListPack ? 0 : i].nullable) return std::nullopt;
@@ -1089,6 +1109,22 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     const auto name = lookup ? "map_get" : node.op == Op::MapKeys ? "map_keys" : "map_values";
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    result->left = left.expr;
+    result->type = left.field.type;
+    result->nullable = left.field.nullable;
+    auto name = "slice(" + left.field.name;
+    const auto position = [&](const TreePtr<const ExprNode>& at) {
+      auto bound = Bind(*at, input, false, extract);
+      if (!bound.field.type.integer_bits()) throw EngineError(ErrorCode::Type, "slice requires integer positions");
+      result->nullable |= bound.field.nullable;
+      name += ", " + bound.field.name;
+      return std::move(bound.expr);
+    };
+    result->right = position(node.right);
+    if (node.otherwise) result->otherwise = position(node.otherwise);
+    return {result, {name + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
@@ -1568,7 +1604,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         const auto& list = *node.membership;
         const Type expected = type.integer_bits() ? Type::Int64 : type.is_text() ? Type::Utf8 :
             type.is_binary() ? Type::Binary() : type.is_date() ? Type::Date64() : type;
-        if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && expected.id() != TypeId::Timestamp) ||
+        if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && expected.id() != TypeId::Timestamp &&
+             !expected.is_time()) ||
             (list.element_type && *list.element_type != expected))
           throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
         if (type == Type::Date32 && list.element_type) {

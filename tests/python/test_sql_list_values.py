@@ -61,6 +61,9 @@ def expect_duckdb(session, duck, sql):
     # Only the element that is wanted is converted.
     "([{'a': '1', 'b': NULL}, {'a': 'bad', 'b': NULL}])[1]::STRUCT(a INTEGER, b DATE)", "([{'a': 'bad', 'b': []}, {'a': '1', 'b': [NULL]}])[-1]::STRUCT(a INTEGER, b DATE[])",
     "[NULL][1]::DATE", "coalesce([NULL][1], 'x')", "coalesce([[], [NULL]][2][1], 'x')", "[[NULL][1], 'x']", "[NULL][1] = DATE '2024-01-01'", "coalesce([NULL][0], 'x')", "[1, 2][0]", "list_element([1, 2], 0)",
+    # So does the field of a struct.
+    "CAST(({'a': []}).a AS DATE[])", "coalesce(({'a': NULL}).a, DATE '2024-01-01')", "coalesce(({'a': {'b': [NULL]}}).a.b, ['x'])", "[({'a': NULL}).a, 'x']", "({'a': 'bad', 'b': NULL}).b::DATE", "({'a': 1, 'b': [NULL]}).b[1]::DATE",
+    "coalesce(({'a': []}).a[1:2], ['x'])", "coalesce(struct_extract({'a': NULL}, 'A'), 'x')", "({'a': {'b': NULL, 'c': 1}}).a::STRUCT(b DATE, c DOUBLE)", "coalesce([{'a': NULL}, {'a': []}][2].a, ['x'])", "({'a': NULL}).a IS NULL", "nullif(({'a': [1, NULL]}).a, [1.0, 2.5])",
     # What has no type yet gets one from outside, also through these. They compare 10 and 9 as numbers before that.
     "greatest([], [])::DATE[]", "least([NULL], [])::DATE[]", "coalesce(greatest([], []), ['x'])",
     "greatest({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "nullif({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)",
@@ -70,6 +73,9 @@ def expect_duckdb(session, duck, sql):
     "nullif({'a': 1}, {'a': 1.0})", "nullif({'a': 1}, {'a': 1.5})", "nullif([1, 2], [1.0, 2.5])", "nullif([1.5], [1])", "nullif([], [1])", "nullif([NULL], ['a'])", "nullif({'a': NULL}, {'a': 1})",
     "coalesce(nullif([NULL], [1]), [DATE '2024-01-01'])", "coalesce(nullif({'a': 1, 'b': NULL}, {'a': 1.5, 'b': 7}), {'a': 2, 'b': 'x'})", "coalesce(nullif([[NULL], []], [[1.5], []]), [[X'00']])", "nullif([[], [1]], [[NULL], [1.0]])",
     "coalesce(nullif({'a': 9007199254740993, 'b': NULL}, {'a': 9007199254740992, 'b': NULL}), {'a': 0::DOUBLE, 'b': NULL})::STRUCT(a DOUBLE, b INTEGER)",
+    # The numbers meet in one type before the cast, as they do in a subquery: 1 beside 0.5 is '1.0'.
+    "coalesce(nullif({'a': 1, 'b': NULL}, {'a': 2, 'b': 2}), {'a': 0.5, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "coalesce(nullif({'a': 9007199254740993, 'b': NULL}, {'a': 1, 'b': 2}), {'a': 0.5::DOUBLE, 'b': NULL})::STRUCT(a BIGINT, b DATE)",
+    "coalesce([{'a': 1, 'b': NULL}][1], {'a': 0.5, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "if(true, greatest({'a': 1, 'b': []}, {'a': 0, 'b': []}), {'a': 0.5, 'b': []})::STRUCT(a VARCHAR, b DATE[])",
     "list_contains([1, 2], 2.5)", "list_contains([1.5, 2], 2)", "list_contains([1], 99999999999)", "[1, 2, 2.5][3]",
     "list_contains([], 'x')", "list_contains([NULL], 'x')", "list_contains([], DATE '2024-01-01')", "list_contains([1], 1.0)", "list_contains([], NULL)",
     "[] BETWEEN ['a'] AND ['z']", "['b'] BETWEEN [] AND ['z']", "['b'] BETWEEN ['a'] AND [NULL]", "[1] BETWEEN [0.5] AND [2]", "[2] NOT BETWEEN [] AND [1]", "NULL BETWEEN [1] AND [2]",
@@ -96,6 +102,7 @@ def test_sql_list_and_struct_values_of_rows(session, duck, value, rows):
     "SELECT * FROM (VALUES ([1]), ([]), (NULL), ([2.5])) v(x)", "SELECT * FROM (VALUES ([]), (['a'])) v(x)", "SELECT * FROM (VALUES ({'a': 1}), ({'a': NULL}), (NULL)) v(x)",
     "SELECT * FROM (VALUES ({'a': 1}), ({'a': NULL::BIGINT})) v(x)", "SELECT {'a': 1} AS x UNION ALL SELECT {'a': NULL::INTEGER}", "SELECT l FROM t UNION ALL SELECT [7]", "SELECT [1] AS x UNION ALL SELECT [2.5]",
     "SELECT min([i, 5]) AS a, max([-i]) AS b FROM (SELECT i FROM t) q", "SELECT i % 2 AS k, min([i, 5]) AS a FROM (SELECT i FROM t) q GROUP BY k ORDER BY k",
+    "SELECT ({'a': NULL}).a AS x UNION ALL SELECT 'x'", "SELECT * FROM (VALUES (({'a': []}).a), (['x'])) v(x)", "SELECT coalesce(({'a': i, 'b': [NULL]}).b, [s]) AS x FROM t",
     "SELECT list([i, i] ORDER BY i) AS x FROM t", "SELECT list({'a': i} ORDER BY i) AS x FROM t", "SELECT any_value([1]) AS x, count([NULL]) AS n FROM t", "SELECT arg_min([i, 0], f) AS x FROM t",
     "SELECT [i, count(*)] AS x FROM t GROUP BY i ORDER BY i", "SELECT [max(i) OVER ()] AS x FROM t", "SELECT first_value([i]) OVER (ORDER BY i DESC) AS x FROM t",
     "SELECT count(*) AS n FROM t WHERE l = [1, 2] OR [s] = ['z']", "SELECT x[1] AS y FROM (SELECT [i, 2] AS x FROM t) q ORDER BY y", "SELECT (SELECT [max(i)] FROM t) AS x", "WITH c AS (SELECT [1, 2] AS x) SELECT x FROM c",
@@ -105,10 +112,21 @@ def test_sql_list_and_struct_values_in_statements(session, duck, sql):
     expect_duckdb(session, duck, sql)
 
 
-def test_a_long_chain_of_nullif(session):
-    # Each computes its first argument once. Otherwise the work doubles with every level, as it does in DuckDB.
+def test_deep_values_do_not_double_the_work_with_every_level(session):
+    # These would not end otherwise. In DuckDB it is so for the first.
     sql = f"SELECT {'nullif(' * 40}[i]{', [2.0])' * 40} AS x FROM t ORDER BY i"
     assert pa.table(session.sql(sql).collect())["x"].to_pylist() == [[1], None, [3]]
+    value, kind, expected = "i", "INTEGER", 1
+    for level in range(31):  # Every list is cast to other numbers than the one in it.
+        before, kind = kind, ("DOUBLE", "BIGINT")[level % 2] + "[]" * (level + 1)
+        value, expected = f"[{value}, NULL::{before}]::{kind}", [expected, None]
+    assert pa.table(session.sql(f"SELECT {value} AS x FROM t WHERE i = 1").collect())["x"].to_pylist() == [expected]
+    for name, leaf in (("deep", "INTEGER"), ("other", "DOUBLE")):
+        session.execute(f"CREATE TABLE {name} (s {'STRUCT(a ' * 31}{leaf}{')' * 31})")
+    for right in ("x.s", "y.s"):
+        assert pa.table(session.sql(f"SELECT x.s = {right} AS same FROM deep x, other y").collect()).num_rows == 0
+    session.execute("DROP TABLE deep")
+    session.execute("DROP TABLE other")
 
 
 def test_sql_insert_list_and_struct_values(session, duck):
@@ -135,6 +153,7 @@ def test_sql_insert_list_and_struct_values(session, duck):
     ("SELECT [i / 0, 10 // (i - 1)] FROM t", ValueError, "division"), ("SELECT CASE WHEN false THEN [1 // 0] ELSE [CAST(s AS INTEGER)] END FROM t", ValueError, "cannot be converted to int32"),
     ("SELECT [CASE WHEN 10 // (i - 1) > 0 THEN NULL END][1] FROM t", ValueError, "division"), ("SELECT [10 // (i - 1)][0] FROM t", ValueError, "division"), ("SELECT (CASE WHEN 1 % (i - 1) = 0 THEN [NULL] ELSE [] END)[1] FROM t", ValueError, "division"),
     ("SELECT list_contains([1], [CASE WHEN 10 // (i - 1) > 0 THEN NULL END][1]) FROM t", ValueError, "division"), ("SELECT list_contains([1], CASE WHEN 10 // (i - 1) > 0 THEN NULL END) FROM t", ValueError, "division"),
+    ("SELECT ({'a': 10 // (i - 1), 'b': NULL}).b FROM t", ValueError, "division"),
     ("SELECT [[1::DECIMAL(38,0)], [0::DECIMAL(38,38)]]", TypeError, "38 decimal digits"),
     # A comparison asks for the same fields on both sides. DuckDB gives NULL to the others.
     ("SELECT {'a': 1} = {'b': 1}", TypeError, "only one of the compared structs has a field"), ("SELECT st = {'a': 1} FROM t", TypeError, "has a field 'b'"), ("SELECT [{'a': 1}] IN ([{'a': 1, 'c': 2}])", TypeError, "has a field 'c'"),
@@ -191,6 +210,7 @@ def test_sql_parameters_in_lists_and_structs(session):
         assert cur.adbc_prepare("SELECT coalesce([?], ['a'])").types == [pa.string()]
         assert cur.adbc_prepare("SELECT [[?], ['a']]").types == [pa.string()]
         assert cur.adbc_prepare("SELECT ([?])[1]::DATE, coalesce([?][1], 'x'), [?, NULL]::DATE[]").types == [pa.date32(), pa.string(), pa.date32()]
+        assert cur.adbc_prepare("SELECT ({'a': ?}).a::DATE, coalesce(({'a': [?]}).a, ['x'])").types == [pa.date32(), pa.string()]
         cur.execute("INSERT INTO p VALUES ([?, 'x'], {'a': ?, 'b': ?})", ("y", datetime.date(2024, 1, 1), 2.5))
         cur.execute("SELECT tags, s, [?, 2] AS l FROM p", (7,))
         assert cur.fetch_arrow_table().to_pylist() == [{"tags": ["y", "x"], "s": {"a": datetime.date(2024, 1, 1), "b": 2.5}, "l": [7, 2]}]

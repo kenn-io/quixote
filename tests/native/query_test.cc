@@ -613,6 +613,13 @@ void ListsOfValues() {
   CHECK(Values(result, 0) == (std::vector<Cell>{2, 2, 2}) && Values(result, 1) == (std::vector<Cell>{10, {}, 30}));
   CHECK(Values(result, 2) == (std::vector<Cell>{0, 0, 1}) && Values(result, 3) == (std::vector<Cell>{1, 2, 3}));
   CHECK(Values(result, 4) == (std::vector<Cell>{10, {}, 8}));
+  // Both ends of a slice count, and a slice of a slice starts where that one does.
+  const auto four = ListPack({Col("x"), Col("y"), Lit(int64_t{7}), Lit(int64_t{8})});
+  const auto slices = query.Select({four.Slice(Lit(int64_t{2}), Lit(int64_t{-2})).ListLength(), four.Slice(Col("x")).ListElement(0),
+                                    four.Slice(Lit(int64_t{2})).Slice(Lit(int64_t{2})).ListElement(0),
+                                    four.Slice(Lit(int64_t{4}), Lit(int64_t{3})).ListLength()}).Collect();
+  CHECK(Values(slices, 0) == (std::vector<Cell>{2, 2, 2}) && Values(slices, 1) == (std::vector<Cell>{1, {}, 7}));
+  CHECK(Values(slices, 2) == (std::vector<Cell>{7, 7, 7}) && Values(slices, 3) == (std::vector<Cell>{0, 0, 0}));
   // No column of the input is a list. An aggregate of lists asks for their type nevertheless.
   const auto ends = query.Select({pair.Min().Alias("a"), pair.Max().Alias("b")})
                         .Select({Col("a").ListElement(1), Col("b").ListElement(0)}).Collect();
