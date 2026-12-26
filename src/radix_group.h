@@ -105,10 +105,10 @@ class GroupCensus {
   // Adds the groups that the context has started since its last call. It grouped
   // `rows` rows since then, and read context.read_rows before the filter.
   void Add(GroupContext& context, uint64_t rows);
-  // Whether there are more than `limit` groups, and `contexts` contexts will group
-  // enough of the `input_rows` rows if the filter goes on as it began. False until
-  // the rows are twice the limit: then keys that come in turn have come again, if
-  // there are fewer.
+  // Whether the contexts have met more than `limit` groups, by more than the count can
+  // be wrong, and `contexts` contexts will group enough of the `input_rows` rows if the
+  // filter goes on as it began. It does not guess from the first rows how many groups
+  // will come: that depends on their order.
   bool ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const;
   // Whether the rows are so many that the count will hardly change the answer. It
   // costs each batch a few microseconds, so it ends then.

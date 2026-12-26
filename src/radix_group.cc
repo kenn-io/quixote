@@ -248,16 +248,15 @@ void GroupCensus::Add(GroupContext& context, uint64_t rows) {
 }
 
 bool GroupCensus::ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const {
-  const auto rows = double(rows_.load(std::memory_order_acquire)), all = double(limit);
-  if (rows < 2 * all) return false;
+  const auto rows = double(rows_.load(std::memory_order_acquire));
+  if (rows <= double(limit)) return false;
   const auto read = double(read_rows_.load(std::memory_order_relaxed));
   if (double(input_rows) * std::min(1.0, rows / read) < double(kFewestContextRows * contexts)) return false;
   size_t set = 0;
   for (const auto& word : bits_) set += std::popcount(word.load(std::memory_order_relaxed));
-  // If hashes set bits at random, G of them leave exp(-G / kBits) free. And of G
-  // equally likely groups, so many rows meet G * (1 - exp(-rows / G)) on average.
+  // If hashes set bits at random, G of them leave exp(-G / kBits) free.
   const double groups = -double(kSampled * kBits) * std::log1p(-double(set) / kBits);
-  return groups > -all * std::expm1(-rows / all);
+  return groups > double(limit + limit / 32);
 }
 
 bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {

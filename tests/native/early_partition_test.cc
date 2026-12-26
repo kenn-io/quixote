@@ -55,17 +55,17 @@ int64_t Scattered(uint64_t row, uint64_t groups) {
 void AllContextsTogetherCountTheGroups() {
   const auto scattered = [](uint64_t groups) { return [=](uint64_t row) { return Scattered(row, groups); }; };
   const auto in_turn = [](uint64_t groups) { return [=](uint64_t row) { return int64_t(row % groups); }; };
-  constexpr uint64_t enough = 2 * kLimit;
-  // The estimate is within a few percent of the limit of 131,072.
-  CHECK(FindsMany(enough, scattered(140'000)) && FindsMany(enough, scattered(100'000'000)));
-  CHECK(!FindsMany(enough, scattered(122'000)) && !FindsMany(enough, scattered(1'000)));
+  constexpr uint64_t enough = 4 * kLimit;
+  // The limit is 131,072. Of 150,000 groups, so many rows meet 145,000.
+  CHECK(FindsMany(enough, scattered(150'000)) && FindsMany(enough, scattered(100'000'000)));
+  CHECK(!FindsMany(enough, scattered(125'000)) && !FindsMany(enough, scattered(1'000)));
   // Each context finds no key twice in its slice of 32,768 rows, but the others find the same ones.
-  CHECK(!FindsMany(enough, in_turn(40'000)) && !FindsMany(enough, in_turn(100'000)));
+  CHECK(!FindsMany(enough, in_turn(40'000)) && !FindsMany(enough, in_turn(125'000)));
   CHECK(FindsMany(enough, in_turn(200'000)));
+  // That holds at any time, also before the keys come again.
+  for (uint64_t rows = 32'768; rows < enough; rows += 32'768) CHECK(!FindsMany(rows, in_turn(125'000)));
   // Groups that repeat do not look like more after more rows.
-  CHECK(!FindsMany(8 * enough, scattered(100'000)));
-  // Too few rows to tell.
-  CHECK(!FindsMany(enough - 1, scattered(100'000'000)));
+  CHECK(!FindsMany(4 * enough, scattered(100'000)));
 }
 
 void SmallInputsDoNotRepayPartitions() {
@@ -115,7 +115,7 @@ bool Partitions(int64_t groups, bool in_turn = false, bool source = false) {
 void QueriesPartitionWhenItPays() {
   CHECK(Partitions(400'000));
   // The limit of two contexts is 131,072 groups.
-  CHECK(!Partitions(40'000) && !Partitions(100'000, true));
+  CHECK(!Partitions(40'000) && !Partitions(125'000, true));
 }
 
 // Like a file with a filter: each context gets slices of which an eighth passes, without the rows between, and after each
