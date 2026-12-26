@@ -723,16 +723,16 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
       keys.emplace_back(DomainOf(left, j.left_keys[i]), DomainOf(right, j.right_keys[i]));
 
     RowEstimate inner = EstimateEquiJoinCardinality(left, right, keys);
-    // Keys without a partner are gone from the result. Only their shared range is left for the next join. A side can
-    // have a key twice, as the column and as a copy to join by.
+    // Keys without a partner are gone from the result, unless the join keeps all rows of their side. Only the shared
+    // range is left for the next join. A side can have a key twice, as the column and as a copy to join by.
     const auto keep_shared = [](QueryStats& side, const BoundPlan& plan, size_t key, const ColumnDomain& own, const ColumnDomain& other) {
       for (size_t c = 0; c < side.domains.size(); ++c)
         if (SameColumn(plan, c, key)) side.domains[c] = SharedDomain(own, other);
     };
     for (size_t i = 0; i < keys.size(); ++i) {
       const auto& [on_left, on_right] = keys[i];
-      if (j.type == JoinType::Inner || j.type == JoinType::LeftSemi) keep_shared(left, *j.left.plan, j.left_keys[i], on_left, on_right);
-      if (j.type == JoinType::Inner || j.type == JoinType::RightSemi) keep_shared(right, *j.right.plan, j.right_keys[i], on_right, on_left);
+      if (j.type == JoinType::Inner || j.type == JoinType::LeftSemi || j.type == JoinType::Right) keep_shared(left, *j.left.plan, j.left_keys[i], on_left, on_right);
+      if (j.type == JoinType::Inner || j.type == JoinType::RightSemi || j.type == JoinType::Left) keep_shared(right, *j.right.plan, j.right_keys[i], on_right, on_left);
     }
     if (j.filter) {
       ApplyPredicates(inner, j.filter->predicates, {});

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -165,22 +166,44 @@ struct EquivClass {
   uint32_t leaf_mask = 0;            // valid when leaves.size() <= 32
   Position pos{};
   std::optional<LookupFilter> lookup;
+  size_t group = 0;  // Of KeyGroups.
 
   template <typename InSide>
   bool HasMember(const InSide& in_side) const {
     return std::ranges::any_of(members, in_side, &EquivMember::leaf);
   }
-  // The domain of the key in a join of the leaves on one side.
+};
+
+// Which columns all joins together set equal, also if their types differ. A join leaves only the values that all of
+// its columns in a group share.
+struct KeyGroups {
+  std::vector<std::vector<EquivMember>> groups;
+  std::map<std::pair<size_t, size_t>, size_t> of;  // The group of a column of a leaf.
+  size_t Add(const EquivMember& column) {
+    const auto [at, added] = of.try_emplace({column.leaf, column.col_idx}, groups.size());
+    if (added) groups.push_back({column});
+    return at->second;
+  }
+  void Equal(const EquivMember& a, const EquivMember& b) {
+    const size_t to = Add(a), from = Add(b);
+    if (to == from) return;
+    for (const auto& column : groups[from]) {
+      of[{column.leaf, column.col_idx}] = to;
+      groups[to].push_back(column);
+    }
+    groups[from].clear();
+  }
+  // The domain of the key in a join of the leaves on one side, if it has one there.
   template <typename InSide>
-  ColumnDomain DomainIn(const InSide& in_side) const {
+  std::optional<ColumnDomain> DomainIn(size_t group, const InSide& in_side) const {
     std::optional<ColumnDomain> found;
-    for (const auto& m : members)
-      if (in_side(m.leaf)) found = found ? SharedDomain(*found, m.domain) : m.domain;
-    return found.value_or(ColumnDomain{});
+    for (const auto& column : groups[group])
+      if (in_side(column.leaf)) found = found ? SharedDomain(*found, column.domain) : column.domain;
+    return found;
   }
 };
 
-// The domains of a shared key in the joins of all sets of the leaves that have it.
+// The domains of a group in the joins of all sets of the leaves that have it.
 struct KeyDomains {
   std::vector<uint32_t> leaves;  // Their bits in a mask.
   std::vector<ColumnDomain> sets{{}};  // Bit i stands for leaves[i]. The empty set has none.
@@ -190,13 +213,13 @@ struct KeyDomains {
     sets.push_back(domain);
     for (size_t set = 1; set < before; ++set) sets.push_back(SharedDomain(sets[set], domain));
   }
-  const ColumnDomain* In(uint32_t mask) const {
+  const ColumnDomain& In(uint32_t mask) const {
     size_t set = mask >> leaves.front() & (sets.size() - 1);
     if (leaves.back() - leaves.front() >= leaves.size()) {  // There are others between them.
       set = 0;
       for (size_t i = 0; i < leaves.size(); ++i) set |= size_t{mask >> leaves[i] & 1} << i;
     }
-    return set ? &sets[set] : nullptr;
+    return sets[set];
   }
 };
 
@@ -207,6 +230,7 @@ struct DirectEq {
   std::optional<ResolvedLeafCol> lhs_column, rhs_column;  // Where a side is a plain column.
   ColumnDomain lhs;
   ColumnDomain rhs;
+  std::optional<size_t> group;  // Of KeyGroups, if both sides are columns.
 };
 
 struct ResidualInfo {
@@ -647,6 +671,21 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     }
   }
 
+  KeyGroups key_groups;
+  for (const auto& ec : equiv_classes)
+    for (const auto& m : ec.members) key_groups.Equal(ec.members.front(), m);
+  for (const auto& de : direct_eqs)
+    if (de.lhs_column && de.rhs_column)
+      key_groups.Equal({de.lhs_column->leaf, de.lhs_column->col_idx, de.lhs}, {de.rhs_column->leaf, de.rhs_column->col_idx, de.rhs});
+  for (auto& group : key_groups.groups) std::ranges::stable_sort(group, {}, &EquivMember::leaf);
+  for (auto& ec : equiv_classes) ec.group = key_groups.of.at({ec.members.front().leaf, ec.members.front().col_idx});
+  for (auto& de : direct_eqs)
+    if (de.lhs_column && de.rhs_column) de.group = key_groups.of.at({de.lhs_column->leaf, de.lhs_column->col_idx});
+  // The domains of an equality between two sets of leaves.
+  const auto domains_of = [&](const DirectEq& de, const auto& in_left, const auto& in_right) {
+    return de.group ? std::pair{*key_groups.DomainIn(*de.group, in_left), *key_groups.DomainIn(*de.group, in_right)} : std::pair{de.lhs, de.rhs};
+  };
+
   // For each set of columns that is unique in a leaf: the leaves that each of its columns is compared with.
   std::vector<std::vector<std::vector<uint32_t>>> lookups(n <= 32 ? n : 0);
   for (size_t leaf = 0; leaf < lookups.size(); ++leaf) {
@@ -802,13 +841,10 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
 
       // The domain of each shared key in a join of any of these leaves. Nine tables with one common key have 18,000
       // pairs of such joins to look at, so nothing of this is worked out again for each.
-      std::vector<KeyDomains> domains;
-      for (const auto& ec : equiv_classes) {
-        KeyDomains key;
+      std::vector<KeyDomains> domains(key_groups.groups.size());
+      for (size_t g = 0; g < domains.size(); ++g)
         for (uint32_t l = 0; l < k; ++l)
-          if (const auto m = std::ranges::find(ec.members, comp[l], &EquivMember::leaf); m != ec.members.end()) key.Add(l, m->domain);
-        if (key.leaves.size() > 1) domains.push_back(std::move(key));
-      }
+          if (const auto domain = key_groups.DomainIn(g, [&](size_t leaf) { return leaf == comp[l]; })) domains[g].Add(l, *domain);
       std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
 
       auto consider = [&](uint32_t probe_l, uint32_t build_l, const RowEstimate& out, bool bounded) {
@@ -843,14 +879,13 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         const uint32_t gunion = g1 | g2;
 
         keys.clear();
-        for (const auto& domain : domains)
-          if (const auto *a = domain.In(s1), *b = domain.In(s2); a && b) keys.emplace_back(*a, *b);
+        for (const auto& ec : equiv_classes)
+          if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) keys.emplace_back(domains[ec.group].In(s1), domains[ec.group].In(s2));
         for (const auto& de : direct_eqs) {
-          if ((de.lhs_mask & g1) == de.lhs_mask && (de.rhs_mask & g2) == de.rhs_mask) {
-            keys.emplace_back(de.lhs, de.rhs);
-          } else if ((de.rhs_mask & g1) == de.rhs_mask && (de.lhs_mask & g2) == de.lhs_mask) {
-            keys.emplace_back(de.rhs, de.lhs);
-          }
+          const bool forward = (de.lhs_mask & g1) == de.lhs_mask && (de.rhs_mask & g2) == de.rhs_mask;
+          if (!forward && ((de.rhs_mask & g1) != de.rhs_mask || (de.lhs_mask & g2) != de.lhs_mask)) continue;
+          if (de.group) keys.emplace_back(domains[*de.group].In(s1), domains[*de.group].In(s2));
+          else keys.emplace_back(forward ? de.lhs : de.rhs, forward ? de.rhs : de.lhs);
         }
         if (keys.empty()) return;
 
@@ -966,10 +1001,13 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
           const uint32_t gj = comp_roots[j].global_mask;
           std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
           for (const auto& de : direct_eqs) {
+            const auto in_i = [&](size_t leaf) { return gi >> leaf & 1; };
+            const auto in_j = [&](size_t leaf) { return gj >> leaf & 1; };
             if ((de.lhs_mask & gi) == de.lhs_mask && (de.rhs_mask & gj) == de.rhs_mask) {
-              keys.emplace_back(de.lhs, de.rhs);
+              keys.push_back(domains_of(de, in_i, in_j));
             } else if ((de.rhs_mask & gi) == de.rhs_mask && (de.lhs_mask & gj) == de.lhs_mask) {
-              keys.emplace_back(de.rhs, de.lhs);
+              const auto [lhs, rhs] = domains_of(de, in_j, in_i);
+              keys.emplace_back(rhs, lhs);
             }
           }
           if (keys.empty()) continue;
@@ -1131,18 +1169,18 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (used[cand]) continue;
         const std::set<size_t> cand_set{cand};
         std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
-        for (const auto& ec : equiv_classes) {
-          const auto in_cur = [&](size_t leaf) { return cur_node.leaf_set.contains(leaf); };
-          const auto is_cand = [&](size_t leaf) { return leaf == cand; };
+        const auto in_cur = [&](size_t leaf) { return cur_node.leaf_set.contains(leaf); };
+        const auto is_cand = [&](size_t leaf) { return leaf == cand; };
+        for (const auto& ec : equiv_classes)
           if (ec.HasMember(in_cur) && ec.HasMember(is_cand))
-            keys.emplace_back(ec.DomainIn(in_cur), ec.DomainIn(is_cand));
-        }
+            keys.emplace_back(*key_groups.DomainIn(ec.group, in_cur), *key_groups.DomainIn(ec.group, is_cand));
         for (const auto& de : direct_eqs) {
           const auto& pi = multi[de.pred_idx];
           if (IsSubsetSet(pi.lhs_deps, cur_node.leaf_set) && IsSubsetSet(pi.rhs_deps, cand_set)) {
-            keys.emplace_back(de.lhs, de.rhs);
+            keys.push_back(domains_of(de, in_cur, is_cand));
           } else if (IsSubsetSet(pi.rhs_deps, cur_node.leaf_set) && IsSubsetSet(pi.lhs_deps, cand_set)) {
-            keys.emplace_back(de.rhs, de.lhs);
+            const auto [lhs, rhs] = domains_of(de, is_cand, in_cur);
+            keys.emplace_back(rhs, lhs);
           }
         }
         const bool connected = !keys.empty();

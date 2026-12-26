@@ -36,6 +36,10 @@ def session(tmp_path_factory):
         for name, columns in tables.items():
             pq.write_table(pa.table({k: pa.array(v, pa.int64()) for k, v in columns.items()}), folder / f"{name}.parquet")
             s.register(name, folder / f"{name}.parquet")
+        for name in ("hundred", "many", "visits"):  # The same with keys of 32 bits.
+            narrow = pa.table({k: pa.array(v, pa.int32() if k == "k" else pa.int64()) for k, v in tables[name].items()})
+            pq.write_table(narrow, folder / f"{name}32.parquet")
+            s.register(f"{name}32", folder / f"{name}32.parquet")
         # From 0.10 to 100.00, as many below one as between one and ten.
         prices = pa.array([decimal.Decimal(f"{0.1 * 1000 ** (i / 199):.2f}") for i in range(200)], pa.decimal128(7, 2))
         pq.write_table(pa.table({"item": pa.array(range(200), pa.int64()), "price": prices}), folder / "items.parquet")
@@ -74,6 +78,27 @@ def test_a_joined_key_has_the_range_of_both_tables(session, shared):
         WHERE shared.k = visits.k AND visits.customer = customers.customer""").collect(profile=True)
     assert pa.table(result)["n"].to_pylist() == [DAYS]
     assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [100, 100, 150]
+
+
+# More than twelve tables are planned one after the other.
+@pytest.mark.parametrize("copies", [1, 10])
+@pytest.mark.parametrize("hundred, many, visits", [
+    ("hundred", "many", "visits32"), ("hundred", "many32", "visits32"), ("hundred", "many32", "visits"), ("hundred32", "many", "visits"),
+])
+def test_the_range_of_a_key_goes_through_joins_of_different_widths(session, hundred, many, visits, copies):
+    names = [f"c{i}" for i in range(copies)]
+    result = session.sql(f"""SELECT count(*) AS n FROM {hundred} AS h, {many} AS m, {visits} AS v, {', '.join(f'customers AS {c}' for c in names)}
+        WHERE h.k = m.k AND m.k = v.k AND {' AND '.join(f'v.customer = {c}.customer' for c in names)}""").collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [DAYS]
+    # The 2,000 visits never go into a hash table.
+    assert sorted(op["build_rows"] for op in result.profile.operators if op["name"] == "HashJoin") == [100, 100] + [150] * copies
+
+
+def test_an_outer_join_leaves_the_range_of_its_partners(session):
+    result = session.sql("""SELECT count(*) AS n FROM (SELECT many.k AS k, visits.customer AS customer FROM visits LEFT JOIN many ON visits.k = many.k) AS seen,
+        hundred, customers WHERE seen.k = hundred.k AND seen.customer = customers.customer""").collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [DAYS]
+    assert sorted(op["build_rows"] for op in result.profile.operators if op["detail"] == "inner") == [100, 150]
 
 
 @pytest.mark.parametrize("found", [
