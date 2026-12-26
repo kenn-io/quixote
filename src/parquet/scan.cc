@@ -657,7 +657,7 @@ class State final : public ScanState {
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uint64_t part_bytes);
   struct Range { size_t group; uint64_t begin, end; bool split; };
   std::optional<Range> RangeAt(size_t ticket) const;
-  bool ClaimRange(Context&, bool whole);
+  bool ClaimRange(Context&, bool larger);
   void CheckUnopened(const Context&);
   void CheckEmpty();
   void CheckEmptyBefore(size_t group);
@@ -1884,9 +1884,10 @@ std::optional<State::Range> State::RangeAt(size_t ticket) const {
   return range;
 }
 
-// Take the next range. With `whole`, take all that is left of its row group: one
-// reader does with less work what several do sooner.
-bool State::ClaimRange(Context& context, bool whole) {
+// Take the next range. With `larger`, take those behind it in its row group as well: all that were made to read
+// ahead, and otherwise about as many rows as a part has whose bytes do not count. One reader does with less work
+// what several do sooner.
+bool State::ClaimRange(Context& context, bool larger) {
   auto ticket = next_ticket_.load(std::memory_order_relaxed);
   std::optional<Range> range;
   size_t next;
@@ -1901,9 +1902,16 @@ bool State::ClaimRange(Context& context, bool whole) {
     // Others may have taken the last rows that anybody wants since this context looked.
     if (plan_.metadata.groups[range->group].ordinal + range->begin >= end_row_) return false;
     next = ticket + 1;
-    if (whole && range->split) {
-      for (auto more = RangeAt(next); more && more->group == range->group; more = RangeAt(++next)) range->end = more->end;
-      range->split = range->begin != 0;
+    if (larger && range->split) {
+      const auto rows = static_cast<uint64_t>(plan_.metadata.groups[range->group].rows);
+      const auto enough = parts_ahead_ ? rows : rows / (1 + (rows - 1) / plan_.range_rows);
+      while (range->end < rows) {
+        const auto more = RangeAt(next);
+        if (range->end - range->begin + (more->end - more->begin) / 2 >= enough) break;
+        range->end = more->end;
+        ++next;
+      }
+      range->split = range->begin || range->end < rows;
     }
   } while (!next_ticket_.compare_exchange_weak(ticket, next, std::memory_order_relaxed));
   if (!range->begin) CheckEmptyBefore(range->group);
@@ -2412,9 +2420,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   }
   if (!context.active) {
     do {
-      // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. Where
-      // there are few row groups, each reader needs a part to have work at all.
-      if (!ClaimRange(context, parts_ahead_ && query.OthersWork())) return {ScanStatus::Finished, {}, 0};
+      // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. The same
+      // holds for parts of few rows with many bytes.
+      if (!ClaimRange(context, query.OthersWork())) return {ScanStatus::Finished, {}, 0};
     } while (!context.end);
     if (context.located && (context.located != context.group || !context.split)) {
       context.located.reset();

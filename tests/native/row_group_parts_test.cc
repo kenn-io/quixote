@@ -273,10 +273,14 @@ int main() {
   }
   // Four contexts share one row group in parts of `rows`. There are more if the data is worth it, but not if each of
   // them would have to read all of it or a large dictionary, or if there is little memory for the pages that each holds.
-  struct Shared { uint32_t rows; uint64_t bytes, memory; int64_t parts; std::string file; };
-  for (const auto& [rows, bytes, memory, parts, file] : {
+  // While another query works, one reader takes small parts together, up to the size that they have without the bytes.
+  struct Shared { uint32_t rows; uint64_t bytes, memory; int64_t parts; std::string file; Other other = Other::None; };
+  for (const auto& [rows, bytes, memory, parts, file, other] : {
            Shared{300, 1 << 20, 1 << 20, 2, one_group},
            Shared{300, 1, 1 << 20, 4, one_group},
+           Shared{300, 1, 1 << 20, 2, one_group, Other::Waits},
+           Shared{200, 1, 1 << 20, 4, one_group, Other::Waits},  // 150 rows are nearer to 200 than 300 are.
+           Shared{10, 1, 1 << 20, 4, one_group, Other::Waits},
            Shared{600, 1, 1 << 20, 4, one_group},
            Shared{300, 1, 1 << 20, 2, one_group_and_page},
            Shared{50, 1, 1 << 20, 4, one_group_of_two},
@@ -284,7 +288,7 @@ int main() {
            Shared{300, 1, kLimit / 4 + 1, 2, one_group}}) {
     const auto part_bytes = ReadAheadSettings().part_bytes.exchange(bytes);
     const auto query_bytes = ReadAheadSettings().query_bytes.exchange(memory);
-    const auto [read, found] = Read(file, kGroups * kGroupBytes, 1, Other::None, 4, rows);
+    const auto [read, found] = Read(file, kGroups * kGroupBytes, 1, other, 4, rows);
     ReadAheadSettings().part_bytes = part_bytes;
     ReadAheadSettings().query_bytes = query_bytes;
     CHECK(read == (file == one_group_of_two ? first_two : file == one_group_of_five ? first_five : values));
