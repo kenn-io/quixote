@@ -274,17 +274,34 @@ void SaysWhatOnlyItHolds() {
   }
 }
 
-// A plan can have any number of stages. One that reads itself stands for a plan without an end.
-void AsksADeepPlan() {
-  const auto stage = Channel();
-  stage->below[0] = stage->below[1] = stage;
-  CHECK(stage->Held() == 0);
+// A grouping over a join of two groupings, and a stage between them that holds nothing.
+void AddsUpAllStages() {
+  const auto runtime = MakeTestRuntime({1, 1, 4 * kLimit});
+  Session session(runtime, kLimit);
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    const auto stage = [&](uint64_t bytes, std::shared_ptr<OutputState> left = {}, std::shared_ptr<OutputState> right = {}) {
+      auto output = Channel();
+      output->below = {left, right};
+      if (bytes) output->Hold(std::make_shared<BudgetResource>(state.budget()), bytes);
+      return output;
+    };
+    const auto left = stage(1), right = stage(20), join = stage(300, left, right), between = stage(0, join), last = stage(4000, between);
+    CHECK(last->Held() == 4321 && between->Held() == 321 && right->Held() == 20);
+    join->ReleaseBatches();
+    CHECK(last->Held() == 4021);
+    // A plan can have any number of stages. One that reads itself stands for a plan without an end.
+    const auto endless = stage(1);
+    endless->below = {endless, endless};
+    CHECK(endless->Held() >= 1);
+    return InvokeResult::Finished;
+  }, {}, {}, 1);
+  query->Wait();
 }
 }
 
 int main() {
   SaysWhatOnlyItHolds();
-  AsksADeepPlan();
+  AddsUpAllStages();
   NobodyGoesOnWithAHalfBuiltTable();
   TheNextStageBeginsIfThereIsMemoryForBoth();
   NobodyWaitsForTheLock();
