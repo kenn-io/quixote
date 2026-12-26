@@ -125,8 +125,8 @@ void StringPool::Grow() {
 
 char* BuiltText::Allocate(size_t size) {
   if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < size) {
-    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
-    blocks_.emplace_back().reserve(std::max(doubled, size));
+    const auto next = NextRoom();
+    blocks_.emplace_back().reserve(std::max(next, size));
   }
   // The block has room, so growing it does not move it.
   auto& block = blocks_.back();
@@ -135,10 +135,11 @@ char* BuiltText::Allocate(size_t size) {
   return block.data() + at;
 }
 
-void BuiltText::Clear() {
+void BuiltText::Clear(size_t keep) {
   if (blocks_.empty()) return;
+  for (const auto& block : blocks_) forgotten_ += block.size();
   // The last block is the largest of the doubling ones. One made for a single long string is not kept.
-  if (blocks_.back().capacity() > kLastBlock) {
+  if (blocks_.back().capacity() > keep) {
     blocks_.clear();
     return;
   }
@@ -238,9 +239,9 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
       // An operator can discard an operand's failure, as CASE does for a branch
       // it does not take. The operand is the cause if the operator succeeds
       // with a constant in its place.
-      if (candidate->type.is_nested()) continue;
+      const bool nested = candidate->type.is_nested();  // Its constant can only be NULL.
       auto without = *failed;
-      *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, candidate->type, false});
+      *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{nested ? Op::TypedNull : Op::Literal, candidate->type, nested});
       if (!fails(without)) cause = candidate.get();
     }
     // Without a single cause, as when two operands that are both used fail, name the first.
@@ -534,7 +535,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return result;
   }
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
-      ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
+      ComparesNested(expr))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
   if (Vector chosen; EvaluateArms(scratch, slot, expr, batch, begin, count, selection, narrow_decimals, chosen)) return chosen;
   const bool connects = expr.op == Op::And || expr.op == Op::Or;

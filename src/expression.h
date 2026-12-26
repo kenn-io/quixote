@@ -118,6 +118,7 @@ enum class Op {
   Second,
   DateTrunc,
   TimeBucket,  // of `value` ticks, or days for a Date32
+  LastDay,     // of the month of a Date32
   DayOfWeek,
   IsoDayOfWeek,
   DayOfYear,
@@ -178,9 +179,11 @@ enum class Op {
   FirstValue,
   LastValue,
   NthValue,
+  EwmMean,  // `decimal` holds the bits of alpha. Or `right` and `name` are the half-life as a count and a unit.
   Lag,
   Lead,
   StructPack,
+  ListPack,
   StructField,
   ListLength,
   ListElement,
@@ -256,6 +259,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::DateAddDays:
     case Op::DateTrunc:
     case Op::TimeBucket:
+    case Op::LastDay:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strptime:
@@ -290,6 +294,9 @@ struct InList {
   std::vector<Int128> integers;
   std::vector<std::string> strings;
   bool has_null = false;
+  // If the numbers lie close together: bit i tells whether `integers.front() + i` is one.
+  std::vector<uint64_t> bits{};
+  void SetBits();  // Once the numbers are complete and sorted.
   bool operator==(const InList&) const = default;
 };
 struct HostAggregate;
@@ -319,12 +326,24 @@ struct ExprAccess {
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
+  // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
+  static Expr NullIfEqual(Expr a, Expr b);
+  // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
+  // of `a` that has no cast to that one is NULL in every row.
+  static constexpr int64_t kOnlyNulls = 4;  // in the value of the node, beside the mode of the cast
+  static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
+  static Expr LastDay(Expr date);
   static Expr TimeBucket(Expr value, int64_t width);
+  // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
+  // One that has no equal of their type, such as 2.5 among integers, is not found.
+  static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
+  // The seconds of the minute of a timestamp or time, where each second counts as 1,000 or 1,000,000 `parts`.
+  static Expr PartsOfMinute(Expr value, int64_t parts);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
@@ -474,6 +493,9 @@ bool CanFailOnAnyRow(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
+// Whether the operator can fail on a row although its operands did not, or could if its result
+// were stored: text can outgrow the offsets of a batch.
+bool OperatorCanFail(const BoundExpr& expr);
 class TopKCutoff;
 // What an aggregate without groups needs to know of a column.
 struct SummaryNeed {
@@ -503,6 +525,11 @@ struct ScanProjection {
   // One for each output if nothing else is needed of any. The scan may then skip rows that pass all predicates and say
   // this about them instead.
   std::optional<std::vector<SummaryNeed>> summaries;
+  // What one context may read ahead of an ordered consumer, or 0. A scan without
+  // a filter splits row groups that take more.
+  uint64_t part_bytes = 0;
+  // The consumer takes the rows before this one, in the order of the file.
+  uint64_t end_row = UINT64_MAX;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

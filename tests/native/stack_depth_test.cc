@@ -14,6 +14,7 @@
 
 #include "check.h"
 #include "failing_new.h"
+#include "filter_pushdown.h"
 #include "quixote/adbc.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
@@ -340,7 +341,7 @@ void SessionTest() {
     Batch Evaluate(const Batch& arguments) override { return arguments; }
     void RequestCancel() noexcept override {}
   };
-  session.RegisterFunction("same", {Type::Int64}, Type::Int64, [] { return std::make_shared<Same>(); });
+  session.RegisterFunction("same", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Same>(); }});
   const auto run = [&](const std::string& sql) -> std::string {
     try {
       const Query query = session.Sql(sql);
@@ -574,6 +575,7 @@ void StackLeftTest() {
 }  // namespace
 
 int main() {
+  detail::RowsWorthFiltering() = 1;  // Else the pass leaves small tables alone.
   OnSmallStack(StackLeftTest);
   OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
   OnSmallStack(ReleaseTest);

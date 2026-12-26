@@ -22,7 +22,8 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
   for (std::size_t c = 0; c < columns.size(); ++c) {
     CHECK(columns[c].size() == rows);
     const auto length = rows + offset;
-    const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64;
+    const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64 ||
+                             schema.fields[c].type.id() == TypeId::Timestamp;
     const bool four_bytes = schema.fields[c].type == Type::Int32 || schema.fields[c].type == Type::Date32;
     const auto bytes = eight_bytes ? length * 8 :
                        four_bytes ? length * 4 :

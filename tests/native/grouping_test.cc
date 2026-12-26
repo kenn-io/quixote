@@ -1889,7 +1889,10 @@ void SpillWideNestedWinners(const std::filesystem::path& path) {
     keys.emplace_back(i);
     expected.push_back({i, i, 64 * 1024});
   }
-  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
+  // With enough memory for all of these rows in one batch.
+  auto writer = MakeTestRuntime({1, 1, 1 << 30});
+  Session wide(writer, 512 << 20);
+  auto input = wide.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
   auto payload = StructPack({{"id", Col("k")}, {"s", LitUtf8(std::string(64 * 1024, 'x'))}});
   auto batch = input.Select({Col("k"), payload.Alias("v")}).Collect();
   CHECK(batch.batches().size() == 1);

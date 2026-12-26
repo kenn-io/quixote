@@ -244,6 +244,35 @@ void SparseBuildPrunesInteriorPages() {
   }
 }
 
+// Threads share a row group in ranges. Where the statistics prove a filter for the whole of it, its column is not read,
+// and every range has to start at the right row all the same.
+void SettledRowRanges(const std::filesystem::path& root) {
+  // Three row groups with x from 0 to 4096, and y with NULLs. The filters leave out the last one, which has one row.
+  auto runtime = MakeTestRuntime({4, 2, 128 << 20});
+  Session session(runtime, 64 << 20);
+  for (const auto name : {"duckdb-uncompressed.parquet", "polars-uncompressed.parquet"}) {  // The second has a page index.
+    const auto plan = MakeScan(OpenFile((root / name).string()), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 512);
+    const auto run = [&](const Expr& filter, auto passes) {
+      const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan)).Filter(filter)
+          .Select({CountRows().Alias("n"), Col("y").Sum().Alias("s")}).Collect({.max_contexts = 4, .profile = true});
+      int64_t rows = 0, sum = 0;
+      for (int64_t x = 0; x < 4096; ++x) if (passes(x)) { ++rows; sum += x % 7 ? x % 11 - 5 : 0; }
+      CHECK(Values(result) == std::vector{Cell(rows)} && Values(result, 1) == std::vector{Cell(sum)});
+      const auto profile = result.profile();
+      CHECK(std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name) >= 4);  // At least two for each.
+      return std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name)->pages_total;
+    };
+    const auto x = Col("x"), below = x.Less(Lit(int64_t{4096}));
+    const auto none = run(below, [](int64_t) { return true; });
+    const auto first = run(below.And(x.GreaterEqual(Lit(int64_t{500}))), [](int64_t v) { return v >= 500; });
+    const auto second = run(below.And(x.Less(Lit(int64_t{3000}))), [](int64_t v) { return v < 3000; });
+    const auto all = run(below.And(x.GreaterEqual(Lit(int64_t{500}))).And(x.Less(Lit(int64_t{3000}))),
+                         [](int64_t v) { return v >= 500 && v < 3000; });
+    // The pages of x in the row groups that a filter cuts, and no others.
+    CHECK(first > none && second > none && all == first + second - none);
+  }
+}
+
 void ParallelRowRanges(const std::filesystem::path& root) {
   auto runtime = MakeTestRuntime({4, 2, 128 << 20});
   Session session(runtime, 64 << 20);
@@ -1154,6 +1183,7 @@ int main(int argc, char** argv) {
   SparseIntegerJoinPayloads();
   SparseBuildPrunesInteriorPages();
   ParallelRowRanges(root);
+  SettledRowRanges(root);
   IndexedPageReads();
   FilteredReadPairs();
   RepeatedLeafAcrossPages();

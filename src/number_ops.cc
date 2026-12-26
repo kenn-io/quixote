@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "kernels_ext.h"
+#include "simd_filter.h"
 
 namespace quixote::detail {
 namespace {
@@ -53,6 +54,37 @@ Range RangeOf(const Type& type) {
   if (type.is_unsigned_integer()) return {0, static_cast<int64_t>(UINT64_MAX >> (64 - bits))};
   const auto greatest = static_cast<int64_t>(UINT64_MAX >> (65 - bits));
   return {-greatest - 1, greatest};
+}
+
+// Whether each lane is one of the numbers of a list. The branches of a search would be hard to predict, so all lanes
+// take the same steps.
+void FindInList(const InList& list, const LaneBlock& lanes, uint64_t count, int64_t* found) {
+  const auto& numbers = list.integers;
+  // Numbers beyond a BIGINT are in no lane.
+  const Int128 least = INT64_MIN, greatest = INT64_MAX;
+  if (!list.bits.empty() && numbers.front() >= least && numbers.back() <= greatest) {
+    const auto first = static_cast<uint64_t>(numbers.front()), bits = uint64_t{list.bits.size()} * 64;
+    const auto* words = list.bits.data();
+    for (uint64_t i = 0; i < count; ++i) {
+      const auto at = static_cast<uint64_t>(lanes[i]) - first;
+      const auto known = at < bits ? at : 0;
+      found[i] = (at < bits) & (words[known / 64] >> (known % 64) & 1);
+    }
+    return;
+  }
+  const auto begin = std::ranges::lower_bound(numbers, least), end = std::ranges::upper_bound(numbers, greatest);
+  if (begin == end) {
+    std::fill_n(found, count, 0);
+    return;
+  }
+  const auto* sorted = &*begin;
+  std::array<uint64_t, kLaneBlock> at{};
+  for (uint64_t left = end - begin; left > 1;) {
+    const auto half = left / 2;
+    for (uint64_t i = 0; i < count; ++i) at[i] += static_cast<int64_t>(sorted[at[i] + half - 1]) < lanes[i] ? half : 0;
+    left -= half;
+  }
+  for (uint64_t i = 0; i < count; ++i) found[i] = static_cast<int64_t>(sorted[at[i]]) == lanes[i];
 }
 
 // Both are defined for all operands, as a lane under a null can have any value: a processor stops the process
@@ -221,11 +253,26 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   if (!CanLoad(left) || (expr.right && !CanLoad(right))) return false;
   const auto& type = expr.left->type;
   const auto& other = expr.right ? expr.right->type : type;
+  // If a list has a NULL, a row without a match is NULL. The loop for single rows tells that.
+  const bool in_list = expr.op == Op::IsIn && !expr.membership->integers.empty() && !expr.membership->has_null && type != Type::UInt64;
   const bool days = type == Type::Date32 && (expr.op == Op::DateDiffDays ? other == Type::Date32 : expr.op == Op::DateAddDays);
-  if (!days && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
+  if (!in_list && !days && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
+  };
+  const auto write_validity = [&](const LaneRows& rows) {
+    if (rows.selected) {
+      for (uint64_t i = 0; i < rows.count; ++i) bits::SetBitTo(validity, rows[i], valid(rows[i]));
+      return;
+    }
+    for (uint64_t row = rows.begin, end = row + rows.count; row < end; row += 64) {
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, end - row));
+      auto word = UINT64_MAX >> (64 - n);
+      for (const auto* side : {&left, &right})
+        if (side->validity) word &= ValidityMask(side->validity, side->offset + row, n);
+      std::memcpy(validity + row / 8, &word, (n + 7) / 8);
+    }
   };
   // Out here, so that a compiler does not make room for them once for each operator.
   LaneBlock a, b, result;
@@ -237,13 +284,15 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
       const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
       LoadLanes(left, rows, a);
       if (expr.right) LoadLanes(right, rows, b);
-      if (validity) for (uint64_t i = 0; i < rows.count; ++i) bits::SetBitTo(validity, rows[i], valid(rows[i]));
+      if (validity) write_validity(rows);
       auto* to = selection ? result.data() : values + at;
       block(rows, a, expr.right ? b : a, to);
       if (selection) for (uint64_t i = 0; i < rows.count; ++i) values[rows.selected[i]] = to[i];
     }
     return true;
   };
+  if (in_list)
+    return each([&](const LaneRows& rows, const LaneBlock& a, const LaneBlock&, int64_t* to) { FindInList(*expr.membership, a, rows.count, to); });
   const bool null_instead = expr.op == Op::Cast && (expr.value & 2);  // TRY_CAST
   const auto run = [&](const auto& value, const auto&... fails) {
     return each([&](const LaneRows& rows, const LaneBlock& a, const LaneBlock& b, int64_t* to) {

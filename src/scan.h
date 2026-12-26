@@ -26,6 +26,16 @@ struct ScanWork {
   std::size_t decode_bytes = decode_quantum_bytes;
   ProfileSlot* filter_profile = nullptr;
   ProfileSlot* scan_profile = nullptr;
+  // Long texts make fewer rows a batch. A batch has `room` bytes, of which each row takes `row_bytes` and its texts.
+  // The scan sets `text_bytes` to what the texts of a row took on average, or at most.
+  double room = std::numeric_limits<double>::infinity(), row_bytes = 0, text_bytes = 0;
+  // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
+  // rows before them took does not count.
+  double entry_room = std::numeric_limits<double>::infinity();
+  uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
+  bool cut = false;          // Whether there were more rows than fit.
+  // Whether so many rows fit, with more texts of `bytes` together.
+  bool Fits(uint64_t rows, double bytes) const { return (row_bytes + text_bytes) * static_cast<double>(rows) + bytes <= room; }
 };
 // What a scan knows of rows that it has skipped, for the summaries of its projection.
 struct ScanSummary {
@@ -54,6 +64,16 @@ struct ScanOutput {
   std::span<const Column> columns;
   bool compacted;
 };
+// The stage that reads a scan.
+class ScanOwner {
+ public:
+  // Keeps the stage in place, and with it the scan, its plan and its filters.
+  virtual std::shared_ptr<const void> Keep() const = 0;
+
+ protected:
+  ~ScanOwner() = default;
+};
+
 // Private execution seam. Next runs on CPU; storage requests use StartIO.
 // Contexts have exclusive state. Ready batches are nonempty; ordinals are source
 // row offsets, so a batch advances source order by its unfiltered row count.
@@ -68,6 +88,13 @@ struct ScanOutput {
 class ScanState {
  public:
   virtual ~ScanState() = default;
+  // For a scan with ScanPlan::ReadsHostFiles(). Comes before the first Next.
+  virtual void SetOwner(const ScanOwner&) {}
+  // Nobody needs more rows. Interrupts reads of the application and does not wait for them. On any thread.
+  virtual void RequestCancel() noexcept {}
+  // Whether the application reads for this context now. The runtime does not wait for that, so the stage is called
+  // meanwhile, and has to leave the context alone.
+  virtual bool IsReading(std::size_t /*context*/) const { return false; }
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
@@ -139,6 +166,8 @@ class ScanPlan {
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
   virtual const char* ProfileName() const { return "Scan"; }
+  // Whether the application reads any of the files. Then a stage tells its ScanState when to stop.
+  virtual bool ReadsHostFiles() const { return false; }
   // Two execution-local views may reuse pages when the first scan feeds the
   // build side of a join and the second scans the same open file afterwards.
   virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>

@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "batch.h"
 #include "check.h"
 #include "memory.h"
 #include "nested_copy.h"
@@ -154,6 +155,41 @@ void HidesWhatANullStructHas() {
   CHECK(!fields[1].validity.size());
 }
 
+void TakesTheSchemaOfATable() {
+  Fixture f;
+  const auto row = [](Field item) { return Type::Struct({{"l", Type::List(std::move(item))}, {"n", Type::Int16}}); };
+  const Schema loose{{{"a", row({"item", Type::Int64}), true, {{"unit", "m"}}}, {"b", Type::Int16}}, {{"by", "host"}}};
+  const Schema strict{{{"a", row({"element", Type::Int64, false})}}, {}};
+  // The second struct is null, and so is the element that it has in storage.
+  Column elements(Values<int64_t>(f.source, {7, 8, 9}), Values<uint8_t>(f.source, {0b101}));
+  const auto lists = ListOf(f.source, loose.fields[0].type.fields()[0].type, elements, 3, {0, 1, 2, 3});
+  const Column numbers(Values<int16_t>(f.source, {4, 5, 6}));
+  Column rows;
+  rows.validity = Values<uint8_t>(f.source, {0b101});
+  rows.children = NestedColumns::Make(f.source, loose.fields[0].type, 3, [&](size_t i) { return i ? numbers : lists; });
+  const auto table_of = [&](const Column& column) {
+    const std::vector<Column> columns{column, numbers};
+    return Table::FromBatches(loose, {MakeBatch(f.source, loose, 3, columns)});
+  };
+  const auto out = WithSchema(table_of(rows), strict);
+  CHECK(out.schema() == strict && out.num_rows() == 3 && out.batches()[0].schema() == strict);
+  const auto& column = Columns(out.batches()[0]).front();
+  CHECK(column.children->type == strict.fields[0].type);
+  CHECK(column.children->columns[0].children->type == strict.fields[0].type.fields()[0].type);
+  CHECK(column.children->columns[0].children->columns[0].values.data() == elements.values.data());
+  // Without the null struct its element is a row of the table.
+  auto shown = rows;
+  shown.validity = {};
+  Throws(ErrorCode::Invalid, "non-nullable field contains nulls", [&] { WithSchema(table_of(shown), strict); });
+
+  const auto fits = [&](Type type) { return SameColumns({{{"a", std::move(type)}}, {}}, strict); };
+  CHECK(fits(row({"item", Type::Int64})) && !fits(row({"item", Type::Int32})) && !fits(Type::Int64));
+  CHECK(!fits(Type::Struct({{"l", Type::List(Type::Int64)}, {"m", Type::Int16}})));
+  CHECK(!fits(Type::Struct({{"l", Type::List(Type::Int64)}})) && !SameColumns(loose, strict));
+  CHECK(!SameColumns({{{"a", Type::Map(Type::Utf8, Type::Int64, true)}}, {}}, {{{"a", Type::Map(Type::Utf8, Type::Int64)}}, {}}));
+  Throws(ErrorCode::Type, "batch schema differs from table", [&] { WithSchema(out, loose); });
+}
+
 void StopsAtTheLimits() {
   constexpr int32_t kLong = 1 << 20;
   Fixture f(16 << 20);
@@ -210,6 +246,7 @@ int main() {
     MixesColumnsAndNulls();
     CopiesAListLongerThanARun();
     HidesWhatANullStructHas();
+    TakesTheSchemaOfATable();
     StopsAtTheLimits();
     StopsWithItsQuery();
   } catch (const std::exception& error) {

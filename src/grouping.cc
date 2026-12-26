@@ -2,6 +2,7 @@
 #include "grouping.h"
 #include "collected.h"
 #include "distinct_group.h"
+#include "group_keys.h"
 #include "text_hash.h"
 #include "group_probe.h"
 #include "string_ops_view.h"
@@ -132,14 +133,14 @@ void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uin
   int num_missing;
   if (key_count_ == 1) {
     num_missing = table.find_one_batch(count, hashes.data(), keys.data(), valid.data(),
-        keys_.data(), valid_.data(), ids.data(), missing.data());
+        keys_.data(), valid_.data(), slots.data(), ids.data(), missing.data());
   } else {
     table.early_filter(count, hashes.data(), matches.data(), slots.data());
     table.find(count, hashes.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
     swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &num_missing, missing.data());
   }
   if (!num_missing) return;
-  table.map_new_keys(num_missing, missing.data(), hashes.data(), ids.data(), &temp, equal, append,
+  table.map_new_keys(num_missing, missing.data(), hashes.data(), slots.data(), ids.data(), &temp, equal, append,
                      &input);
 }
 #else
@@ -2326,100 +2327,28 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
 #endif
   struct Input {
     GroupState& groups;
-    std::span<const int64_t> keys;
-    std::span<const uint8_t> valid;
+    KeyRows rows;
   };
   static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected,
       const uint32_t* gids, uint32_t* mismatches, uint16_t* output, void* context) {
-    const auto& in = *static_cast<const Input*>(context);
-    const auto& groups = in.groups;
-    const auto width = groups.key_count_;
-    const auto* stored_keys = groups.keys_.data();
-    const auto* stored_valid = groups.valid_.data();
-    const auto* kdata = in.keys.data();
-    const auto* vdata = in.valid.data();
-    uint32_t out = 0;
-    auto compare = [&]<bool Selected>(auto matches) {
-      for (int i = 0; i < count; ++i) {
-        const auto row = Selected ? selected[i] : i;
-        if (!matches(row, gids[row])) output[out++] = row;
-      }
-    };
-    auto compare_rows = [&](auto matches) {
-      if (selected) compare.template operator()<true>(matches);
-      else compare.template operator()<false>(matches);
-    };
-    if (width == 1) {
-      compare_rows([&](int row, uint32_t id) {
-        return stored_keys[id] == kdata[row] && stored_valid[id] == vdata[row];
-      });
-    } else if (width == 2) {
-      compare_rows([&](int row, uint32_t id) {
-        const size_t r2 = static_cast<size_t>(row) * 2;
-        const size_t i2 = static_cast<size_t>(id) * 2;
-        return stored_keys[i2] == kdata[r2] && stored_keys[i2 + 1] == kdata[r2 + 1] &&
-               stored_valid[i2] == vdata[r2] && stored_valid[i2 + 1] == vdata[r2 + 1];
-      });
-    } else {
-      compare_rows([&](int row, uint32_t id) {
-        const auto* k = kdata + static_cast<size_t>(row) * width;
-        const auto* v = vdata + static_cast<size_t>(row) * width;
-        const size_t off = static_cast<size_t>(id) * width;
-        return std::equal(k, k + width, stored_keys + off) &&
-               std::equal(v, v + width, stored_valid + off);
-      });
-    }
-    *mismatches = out;
+    const auto& [groups, rows] = *static_cast<const Input*>(context);
+    *mismatches = DifferentKeys(groups.key_count_, count, selected, gids, rows, {groups.keys_.data(), groups.valid_.data()}, output);
   };
   static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
     if (!count) return;
-    const auto& in = *static_cast<const Input*>(context);
-    auto& groups = in.groups;
-    const auto width = groups.key_count_;
-    const size_t old_groups = groups.keys_.size() / width;
-    const size_t new_groups = old_groups + static_cast<size_t>(count);
-    if (new_groups > std::numeric_limits<uint32_t>::max())
-      throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-    groups.keys_.resize(CheckedSize(new_groups, width));
-    groups.valid_.resize(CheckedSize(new_groups, width));
-    for (int i = 0; i < count; ++i) {
-      const size_t row = selected[i];
-      const size_t dst = (old_groups + static_cast<size_t>(i)) * width;
-      const size_t src = row * width;
-      std::memcpy(groups.keys_.data() + dst, in.keys.data() + src, width * sizeof(int64_t));
-      std::memcpy(groups.valid_.data() + dst, in.valid.data() + src, width * sizeof(uint8_t));
-    }
-    groups.accumulators_.resize(CheckedSize(new_groups, groups.aggregate_count_));
+    auto& [groups, rows] = *static_cast<Input*>(context);
+    const auto size = AppendKeys(groups.key_count_, count, selected, rows, groups.keys_, groups.valid_);
+    groups.accumulators_.resize(CheckedSize(size, groups.aggregate_count_));
     if (groups.decimal_count_)
-      groups.decimal_sums_.resize(CheckedSize(new_groups, groups.decimal_count_));
+      groups.decimal_sums_.resize(CheckedSize(size, groups.decimal_count_));
   };
 
-  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
-  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
-  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
-  for (size_t begin = 0; begin < hashes.size();) {
-    const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
-    const auto ksub = keys.subspan(begin * key_count_, cnt * key_count_);
-    const auto vsub = valid.subspan(begin * key_count_, cnt * key_count_);
-    const auto hsub = hashes.subspan(begin, cnt);
-    const auto isub = ids.subspan(begin, cnt);
-    Input input{*this, ksub, vsub};
-    const int n = static_cast<int>(cnt);
-    table.prefetch_blocks(n, hsub.data());
-    int num_missing = 0;
-    if (key_count_ == 1) {
-      num_missing = table.find_one_batch(n, hsub.data(), ksub.data(), vsub.data(),
-                                         keys_.data(), valid_.data(), isub.data(), missing.data());
-    } else {
-      table.early_filter(n, hsub.data(), matches.data(), slots.data());
-      table.find(n, hsub.data(), matches.data(), slots.data(), isub.data(), &temp, equal, &input);
-      swiss_util::bit_util::bits_to_indexes(0, n, matches.data(), &num_missing, missing.data());
-    }
-    if (num_missing) {
-      table.map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hsub.data(),
-                         isub.data(), &temp, equal, append, &input);
-    }
-    begin += cnt;
+  for (size_t begin = 0; begin < hashes.size(); begin += SwissTable::kMiniBatchLength) {
+    const auto count = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
+    Input input{*this, {keys.data() + begin * key_count_, valid.data() + begin * key_count_}};
+    const SwissTable::OneKey one{input.rows.keys, input.rows.valid, keys_.data(), valid_.data()};
+    table.map(static_cast<int>(count), hashes.data() + begin, ids.data() + begin, &temp, equal, append, &input,
+              key_count_ == 1 ? &one : nullptr);
   }
 }
 
@@ -2454,7 +2383,7 @@ void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t
       auto bytes = TakeText(record, width);
       if (StoresBytes(expr.op)) {
         MergeCollected(expr, target, aggregate_storage, bytes, acc.count);
-      } else if (expr.type.is_nested()) {
+      } else if (expr.type.is_nested() && expr.op == Op::AnyValue) {
         if (!target.count) {
           target.sum = aggregate_storage.strings.size();
           aggregate_storage.strings.emplace_back(bytes);
