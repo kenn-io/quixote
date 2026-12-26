@@ -161,8 +161,7 @@ struct BudgetState {
   static constexpr uint64_t kMostSlack = 4 << 20;
 
  private:
-  void Announce(uint64_t used);
-  void Retract() noexcept;
+  void Announce() noexcept;
   // `announced` changes only under this one. That is rare: see slack_.
   std::mutex announce_mutex_;
   bool registered_ = true;

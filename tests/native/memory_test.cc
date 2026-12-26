@@ -207,6 +207,35 @@ void ManyThreadsNearTheLimit() {
   CHECK(ledger->working_announced == 0 && ledger->queries == 0 && ledger->stats().working_live_bytes == 0);
 }
 
+// One thread gives a large block back, so what the query has announced goes down, while others claim. When all stand still,
+// the ledger still counts at least what is in use.
+void AnnouncementsKeepUpWithClaims() {
+  constexpr uint64_t kLimit = 1 << 30, kLarge = 16 << 20, kSmall = 3 << 20;
+  constexpr int kClaims = 3, kRounds = 4000;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, kLimit);
+  const auto state = budget->state();
+  std::atomic<int> wrong{0};
+  std::barrier step(kClaims + 1, [&]() noexcept {
+    const auto used = state->Used(), announced = ledger->working_announced.load();
+    if (announced < used || announced > used + BudgetState::kMostSlack || announced != state->announced) ++wrong;
+  });
+  std::vector<std::thread> workers;
+  for (int t = 0; t <= kClaims; ++t) workers.emplace_back([&, t] {
+    for (int round = 0; round < kRounds; ++round) {
+      if (t == kClaims) state->Reserve(kLarge);
+      step.arrive_and_wait();
+      if (t == kClaims) state->ReleaseWorking(kLarge);
+      else state->Reserve(kSmall);
+      step.arrive_and_wait();
+      if (t != kClaims) state->ReleaseWorking(kSmall);
+      step.arrive_and_wait();
+    }
+  });
+  for (auto& worker : workers) worker.join();
+  CHECK(wrong == 0 && ledger->working_announced == 0);
+}
+
 // With one query, the peak is exact, although the ledger hears only of large changes.
 void PeakOfOneQueryIsExact() {
   auto ledger = std::make_shared<MemoryLedger>();
@@ -971,6 +1000,7 @@ int main() {
     ExportWhileOtherThreadsFree();
     ClaimsThatFitSucceedBesideClaimsThatDoNot();
   ManyThreadsNearTheLimit();
+  AnnouncementsKeepUpWithClaims();
   PeakOfOneQueryIsExact();
     AvailableNeverExposesWrappedOverdraw();
     CloseDuringAllocation();

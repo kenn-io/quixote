@@ -255,38 +255,37 @@ uint64_t BudgetState::Used() const noexcept {
   }
 }
 
-// The ledger hears of the bytes and makes room for them before this query shows that it has announced them. All claims
-// that see it rely on that.
-void BudgetState::Announce(uint64_t used) {
+// Raises or lowers what the query has announced until it fits to what is in use. Whoever claims or releases changes
+// `remaining` first and then reads `announced`, and this does it the other way round. So one of the two sees the other.
+void BudgetState::Announce() noexcept {
   std::lock_guard lock(announce_mutex_);
-  const auto before = announced.load(std::memory_order_relaxed);
-  if (before >= used) return;
-  const auto target = limit - used < slack_ / 4 ? limit : used + slack_ / 4;
-  ledger->MakeRoom(Add(ledger->working_announced, target - before, std::memory_order_seq_cst));
-  announced.store(target, std::memory_order_seq_cst);
-}
-
-void BudgetState::Retract() noexcept {
-  std::lock_guard lock(announce_mutex_);
-  const auto before = announced.load(std::memory_order_relaxed), used = Used();
-  const bool closed = !active.load(std::memory_order_seq_cst), exact = closed || !used;
-  const auto target = exact ? used : used + slack_ / 4;
-  if (target < before && (exact || before - used > slack_)) {
-    announced.store(target, std::memory_order_seq_cst);
-    // A claim since then either sees the lower number and announces its bytes, or this sees them here. Then the claim may
-    // rely on the old number, which the ledger still counts.
-    if (Used() > target) announced.store(before, std::memory_order_seq_cst);
-    else ledger->working_announced.fetch_sub(before - target, std::memory_order_seq_cst);
+  for (;;) {
+    const auto before = announced.load(std::memory_order_relaxed), used = Used();
+    const bool closed = !active.load(std::memory_order_seq_cst), exact = closed || !used;
+    if (before >= used && before - used <= (exact ? 0 : slack_)) {
+      if (closed && !used && std::exchange(registered_, false)) ledger->Unregister(this);
+      return;
+    }
+    const auto target = exact ? used : std::min(limit, used + slack_ / 4);
+    if (target > before) {
+      // All claims that see the new number rely on it. So the ledger hears of the bytes and makes room for them first.
+      ledger->MakeRoom(ledger->working_announced.fetch_add(target - before, std::memory_order_seq_cst) + (target - before));
+      announced.store(target, std::memory_order_seq_cst);
+    } else {
+      announced.store(target, std::memory_order_seq_cst);
+      // A claim that came in between can rely on the old number, which the ledger still counts.
+      if (Used() > target) announced.store(before, std::memory_order_seq_cst);
+      else ledger->working_announced.fetch_sub(before - target, std::memory_order_seq_cst);
+    }
   }
-  if (closed && !used && std::exchange(registered_, false)) ledger->Unregister(this);
 }
 
 uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
   const auto left = remaining.fetch_add(bytes, std::memory_order_seq_cst) + bytes;
   const auto told = announced.load(std::memory_order_seq_cst);
-  // Only a hint while the grant changes or a claim fails. Retract looks again.
+  // Only a hint while the grant changes or a claim fails. Announce looks again.
   const auto used = reservation.load(std::memory_order_relaxed) - left;
-  if (!used || told - used > slack_ || !active.load(std::memory_order_seq_cst)) Retract();
+  if (!used || told - used > slack_ || !active.load(std::memory_order_seq_cst)) Announce();
   return ledger->working_announced.load(std::memory_order_seq_cst);
 }
 
@@ -357,14 +356,11 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     usage = used_after(remaining.fetch_sub(bytes, std::memory_order_seq_cst));
     claimed = true;
   }
-  try {
-    if (!active.load(std::memory_order_seq_cst))
-      throw EngineError(ErrorCode::Invalid, "query budget is closed");
-    if (announced.load(std::memory_order_seq_cst) < usage) Announce(usage);
-  } catch (...) {
+  if (!active.load(std::memory_order_seq_cst)) {
     ReleaseWorking(bytes);
-    throw;
+    throw EngineError(ErrorCode::Invalid, "query budget is closed");
   }
+  if (announced.load(std::memory_order_seq_cst) < usage) Announce();
   const auto announced_before = announced.load(std::memory_order_seq_cst);
   const auto working = ledger->working_announced.load(std::memory_order_seq_cst);
   if (ledger->queries.load(std::memory_order_seq_cst) <= 1) {
@@ -462,7 +458,7 @@ void QueryBudget::Close() noexcept {
     state_->ledger->counters.active_reserved_bytes -= state_->reservation;
     state_->active = false;
   }
-  state_->Retract();  // From now on the ledger hears of every release.
+  state_->Announce();  // From now on the ledger hears of every release.
 }
 
 std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {
