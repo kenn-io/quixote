@@ -145,10 +145,10 @@ operation that would appear more than eight times gets a number, as in
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
-`UPDATE` expressions cannot use aggregate or window functions directly; use a
-scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new version of the
-table, which shares what does not change with the old one. They fail if another
-statement modified the table meanwhile.
+`UPDATE` expressions cannot use aggregate or window functions or `unnest`
+directly; use a scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new
+version of the table, which shares what does not change with the old one. They
+fail if another statement modified the table meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
@@ -186,6 +186,25 @@ column in `CREATE TABLE`, and work in casts:
   becomes null if one of its keys cannot be converted.
 - There is no cast between nested types and text, and no array of a fixed size.
   `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
+
+`unnest(list)` gives a row for each element of a list, and the rest of the row repeats:
+
+```sql
+SELECT id, unnest(tags) AS tag FROM posts;
+SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag;
+SELECT id, tag, n FROM posts, unnest(tags) WITH ORDINALITY AS u(tag, n);
+```
+
+- A row whose list is empty or NULL gives no rows. In `FROM`,
+  `LEFT JOIN unnest(tags) AS u(tag) ON true` keeps it.
+- Several calls in one `SELECT` list go side by side, and the shorter lists end with
+  NULL. In `FROM` every element meets every other one.
+- In a `SELECT` list it runs after window functions, and before `DISTINCT`, `ORDER BY`
+  and `LIMIT`. As a key of `GROUP BY` it runs before the groups.
+- It cannot stand in `WHERE`, in an aggregate or in a window function. Call it in a
+  subquery in `FROM` and use the column there.
+- Not supported yet: `unnest` of a struct or of an outer query's list, more than one
+  level at a time, and `LEFT JOIN unnest(...)` with another condition than `true`.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.

@@ -832,6 +832,17 @@ bool ContainsAggregate(const ExprAst& ast) {
   return false;
 }
 
+bool ContainsUnnest(const ExprAst& ast) {
+  detail::CheckStack(ast.nesting);
+  if (ast.kind == ExprKind::Call && (ast.text == "unnest" || ast.text == "unlist")) return true;
+  return std::ranges::any_of(ast.args, [](const ExprAst& arg) { return ContainsUnnest(arg); });
+}
+
+bool ContainsUnnest(const SelectAst& sel, const std::vector<OrderAst>& order_by) {
+  return std::ranges::any_of(sel.items, [](const auto& item) { return ContainsUnnest(item.expr); }) ||
+         std::ranges::any_of(order_by, [](const auto& key) { return ContainsUnnest(key.expr); });
+}
+
 bool ContainsWindow(const ExprAst& ast) {
   if (ast.kind == ExprKind::Call && ast.window != nullptr) return true;
   if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
@@ -2319,6 +2330,7 @@ std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const 
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                         GroupEnv* group_env, std::vector<WindowBinding>& windows,
                         std::optional<Type> expected_type = std::nullopt) {
+  const UnnestScope no_unnest(st, nullptr);
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
@@ -4203,6 +4215,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto value = BindExpr(st, ast.args[0], cols, group_env, windows);
         return BindField(std::move(value), RequireConstString(ast.args[1], fn + " field name"), ast.args[1].pos);
       }();
+      if (fn == "unnest" || fn == "unlist") return BindUnnestCall(st, ast, cols, group_env, windows);
       if (fn == "list_length" || fn == "array_length" || fn == "len") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
@@ -4517,7 +4530,7 @@ enum class SubqueryUse { Value, Existence, Comparison };
 bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vector<ColumnRef>& own,
                      const std::vector<ColumnRef>& outer, SubqueryUse use) {
   if (!sub.ctes.empty() || sub.limit || sub.offset || !sel.where || HasGroupBy(sel) || !sel.windows.empty() ||
-      sel.qualify || !sel.distinct_on.empty()) {
+      sel.qualify || !sel.distinct_on.empty() || ContainsUnnest(sel, sub.order_by)) {
     return false;
   }
   const CorrSplit split = SplitCorrelatedWhere(*sel.where, own, outer);
@@ -4645,7 +4658,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     if (std::holds_alternative<SelectAst>(sub.body) && !sub.limit && sub.offset == 0) {
       const auto& sel = std::get<SelectAst>(sub.body);
       if (!HasGroupBy(sel) && sel.distinct_on.empty() && !sel.having && !sel.qualify &&
-          sel.items.size() == 1 && ContainsAggregate(sel.items[0].expr)) {
+          sel.items.size() == 1 && ContainsAggregate(sel.items[0].expr) && !ContainsUnnest(sel, sub.order_by)) {
         pure_ungrouped_agg = true;
       }
     }

@@ -1320,6 +1320,18 @@ void Bind(nb::module_& module) {
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
+    .def("unnest", [](const PyQuery& self, nb::object columns, bool keep_empty, std::optional<std::string> position) {
+      if (position && position->empty()) throw nb::value_error("position is the name of a column");
+      std::vector<std::string> names;
+      if (nb::isinstance<nb::str>(columns)) names = {nb::cast<std::string>(columns)};
+      else if (!nb::try_cast(columns, names)) throw nb::type_error("columns must be a name or a sequence of names");
+      return std::make_unique<PyQuery>(self.value->Unnest(std::move(names),
+          {keep_empty, position.value_or("")}), self.session);
+    }, "columns"_a, nb::kw_only(), "keep_empty"_a = false, "position"_a = nb::none(),
+       "Give a row for each element of a list column, which holds the elements instead. The other columns repeat.\n"
+       "With several columns the lists of a row go side by side, and the shorter ones end with nulls.\n"
+       "A row without elements gives no rows, or one with nulls if keep_empty is true.\n"
+       "position names a column to add, with the place of each element in its list, from 1.")
     .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by,
                       const WindowFrame* frame) {
       std::vector<Expr> functions;

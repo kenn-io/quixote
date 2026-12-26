@@ -69,6 +69,8 @@ struct QueryAccess {
   // Adds the column `name` with the results of a host function, in a plan step of its own.
   static Query Call(const Query& query, std::shared_ptr<const HostFunction> function,
                     std::vector<Expr> arguments, std::string name);
+  // Query::Unnest, for the SQL planner.
+  static Query Unnest(const Query& query, std::vector<std::string> columns, bool keep_empty = false, std::string position = {});
   // The same rows, with a schema that lets every column hold nulls.
   static Query Nullable(const Query& query);
   // The same rows with these names, metadata and nullability. The types have to be the same.

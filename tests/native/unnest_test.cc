@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT
+#include "array_fixture.h"
+#include "batches_source.h"
+#include "list_unnest.h"
+#include "query.h"
+#include "shared_subplan.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "runtime_factory.h"
+#include <atomic>
+#include <cstring>
+#include <utility>
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+const Schema kSchema{{{"id", Type::Int64, false}, {"a", Type::List(Type::Int64)}, {"b", Type::List(Type::Int64)}}};
+
+// The list of row `id`: null, empty, or up to `longest` values that count up from 10 * id, some of them null.
+std::optional<std::vector<Cell>> ListOf(int64_t id, int64_t salt, int64_t longest) {
+  const auto kind = (id * 7 + salt) % (longest + 2);
+  if (kind == longest + 1) return {};
+  std::vector<Cell> out;
+  for (int64_t i = 0; i < kind; ++i) out.push_back((id + i + salt) % 5 ? Cell{10 * id + i} : Cell{});
+  return out;
+}
+
+Query Unnest(const Query& query, std::vector<std::string> columns, bool keep_empty = false, std::string position = {}) {
+  return QueryAccess::Unnest(query, std::move(columns), keep_empty, std::move(position));
+}
+
+Expr ListExpr(int64_t salt, int64_t longest) {
+  const auto id = Col("id"), kind = id.Multiply(Lit(int64_t{7})).Add(Lit(salt)).Modulo(Lit(longest + 2));
+  const auto type = Type::List(Type::Int64);
+  auto out = LitNull(type);
+  for (int64_t n = 0; n <= longest; ++n) {
+    std::vector<Expr> items;
+    for (int64_t i = 0; i < n; ++i)
+      items.push_back(IfElse(id.Add(Lit(i + salt)).Modulo(Lit(int64_t{5})).Equal(Lit(int64_t{0})), LitNull(Type::Int64),
+                             id.Multiply(Lit(int64_t{10})).Add(Lit(i))));
+    out = IfElse(kind.Equal(Lit(n)), ListPack(std::move(items)).Cast(type), out);
+  }
+  return out;
+}
+
+Table Lists(const Session& session, int64_t rows, int64_t batch, int64_t longest = 4) {
+  const Schema ids{{{"id", Type::Int64, false}}};
+  std::vector<Batch> batches;
+  for (int64_t begin = 0; begin < rows; begin += batch) {
+    std::vector<Cell> values;
+    for (int64_t id = begin; id < std::min(rows, begin + batch); ++id) values.push_back(id);
+    batches.push_back(FixtureBatch(ids, {values}, 3, true));
+  }
+  return session.FromTable(Table::FromBatches(ids, std::move(batches)))
+      .Select({Col("id"), ListExpr(0, longest).Alias("a"), ListExpr(3, longest).Alias("b")}).Collect();
+}
+
+struct Expected {
+  std::vector<Cell> id, a, b, position;
+};
+Expected Expand(int64_t rows, bool both, bool keep_empty, int64_t longest = 4) {
+  Expected out;
+  for (int64_t id = 0; id < rows; ++id) {
+    const auto a = ListOf(id, 0, longest).value_or(std::vector<Cell>{});
+    const auto b = both ? ListOf(id, 3, longest).value_or(std::vector<Cell>{}) : std::vector<Cell>{};
+    const auto height = std::max(a.size(), b.size());
+    for (size_t i = 0; i < std::max<size_t>(height, keep_empty); ++i) {
+      out.id.push_back(id);
+      out.a.push_back(i < a.size() ? a[i] : Cell{});
+      out.b.push_back(i < b.size() ? b[i] : Cell{});
+      out.position.push_back(height ? Cell(i + 1) : Cell{});
+    }
+  }
+  return out;
+}
+
+// Batches of output far smaller than a list, a batch of input or both, on one and on many contexts.
+void RowsKeepTheirOrder() {
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const int64_t rows = 300;
+  const auto table = Lists(session, rows, 13);
+  for (const uint32_t batch_rows : {1U, 3U, 50U, 32768U}) {
+    const auto before = std::exchange(detail::unnest_rows, batch_rows);
+    for (const size_t contexts : {1, 2, 8}) {
+      const auto input = [&] { return session.FromSource(std::make_shared<BatchesSource>(table)); };
+      const ExecutionOptions options{.max_contexts = contexts};
+      for (const bool keep_empty : {false, true}) {
+        const auto one = Unnest(input().Select({Col("id"), Col("a")}), {"a"}, keep_empty, "n").Collect(options);
+        const auto expect_one = Expand(rows, false, keep_empty);
+        CHECK(Values(one, 0) == expect_one.id && Values(one, 1) == expect_one.a && Values(one, 2) == expect_one.position);
+        const auto two = Unnest(input(), {"b", "a"}, keep_empty, "n").Collect(options);
+        const auto expect_two = Expand(rows, true, keep_empty);
+        CHECK(Values(two, 0) == expect_two.id && Values(two, 1) == expect_two.a);
+        CHECK(Values(two, 2) == expect_two.b && Values(two, 3) == expect_two.position);
+      }
+      // Nobody reads the elements, or the order.
+      const auto count = Unnest(input(), {"a", "b"}).Select({CountRows()}).Collect(options);
+      CHECK(Values(count) == (std::vector<Cell>{int64_t(Expand(rows, true, false).id.size())}));
+      const auto sum = Unnest(input(), {"a"}).Select({Col("a").Sum(), Col("id").Sum()}).Collect(options);
+      int64_t a = 0, id = 0;
+      const auto expect = Expand(rows, false, false);
+      for (const auto& value : expect.a) a += value.value_or(0);
+      for (const auto& value : expect.id) id += *value;
+      CHECK(Values(sum, 0) == (std::vector<Cell>{a}) && Values(sum, 1) == (std::vector<Cell>{id}));
+    }
+    detail::unnest_rows = before;
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// Gives the same batch for ever, or until it is told to stop, and then fails if `error` says so.
+class EndlessSource final : public BatchSource {
+ public:
+  EndlessSource(Batch batch, int fail_after = -1) : batch_(std::move(batch)), fail_after_(fail_after) {}
+  const Schema& schema() const override { return batch_.schema(); }
+  std::optional<Batch> Next() override {
+    if (cancels) return {};
+    if (calls++ == fail_after_) throw EngineError(ErrorCode::IO, "fixture source failure");
+    return batch_;
+  }
+  void RequestCancel() noexcept override { ++cancels; }
+  std::atomic<int> calls{0}, cancels{0};
+
+ private:
+  Batch batch_;
+  const int fail_after_;
+};
+
+void ItStopsEarly() {
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto batch = Lists(session, 100, 100).batches()[0];
+  for (const size_t contexts : {1, 8}) {
+    const ExecutionOptions options{.max_contexts = contexts};
+    // A limit above it.
+    auto source = std::make_shared<EndlessSource>(batch);
+    const auto limited = Unnest(session.FromSource(source), {"a"}).Limit(5).Collect(options);
+    const auto expect = Expand(100, false, false);
+    CHECK(Values(limited, 1) == std::vector<Cell>(expect.a.begin(), expect.a.begin() + 5));
+    // A stream that its reader closes.
+    source = std::make_shared<EndlessSource>(batch);
+    {
+      auto stream = Unnest(session.FromSource(source), {"a", "b"}).Stream(options);
+      CHECK(stream.Next()->num_rows() > 0);
+      stream.Close();
+    }
+    CHECK(source->cancels > 0);
+    // A failure below it.
+    source = std::make_shared<EndlessSource>(batch, 20);
+    std::optional<ErrorCode> error;
+    try {
+      (void)Unnest(session.FromSource(source), {"a"}).Collect(options);
+    } catch (const EngineError& e) {
+      error = e.code();
+    }
+    CHECK(error == ErrorCode::IO);
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+void MemoryIsCharged() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const auto table = Lists(session, 20000, 2000);
+  const auto query = [&] { return Unnest(session.FromTable(table), {"a", "b"}).Select({CountRows()}); };
+  const std::vector<Cell> count{int64_t(Expand(20000, true, false).id.size())};
+  CHECK(Values(query().Collect({.memory_limit = 1 << 20, .max_contexts = 1})) == count);
+  bool refused = false;
+  try {
+    (void)Unnest(session.FromTable(table), {"a", "b"}).Sort({{"a"}}).Collect({.memory_limit = 64 << 10, .max_contexts = 1});
+  } catch (const EngineError& error) {
+    refused = error.code() == ErrorCode::ResourceLimit;
+  }
+  CHECK(refused);
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// One list is far longer than a batch, so its row goes on for many batches of output.
+void OneLongList() {
+  auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  const int64_t longest = 40;
+  const auto table = Lists(session, 200, 16, longest);
+  const auto before = std::exchange(detail::unnest_rows, 7U);
+  const auto result = Unnest(session.FromSource(std::make_shared<BatchesSource>(table)), {"a", "b"}).Collect({.max_contexts = 8});
+  detail::unnest_rows = before;
+  const auto expect = Expand(200, true, false, longest);
+  CHECK(Values(result, 0) == expect.id && Values(result, 1) == expect.a && Values(result, 2) == expect.b);
+  for (const auto& batch : result.batches()) CHECK(batch.num_rows() <= 7);
+}
+
+// The number of threads follows from the rows after the step, not from those before it.
+void LongListsAreWorkForManyThreads() {
+  auto runtime = MakeTestRuntime({8, 1, 64ULL << 20});
+  Session session(runtime, 32ULL << 20);
+  // Only the offsets of the lists matter here.
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  const auto type = Type::List(Type::Boolean);
+  const Schema schema{{{"l", type}}};
+  const auto lists = [&](std::vector<int32_t> ends) {
+    Column column;
+    column.offsets = Buffer::Copy(budget, std::as_bytes(std::span(ends)));
+    column.children = NestedColumns::Make(budget, type, ends.back(), [&](size_t) {
+      auto bits = MutableBuffer::Allocate(budget, ends.back() / 8 + 1);
+      std::memset(bits.data(), 0, bits.size());
+      return Column(std::move(bits).Freeze());
+    });
+    return MakeBatch(budget, schema, ends.size() - 1, std::vector{column});
+  };
+  const auto table = Table::FromBatches(schema, {lists({10, 20, 100'010}), lists({0, 100'000})});
+  const auto query = session.FromTable(table);
+  const auto most = [&](const Query& q) { return MostRows(*QueryAccess::Data(q).plan, table); };
+  CHECK(most(query) == 3 && most(Unnest(query, {"l"})) == 200'000 && most(Unnest(query, {"l"}, true)) == 200'003);
+  CHECK(most(Unnest(query.Select({Col("l").Alias("m")}), {"m"}).Limit(3)) == 200'000);
+  CHECK(most(Unnest(query.Limit(1).Select({ListPack({Lit(true), Lit(false)}).Alias("m")}), {"m"})) == 6);
+  // Nobody knows how long a computed list is.
+  CHECK(!most(Unnest(query.Select({IfElse(Col("l").ListLength().Less(Lit(int64_t{5})), Col("l"), LitNull(type)).Alias("m")}), {"m"})));
+  CHECK(Unnest(query, {"l"}).Collect().num_rows() == 200'000);
+}
+
+void Refusals() {
+  auto runtime = MakeTestRuntime({1, 1, 8ULL << 20});
+  Session session(runtime, 4ULL << 20);
+  const auto query = session.FromTable(Lists(session, 5, 5));
+  const auto code = [&](std::vector<std::string> columns, std::string position = {}) {
+    try {
+      (void)Unnest(query, std::move(columns), false, std::move(position));
+    } catch (const EngineError& error) {
+      return std::optional(error.code());
+    }
+    return std::optional<ErrorCode>{};
+  };
+  CHECK(!code({"a"}) && !code({"a", "b"}, "n"));
+  CHECK(code({}) == ErrorCode::Invalid && code({"x"}) == ErrorCode::Invalid && code({"a", "a"}) == ErrorCode::Invalid);
+  // The public method.
+  const auto kept = query.Unnest({"a"}, {.keep_empty = true, .position = "n"});
+  CHECK(kept.schema().fields.back().name == "n" && kept.Collect().num_rows() > query.Unnest({"a"}).Collect().num_rows());
+  CHECK(code({"id"}) == ErrorCode::Type && code({"a"}, "id") == ErrorCode::Invalid);
+}
+}  // namespace
+
+int main() {
+  RowsKeepTheirOrder();
+  ItStopsEarly();
+  MemoryIsCharged();
+  OneLongList();
+  LongListsAreWorkForManyThreads();
+  Refusals();
+}

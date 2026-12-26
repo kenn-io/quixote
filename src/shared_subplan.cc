@@ -339,7 +339,7 @@ size_t OrderDependentStages(const BoundPlan& plan) {
   };
   size_t count = 0;
   for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-    count += stage->row_limit.has_value() + stage->ExtendsRows() +
+    count += stage->row_limit.has_value() + (stage->window || stage->call) +
              (stage->aggregate && !std::ranges::all_of(stage->values, order_free));
   }
   return count;
