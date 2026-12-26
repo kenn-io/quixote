@@ -13,7 +13,6 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
 
 # The column, and what the error says about its type.
 UNREAD = {
-    "json": (pa.array(['{"a": 1}', None, "2"], pa.json_()), "BYTE_ARRAY with the annotation JSON"),
     "wide decimal": (pa.array([decimal.Decimal(10) ** 60] * 3, pa.decimal256(70, 0)), "byte widths above 16"),
 }
 
@@ -26,7 +25,7 @@ def write(path, column, **others):
 
 @pytest.fixture
 def path(tmp_path):
-    return write(tmp_path / "t.parquet", UNREAD["json"][0])
+    return write(tmp_path / "t.parquet", UNREAD["wide decimal"][0])
 
 
 def rows(query):
@@ -68,7 +67,7 @@ def test_other_columns_can_be_read(tmp_path, name, nested):
 
 
 def test_a_file_without_any_column_that_can_be_read(tmp_path):
-    pq.write_table(pa.table({"x": UNREAD["json"][0]}), tmp_path / "t.parquet")
+    pq.write_table(pa.table({"x": UNREAD["wide decimal"][0]}), tmp_path / "t.parquet")
     with qe.Session() as session, pytest.raises(NotImplementedError, match="cannot read the Parquet column 'x'"):
         sql(session, "SELECT count(*) AS n FROM {f}", f=tmp_path / "t.parquet")
 
@@ -134,7 +133,7 @@ def test_no_other_column_stands_in_for_it(path):
 def test_a_struct_that_cannot_be_read(tmp_path):
     """A name with a dot can mean its field, also if another table has a struct of this name that can be read."""
     unread = "cannot read the Parquet column 'x'"
-    struct = pa.StructArray.from_arrays([pa.array([1, 2, 3]), UNREAD["json"][0]], names=["a", "b"])
+    struct = pa.StructArray.from_arrays([pa.array([1, 2, 3]), UNREAD["wide decimal"][0]], names=["a", "b"])
     path = write(tmp_path / "t.parquet", struct)
     with qe.Session() as session:
         session.register("t", path)
@@ -149,7 +148,7 @@ def test_a_struct_that_cannot_be_read(tmp_path):
 
 
 def test_names_that_differ_only_in_case(tmp_path):
-    path = write(tmp_path / "t.parquet", UNREAD["json"][0], X=pa.array([4, 5, 6]))
+    path = write(tmp_path / "t.parquet", UNREAD["wide decimal"][0], X=pa.array([4, 5, 6]))
     with qe.Session() as session:
         session.register("t", path)
         for query in ("SELECT x FROM t", "SELECT X FROM t", "SELECT t.X FROM t", "SELECT i FROM t WHERE t.x = 4"):
@@ -183,11 +182,11 @@ def test_nobody_reads_it_for_nothing(path):
 
 def test_all_files_have_the_same_columns(tmp_path, path):
     """Also those that cannot be read."""
-    same = write(tmp_path / "same.parquet", UNREAD["json"][0])
+    same = write(tmp_path / "same.parquet", UNREAD["wide decimal"][0])
     without = str(tmp_path / "without.parquet")
     pq.write_table(pq.read_table(path).drop_columns("x"), without)
     another = write(tmp_path / "another.parquet", pa.array([1, 2, 3]))
-    more = write(tmp_path / "more.parquet", UNREAD["json"][0], y=UNREAD["wide decimal"][0])
+    more = write(tmp_path / "more.parquet", UNREAD["wide decimal"][0], y=UNREAD["wide decimal"][0])
     files = lambda *paths: "read_parquet([" + ", ".join(f"'{p}'" for p in paths) + "])"
     with qe.Session() as session:
         assert sql(session, f"SELECT sum(i) AS n FROM {files(path, same)}") == [{"n": 12}]

@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
-from parquet_footer import MAX, MIN, annotate_time, data_page, edit_statistics, replace_pages
+from parquet_footer import MAX, MIN, data_page, declare_type, dictionary_page, edit_statistics, replace_pages
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
@@ -159,12 +159,61 @@ def test_statistics_and_the_page_index_skip_rows(tmp_path, name):
 def test_an_interval_is_not_just_bytes(tmp_path):
     path = tmp_path / "t.parquet"
     pq.write_table(pa.table({"x": pa.array([bytes(12)], pa.binary(12)), "i": [1]}), path)
-    annotate_time(path, "x", "interval")
+    declare_type(path, "x", converted=21)
     with qe.Session() as session:
         session.register("t", path)
         assert rows(session, "SELECT i FROM t") == [(1,)]
         with pytest.raises(NotImplementedError, match=r"column 'x': the type FIXED_LEN_BYTE_ARRAY\(12\) with the annotation INTERVAL"):
             rows(session, "SELECT x FROM t")
+
+
+@pytest.mark.parametrize("name, length", [("3 bytes", 0), ("3 bytes", -1), ("uuid", 0), ("uuid", 15), ("uuid", 17), ("uuid", 2**31 - 1)])
+def test_a_length_that_makes_no_sense(tmp_path, name, length):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"x": column([bytes(width(KINDS[name]))], KINDS[name]), "i": [1]}), path)
+    declare_type(path, "x", length=length)
+    with qe.Session() as session:
+        session.register("t", path)
+        assert rows(session, "SELECT i FROM t") == [(1,)]
+        with pytest.raises(NotImplementedError, match=rf"column 'x': the type FIXED_LEN_BYTE_ARRAY\({length}\)"):
+            rows(session, "SELECT x FROM t")
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("length", [1, 2, 4, 1 << 20, 2**31 - 1])
+def test_another_length_than_the_values_have(tmp_path, length, dictionary):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"x": pa.array([b"abc", None, b"xyz"], pa.binary(3)), "none": pa.array([None] * 3, pa.binary(3))}), path,
+                   use_dictionary=dictionary)
+    for name in ("x", "none"):
+        declare_type(path, name, length=length)
+    with qe.Runtime(cpu_threads=2, memory_limit="8 MiB") as runtime, qe.Session(runtime) as session:
+        session.register("t", path)
+        for query in ("SELECT x FROM t", "SELECT count(DISTINCT x) FROM t", "SELECT x FROM t WHERE x > X'61'"):
+            with pytest.raises(ValueError, match="do not fit its size"):
+                rows(session, query)
+        assert rows(session, "SELECT none FROM t") == [(None,)] * 3
+        assert runtime.stats()["peak_working_bytes"] < 4 << 20 and runtime.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("name", ["3 bytes", "uuid"])
+def test_a_dictionary_with_another_number_of_values(tmp_path, name):
+    kind = KINDS[name]
+    path, size = tmp_path / "t.parquet", width(kind)
+    pq.write_table(pa.table({"x": column([bytes(size)] * 2, kind)}), path)
+    data = data_page([], [1, 1], b"\x01\x04\x01", 0, 1, encoding=8)  # Entry 1, two times.
+    entries = bytes(size) + b"\x01" * size
+    replace_pages(path, [[dictionary_page(entries, 2), data]])
+    with qe.Runtime(cpu_threads=2, memory_limit="8 MiB") as runtime, qe.Session(runtime) as session:
+        assert session.scan_parquet(path).collect().to_arrow()["x"].to_pylist() == shown([b"\x01" * size] * 2, kind)
+        for count in (-1, 0, 1, 3, 1 << 20, 2**31 - 1):
+            replace_pages(path, [[dictionary_page(entries, count), data]])
+            with pytest.raises(ValueError):
+                session.scan_parquet(path).collect()
+        replace_pages(path, [[dictionary_page(entries[:-1], 2), data]])
+        with pytest.raises(ValueError, match="do not fit its size"):
+            session.scan_parquet(path).collect()
+        assert runtime.stats()["peak_working_bytes"] < 4 << 20
 
 
 def test_files_that_store_a_column_in_two_ways(tmp_path):

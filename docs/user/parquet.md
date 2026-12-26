@@ -259,7 +259,7 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as JSON.
+A file can also have columns of a type that is not in this table, such as INTERVAL.
 SQL reads the other columns, and a query that needs such a column fails and names
 it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
 name the columns that you want. In Python and C++, pass the columns to read to the scan.
@@ -270,6 +270,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | FLOAT16 | Reads as Float32 | Not written |
 | INT32 with UNKNOWN annotation, for columns that are NULL in every row | Reads as Int32, the type of an untyped `NULL` in SQL | Not written |
 | Binary, LargeBinary | Unannotated BYTE_ARRAY, and unannotated FIXED_LEN_BYTE_ARRAY as Binary | BYTE_ARRAY |
+| JSON, BSON | BYTE_ARRAY with JSON annotation reads as text, and with BSON annotation as Binary | Not written |
 | UUID | FIXED_LEN_BYTE_ARRAY(16) with UUID annotation, as text: see below | Not written. The text is a string column. |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |

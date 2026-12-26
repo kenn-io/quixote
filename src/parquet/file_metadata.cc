@@ -155,16 +155,14 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {4, false};
     return Type::Int32;
   }
-  if (field.type == format::Type::BYTE_ARRAY && !field.__isset.logicalType && !field.__isset.converted_type) {
+  if (field.type == format::Type::BYTE_ARRAY) {
+    const bool annotated = field.__isset.logicalType || field.__isset.converted_type;
+    const auto is = [&](bool logical, format::ConvertedType::type converted) {
+      return annotated && (!field.__isset.logicalType || logical) && (!field.__isset.converted_type || field.converted_type == converted);
+    };
     encoding = {0, false};
-    return Type::Binary();
-  }
-  if (field.type == format::Type::BYTE_ARRAY &&
-      (field.__isset.logicalType || field.__isset.converted_type) &&
-      (!field.__isset.logicalType || set.STRING) &&
-      (!field.__isset.converted_type || field.converted_type == format::ConvertedType::UTF8)) {
-    encoding = {0, false};
-    return Type::Utf8;
+    if (!annotated || is(set.BSON, format::ConvertedType::BSON)) return Type::Binary();
+    if (is(set.STRING, format::ConvertedType::UTF8) || is(set.JSON, format::ConvertedType::JSON)) return Type::Utf8;
   }
   if (field.type == format::Type::INT96 && !field.__isset.logicalType && !field.__isset.converted_type) {
     encoding = {8, false, kInt96Bytes};
