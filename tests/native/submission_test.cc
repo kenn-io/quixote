@@ -2,14 +2,18 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <latch>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "check.h"
+#include "memory.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "quixote/error.h"
@@ -374,6 +378,95 @@ void CompletedQueryDoesNotWaitForForeignSubmit() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A worker ends a step, claims the next context, and starts a task for another one. Right then a query is cancelled, so the
+// worker runs its hook first. It has to give back what it has claimed: the hook waits for a release function, which waits
+// for its context, and that one gets free only if no worker is active.
+void AHookComesBeforeAClaimedContext() {
+  struct Interrupted final : Executor {
+    explicit Interrupted(std::size_t count) : pool(MakeTestExecutor(count)) {}
+    bool Submit(std::function<void()> body) override {
+      if (!IsWorker() && external.exchange(false)) {
+        submitting.count_down();
+        submitted.wait();
+      } else if (std::exchange(*holds, false)) {
+        held = std::move(body);  // The cleanup, for another worker. This one is to take it.
+        return true;
+      } else if (IsWorker() && worker.exchange(false)) {
+        *holds = true;
+        cancel();
+      }
+      return pool->Submit(std::move(body));
+    }
+    std::size_t capacity() const noexcept override { return pool->capacity(); }
+    std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool->metadata_bytes(); }
+    bool CanContinueInPlace(std::size_t) const noexcept override { return true; }
+    bool IsWorker() const noexcept override { return pool->IsWorker(); }
+    void Drain() override { pool->Drain(); }
+    void Close() override { pool->Close(); }
+    std::unique_ptr<Executor> pool;
+    std::latch submitting{1}, submitted{1};
+    std::atomic<bool> external = false, worker = false;
+    const std::unique_ptr<bool> holds = std::make_unique<bool>(false);
+    std::function<void()> cancel, held;
+  };
+  static Interrupted* executor;
+  // One worker releases, one runs the hook, and the task of the caller takes the place of a third.
+  auto runtime = RuntimeAccess::Make({5, 1, 1 << 20}, [](std::size_t count) -> std::unique_ptr<Executor> {
+    auto made = std::make_unique<Interrupted>(count);
+    executor = made.get();
+    return made;
+  });
+  Session session(runtime, 4096);
+  std::latch hooking{1}, called_again{1}, busy{1}, parked{2}, releasing{1}, go_on{1};
+  const auto cancelled = RuntimeAccess::Start(session, [](QueryState&, std::size_t) { return InvokeResult::Waiting; }, {},
+                                              [&] { hooking.count_down(); called_again.wait(); });
+  std::array<std::atomic<bool>, 3> seen{};
+  const auto work = RuntimeAccess::Start(session, [&](QueryState&, std::size_t index) {
+    if (seen[index].exchange(true)) return InvokeResult::Finished;
+    if (index) {
+      parked.count_down();
+      return InvokeResult::Waiting;
+    }
+    busy.count_down();
+    go_on.wait();
+    return InvokeResult::Finished;
+  }, {}, {}, 3);
+  busy.wait();
+  parked.wait();
+  const auto release = RuntimeAccess::Start(session, [&, started = false](QueryState&, std::size_t) mutable {
+    if (std::exchange(started, true)) {
+      called_again.count_down();
+      return InvokeResult::Finished;
+    }
+    const std::shared_ptr<std::byte> memory(new std::byte{}, [&](std::byte* data) {
+      releasing.count_down();
+      called_again.wait();
+      delete data;
+    });
+    const auto held = Buffer::Import(std::make_shared<MemoryLedger>(), memory, {memory.get(), 1});
+    return InvokeResult::Ready;
+  });
+  releasing.wait();
+  // While a caller submits a task, other callers start none. So both contexts are ready when the worker ends its step.
+  executor->external = true;
+  std::shared_ptr<QueryState> another;
+  std::jthread caller([&] { another = RuntimeAccess::Start(session, [](QueryState&, std::size_t) { return InvokeResult::Finished; }); });
+  executor->submitting.wait();
+  work->Wake();
+  executor->cancel = [&] { cancelled->Cancel(); };
+  executor->worker = true;
+  go_on.count_down();
+  hooking.wait();
+  executor->submitted.count_down();
+  caller.join();
+  CHECK(executor->held != nullptr && executor->pool->Submit(std::move(executor->held)));
+  release->Wait();  // Hangs if nobody gets its context.
+  work->Wait();
+  another->Wait();
+  try { cancelled->Wait(); CHECK(false); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+}
+
 void SerialStartReleasesContextsOnWake() {
   Control control;
   current = &control;
@@ -410,6 +503,7 @@ int main() {
     ReadyWorkerProgressDuringExternalSubmit();
     FinishOutputDoesNotDispatchDuringDrain();
     CompletedQueryDoesNotWaitForForeignSubmit();
+    AHookComesBeforeAClaimedContext();
     SerialStartReleasesContextsOnWake();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
