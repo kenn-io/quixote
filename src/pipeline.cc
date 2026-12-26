@@ -892,7 +892,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<const void> Keep() const override { return shared_from_this(); }
   // Nobody needs more rows of the scan. Interrupts what the application reads for it.
   void StopScan() noexcept { if (scan_) scan_->RequestCancel(); }
-  void LeaveScan(std::size_t index) noexcept { if (scan_) scan_->Leave(index); }
+  // After a step of this context. Its next step can go on with the rest of a batch, without a call of Next.
+  void LeaveScan(std::size_t index) noexcept {
+    if (scan_ && !(spill_ && spill_->tails[index].rows)) scan_->Leave(index);
+  }
   // Whether this stage has ended its input itself, with rows left to read.
   bool enough() const { return enough_; }
 

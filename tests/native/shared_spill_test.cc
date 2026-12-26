@@ -446,6 +446,60 @@ void AStoppedReaderFreesTheRows() {
     }
   }
 }
+
+// An aggregation takes only as many long texts at once as it has room for. It keeps the place of the others in the batch,
+// and goes on there in its next step without another look at the reader. A cancel between the two must leave the batch.
+void ACancelLeavesTheRestOfABatch() {
+  constexpr int64_t kTexts = 1000, kFrame = 250;
+  const Directory directory;
+  const Schema texts{{{"t", Type::Utf8, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 1 << 20);
+  bool kept = false, ended = false;
+  for (int cancel_after = 1; !ended; ++cancel_after) {
+    const auto shared = std::make_shared<SharedResult>();
+    const auto output = std::make_shared<OutputState>();
+    const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(texts), {Col("t")}, {Col("x").Max()}));
+    const auto stage = MakePipeline(std::make_shared<Input>(texts, shared), plan, output, true, 1, 1 << 20, {}, true);
+    std::weak_ptr<const StoredRows> rows;
+    int steps = 0;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      if (!steps) {
+        auto stored = std::make_shared<StoredRows>(std::make_shared<BudgetResource>(state.budget()), SpillFile(state.budget()->state()->ledger));
+        for (int64_t first = 0; first < kTexts; first += kFrame) {
+          const auto numbers = FixtureBatch(schema, {Range(first, first + kFrame)});
+          std::string text(600, 'x');
+          const std::vector<Column> columns{MakeStrings(state.budget(), kFrame, 4, [&](size_t i) {
+            text.replace(0, 4, std::to_string(1000 + first + i));
+            return StringValue(text);
+          }), Columns(numbers)[0]};
+          CHECK(SpillWriter::TryWrite(stored->file, MakeBatch(state.budget(), texts, kFrame, columns), state.budget()));
+        }
+        stored->pieces.push_back({0, stored->file.size(), 0});
+        rows = stored;
+        shared->stored = std::move(stored);
+        shared->output->finished = true;
+      }
+      const auto result = stage.invoke(state, index);
+      shared->stored.reset();
+      if (++steps == cancel_after) {
+        stage.cancel_sources();
+        // After a step that waits for the file, a read can still be on its way.
+        if (result == InvokeResult::Ready) kept |= !rows.expired();
+      }
+      return output->table ? InvokeResult::Finished : result;
+    }, 1 << 20, [output] { output->Fail(); }, 1);
+    query->Wait();
+    ended = steps < cancel_after;
+    CHECK(rows.expired());
+    // The rows up to some place, each once.
+    auto found = Values(*output->table, 1);
+    std::ranges::sort(found);
+    CHECK(found == Range(0, static_cast<int64_t>(found.size())));
+    CHECK(!ended || found.size() == kTexts);
+  }
+  CHECK(kept);
+}
 }  // namespace
 
 int main() {
@@ -461,6 +515,7 @@ int main() {
   AReaderLetsGoOfItsLastRows();
   TheLastReaderFreesTheRows();
   AStoppedReaderFreesTheRows();
+  ACancelLeavesTheRestOfABatch();
   ManySmallBatches();
   CancelledWhileTheRowsAreOnDisk();
   AReaderCanStopEarly();
