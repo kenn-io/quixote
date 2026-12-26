@@ -42,6 +42,8 @@ CONDITIONS = [
     "(SELECT count(*) FROM (SELECT u.v FROM u WHERE u.v > sum(t.v)) q) > 1",
     "(SELECT max(y) FROM (SELECT u.v AS y FROM u WHERE u.v < sum(t.v) UNION ALL SELECT count(t.v)) q) > 4",
     "count(*) IN (SELECT u.g FROM u UNION SELECT max(t.v) - 6)",
+    "(SELECT count(*) FROM (SELECT u.v FROM u WHERE u.h = min(t.h) AND u.v > sum(t.v)) q) = 0",
+    "count(*) < (SELECT max(n) FROM (SELECT u.h, count(*) AS n FROM u WHERE u.h = min(t.h) AND u.v <= sum(t.v) GROUP BY u.h) q)",
     # Names without a table: those of the subquery come first, also in its aggregates.
     "EXISTS (SELECT 1 FROM u WHERE v > 6 GROUP BY g HAVING sum(v) > sum(id))",
     "(SELECT sum(v) FROM u) > sum(t.v)",
@@ -84,6 +86,9 @@ def test_computed_keys(connections, key, condition):
     # A grouped subquery is the outer query of the one inside it.
     "SELECT x.id FROM t x WHERE EXISTS (SELECT t.g FROM t WHERE t.h = x.h GROUP BY t.g HAVING EXISTS (SELECT 1 FROM u WHERE u.v = sum(t.v)))",
     "SELECT q.sum FROM (SELECT (SELECT sum(t.v)) AS sum FROM t GROUP BY t.h) q",
+    # A derived table that reads a key and an aggregate.
+    "SELECT t.g FROM t GROUP BY t.g HAVING min(t.v) <= (SELECT sum(x) FROM (SELECT u.v AS x FROM u WHERE u.g = t.g AND u.v < sum(t.v) UNION ALL SELECT 1) q)",
+    "SELECT t.h FROM t GROUP BY t.h HAVING max(t.v) > (SELECT max(n) FROM (SELECT u.g, count(*) AS n FROM u WHERE u.h = t.h AND u.v <= sum(t.v) GROUP BY u.g) q)",
 ])
 def test_places(connections, query):
     compare(connections, query)

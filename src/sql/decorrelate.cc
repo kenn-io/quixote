@@ -518,7 +518,9 @@ static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& arou
 
 // `column` is one that the aggregate reads.
 [[noreturn]] static void FailOuterAggregate(PlannerState& st, const ExprAst& call, const ExprAst& column) {
-  if (const auto* around = st.outer_scopes.empty() ? nullptr : st.outer_scopes.back().select) st.grouped_read = &around->sel;
+  // Of the subquery that is planned now. The derived tables in it have scopes of their own, without a SELECT.
+  const auto scope = std::ranges::find_if(st.outer_scopes.rbegin(), st.outer_scopes.rend(), [](const auto& s) { return s.select; });
+  if (scope != st.outer_scopes.rend()) st.grouped_read = &scope->select->sel;
   Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + column.text +
                      "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
 }
