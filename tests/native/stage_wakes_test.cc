@@ -199,10 +199,11 @@ void OthersTakeTheRestOfABatch() {
 }  // namespace
 
 int main() {
-  const std::pair<const char*, void (*)()> tests[]{{"NothingStandsStill", [] {
+  const std::pair<const char*, void (*)()> tests[]{
+      {"ALongTextWaitsForMemory", ALongTextWaitsForMemory}, {"LongTextsAfterAQuietStretch", LongTextsAfterAQuietStretch},
+      {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
-      {"ALongTextWaitsForMemory", ALongTextWaitsForMemory}, {"LongTextsAfterAQuietStretch", LongTextsAfterAQuietStretch},
       {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
