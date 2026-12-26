@@ -1485,6 +1485,20 @@ Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& unty
   return Type::Struct(std::move(fields));
 }
 
+Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast);
+// The same for the field of a struct, up to the type that its untyped parts have then. The struct keeps its other fields:
+// greatest() and the like compare them.
+std::pair<Type, Expr> CastField(const detail::ExprNode& node, const Type& from, const std::shared_ptr<const Untyped>& untyped,
+                                const Type& type, bool try_cast) {
+  const auto known = ResolveUntyped(from, untyped, type);
+  std::vector<Field> fields(node.type.fields().begin(), node.type.fields().end());
+  for (auto& field : fields)
+    if (field.name == node.name) field.type = known;
+  const auto whole = Type::Struct(std::move(fields));
+  const auto value = CastUntyped(detail::ExprAccess::Make(*node.left), node.type, UntypedPart(node.name, untyped), whole, try_cast);
+  return {known, detail::ExprAccess::WithType(value.StructField(node.name), whole)};
+}
+
 // `expr`, a value of type `from`, as one of `type`, where the parts without a type are of the right one from the
 // start. An INTEGER that is NULL could not become a DATE.
 Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
@@ -1520,25 +1534,24 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       return known == type ? list.ListElement(node.value) : cast(list.ListElement(node.value));
     }
     case detail::Op::StructField: {
-      const auto known = ResolveUntyped(from, untyped, type);
-      const auto field = CastUntyped(detail::ExprAccess::Make(*node.left), Type::Struct({{node.name, from}}), UntypedPart(node.name, untyped),
-                                     Type::Struct({{node.name, known}}), try_cast).StructField(node.name);
+      const auto [known, field] = CastField(node, from, untyped, type, try_cast);
       return known == type ? field : cast(field);
     }
     case detail::Op::Greatest: case detail::Op::Least: case detail::Op::NullIf: {
       // These compare the values. So the parts that have a type keep it until then: 9 is less than 10, but '9' is not.
-      const auto known = ResolveUntyped(from, untyped, type);
-      const auto side = [&](const auto& of) { return CastUntyped(detail::ExprAccess::Make(*of), from, untyped, known, try_cast); };
-      // This one compares in the type of its second value. The first has its own, also if a cast has followed.
-      if (node.op == detail::Op::NullIf && node.value) {
-        const auto own = ResolveUntyped(node.type, untyped, type);
-        const auto value = detail::ExprAccess::NullIfNested(CastUntyped(detail::ExprAccess::Make(*node.left), node.type, untyped, own, try_cast),
-                                                            own, detail::ExprAccess::Make(*node.right), true);
-        return own == type ? value : cast(value);
-      }
-      const auto value = node.op == detail::Op::Greatest ? Greatest({side(node.left), side(node.right)})
-                       : node.op == detail::Op::Least    ? Least({side(node.left), side(node.right)})
-                                                         : NullIf(side(node.left), side(node.right));
+      // The node knows it, also if a cast has followed. Inside of another such node it is the type of that one.
+      const auto own = node.type.is_nested() ? node.type : from;
+      const auto known = ResolveUntyped(own, untyped, type);
+      const auto side = [&](const auto& of) {
+        return detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*of), own, untyped, known, try_cast));
+      };
+      auto typed = node;
+      typed.type = known;
+      typed.left = side(node.left);
+      // Some NULLIF compare in the type of the second value, which stays.
+      if (node.op == detail::Op::NullIf && node.value) typed.value |= detail::ExprAccess::kOnlyNulls;
+      else typed.right = side(node.right);
+      const auto value = detail::ExprAccess::Make(std::move(typed));
       return known == type ? value : cast(value);
     }
     case detail::Op::IfElse: return IfElse(detail::ExprAccess::Make(*node.left), child(node.right), child(node.otherwise));
@@ -1683,8 +1696,7 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
       return CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(Type::Int32), UntypedPart("", std::make_shared<Untyped>()),
                          Type::List(target), false).ListElement(node.value);
     case detail::Op::StructField:
-      return CastUntyped(detail::ExprAccess::Make(*node.left), Type::Struct({{node.name, Type::Int32}}), UntypedPart(node.name, std::make_shared<Untyped>()),
-                         Type::Struct({{node.name, target}}), false).StructField(node.name);
+      return CastField(node, Type::Int32, std::make_shared<Untyped>(), target, false).second;
     default:
       return LitNull(target);
   }
@@ -2704,8 +2716,10 @@ BoundVal BindField(BoundVal value, const std::string& name, Position pos) {
     if (detail::FoldAscii(f.name) == folded) {
       auto open = PartOf(value.untyped_parts, f.name);
       // A field that is NULL without a type. The struct can still fail, so it stays.
-      if (HasNoType(open)) return {value.expr.StructField(f.name), f.type, true, nullptr, open->params, value.has_param};
-      return {value.expr.StructField(f.name), f.type, false, nullptr, {}, value.has_param, f.type.is_nested() ? std::move(open) : nullptr};
+      auto field = value.expr.StructField(f.name);
+      if (open) field = detail::ExprAccess::WithType(field, type);
+      if (HasNoType(open)) return {std::move(field), f.type, true, nullptr, open->params, value.has_param};
+      return {std::move(field), f.type, false, nullptr, {}, value.has_param, f.type.is_nested() ? std::move(open) : nullptr};
     }
   Fail(pos, "struct has no field '" + name + "'");
 }
@@ -3545,6 +3559,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr combined = fn == "greatest" ? Greatest(std::move(exprs))
                         : fn == "least"  ? Least(std::move(exprs))
                                          : Coalesce(std::move(exprs));
+        if (untyped_parts) combined = detail::ExprAccess::WithType(combined, target);
         return {std::move(combined), target, !has_type, nullptr, std::move(untyped_params), false, std::move(untyped_parts)};
       }();
       if (fn == "typeof") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {

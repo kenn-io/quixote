@@ -1045,8 +1045,10 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
           }
         }
       } else if (expr.op == Op::Slice) {
-        failed = error(b) || error(c);
-        if (!failed && IsValid(b, row) && IsValid(c, row)) {
+        // As for a string, a position that is NULL hides an error in the other one.
+        const bool positions = IsValid(b, row) && IsValid(c, row);
+        failed = positions && (error(b) || error(c));
+        if (positions && !failed) {
           value = left;
           Narrow(value.nested, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
         }

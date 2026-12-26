@@ -116,6 +116,11 @@ Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, 
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
   return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
 }
+Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
+  auto node = Get(expr);
+  node.type = std::move(type);
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::SliceAt(Expr value, Expr position) {
   return Make({Op::Slice, {}, 0, Type::Utf8, value.node_, position.node_});
 }

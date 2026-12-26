@@ -64,6 +64,11 @@ def test_slices(session, duck, value, bounds):
         # A slice of a list without a type, and an element of it, take theirs from outside.
         "[NULL, NULL][1:i]::DATE[]", "coalesce([NULL, NULL][2:], ['x'])", "coalesce([NULL][i], 'x')", "coalesce([[], ['x']][i], [])", "[NULL][0:]::DATE[]",
         "([{'a': 'bad', 'b': NULL}, {'a': '1', 'b': NULL}])[2:]::STRUCT(a INTEGER, b DATE)[]", "([{'a': 'bad', 'b': NULL}, {'a': '1', 'b': NULL}])[id + 1 - id + 1]::STRUCT(a INTEGER, b DATE)",
+        # The other fields still decide which struct is the greatest.
+        "(greatest({'k': 2, 'v': []}, {'k': 1, 'v': [NULL]})).v::DATE[]", "coalesce((least({'k': 2, 'v': NULL}, {'k': id, 'v': NULL, 'w': []})).v, 'x')",
+        "coalesce(greatest({'a': 9007199254740993, 'k': 1, 'b': NULL}, {'a': 9007199254740992, 'k': 2, 'b': NULL}), {'a': 0.5::DOUBLE, 'k': 0, 'b': NULL})::STRUCT(a DOUBLE, k INTEGER, b DATE)",
+        "coalesce(least({'a': 9007199254740993, 'k': 1, 'b': []}, {'a': 9007199254740992, 'k': 2, 'b': []}, NULL), {'a': 0.5::DOUBLE, 'k': 0, 'b': []})::STRUCT(a DOUBLE, k INTEGER, b DATE[])",
+        "(nullif({'k': 1, 'v': [NULL]}, {'k': 2, 'v': [NULL]})).v[1:1]::DATE[]", "([{'k': 1, 'v': []}, {'k': 2, 'v': [NULL]}])[i].v::VARCHAR[]",
         "list_slice(l, 1, 2)", "array_slice(l, -2, -1)", "array_slice('hello', 2, 3)",
     ],
 )
@@ -80,6 +85,11 @@ def test_in_other_clauses(session, duck):
         "SELECT l[id - 1], count(*) FROM t GROUP BY 1 ORDER BY 1",
     ):
         assert column(session.sql(query).collect()) == column(duck.sql(query).to_arrow_table())
+
+
+def test_a_null_position_hides_an_error_in_the_other(session):
+    query = "SELECT l[NULL:10 // (id - 1)] AS a, l[10 // (id - 1):NULL] AS b, 'abc'[NULL:10 // (id - 1)] AS c FROM t WHERE id = 1"
+    assert pa.table(session.sql(query).collect()).to_pylist() == [{"a": None, "b": None, "c": None}]
 
 
 def test_positions_in_positions(session):
