@@ -306,7 +306,7 @@ files are unsupported.
   every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
 - Bounds of INT96 timestamps are not used, because programs wrote them in different orders.
-  So a condition on such a column reads all of its pages.
+  A dictionary without any value that passes the filter still lets the scan skip its pages.
 - Bounds of a text also decide conditions on its beginning, such as
   `left(code, 2) = '17'`. For `substr(name, start, length)`, the smallest and
   the largest text have to agree on all characters before `start`.
