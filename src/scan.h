@@ -98,6 +98,9 @@ class ScanState {
   // Whether the application reads for this context now. The runtime does not wait for that, so the stage is called
   // meanwhile, and has to leave the context alone.
   virtual bool IsReading(std::size_t /*context*/) const { return false; }
+  // Whether Next has nothing for this context until another one goes on. That one wakes the query then. A stage asks
+  // before it gives the context a place for its rows, which others may wait for.
+  virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
