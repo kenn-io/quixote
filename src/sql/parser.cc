@@ -207,7 +207,7 @@ std::vector<Token> Tokenize(std::string_view input) {
     }
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "**" || two == ":=" ||
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "**" || two == ":=" || two == "=>" ||
           two == "!~" || two == "~*" ||
           (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
@@ -215,7 +215,7 @@ std::vector<Token> Tokenize(std::string_view input) {
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=~(),.;[]:&|^").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]{}:&|^").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -235,8 +235,8 @@ void SetArgs(ExprAst& expr, auto&&... operands) {
 
 class Parser {
  public:
-  Parser(std::string_view source, std::vector<Token> tokens)
-      : source_(source), tokens_(std::move(tokens)) {}
+  Parser(std::string_view source, std::vector<Token> tokens, HostAggregateNames host_aggregates)
+      : source_(source), tokens_(std::move(tokens)), host_aggregates_(std::move(host_aggregates)) {}
 
   std::vector<StatementAst> ParseAll() {
     std::vector<StatementAst> stmts;
@@ -430,6 +430,15 @@ class Parser {
     return cols;
   }
 
+  // Steps over `name =>` or `name :=` in front of an argument and returns the name. Empty if there is none.
+  std::string ParseArgumentName() {
+    if (Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent) return {};
+    if (!AtSym("=>", 1) && !AtSym(":=", 1)) return {};
+    auto name = Advance().text;
+    Advance();
+    return name;
+  }
+
   void ParseQualifiedName(std::string& catalog, std::string& schema, std::string& name) {
     std::vector<std::string> parts;
     parts.push_back(ParseIdent());
@@ -472,16 +481,87 @@ class Parser {
       up.pos = Peek().pos;
       ExpectKw("update");
       ParseQualifiedName(up.catalog, up.schema, up.name);
-      ExpectKw("set");
-      do {
-        std::string column = ParseIdent();
-        ExpectSym("=");
-        up.assignments.emplace_back(std::move(column), ParseExpr());
-      } while (MatchSym(","));
+      up.assignments = ParseAssignments();
       if (MatchKw("where")) up.where = ParseExpr();
       return up;
     }
+    if (AtKw("merge")) return ParseMerge();
     return ParseQuery();
+  }
+
+  // SET column = value, ...
+  std::vector<std::pair<std::string, ExprAst>> ParseAssignments() {
+    std::vector<std::pair<std::string, ExprAst>> assignments;
+    ExpectKw("set");
+    do {
+      std::string column = ParseIdent();
+      ExpectSym("=");
+      assignments.emplace_back(std::move(column), ParseExpr());
+    } while (MatchSym(","));
+    return assignments;
+  }
+
+  MergeAst ParseMerge() {
+    MergeAst merge;
+    merge.pos = Peek().pos;
+    ExpectKw("merge");
+    ExpectKw("into");
+    ParseQualifiedName(merge.catalog, merge.schema, merge.name);
+    merge.alias = ParseOptionalAlias();
+    if (merge.alias.empty()) merge.alias = merge.name;
+    ExpectKw("using");
+    merge.source = ParseJoinedTable();
+    ExpectKw("on");
+    merge.on = ParseExpr();
+    if (!AtKw("when")) Fail(Peek().pos, "expected WHEN [NOT] MATCHED, got " + Describe(Peek()));
+    for (size_t clauses = 0; AtKw("when");) {
+      CountChain(clauses, Peek().pos);
+      merge.clauses.push_back(ParseMergeClause());
+    }
+    return merge;
+  }
+
+  MergeClauseAst ParseMergeClause() {
+    using Rows = MergeClauseAst::Rows;
+    using Action = MergeClauseAst::Action;
+    MergeClauseAst clause;
+    clause.pos = Peek().pos;
+    ExpectKw("when");
+    if (MatchKw("not")) clause.rows = Rows::NotMatched;
+    ExpectKw("matched");
+    if (clause.rows == Rows::NotMatched && MatchKw("by")) {
+      if (MatchKw("source")) clause.rows = Rows::NotMatchedBySource;
+      else if (!MatchKw("target")) Fail(Peek().pos, "expected SOURCE or TARGET, got " + Describe(Peek()));
+    }
+    if (MatchKw("and")) clause.condition = ParseExpr();
+    ExpectKw("then");
+    const Position action = Peek().pos;
+    if (MatchKw("do")) {
+      ExpectKw("nothing");
+    } else if (MatchKw("delete")) {
+      clause.action = Action::Delete;
+    } else if (MatchKw("update")) {
+      clause.action = Action::Update;
+      if (AtKw("set") && AtSym("*", 1))
+        Fail(action, "UPDATE SET * is not supported; assign each column", ErrorCode::NotImplemented);
+      clause.assignments = ParseAssignments();
+    } else if (MatchKw("insert")) {
+      clause.action = Action::Insert;
+      if (AtSym("*")) Fail(action, "INSERT * is not supported; write the VALUES", ErrorCode::NotImplemented);
+      if (AtSym("(")) clause.columns = ParseColumnAliasList();
+      ExpectKw("values");
+      ExpectSym("(");
+      do { clause.values.push_back(ParseExpr()); } while (MatchSym(","));
+      ExpectSym(")");
+      if (AtSym(",")) Fail(Peek().pos, "INSERT in MERGE adds one row for each row of the source, so VALUES has one row");
+    } else {
+      Fail(action, "expected UPDATE, DELETE, INSERT or DO NOTHING, got " + Describe(Peek()));
+    }
+    const bool inserts = clause.action == Action::Insert;
+    if (clause.rows == Rows::NotMatched && !inserts && clause.action != Action::Nothing)
+      Fail(action, "WHEN NOT MATCHED has no row of the table to change; use INSERT, or WHEN NOT MATCHED BY SOURCE");
+    if (clause.rows != Rows::NotMatched && inserts) Fail(action, "INSERT needs WHEN NOT MATCHED");
+    return clause;
   }
 
   InsertAst ParseInsert() {
@@ -631,6 +711,16 @@ class Parser {
       if (!AtSym(")")) {
         do {
           const auto opt = detail::FoldAscii(ParseIdent());
+          if (opt == "compression_level") {
+            const auto& t = Peek();
+            const auto* end = t.text.data() + t.text.size();
+            int level = 0;
+            if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
+              Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
+            c.compression_level = level;
+            Advance();
+            continue;
+          }
           std::string val;
           if (Peek().kind == TokKind::String || Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) {
             val = detail::FoldAscii(Advance().text);
@@ -1374,7 +1464,16 @@ class Parser {
       ref->name = detail::FoldAscii(n);
       ExpectSym("(");
       if (!AtSym(")")) {
-        do { ref->func_args.push_back(ParseExpr()); } while (MatchSym(","));
+        do {
+          const auto pos = Peek().pos;
+          if (auto name = ParseArgumentName(); !name.empty()) {
+            ref->arg_names.resize(ref->func_args.size());
+            ref->arg_names.push_back({std::move(name), pos});
+          } else if (!ref->arg_names.empty()) {
+            Fail(pos, "an argument without a name cannot follow one with a name");
+          }
+          ref->func_args.push_back(ParseExpr());
+        } while (MatchSym(","));
         SetNesting(*ref);
       }
       ExpectSym(")");
@@ -1985,6 +2084,39 @@ class Parser {
     return expr;
   }
 
+  // [a, b], after the bracket.
+  QUIXOTE_OWN_FRAME ExprAst ParseListLiteral(Position p) {
+    ExprAst list;
+    list.kind = ExprKind::Call;
+    list.pos = p;
+    list.text = "__list_literal";
+    if (!AtSym("]")) {
+      do { list.args.push_back(ParseExpr()); } while (MatchSym(","));
+    }
+    ExpectSym("]");
+    FinalizeExpr(list);
+    return list;
+  }
+
+  // {'a': 1, b: 2}, after the brace.
+  QUIXOTE_OWN_FRAME ExprAst ParseStructLiteral(Position p) {
+    ExprAst fields;
+    fields.kind = ExprKind::Call;
+    fields.pos = p;
+    fields.text = "struct_pack";
+    if (AtSym("}")) Fail(Peek().pos, "a struct needs at least one field, as in {'a': 1}");
+    do {
+      if (Peek().kind != TokKind::String && Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent)
+        Fail(Peek().pos, "expected the name of a field, as in {'a': 1}, got " + Describe(Peek()));
+      fields.arg_names.push_back(Advance().text);
+      ExpectSym(":");
+      fields.args.push_back(ParseExpr());
+    } while (MatchSym(","));
+    ExpectSym("}");
+    FinalizeExpr(fields);
+    return fields;
+  }
+
   // value.name, after the dot.
   QUIXOTE_OWN_FRAME ExprAst ParseFieldAccess(ExprAst&& value) {
     const Position p = Peek().pos;
@@ -2384,19 +2516,10 @@ class Parser {
       e.text = Advance().text;
       return e;
     }
-    // Array literal ['a', 'b'] for read_parquet(['a.parquet', 'b.parquet'])
-    if (MatchSym("[")) {
-      ExprAst arr;
-      arr.kind = ExprKind::Call;
-      arr.pos = p;
-      arr.text = "__list_literal";
-      if (!AtSym("]")) {
-        do { arr.args.push_back(ParseExpr()); } while (MatchSym(","));
-      }
-      ExpectSym("]");
-      FinalizeExpr(arr);
-      return arr;
-    }
+    // A list: [a, b] or ARRAY[a, b].
+    if (t.kind == TokKind::Ident && t.folded == "array" && Peek(1).kind == TokKind::Symbol && Peek(1).text == "[") Advance();
+    if (MatchSym("[")) return ParseListLiteral(p);
+    if (MatchSym("{")) return ParseStructLiteral(p);
 
     if (t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent) {
       const bool quoted = t.kind == TokKind::QuotedIdent;
@@ -2446,6 +2569,7 @@ class Parser {
     call.kind = ExprKind::Call;
     call.pos = p;
     call.text = std::move(fn);
+    call.host_aggregate = host_aggregates_ && host_aggregates_(detail::FoldAscii(call.text));
     std::optional<Position> nulls_pos;  // of IGNORE NULLS or RESPECT NULLS
     if (call.text == "substring" || call.text == "substr") {
       auto s = ParseExpr();
@@ -2491,17 +2615,13 @@ class Parser {
       else MatchKw("all");
       if (!AtSym(")")) {
         do {
-          if (call.text == "struct_pack" &&
-              (Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) &&
-              AtSym(":=", 1)) {
-            std::string field_name = Advance().text;
-            Advance();  // :=
+          const auto pos = Peek().pos;
+          if (auto name = ParseArgumentName(); !name.empty()) {
+            if (call.text != "struct_pack") Fail(pos, "only a table function takes arguments by name");
             call.arg_names.resize(call.args.size());
-            call.arg_names.push_back(std::move(field_name));
-            call.args.push_back(ParseExpr());
-          } else {
-            call.args.push_back(ParseExpr());
+            call.arg_names.push_back(std::move(name));
           }
+          call.args.push_back(ParseExpr());
         } while (MatchSym(","));
         if (MatchKw("order")) {
           ExpectKw("by");
@@ -2549,7 +2669,7 @@ class Parser {
     }
     if (!call.order_flags.empty()) {
       if (call.window) Fail(p, "ORDER BY among the arguments of a window function is not supported", ErrorCode::NotImplemented);
-      if (!IsAggregateName(call.text)) Fail(p, "ORDER BY among the arguments of " + call.text + ", which is not an aggregate");
+      if (!call.host_aggregate && !IsAggregateName(call.text)) Fail(p, "ORDER BY among the arguments of " + call.text + ", which is not an aggregate");
     }
     if (nulls_pos && !call.window) Fail(*nulls_pos, "IGNORE NULLS and RESPECT NULLS require an OVER clause");
     if (call.text == "date_add" && call.args.size() == 2 && !call.flag && !call.filter && !call.window)
@@ -2663,6 +2783,7 @@ class Parser {
 
   std::string_view source_;
   std::vector<Token> tokens_;
+  HostAggregateNames host_aggregates_;
   size_t pos_ = 0;
   size_t depth_ = 0;
   size_t param_count_ = 0;
@@ -2780,13 +2901,13 @@ ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms) {
   return combine(combine, 0, terms.size());
 }
 
-StatementAst ParseStatement(std::string_view sql) {
-  Parser parser(sql, Tokenize(sql));
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates) {
+  Parser parser(sql, Tokenize(sql), std::move(host_aggregates));
   return parser.ParseSingle();
 }
 
-std::vector<StatementAst> ParseScript(std::string_view script) {
-  Parser parser(script, Tokenize(script));
+std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates) {
+  Parser parser(script, Tokenize(script), std::move(host_aggregates));
   return parser.ParseAll();
 }
 

@@ -54,7 +54,8 @@ class ByteBuffer {
   std::byte* data_ = nullptr;
   std::size_t size_ = 0, capacity_ = 0;
 };
-enum ValueEncoding : uint8_t { Plain = 1, Delta = 2, Dictionary = 4, DeltaLength = 8, DeltaBytes = 16, ByteStreamSplit = 32 };
+enum ValueEncoding : uint8_t { Plain = 1, Delta = 2, Dictionary = 4, DeltaLength = 8, DeltaBytes = 16, ByteStreamSplit = 32,
+    RunLength = 64 };  // Of booleans. The writer does not use it.
 struct PageSummary {
   int64_t first_row;
   int32_t size = 0, nulls = 0;
@@ -93,7 +94,13 @@ int CompareBounds(Type, std::string_view, std::string_view);
 // Appends the bounds of text or binary values to `out`. Long values are cut.
 ChunkBounds AppendByteBounds(std::pmr::string& out, Type, std::string_view low, std::string_view high);
 void AppendIndexes(ByteBuffer&, Type, std::span<const PageSummary>, std::string_view values, bool bounds, ColumnSummary&);
+// `field_ids` are those of the options.
 void AppendFooter(ByteBuffer&, const Schema&, ParquetCompression,
     std::span<const int64_t> rows, std::span<const ColumnSummary> columns, std::string_view bounds = {},
-    int64_t index_offset = 0);
+    int64_t index_offset = 0, std::span<const std::vector<int32_t>> field_ids = {});
+// Throws if the options have IDs that do not fit the schema.
+void CheckFieldIds(const Schema&, std::span<const std::vector<int32_t>> field_ids);
+// What the footer of these row groups says about each column of the file.
+std::vector<ParquetColumnInfo> DescribeColumns(const Schema&, std::span<const int64_t> rows,
+    std::span<const ColumnSummary> columns, std::string_view bounds, std::span<const std::vector<int32_t>> field_ids);
 }  // namespace quixote::detail::parquet_write

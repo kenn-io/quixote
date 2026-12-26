@@ -540,7 +540,7 @@ void CancelStopsABlockedRead() {
     return source;
   }).Stream();
   entered->wait();
-  // The blocked read holds the only I/O worker and no CPU worker.
+  // The blocked read holds no CPU worker.
   auto table = Table::FromBatches(kEvents, {HostBatch(Rows(0, 3), {0, 1, 2, 3})});
   CHECK(Values(other.FromTable(table).Select({Col("id").Sum()}).Collect()) == std::vector<Cell>{3});
   session.Cancel();
@@ -744,7 +744,7 @@ void ALateCancelPreventsTheFirstRead() {
   std::optional<ErrorCode> code;
   auto query = detail::RuntimeAccess::Start(session, [&, begun = false](detail::QueryState& state, std::size_t) mutable {
     if (!std::exchange(begun, true))
-      state.StartStreamRead([&] {
+      state.StartHostCall([&] {
         try { (void)detail::ReadSource(*source, state); }
         catch (const EngineError& error) { code = error.code(); }
         done.count_down();
@@ -988,6 +988,7 @@ void JoinsTellTheSourceTheirKeys() {
       {"SELECT id FROM events JOIN mixed ON id = k", "0:7..11"},
       {"SELECT id FROM events WHERE id IN (SELECT k FROM keys)", "0:2..8"},
       {"SELECT id FROM (SELECT id, day FROM events WHERE day = 1) e JOIN keys ON id = k", "0:2..8 3:1..1"},
+      {"SELECT next FROM (SELECT id, id + 1 AS next FROM events WHERE day = 1) e JOIN keys ON id = k", "0:2..8 3:1..1"},
       {"SELECT id FROM events JOIN keys ON id = k JOIN days ON day = d", "0:2..8 3:1..1"},
       {"SELECT id FROM events JOIN pairs ON id = a AND n = b", "0:2..8 1:2..9"},
       // Together with a filter of the query.
@@ -1004,7 +1005,7 @@ void JoinsTellTheSourceTheirKeys() {
       {"SELECT id FROM events WHERE id NOT IN (SELECT k FROM keys)", ""},
       {"SELECT id, k FROM events FULL JOIN keys ON id = k", ""},
       {"SELECT id FROM (SELECT id, CAST(substr(name, 2) AS BIGINT) AS c FROM events) e JOIN keys ON id = k WHERE c >= 0", ""},
-      {"SELECT next FROM (SELECT id, id + 1 AS next FROM events WHERE day = 1) e JOIN keys ON id = k", "3:1..1"},
+      {"SELECT small FROM (SELECT id, CAST(id AS DECIMAL(3, 0)) AS small FROM events WHERE day = 1) e JOIN keys ON id = k", "3:1..1"},
       // Here the table is the side that is looked up. A null in it makes NOT IN give no row.
       {"SELECT k FROM keys WHERE k NOT IN (SELECT n FROM events)", ""},
       {"SELECT k FROM mixed WHERE k NOT IN (SELECT n FROM events WHERE n IS NOT NULL)", "1:not null"},

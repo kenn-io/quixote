@@ -26,6 +26,16 @@ struct ScanWork {
   std::size_t decode_bytes = decode_quantum_bytes;
   ProfileSlot* filter_profile = nullptr;
   ProfileSlot* scan_profile = nullptr;
+  // Long texts make fewer rows a batch. A batch has `room` bytes, of which each row takes `row_bytes` and its texts.
+  // The scan sets `text_bytes` to what the texts of a row took on average, or at most.
+  double room = std::numeric_limits<double>::infinity(), row_bytes = 0, text_bytes = 0;
+  // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
+  // rows before them took does not count.
+  double entry_room = std::numeric_limits<double>::infinity();
+  uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
+  bool cut = false;          // Whether there were more rows than fit.
+  // Whether so many rows fit, with more texts of `bytes` together.
+  bool Fits(uint64_t rows, double bytes) const { return (row_bytes + text_bytes) * static_cast<double>(rows) + bytes <= room; }
 };
 // What a scan knows of rows that it has skipped, for the summaries of its projection.
 struct ScanSummary {
@@ -46,11 +56,24 @@ struct ScanResult {
   // The first can also be set while a context waits: it reads for its next row group then,
   // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
+  // How many of `rows` the scan hides from the query, so that a profile can leave them out. Only
+  // counted if there is a profile.
+  uint64_t hidden = 0;
 };
 struct ScanOutput {
   std::span<const Column> columns;
   bool compacted;
 };
+// The stage that reads a scan.
+class ScanOwner {
+ public:
+  // Keeps the stage in place, and with it the scan, its plan and its filters.
+  virtual std::shared_ptr<const void> Keep() const = 0;
+
+ protected:
+  ~ScanOwner() = default;
+};
+
 // Private execution seam. Next runs on CPU; storage requests use StartIO.
 // Contexts have exclusive state. Ready batches are nonempty; ordinals are source
 // row offsets, so a batch advances source order by its unfiltered row count.
@@ -65,12 +88,24 @@ struct ScanOutput {
 class ScanState {
  public:
   virtual ~ScanState() = default;
+  // For a scan with ScanPlan::ReadsHostFiles(). Comes before the first Next.
+  virtual void SetOwner(const ScanOwner&) {}
+  // Nobody needs more rows. Interrupts reads of the application and does not wait for them. On any thread.
+  virtual void RequestCancel() noexcept {}
+  // Whether the application reads for this context now. The runtime does not wait for that, so the stage is called
+  // meanwhile, and has to leave the context alone.
+  virtual bool IsReading(std::size_t /*context*/) const { return false; }
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
   virtual bool EnableKeyOrderCheck(size_t /*column*/) { return false; }
   virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
                           ScanWork&) = 0;
+  // The first source row that Next would return on this context, which is not reading at the moment. For
+  // one between two ranges, that is the start of the next range that any context takes. no_more_rows if
+  // Next has nothing but Finished for this context, and nothing if the scan cannot say.
+  static constexpr uint64_t no_more_rows = UINT64_MAX;
+  virtual std::optional<uint64_t> NextOrdinal(std::size_t /*context*/) const { return {}; }
   // Consume all rows and borrow immutable source-positioned output, or miss
   // without advancing any payload. Call once after Ready, instead of Hydrate.
   virtual std::optional<std::span<const Column>> BorrowOutput(std::size_t context,
@@ -113,11 +148,26 @@ struct ScanFilterEstimate {
   std::vector<ScanColumnStats> columns;
 };
 
+// What it takes to read whole columns, estimated from metadata.
+struct ScanCosts {
+  struct Column {
+    double bytes = 0;  // To decompress and to decode: the size in the file, and that without compression.
+    double plain = 0;  // Without compression.
+    double pages = 1;  // The scan leaves out a page that has no row it needs.
+  };
+  double rows = 0, parts = 1;  // Statistics can exclude a part of the rows as a whole.
+  // Of these columns together, decoded. The two differ if the size of a text column is not known.
+  double row_bytes = 0, most_row_bytes = 0;
+  std::vector<Column> columns;
+};
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
   virtual const char* ProfileName() const { return "Scan"; }
+  // Whether the application reads any of the files. Then a stage tells its ScanState when to stop.
+  virtual bool ReadsHostFiles() const { return false; }
   // Two execution-local views may reuse pages when the first scan feeds the
   // build side of a join and the second scans the same open file afterwards.
   virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
@@ -154,6 +204,8 @@ class ScanPlan {
   virtual bool KeepsOrderWithin(uint64_t /*rows*/) const { return true; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
+  // Nothing if metadata does not tell.
+  virtual std::optional<ScanCosts> CostsOf(std::span<const size_t> /*columns*/) const { return {}; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.
   virtual bool CanUseCutoff(size_t /*column*/) const { return false; }
   // A scan that can supply lengths directly may replace exclusive uses of
@@ -163,6 +215,8 @@ class ScanPlan {
   virtual void ProjectCodedText(const BoundPlan&, ScanProjection&) const {}
   // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
   virtual bool IsPositionFetch() const { return false; }
+  // Whether Next leaves out rows of the source even if the query has no condition.
+  virtual bool HidesRows() const { return false; }
   // Total row count from metadata when known without reading data.
   virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
   // The most that one context holds of its input while it reads these columns,

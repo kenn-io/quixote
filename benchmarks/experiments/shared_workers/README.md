@@ -80,7 +80,6 @@ paths, following [the experiment guide](../../../docs/experiments.md):
 Do not recopy the original callback observer or progress source after applying
 io-dispatch.patch; that patch upgrades their private submission signatures.
 diagnose-writer.toml permits backend instrumentation and is diagnostic only.
-The development ledger links frozen failures and verified source/image evidence.
 
 Installed checks do not establish retained-memory or performance acceptance.
 Keep the normal/observer and original Acero/page controls, CPU and mixed tails.

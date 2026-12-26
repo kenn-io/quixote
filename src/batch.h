@@ -52,11 +52,33 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
                     uint64_t rows, std::span<const Column> columns);
 void RequireCanonicalBatch(const Batch&);
 std::span<const Column> Columns(const Batch& batch);
-void ExportBatch(const Batch& batch);
+// Whether a batch has memory that is not from this query, so that dropping it can call a release function of the
+// application.
+bool IsForeign(const Batch&, const QueryBudget&);
+// Whether the query that made the batch also made the storage of a column, and did not take it from a table.
+bool HasOwnStorage(const Batch& batch, size_t column);
+// Both return the bytes that the caller holds now and did not before (Buffer::Export).
+uint64_t ExportBatch(const Batch& batch);
+// The first `known` batches have this schema already, as those of another table with it do.
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
-                std::pmr::vector<Batch> batches);
+                std::pmr::vector<Batch> batches, std::size_t known = 0);
+// Whether rows of `from` can be rows of `to`: the names and types are the same, also inside structs. Which fields may
+// be null, metadata, and the name for the elements of a list say nothing about that.
+bool SameColumns(const Schema& to, const Schema& from);
+// The table's leading columns under `schema`, with its names, metadata and null rules. The types must be the same but
+// for these. A null where `schema` allows none throws. No column data is copied.
+Table WithSchema(const Table& table, const Schema& schema);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
-void ExportTableBuffers(const Table& table);
+// How many bytes of its rows a stored table can lose before a statement has to add up again whether they are worth the
+// storage that they keep (sql::ApplyChanges). If that is not known, minus the number of values that statements have
+// made anew since then without adding up. Set only on a table that no other thread has.
+int64_t SpareBytes(const Table&);
+void SetSpareBytes(Table&, int64_t);
+uint64_t ExportTableBuffers(const Table& table);
+// Takes a batch over into a query. Whatever made it has checked it, but host code that delivers batches can still
+// write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
+// that the query leaves out, and takes longer than many queries do. So the batches of a table, which stay as they
+// are, go without.
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input);
+                  const Batch& input, bool check = true);
 }  // namespace quixote::detail

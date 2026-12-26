@@ -125,8 +125,8 @@ void StringPool::Grow() {
 
 char* BuiltText::Allocate(size_t size) {
   if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < size) {
-    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
-    blocks_.emplace_back().reserve(std::max(doubled, size));
+    const auto next = NextRoom();
+    blocks_.emplace_back().reserve(std::max(next, size));
   }
   // The block has room, so growing it does not move it.
   auto& block = blocks_.back();
@@ -135,10 +135,11 @@ char* BuiltText::Allocate(size_t size) {
   return block.data() + at;
 }
 
-void BuiltText::Clear() {
+void BuiltText::Clear(size_t keep) {
   if (blocks_.empty()) return;
+  for (const auto& block : blocks_) forgotten_ += block.size();
   // The last block is the largest of the doubling ones. One made for a single long string is not kept.
-  if (blocks_.back().capacity() > kLastBlock) {
+  if (blocks_.back().capacity() > keep) {
     blocks_.clear();
     return;
   }
@@ -238,9 +239,9 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
       // An operator can discard an operand's failure, as CASE does for a branch
       // it does not take. The operand is the cause if the operator succeeds
       // with a constant in its place.
-      if (candidate->type.is_nested()) continue;
+      const bool nested = candidate->type.is_nested();  // Its constant can only be NULL.
       auto without = *failed;
-      *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, candidate->type, false});
+      *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{nested ? Op::TypedNull : Op::Literal, candidate->type, nested});
       if (!fails(without)) cause = candidate.get();
     }
     // Without a single cause, as when two operands that are both used fail, name the first.
@@ -534,9 +535,14 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return result;
   }
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
-      ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
+      ComparesNested(expr))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
-  const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+  if (Vector chosen; EvaluateArms(scratch, slot, expr, batch, begin, count, selection, narrow_decimals, chosen)) return chosen;
+  const bool connects = expr.op == Op::And || expr.op == Op::Or;
+  const bool reversed = connects && SecondGoesFirst(scratch, expr, begin, count, selection, narrow_decimals);
+  Vector left;
+  if (expr.op != Op::IfElse || !EvaluateCondition(scratch, *expr.left, batch, begin, count, selection, left))
+    left = Evaluate(scratch, reversed ? *expr.right : *expr.left, batch, begin, count, selection, narrow_decimals);
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
     if (expr.type.offset_width() == 8) return left;
     // A conditional can discard an oversized value. Carry the failure on its
@@ -578,9 +584,16 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     }
     return result;
   }
-  const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals) : Vector{};
+  // The first operand can decide which rows need the others.
+  const auto next = [&](const BoundExpr& operand, bool otherwise) {
+    const bool decides = connects || expr.op == Op::IfElse || expr.op == Op::Coalesce;
+    const auto rows = decides ? RowsThatNeed(scratch, expr.op, operand, otherwise, left, begin, count, selection, narrow_decimals) : selection;
+    const KeptResults::Some some(scratch, selection, rows);
+    return Evaluate(scratch, operand, batch, begin, count, rows, narrow_decimals);
+  };
+  const auto right = expr.right ? next(reversed ? *expr.left : *expr.right, false) : Vector{};
   if (expr.op >= Op::IfElse) {
-    const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
+    const auto other = expr.otherwise ? next(*expr.otherwise, true) : Vector{};
     // Substrings, trims and conditional arms can borrow a descendant's bytes.
     if (!expr.type.has_byte_offsets() || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
     return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot], scratch.query);

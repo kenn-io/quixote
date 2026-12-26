@@ -47,7 +47,7 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }
 }  // namespace
 
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<const void>* kept) {
   if (NeedsNormalize(schema)) {
     // Convert columns the engine stores in another layout; the caller keeps its
     // array if import fails.
@@ -56,7 +56,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     ArrowArray normalized{};
     NormalizeArray(schema, &normalized_schema.value, array, &normalized);
     try {
-      auto batch = ReadArray(&normalized_schema.value, &normalized);
+      auto batch = ReadArray(&normalized_schema.value, &normalized, kept);
       return batch;
     } catch (...) {
       RestoreNormalized(&normalized, array);
@@ -120,7 +120,8 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     column.offset_width = type.offset_width();
     const uint64_t end = column.offset + rows;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
-    column.validity = import(child->buffers[0], bitmap_bytes);
+    // Some producers (DuckDB) send a bitmap also without nulls. Every query would have to read it.
+    if (child->null_count != 0) column.validity = import(child->buffers[0], bitmap_bytes);
     // An empty byte array has no referenced bytes, even if its first offset
     // is nonzero. Export supplies a zero offset for this canonical empty view.
     if (!rows && type.has_byte_offsets()) return column;
@@ -163,6 +164,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   // All fallible validation/allocation precedes the ownership move.
   owner->array.value = *array;
   array->release = nullptr;
+  if (kept) *kept = std::move(owner);
   return batch;
 }
 

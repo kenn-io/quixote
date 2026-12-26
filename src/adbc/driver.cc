@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <unordered_map>
 
 #include "batch.h"
 #include "decimal.h"
@@ -870,16 +871,30 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
   return rows;
 }
 
-// Bytes referenced by an array's buffers, children and dictionary, computed with unaligned-safe reads.
-uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
-  auto add_capped = [](uint64_t a, uint64_t b) {
-    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max() : a + b;
-  };
-  uint64_t bytes = 0;
-  for (int i = 0; i < 2; ++i) {
-    if (view.buffer_views[i].size_bytes > 0)
-      bytes = add_capped(bytes, static_cast<uint64_t>(view.buffer_views[i].size_bytes));
+// The bytes that arrays reference in their buffers, children and dictionaries, computed with unaligned-safe reads. All
+// arrays must stay alive meanwhile. A buffer counts once, up to the furthest byte: the slices of a table share theirs,
+// and each gives the start of a buffer and its own end.
+class ReferencedBytes {
+ public:
+  uint64_t total() const noexcept { return total_; }
+  void Add(const ArrowArrayView& view, const ArrowArray& array);
+
+ private:
+  void Add(const void* buffer, int64_t size) {
+    if (!buffer || size <= 0) return;
+    auto& counted = counted_[buffer];
+    if (static_cast<uint64_t>(size) <= counted) return;
+    const auto more = static_cast<uint64_t>(size) - counted;
+    counted = static_cast<uint64_t>(size);
+    total_ = more > std::numeric_limits<uint64_t>::max() - total_ ? std::numeric_limits<uint64_t>::max() : total_ + more;
   }
+  std::unordered_map<const void*, uint64_t> counted_;
+  uint64_t total_ = 0;
+};
+
+void ReferencedBytes::Add(const ArrowArrayView& view, const ArrowArray& array) {
+  for (int i = 0; i < 2; ++i)
+    if (view.buffer_views[i].size_bytes > 0) Add(view.buffer_views[i].data.data, view.buffer_views[i].size_bytes);
   if (array.offset < 0 || array.length < 0 || array.length > INT64_MAX - array.offset)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid bound array range");
   if (array.length > 0 && array.buffers && array.n_buffers >= 2 && array.buffers[1]) {
@@ -887,11 +902,11 @@ uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
     if (view.storage_type == NANOARROW_TYPE_STRING || view.storage_type == NANOARROW_TYPE_BINARY) {
       const int64_t last = LoadUnaligned<int32_t>(array.buffers[1], end);
       if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+      if (array.n_buffers > 2) Add(array.buffers[2], last);
     } else if (view.storage_type == NANOARROW_TYPE_LARGE_STRING || view.storage_type == NANOARROW_TYPE_LARGE_BINARY) {
       const int64_t last = LoadUnaligned<int64_t>(array.buffers[1], end);
       if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+      if (array.n_buffers > 2) Add(array.buffers[2], last);
     }
   }
   if ((view.storage_type == NANOARROW_TYPE_STRING_VIEW || view.storage_type == NANOARROW_TYPE_BINARY_VIEW) &&
@@ -902,17 +917,15 @@ uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
     for (int32_t i = 0; i < view.n_variadic_buffers; ++i) {
       const int64_t sz = LoadUnaligned<int64_t>(sizes, i);
       if (sz < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative variadic buffer size in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(sz));
+      Add(array.buffers[NANOARROW_BINARY_VIEW_FIXED_BUFFERS + i], sz);
     }
   }
   for (int64_t i = 0; i < view.n_children; ++i) {
     if (!array.children || !array.children[i])
       Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing child in bound array");
-    bytes = add_capped(bytes, BufferBytes(*view.children[i], *array.children[i]));
+    Add(*view.children[i], *array.children[i]);
   }
-  if (view.dictionary && array.dictionary)
-    bytes = add_capped(bytes, BufferBytes(*view.dictionary, *array.dictionary));
-  return bytes;
+  if (view.dictionary && array.dictionary) Add(*view.dictionary, *array.dictionary);
 }
 
 bool ProducesRows(const sql::StatementAst& stmt) {
@@ -961,8 +974,16 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
                   : st.mode == IngestMode::CreateAppend ? Mode::CreateAppend : Mode::Create;
   Table data = ToTable(*st.bound);  // a copy: the binding stays usable if ingest fails
   const auto rows = static_cast<int64_t>(data.num_rows());
-  switch (catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
-                          [&] { return operation.Cancelled(); })) {
+  const auto status = [&] {
+    try {
+      return catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
+                             [&] { return operation.Cancelled(); });
+    } catch (const EngineError& e) {
+      if (e.code() != ErrorCode::Invalid) throw;
+      throw EngineError(e.code(), "ingest into " + *st.target_table + ": " + e.what());
+    }
+  }();
+  switch (status) {
     case detail::DatabaseCatalog::IngestStatus::Ok: break;
     case detail::DatabaseCatalog::IngestStatus::Cancelled:
       Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");
@@ -993,6 +1014,53 @@ const std::vector<sql::StatementAst>& Parsed(StatementState& st) {
     st.prepared = std::move(statements);
   }
   return *st.prepared;
+}
+
+// Whether a value depends on nothing but itself and the parameters. A subquery can read the table that the rows go to,
+// and a function can give something else each time.
+bool IsPlainValue(const sql::ExprAst& value) {
+  using enum sql::ExprKind;
+  switch (value.kind) {
+    case Number: case String: case Boolean: case Null: case Date: case Timestamp: case Decimal: case Param: return true;
+    case Unary: case Cast: return value.ast_depth < 8 && std::ranges::all_of(value.args, IsPlainValue);
+    default: return false;
+  }
+}
+
+// Whether a statement is INSERT ... VALUES with one row of plain values.
+bool InsertsPlainRow(const sql::StatementAst& stmt) {
+  const auto* insert = std::get_if<sql::InsertAst>(&stmt.body);
+  if (!insert || !insert->query) return false;
+  const auto& query = *insert->query;
+  const auto* values = std::get_if<sql::ValuesAst>(&query.body);
+  return values && values->rows.size() == 1 && query.ctes.empty() && query.order_by.empty() && !query.limit && !query.offset &&
+         std::ranges::all_of(values->rows[0], IsPlainValue);
+}
+
+// The bytes of the constants in a plain value.
+size_t ConstantBytes(const sql::ExprAst& value) {
+  auto bytes = value.text.size();
+  for (const auto& part : value.args) bytes += ConstantBytes(part);
+  return bytes;
+}
+
+void ShiftParameters(sql::ExprAst& value, int64_t by) {
+  if (value.kind == sql::ExprKind::Param) value.param_index += by;
+  for (auto& part : value.args) ShiftParameters(part, by);
+}
+
+// An INSERT of one row as one of `rows` rows, each with its own parameters.
+sql::StatementAst RepeatRow(const sql::StatementAst& stmt, size_t rows) {
+  auto repeated = stmt;
+  auto& insert = std::get<sql::InsertAst>(repeated.body);
+  insert.query = std::make_shared<sql::QueryAst>(*insert.query);
+  auto& values = std::get<sql::ValuesAst>(insert.query->body).rows;
+  for (size_t r = 1; r < rows; ++r) {
+    values.push_back(values.front());
+    for (auto& value : values.back()) ShiftParameters(value, static_cast<int64_t>(r * stmt.param_count));
+  }
+  repeated.param_count = rows * stmt.param_count;
+  return repeated;
 }
 
 // Parameter rows for one execution: exactly one positional value per placeholder.
@@ -1104,7 +1172,59 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         batch_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
       }
-      for (const auto& params : param_rows) {
+      const auto execute = [&](const sql::StatementAst& stmt, const std::vector<sql::BoundParam>& params) {
+        SqlExecutionResult result;
+        {
+          // DDL collects inside the SQL layer; StatementCancel reaches it via both the
+          // session and the operation cancellation token checked during planning,
+          // collection startup, and publication.
+          ScopedFlag ddl(st.ddl_running);
+          result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
+        }
+        if (result.rows_affected >= 0) {
+          affected += result.rows_affected;
+          any_count = true;
+        }
+        return result;
+      };
+      // Many rows for one INSERT go in together, some at a time, because most of what an INSERT costs does not depend on
+      // its rows. If one of them fails, none of these is in the table yet. Then they go in one by one, so that the rows
+      // before it are there, and the error is its own. Long texts, which would be copied, go in with few rows or alone.
+      constexpr size_t kMostRows = 128, kMostText = 64 << 10;
+      bool together = statements.size() == 1 && param_rows.size() > 1 && InsertsPlainRow(statements.front());
+      size_t constant_text = 0;
+      if (together)
+        for (const auto& value : std::get<sql::ValuesAst>(std::get<sql::InsertAst>(statements.front().body).query->body).rows[0])
+          constant_text += ConstantBytes(value);
+      std::optional<sql::StatementAst> repeated;
+      size_t repeated_rows = 0;
+      for (size_t next = 0; next < param_rows.size(); ++next) {
+        if (together) {
+          std::vector<sql::BoundParam> all;
+          size_t rows = 0, text = 0;
+          for (; rows < kMostRows && next + rows < param_rows.size(); ++rows) {
+            const auto& row = param_rows[next + rows];
+            text += constant_text;
+            for (const auto& value : row) text += value.text_val.size();
+            if (text > kMostText) break;
+            all.insert(all.end(), row.begin(), row.end());
+          }
+          if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+          if (rows > 1) {
+            if (repeated_rows != rows) repeated = RepeatRow(statements.front(), rows);
+            repeated_rows = rows;
+            try {
+              const auto result = execute(*repeated, all);
+              if (out) count = result.rows_affected;
+              next += rows - 1;
+              continue;
+            } catch (const EngineError& error) {
+              if (error.code() == ErrorCode::Cancelled) throw;
+              together = false;
+            }
+          }
+        }
+        const auto& params = param_rows[next];
         for (size_t i = 0; i < statements.size(); ++i) {
           if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
           const auto& stmt = statements[i];
@@ -1140,18 +1260,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
             if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
             continue;
           }
-          SqlExecutionResult result;
-          {
-            // DDL collects inside the SQL layer; StatementCancel reaches it via both the
-            // session and the operation cancellation token checked during planning,
-            // collection startup, and publication.
-            ScopedFlag ddl(st.ddl_running);
-            result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
-          }
-          if (result.rows_affected >= 0) {
-            affected += result.rows_affected;
-            any_count = true;
-          }
+          const auto result = execute(stmt, params);
           // As DuckDB does, a statement without result rows returns a Count column: one
           // row with the affected row count when known (CREATE TABLE AS), else none.
           if (last && out) count = result.rows_affected >= 0 ? std::optional<int64_t>(result.rows_affected) : std::nullopt;
@@ -1644,7 +1753,7 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
     auto data = std::make_unique<BoundData>();
     ArrowError view_error;
     ArrayViewOwner view;
-    uint64_t bytes = 0;
+    ReferencedBytes referenced;
     auto check = [&](int code) {
       if (code == 0) return;
       const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
@@ -1672,13 +1781,12 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
       // Buffered input counts against the query memory limit, as a query's would.
       if (ArrowArrayViewSetArrayMinimal(&view.value, &data->batches.back(), &view_error) != NANOARROW_OK)
         Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound array: ") + view_error.message);
-      const uint64_t batch_bytes = BufferBytes(view.value, data->batches.back());
-      if (batch_bytes > st->connection->query_memory_limit ||
-          bytes > st->connection->query_memory_limit - batch_bytes)
+      referenced.Add(view.value, data->batches.back());
+      if (referenced.total() > st->connection->query_memory_limit)
         Fail(ADBC_STATUS_INTERNAL, "bound stream exceeds the query memory limit of " +
                                        std::to_string(st->connection->query_memory_limit) + " bytes");
-      bytes += batch_bytes;
     }
+    uint64_t bytes = referenced.total();
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
     if (detail::interop::NeedsNormalize(&data->schema)) {
       // Converted storage counts against the same limit as the buffered input it expands.

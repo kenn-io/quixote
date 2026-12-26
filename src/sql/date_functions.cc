@@ -21,10 +21,7 @@ class DateFunctionBinder {
     }
     if (fn_ == "last_day") {
       Arguments(1, "a date");
-      // Through the first days of the next month, because the first of this one can be out of range.
-      const auto date = AsDate(Temporal(0, Type::Date32));
-      const auto next = date.DateAddDays(Lit(int64_t{32}).Subtract(date.Day().Cast(Type::Int64)));
-      return Value(next.DateAddDays(next.Day().Cast(Type::Int64).Negate()), Type::Date32);
+      return Value(detail::ExprAccess::LastDay(AsDate(Temporal(0, Type::Date32))), Type::Date32);
     }
     if (fn_ == "strftime") return Strftime();
     if (fn_ == "strptime" || fn_ == "try_strptime") return Strptime();
@@ -43,6 +40,7 @@ class DateFunctionBinder {
     }
     if (fn_ == "to_timestamp") return ToTimestamp();
     if (fn_ == "epoch_ms") return EpochMs();
+    if (fn_ == "millisecond" || fn_ == "microsecond") return PartsOfMinute(fn_ == "millisecond" ? 1000 : 1'000'000);
     if (fn_ == "time_bucket") return TimeBucket();
     if (fn_ == "datepart") {
       auto call = ast_;
@@ -184,6 +182,15 @@ class DateFunctionBinder {
     if (!v.type.is_time()) v = Temporal(0, Type::TimestampUs());
     auto epoch = v.type.is_date() ? Lit(std::chrono::sys_days{}) : LitTicks(0, v.type);
     return Value(v.expr.DateDiff("millisecond", std::move(epoch)), Type::Int64);
+  }
+
+  // Like second(), but in milliseconds or microseconds, so they count the seconds too, as in DuckDB.
+  BoundVal PartsOfMinute(int64_t parts) {
+    Arguments(1, "a timestamp or time");
+    auto v = Argument(0, Type::TimestampUs());
+    if (!v.type.is_time()) v = Temporal(0, std::move(v));
+    if (v.type.is_date()) Fail(ast_.args[0].pos, fn_ + " requires a TIMESTAMP or TIME", ErrorCode::Type);
+    return Value(detail::ExprAccess::PartsOfMinute(std::move(v.expr), parts), Type::Int64);
   }
 
   // The last multiple of `width` up to `value`. The width is at most a third of the largest number.

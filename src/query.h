@@ -19,6 +19,8 @@ class Collection {
   Collection& operator=(Collection&&) noexcept;
   bool WaitFor(std::chrono::milliseconds duration);
   Table Finish();
+  // How many bytes the table from Finish() takes, without storage that it shares with others.
+  uint64_t HandedOver() const;
   void Cancel();
   // Cancels it from any thread, also while another one is in Finish().
   std::function<void()> Canceller() const;

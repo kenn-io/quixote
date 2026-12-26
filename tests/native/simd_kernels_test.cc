@@ -4,6 +4,7 @@
 #include "range_selection.h"
 #include "check.h"
 #include "kernels_ext.h"
+#include "date_lanes.h"
 #include "decimal_lanes.h"
 #include "string_ops.h"
 #include "group_hash.h"
@@ -194,6 +195,42 @@ void CheckCompoundMask() {
   CHECK(predicate.Mask(64, 5) == 0b11010);
 }
 
+// Asking for some of the rows gives the same answer for them, and none for the others.
+void CheckMaskOfOpenRows() {
+  using namespace quixote;
+  const std::array<std::string, 6> texts{"", "a", "ab", "abcd", "a text with this end", "a text with that end"};
+  std::vector<Cell> x;
+  auto bytes = std::make_shared<std::vector<std::byte>>();
+  auto offsets = std::make_shared<std::vector<int32_t>>(1);
+  for (int64_t i = 0; i < 70; ++i) {
+    x.push_back(i % 7 ? Cell{i % 5} : Cell{});
+    const auto text = std::as_bytes(std::span(texts[i % 6]));
+    bytes->insert(bytes->end(), text.begin(), text.end());
+    offsets->push_back(static_cast<int32_t>(bytes->size()));
+  }
+  auto valid = std::make_shared<std::array<std::byte, 9>>();
+  valid->fill(std::byte{0b10111011});
+  const auto ledger = std::make_shared<MemoryLedger>();
+  auto columns = std::vector<Column>(1, Columns(FixtureBatch({{{"x", Type::Int64}}}, {x}, 5, true))[0]);
+  columns.emplace_back(Buffer::Import(ledger, bytes, *bytes), Buffer::Import(ledger, valid, *valid), 0, 0,
+                       Buffer::Import(ledger, offsets, std::as_bytes(std::span(*offsets))));
+  const Schema schema{{{"x", Type::Int64}, {"s", Type::Utf8}}};
+  const auto x_ = Col("x"), s_ = Col("s");
+  const auto is = [&](size_t i) { return s_.Equal(LitUtf8(texts[i])); };
+  for (const auto& expr : {is(0).Or(is(1)), is(4).Or(is(3)), is(5).Or(is(2)).Not(), x_.Less(Lit(int64_t{3})).And(is(4).Not()).Or(s_.IsNull().And(x_.Equal(Lit(int64_t{4})))),
+                           x_.IsNull().Or(is(1)).Not(), s_.IsIn({texts[0], texts[2], texts[5]}).Or(x_.IsIn({int64_t{1}, int64_t{2}}))}) {
+    const auto plan = BindFilter(BindInput(schema), expr);
+    PredicateMask predicate;
+    CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, 1));
+    for (const unsigned count : {1u, 17u, 63u, 64u}) {
+      const auto all = predicate.Mask(3, count);
+      CHECK(all <= UINT64_MAX >> (64 - count));
+      for (const uint64_t open : {UINT64_C(0), UINT64_C(1), UINT64_C(0x8000000000000000), UINT64_C(0x0101010101010101), UINT64_C(0xfffffffffffffffe), UINT64_C(0x5a5a5a5a5a5a5a5a)})
+        CHECK(predicate.Mask(3, count, open) == (all & open));
+    }
+  }
+}
+
 void CheckCompaction() {
   GuardPage page;
   for (unsigned n = 0; n <= 129; ++n) {
@@ -289,6 +326,53 @@ void CheckProducts() {
         std::memcpy(lhs, &wide, 8);
         CHECK(!NarrowProducts(lhs,aw,rhs,bw,false,0,products));
       }
+    }
+  }
+}
+
+// Every day of the range, with the vectors of this processor and with single numbers.
+void CheckDateParts() {
+  struct Single { using U = uint32_t; };
+  const auto compare = [](DatePart part, const Days& days, uint64_t count, const auto& expected) {
+    Days chosen, single;
+    DateParts(part, days, count, chosen);
+    DateSteps<Single>::Parts(part, days, count, single);
+    for (uint64_t i = 0; i < count; ++i) CHECK(chosen[i] == expected(days[i]) && single[i] == chosen[i]);
+  };
+  const auto date = [](uint32_t day) { return GregorianDate(day + kLaneDay); };
+  const auto number = [](int64_t year, int64_t month) { return static_cast<uint32_t>(DaysFromCivil(year, static_cast<int>(month), 1) - kLaneDay); };
+  const auto day_of_year = [&](uint32_t day) { return day - number(date(day).year, 1) + 1; };
+  for (uint32_t first = 0; first < kLaneDays; first += kLaneBlock) {
+    Days days;
+    const auto count = std::min<uint64_t>(kLaneBlock, kLaneDays - first);
+    for (uint32_t i = 0; i < count; ++i) days[i] = first + i;
+    compare(DatePart::Year, days, count, [&](uint32_t day) { return date(day).year; });
+    compare(DatePart::Quarter, days, count, [&](uint32_t day) { return (date(day).month + 2) / 3; });
+    compare(DatePart::Month, days, count, [&](uint32_t day) { return date(day).month; });
+    // The first day was a Monday.
+    compare(DatePart::Week, days, count, [&](uint32_t day) { return (day_of_year(day - day % 7 + 3) + 6) / 7; });
+    compare(DatePart::Day, days, count, [&](uint32_t day) { return date(day).day; });
+    compare(DatePart::DayOfYear, days, count, day_of_year);
+    compare(DatePart::DayOfWeek, days, count, [&](uint32_t day) { return (day + 1) % 7; });
+    compare(DatePart::IsoDayOfWeek, days, count, [&](uint32_t day) { return day % 7 + 1; });
+    compare(DatePart::MonthNumber, days, count, [&](uint32_t day) { return (date(day).year - kLaneYear) * 12 + date(day).month - 1; });
+    compare(DatePart::YearStart, days, count, [&](uint32_t day) { return number(date(day).year, 1); });
+    compare(DatePart::QuarterStart, days, count, [&](uint32_t day) { return number(date(day).year, (date(day).month - 1) / 3 * 3 + 1); });
+    compare(DatePart::MonthStart, days, count, [&](uint32_t day) { return number(date(day).year, date(day).month); });
+    compare(DatePart::MonthEnd, days, count, [&](uint32_t day) {
+      return number(date(day).year, date(day).month) + static_cast<uint32_t>(DaysInMonth(date(day).year, static_cast<int>(date(day).month))) - 1;
+    });
+  }
+  for (uint32_t month = 0; month < kLaneMonths; ++month) {
+    Days months, numbers, chosen, single;
+    months.fill(month);
+    for (uint32_t i = 0; i < 31; ++i) numbers[i] = i + 1;
+    DaysInMonths(months, numbers, 31, chosen);
+    DateSteps<Single>::InMonths(months, numbers, 31, single);
+    const auto year = kLaneYear + month / 12, of_year = month % 12 + 1;
+    for (uint32_t i = 0; i < 31; ++i) {
+      const auto day = std::min<uint32_t>(i + 1, static_cast<uint32_t>(DaysInMonth(int64_t{year}, static_cast<int>(of_year))));
+      CHECK(chosen[i] == number(year, of_year) + day - 1 && single[i] == chosen[i]);
     }
   }
 }
@@ -467,10 +551,12 @@ int main() {
 #if defined(QUIXOTE_TEST_DICTIONARY_AVX2)
   CheckDictionaryGathers();
 #endif
+  CheckDateParts();
   CheckGroupHashes();
   CheckFilters<int32_t>();
   CheckFilters<int64_t>();
   CheckCompoundMask();
+  CheckMaskOfOpenRows();
   CheckCompaction();
   CheckPairMasks<int32_t>();
   CheckPairMasks<int64_t>();

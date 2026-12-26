@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include "../batch.h"
+#include "../raw_array.h"
 #include "../swiss_table.h"
 
 namespace quixote::detail {
@@ -65,8 +66,13 @@ class SeriesIndex {
   bool distributed() const { return !rows_.empty(); }
 
   size_t series() const { return ranges_.size(); }
+  // The rows in source order, and the number of rows before each batch.
+  std::span<const Batch> batches() const { return batches_; }
+  std::span<const uint32_t> starts() const { return starts_; }
+  // The number of positions.
+  uint32_t size() const { return distributed() ? static_cast<uint32_t>(rows_.size()) : size_; }
   Range range(uint32_t series) const { return ranges_[series]; }
-  std::span<const int64_t> times() const { return times_; }
+  std::span<const int64_t> times() const { return {times_.data(), times_.size()}; }
   // The series with the keys of some rows of another table, or `none`. `keys` are its key columns.
   void Find(std::span<const size_t> keys, std::span<const Column> columns, std::span<const uint64_t> rows,
             std::span<uint32_t> series, Lookup& lookup) const;
@@ -147,11 +153,12 @@ class SeriesIndex {
   std::pmr::vector<View> views_;       // Each column of each batch.
   uint32_t size_ = 0;
   std::pmr::vector<Chunk> chunks_;
+  std::pmr::vector<uint32_t> tasks_;  // The first series of each task that orders some.
   std::atomic<bool> in_order_{true};
-  std::pmr::vector<uint32_t> groups_;  // For each source row, the number of its key in its chunk.
-  std::pmr::vector<uint32_t> tasks_;   // The first series of each task that orders some.
-  std::pmr::vector<int64_t> times_;
-  std::pmr::vector<Row> rows_;  // By position, if that is not the source order.
+  // All tasks together fill these three before anybody reads them. One thread would need longer to clear them.
+  RawArray<uint32_t> groups_;  // For each source row, the number of its key in its chunk.
+  RawArray<int64_t> times_;
+  RawArray<Row> rows_;  // By position, if that is not the source order.
   std::pmr::vector<Range> ranges_;
   std::optional<Dictionary> dictionary_;
 };

@@ -3,12 +3,15 @@
 #include "dremel.h"
 #include "write_metadata.h"
 #include "arrow_schema.h"
+#include "decimal.h"
+#include "stack_guard.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TVirtualTransport.h"
 #include <limits>
 #include <bit>
+#include <unordered_set>
 
 namespace quixote::detail::parquet_write {
 namespace {
@@ -63,9 +66,19 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
       return format::Encoding::BYTE_STREAM_SPLIT;
     case DeltaBytes:
       return format::Encoding::DELTA_BYTE_ARRAY;
+    case RunLength:
+      return format::Encoding::RLE;
     default:
       return format::Encoding::PLAIN;
   }
+}
+// Parquet has no unit for seconds, so they are written as milliseconds.
+format::TimeUnit WireUnit(TimeUnit unit) {
+  format::TimeUnit out;
+  if (unit == TimeUnit::Micro) out.__set_MICROS(format::MicroSeconds{});
+  else if (unit == TimeUnit::Nano) out.__set_NANOS(format::NanoSeconds{});
+  else out.__set_MILLIS(format::MilliSeconds{});
+  return out;
 }
 format::Type::type PhysicalType(Type type) {
   if (type == Type::Boolean) return format::Type::BOOLEAN;
@@ -237,11 +250,126 @@ void AppendIndexes(ByteBuffer& bytes, Type type, std::span<const PageSummary> pa
   }
 }
 
+namespace {
+// Hands out the IDs of the options in the order of the nodes. The repeated groups inside a list or a map are only
+// there in the file and have none.
+class FieldIds {
+ public:
+  explicit FieldIds(std::span<const std::vector<int32_t>> ids) : ids_(ids) {}
+  std::optional<int32_t> Next(const ParquetNode& node) {
+    if (node.repeated || column_ == ids_.size()) return {};
+    const auto id = ids_[column_][next_++];
+    if (next_ == ids_[column_].size()) { ++column_; next_ = 0; }
+    return id;
+  }
+ private:
+  std::span<const std::vector<int32_t>> ids_;
+  size_t column_ = 0, next_ = 0;
+};
+
+// Adds how many IDs a field has with those inside it. Types share their parts, so a short one can describe more fields
+// than anybody can count. No file has as many as this allows.
+void CountIds(const Field& field, size_t& count) {
+  CheckStack();
+  if (++count > ParquetSchemaLimits{}.nodes) throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
+  const auto& type = field.type;
+  const auto parts = type.id() == TypeId::kMap ? type.fields().front().type.fields() : type.fields();
+  for (const auto& part : parts) CountIds(part, count);
+}
+
+// A bound as the file stores it, in the type of the column.
+Value BoundValue(const Type& type, std::string_view bytes) {
+  if (type == Type::Utf8) return Value::Utf8(bytes);
+  if (type == Type::LargeUtf8()) return Value::LargeUtf8(bytes);
+  if (type == Type::Binary()) return Value::Binary(bytes);
+  if (type == Type::LargeBinary()) return Value::LargeBinary(bytes);
+  const bool big = type.id() == TypeId::Decimal128 && type.precision() > 18;
+  UInt128 word = 0;
+  for (size_t i = 0; i < bytes.size(); ++i) word = word << 8 | uint8_t(bytes[big ? i : bytes.size() - 1 - i]);
+  if (type == Type::Boolean) return Value::Boolean(word != 0);
+  if (type == Type::Float32) return Value::Float32(std::bit_cast<float>(static_cast<uint32_t>(word)));
+  if (type == Type::Float64) return Value::Float64(std::bit_cast<double>(static_cast<uint64_t>(word)));
+  if (type.is_unsigned_integer()) return Value::Integer(type, static_cast<uint64_t>(word));
+  const auto shift = 128 - 8 * bytes.size();
+  const auto number = static_cast<Int128>(word << shift) >> shift;
+  if (type.id() == TypeId::Decimal128)
+    return Value::Decimal(type, static_cast<int64_t>(number >> 64), static_cast<uint64_t>(number));
+  if (type.integer_bits()) return Value::Integer(type, static_cast<int64_t>(number));
+  // The file has days for both types of dates, and milliseconds in place of seconds.
+  if (type == Type::Date64()) return Value::Temporal(type, static_cast<int64_t>(number) * 86'400'000);
+  const bool seconds = !type.is_date() && type.unit() == TimeUnit::Second;
+  return Value::Temporal(type, static_cast<int64_t>(number) / (seconds ? 1000 : 1));
+}
+}
+
+void CheckFieldIds(const Schema& schema, std::span<const std::vector<int32_t>> field_ids) {
+  if (field_ids.empty()) return;
+  if (field_ids.size() != schema.fields.size())
+    throw EngineError(ErrorCode::Invalid, "field_ids has " + std::to_string(field_ids.size()) + " lists for " +
+                                              std::to_string(schema.fields.size()) + " columns");
+  std::unordered_set<int32_t> seen;
+  for (size_t c = 0; c < field_ids.size(); ++c) {
+    const auto& field = schema.fields[c];
+    size_t count = 0;
+    CountIds(field, count);
+    if (field_ids[c].size() != count)
+      throw EngineError(ErrorCode::Invalid, "field_ids of column " + field.name + " needs " + std::to_string(count) +
+                                                " IDs and has " + std::to_string(field_ids[c].size()));
+    for (const auto id : field_ids[c]) {
+      if (id < 0) throw EngineError(ErrorCode::Invalid, "field_ids of column " + field.name + " has a negative ID");
+      if (!seen.insert(id).second)
+        throw EngineError(ErrorCode::Invalid, "field ID " + std::to_string(id) + " occurs twice");
+    }
+  }
+}
+
+std::vector<ParquetColumnInfo> DescribeColumns(const Schema& schema, std::span<const int64_t> rows,
+    std::span<const ColumnSummary> columns, std::string_view bounds, std::span<const std::vector<int32_t>> field_ids) {
+  ParquetSchema layout(schema);
+  std::vector<ParquetColumnInfo> result(layout.leaves.size());
+  FieldIds ids(field_ids);
+  size_t leaf = 0;
+  for (const auto& node : layout.nodes) {
+    const auto id = ids.Next(node);
+    if (!node.repeated && !node.field.type.is_nested()) result[leaf++].field_id = id;
+  }
+  for (size_t c = 0; c < result.size(); ++c) {
+    auto& info = result[c];
+    info.path = std::move(layout.leaves[c].path);
+    info.type = layout.leaves[c].type;
+    if (info.type.is_floating()) info.nans = 0;
+    // The bounds of the whole file follow from those of the row groups. If one of these has values but no bound, there
+    // is none for the file.
+    struct Side { std::optional<std::string_view> bytes; bool known = true, exact = false; } low, high;
+    const auto widen = [&](Side& side, bool has, std::string_view bytes, bool exact, int sign) {
+      side.known &= has;
+      if (!has) return;
+      const int order = side.bytes ? sign * CompareBounds(info.type, bytes, *side.bytes) : 1;
+      if (order > 0) side.bytes = bytes, side.exact = exact;
+      else if (!order) side.exact |= exact;
+    };
+    for (size_t r = 0; r < rows.size(); ++r) {
+      const auto& chunk = columns[r * result.size() + c];
+      const auto values = chunk.level_count ? chunk.level_count : rows[r];
+      info.values += values;
+      info.nulls += chunk.null_count;
+      info.bytes += chunk.compressed;
+      if (info.nans) *info.nans += chunk.nan_count;
+      if (chunk.null_count + chunk.nan_count == values) continue;
+      widen(low, chunk.bounds.has_lower, chunk.bounds.Lower(bounds), chunk.bounds.lower_exact, -1);
+      widen(high, chunk.bounds.has_upper, chunk.bounds.Upper(bounds), chunk.bounds.upper_exact, 1);
+    }
+    if (low.known && low.bytes) info.min = BoundValue(info.type, *low.bytes), info.min_exact = low.exact && !info.nans;
+    if (high.known && high.bytes) info.max = BoundValue(info.type, *high.bytes), info.max_exact = high.exact && !info.nans;
+  }
+  return result;
+}
+
 // Stream the supported footer fields through the vendored protocol. The field
 // layout follows the pinned generated types; summaries and bytes are PMR-owned.
 void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression codec,
                   std::span<const int64_t> rows, std::span<const ColumnSummary> columns, std::string_view bounds,
-                  int64_t index_offset) {
+                  int64_t index_offset, std::span<const std::vector<int32_t>> field_ids) {
   if (rows.size() > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many Parquet row groups");
   const ParquetSchema layout(schema);
   const auto begin = bytes.size(), fields = layout.leaves.size();
@@ -249,9 +377,14 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
   p.writeStructBegin("FileMetaData"); I32(p, 1, 2);
   p.writeFieldBegin("schema", T_LIST, 2); p.writeListBegin(T_STRUCT, layout.nodes.size() + 1);
   p.writeStructBegin("SchemaElement"); String(p, 4, "schema"); I32(p, 5, schema.fields.size()); End(p);
+  FieldIds ids(field_ids);
   for (const auto& node : layout.nodes) {
     const auto& field = node.field;
     p.writeStructBegin("SchemaElement");
+    auto id = ids.Next(node);
+    // Behind the fields with smaller numbers, as other writers have it.
+    const auto write_id = [&] { if (id) I32(p, 9, *std::exchange(id, std::nullopt)); };
+    const auto begin_logical_type = [&] { write_id(); p.writeFieldBegin("logicalType", T_STRUCT, 10); };
     if (node.children) {
       I32(p, 3, node.repeated ? format::FieldRepetitionType::REPEATED :
                 field.nullable ? format::FieldRepetitionType::OPTIONAL : format::FieldRepetitionType::REQUIRED);
@@ -263,9 +396,10 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
         format::LogicalType logical;
         if (map) logical.__set_MAP(format::MapType{});
         else logical.__set_LIST(format::ListType{});
-        p.writeFieldBegin("logicalType", T_STRUCT, 10);
+        begin_logical_type();
         logical.write(&p);
       }
+      write_id();
       End(p);
       continue;
     }
@@ -281,34 +415,34 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       integer.__set_isSigned(!field.type.is_unsigned_integer());
       format::LogicalType logical;
       logical.__set_INTEGER(integer);
-      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      begin_logical_type();
       logical.write(&p);
     }
     if (field.type.is_text()) {
       I32(p, 6, format::ConvertedType::UTF8);
-      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      begin_logical_type();
       format::LogicalType logical;
       logical.__set_STRING(format::StringType{});
       logical.write(&p);
     }
     if (field.type.id() == TypeId::Timestamp) {
-      const bool utc = field.type == Type::TimestampUtc();
-      if (utc) I32(p, 6, format::ConvertedType::TIMESTAMP_MICROS);
-      format::TimeUnit unit;
-      unit.__set_MICROS(format::MicroSeconds{});
+      const auto unit = WireUnit(field.type.unit());
+      // The old annotation has no nanoseconds. The format demands it without UTC too, although old readers take it for UTC.
+      if (!unit.__isset.NANOS)
+        I32(p, 6, unit.__isset.MILLIS ? format::ConvertedType::TIMESTAMP_MILLIS : format::ConvertedType::TIMESTAMP_MICROS);
       format::TimestampType stamp;
-      stamp.__set_isAdjustedToUTC(utc);
+      stamp.__set_isAdjustedToUTC(!field.type.timezone().empty());
       stamp.__set_unit(unit);
       format::LogicalType logical;
       logical.__set_TIMESTAMP(stamp);
-      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      begin_logical_type();
       logical.write(&p);
     }
     if (field.type.is_date() || field.type.id() == TypeId::Decimal128) {
       const bool decimal = field.type.id() == TypeId::Decimal128;
       I32(p, 6, decimal ? format::ConvertedType::DECIMAL : format::ConvertedType::DATE);
       if (decimal) { I32(p, 7, field.type.scale()); I32(p, 8, field.type.precision()); }
-      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      begin_logical_type();
       format::LogicalType logical;
       if (decimal) {
         format::DecimalType value;
@@ -317,6 +451,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       } else logical.__set_DATE(format::DateType{});
       logical.write(&p);
     }
+    write_id();
     End(p);
   }
   p.writeListEnd();

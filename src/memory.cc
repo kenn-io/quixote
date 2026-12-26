@@ -7,17 +7,25 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <span>
+#include <string_view>
 #include <utility>
 #if defined(__linux__) && defined(__x86_64__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #ifndef _WIN32
 #include <pthread.h>
 #endif
 
+#include "large_pages.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
+constinit LargePageAccount large_page_account;
+
 namespace {
 
 #ifndef _WIN32
@@ -269,14 +277,21 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     }
     claiming.fetch_sub(1, std::memory_order_seq_cst);
   }
-  if (!claimed) {
+  for (bool last = optional; !claimed; last = true) {
     // Grant changes hold the same mutex, so the public limit can be told
     // apart from an underestimated prepared bound.
-    std::lock_guard lock(ledger->mutex);
-    Exact exact(*this);
+    std::unique_lock lock(ledger->mutex);
+    std::optional<Exact> exact(std::in_place, *this);
     const auto free = remaining.load(std::memory_order_acquire);
     if (bytes > free) {
       if (optional) return std::nullopt;
+      if (!last) {
+        exact.reset();
+        lock.unlock();
+        std::lock_guard spare_lock(spare_mutex_);
+        for (const auto& spare : spare_) spare.give_back(spare.owner);
+        continue;
+      }
       if (bytes - free > limit - reservation)
         throw EngineError(ErrorCode::ResourceLimit,
                           "query working memory limit exceeded (limit=" + std::to_string(limit) +
@@ -284,6 +299,7 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
       throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
     }
     remaining.fetch_sub(bytes, std::memory_order_acq_rel);
+    claimed = true;
   }
   uint64_t working;
   try {
@@ -302,6 +318,15 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
   }
   usage = used.fetch_add(bytes, std::memory_order_relaxed) + bytes;
   return working;
+}
+
+void BudgetState::AddSpare(void* owner, void (*give_back)(void* owner) noexcept) {
+  std::lock_guard lock(spare_mutex_);
+  spare_.push_back({owner, give_back});
+}
+void BudgetState::RemoveSpare(void* owner) noexcept {
+  std::lock_guard lock(spare_mutex_);
+  std::erase_if(spare_, [&](const Spare& spare) { return spare.owner == owner; });
 }
 
 std::optional<uint64_t> BudgetState::Reserve(uint64_t bytes, bool optional) {
@@ -389,18 +414,69 @@ std::size_t CheckedSize(std::size_t count, std::size_t width) {
 }
 
 namespace {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+// Empty if the file cannot be read, as in some containers.
+std::string_view ReadSystemFile(const char* name, std::span<char> text) noexcept {
+  const int file = ::open(name, O_RDONLY | O_CLOEXEC);
+  if (file < 0) return {};
+  const auto size = ::read(file, text.data(), text.size());
+  ::close(file);
+  return {text.data(), static_cast<std::size_t>(std::max<ssize_t>(size, 0))};
+}
+
+// The bytes in free blocks of at least 2 MiB. Nothing if the system does not say.
+std::optional<uint64_t> FreeLargeBlocks() noexcept {
+  char text[16 << 10];
+  const auto buddyinfo = ReadSystemFile("/proc/buddyinfo", text);
+  // Threads of other nodes may touch the memory too. This node then keeps more than its share free.
+  unsigned cpu = 0, node = 0;
+  (void)::syscall(SYS_getcpu, &cpu, &node, nullptr);
+  return FreeInLargeBlocks(buddyinfo, node);
+}
+
+uintptr_t NextLargePage(const void* data) noexcept {
+  return (reinterpret_cast<uintptr_t>(data) + kLargePage - 1) & ~(kLargePage - 1);
+}
+
+bool SystemGivesLargePagesOnRequest() noexcept {
+  static const bool on_request = [] {
+    char text[64];
+    const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
+    return enabled.empty() || LargePagesOnRequest(enabled);
+  }();
+  return on_request;
+}
+#endif
+
 // Large working arrays can fault once per 2 MiB instead of once per 4 KiB.
 // Leave smaller allocations alone. Rounding both ends inward excludes at
-// most two pages and keeps the hint inside the charged capacity.
+// most two pages and keeps the hint inside the charged capacity. If there are too few
+// free blocks of 2 MiB, only the first part of the array gets the hint. If the system does
+// not say how many there are, all of it does.
 void PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t bytes) noexcept {
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
-  constexpr uintptr_t kHugePage = 2 * 1024 * 1024;
-  if (bytes < 16 * kHugePage) return;
-  const auto base = reinterpret_cast<uintptr_t>(ptr);
-  const auto first = (base + kHugePage - 1) & ~(kHugePage - 1);
-  const auto last = (base + bytes) & ~(kHugePage - 1);
+  if (bytes < kLargePagesFrom || !SystemGivesLargePagesOnRequest()) return;
+  const auto first = NextLargePage(ptr), last = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~(kLargePage - 1);
   const int saved_errno = errno;
-  (void)madvise(reinterpret_cast<void*>(first), last - first, MADV_HUGEPAGE);
+  if (const auto length = large_page_account.Take(ptr, last - first, FreeLargeBlocks().value_or(UINT64_MAX), UntouchedBytes))
+    (void)madvise(reinterpret_cast<void*>(first), length, MADV_HUGEPAGE);
+  errno = saved_errno;
+#endif
+}
+
+// Linux keeps the hint with the addresses, also after their pages have gone back. The next block there
+// may come when no large pages are free. So a block takes its hint back when it is freed, before another
+// one can get its addresses. The large pages that it has stay. There is one call for each block that
+// asked: the system has a limit for the number of address ranges that differ in this, and every small
+// piece that goes back between blocks in use would be one more.
+void ForgetLargePages([[maybe_unused]] void* ptr) noexcept {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+  const auto length = large_page_account.GiveBack(ptr);
+  if (!length) return;
+  const int saved_errno = errno;
+  // No call only takes the hint back. This one forbids large pages, which is the same where the system
+  // gives them on request only. The engine asks nowhere else.
+  (void)madvise(reinterpret_cast<void*>(NextLargePage(ptr)), length, MADV_NOHUGEPAGE);
   errno = saved_errno;
 #endif
 }
@@ -430,6 +506,7 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
 // the caller then calls MakeRoom.
 bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void* ptr,
                  std::size_t bytes, std::size_t alignment) noexcept {
+  if (bytes >= kLargePagesFrom) ForgetLargePages(ptr);
   auto* const pages = ledger.pages.get();
   const bool kept = pages && pages->Owns(ptr);
   if (kept) pages->Free(ptr, bytes);
@@ -437,6 +514,24 @@ bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void
   return kept;
 }
 }  // namespace
+
+uint64_t UntouchedBytes([[maybe_unused]] const void* data, uint64_t bytes) noexcept {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+  constexpr uint64_t kPlaces = 8;
+  const int saved_errno = errno;
+  uint64_t untouched = 0;
+  for (uint64_t i = 0; i < kPlaces; ++i) {
+    // In the middle of each eighth. It fails if another thread has just given the memory back.
+    const auto at = (NextLargePage(data) + (2 * i + 1) * (bytes / (2 * kPlaces))) & ~uintptr_t{4095};
+    unsigned char resident = 0;
+    if (::mincore(reinterpret_cast<void*>(at), 1, &resident) == 0 && !(resident & 1)) ++untouched;
+  }
+  errno = saved_errno;
+  return bytes / kPlaces * untouched;
+#else
+  return bytes;
+#endif
+}
 
 BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
     std::shared_ptr<std::pmr::memory_resource> upstream)
@@ -502,9 +597,9 @@ bool BudgetResource::do_is_equal(const std::pmr::memory_resource& other) const n
   return this == &other;
 }
 
-void BudgetResource::Export() {
+uint64_t BudgetResource::Export() {
   std::lock_guard lock(mutex_);
-  if (exported_) return;
+  if (exported_) return 0;
   closing_.store(true, std::memory_order_seq_cst);
   if (allocating_.load(std::memory_order_seq_cst) != 0) {
     closing_.store(false, std::memory_order_seq_cst);
@@ -513,8 +608,23 @@ void BudgetResource::Export() {
   // A deallocation that began before closing_ was set finishes its count first.
   while (releasing_.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
   std::lock_guard ledger_lock(state_->ledger->mutex);
-  ExportLocked(*state_, live_bytes_.load(std::memory_order_relaxed));
+  const auto bytes = live_bytes_.load(std::memory_order_relaxed);
+  ExportLocked(*state_, bytes);
   exported_ = true;
+  return bytes;
+}
+
+namespace {
+thread_local ReleaseScope* release_scope = nullptr;
+}
+
+ReleaseScope::ReleaseScope() noexcept : outer_(std::exchange(release_scope, this)) {}
+// The memory goes after this. So what a release function itself lets go of is not kept here any more.
+ReleaseScope::~ReleaseScope() { release_scope = outer_; }
+void ReleaseScope::Keep(std::shared_ptr<void>& owner) noexcept {
+  if (!release_scope) return;
+  try { release_scope->owners_.push_back(std::move(owner)); }
+  catch (const std::bad_alloc&) {}  // Then it goes at once.
 }
 
 class Allocation {
@@ -536,7 +646,7 @@ class Allocation {
   Allocation(std::shared_ptr<MemoryLedger> ledger, std::shared_ptr<void> owner,
              std::span<const std::byte> bytes)
       : foreign_ledger_(std::move(ledger)), ledger_(foreign_ledger_.get()), external_owner_(std::move(owner)),
-        data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
+        origin(external_owner_.get()), data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
     if (!ledger_) throw EngineError(ErrorCode::Invalid, "missing memory ledger");
     if (bytes.size() != 0 && (external_owner_.use_count() == 0 || !data)) {
       throw EngineError(ErrorCode::Invalid, "imported bytes need an owner and data");
@@ -558,12 +668,14 @@ class Allocation {
     }
     if (kept) ledger_->MakeRoom(working);
     if (exported_) ledger_->NotifyRelease();
+    if (external_owner_) ReleaseScope::Keep(external_owner_);
   }
-  void Export() {
+  uint64_t Export() {
     std::lock_guard lock(ledger_->mutex);
-    if (!state_ || exported_) return;
+    if (!state_ || exported_) return 0;
     ExportLocked(*state_, size);
     exported_ = true;
+    return size;
   }
   // Keeps the ledger too. Foreign memory has no budget.
   std::shared_ptr<BudgetState> state_;
@@ -571,6 +683,7 @@ class Allocation {
   MemoryLedger* const ledger_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   std::shared_ptr<void> external_owner_;
+  const void* origin = this;  // Buffer::Storage
   std::byte* data = nullptr;
   std::size_t size;
   std::size_t alignment_ = 1;
@@ -587,6 +700,11 @@ const std::byte* Buffer::data() const noexcept {
 
 std::size_t Buffer::capacity() const noexcept { return owner_ ? owner_->size : 0; }
 
+Buffer::Storage Buffer::storage() const noexcept {
+  if (!owner_) return {};
+  return {owner_->origin, owner_->data, owner_->size};
+}
+
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
   if (!owner_ || owner_->ledger_ == target) return {nullptr, 0};
   return {owner_.get(), owner_->size};
@@ -594,6 +712,10 @@ std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* tar
 
 bool Buffer::ChargedTo(const QueryBudget& budget) const noexcept {
   return !owner_ || owner_->state_ == budget.state();
+}
+
+bool Buffer::ChargedTo(const BudgetResource& resource) const noexcept {
+  return !owner_ || owner_->state_ == resource.state_;
 }
 
 Buffer Buffer::Slice(std::size_t offset, std::size_t length) const {
@@ -609,7 +731,7 @@ void Buffer::Compact(const std::shared_ptr<QueryBudget>& budget) {
   }
 }
 
-void Buffer::Export() const { if (owner_) owner_->Export(); }
+uint64_t Buffer::Export() const { return owner_ ? owner_->Export() : 0; }
 
 Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                          std::pmr::unordered_map<const void*, Buffer>& owners) const {
@@ -617,6 +739,7 @@ Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
   auto it = owners.find(owner_.get());
   if (it == owners.end()) {
     auto imported = Import(ledger, owner_, {owner_->data, owner_->size});
+    imported.owner_->origin = owner_->origin;
     it = owners.emplace(owner_.get(), std::move(imported)).first;
   }
   return it->second.Slice(offset_, length_);

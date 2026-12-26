@@ -6,6 +6,7 @@ import fcntl
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -85,6 +86,13 @@ def _eval_report(
     }
 
 
+class _PrHeads:
+    """For a client whose pull requests stay open and get no new commit during a run."""
+
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]:
+        return next((pr.head_sha, pr.base_ref, True) for pr in self.list_open_prs(repo) if pr.number == number)
+
+
 def _make_pr(
     number: int = 42,
     head_sha: str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
@@ -98,6 +106,7 @@ def _make_pr(
     base_repo: str | None = "acme/quixote",
     head_repo_owner: str | None = None,
     head_repo_owner_type: str | None = None,
+    goes_first: bool = False,
 ) -> pr_smoke.PullRequest:
     resolved_head_repo = head_repo if head_repo is not None else ("outsider/quixote" if is_fork else "acme/quixote")
     resolved_head_owner = head_repo_owner if head_repo_owner is not None else ("outsider" if is_fork else "acme")
@@ -116,6 +125,7 @@ def _make_pr(
         base_repo=base_repo,
         head_repo_owner=resolved_head_owner,
         head_repo_owner_type=resolved_head_owner_type,
+        goes_first=goes_first,
     )
 
 
@@ -208,6 +218,7 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
                         {
                             "number": 10,
                             "draft": False,
+                            "labels": [{"name": "run-windows"}, {"name": "smoke-first"}],
                             "user": {"login": "alice", "type": "User"},
                             "head": {
                                 "sha": "1111" * 10,
@@ -226,6 +237,7 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
                         {
                             "number": 11,
                             "draft": False,
+                            "labels": [{"name": "run-windows"}],
                             "user": {"login": "outsider", "type": "User"},
                             "head": {
                                 "sha": "2222" * 10,
@@ -319,6 +331,7 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
             (11, True, "outsider", "User", "outsider/quixote", "outsider"),
             (12, True, "ghost", "User", None, None),
         ]
+        assert [p.number for p in prs if p.goes_first] == [10]
         assert client.get_collaborator_permission("acme/quixote", "alice") == "write"
         assert client.get_collaborator_permission("acme/quixote", "outsider") == "read"
         assert client.get_collaborator_permission("acme/quixote", "dependabot[bot]") == "none"
@@ -395,7 +408,7 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
 
 
-def test_list_pr_files_preserves_rename_origin() -> None:
+def test_the_head_of_a_pr_and_its_files_with_the_origin_of_a_rename() -> None:
     class FakeServer(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass
@@ -413,6 +426,10 @@ def test_list_pr_files_preserves_rename_origin() -> None:
                 self._send(200, [{"filename": "docs/moved.md", "previous_filename": "src/engine/scan.cc"}])
             elif self.path == "/repos/acme/quixote/pulls/6/files?per_page=100":
                 self._send(200, [{"filename": "docs/new.md", "previous_filename": "docs/old.md"}])
+            elif self.path == "/repos/acme/quixote/pulls/5":
+                self._send(200, {"state": "open", "head": {"sha": "abc", "ref": "fix/scan"}, "base": {"sha": "def", "ref": "main"}})
+            elif self.path == "/repos/acme/quixote/pulls/6":
+                self._send(200, {"state": "closed", "head": {"sha": "123", "ref": "docs/new"}, "base": {"sha": "def", "ref": "next"}})
             else:
                 self._send(404, {"message": self.path})
 
@@ -421,6 +438,8 @@ def test_list_pr_files_preserves_rename_origin() -> None:
     thread.start()
     try:
         client = pr_smoke.GitHubClient(api_base=f"http://127.0.0.1:{server.server_port}", token="ghp_alice")
+        assert client.get_pr_head("acme/quixote", 5) == ("abc", "main", True)
+        assert client.get_pr_head("acme/quixote", 6) == ("123", "next", False)
         # Rename from src/ -> docs/ must NOT be treated as docs-only; docs/ -> docs/ IS docs-only.
         files_moved_src = client.list_pr_files("acme/quixote", 5)
         assert pr_smoke.is_docs_only(files_moved_src) is False
@@ -474,7 +493,7 @@ def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_inf
     posted: list[tuple[int, str]] = []
     open_prs = [_make_pr(20, "sha_hang"), _make_pr(21, "sha_base_hang")]
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -728,7 +747,7 @@ def test_poll_once_trust_gate_blocks_untrusted_prs_and_allows_write_collaborator
     compared: list[str] = []
     posted: list[int] = []
 
-    class TrustClient:
+    class TrustClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -1401,6 +1420,34 @@ def test_a_total_that_moved_is_judged_by_the_mean_over_builds(
     assert "aaaaaaaa: TPC-H (total 4.0% slower) moved; pair of builds 2 of 4\n" in capsys.readouterr().out
 
 
+def test_a_comparison_can_end_before_each_of_its_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Head is 4% slower in its first build, so this takes all builds and rounds that there are.
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q00": 1040.0 if (side, shift) == ("head", 0) else 1000.0})
+    steps, last = [0], [math.inf]
+
+    def before_step() -> None:
+        # Everything that takes time has come after a call of its own.
+        assert len(bench.builds) + len(bench.runs) == steps[0]
+        if steps[0] == last[0]:
+            raise pr_smoke.HeadMovedError("outdated")
+        steps[0] += 1
+
+    def compare() -> pr_smoke.SmokeResult:
+        steps[0] = 0
+        bench.builds.clear()
+        bench.runs.clear()
+        return bench.compare(
+            rounds=2, preheat_queries="0", clickbench_data_dir=bench.dirs["clickbench"], clickbench_rounds=2,
+            clickbench_queries="0", before_step=before_step,
+        )
+
+    assert compare().status == "no_regression" and bench.builds == ALL_BUILDS
+    assert steps[0] == len(bench.builds) + len(bench.runs)
+    for last[0] in range(steps[0]):
+        with pytest.raises(pr_smoke.HeadMovedError):
+            compare()
+
+
 def test_no_round_pays_for_files_that_the_other_suite_pushed_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The files of one suite fit into memory, so a run after one of the other suite reads its own from the disk.
     in_memory = ["clickbench"]
@@ -1572,7 +1619,7 @@ def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> 
     ]
     compare_called: list[int] = []
 
-    class _Client:
+    class _Client(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "tok"
 
@@ -1656,7 +1703,7 @@ def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None
     open_prs = [_make_pr(30, "sha_30"), _make_pr(31, "sha_31")]
     compared: list[str] = []
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -1704,7 +1751,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
     posted: list[tuple[int, str]] = []
     fail_publish = [True]
 
-    class FlakyPublishClient:
+    class FlakyPublishClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -1904,7 +1951,7 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     branch_tip = ["main_sha_1"]
     branch_sha_calls: list[str] = []
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2054,7 +2101,7 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
     clock, noisy, order = [1000.0], {"sha_1", "sha_2"}, []
     open_prs = [_make_pr(1, "sha_1"), _make_pr(2, "sha_2")]
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2099,13 +2146,124 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
     assert order[2:] == ["sha_1", "sha_3", "sha_2"]
 
 
+def test_a_push_or_a_closed_pr_ends_the_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    heads = {1: ("one-a", "main"), 2: ("two-a", "main")}
+    pushed: list[tuple[int, tuple[str, str]]] = []
+    pushed_last: list[tuple[int, tuple[str, str]]] = []
+    closing: list[int] = []
+    closing_last: list[int] = []
+    closed: list[int] = []
+    finished: list[str] = []
+    comments: list[str] = []
+    unreachable: list[Exception] = []
+
+    class Client:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return [_make_pr(number, sha, base_ref=base) for number, (sha, base) in heads.items() if number not in closed]
+
+        def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]:
+            if unreachable:
+                raise unreachable[0]
+            return *heads[number], number not in closed
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            comments.append(heads[number][0])
+            return 1
+
+        def get_comment(self, repo: str, comment_id: int) -> str:
+            return pr_smoke.COMMENT_MARKER
+
+        def update_comment(self, repo: str, comment_id: int, body: str) -> None:
+            pass
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        kwargs["before_step"]()
+        if pushed:
+            number, heads[number] = pushed.pop()
+        if closing:
+            closed.append(closing.pop())
+        kwargs["before_step"]()
+        if closing_last:
+            closed.append(closing_last.pop())
+        if pushed_last:
+            number, heads[number] = pushed_last.pop()
+        else:
+            finished.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    def tick(now: float) -> list[str]:
+        finished.clear()
+        pr_smoke.poll_once(
+            Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=tmp_path / "state.json", settle_seconds=300, max_runs=1, now_fn=lambda: now, compare_fn=fake_compare,
+            fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+        )
+        return list(finished)
+
+    assert tick(0) == []
+    # The next PR takes the time that is left.
+    pushed.append((1, ("one-b", "main")))
+    assert tick(400) == ["two-a"]
+    assert "PR #1: one-a is outdated, now one-b into main" in capsys.readouterr().out
+    # The new commit has to settle, and then goes before a PR that came later.
+    heads[3] = ("three-a", "main")
+    assert tick(500) == []
+    assert tick(900) == ["one-b"]
+    # A push during the last round comes too late to save time, but its old result is not posted.
+    heads[1] = ("one-c", "main")
+    assert tick(910) == ["three-a"]
+    pushed_last.append((1, ("one-d", "main")))
+    assert tick(1300) == [] and comments == ["two-a", "one-b", "three-a"]
+    heads[3] = ("three-b", "main")
+    # A PR that now targets another branch is the same. A run for the old one would have the wrong base.
+    assert tick(1400) == []
+    pushed.append((3, ("three-b", "next")))
+    assert tick(1800) == ["one-d"]
+    assert tick(1900) == []
+    assert tick(2300) == ["three-b"]
+    # A PR that is merged or closed during its run leaves the time to the next one.
+    heads[1], heads[2] = ("one-e", "main"), ("two-b", "main")
+    assert tick(2400) == []
+    closing.append(1)
+    assert tick(2800) == ["two-b"] and comments[-1] == "two-b"
+    assert "PR #1: closed during the run of one-e" in capsys.readouterr().out
+    # In the last round its result is there, and is posted.
+    heads[2] = ("two-c", "main")
+    assert tick(2900) == []
+    closing_last.append(2)
+    assert tick(3300) == ["two-c"] and comments[-1] == "two-c"
+    # The run goes on if GitHub does not answer.
+    heads[3] = ("three-c", "main")
+    assert tick(3400) == []
+    pushed.append((3, ("three-d", "main")))
+    unreachable.append(TimeoutError("timed out"))
+    assert tick(3800) == ["three-c"]
+
+
 def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path) -> None:
     open_prs: list[pr_smoke.PullRequest] = []
     comments: dict[int, str] = {}
     compared: list[str] = []
     edit_error: list[Exception | None] = [None]
 
-    class Client:
+    class Client(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2183,7 +2341,7 @@ def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tm
     posted: list[tuple[int, str, int]] = []
     compared: list[str] = []
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2279,6 +2437,165 @@ def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tm
     assert [p[2] for p in posted if p[0] == 20] == [1000, 1002]
 
 
+@pytest.mark.parametrize(
+    ("labeled", "order"),
+    [
+        (set(), ["main", "stacked", "sent-back"]),
+        ({3}, ["sent-back", "main", "stacked"]),
+        ({2, 3}, ["stacked", "sent-back", "main"]),
+        ({1, 2, 3}, ["main", "stacked", "sent-back"]),
+    ],
+)
+def test_labeled_prs_go_first_and_keep_their_order(tmp_path: Path, labeled: set[int], order: list[str]) -> None:
+    open_prs = [
+        _make_pr(1, "main", goes_first=1 in labeled),
+        _make_pr(2, "stacked", base_ref="feature/parent", goes_first=2 in labeled),
+        _make_pr(3, "sent-back", goes_first=3 in labeled),
+    ]
+    compared: list[str] = []
+
+    class Client(_PrHeads):
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            return number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    # The PR into main came last. The oldest one had a noisy run, long enough ago to try again.
+    state_path = tmp_path / "state.json"
+    pr_smoke.PollerState(
+        prs={
+            "1": pr_smoke.PRRecord(last_seen_sha="main", sha_first_seen_at=300.0, last_seen_base_ref="main"),
+            "2": pr_smoke.PRRecord(last_seen_sha="stacked", sha_first_seen_at=200.0, last_seen_base_ref="feature/parent"),
+            "3": pr_smoke.PRRecord(
+                last_seen_sha="sent-back", sha_first_seen_at=100.0, last_seen_base_ref="main", last_attempt_at=400.0
+            ),
+        }
+    ).save(state_path)
+
+    def tick(now: float) -> None:
+        pr_smoke.poll_once(
+            Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=3,
+            now_fn=lambda: now, compare_fn=fake_compare,
+            fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+        )
+
+    tick(10_000)
+    assert compared == order
+
+    # A label does not bring a commit back that has its result.
+    open_prs[:] = [_make_pr(pr.number, pr.head_sha, base_ref=pr.base_ref, goes_first=True) for pr in open_prs]
+    tick(20_000)
+    assert compared == order
+
+
+def test_other_benchmarks_are_asked_to_wait_while_a_pr_waits(tmp_path: Path) -> None:
+    go_first = tmp_path / "go-first"
+    during_runs: list[float] = []
+    statuses = ["no_regression", "busy", "no_regression", "no_regression"]
+    rate_limit: list[float] = []
+
+    class Client(_PrHeads):
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return [_make_pr(1, "first"), _make_pr(2, "second"), _make_pr(3, "just-pushed"), _make_pr(4, "pushed-later")]
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            if rate_limit:
+                raise pr_smoke.GitHubAPIError(403, "rate limited", rate_limit_reset=rate_limit[0])
+            return number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        during_runs.append(float(go_first.read_text()))
+        return pr_smoke.SmokeResult(
+            status=statuses.pop(0), base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    pr_smoke.PollerState(
+        prs={
+            str(number): pr_smoke.PRRecord(last_seen_sha=sha, sha_first_seen_at=seen, last_seen_base_ref="main")
+            for number, sha, seen in (
+                (1, "first", 100.0), (2, "second", 200.0), (3, "just-pushed", 9_950.0), (4, "pushed-later", 9_960.0)
+            )
+        }
+    ).save(state_path)
+
+    def tick(now: float, **kwargs: Any) -> float:
+        pr_smoke.poll_once(
+            Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=state_path, settle_seconds=300, max_runs=1, go_first_file=go_first,
+            now_fn=lambda: now, compare_fn=fake_compare,
+            fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None, **kwargs,
+        )
+        return float(go_first.read_text())
+
+    assert tick(10_000) > 10_000, "the second PR still waits"
+    assert tick(10_010) > 10_010, "the machine was too busy for it"
+    assert tick(10_020) <= 10_020, "nobody waits, and the pushes have not settled"
+    assert tick(10_030) <= 10_030
+    rate_limit.append(11_000.0)
+    assert tick(10_300) <= 10_300, "one more PR waits, but GitHub does not answer"
+    assert tick(10_310) <= 10_310
+    assert [until > now for until, now in zip(during_runs, (10_000, 10_010, 10_020, 10_300), strict=True)] == [True] * 4
+    rate_limit.clear()
+    tick(12_000, dry_run=True)
+    assert float(go_first.read_text()) <= 12_000, "a dry run asks for nothing"
+
+
+def test_a_poll_that_fails_lets_other_benchmarks_go_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    go_first = tmp_path / "go-first"
+    go_first.write_text(f"{int(time.time()) + 3600}\n")
+
+    class Client:
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            raise pr_smoke.GitHubAPIError(503, "unavailable")
+
+    monkeypatch.setattr(pr_smoke, "_build_github_client", lambda args: Client())
+    with pytest.raises(pr_smoke.GitHubAPIError):
+        pr_smoke.main([
+            "poll", "--repo", "acme/quixote", "--data-dir", str(tmp_path), "--work-dir", str(tmp_path / "work"),
+            "--go-first-file", str(go_first),
+        ])
+    assert float(go_first.read_text()) <= time.time()
+
+
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
     monkeypatch.setenv("QUIXOTE_BENCH_GITHUB_APP_PRIVATE_KEY_FILE", "/secret/key.pem")
@@ -2360,7 +2677,7 @@ def test_poll_once_isolates_failures_retries_noisy_runs_and_persists_before_comm
     work_dir = tmp_path / "work"
     state_path = tmp_path / "state.json"
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 

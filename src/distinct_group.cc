@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "distinct_group.h"
+#include "group_keys.h"
 #include "kernels_ext.h"
 #include "kernels_visit.h"
 #include "string_ops_view.h"
@@ -148,12 +149,9 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
                (in.valid.empty() || stored_valid[i2] == vdata[r2]);
       });
     } else {
-      compare_rows([&](int row, uint32_t id) {
-        const size_t roff = static_cast<size_t>(row) * width;
-        const size_t ioff = static_cast<size_t>(id) * width;
-        return std::equal(kdata + roff, kdata + roff + width, stored_keys + ioff) &&
-               (in.valid.empty() || std::equal(vdata + roff, vdata + roff + width, stored_valid + ioff));
-      });
+      const KeyRows rows{kdata, vdata}, stored{stored_keys, stored_valid};
+      out = in.valid.empty() ? DifferentKeys<false>(width, count, selected, gids, rows, stored, output)
+                             : DifferentKeys(width, count, selected, gids, rows, stored, output);
     }
     *mismatches = out;
   };
@@ -186,33 +184,14 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
       std::memcpy(tbl.valid_.data() + (old_n + i) * width, in.valid.data() + selected[i] * width, width);
   };
 
-  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
-  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
-  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
   std::array<uint32_t, SwissTable::kMiniBatchLength> ids;
-
-  for (size_t begin = 0; begin < hashes.size();) {
-    const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
-    const auto ksub = keys.subspan(begin * width_, cnt * width_);
-    const auto vsub = valid.empty() ? valid : valid.subspan(begin * width_, cnt * width_);
-    const auto hsub = hashes.subspan(begin, cnt);
-    Input input{*this, ksub, vsub};
-    const int n = static_cast<int>(cnt);
-    swiss_->prefetch_blocks(n, hsub.data());
-    int num_missing = 0;
-    if (width_ == 1) {
-      num_missing = swiss_->find_one_batch(n, hsub.data(), ksub.data(), vsub.data(),
-                                           keys_.data(), valid_.data(), ids.data(), missing.data());
-    } else {
-      swiss_->early_filter(n, hsub.data(), matches.data(), slots.data());
-      swiss_->find(n, hsub.data(), matches.data(), slots.data(), ids.data(), &*temp_, equal, &input);
-      swiss_util::bit_util::bits_to_indexes(0, n, matches.data(), &num_missing, missing.data());
-    }
-    if (num_missing) {
-      swiss_->map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hsub.data(),
-                           ids.data(), &*temp_, equal, append, &input);
-    }
-    begin += cnt;
+  for (size_t begin = 0; begin < hashes.size(); begin += SwissTable::kMiniBatchLength) {
+    const auto count = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
+    Input input{*this, keys.subspan(begin * width_, count * width_),
+                valid.empty() ? valid : valid.subspan(begin * width_, count * width_)};
+    const SwissTable::OneKey one{input.keys.data(), input.valid.data(), keys_.data(), valid_.data()};
+    swiss_->map(static_cast<int>(count), hashes.data() + begin, ids.data(), &*temp_, equal, append, &input,
+                width_ == 1 ? &one : nullptr);
   }
 }
 
@@ -569,66 +548,19 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
       const uint32_t* gids, uint32_t* mismatches, uint16_t* output, void* context) {
     const auto& in = *static_cast<const Input*>(context);
     const auto& s = in.summary;
-    const size_t k = s.key_count;
-    const int64_t* sk = s.keys.data();
-    const uint8_t* sv = s.valid.data();
-    const int64_t* ik = in.keys.data();
-    const uint8_t* iv = in.valid.data();
-    uint32_t out_n = 0;
-    auto run = [&]<bool Selected>(auto pred) {
-      for (int i = 0; i < count; ++i) {
-        const auto r = Selected ? selected[i] : i;
-        if (!pred(r, gids[r])) output[out_n++] = r;
-      }
-    };
-    auto cmp = [&](auto pred) {
-      if (selected) run.template operator()<true>(pred);
-      else run.template operator()<false>(pred);
-    };
-    if (k == 1) {
-      cmp([&](int r, uint32_t id) { return sk[id] == ik[r] && sv[id] == iv[r]; });
-    } else if (k == 2) {
-      cmp([&](int r, uint32_t id) {
-        const size_t r2 = static_cast<size_t>(r) * 2;
-        const size_t i2 = static_cast<size_t>(id) * 2;
-        return sk[i2] == ik[r2] && sk[i2 + 1] == ik[r2 + 1] &&
-               sv[i2] == iv[r2] && sv[i2 + 1] == iv[r2 + 1];
-      });
-    } else {
-      cmp([&](int r, uint32_t id) {
-        const size_t ro = static_cast<size_t>(r) * k;
-        const size_t io = static_cast<size_t>(id) * k;
-        return std::equal(ik + ro, ik + ro + k, sk + io) &&
-               std::equal(iv + ro, iv + ro + k, sv + io);
-      });
-    }
-    *mismatches = out_n;
+    *mismatches = DifferentKeys(s.key_count, count, selected, gids, {in.keys.data(), in.valid.data()},
+                                {s.keys.data(), s.valid.data()}, output);
   };
   static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
     if (!count) return;
     const auto& in = *static_cast<const Input*>(context);
     auto& s = in.summary;
-    const size_t k = s.key_count;
-    const size_t old_n = s.counts.size();
-    const size_t new_n = old_n + static_cast<size_t>(count);
-    s.keys.resize(CheckedSize(new_n, k));
-    s.valid.resize(CheckedSize(new_n, k));
-    s.counts.resize(new_n, 0);
-    for (int i = 0; i < count; ++i) {
-      const size_t r = selected[i];
-      const size_t dst = (old_n + static_cast<size_t>(i)) * k;
-      const size_t src = r * k;
-      std::memcpy(s.keys.data() + dst, in.keys.data() + src, k * sizeof(int64_t));
-      std::memcpy(s.valid.data() + dst, in.valid.data() + src, k * sizeof(uint8_t));
-    }
+    s.counts.resize(AppendKeys(s.key_count, count, selected, {in.keys.data(), in.valid.data()}, s.keys, s.valid), 0);
   };
 
   std::pmr::vector<int64_t> kbuf(resource);
   std::pmr::vector<uint8_t> vbuf(resource);
   std::pmr::vector<uint32_t> hbuf(resource);
-  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
-  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
-  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
   for (; begin < total; begin += SwissTable::kMiniBatchLength) {
     const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, total - begin);
     kbuf.resize(cnt * K);
@@ -661,20 +593,8 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
     }
     Input input{out, kbuf, vbuf};
     const int n = static_cast<int>(cnt);
-    swiss.prefetch_blocks(n, hbuf.data());
-    int num_missing = 0;
-    if (K == 1) {
-      num_missing = swiss.find_one_batch(n, hbuf.data(), kbuf.data(), vbuf.data(),
-                                         out.keys.data(), out.valid.data(), ids.data(), missing.data());
-    } else {
-      swiss.early_filter(n, hbuf.data(), matches.data(), slots.data());
-      swiss.find(n, hbuf.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
-      swiss_util::bit_util::bits_to_indexes(0, n, matches.data(), &num_missing, missing.data());
-    }
-    if (num_missing) {
-      swiss.map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hbuf.data(),
-                         ids.data(), &temp, equal, append, &input);
-    }
+    const SwissTable::OneKey one{kbuf.data(), vbuf.data(), out.keys.data(), out.valid.data()};
+    swiss.map(n, hbuf.data(), ids.data(), &temp, equal, append, &input, K == 1 ? &one : nullptr);
     reduce(cnt);
   }
 }
@@ -1588,6 +1508,8 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   auto& part = op.partitions[p];
   if (!part.table) part.table.emplace(table_resource_, op.layout.tuple_types, key_count_);
   auto& tbl = *part.table;
+  const auto& memory = *budget_->state();
+  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)), op.num_partitions);
 
   const size_t K = key_count_;
   const size_t width = K + 1;

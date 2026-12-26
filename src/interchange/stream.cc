@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
+#include "quixote/query.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <mutex>
+#include <optional>
+#include <ranges>
+#include <vector>
 
 namespace quixote::detail::interop {
 namespace {
@@ -23,10 +29,22 @@ void CheckStreamCall(ArrowArrayStream* stream, int code) {
 class ImportedStream final : public BatchSource {
  public:
   explicit ImportedStream(Schema schema) : schema_(std::move(schema)) {}
+  // Reads some columns of the stream that another object has got.
+  ImportedStream(ImportedStream& whole, std::span<const std::size_t> columns)
+      : schema_(ScanRequest{{columns.begin(), columns.end()}, {}}.Project(whole.schema_)), columns_(std::in_place, columns.begin(), columns.end()) {
+    std::lock_guard lock(whole.mutex_);
+    cancelled_ = whole.cancelled_.load();
+    if (whole.c_schema.value.release) whole.c_schema.MoveTo(&c_schema.value);
+    if (whole.stream.value.release) whole.stream.MoveTo(&stream.value);
+    for (const auto c : columns) schemas_.push_back(c_schema.value.release ? c_schema.value.children[c] : nullptr);
+  }
+  bool has_columns() const { return c_schema.value.release && !std::strcmp(c_schema.value.format, "+s"); }
   const Schema& schema() const override { return schema_; }
   std::optional<Batch> Next() override {
-    // Declared first, so that it releases after mutex_ is unlocked.
+    // Declared first, so that they release after mutex_ is unlocked.
     Detached detached;
+    Owned<ArrowArray> next, part;
+    std::shared_ptr<const void> owner;
     std::lock_guard lock(mutex_);
     // A cancel that arrives while this call holds the stream leaves the
     // release to it. Clearing reading_ before the last look at cancelled_
@@ -45,11 +63,15 @@ class ImportedStream final : public BatchSource {
     if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
     if (!stream.value.release) return {};
     try {
-      Owned<ArrowArray> next;
       CheckStreamCall(&stream.value, stream.value.get_next(&stream.value, &next.value));
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
       if (!next.value.release) { Detach(detached); return {}; }
-      return ReadArray(&c_schema.value, &next.value);
+      if (!columns_) return ReadArray(&c_schema.value, &next.value, &owner);
+      TakeColumns(next, part);
+      auto part_schema = c_schema.value;  // Not an owner.
+      part_schema.n_children = static_cast<int64_t>(schemas_.size());
+      part_schema.children = schemas_.data();
+      return ReadArray(&part_schema, &part.value, &owner);
     } catch (...) {
       error_ = std::current_exception();
       Detach(detached);
@@ -85,7 +107,29 @@ class ImportedStream final : public BatchSource {
     if (stream.value.release) stream.MoveTo(&out.stream.value);
     if (c_schema.value.release) c_schema.MoveTo(&out.schema.value);
   }
+  // A batch with some of the columns of `whole`. Its release gives back all of them.
+  void TakeColumns(Owned<ArrowArray>& whole, Owned<ArrowArray>& part) const {
+    struct Part {
+      Owned<ArrowArray> whole;
+      std::vector<ArrowArray*> columns;
+    };
+    if (whole.value.n_children != c_schema.value.n_children || (whole.value.n_children && !whole.value.children))
+      throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array");
+    auto state = std::make_unique<Part>();
+    for (const auto c : *columns_) state->columns.push_back(whole.value.children[c]);
+    part.value = whole.value;
+    part.value.n_children = static_cast<int64_t>(state->columns.size());
+    part.value.children = state->columns.data();
+    part.value.release = [](ArrowArray* array) {
+      array->release = nullptr;
+      delete static_cast<Part*>(array->private_data);
+    };
+    whole.MoveTo(&state->whole.value);
+    part.value.private_data = state.release();
+  }
   const Schema schema_;
+  std::optional<std::vector<std::size_t>> columns_;  // All, if there is no list.
+  std::vector<ArrowSchema*> schemas_;                // Of the columns in it.
   std::mutex mutex_;
   std::atomic<bool> cancelled_{false};
   // Set while Next() holds mutex_.
@@ -184,6 +228,18 @@ void Publish(std::unique_ptr<ExportedStream> state, ArrowArrayStream* out) noexc
   *out = {GetSchema, GetNext, GetLastError, ReleaseStream, state.release()};
 }
 }  // namespace
+
+bool HasColumns(const BatchSource& source) {
+  const auto* stream = dynamic_cast<const ImportedStream*>(&source);
+  return stream && stream->has_columns();
+}
+std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& source, std::span<const std::size_t> columns) {
+  auto* stream = dynamic_cast<ImportedStream*>(source.get());
+  if (!stream) return nullptr;
+  // If a query reads the stream as it is, there is nothing to take out of each batch.
+  if (std::ranges::equal(columns, std::views::iota(std::size_t{0}, stream->schema().fields.size()))) return source;
+  return std::make_shared<ImportedStream>(*stream, columns);
+}
 }  // namespace quixote::detail::interop
 
 namespace quixote {

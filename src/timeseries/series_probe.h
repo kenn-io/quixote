@@ -36,9 +36,12 @@ class SeriesProbe {
     SeriesIndex::Lookup lookup;
   };
   virtual std::shared_ptr<Local> MakeLocal() = 0;
-  // More work on the finished index, in one phase of tasks.
+  // More work on the finished index, in one phase of tasks. Prepared() runs once, after all of them.
   virtual size_t PrepareTasks() { return 0; }
   virtual void Prepare(size_t /*task*/) {}
+  virtual void Prepared() {}
+  // Frees what Prepare() made, once every result is out.
+  virtual void Release() {}
   // The output rows of a range. Runs on several contexts at the same time.
   virtual Batch Compute(const Range& range, Local& local, const QueryState& query) const = 0;
 
@@ -76,6 +79,8 @@ class SeriesProbe {
   const size_t probe_rows_;
   // Whether a context may take rows of the right input.
   std::atomic<bool> collecting_{true};
+  // Batches of the right input that came out of order, with their place in it.
+  std::pmr::vector<std::pair<uint64_t, std::optional<Batch>>> arrived_;
   // The tasks of a phase that nobody has started, and those that are not finished. The last one to finish
   // starts the next phase.
   std::atomic<size_t> available_{0}, remaining_{0};
