@@ -92,8 +92,8 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 // of 40,000 devices every minute, its first rows look as if no key ever repeats. The
 // contexts together have read many times as many rows, and find the same keys.
 //
-// Each group sets the bit of its hash. The share of bits that no group has set tells
-// how many groups there are, to about 1 percent for as many as there can be here.
+// Of one in kSampled hashes, each group sets a bit. The share of bits that no group has
+// set tells how many groups there are, to about 1 percent near kActivateGroups.
 class GroupCensus {
  public:
   // Fewer rows for each context do not repay the partitions, which take memory and
@@ -115,7 +115,7 @@ class GroupCensus {
   bool Done(size_t limit) const { return rows_.load(std::memory_order_relaxed) >= 8 * uint64_t{limit}; }
 
  private:
-  static constexpr size_t kWords = 1024, kBits = 64 * kWords;
+  static constexpr size_t kSampled = 8, kWords = 256, kBits = 64 * kWords;
   std::pmr::vector<std::atomic<uint64_t>> bits_;
   std::atomic<uint64_t> rows_{0}, read_rows_{0};
 };

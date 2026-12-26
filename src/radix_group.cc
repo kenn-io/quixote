@@ -231,10 +231,12 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups() {
 
 void GroupCensus::Add(GroupContext& context, uint64_t rows) {
   const auto& state = *context.state;
-  // The contexts share the bits, so each collects its own first.
+  // All contexts write the shared bits, so each collects its own first.
   std::array<uint64_t, kWords> own{};
   for (size_t id = std::min(context.counted, state.size()); id < state.size(); ++id) {
-    const auto bit = state.RadixKeyHash(id) % kBits;
+    const auto hash = state.RadixKeyHash(id);
+    if (hash % kSampled) continue;
+    const auto bit = hash / kSampled % kBits;
     own[bit / 64] |= uint64_t{1} << bit % 64;
   }
   if (context.counted < state.size())
@@ -252,9 +254,9 @@ bool GroupCensus::ManyGroups(size_t limit, uint64_t input_rows, size_t contexts)
   if (double(input_rows) * std::min(1.0, rows / read) < double(kFewestContextRows * contexts)) return false;
   size_t set = 0;
   for (const auto& word : bits_) set += std::popcount(word.load(std::memory_order_relaxed));
-  // If hashes set bits at random, G groups leave exp(-G / kBits) of them. And of G
+  // If hashes set bits at random, G of them leave exp(-G / kBits) free. And of G
   // equally likely groups, so many rows meet G * (1 - exp(-rows / G)) on average.
-  const double groups = -double(kBits) * std::log1p(-double(set) / kBits);
+  const double groups = -double(kSampled * kBits) * std::log1p(-double(set) / kBits);
   return groups > -all * std::expm1(-rows / all);
 }
 
