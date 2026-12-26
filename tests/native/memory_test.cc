@@ -165,11 +165,16 @@ void ManyThreadsNearTheLimit() {
   CHECK(state->Reserve(kKept));  // All the time.
   std::atomic<uint64_t> granted{kKept};
   std::atomic<int> refused{0}, wrong{0};
-  std::barrier start(kThreads + 1);
+  std::barrier start(kThreads + 1), holding(kThreads);
   std::vector<std::thread> workers;
   for (int t = 0; t < kThreads; ++t) workers.emplace_back([&, t] {
     std::mt19937 random(t);
     start.arrive_and_wait();
+    // All of them at once want twice the limit, so some are refused, also if the threads take turns on one core.
+    const bool first = state->Reserve(4 << 20, true).has_value();
+    if (!first) ++refused;
+    holding.arrive_and_wait();
+    if (first) state->ReleaseWorking(4 << 20);
     for (int i = 0; i < kSteps; ++i) {
       const uint64_t bytes = 1 + random() % (i % 8 ? 4 << 20 : 40 << 20);
       const auto announced = state->Reserve(bytes, true);
@@ -235,6 +240,9 @@ void AnnouncementsKeepUpWithClaims() {
   for (auto& worker : workers) worker.join();
   budget->Close();
   CHECK(wrong == 0 && ledger->working_announced == 0);
+  // With one query, the peak is exact, also if threads look at the numbers while they change.
+  const auto peak = ledger->stats().peak_working_bytes;
+  CHECK(peak >= kLarge && peak <= kLarge + kClaims * kSmall);
 }
 
 // With one query, the peak is exact, although the ledger hears only of large changes.
@@ -267,10 +275,10 @@ void AvailableNeverExposesWrappedOverdraw() {
   std::atomic<int> overflowed{0}, oversized{0};
   std::vector<std::thread> workers;
   for (int i = 0; i < 6; ++i) workers.emplace_back([&, i] {
-    while (!stop.load(std::memory_order_relaxed)) {
+    do {  // At least once, also if the readers are done before this thread gets a core.
       if (state->Reserve(limit + 1024 + i, true)) overflowed.fetch_add(1);
       oversized.fetch_add(1, std::memory_order_relaxed);
-    }
+    } while (!stop.load(std::memory_order_relaxed));
   });
   for (int i = 0; i < 2; ++i) workers.emplace_back([&] {
     while (!stop.load(std::memory_order_relaxed)) {

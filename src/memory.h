@@ -171,8 +171,9 @@ struct BudgetState {
   static constexpr uint64_t kSpareSteps = 2;
   bool AnnouncedFits() const noexcept;
   void Announce() noexcept;
-  uint64_t Working(uint64_t used, bool claimed) const noexcept;
-  std::atomic<bool> announcing_{false};  // Whoever sets it may change `announced`.
+  uint64_t Working(uint64_t used) const noexcept;
+  // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
+  std::atomic<uint32_t> announcements_{0};
   std::atomic<bool> registered_{true};
   std::atomic<uint32_t> grant_changes_{0};  // Odd while `remaining` and `reservation` do not fit together.
   friend class QueryBudget;

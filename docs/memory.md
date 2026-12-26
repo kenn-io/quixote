@@ -49,8 +49,10 @@ descriptors must never share the same resource.
 - `active_reserved_bytes`: capacity reserved for active executions.
 - `working_live_bytes`: requested payload and PMR storage bytes still charged to
   those executions, including undelivered batches.
-  Its peak is exact with one query. With several, it can be too high, because
-  a claim counts for the other queries what they have announced, see below.
+  Its peak is exact with one query, except at the limit: a claim that fails
+  there can count for the peak of another thread in the same moment, but never
+  for more than the grant. With several queries, the peak can be too high,
+  because a claim counts for the others what they have announced, see below.
 - `held_bytes`: full engine allocation bytes handed to consumers.
 - `imported_logical_bytes`: declared imported buffer lengths, counted once per
   imported owner across its slices. Separate imports can describe overlapping
@@ -69,7 +71,7 @@ descriptors must never share the same resource.
 All threads of a query share one number for its memory, `BudgetState::remaining`,
 because with many threads they wait for its cache line at every allocation. What
 is in use follows from it. The other queries only see what a query announces.
-That is never less than it uses, except while it is announced, and at most about
+When a claim returns, that is at least what the query uses and at most about
 twice as much, so it changes rarely. Kept pages make room for the exact memory of
 a thread's own query and for what the others have announced.
 
