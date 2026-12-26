@@ -1066,6 +1066,9 @@ void Bind(nb::module_& module) {
     .def("first", [](const Expr& e, nb::handle order_by) { return e.First(SortKeys(order_by)); },
          nb::kw_only(), "order_by"_a = nb::none(),
          "The value in the first row of a group, which can be null. Without order_by it is any row.")
+    .def("last", [](const Expr& e, nb::handle order_by) { return e.Last(SortKeys(order_by)); },
+         nb::kw_only(), "order_by"_a,
+         "The value in the last row of a group in an order, which can be null.")
     .def("arg_min", [](const Expr& e, nb::handle by) { return e.ArgMin(Named(by)); }, "by"_a,
          "The value in the row where by is least. Rows where either is null do not count.")
     .def("arg_max", [](const Expr& e, nb::handle by) { return e.ArgMax(Named(by)); }, "by"_a,

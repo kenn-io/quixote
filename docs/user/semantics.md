@@ -45,13 +45,14 @@ nulls included, into a list. Without `order_by` the values can come in any
 order, and it can change between runs. Rows that tie come in any order too.
 
 `first(order_by=...)` returns the value in the first row of a group, which can
-be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
+be null. Without `order_by` it is any row. `last(order_by=...)` takes the last row
+and needs the order. As in a sort, a null key comes last, so it wins unless you use
+`SortKey("ts", nulls_first=True)`. `arg_max(by)` and `arg_min(by)` return
 the value in the row where `by` is greatest or least, leaving out rows where
 either is null.
 
 Where rows tie, these take the one that stands first in the source: files in
-their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
-stands last. So the closing price of a bar is the same in every run, also if
+their order, and rows in theirs. `last` takes the one that stands last. So the closing price of a bar is the same in every run, also if
 several trades have its last time. `first()` in descending order gives the first
 of those trades, and not the last one. This holds for a scan, a table or a stream,
 with or without filters, computed columns and a limit. The rows that `unnest` makes

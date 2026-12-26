@@ -220,6 +220,15 @@ Expr Expr::ListAgg(std::vector<SortKey> order_by) const {
 Expr Expr::First(std::vector<SortKey> order_by) const {
   return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "first");
 }
+Expr Expr::Last(std::vector<SortKey> order_by) const {
+  if (order_by.empty()) throw EngineError(ErrorCode::Invalid, "last requires an order, because rows have none of their own");
+  // The last row is the first one in the opposite order.
+  for (auto& key : order_by) {
+    key.descending = !key.descending;
+    key.nulls_first = !key.nulls_first;
+  }
+  return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "last", 0, {}, true);
+}
 Expr Expr::ArgMin(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), false); }
 Expr Expr::ArgMax(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), true); }
 Expr detail::ExprAccess::ArgExtreme(Expr value, Expr by, bool max, std::optional<Expr> condition,

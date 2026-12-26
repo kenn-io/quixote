@@ -63,6 +63,8 @@ class QUIXOTE_EXPORT Expr {
   Expr ListAgg(std::vector<SortKey> order_by = {}) const;
   // The value in the first row of a group, which can be null. Without an order it is any row.
   Expr First(std::vector<SortKey> order_by = {}) const;
+  // The value in the last row of a group in an order, which it needs. It can be null.
+  Expr Last(std::vector<SortKey> order_by) const;
   // The value in the row where `by` is least or greatest. Rows where either is null do not count.
   Expr ArgMin(Expr by) const;
   Expr ArgMax(Expr by) const;
