@@ -535,15 +535,16 @@ void AccumulateMoments(const Type& type, const Vector& v, uint64_t rows, Selecti
       state.count = count;
       continue;
     }
-    const auto* ids = to.ids + at;
-    if (numbers.size() >= kLargeGrouping) {
-      for (uint64_t i = 0; i < block.count; ++i) __builtin_prefetch(&to.states[size_t{ids[i]} * to.stride], 1);
-      for (uint64_t i = 0; i < block.count; ++i)
-        if (const auto& state = to.states[size_t{ids[i]} * to.stride]; state.count) __builtin_prefetch(&numbers[state.sum], 1);
-    }
+    const bool prefetch = numbers.size() >= kLargeGrouping;
+    const auto of = [&](uint64_t row) -> Accumulator& { return to.states[size_t{to.ids[std::min(row, rows - 1)]} * to.stride]; };
     for (uint64_t i = 0; i < block.count; ++i) {
+      if (prefetch) {
+        // As in PrefetchStored, but the numbers are two loads away.
+        __builtin_prefetch(&of(at + i + 16), 1, 1);
+        if (const auto& later = of(at + i + 8); later.count) __builtin_prefetch(&numbers[later.sum], 1, 1);
+      }
       if (!valid(block[i])) continue;
-      auto& state = to.states[size_t{ids[i]} * to.stride];
+      auto& state = of(at + i);
       if (state.count) {
         auto& kept = numbers[state.sum].moments;
         AddToMoments(kept.mean, kept.m2, state.count, values[i]);

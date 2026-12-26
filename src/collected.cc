@@ -407,17 +407,11 @@ void AddPairs(const BoundExpr& aggregate, const Vector& values, uint64_t rows, S
       state.count = count;
       continue;
     }
-    const auto* ids = to.ids + at;
-    if (stored.size() >= kLargeGrouping) {
-      for (uint64_t i = 0; i < block.count; ++i) __builtin_prefetch(&to.states[size_t{ids[i]} * to.stride], 1);
-      for (uint64_t i = 0; i < block.count; ++i)
-        if (const auto& state = to.states[size_t{ids[i]} * to.stride]; state.count) __builtin_prefetch(&stored[state.sum]);
-      for (uint64_t i = 0; i < block.count; ++i)
-        if (const auto& state = to.states[size_t{ids[i]} * to.stride]; state.count) __builtin_prefetch(stored[state.sum].data(), 1);
-    }
+    const bool prefetch = stored.size() >= kLargeGrouping;
     for (uint64_t i = 0; i < block.count; ++i) {
+      if (prefetch) PrefetchStored(to.states, to.stride, to.storage, {to.ids, rows}, at + i);
       if (!Collects(values, block[i])) continue;
-      auto& state = to.states[size_t{ids[i]} * to.stride];
+      auto& state = to.states[size_t{to.ids[at + i]} * to.stride];
       const auto pair = PairMoments::Of(y[i], x[i]);
       if (state.count) {
         auto moments = LoadMoments(stored[state.sum]);
