@@ -209,6 +209,8 @@ const std::vector<Accepted> kAccepted{
     {"SELECT g, @(min(x)) FROM t GROUP BY g ORDER BY @(min(x))", {-5, -2}, true},
     {"SELECT @(count(*)), rank() OVER (ORDER BY g) FROM t GROUP BY g", {3, 3}},
     {"SELECT g, @(sum(x)) AS s FROM t GROUP BY g ORDER BY s + 1", {-2, 1}, true},
+    {"SELECT g, @(sum(x + (SELECT 0))) AS s FROM t GROUP BY g ORDER BY s + 1", {-2, 1}, true},
+    {"SELECT @(sum(x + (SELECT 0))) AS s, CASE WHEN g = 1 THEN s END FROM t GROUP BY g", {-2, 1}},
     {"SELECT DISTINCT ON (s % 2) g, @(min(x)) AS s FROM t GROUP BY g ORDER BY s, g", {-5, -2}, true},
     {"SELECT g, @(sum(x)) AS s, row_number() OVER (ORDER BY s) AS n FROM t GROUP BY g QUALIFY n = 2", {-2, 1}},
     {"SELECT DISTINCT @(count(*)) FROM t GROUP BY g", {3, 3}},
@@ -293,6 +295,8 @@ void APlainLimitSendsOnlyItsRows() {
   // So does unnest, or it returns more than its input.
   CHECK(f.Run("SELECT acme_abs(x), unnest([1, 2, 3]) FROM t LIMIT 4").size() == 4);
   CHECK(f.Run("SELECT acme_abs(x), unnest(CASE WHEN id > 3 THEN [id] ELSE [] END) FROM t LIMIT 1").size() == 1);
+  CHECK(f.Run("SELECT acme_abs(min(x)), unnest([1, 2, 3]) FROM t LIMIT 1").size() == 1);
+  CHECK(f.Run("SELECT acme_abs(min(x)), unnest([1, 2, 3]) FROM t GROUP BY g LIMIT 4").size() == 4);
   CHECK(f.Run("SELECT count(acme_abs(x)) FROM t LIMIT 1") == Rows{{5}});
 }
 

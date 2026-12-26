@@ -3192,16 +3192,22 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
     }
 
-    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping.
+    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping. An alias brings copies of an
+    // item into other clauses. They stay equal, so that the aggregate and the calls above it are computed once.
+    std::vector<std::pair<ExprAst, ExprAst>> decorrelated;  // before and after
+    const auto decorrelate = [&](const ExprAst& ast) {
+      for (const auto& [before, after] : decorrelated) if (AstStructurallyEqual(before, ast)) return after;
+      return decorrelated.emplace_back(ast, DecorrelateScalarSubqueries(st, rel, ast)).second;
+    };
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
       detail::CheckStack(ast.nesting);
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
       if (IsAggregateCall(ast)) {
         for (auto& a : ast.args) {
-          if (ContainsSubquery(a)) a = DecorrelateScalarSubqueries(st, rel, a);
+          if (ContainsSubquery(a)) a = decorrelate(a);
         }
         if (ast.filter && ContainsSubquery(*ast.filter)) {
-          ast.filter = std::make_shared<ExprAst>(DecorrelateScalarSubqueries(st, rel, *ast.filter));
+          ast.filter = std::make_shared<ExprAst>(decorrelate(*ast.filter));
         }
         return;
       }
@@ -3605,7 +3611,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     const bool calls_with_groups = group_calls.In(items);
     if (calls_with_groups) {
       if (limit && *limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && !qualify_ast &&
-          std::ranges::none_of(items, [](const auto& it) { return ContainsWindow(it.expr); })) {
+          std::ranges::none_of(items, [](const auto& it) { return ContainsWindow(it.expr) || ContainsUnnest(it.expr); })) {
         rel.query = rel.query.Limit(*limit);
         limit.reset();
       }
