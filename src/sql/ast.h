@@ -186,7 +186,8 @@ struct TableRefAst {
   std::string alias;
   std::vector<std::string> column_aliases;
   detail::TreePtr<QueryAst> subquery;
-  bool lateral = false;  // the subquery can read the tables to its left
+  bool lateral = false;  // the subquery, or the list of unnest, can read the tables to its left
+  bool with_ordinality = false;  // unnest(...) WITH ORDINALITY
   bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;

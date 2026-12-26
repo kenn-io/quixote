@@ -336,14 +336,18 @@ struct LargeTexts final : BatchSource {
 void RowsOfTheApplicationDoNotPileUp() {
   const Directory directory;
   constexpr int64_t kTexts = LargeTexts::kBatches * LargeTexts::kEach;
-  const std::function<Query(const Session&, const Query&)> steps[]{
-      [](const Session&, const Query& q) { return q.Limit(kTexts - 1); },
-      [](const Session&, const Query& q) { return q.Select({Col("x"), Col("t"), Col("t").Substr(1, 2).Upper().Alias("u")}).Limit(kTexts - 1); },
-      [](const Session& s, const Query& q) {
+  const std::function<Query(Session&, const Query&)> steps[]{
+      [](Session&, const Query& q) { return q.Limit(kTexts - 1); },
+      [](Session&, const Query& q) { return q.Select({Col("x"), Col("t"), Col("t").Substr(1, 2).Upper().Alias("u")}).Limit(kTexts - 1); },
+      [](Session& s, const Query& q) {
         return q.AsofJoin(Numbers(s, 100, 100).Select({Col("x").Alias("at"), Col("x").Alias("y")}), {}, {}, "x", "at");
       },
-      [](const Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}); },
-      [](const Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); }};
+      [](Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}); },
+      [](Session& s, const Query& q) {
+        s.RegisterQuery("texts", q);
+        return s.Sql("SELECT x, t, unnest([x, x + 1]) AS e FROM texts");
+      },
+      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); }};
   for (const auto& step : steps)
     for (const size_t workers : {1, 4}) {
       auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});

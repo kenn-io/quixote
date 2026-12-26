@@ -54,7 +54,8 @@ their order, and rows in theirs. `last(x ORDER BY y)` in SQL takes the one that
 stands last. So the closing price of a bar is the same in every run, also if
 several trades have its last time. `first()` in descending order gives the first
 of those trades, and not the last one. This holds for a scan, a table or a stream,
-with or without filters, computed columns and a limit. After a join, a
+with or without filters, computed columns and a limit. The rows that `unnest` makes
+stand in the order of the elements. After a join, a
 grouping, a union, a window or a sort, rows have no place of their own, and any
 of those that tie can win. Add another key to the order there.
 
@@ -149,8 +150,13 @@ overflow fails; errors from the input expression still propagate.
 
 Quixote does not check that the values of a decimal column from Arrow have as few
 digits as its type allows. A value with more digits is taken as it is, and a query
-that cannot compute with it exactly raises an error. Cast such a column to a type
-with 38 digits first.
+that cannot compute with it exactly raises an error. This can happen even for a
+row that a join would leave out. Cast such a column to a type with 38 digits first.
+
+Quixote chooses the order of the conditions of a filter. If one of them leaves a row
+out, an error of another one for that row may not appear. For example,
+`length(s || s) > 0` fails for a text of more than 1 GiB, unless a condition such as
+`id < 5` has left out its row.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
