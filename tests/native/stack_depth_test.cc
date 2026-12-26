@@ -28,6 +28,8 @@
 #include "win32.h"
 #else
 #include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 using namespace quixote;
@@ -612,11 +614,39 @@ void StackLeftTest() {
   CHECK(thrown);
   CHECK(detail::DepthLimit(10) == 10 && detail::DepthLimit(1'000'000) < 1'000);
 }
+
+// Threads have stacks of different sizes, and a new one can lie where another one was. None may use the limit of the
+// other. So many levels need twice the small stack.
+void StackOfEachThreadTest() {
+  const auto is_low = [] { return detail::StackIsLow(2 * kSmallStack / detail::kStackPerLevel); };
+  CHECK(!is_low());
+  OnSmallStack([&] {
+    CHECK(is_low());
+    OnSmallStack([&] { CHECK(!is_low()); }, 4 * kSmallStack);
+    CHECK(is_low());
+  });
+  OnSmallStack([&] { CHECK(!is_low()); }, 4 * kSmallStack);
+  OnSmallStack([&] { CHECK(is_low()); });
+  CHECK(!is_low());
+#ifndef _WIN32
+  // A forked child goes on with the stack of the thread that made it, whether that has asked before or not.
+  for (const bool asked : {false, true}) {
+    OnSmallStack([&] {
+      if (asked) CHECK(is_low());
+      const auto child = fork();
+      if (!child) _exit(is_low() && !detail::StackIsLow() ? 0 : 1);
+      int status = 0;
+      CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    });
+  }
+#endif
+}
 }  // namespace
 
 int main() {
   detail::RowsWorthFiltering() = 1;  // Else the pass leaves small tables alone.
   OnSmallStack(StackLeftTest);
+  OnSmallStack(StackOfEachThreadTest, 4 * kSmallStack);
   OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);

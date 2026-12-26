@@ -89,6 +89,9 @@ struct ExprList : std::vector<ExprAst> {
   ExprList& operator=(const ExprList&);
   ExprList& operator=(ExprList&&) noexcept;
   ~ExprList();
+
+ private:
+  void ReleaseDeep() noexcept;  // the arguments of its elements that are deep trees
 };
 
 struct ExprAst {
@@ -131,6 +134,9 @@ inline ExprList::ExprList(const ExprList&) = default;
 inline ExprList::ExprList(ExprList&&) noexcept = default;
 inline ExprList& ExprList::operator=(const ExprList&) = default;
 inline ExprList& ExprList::operator=(ExprList&&) noexcept = default;
+inline ExprList::~ExprList() {
+  if (!empty()) ReleaseDeep();
+}
 
 struct OrderAst {
   ExprAst expr;  // a Star is ORDER BY ALL, always the only entry

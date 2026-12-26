@@ -20,9 +20,6 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 #include "batch.h"
 #include "executor.h"
@@ -109,12 +106,9 @@ struct RuntimeState : MemoryObserver {
     (void)QueryCancelled();  // before it is needed
   }
 
+  // Asked about twenty times for each query, so it must not call the system.
   bool IsForkedChild() const noexcept {
-#ifndef _WIN32
-    return getpid() != owner_pid;
-#else
-    return false;
-#endif
+    return owner_fork_epoch != CurrentForkEpoch();
   }
 
   bool OnWorker() const noexcept {
@@ -1142,9 +1136,7 @@ struct RuntimeState : MemoryObserver {
   // Its lock comes before `mutex`. `closed` here and in the sessions changes under both, or, when the last owner
   // is gone, under `mutex` alone. No statement can be there then, because it needs its session.
   ActiveStatements statements;
-#ifndef _WIN32
-  pid_t owner_pid = getpid();
-#endif
+  const uint64_t owner_fork_epoch = CurrentForkEpoch();
   std::shared_ptr<MemoryLedger> ledger;
   // `io` is for work that ends: files and spilling. `waiting` is for code of the host.
   std::unique_ptr<Executor> cpu, io, waiting;

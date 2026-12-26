@@ -285,7 +285,7 @@ class Parser {
     size_t& d;
     Position pos;
     DepthGuard(size_t& depth, Position p) : d(depth), pos(p) {
-      if (++d > kMaxParseDepth || detail::StackLeft() < detail::kStackReserve)
+      if (++d > kMaxParseDepth || detail::StackIsLow())
         Fail(pos, "SQL nesting depth exceeds limit");
     }
     ~DepthGuard() { --d; }
@@ -3023,7 +3023,7 @@ void SetNesting(QueryAst& query) {
   SetFrom(query, parts);
 }
 
-ExprList::~ExprList() {
+void ExprList::ReleaseDeep() noexcept {
   constexpr uint32_t kRecurse = 32;  // what may be left to the destructors of the elements
   for (auto& element : *this) {
     if (element.nesting <= kRecurse || element.args.empty()) continue;

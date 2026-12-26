@@ -150,7 +150,7 @@ void MemoryLedger::ReleaseSpill(uint64_t bytes, ProfileSlot* op) noexcept {
 }
 
 void MemoryLedger::NotifyRelease() noexcept {
-  if (IsForkedChildChecked()) return;
+  if (IsForkedChild()) return;
   if (auto listener = observer.lock()) listener->MemoryChanged();
 }
 
