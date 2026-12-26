@@ -289,7 +289,9 @@ struct BatchesSource : BatchSource {
 // long as there is memory for all of them. If it runs short after all, they go to disk with the groups.
 void CheckRowsThatWait(const std::filesystem::path& directory) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
-  constexpr size_t kRows = 500;  // Of a batch.
+  // Of a batch. There are many batches for each context, so that one of them always gets its second one early. The
+  // partitions start then.
+  constexpr size_t kRows = 100;
   enum class Path {
     Wait,
     FlushInTheMiddle,
@@ -329,7 +331,7 @@ void CheckRowsThatWait(const std::filesystem::path& directory) {
         auto runtime = Runtime::Make({threads, 1, 128 << 20, directory, 64 << 20});
         Session session(runtime, path == Path::MoreThanExpected ? 3 << 20 : 64 << 20);
         const auto result = [&] {
-          NumericPartitionTestGuard guard(300, 1, 64, path == Path::FlushInTheMiddle ? 256 << 10 : 0,
+          NumericPartitionTestGuard guard(150, 1, 64, path == Path::FlushInTheMiddle ? 256 << 10 : 0,
                                           path == Path::FlushAtTheEnd ? 1 : 0);
           std::optional<uint64_t> estimate = rows;
           if (path == Path::TooMany) estimate = 100'000'000;
