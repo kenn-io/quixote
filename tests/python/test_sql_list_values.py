@@ -70,6 +70,9 @@ def expect_duckdb(session, duck, sql):
     "nullif({'a': 1}, {'a': 1.0})", "nullif({'a': 1}, {'a': 1.5})", "nullif([1, 2], [1.0, 2.5])", "nullif([1.5], [1])", "nullif([], [1])", "nullif([NULL], ['a'])", "nullif({'a': NULL}, {'a': 1})",
     "coalesce(nullif([NULL], [1]), [DATE '2024-01-01'])", "coalesce(nullif({'a': 1, 'b': NULL}, {'a': 1.5, 'b': 7}), {'a': 2, 'b': 'x'})", "coalesce(nullif([[NULL], []], [[1.5], []]), [[X'00']])", "nullif([[], [1]], [[NULL], [1.0]])",
     "coalesce(nullif({'a': 9007199254740993, 'b': NULL}, {'a': 9007199254740992, 'b': NULL}), {'a': 0::DOUBLE, 'b': NULL})::STRUCT(a DOUBLE, b INTEGER)",
+    # The numbers meet in one type before the cast, as they do in a subquery: 1 beside 0.5 is '1.0'.
+    "coalesce(nullif({'a': 1, 'b': NULL}, {'a': 2, 'b': 2}), {'a': 0.5, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "coalesce(nullif({'a': 9007199254740993, 'b': NULL}, {'a': 1, 'b': 2}), {'a': 0.5::DOUBLE, 'b': NULL})::STRUCT(a BIGINT, b DATE)",
+    "coalesce([{'a': 1, 'b': NULL}][1], {'a': 0.5, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "if(true, greatest({'a': 1, 'b': []}, {'a': 0, 'b': []}), {'a': 0.5, 'b': []})::STRUCT(a VARCHAR, b DATE[])",
     "list_contains([1, 2], 2.5)", "list_contains([1.5, 2], 2)", "list_contains([1], 99999999999)", "[1, 2, 2.5][3]",
     "list_contains([], 'x')", "list_contains([NULL], 'x')", "list_contains([], DATE '2024-01-01')", "list_contains([1], 1.0)", "list_contains([], NULL)",
     "[] BETWEEN ['a'] AND ['z']", "['b'] BETWEEN [] AND ['z']", "['b'] BETWEEN ['a'] AND [NULL]", "[1] BETWEEN [0.5] AND [2]", "[2] NOT BETWEEN [] AND [1]", "NULL BETWEEN [1] AND [2]",
@@ -105,10 +108,21 @@ def test_sql_list_and_struct_values_in_statements(session, duck, sql):
     expect_duckdb(session, duck, sql)
 
 
-def test_a_long_chain_of_nullif(session):
-    # Each computes its first argument once. Otherwise the work doubles with every level, as it does in DuckDB.
+def test_deep_values_do_not_double_the_work_with_every_level(session):
+    # These would not end otherwise. In DuckDB it is so for the first.
     sql = f"SELECT {'nullif(' * 40}[i]{', [2.0])' * 40} AS x FROM t ORDER BY i"
     assert pa.table(session.sql(sql).collect())["x"].to_pylist() == [[1], None, [3]]
+    value, kind, expected = "i", "INTEGER", 1
+    for level in range(31):  # Every list is cast to other numbers than the one in it.
+        before, kind = kind, ("DOUBLE", "BIGINT")[level % 2] + "[]" * (level + 1)
+        value, expected = f"[{value}, NULL::{before}]::{kind}", [expected, None]
+    assert pa.table(session.sql(f"SELECT {value} AS x FROM t WHERE i = 1").collect())["x"].to_pylist() == [expected]
+    for name, leaf in (("deep", "INTEGER"), ("other", "DOUBLE")):
+        session.execute(f"CREATE TABLE {name} (s {'STRUCT(a ' * 31}{leaf}{')' * 31})")
+    for right in ("x.s", "y.s"):
+        assert pa.table(session.sql(f"SELECT x.s = {right} AS same FROM deep x, other y").collect()).num_rows == 0
+    session.execute("DROP TABLE deep")
+    session.execute("DROP TABLE other")
 
 
 def test_sql_insert_list_and_struct_values(session, duck):
