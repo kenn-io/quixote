@@ -720,11 +720,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_plan_->operands = DistinctOperands(*plan, *plan_);
       distinct_plan_->input = std::move(plan);
     }
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)  // That grouping makes no partitions.
     // With little memory the limit is low already. Tests that set it want no other reason for partitions.
     if (contexts > 1 && groups_.size() == contexts && input_rows_known_ && input_rows_ / contexts >= GroupCensus::kFewestContextRows &&
         !has_distinct_ && PartitionLimit() > RadixGroupState::kTightActivateGroups &&
         !PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
       census_.emplace(resource_.get());
+#endif
     repeated_ = RepeatedParts::Find(InputPlan());
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     if ((!groups_.empty() || has_distinct_) && budget_->state()->ledger->spill) {
@@ -996,6 +998,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                               RadixGroupState::kTightActivateGroups, RadixGroupState::kActivateGroups);
   }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Adds the new groups of this context to the census. Returns whether there are so many that the partitions should not
   // wait for a context to reach its limit. Call it without the lock: it hashes the groups.
   bool CountGroups(std::size_t index, uint64_t rows) {
@@ -1008,6 +1011,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     census_->Add(context, rows);
     return census_->ManyGroups(limit, input_rows_, groups_.size());
   }
+#endif
 
   // Select once per invocation so the in-memory loop has no per-batch spill
   // accounting, scan-tail handling, or coordination checks.
@@ -1584,7 +1588,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     const bool many_groups = census_ && !reduced && CountGroups(index, selection ? selection->size() : count);
+#endif
     bool wake_all = false;
     {
       StateLock lock(*this);
