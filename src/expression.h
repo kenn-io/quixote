@@ -291,6 +291,9 @@ struct InList {
   std::vector<Int128> integers;
   std::vector<std::string> strings;
   bool has_null = false;
+  // If the numbers lie close together: bit i tells whether `integers.front() + i` is one.
+  std::vector<uint64_t> bits{};
+  void SetBits();  // Once the numbers are complete and sorted.
   bool operator==(const InList&) const = default;
 };
 struct HostAggregate;
