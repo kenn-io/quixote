@@ -792,8 +792,7 @@ void SeriesTests() {
   CHECK(small.Sql("SELECT 1 FROM (SELECT count(*) AS c FROM range(20000000) r WHERE r % 2 = 0) q WHERE c = 10000000")
             .Collect().num_rows() == 1);
   // These would run for hours, so they can only end because they are cancelled.
-  for (const auto* sql : {"SELECT * FROM range(1000000000000)", "SELECT sum(r) FROM range(1000000000000) r",
-                          "SELECT sum(len(generate_series(DATE '0001-01-01' + r::INTEGER, DATE '290000-01-01', INTERVAL 1 MONTH))) FROM range(100000) r"}) {
+  for (const auto* sql : {"SELECT * FROM range(1000000000000)", "SELECT sum(r) FROM range(1000000000000) r"}) {
     auto stream = small.Sql(sql).Stream();
     const bool has_rows = std::string_view(sql).starts_with("SELECT *");
     if (has_rows) CHECK(stream.Next()->num_rows() > 0);

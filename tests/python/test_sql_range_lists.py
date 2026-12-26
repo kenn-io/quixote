@@ -118,7 +118,8 @@ def test_lists_that_are_too_long():
     with make_runtime(cpu_threads=2, memory_limit=2 * limit) as runtime, qe.Session(runtime, query_memory_limit=limit) as session:
         session.register("t", T)
         # One row has more than the query may use, and so do many rows together.
-        for expression in ("range(1000000000)", "len(range(1000000000))", "range(id, id + 1000000000)", "generate_series(1, 9000000 + id)"):
+        for expression in ("range(1000000000)", "len(range(1000000000))", "range(id, id + 1000000000)", "generate_series(1, 9000000 + id)",
+                           "generate_series(DATE '0001-01-01' + id::INTEGER, DATE '290000-01-01', INTERVAL 1 MONTH)"):
             with pytest.raises(qe.ResourceLimitError, match="memory limit"):
                 session.sql(f"SELECT {expression} FROM t").collect()
         # No memory would do for these, as a list counts its elements with 32 bits.

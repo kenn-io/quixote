@@ -14,13 +14,15 @@ struct Series {
   bool operator==(const Series&) const = default;
 };
 
-// Calls fn(value) for each value of a series with steps of months.
-template <class Fn>
-void EachInCalendar(const Series& series, int64_t months, bool with_stop, const Fn& fn) {
+// Adds the values of a series with steps of months. Each depends on the one before it, so nobody knows their number.
+void AddMonthly(const Series& series, int64_t months, bool with_stop, std::pmr::vector<int64_t>& out, StopCheck& stop) {
   const bool up = months > 0;
   for (std::optional<int64_t> value = series.start;
        value && ((up ? *value < series.stop : *value > series.stop) || (with_stop && *value == series.stop));
-       value = NextInCalendar(*value, {months, series.step})) fn(*value);
+       value = NextInCalendar(*value, {months, series.step})) {
+    stop.Add(sizeof(int64_t));
+    out.push_back(*value);
+  }
 }
 }  // namespace
 
@@ -51,7 +53,9 @@ Vector MakeSeriesLists(KernelScratch& scratch, size_t slot, const BoundExpr& exp
   out.errors.assign((count + 7) / 8, 0);
   bool errors = false;
 
-  // First the length of each list. Rows with the same series as the one before share its list, as all do for constants.
+  // First the length of each list, or the list itself in steps of months. Rows with the same series as the one before
+  // share its list, as all do for constants.
+  out.values.clear();
   std::optional<Series> last;
   NestedRow list{.packed_fields = nested.fields.data()};
   uint64_t total = 0;
@@ -62,9 +66,8 @@ Vector MakeSeriesLists(KernelScratch& scratch, size_t slot, const BoundExpr& exp
     if (failed) return bits::SetBitTo(out.errors.data(), static_cast<int64_t>(row), errors = true);
     if (const auto series = series_of(row); last != series) {
       last = series;
-      uint64_t size = 0;
-      if (months) EachInCalendar(series, months, with_stop, [&](int64_t) { stop.Add(sizeof(int64_t)); ++size; });
-      else size = SeriesLength(series.start, series.stop, series.step, with_stop);
+      if (months) AddMonthly(series, months, with_stop, out.values, stop);
+      const auto size = months ? out.values.size() - total : SeriesLength(series.start, series.stop, series.step, with_stop);
       if (size > INT32_MAX)
         throw EngineError(ErrorCode::ResourceLimit, std::string(with_stop ? "generate_series" : "range") + " makes a list of " + std::to_string(size) +
                                                         " elements, but a list can have at most " + std::to_string(INT32_MAX));
@@ -75,17 +78,15 @@ Vector MakeSeriesLists(KernelScratch& scratch, size_t slot, const BoundExpr& exp
     nested.rows[row] = list;
   });
 
-  // This fails if there is no memory for them, before anything is written.
-  out.values.resize(total);
-  uint64_t filled = 0;
-  each_row([&](uint64_t row) {
-    const auto& made = nested.rows[row];
-    if (!made.size || made.row != filled) return;
-    const auto series = series_of(row);
-    auto* to = out.values.data() + filled;
-    if (months) {
-      EachInCalendar(series, months, with_stop, [&](int64_t value) { stop.Add(sizeof(int64_t)); *to++ = value; });
-    } else {
+  if (!months) {
+    // This fails if there is no memory for them, before anything is written.
+    out.values.resize(total);
+    uint64_t filled = 0;
+    each_row([&](uint64_t row) {
+      const auto& made = nested.rows[row];
+      if (!made.size || made.row != filled) return;
+      const auto series = series_of(row);
+      auto* to = out.values.data() + filled;
       constexpr uint64_t kBlock = 1 << 16;
       for (uint64_t i = 0; i < made.size; i += kBlock) {
         const auto n = std::min(kBlock, made.size - i);
@@ -93,9 +94,9 @@ Vector MakeSeriesLists(KernelScratch& scratch, size_t slot, const BoundExpr& exp
         // Wraps on the way to a value that fits.
         for (uint64_t k = i; k < i + n; ++k) to[k] = static_cast<int64_t>(static_cast<uint64_t>(series.start) + k * static_cast<uint64_t>(series.step));
       }
-    }
-    filled += made.size;
-  });
+      filled += made.size;
+    });
+  }
   nested.fields.front() = {.kind = Vector::Integers, .values = reinterpret_cast<const std::byte*>(out.values.data())};
   return {.validity = out.validity.data(), .errors = errors ? out.errors.data() : nullptr, .nested_rows = nested.rows.data()};
 }
