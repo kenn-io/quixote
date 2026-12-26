@@ -169,6 +169,9 @@ struct NamedWindowAst {
 struct SelectItemAst {
   ExprAst expr;
   std::string alias;
+  // Set only by the planner, for an item without an alias whose expression it has replaced: the name of the output, which
+  // came from the text. Unlike an alias, no clause of the same SELECT can mean the item by it.
+  std::string label;
   // For a star: * EXCLUDE (column, ...) REPLACE (expression AS name, ...). The
   // expressions are the star's args, where every walk over the tree finds them.
   std::vector<ExprAst> exclude;
