@@ -337,7 +337,7 @@ void TheTableDecidesAboutInt96() {
   CHECK(Ask(session, "SELECT sum(id) FROM t") == Lines{"10"});
   CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)session.Sql(texts).Collect(); }), "\"t\" has an INT96 timestamp outside of the range of its type timestamp(ns)"));
   for (const auto& type : {Type(Type::Int64), Type(Type::Date32), Type::Time(TimeUnit::Nano)})
-    CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(type); }), "is timestamp(ns)"));
+    CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(type); }), "is timestamp(us)"));
 }
 
 void OtherTypesAreErrors() {

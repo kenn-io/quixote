@@ -270,7 +270,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as nanoseconds without a time zone. That reaches from 1677 to 2262, and any other value is an error. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as microseconds without a time zone. Further digits, which files of Impala and Hive can have, are cut off. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
@@ -305,6 +305,8 @@ files are unsupported.
   group whose latest date is too early. Quixote writes these statistics for
   every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- Bounds of INT96 timestamps are not used, because programs wrote them in different orders.
+  So a condition on such a column reads all of its pages.
 - Bounds of a text also decide conditions on its beginning, such as
   `left(code, 2) = '17'`. For `substr(name, start, length)`, the smallest and
   the largest text have to agree on all characters before `start`.

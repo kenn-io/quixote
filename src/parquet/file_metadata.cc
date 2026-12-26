@@ -151,7 +151,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
   }
   if (field.type == format::Type::INT96 && !field.__isset.logicalType && !field.__isset.converted_type) {
     encoding = {8, false, kInt96Bytes};
-    return Type::Timestamp(TimeUnit::Nano);
+    return Type::Timestamp(TimeUnit::Micro);  // Nanoseconds would end in 2262, and many files have the year 9999.
   }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
     Unsupported(TypeInFile(field));
