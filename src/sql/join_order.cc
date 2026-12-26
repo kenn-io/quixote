@@ -180,6 +180,26 @@ struct EquivClass {
   }
 };
 
+// The domains of a shared key in the joins of all sets of the leaves that have it.
+struct KeyDomains {
+  std::vector<uint32_t> leaves;  // Their bits in a mask.
+  std::vector<ColumnDomain> sets{{}};  // Bit i stands for leaves[i]. The empty set has none.
+  void Add(uint32_t leaf, const ColumnDomain& domain) {
+    leaves.push_back(leaf);
+    const size_t before = sets.size();
+    sets.push_back(domain);
+    for (size_t set = 1; set < before; ++set) sets.push_back(SharedDomain(sets[set], domain));
+  }
+  const ColumnDomain* In(uint32_t mask) const {
+    size_t set = mask >> leaves.front() & (sets.size() - 1);
+    if (leaves.back() - leaves.front() >= leaves.size()) {  // There are others between them.
+      set = 0;
+      for (size_t i = 0; i < leaves.size(); ++i) set |= size_t{mask >> leaves[i] & 1} << i;
+    }
+    return set ? &sets[set] : nullptr;
+  }
+};
+
 struct DirectEq {
   size_t pred_idx = 0;
   uint32_t lhs_mask = 0;
@@ -782,20 +802,12 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
 
       // The domain of each shared key in a join of any of these leaves. Nine tables with one common key have 18,000
       // pairs of such joins to look at, so nothing of this is worked out again for each.
-      std::vector<std::vector<std::optional<ColumnDomain>>> domains(equiv_classes.size());
-      for (size_t c = 0; c < equiv_classes.size(); ++c) {
-        if (!(equiv_classes[c].leaf_mask & local_to_global[num_masks - 1])) continue;
-        domains[c].resize(num_masks);
-        for (const auto& m : equiv_classes[c].members) {
-          const int local = global_to_local[m.leaf];
-          if (local >= 0) domains[c][uint32_t{1} << local] = m.domain;
-        }
-        for (uint32_t m = 1; m < num_masks; ++m) {
-          const uint32_t last = std::bit_floor(m);
-          if (m == last) continue;
-          const auto &before = domains[c][m ^ last], &added = domains[c][last];
-          domains[c][m] = before && added ? SharedDomain(*before, *added) : before ? before : added;
-        }
+      std::vector<KeyDomains> domains;
+      for (const auto& ec : equiv_classes) {
+        KeyDomains key;
+        for (uint32_t l = 0; l < k; ++l)
+          if (const auto m = std::ranges::find(ec.members, comp[l], &EquivMember::leaf); m != ec.members.end()) key.Add(l, m->domain);
+        if (key.leaves.size() > 1) domains.push_back(std::move(key));
       }
       std::vector<std::pair<ColumnDomain, ColumnDomain>> keys;
 
@@ -832,7 +844,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
 
         keys.clear();
         for (const auto& domain : domains)
-          if (!domain.empty() && domain[s1] && domain[s2]) keys.emplace_back(*domain[s1], *domain[s2]);
+          if (const auto *a = domain.In(s1), *b = domain.In(s2); a && b) keys.emplace_back(*a, *b);
         for (const auto& de : direct_eqs) {
           if ((de.lhs_mask & g1) == de.lhs_mask && (de.rhs_mask & g2) == de.rhs_mask) {
             keys.emplace_back(de.lhs, de.rhs);
