@@ -566,9 +566,14 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
 
 // The declared primary key of a table, as a dependency over this reference's columns. `cols` are those of `table`
 // in its order. A file can have others than when it was registered, or the same ones in another order. So the key goes
-// by name, and as when it was declared, each of its columns has to be there.
-std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const Schema& table, const std::vector<ColumnRef>& cols) {
+// by name, and as when it was declared, each of its columns has to be there. A query that needs none of them can go on
+// if one cannot be read now.
+std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const Schema& table, const std::vector<ColumnRef>& cols,
+                                        const detail::UnreadColumns* unread) {
   if (obj.primary_key.empty()) return {};
+  if (unread)
+    for (const auto& name : obj.primary_key)
+      if (std::ranges::any_of(*unread, [&](const auto& column) { return detail::FoldAscii(column.name) == detail::FoldAscii(name); })) return {};
   std::vector<std::string> key;
   try {
     key = detail::ResolvePrimaryKey(obj.name, table, obj.primary_key);
@@ -591,7 +596,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     std::vector<ColumnRef> cols;
     const Query table = q;
     q = RenameToFresh(st, table, std::move(qualifier), cols, col_aliases, unread);
-    auto keys = DeclaredKeys(obj, table.schema(), cols);
+    auto keys = DeclaredKeys(obj, table.schema(), cols, unread);
     Relation rel{q, std::move(cols), std::move(keys)};
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
     return rel;
