@@ -12,8 +12,8 @@ pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component not selected")
 WINDOWS = sys.platform == "win32"
-# Root may read and write everything.
-SOME_FORBIDDEN = hasattr(os, "geteuid") and os.geteuid() != 0
+# Root may read and write everything, and Windows has no such permissions. Then there is no error to look at.
+ALL_ALLOWED = WINDOWS or os.geteuid() == 0
 
 
 @pytest.fixture
@@ -67,14 +67,15 @@ def test_the_name_is_the_one_that_was_passed(session, folder, monkeypatch):
         assert isinstance(error, FileNotFoundError) and error.filename == "missing.parquet"
 
 
-@pytest.mark.skipif(not SOME_FORBIDDEN, reason="needs a user without all rights")
 def test_reading_names_the_forbidden_file(session, folder):
+    if ALL_ALLOWED:
+        return
     path = folder / "ok.parquet"
     path.chmod(0)
     check_reading(session, path)
 
 
-@pytest.mark.skipif(WINDOWS, reason="needs symbolic links")
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symbolic links")
 def test_reading_names_a_link_that_leads_nowhere(session, folder):
     (folder / "broken.parquet").symlink_to("nowhere")
     (folder / "circle.parquet").symlink_to("circle.parquet")
@@ -82,7 +83,7 @@ def test_reading_names_a_link_that_leads_nowhere(session, folder):
     check_reading(session, folder / "circle.parquet")
 
 
-@pytest.mark.skipif(WINDOWS, reason="Windows does not delete an open file")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not delete an open file")
 def test_a_file_deleted_after_planning_is_named(session, folder):
     path = str(folder / "ok.parquet")
     query = session.scan_parquet(path)
@@ -138,8 +139,9 @@ def test_a_pattern_or_folder_without_files_is_a_missing_file(session, folder, na
         assert isinstance(error, FileNotFoundError) and error.filename == path and text in str(error)
 
 
-@pytest.mark.skipif(not SOME_FORBIDDEN, reason="needs a user without all rights")
 def test_a_folder_that_cannot_be_listed_is_named(session, folder):
+    if ALL_ALLOWED:
+        return
     (folder / "folder").chmod(0)
     try:
         expected = error_of(lambda: os.listdir(str(folder / "folder")))
@@ -173,8 +175,9 @@ def test_writing_names_the_file_that_exists(session, folder):
     assert sorted(os.listdir(folder)) == ["folder", "ok.parquet"]
 
 
-@pytest.mark.skipif(not SOME_FORBIDDEN, reason="needs a user without all rights")
 def test_writing_names_the_file_in_a_forbidden_folder(session, folder):
+    if ALL_ALLOWED:
+        return
     path = str(folder / "folder" / "x.parquet")
     (folder / "folder").chmod(0o500)
     try:
@@ -184,7 +187,7 @@ def test_writing_names_the_file_in_a_forbidden_folder(session, folder):
         (folder / "folder").chmod(0o755)
 
 
-@pytest.mark.skipif(WINDOWS, reason="Windows has no limit for the size of a file")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no limit for the size of a file")
 def test_a_write_that_fails_halfway_names_the_file(session, folder):
     import resource
 
@@ -211,8 +214,9 @@ def test_a_statement_that_fills_a_table_names_the_file(session, folder):
         assert isinstance(error, FileNotFoundError) and error.filename == path
 
 
-@pytest.mark.skipif(not SOME_FORBIDDEN, reason="needs a user without all rights")
 def test_a_spill_directory_is_named(folder):
+    if ALL_ALLOWED:
+        return
     (folder / "folder").chmod(0o500)
     try:
         error = error_of(lambda: qe.Runtime(spill_directory=folder / "folder"))

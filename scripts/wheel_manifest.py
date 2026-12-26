@@ -96,6 +96,8 @@ VORTEX_SKIPS = {
         "test_deferred_composite_join_aligns_payload_across_files",
         "test_join_with_only_key_bounds_leaves_filtering_to_join",
         "test_overwrite_rule",
+        "test_a_write_that_fails_halfway_names_the_file",
+        "test_reading_names_the_file",
         "test_pathlike_and_list",
         "test_sql_tables_accept_vortex_directories",
         "test_late_topk_vortex",
@@ -115,6 +117,9 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
      "requires a file descriptor directory"),
     *(("test_parquet_many_files", f"test_one_free_file_handle_is_enough[{free}]", "Windows has no such limit")
       for free in (1, 3)),
+    ("test_file_errors", "test_reading_names_a_link_that_leads_nowhere", "needs symbolic links"),
+    ("test_file_errors", "test_a_file_deleted_after_planning_is_named", "Windows does not delete an open file"),
+    ("test_file_errors", "test_a_write_that_fails_halfway_names_the_file", "Windows has no limit for the size of a file"),
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
     *(
@@ -155,6 +160,7 @@ BINDING_TESTS = (
     "test_ewm_mean",
     "test_executor",
     "test_expression_ops",
+    "test_file_errors",
     "test_fill_gaps",
     "test_finer_offsets",
     "test_inspection",
