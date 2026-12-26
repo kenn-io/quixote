@@ -1162,12 +1162,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::ListElement) { result->type = item; name = "list_element"; }
     if (node.op >= Op::ListContains) {
       name = node.op == Op::ListContains ? "list_contains" : node.op == Op::ListPosition ? "list_position" : "list_any";
-      result->type = node.op == Op::ListPosition ? Type::Int32 : Type::Boolean;
+      result->type = node.op == Op::ListPosition ? Type::Int64 : Type::Boolean;
       if (node.right) {
         result->right = Bind(*node.right, input, false, extract).expr;
         const auto& needle = result->right->type;
         const bool texts = (item.is_text() && needle.is_text()) || (item.is_binary() && needle.is_binary());
-        const bool numbers = node.op == Op::ListContains && ((node.value && CanBeEqual(item, needle)) || (item.integer_bits() && needle.integer_bits()));
+        const bool numbers = node.op == Op::ListContains ? (node.value && CanBeEqual(item, needle)) || (item.integer_bits() && needle.integer_bits())
+                                                         : item.id() == TypeId::Decimal128 && needle.id() == TypeId::Decimal128;
         if (item.is_nested() ? !SameValues(item, needle) : needle != item && !texts && !numbers)
           throw EngineError(ErrorCode::Type, std::string(name) + " requires a compatible " + (item.is_nested() ? "" : "scalar ") + "needle");
       }

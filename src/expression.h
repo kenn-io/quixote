@@ -356,7 +356,8 @@ struct ExprAccess {
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.
   static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
-  // The place of a value in a list, from 1, or that of a NULL. The value has the type of the elements, here and below.
+  // The place of a value in a list, from 1, or that of a NULL. The value has the type of the elements, here and below,
+  // but decimals can differ in their precision and scale.
   static Expr ListPosition(Expr list, Expr value);
   // `value < ANY(list)` and the like: true if the value and an element are in one of these orders, NULL if one is
   // NULL and that could be, and else false, also for no list.

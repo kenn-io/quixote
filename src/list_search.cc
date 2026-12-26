@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "list_search.h"
 
+#include "decimal.h"
 #include "kernels_ext.h"
 #include "kernels_visit.h"
 #include "nested.h"
@@ -32,7 +33,8 @@ int64_t OrderBit(int order) { return order < 0 ? ExprAccess::kBefore : order > 0
 class ListSearch {
  public:
   ListSearch(const BoundExpr& expr, const Vector& lists, const Vector& values, uint64_t count, Selection selection, const QueryState* query)
-      : type_(expr.left->type), item_(type_.value_field().type), lists_(lists), values_(values), count_(count), selection_(selection),
+      : type_(expr.left->type), item_(type_.value_field().type), value_type_(expr.right->type), lists_(lists), values_(values),
+        count_(count), selection_(selection), scales_differ_(item_.id() == TypeId::Decimal128 && item_.scale() != value_type_.scale()),
         orders_(expr.op == Op::ListAny ? expr.value : int64_t{ExprAccess::kSame}), stop_(query, "search in lists cancelled") {}
 
   // The lists of a column, whose elements lie together.
@@ -45,7 +47,11 @@ class ListSearch {
     const auto elements = ColumnVector(item_, lists_.nested_column->children->columns.front());
     if (item_.has_byte_offsets())
       return Compare(elements, store, [&](uint64_t row) { return *ReadString(values_, row); },
-                     [&](std::string_view value, uint64_t place) { return value.compare(*ReadString(elements, place)); });
+                     [&](std::string_view value, uint64_t place) {
+                       const auto element = *ReadString(elements, place);
+                       stop_.Add(std::min(value.size(), element.size()));
+                       return value.compare(element);
+                     });
     VisitTypedValues(item_, elements, [&](const auto& read) {
       // Numbers without a sign lie in the same 64 bits as those with one.
       using Value = decltype(read(0));
@@ -58,6 +64,8 @@ class ListSearch {
       if (item_.is_floating())
         Compare(elements, store, [&](uint64_t row) { return FloatValue(ReadLane(values_, row), item_); },
                 [&](double value, uint64_t place) { return FloatCompare(value, FloatValue(read(place), item_)); });
+      else if (scales_differ_)
+        Compare(elements, store, [&](uint64_t row) { return ReadLane(values_, row); }, [&](Int128 value, uint64_t place) { return OrderDecimal(value, read(place)); });
       else if (item_ == Type::UInt64) numbers(uint64_t{});
       else numbers(Value{});
     });
@@ -74,9 +82,11 @@ class ListSearch {
       found.size = ListSize(list);
       if (found.size && error(values_)) return store(row, found, true);
       found.given = found.size && IsValid(values_, row);
-      const auto value = found.given ? CellAt(item_, values_, row) : CellValue{};
+      const auto value = found.given ? CellAt(value_type_, values_, row) : CellValue{};
       Scan(found, [&](uint64_t i) { return ChildAt(type_, list, i); }, [](const CellValue& element) { return element.valid; },
-           [&](const CellValue& element) { return CompareCells(item_, value, element, &stop_); });
+           [&](const CellValue& element) {
+             return scales_differ_ ? OrderDecimal(value.number, element.number) : CompareCells(item_, value, element, &stop_);
+           });
       store(row, found, false);
     });
   }
@@ -87,10 +97,14 @@ class ListSearch {
     if (selection_) for (const uint64_t row : *selection_) fn(row);
     else for (uint64_t row = 0; row < count_; ++row) fn(row);
   }
+  int OrderDecimal(Int128 value, Int128 element) const { return CompareDecimal(value, value_type_.scale(), element, item_.scale()); }
   // Fills in `match` and `null`.
   template <class At, class Valid, class Order>
-  void Scan(Found& found, const At& at, const Valid& valid, const Order& order) const {
+  void Scan(Found& found, const At& at, const Valid& valid, const Order& order) {
+    constexpr uint64_t kBlock = 1 << 16;
     for (uint64_t i = 0; i < found.size; ++i) {
+      // One list can have billions of elements, also if all are NULL.
+      if (i % kBlock == 0) stop_.Add(std::min(kBlock, found.size - i) * sizeof(int64_t));
       const auto element = at(i);
       if (!valid(element)) {
         if (found.null < 0) found.null = static_cast<int64_t>(i);
@@ -123,9 +137,11 @@ class ListSearch {
 
   const Type& type_;
   const Type& item_;
+  const Type& value_type_;
   const Vector &lists_, &values_;
   const uint64_t count_;
   const Selection selection_;
+  const bool scales_differ_;  // decimals that are compared without a common type, which could need more than 38 digits
   const int64_t orders_;
   StopCheck stop_;
 };

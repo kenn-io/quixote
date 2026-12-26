@@ -1945,17 +1945,41 @@ std::pair<BoundVal, BoundVal> UnifyWithElements(PlannerState& st, BoundVal list,
   if (value.is_untyped_null) value = CoerceTo(st, std::move(value), type, pos);
   NarrowComparisonLiterals(element, {&value, 1});
   std::tie(value, element) = UnifyForCompare(st, std::move(value), std::move(element), pos);
-  if (value.type != element.type) {  // decimals of two scales
-    const auto common = CommonSqlType(value.type, element.type, pos);
-    value = CoerceTo(st, std::move(value), common, pos);
-    element.type = common;
-  }
   if (element.type != type) list = CoerceTo(st, std::move(list), Type::List(element.type), pos);
   return {std::move(list), std::move(value)};
 }
 
+static Expr IsOneOf(PlannerState& st, BoundVal probe, std::vector<BoundVal> items, Position pos);
+
+// value = ANY(list) for a list of constants, as the faster value IN (...). They have become elements of the list by now:
+// [1, '1.5'] is [1, 2]. Nothing if there are others, or if the value and the elements have types that a list compares in
+// another way.
+static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, const BoundVal& list, bool with_nulls, Position pos) {
+  if (list.is_untyped_null || value.is_untyped_null || HasNoType(PartOf(list.untyped_parts, "")) || (st.inferred_params && st.params.empty())) return {};
+  const auto& node = detail::ExprAccess::Get(list.expr);
+  const Type type = list.type.value_field().type;
+  const bool numbers = IsNumeric(value.type) && IsNumeric(type) && (type != Type::Float32 || value.type.is_floating());
+  const bool comparable = value.type == type || numbers || (value.type.is_text() && type.is_text()) || (value.type.is_binary() && type.is_binary());
+  if (node.op != detail::Op::ListPack || node.fields.empty() || type.is_nested() || !comparable) return {};
+  std::vector<BoundVal> items;
+  bool fit = value.type.integer_bits() && type.integer_bits();
+  for (const auto& [_, field] : node.fields) {
+    items.push_back(FoldConstantVal(st, {detail::ExprAccess::Share(field), type}));
+    const auto& item = detail::ExprAccess::Get(items.back().expr);
+    if (item.op == detail::Op::TypedNull && with_nulls) continue;
+    if (item.op != detail::Op::Literal) return {};
+    fit = fit && type != Type::UInt64 && detail::FitsInteger(item.value, value.type);
+  }
+  // Integers get the type of the value, so that a column is compared as it is stored.
+  if (fit)
+    for (auto& item : items) item = CoerceTo(st, std::move(item), value.type, pos);
+  return IsOneOf(st, value, std::move(items), pos);
+}
+
 // Whether a list contains a value.
 Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  // IN does not know the answer if there is a NULL, but a list does not contain it.
+  if (auto in = InConstants(st, value, list, false, pos)) return std::move(*in);
   const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
   if (!open && !list.type.value_field().type.is_nested())
     return FindIn(st, detail::Op::ListContains, list.expr, std::move(value), list.type.value_field().type, pos);
@@ -1967,6 +1991,8 @@ Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
 Expr CompareWithElements(PlannerState& st, BoundVal value, const std::string& op, bool all, BoundVal list, Position pos) {
   using enum detail::ExprAccess::Order;
   if (!list.is_untyped_null && !list.type.is_list()) Fail(pos, "ANY, SOME and ALL require a subquery or a list, got " + list.type.ToString(), ErrorCode::Type);
+  if (op == (all ? "!=" : "="))
+    if (auto in = InConstants(st, value, list, true, pos)) return all ? in->Not() : std::move(*in);
   std::tie(list, value) = UnifyWithElements(st, std::move(list), std::move(value), pos);
   const int64_t orders = op == "=" ? kSame : op == "!=" ? kBefore | kAfter : op == "<" ? kBefore : op == "<=" ? kBefore | kSame : op == ">" ? kAfter : kAfter | kSame;
   if (!all) return detail::ExprAccess::ListAny(list.expr, value.expr, orders);
@@ -2675,6 +2701,27 @@ FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFram
   return detail::ExprAccess::Make(std::move(exact));
 }
 }  // namespace
+
+// Whether `probe` is one of `items`, or NULL if it is not and one of them is.
+static Expr IsOneOf(PlannerState& st, BoundVal probe, std::vector<BoundVal> items, Position pos) {
+  NarrowComparisonLiterals(probe, items);
+  const auto type = UnifyComparisonList(st, probe, items, pos);
+  if (type && (type->id() == TypeId::Timestamp || type->is_time()))
+    if (auto ticks = InTicks(probe.expr, *type, items)) return std::move(*ticks);
+  // Prefer fast Expr::IsIn when all items are literals of a supported type.
+  if (type && IsIsInSupportedType(*type)) {
+    std::vector<InValue> values;
+    for (const auto& item : items) {
+      auto value = TryExprToInValue(item, *type);
+      if (!value) break;
+      values.push_back(std::move(*value));
+    }
+    if (values.size() == items.size()) return probe.expr.IsIn(std::move(values));
+  }
+  std::vector<Expr> exprs;
+  for (auto& item : items) exprs.push_back(std::move(item.expr));
+  return detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
+}
 
 WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
                             std::optional<Type> order_type) {
@@ -3399,42 +3446,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr res = ticks->In();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
-      NarrowComparisonLiterals(probe, items);
-      const std::optional<Type> unified = UnifyComparisonList(st, probe, items, ast.pos);
-      if (!unified) {
-        std::vector<Expr> exprs;
-        exprs.reserve(items.size());
-        for (auto& it : items) exprs.push_back(std::move(it.expr));
-        Expr res = detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
-        if (ast.flag) res = res.Not();
-        return {std::move(res), Type::Boolean, false, nullptr};
-      }
-      const Type target = *unified;
-
-      if (auto ticks = target.id() == TypeId::Timestamp || target.is_time() ? InTicks(probe.expr, target, items) : std::nullopt)
-        return {ast.flag ? ticks->Not() : std::move(*ticks), Type::Boolean, false, nullptr};
-      // Prefer fast Expr::IsIn when all items are literals of a supported type.
-      bool can_use_isin = IsIsInSupportedType(target);
-      std::vector<InValue> in_vals;
-      if (can_use_isin) {
-        in_vals.reserve(items.size());
-        for (const auto& it : items) {
-          auto iv = TryExprToInValue(it, target);
-          if (!iv) { can_use_isin = false; break; }
-          in_vals.push_back(std::move(*iv));
-        }
-      }
-      Expr res = Lit(false);
-      if (can_use_isin) {
-        res = probe.expr.IsIn(std::move(in_vals));
-      } else {
-        std::vector<Expr> exprs;
-        exprs.reserve(items.size());
-        for (auto& it : items) exprs.push_back(std::move(it.expr));
-        res = detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
-      }
-      if (ast.flag) res = res.Not();
-      return {std::move(res), Type::Boolean, false, nullptr};
+      Expr res = IsOneOf(st, std::move(probe), std::move(items), ast.pos);
+      return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
     }();
 
     case ExprKind::Case: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4306,7 +4319,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto pos = ast.args[1].pos;
         if (contains) return {FindInList(st, std::move(l), std::move(value), pos), Type::Boolean, false, nullptr};
         const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
-        return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int32, false, nullptr};
+        return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int64, false, nullptr};
       }();
       if ((fn == "__compare_any" || fn == "__compare_all") && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);

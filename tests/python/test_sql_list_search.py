@@ -87,6 +87,57 @@ def test_searches(session, duck, value):
     expect_duckdb(session, duck, f"SELECT id, {value} AS x FROM t ORDER BY id")
 
 
+@pytest.mark.parametrize(
+    "items",
+    ["[1, '1.5']", "[1, 2.5]", "[1, NULL, '2.4']", "[2, '2']", "[1e0, 9007199254740993]", "[-1, 18446744073709551615]", "[1.50, 2]", "[1 + 1, 5]"],
+)
+def test_constants_become_elements_first(session, duck, items):
+    """[1, '1.5'] is a list of the integers 1 and 2."""
+    for value in ("1", "2", "1.5", "2.5", "i", "i + 0.5", "i::DOUBLE", "9007199254740992", "i::DECIMAL(9, 2)"):
+        found = f"{value} IN {items} AS a, {value} = ANY({items}) AS b, {value} <> ALL({items}) AS c, list_position({items}, {value}) AS d"
+        expect_duckdb(session, duck, f"SELECT id, {found} FROM t ORDER BY id")
+
+
+@pytest.mark.parametrize(
+    ("value", "constant", "column"),
+    [
+        ("1", "['01', '2024-01-02']", "t"),
+        ("1.5", "[1, '1.5']", "n"),
+        ("DATE '2024-01-02'", "['01', '2024-01-02']", "t"),
+        ("'2024-01-02'", "[DATE '2024-01-02']", "d"),
+        ("TIMESTAMP '2024-01-02 00:00:01'", "[DATE '2024-01-02']", "d"),
+    ],
+)
+def test_a_constant_list_answers_like_a_stored_one(value, constant, column):
+    days = pa.array([[datetime.date(2024, 1, 2)]], pa.list_(pa.date32()))
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("c", pa.table({"n": [[1, 2]], "t": [["01", "2024-01-02"]], "d": days}))
+        query = f"SELECT {value} IN {constant} AS a, {value} IN {column} AS b, list_contains({constant}, {value}) AS c FROM c"
+        row = pa.table(session.sql(query).collect()).to_pylist()[0]
+    assert row["a"] == row["b"] == row["c"]
+
+
+def test_decimals_of_any_scale(session, duck):
+    big = "99999999999999999999999999999999999999"
+    for items, value in [
+        ("[1::DECIMAL(38,0)]", "1::DECIMAL(38,1)"),
+        ("[(i + 0.5)::DECIMAL(38,20), NULL]", "(i + 0.50)::DECIMAL(12,2)"),
+        ("[i::DECIMAL(9,2), 2]", "i::DECIMAL(38,0)"),
+        ("[[1.5]]", "[1.50::DECIMAL(5,2)]"),
+    ]:
+        found = f"list_position({items}, {value}) AS a, list_contains({items}, {value}) AS b, {value} IN {items} AS c, {value} = ANY({items}) AS d"
+        expect_duckdb(session, duck, f"SELECT id, {found}, {value} < ANY({items}) AS e, {value} >= ALL({items}) AS f FROM t ORDER BY id")
+    # These have no common type in 38 digits. DuckDB rounds 1.5 to 2 and finds it at place 1, and cannot compare the others.
+    query = f"""SELECT list_position([1.5::DECIMAL(38,1), 2], 2::DECIMAL(38,0)) AS a, list_position([{big}::DECIMAL(38,0)], 0.1::DECIMAL(38,30)) AS b,
+      0.1::DECIMAL(38,30) < ALL([{big}::DECIMAL(38,0)]) AS c, 2::DECIMAL(38,0) = ANY([1.5::DECIMAL(38,1)]) AS d, list_contains([1.5::DECIMAL(38,1)], 2::DECIMAL(38,0)) AS e"""
+    assert pa.table(session.sql(query).collect()).to_pylist() == [{"a": 2, "b": None, "c": True, "d": False, "e": False}]
+
+
+def test_types(session):
+    result = pa.table(session.sql("SELECT list_position(l, i) AS a, i = ANY(l) AS b, len(l) AS c FROM t").collect())
+    assert result.schema.types == [pa.int64(), pa.bool_(), pa.int64()]
+
+
 def test_in_other_clauses(session, duck):
     for query in (
         "SELECT a.id, b.id AS o FROM t a JOIN t b ON a.i = ANY(b.l) ORDER BY 1, 2",
