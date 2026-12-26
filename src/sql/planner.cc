@@ -1158,7 +1158,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
         if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
-            !IsSubqueryCorrelated(st, p.subquery, outer_names)) {
+            !ReadsOuter(st, p.subquery, outer_names)) {
           const size_t idx = *deps.begin();
           const OuterScope scope(st, outer_names, *p.subquery);
           Relation inner = PlanQuery(st, *p.subquery);
@@ -3869,8 +3869,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     }
     Query q = rel.query.Select(std::move(proj_exprs));
     if (sel.distinct) q = q.Distinct();
-    if (limit || offset) q = LimitForDomain(st, q, rows->keys, std::move(sort_keys), limit, offset);
+    if (limit || offset) q = LimitForDomain(st, q, rows->keys, sort_keys, limit, offset);
     rows->single = rows->single || (limit && *limit <= 1);
+    if (rows->ordered && !rows->single && !sort_keys.empty()) q = q.Sort(std::move(sort_keys));
     std::vector<Expr> proj;
     for (const auto& c : out_cols) proj.push_back(Col(c.physical));
     for (const auto& key : rows->keys) proj.push_back(Col(key));
@@ -4023,9 +4024,11 @@ std::optional<Query> SetOperationAsJoin(PlannerState& st, const Query& left, con
   return result(detail::UnionAllInOrder(parts));
 }
 
+}  // namespace
+
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right,
                       const std::vector<OrderAst>& order_by,
-                      std::optional<uint64_t> limit, uint64_t offset) {
+                      std::optional<uint64_t> limit, uint64_t offset, const std::vector<std::string>& keys, bool ordered) {
   if (op.by_name) PairColumnsByName(left, right, op.pos);
   else RequireSameColumnCount(left, right, op.pos);
   std::vector<Expr> lproj, rproj;
@@ -4086,8 +4089,9 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
   std::shared_ptr<const UnionRows> union_rows;
   if (all_rows) union_rows = std::make_shared<UnionRows>(UnionRows{combined, std::move(*all_rows)});
 
+  std::erase_if(out_cols, [&](const ColumnRef& c) { return std::ranges::find(keys, c.physical) != keys.end(); });
+  std::vector<SortKey> order;
   if (!order_by.empty()) {
-    std::vector<SortKey> keys;
     std::vector<std::string> written;
     for (const auto& c : out_cols) written.push_back(c.written_name.empty() ? c.name : c.written_name);
     for (const auto& o : ExpandOrderByAll(order_by, out_cols.size())) {
@@ -4097,16 +4101,17 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
         if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
           Fail(o.expr.pos, "ORDER BY position out of range");
         }
-        keys.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
+        order.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
       } else {
         RefuseOuterRead(st, o.expr, out_cols);
         const auto* c = ResolveColumn(out_cols, o.expr.qualifier, o.expr.text, o.expr.pos);
-        keys.push_back({c->physical, o.descending, o.nulls_first});
+        order.push_back({c->physical, o.descending, o.nulls_first});
       }
     }
-    combined = combined.Sort(std::move(keys));
   }
-  if (limit || offset > 0) {
+  if (!keys.empty() && (limit || offset)) combined = LimitForDomain(st, combined, keys, order, limit, offset);
+  if (!order.empty() && ordered) combined = combined.Sort(std::move(order));
+  if (keys.empty() && (limit || offset > 0)) {
     const uint64_t lim = limit ? *limit : (std::numeric_limits<uint64_t>::max() - offset);
     combined = combined.Limit(lim, offset);
   }
@@ -4114,6 +4119,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
   out.union_rows = std::move(union_rows);
   return out;
 }
+
+namespace {
 
 std::vector<std::string> CteColumnNames(const CteAst& cte, const Relation& rel) {
   std::vector<std::string> names;

@@ -496,27 +496,66 @@ static void FailToResolve(const std::vector<ColumnRef>& cols, const ExprAst& ast
   (void)ResolveColumn(cols, ast.qualifier, ast.text, ast.pos);
 }
 
-void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
+static std::string WrittenName(const ExprAst& ast) { return ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text; }
+
+// Fails for a name that the grouped query around a subquery has, but not its groups.
+static void RefuseUngroupedOuterRead(const PlannedSelect& around, const ExprAst& ast) {
+  if (!ScopeHas(around.from, ast)) return;
+  SelectAst sel = around.sel;
+  sel.items = ExpandSelectStars(sel.items, around.from);
+  ResolveItemAliases(sel.items, around.from);
+  const auto name = detail::FoldAscii(ast.text);
+  for (const auto& key : ResolveGroupKeys(sel, around.from)) {
+    bool reads = false;
+    if (key.kind != ExprKind::Column) ForEachColumn(key, [&](const ExprAst& c) { reads = reads || detail::FoldAscii(c.text) == name; });
+    if (!reads) continue;
+    Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) + "' as a part of a computed group key of the query around it; "
+                  "compute the key in a subquery in FROM and group by its column", ErrorCode::NotImplemented);
+  }
+  Fail(ast.pos, "column '" + WrittenName(ast) + "' must appear in the GROUP BY clause or be used in an aggregate function");
+}
+
+void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own) {
+  bool other = false;
+  const ExprAst* outer = nullptr;
+  ForEachColumn(call, [&](const ExprAst& c) {
+    const bool around = c.physical.empty() && !ScopeHas(own, c) && std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
+      return ScopeHas(*scope.columns, c) || (scope.select && ScopeHas(scope.select->from, c));
+    });
+    if (around) outer = &c;
+    else other = true;
+  });
+  if (outer && !other) {
+    Fail(call.pos, "an aggregate that reads only columns of the outer query, such as '" + outer->text +
+                       "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
+  }
+}
+
+void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
   if (ast.kind != ExprKind::Column || ScopeHas(own, ast)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
     const auto& columns = st.outer_scopes[i].columns;
     const auto& reader = st.outer_scopes[i].reader;
-    if (!ScopeHas(*columns, ast)) continue;
+    if (!ScopeHas(*columns, ast)) {
+      if (st.outer_scopes[i].select) RefuseUngroupedOuterRead(*st.outer_scopes[i].select, ast);
+      continue;
+    }
     // The clauses of the subquery itself are bound already, so this is another mistake.
     if (reader.empty() && i + 1 == st.outer_scopes.size()) return;
-    Fail(ast.pos, "a subquery cannot read '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
+    st.outer_read = true;
+    Fail(ast.pos, "a subquery cannot read '" + WrittenName(ast) +
                       "' " + (reader.empty() ? "from more than one query further out" : std::string(reader)),
          ErrorCode::NotImplemented);
   }
 }
 
-void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+void FailUngrouped(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   RefuseOuterRead(st, ast, cols);
   if (ast.physical.empty() && !ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true)) {
     const auto* parent = ast.qualifier.empty() ? nullptr : ResolveColumn(cols, "", ast.qualifier, ast.pos, true);
     if (!parent || parent->type.id() != TypeId::kStruct) FailToResolve(cols, ast);
   }
-  Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
+  Fail(ast.pos, "column '" + WrittenName(ast) +
                     "' must appear in the GROUP BY clause or be used in an aggregate function");
 }
 
@@ -2010,6 +2049,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
       return {Col(existing.physical), existing.result_type, existing.untyped_null, nullptr, existing.untyped_params};
     }
   }
+  if (!st.outer_scopes.empty()) RefuseOuterAggregate(st, ast, cols);
   // Suspend GroupEnv while binding aggregate arguments (disallow nested aggregates).
   GroupEnv nested_guard;
   nested_guard.active = false;
@@ -3536,7 +3576,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (IsWindowOnlyName(fn)) Fail(ast.pos, "window function '" + fn + "' requires an OVER clause");
       if (ast.host_aggregate || IsAggregateName(fn)) {
-        if (!group_env || !group_env->active) Fail(ast.pos, "aggregate function '" + fn + "' is not allowed here");
+        if (!group_env || !group_env->active) {
+          RefuseOuterAggregate(st, ast, cols);
+          Fail(ast.pos, "aggregate function '" + fn + "' is not allowed here");
+        }
         return BindAggregateCall(st, ast, cols, *group_env, expected_type);
       }
       if (ast.filter) {
@@ -4613,26 +4656,32 @@ class JoinableSubquery {
  public:
   JoinableSubquery(PlannerState& st, Relation& rel, const std::shared_ptr<QueryAst>& subquery, SubqueryUse use)
       : st_(st), names_(rel, subquery->on_scope.get()), sub_(*subquery), scope_(st, rel.columns, sub_) {
-    if (!std::holds_alternative<SelectAst>(sub_.body)) return;
-    auto& from = st.FactsOf(subquery).from;
-    const auto find_reads = [&] { return FindOuterReads(st, sub_, *from, rel.columns); };
-    if (from && find_reads().columns.empty()) return;
-    const CteScope ctes = scope_.PlanCtes(sub_);
-    if (!from) {
-      from_ = scope_.PlanFrom(sub_);
-      from = from_->columns;
+    auto& facts = st.FactsOf(subquery);
+    auto& from = facts.from;
+    const auto find_reads = [&] { return FindOuterReads(st, query(), *from, rel.columns); };
+    if (std::holds_alternative<SelectAst>(sub_.body)) {
+      if (facts.parts_read_outer != true && from && find_reads().columns.empty()) return;
+    } else if (!PartsReadOuter(st, subquery, rel.columns, false)) {
+      return;
     }
+    const CteScope ctes = scope_.PlanCtes(sub_);
+    if (!from && facts.parts_read_outer != true) from_ = scope_.PlanFromAlone(subquery);
+    if (facts.parts_read_outer == true) {
+      with_parts_ = PlanPartsForOuter(st, rel, sub_);
+      if (!from) from_ = scope_.PlanFrom(query());
+    }
+    if (!from) from = from_->columns;
     const OuterReads reads = find_reads();
     if (reads.columns.empty()) return;
-    if (JoinsByEquality(sub_, reads.sel, *from, rel.columns, use)) {
+    if (JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
       columns_ = *from;
       return;
     }
-    unnested_ = UnnestSubquery(st, rel, sub_, reads);
+    unnested_ = UnnestSubquery(st, rel, query(), reads);
     from_ = PlanFromClause(st, std::get<SelectAst>(unnested_->query.body).from.get());
     columns_ = from_->columns;
   }
-  const QueryAst& query() const { return unnested_ ? unnested_->query : sub_; }
+  const QueryAst& query() const { return unnested_ ? unnested_->query : with_parts_ ? *with_parts_ : sub_; }
   const std::optional<Unnested>& unnested() const { return unnested_; }
   // The names of its own columns, if it is correlated.
   const std::optional<std::vector<ColumnRef>>& columns() const { return columns_; }
@@ -4640,7 +4689,7 @@ class JoinableSubquery {
   // column. FROM is planned with them so that they become join keys and scan filters, and not a
   // filter over a cross product (TPC-H Q02).
   Relation PlanRows(const std::vector<ExprAst>& conditions) {
-    if (!unnested_) st_.CountSelect(std::get<SelectAst>(sub_.body).pos);  // no other step plans this one
+    if (!unnested_) st_.CountSelect(std::get<SelectAst>(query().body).pos);  // no other step plans this one
     const auto& table = std::get<SelectAst>(query().body).from;
     if (!conditions.empty() && table) return PlanFromWithPredicates(st_, *table, conditions);
     Relation rows = from_ ? std::move(*from_) : scope_.PlanFrom(query());
@@ -4658,6 +4707,7 @@ class JoinableSubquery {
   OnlyNames names_;
   const QueryAst& sub_;
   OuterScope scope_;
+  std::optional<QueryAst> with_parts_;  // from PlanPartsForOuter
   std::optional<Unnested> unnested_;
   std::optional<Relation> from_;  // the rows of its FROM, if they are planned already
   std::optional<std::vector<ColumnRef>> columns_;
@@ -6357,20 +6407,6 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
     return tr;
   }
   return *CombineConjuncts(remaining);
-}
-
-bool IsSubqueryCorrelated(PlannerState& st, const std::shared_ptr<QueryAst>& subquery,
-                          const std::vector<ColumnRef>& outer_cols) {
-  const auto& sub = *subquery;
-  if (!std::holds_alternative<SelectAst>(sub.body)) return false;
-  OuterScope scope(st, outer_cols, sub);
-  auto& from = st.FactsOf(subquery).from;
-  if (!from) {
-    const CteScope ctes = scope.PlanCtes(sub);
-    auto planned = scope.PlanFrom(sub);
-    from = std::move(planned.columns);
-  }
-  return !FindOuterReads(st, sub, *from, outer_cols).columns.empty();
 }
 
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,

@@ -303,6 +303,8 @@ struct PlannerState {
   // would plan the subqueries inside it twice, and so double the work with each level.
   struct SubqueryFacts {
     std::optional<std::vector<ColumnRef>> from;  // the columns of its FROM; only their names and types hold
+    std::optional<bool> reads_outer;             // PartReadsOuter
+    std::optional<bool> parts_read_outer;        // PartsReadOuter, once something asked for it
     bool push_conditions = true;                 // for LATERAL: whether conditions may move to the tables on its left
   };
   std::map<std::shared_ptr<const QueryAst>, SubqueryFacts> subquery_facts;
@@ -314,6 +316,7 @@ struct PlannerState {
   std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
+  bool outer_read = false;        // the same, for a column that is out of reach
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
@@ -507,8 +510,6 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
 Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
                               const std::vector<ExprAst>& residuals);
-bool IsSubqueryCorrelated(PlannerState& st, const std::shared_ptr<QueryAst>& sub,
-                          const std::vector<ColumnRef>& outer_cols);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
 
@@ -516,6 +517,8 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
 // FROM provides. An input column wins over an alias of the same name; HAVING takes a group
 // key first, then an alias. Aliases inside nested subqueries are not resolved.
 void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+// The keys of a grouped SELECT whose stars and aliases of items are resolved, with those that name an item resolved too.
+std::vector<ExprAst> ResolveGroupKeys(SelectAst& sel, const std::vector<ColumnRef>& input);
 void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
 void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
                           const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
@@ -642,12 +645,14 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
 void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
-void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+// Fails if an aggregate reads only columns of queries around this one. SQL evaluates it there.
+void RefuseOuterAggregate(const PlannerState& st, const ExprAst& call, const std::vector<ColumnRef>& own);
 // Fails if a call cannot work whatever its columns are, because the function is unknown or not
 // supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Reports a name in a grouped SELECT that is no group key.
-[[noreturn]] void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
+[[noreturn]] void FailUngrouped(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
@@ -666,6 +671,9 @@ class OuterScope {
   // can read the outer query.
   CteScope PlanCtes(const QueryAst& sub);
   Relation PlanFrom(const QueryAst& sub);
+  // The same, for a SELECT whose facts do not tell its columns yet. Nothing if a derived table in it reads the outer query,
+  // which PlanPartsForOuter then plans. A FROM that needs none of that is planned once. After PlanCtes, like PlanFrom.
+  std::optional<Relation> PlanFromAlone(const std::shared_ptr<QueryAst>& sub);
 
  private:
   PlannerState& st_;
@@ -739,6 +747,7 @@ struct DomainRows {
   const Domain& domain;
   std::vector<std::string> keys;  // the columns that hold the domain's keys, in the stage planned last
   bool single = false;            // at most one row for each row of the domain
+  bool ordered = false;           // whether a query around this one sees the order of ORDER BY
 };
 Relation PlanSelectForDomain(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                              std::optional<uint64_t> limit, uint64_t offset, DomainRows& rows);
@@ -757,6 +766,21 @@ struct Unnested {
   std::shared_ptr<const Relation> rows;
   std::vector<std::string> outer_keys, inner_keys;
 };
+// Whether a derived table in the FROM of a query, or an arm of a set operation, reads the query with the columns `outer`.
+// `ctes_known` says that its common table expressions are in scope. Planned again there, one that is called like the table
+// it reads would read itself.
+bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer, bool ctes_known);
+// Whether a query reads the outer one, there or in its own clauses.
+bool ReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer);
+// The same query with those parts planned, each for the outer values that it reads. They are tables now, whose keys
+// WHERE compares with columns added to the outer rows. The query is a SELECT then, also if it was a set operation. Its
+// common table expressions have to be in scope.
+QueryAst PlanPartsForOuter(PlannerState& st, Relation& outer, const QueryAst& query);
+// Combines the arms of a set operation. The columns `keys` are in both, and hold the row of a domain that a row belongs
+// to. They are not among the columns of the result. LIMIT counts the rows of each, which come in the order of ORDER BY
+// only if they are `ordered`.
+Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right, const std::vector<OrderAst>& order_by,
+                      std::optional<uint64_t> limit, uint64_t offset, const std::vector<std::string>& keys = {}, bool ordered = true);
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
