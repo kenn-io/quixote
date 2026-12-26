@@ -4299,11 +4299,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "list_length" || fn == "array_length" || fn == "len" || fn == "cardinality") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (v.is_untyped_null) {
-          // A parameter gets a type that the function takes, so that a NULL can be bound to it.
-          (void)CoerceTo(st, std::move(v), fn == "len" ? Type::Utf8 : Type::List(Type::Int32), ast.args[0].pos);
-          return {LitNull(Type::Int64), Type::Int64, false, nullptr};
-        }
+        // A parameter gets a type that the function takes, so that a NULL can be bound to it.
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), fn == "len" ? Type::Utf8 : Type::List(Type::Int32), ast.args[0].pos);
         if (v.type.is_list() || (fn == "cardinality" && v.type.id() == TypeId::kMap)) return {v.expr.ListLength(), Type::Int64, false, nullptr};
         if (v.type.is_text() && fn != "cardinality") return {v.expr.Length(), Type::Int64, false, nullptr};
         Fail(ast.pos, fn + " requires a list or " + (fn == "cardinality" ? "map" : "string"), ErrorCode::Type);

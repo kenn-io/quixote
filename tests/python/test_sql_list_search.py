@@ -181,6 +181,16 @@ def test_a_list_of_constants_takes_the_way_of_in(session):
     assert plan("i <> ALL([1, 2])") == plan("i NOT IN (1, 2)")
 
 
+@pytest.mark.parametrize("function", ["len", "list_length", "array_length", "cardinality"])
+def test_the_length_of_a_null_without_a_type(session, function):
+    query = f"SELECT {function}(NULL) AS a, {function}(CASE WHEN id > 2 THEN NULL END) AS b, {function}(CASE WHEN 1 // (id - 3) = 1 THEN NULL END) AS c FROM t WHERE id "
+    result = pa.table(session.sql(query + "= 4").collect())
+    assert result.schema.types == [pa.int64()] * 3 and result.to_pylist() == [{"a": None, "b": None, "c": None}]
+    # The condition is computed, although the result is NULL anyway.
+    with pytest.raises(ValueError, match="division"):
+        session.sql(query + "< 5").collect()
+
+
 def test_errors_hide_behind_what_decides(session):
     """An error in the value counts only where a list has elements."""
     query = "SELECT id, (10 // (id - id)) = ANY(l) AS a, list_position(l, 10 // (id - id)) AS p FROM t WHERE id IN (5, 6) ORDER BY id"
