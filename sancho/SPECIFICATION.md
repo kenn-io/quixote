@@ -195,7 +195,7 @@ at the first, and at each one where c is true. In c, `prior(x)` is x in the memb
 Role lines are computed in the order of the text, and can use local names above them. A stated `series`, `time` or `order` in a table that had neither series nor order puts all rows in one line, but for the stated series. A stated `order` alone, in a table with a time, comes after the time. To leave the time out, use `keep only`.
 A stated key is checked here, and two rows with the same key are an error. A stated time has no `?`.
 
-Then the rows are sorted: by S and O if there are any; a group table without them by its keys; every other table stays as it is. **[D8]** Key, series and order columns are always in the result, unless `keep only` leaves them out.
+Then the rows are sorted by S and O. In a group table its keys decide between rows that are the same in them, or sort it alone if there are none. Rows that are still the same stay in the order that they had. **[D8]** Key, series and order columns are always in the result, unless `keep only` leaves them out.
 
 **5. Columns.** The equations are computed in the order of the text, each for all rows before the next. `expect` is checked here.
 
@@ -635,7 +635,7 @@ name, a number or a bracket follows. `at` and `known by` are cuts directly after
 | D5 | A function without a value gives missing, such as x / 0 | infinity or NaN as in pandas and Polars, or an error |
 | D6 | A date is over at the end of its day, and a time that is a date names its zone | known at its beginning, which lets a trade read the closing price of the same day |
 | D7 | Above a `where` only lines that look at one row | carry out `where` first and let the reader find out |
-| D8 | A group table is sorted by its keys, other tables keep the order of their source | no promise, as in SQL |
+| D8 | A group table is sorted by its keys, after its series and order. Other tables keep the order of their source | no promise, as in SQL |
 | D9 | A name with two meanings in an aggregate is refused | the source wins |
 | D10 | A float result depends only on the values that take part, not on threads or batches. This costs the engine some speed | promise nothing, which lets a total flip a filter from run to run |
 | D11 | A window over this table never goes past the current row, also not at the same time | take all rows of the same time, as RANGE in SQL |

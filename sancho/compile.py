@@ -305,7 +305,7 @@ class Ranges:
         def about(part: Expr) -> qe.Expr:
             """How large it is at most, as a float."""
             if isinstance(part, Literal):
-                return qe.lit(float(abs(part.value)))
+                return qe.lit(float(abs(part.value or 0)))  # What is missing has no size.
             if isinstance(part, Column) and part.row is OWN and part.name in self.values:
                 return about(self.values[part.name])
             if isinstance(part, Column) and part.type.is_number and part.row.kind in ("source", "bound"):
@@ -1671,8 +1671,8 @@ class Maker:
             further = [key for key in frame.before if key[0] not in known]
             frame.further = further
             frame.moved |= bool(further)
-        elif table.kind == "group" and not frame.order:
-            frame.ties = [(name, False) for name in frame.group]
+        elif table.kind == "group":
+            frame.ties = [(name, False) for name in ([frame.own[name] for name in table.own_key] if table.own_key else frame.group)]
         frame.prepare(everything)
         for name, value in table.equations:
             if name not in frame.own:

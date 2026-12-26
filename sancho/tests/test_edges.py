@@ -487,6 +487,35 @@ def test_what_quixote_refuses(value):
         sancho.run(SERIES + f"hindsight table a: each row of t\n  let r = last up to 3 rows of this\n  x = {value_}", {"t": trades()})
 
 
+def test_groups_that_are_the_same_in_series_and_order(run):
+    """Then their keys decide."""
+    data = pa.table({"id": ids(5), "g": ["b", "a", "c", "b", "d"], "v": [3, 1, 2, 5, 4]})
+    program = ONE + "  g : text\n  v : int\ntable a: each group of t by g\n"
+    assert run(program + "  order o = count()\n  x = prior(max(v))", data, "g", "x") == [["a", "c", "d", "b"], [None, 1, 2, 4]]
+    assert run(program + "  series s = 0\n  x = max(v)\n  first 2 rows", data, "g", "x") == [["a", "b"], [1, 5]]
+    assert run(program + "  key least = min(v)\n  x = max(v)", data, "g", "x") == [["a", "c", "b", "d"], [1, 2, 5, 4]]
+
+
+def test_a_median_is_between_its_neighbors():
+    """The interpreter defines it, so it has to be exact. Quixote goes by way of floats."""
+    data = {"t": pa.table({"id": ids(2), "n": [2**53 + 1, 2**53 + 2], "v": [-1e308, 1e308]})}
+    rows = sancho.run(ONE + "  n : int\n  v : float\ntable a: one group of t\n  x = median(n)\n  y = median(v)\n  z = quantile(v, 0.25)", data, reference=True).to_pylist()
+    assert rows == [{"x": float(2**53 + 2), "y": 0.0, "z": -5e307}]
+
+
+def test_a_product_with_what_is_missing(run):
+    data = pa.table({"id": ids(1), "p": decimals(30, 2, "100000000000000000000.00")})
+    assert run(ONE + "  p : decimal(30, 2)\ntable a: each row of t\n  n : decimal(30, 2)? = missing\n  x = n * p", data) == [None]
+
+
+def test_the_default_of_a_table_from_another_file():
+    from sancho.check import check
+    from sancho.compile import Compiler
+    file = "input _t\n  key id : int\n  v : int\nlet _by = 2\ntable _copy(T): each row of T\n  x = v\ntable made(n, T = _copy(_t), by = _by): each row of T\n  y = (x + n) * by"
+    data = {"_t": pa.table({"id": [1], "v": [5]})}
+    assert Compiler(check('use made from "lib"\nlet _by = 7\ntable a = made(1)', None, {"lib": file}.__getitem__), data).run("a")["y"].to_pylist() == [12]
+
+
 def test_private_tables_of_two_files():
     from sancho.check import check
     files = {name: f"input _t\n  key id : int\n  v : int\ntable {name}: each row of _t\n  x = _t.v" for name in ("one", "two")}

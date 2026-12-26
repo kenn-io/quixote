@@ -312,6 +312,12 @@ INSIDE = {
 }
 
 
+# Groups that are the same in series and order
+TIED_KEYS = ["k, w = mod(v otherwise 0, 3)", "w = mod(v otherwise 0, 3), k", "w = v", "k split when v > prior(v)"]
+TIED_ROLES = ["", "  order o = count()\n", "  series q = 0\n", "  series q = mod(k, 2)\n  order o = count() down\n", "  order o = min(v)\n", "  key one = max(v)\n  key two = count()\n  key three = min(v)\n"]
+TIED = ["x = max(v)", "y = count()\n  x = prior(max(v))", "x = max(v)\n  first 2 rows", "x = count()\n  sort by x", "x = min(v)\n  sort by count() down\n  first 2 rows", "x = sum(last up to 2 rows of count())"]
+
+
 def window_programs() -> list[str]:
     head = "input e\n  series k : int\n  time s : instant\n  v : int?\nhindsight table a: each row of e\n"
     beside = [f"{head}  y = {a.format('v')}\n  x = {b.format('v')}" for a in WINDOWS for b in WINDOWS]
@@ -322,7 +328,8 @@ def window_programs() -> list[str]:
     groups = [f"{plain}{before}table a: each group of {source} by k\n  y = {a}\n  x = {b}" for source, before in (("e", ""), ("m", MADE["ranked"])) for a in GROUPED for b in GROUPED]
     named = [f"{head}  let r = {line}\n  x = {value}" for line in NAMED for value in [*OF_NAMED, *(f"{one} + {other}" for one in OF_NAMED[:4] for other in OF_NAMED[4:12])]]
     look = [f"{plain}hindsight table a: {rows}\n  x = {value}" for rows, values in INSIDE.items() for value in values]
-    return beside + inside + spans + over + groups + named + look
+    tied = [f"{plain}hindsight table a: each group of e by {keys}\n{role}  {line}" for keys in TIED_KEYS for role in TIED_ROLES for line in TIED]
+    return beside + inside + spans + over + groups + named + look + tied
 
 
 def windows_differ(text: str, seed: int) -> str | None:

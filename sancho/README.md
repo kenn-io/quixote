@@ -107,7 +107,7 @@ moment and looks whether something changed that was known before.
 
 ## Not yet
 
-- Quixote divides, computes `mean`, `std`, `corr` and the like, and multiplies a duration by a float, after it has turned
+- Quixote divides, computes `mean`, `median`, `std`, `corr` and the like, and multiplies a duration by a float, after it has turned
   whole numbers and decimals into floats. Whole numbers beyond 2^53 and decimals with more than 15 digits lose their last
   digits there. `std` and `corr` need the squares of numbers, which floats hold only for sizes between about 10^-150 and
   10^150. The interpreter does all of this exactly.

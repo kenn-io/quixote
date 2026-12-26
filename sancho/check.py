@@ -234,9 +234,10 @@ class Checker:
         for parameter, default in parameters:
             if parameter not in given and default is None:
                 raise SanchoError(f"{node.name} needs {parameter!r}", node, f"write {node.name}({', '.join(p for p, _ in parameters)})")
-            value = self.bind(given[parameter]) if parameter in given else default
+            # A default means what its names mean in the file of the table, and an argument what they mean here.
+            value, home = (self.bind(given[parameter]), self) if parameter in given else (default, template.checker)
             if value.kind == "apply":
-                value = Node("name", node, name=node.name, info=self.apply(value), fallback=None)
+                value = Node("name", node, name=node.name, info=home.apply(value), fallback=None)
             values[parameter] = value if value.kind in ("literal", "argument") else Node("argument", value, value=value)
         key = f"{id(template)}({values!r})"
         if name is None and key in self.shared.applied:

@@ -201,8 +201,8 @@ class Reference:
     def arrange(self, table: TableInfo, rows: list[Current]) -> None:
         """Puts the rows into their order and into the lines of their series."""
         order = [*((name, False) for name in table.own_series), *table.own_order]
-        if not order and table.kind == "group":
-            order = [(name, False) for name in table.own_key or []]
+        if table.kind == "group":
+            order += [(name, False) for name in table.own_key or []]
         if order:
             rows = sort_rows(rows, [(lambda row, name=name: row.own[name], down) for name, down in order])
         lines: dict[tuple, list[Current]] = {}
@@ -417,8 +417,10 @@ class Reference:
             low, part = int(place), place - int(place)
             if part == 0 or low + 1 == len(values):
                 return float(values[low])
-            a, b = float(values[low]), float(values[low + 1])
-            return a + (b - a) * part if math.isfinite(a) and math.isfinite(b) else a * (1 - part) + b * part
+            a, b = values[low], values[low + 1]
+            if not (math.isfinite(a) and math.isfinite(b)):
+                return float(a) * (1 - part) + float(b) * part
+            return nearest(Fraction(a) + (Fraction(b) - Fraction(a)) * Fraction(part))
         if name == "mean" and e.options.get("weighted"):
             if any(not math.isfinite(v) for args in steps for v in args):
                 total = add_floats([float(w) for _, w in steps])
