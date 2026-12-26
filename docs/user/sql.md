@@ -381,6 +381,11 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
 - `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
   ties away from zero. Python and C++ `cast()` still truncate toward zero.
+- A cast from `DOUBLE` or `REAL` to a decimal gives the decimal nearest to the
+  exact value of the number, up to all 38 digits. With up to 15 digits, a number
+  also counts as a tie if its product with the power of ten is one: `0.015 * 100`
+  is 1.5, so 0.015 becomes 0.02 in `DECIMAL(9, 2)`, but `1.005 * 100` is
+  100.49999999999999, so 1.005 becomes 1.00.
 - `greatest(...)` and `least(...)` ignore nulls unless every argument is null,
   matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
   `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
