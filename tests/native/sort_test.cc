@@ -2620,8 +2620,12 @@ void ParallelTopKWideRowBudgetTests() {
   }
 
   // 2d. Something else of the query takes half of its memory until the end. If a stage below says that it holds this, as a
-  //     grouping does, ten small rows have no reason to go to disk. If none does, as with a scan, they still do.
-  for (const bool says_so : {true, false}) for (const bool collect : {true, false}) {
+  //     grouping does, a few small rows have no reason to go to disk, with a small limit or without one. If none does, as
+  //     with a scan, they still do. So do rows that take more than a third of the other half.
+  struct Beside { bool small_limit, says_so; size_t text_bytes; bool spills; };
+  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, true},
+           {false, true, 16, false}, {false, false, 16, true}, {false, true, 200 << 10, true}})
+  for (const bool collect : {true, false}) {
     constexpr int64_t kBatches = 40;
     const auto spill_dir = MakeTestDirectory("quixote-parallel-topk-held");
     {
@@ -2634,7 +2638,7 @@ void ParallelTopKWideRowBudgetTests() {
       channel->below[0] = below;
       auto output = std::make_shared<OutputState>();
       auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(str_schema), {{"k", true, false}}));
-      plan->row_limit = 10;
+      if (small_limit) plan->row_limit = 10;
       auto invoke = MakeSortPipeline(std::make_shared<Input>(str_schema, channel), plan, output, collect, 4);
       std::optional<Buffer> held;
       std::vector<int64_t> keys;
@@ -2644,7 +2648,7 @@ void ParallelTopKWideRowBudgetTests() {
           if (says_so) below->Hold(std::make_shared<BudgetResource>(state.budget()), 32 << 20);
           std::lock_guard lock(channel->mutex);
           for (int64_t b = 0; b < kBatches; ++b)
-            channel->PushBatch(make_charged_string_batch(state.budget(), {b, 100 + b}, 16), uint64_t(b) * 2);
+            channel->PushBatch(make_charged_string_batch(state.budget(), {b, 100 + b}, text_bytes), uint64_t(b) * 2);
           channel->finished = true;
           channel->Notify();
           state.Wake();
@@ -2666,15 +2670,17 @@ void ParallelTopKWideRowBudgetTests() {
       }, std::nullopt, {}, 4);
       query->Wait();
       held.reset();
-      const std::vector<int64_t> expected{139, 138, 137, 136, 135, 134, 133, 132, 131, 130};
+      std::vector<int64_t> expected{139, 138, 137, 136, 135, 134, 133, 132, 131, 130};
+      if (!small_limit)
+        for (int64_t k = 129; k >= 0; --k) if (k >= 100 || k < kBatches) expected.push_back(k);
       if (collect) {
         CHECK(output->table.has_value());
-        check_string_results(*output->table, expected, 16);
+        check_string_results(*output->table, expected, text_bytes);
         output->table.reset();
       } else {
         CHECK(keys == expected);
       }
-      CHECK((runtime->stats().total_spilled_bytes == 0) == says_so);
+      CHECK((runtime->stats().total_spilled_bytes > 0) == spills);
     }
     std::filesystem::remove_all(spill_dir);
   }

@@ -350,6 +350,22 @@ uint64_t SortRowBytes(const Schema& schema, const Batch& batch, uint64_t row) {
   return bytes;
 }
 
+// Whether a sort has to make do with less memory. A grouping or the build side of a join below it can hold most of the
+// memory of the query, and there is nothing that the sort can do about that. So it looks only at the rest. Scans count in
+// full: the faster the sort takes their rows, the more of them are under way.
+struct SortMemory {
+  // `rows` is how many the sort has an index for. It also needs room to sort that.
+  bool Short(uint64_t rows = 0) const {
+    const auto& state = *budget.state();
+    const auto used = state.Used();
+    if (used < state.limit / 3 && rows < state.limit / (8 * sizeof(SortRow))) return false;
+    const auto held = std::min(input->Held(), used), rest = state.limit - held;
+    return used - held >= rest / 3 || rows >= rest / (8 * sizeof(SortRow));
+  }
+  const QueryBudget& budget;
+  const OutputState* input;
+};
+
 bool BatchHasBorrowedBuffers(const Batch& batch, const QueryBudget& budget) {
   for (const auto& column : Columns(batch)) {
     if (!column.ChargedTo(budget)) return true;
@@ -1377,15 +1393,7 @@ class SortState {
   }
 
   void MaybeFlush() {
-    if (!external_ || order_.rows.empty()) return;
-    auto& state = *budget_->state();
-    bool pressure;
-    {
-      std::lock_guard lock(state.ledger->mutex);
-      pressure = state.Used() >= state.limit / 3 ||
-          order_.rows.size() >= state.limit / (8 * sizeof(SortRow));
-    }
-    if (pressure) BeginRun();
+    if (external_ && !order_.rows.empty() && SortMemory{*budget_, input_->channel.get()}.Short(order_.rows.size())) BeginRun();
   }
 
   uint64_t RowBytes(const Batch& batch, uint64_t row) const {
@@ -1760,24 +1768,9 @@ struct HeapEntry {
   uint64_t ordinal;
 };
 
-// Whether a top-k has to make do with less. A grouping or the build side of a join below it can hold most of the memory of
-// the query, and there is nothing that the top-k can do about that. So it looks only at the rest. Scans count in full: the
-// faster the top-k takes their rows, the more of them are under way.
-struct TopKMemory {
-  bool Short() const {
-    const auto& state = *budget.state();
-    const auto used = state.Used();
-    if (used < state.limit / 3) return false;
-    const auto held = std::min(input->Held(), used);
-    return used - held >= (state.limit - held) / 3;
-  }
-  const QueryBudget& budget;
-  const OutputState* input;
-};
-
 struct LocalTopKHeap {
   std::shared_ptr<BudgetResource> resource;
-  const TopKMemory* memory;
+  const SortMemory* memory;
   std::pmr::vector<Batch> batches;
   std::pmr::vector<HeapEntry> heap;
   std::optional<Batch> pending;
@@ -1786,7 +1779,7 @@ struct LocalTopKHeap {
   uint32_t pending_batch_id = UINT32_MAX;
   uint32_t batches_since_compact = 0;
 
-  LocalTopKHeap(std::shared_ptr<BudgetResource> res, const TopKMemory& memory)
+  LocalTopKHeap(std::shared_ptr<BudgetResource> res, const SortMemory& memory)
       : resource(std::move(res)), memory(&memory), batches(resource.get()), heap(resource.get()) {}
 
   void Reset() {
@@ -2603,7 +2596,7 @@ class ParallelTopKState {
   size_t in_flight_ = 0;
   bool input_eof_ = false, folding_ = false, already_ordered_ = false;
   uint64_t next_row_ordinal_ = 0;
-  TopKMemory memory_;
+  SortMemory memory_;
   std::pmr::vector<LocalTopKHeap> locals_;
   bool merge_started_ = false;
   size_t merge_target_ = 0, merge_idx_ = 0, merge_pos_ = 0;
