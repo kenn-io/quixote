@@ -27,8 +27,8 @@
 //   CHECK(order->waiting() == 5);  // Over a single small table a query has only one context.
 //   order->TakeAll(stream);  // Throws if the query stands still.
 //
-// Reads of files and calls of the application run on the I/O threads. A query with such steps can still go on when no
-// task is left here, so its test has to know when they have ended.
+// Reads of files run on the I/O threads, and calls of the application on threads of their own. A query with such steps can
+// still go on when no task is left here, so its test has to know when they have ended.
 class ChosenOrder : public quixote::detail::Executor {
  public:
   explicit ChosenOrder(std::size_t contexts) : contexts_(contexts) {}
