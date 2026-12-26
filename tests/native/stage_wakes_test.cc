@@ -124,6 +124,7 @@ void OthersTakeTheRestOfABatch() {
 }
 // Between its steps a thread keeps the memory that it works with. A long text of another one may need that. The query must
 // not fail because the steps come in an unlucky order: whoever has too little waits until the others give theirs back.
+// Only that wakes it here. The test wakes nobody while a context waits, so the query stands still if the engine does not.
 void LongTextsWaitForRoom() {
   constexpr int64_t kStep = 32768, kEach = 2 * kStep + 1;  // Three steps for each of two contexts.
   constexpr uint64_t kLimit = 3 << 20;
@@ -146,7 +147,7 @@ void LongTextsWaitForRoom() {
       if (ended()) return InvokeResult::Finished;
       const auto result = in_order(state, index, [&] { return invoke(state, index); });
       if (!ended()) return result;
-      state.Wake();  // Usually whoever takes the result ends the query.
+      state.Wake();  // All rows are done. Usually whoever takes the result ends the query.
       return InvokeResult::Finished;
     }, kLimit, [output] { output->Fail(); }, 2);
     f.order->RunToEnd(*query, threads);
@@ -164,13 +165,13 @@ void LongTextsWaitForRoom() {
     const size_t turns[]{0, 1, 0, 1};
     size_t turn = 0;
     run(f, counts, 1, [&](QueryState& state, size_t index, const auto& step) {
-      if (turn < std::size(turns) && index != turns[turn]) return InvokeResult::Waiting;
+      // Until the second one waits, the other one is asked again and again. From then on it sleeps between its turns.
+      if (turn < std::size(turns) && index != turns[turn]) return turn < 2 ? InvokeResult::Ready : InvokeResult::Waiting;
       const auto result = step();
       if (turn == std::size(turns) || (turn == 1 && result == InvokeResult::Ready)) return result;
-      if (turn == 3) CHECK(result == InvokeResult::Ready);
-      ++turn;
-      state.Wake();
-      return InvokeResult::Waiting;
+      CHECK(result == (turn == 1 ? InvokeResult::Waiting : InvokeResult::Ready));
+      if (++turn == std::size(turns)) state.Wake();  // The first one. The second one has its memory.
+      return turn == 3 ? InvokeResult::Waiting : result;
     });
     CHECK(turn == std::size(turns));
   }
@@ -180,7 +181,7 @@ void LongTextsWaitForRoom() {
     size_t turn = 0;
     try {
       run(f, counts, 1, [&](QueryState& state, size_t index, const auto& step) {
-        if (index != turn % 2) return InvokeResult::Waiting;
+        if (index != turn % 2) return InvokeResult::Ready;
         if (turn == 2) {  // The second context sleeps.
           if (code == ErrorCode::Type) throw EngineError(code, "another step failed");
           state.Cancel();
@@ -190,8 +191,7 @@ void LongTextsWaitForRoom() {
         if (turn == 1 && result == InvokeResult::Ready) return result;
         CHECK(result == (turn ? InvokeResult::Waiting : InvokeResult::Ready));
         ++turn;
-        state.Wake();
-        return InvokeResult::Waiting;
+        return result;
       });
       CHECK(!"an error is missing");
     } catch (const EngineError& error) {
@@ -204,12 +204,7 @@ void LongTextsWaitForRoom() {
     for (uint64_t seed = 0; seed < 6; ++seed) {
       Fixture f(2);
       f.order->Seed(seed);
-      run(f, counts, 1 + seed % 2, [&](QueryState& state, size_t, const auto& step) {
-        const auto result = step();
-        if (result != InvokeResult::Ready) return result;
-        state.Wake();  // The other one can come first now.
-        return InvokeResult::Waiting;
-      });
+      run(f, counts, 1 + seed % 2, [](QueryState&, size_t, const auto& step) { return step(); });
     }
   }
 }
