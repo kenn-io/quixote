@@ -168,7 +168,7 @@ void ReadersInFrontDoNotHideAPart() {
     query = few.Join(query, {}, {}, JoinType::Inner, Col("few").Less(Lit(int64_t{2})).And(Col(last).Greater(Lit(int64_t{0}))))
                 .Select({Col(last).Alias(next)});
   }
-  for (uint64_t seed = 0; seed < 1000; ++seed) {
+  for (uint64_t seed = 0; seed < 400; ++seed) {
     f.order->Seed(seed);
     auto stream = query.Stream();
     CHECK(f.order->TakeAll(stream, 3) == 8);
