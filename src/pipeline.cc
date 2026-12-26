@@ -6742,9 +6742,12 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       // slot opens or the preceding range finishes. Skip its input stages,
       // unless its downstream consumer can immediately drain the full channel.
       if (result == InvokeResult::OutputBlocked) {
+        // Nobody is woken for the batches of a stage that keeps all rows. All other contexts can have passed it, so this
+        // one has to ask it now. With a read under way it comes back anyway.
+        const bool asks = stage.output->keeps_rows || (hops < 3 && !query.ShouldYield());
         if (stage.output->consumer != SIZE_MAX && stage.output->consumer != blocked_hop_consumer &&
-            hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
-            !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index)) {
+            asks && stage.output->has_batch.load(std::memory_order_acquire) &&
+            !query.IsTerminal() && !query.HasOutstandingIO(index)) {
           ++hops;
           blocked_hop_consumer = stage.output->consumer;
           i = stage.output->consumer + 1;

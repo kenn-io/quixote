@@ -149,6 +149,32 @@ void SharedRowsAreTaken(size_t contexts) {
   }
 }
 
+// Nobody is woken for the last batches of a shared part, so the context that finds them unread has to ask for them itself.
+// Here it comes from three readers of another part whose rows nobody takes yet, and has asked for those before. Both
+// contexts have to be in the stage at the same time for that, so this takes several threads and many rounds.
+void ReadersInFrontDoNotHideAPart() {
+  const SpillDirectory directory;
+  Fixture f(2, directory.path, uint64_t{1} << 30);
+  std::vector<Batch> batches;
+  for (int64_t batch = 0; batch < 4; ++batch) batches.push_back(FixtureBatch(kPairs, {Cells{1, 1}, Cells{2 * batch, 2 * batch + 1}}));
+  const auto numbered = [&](std::vector<Batch> rows, const std::string& name) {
+    return f.session.FromTable(Table::FromBatches(kPairs, std::move(rows))).Window({}, {}, {RowNumber().Alias(name)}).Select({Col(name)});
+  };
+  const auto few = numbered({FixtureBatch(kPairs, {Cells{1, 1, 1}, Cells{1, 2, 3}})}, "few");
+  const auto part = numbered(std::move(batches), "x0");
+  auto query = part.Join(part.Select({Col("x0").Alias("y")}), {"x0"}, {"y"}).Select({Col("x0")});
+  for (int reader = 1; reader <= 3; ++reader) {
+    const auto last = "x" + std::to_string(reader - 1), next = "x" + std::to_string(reader);
+    query = few.Join(query, {}, {}, JoinType::Inner, Col("few").Less(Lit(int64_t{2})).And(Col(last).Greater(Lit(int64_t{0}))))
+                .Select({Col(last).Alias(next)});
+  }
+  for (uint64_t seed = 0; seed < 1000; ++seed) {
+    f.order->Seed(seed);
+    auto stream = query.Stream();
+    CHECK(f.order->TakeAll(stream, 3) == 8);
+  }
+}
+
 Table Counts(const std::vector<Cells>& counts) {
   const Schema schema{{{"c", Type::Int64, false, {}}}, {}};
   std::vector<Batch> batches;
@@ -366,6 +392,7 @@ int main() {
       {"SharedRowsAreTaken", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) SharedRowsAreTaken(contexts);
       }},
+      {"ReadersInFrontDoNotHideAPart", ReadersInFrontDoNotHideAPart},
       {"ALongTextWaitsForMemory", ALongTextWaitsForMemory}, {"LongTextsAfterAQuietStretch", LongTextsAfterAQuietStretch},
       {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
