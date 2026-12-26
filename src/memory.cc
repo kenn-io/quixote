@@ -631,8 +631,9 @@ void ReleaseScope::Keep(std::shared_ptr<void>& owner) noexcept {
   catch (const std::bad_alloc&) {}  // Then it goes at once.
 }
 
-ApplicationCall::ApplicationCall() noexcept
-    : scope_(release_scope), outer_(scope_ ? std::exchange(scope_->in_application_, std::uncaught_exceptions()) : -1) {}
+ApplicationCall::ApplicationCall(bool application) noexcept
+    : scope_(release_scope),
+      outer_(scope_ ? std::exchange(scope_->in_application_, application ? std::uncaught_exceptions() : -1) : -1) {}
 ApplicationCall::~ApplicationCall() {
   if (scope_) scope_->in_application_ = outer_;
 }

@@ -1131,12 +1131,42 @@ void AResultComesBeforeTheMemoryOfItsSource() {
   };
   auto runtime = Observed::Make({2, 1, 64 * MiB});
   Session session(runtime, 32 * MiB);
-  std::latch received{1};
-  auto stream = session.FromSource(kX, [&](const ScanRequest&) { return std::make_shared<Keeps>([&] { received.wait(); }); })
-                    .Select({Col("x").Sum()}).Stream();
-  CHECK(Values(Table::FromBatches(stream.schema(), {*stream.Next()})) == Cells{3});
-  received.count_down();
-  CHECK(!stream.Next());
+  const auto check = [&](const Query& query, int64_t sum, std::latch& received) {
+    auto stream = query.Select({Col("x").Sum()}).Stream();
+    CHECK(Values(Table::FromBatches(stream.schema(), {*stream.Next()})) == Cells{sum});
+    received.count_down();
+    CHECK(!stream.Next());
+  };
+  {
+    std::latch received{1};
+    check(session.FromSource(kX, [&](const ScanRequest&) { return std::make_shared<Keeps>([&] { received.wait(); }); }), 3, received);
+  }
+  // Memory that goes with a C stream: with the table in it, which our own export drops at the end, or when it is released.
+  for (const bool in_the_table : {true, false}) {
+    struct Stream { ArrowArrayStream rows{}; detail::Buffer memory; };
+    std::latch received{1};
+    auto stream = std::make_unique<Stream>();
+    std::shared_ptr<int64_t> value(new int64_t(7), [&](auto* data) { received.wait(); delete data; });
+    stream->memory = detail::Buffer::Import(std::make_shared<detail::MemoryLedger>(), value, std::as_bytes(std::span(value.get(), 1)));
+    std::vector<detail::Column> columns;
+    columns.emplace_back(stream->memory);
+    ExportTable(in_the_table ? Table::FromBatches(kX, {detail::MakeBatch(std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1 << 20), kX, 1, columns)})
+                             : Table::FromBatches(kX, {Row(7)}), &stream->rows);
+    columns.clear();
+    if (in_the_table) stream->memory = {};
+    value.reset();
+    ArrowArrayStream input{
+        [](ArrowArrayStream* s, ArrowSchema* out) { auto& rows = static_cast<Stream*>(s->private_data)->rows; return rows.get_schema(&rows, out); },
+        [](ArrowArrayStream* s, ArrowArray* out) { auto& rows = static_cast<Stream*>(s->private_data)->rows; return rows.get_next(&rows, out); },
+        [](ArrowArrayStream*) -> const char* { return nullptr; },
+        [](ArrowArrayStream* s) {
+          const std::unique_ptr<Stream> stream(static_cast<Stream*>(s->private_data));
+          stream->rows.release(&stream->rows);
+          s->release = nullptr;
+        },
+        stream.release()};
+    check(session.FromSource(ImportStream(&input)), 7, received);
+  }
 }
 
 // A batch does not have the schema that the source had, or the source throws while it holds one. Its release function waits

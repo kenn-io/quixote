@@ -256,7 +256,8 @@ class ReleaseScope {
 // ReleaseScope keeps it: the query does not know of the error yet.
 class ApplicationCall {
  public:
-  ApplicationCall() noexcept;
+  // With false, for the part of a source or a file that is code of the engine again.
+  explicit ApplicationCall(bool application = true) noexcept;
   ~ApplicationCall();
   ApplicationCall(const ApplicationCall&) = delete;
   ApplicationCall& operator=(const ApplicationCall&) = delete;
