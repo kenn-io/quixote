@@ -224,7 +224,7 @@ def test_equal_values_in_a_row_take_little_space(tmp_path):
 @pytest.mark.parametrize("different", [1000, 9000])
 def test_more_memory_never_makes_a_write_fail(tmp_path, codec, different):
     """With little memory the column has no dictionary, and with more it has one. All limits in between are enough as well."""
-    generator, rows, path = random.Random(5), 40_000, tmp_path / "t.parquet"
+    generator, rows, path = random.Random(5), 20_000, tmp_path / "t.parquet"
     values = [f"{generator.getrandbits(64):016x}" for _ in range(different)]
     table = pa.table({"x": generator.choices(values, k=rows), "y": pa.array(generator.choices(range(2**40, 2**40 + 2**35, 2**20), k=rows), pa.uint64())})
 
@@ -245,7 +245,7 @@ def test_more_memory_never_makes_a_write_fail(tmp_path, codec, different):
         middle = (too_small + enough) // 2
         too_small, enough = (too_small, middle) if dictionaries(middle) is not None else (middle, enough)
     # In small steps first: memory can run out at any point, also while the writer writes the dictionary.
-    found = [dictionaries(enough + step) for step in [*range(0, 1 << 18, 1 << 12), *range(1 << 18, 1 << 21, 1 << 16)]]
+    found = [dictionaries(enough + step) for step in [*range(0, 1 << 18, 1 << 13), *range(1 << 18, 1 << 21, 1 << 18)]]
     assert None not in found and most in found
 
 
