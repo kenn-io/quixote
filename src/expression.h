@@ -503,8 +503,13 @@ BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partition
                      const std::vector<SortKey>& order, std::span<const FramedExpressions> calls);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
-// Whether computing the expression can fail on a row.
+// Whether computing the expression can fail on a row. It does not tell that Concat and Replace refuse a text of more than
+// 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
+// can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&);
+// Whether a Concat or Replace in the expression could make a text too long for the offsets of its type. Who computes it
+// for more rows has to ask this as well.
+bool CanMakeLongText(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);

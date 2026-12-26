@@ -2235,6 +2235,31 @@ bool CanFailOnAnyRow(const BoundExpr& e) {
 }
 
 namespace {
+// The most bytes that a text can have. It knows only of parts that are often put together with others.
+uint64_t MostBytes(const BoundExpr& e) {
+  CheckStack();
+  switch (e.op) {
+    case Op::Literal: return e.text.size();
+    case Op::FormatInteger: case Op::FormatFloat32: case Op::FormatDecimal: case Op::FormatTemporal: return 128;
+    case Op::Concat: {
+      const auto left = MostBytes(*e.left);
+      return left < INT32_MAX ? left + MostBytes(*e.right) : left + 1;
+    }
+    default: return INT32_MAX;
+  }
+}
+}  // namespace
+
+bool CanMakeLongText(const BoundExpr& e) {
+  CheckStack();
+  if (e.op == Op::Concat && e.type.offset_width() == 4 && MostBytes(e) > INT32_MAX) return true;
+  if (e.op == Op::Replace && e.type.offset_width() == 4 && (e.right->op != Op::Literal || e.right->text.size() > e.text.size())) return true;
+  return (e.left && CanMakeLongText(*e.left)) || (e.right && CanMakeLongText(*e.right)) ||
+         (e.otherwise && CanMakeLongText(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return CanMakeLongText(*field); });
+}
+
+namespace {
 // An expression over a computed column contains the column's own expression, once for each use.
 // They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
 // of some nested selects uses a column twice, every level doubles the work.
@@ -2420,7 +2445,7 @@ std::shared_ptr<const BoundExpr> DecodedKey(std::shared_ptr<const BoundExpr> key
 // A stage for the keys, which come after the first `size` columns, and for these. But one that can fail stays an
 // expression above it, so that a CASE or a FILTER around it still decides for which rows it is computed.
 BoundPlan StageKeys(const BoundPlan& plan, size_t size) {
-  const auto stays = [&](size_t i) { return i < size && CanFailOnAnyRow(*plan.values[i]); };
+  const auto stays = [&](size_t i) { return i < size && (CanFailOnAnyRow(*plan.values[i]) || CanMakeLongText(*plan.values[i])); };
   size_t staying = 0;
   for (size_t i = 0; i < size; ++i) staying += stays(i);
   if (!staying) return StageInput(plan);
