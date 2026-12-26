@@ -289,30 +289,22 @@ void FewOfManyLook() {
   query->Wait();
 }
 
-// When all rows of a collected result are there, only the caller can go on. If a thread still looks when it comes, the
-// caller has to sleep once more until that one has ended the query.
+// When all rows of a collected result are there, only the caller can go on. If the only context still looks when it comes,
+// the caller has to sleep once more until that one has ended the query.
 void ACompleteResultEndsIt() {
-  RowsPerContext() = 1;
   const Schema schema{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, false, {}}}, {}};
-  for (const std::size_t threads : {1, 3}) {
-    Session session(MakeCountingRuntime(threads, 256 << 20), 64 << 20);
-    // Over a single table of this size, a query has only one context, so `t` is a union.
-    const auto half = [&](int64_t first) {
-      return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{first, first, first + 1}, {1, 2, 3}})}));
-    };
-    session.RegisterQuery("t", half(0).UnionAll(half(1)));
-    session.RegisterQuery("u", half(1));
-    const std::pair<const char*, uint64_t> queries[]{
-        {"SELECT 1", 1}, {"SELECT a, b FROM t", 6}, {"SELECT b FROM u WHERE a = 1", 2}, {"SELECT sum(b) FROM t", 1},
-        {"SELECT a, count(*) FROM t GROUP BY a", 3}, {"SELECT a, b FROM t ORDER BY b, a", 6},
-        {"SELECT a, b FROM t ORDER BY b, a LIMIT 2", 2}, {"SELECT t.b FROM t JOIN u ON t.a = u.a WHERE u.b = 3", 1},
-        {"SELECT row_number() OVER (ORDER BY b) FROM t", 6}};
-    for (const auto& [sql, rows] : queries) {
-      auto collection = QueryAccess::StartCollect(session.Sql(sql));
-      while (!collection.WaitFor(std::chrono::hours(1))) {}
-      WaitForTasks(0);
-      CHECK(collection.Finish().num_rows() == rows);
-    }
+  Session session(MakeCountingRuntime(2, 128 << 20), 64 << 20);
+  session.RegisterTable("t", Table::FromBatches(schema, {FixtureBatch(schema, {{0, 0, 1, 1, 1, 2}, {1, 2, 3, 1, 2, 3}})}));
+  const std::pair<const char*, uint64_t> queries[]{
+      {"SELECT 1", 1}, {"SELECT a, b FROM t", 6}, {"SELECT b FROM t WHERE a = 1", 3}, {"SELECT sum(b) FROM t", 1},
+      {"SELECT a, count(*) FROM t GROUP BY a", 3}, {"SELECT a, b FROM t ORDER BY b, a", 6},
+      {"SELECT a, b FROM t ORDER BY b, a LIMIT 2", 2}, {"SELECT x.b FROM t x JOIN t y ON x.a = y.a WHERE y.b = 3", 4},
+      {"SELECT a FROM t UNION ALL SELECT b FROM t", 12}, {"SELECT row_number() OVER (ORDER BY b) FROM t", 6}};
+  for (const auto& [sql, rows] : queries) {
+    auto collection = QueryAccess::StartCollect(session.Sql(sql), {.max_contexts = 1});
+    while (!collection.WaitFor(std::chrono::hours(1))) {}
+    WaitForTasks(0);
+    CHECK(collection.Finish().num_rows() == rows);
   }
 }
 

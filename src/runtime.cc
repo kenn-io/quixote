@@ -222,6 +222,10 @@ struct RuntimeState : MemoryObserver {
 
   // Whether the query gets a wake after `generation` within the time to look, while nobody else could use this thread.
   bool WakeComes(const QueryState& query, uint64_t generation) const {
+    // When the result of the only context is complete, just the caller can go on. It ends the query itself if the context
+    // does not run any more, and else it has to sleep once more. If there are others, one can still wake the rest. Who
+    // had stopped looking would then need a new task, for nothing.
+    if (query.context_count_ == 1 && query.complete_ && query.complete_->load(std::memory_order_acquire)) return false;
     const auto time = std::chrono::nanoseconds(LookTime().load(std::memory_order_relaxed));
     if (time <= time.zero()) return false;
     // Whoever looks goes for the next batch at once. If many do, they are in each other's way.
@@ -235,9 +239,6 @@ struct RuntimeState : MemoryObserver {
     const auto self = reinterpret_cast<uintptr_t>(&query);
     for (const auto end = std::chrono::steady_clock::now() + time;;) {
       const auto owner = runnable.load(std::memory_order_acquire);
-      // When the result is complete, only the caller can go on. It ends the query itself if no context runs any more, and
-      // else it has to sleep once more.
-      if (query.complete_ && query.complete_->load(std::memory_order_acquire)) return false;
       if (query.IsTerminal() || cleanup_due.load(std::memory_order_relaxed) || (owner && owner != self) ||
           query.has_cpu_ready_.load(std::memory_order_acquire) ||
           !cpu->CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) return false;

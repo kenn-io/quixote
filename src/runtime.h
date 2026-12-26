@@ -91,8 +91,9 @@ class QueryState {
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
-  // `complete` becomes true when the caller can take the whole result. From then on no context looks for work. It lives as
-  // long as the contexts, or is null if there is no such moment. Comes before the query starts.
+  // `complete` becomes true when the caller can take the whole result. If the query has one context, that does not look
+  // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
+  // query starts.
   void SetComplete(const std::atomic<bool>* complete) noexcept { complete_ = complete; }
   std::size_t UsualContexts() const noexcept { return usual_contexts_; }
   bool HasExtraContexts() const noexcept { return usual_contexts_ < context_count_; }
@@ -155,7 +156,6 @@ class QueryState {
   std::atomic<std::size_t> wanted_contexts_{context_count_};
   std::atomic<const std::atomic<bool>*> caller_waits_{nullptr};  // see CallerAsks()
   std::atomic<std::size_t> begun_parts_{0};                      // since the caller last got rows
-  const std::atomic<bool>* complete_ = nullptr;                  // see SetComplete()
   std::exception_ptr error_;
   std::size_t pending_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
@@ -181,6 +181,7 @@ class QueryState {
   std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
   void QueueIO(std::size_t index, std::function<void()> body, bool publish);
   std::atomic<bool> terminal_{false};
+  const std::atomic<bool>* complete_ = nullptr;  // see SetComplete()
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
   bool serial_start_;
