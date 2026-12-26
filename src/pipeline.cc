@@ -2262,7 +2262,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                source.rows < std::min(limits.source_rows.load(), source.used_rows) &&
                source.bytes < budget_->state()->limit / 16;
       }
-      source.reading = more;
+      // After an error, nobody may call before the query knows of it. The source has ended, and that would pass for its end.
+      source.reading = more || error;
       if (std::exchange(source.came_in_vain, false)) wake = true;
     }
     if (error) std::rethrow_exception(error);
