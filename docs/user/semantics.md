@@ -718,6 +718,10 @@ types. Without rows a sum is null and a count zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
+For windows with many rows, sort the left rows by time first:
+`news.sort("ts").window_join(...)`. In any other order, or with missing times between
+the others, such a join can take more than a hundred times as long.
+
 ### Missing rows of a series
 
 `bars.fill_gaps("minute", by="sym", every=timedelta(minutes=1), carry="close", zero="volume")`
