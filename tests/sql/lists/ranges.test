@@ -36,10 +36,23 @@ i int64  one list<item: int64>  closed list<item: int64>  two list<item: int64> 
 9        [0, 1, 2, 3]           [0, 1, 2, 3, 4]           NULL                   NULL
 
 query
-SELECT range(0) AS a, range(-3) AS b, range(NULL) AS c, range('3') AS d, range(1, 10, 3) AS e, generate_series(10, 1, -4) AS f, range(TRY_CAST('x' AS BIGINT)) AS g
+SELECT range(0) AS a, range(-3) AS b, range(NULL) AS c, range(1, 10, 3) AS d, generate_series(10, 1, -4) AS e, range(1, 5, NULL) AS f, range(TRY_CAST('x' AS BIGINT)) AS g
 ----
 a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>  e list<item: int64>  f list<item: int64>  g list<item: int64>
-[]                   []                   NULL                 [0, 1, 2]            [1, 4, 7]            [10, 6, 2]           NULL
+[]                   []                   NULL                 [1, 4, 7]            [10, 6, 2]           NULL                 NULL
+
+query
+SELECT range('3') AS a, generate_series(2, '7', 2) AS b
+----
+a list<item: int64>  b list<item: int64>
+[0, 1, 2]            [2, 4, 6]
+
+# Nothing says that this step is an INTERVAL.
+query
+SELECT range(DATE '2024-01-01', DATE '2024-01-03', NULL) AS a
+----
+a list<item: timestamp(us)>
+NULL
 
 # With integers of several types, below and inside of other expressions. One value is far too large for a list.
 statement ok
@@ -141,6 +154,11 @@ statement error Invalid
 SELECT range(CAST(CASE WHEN id = 3 THEN 'x' ELSE '1' END AS BIGINT)) FROM t
 ----
 a string cannot be converted to int64
+
+statement error Invalid
+SELECT range('a')
+----
+'a' cannot be converted to int64
 
 statement error Invalid
 SELECT range(d) FROM t

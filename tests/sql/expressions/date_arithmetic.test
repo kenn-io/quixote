@@ -109,6 +109,14 @@ SELECT extract(day FROM TIME '13:45:07')
 ----
 day requires a date
 
+# A text is read as a timestamp. DuckDB asks for a type.
+skipif duckdb
+query
+SELECT microsecond('2024-01-10 13:45:12.345678') AS us
+----
+us int64
+12345678
+
 statement error Type
 SELECT millisecond(5)
 ----

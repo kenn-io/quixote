@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Expressions over blocks of rows. Each has a rule of a line or two that gives its value for a row: arithmetic in 128 bits,
 // <chrono>, or the exact digits of a number. The rows lie in memory in several ways and pass several filters. A row that has
-// to fail is dropped by a filter, stands under a null, and is taken alone.
+// to fail is dropped by a filter, stands under a null, and is taken alone. The same program is built a second time with
+// QUIXOTE_ROWS_FROM_PARQUET, where a file is between the rows and the query. Then decimals come in 4 or 8 bytes.
 #include "runtime_factory.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <variant>
@@ -26,6 +28,12 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#ifdef QUIXOTE_ROWS_FROM_PARQUET
+#include <filesystem>
+
+#include "quixote/parquet.h"
+#include "test_platform.h"
+#endif
 
 using namespace quixote;
 using detail::Int128;
@@ -33,6 +41,11 @@ using UInt128 = unsigned __int128;
 using namespace std::chrono;
 
 namespace {
+#ifdef QUIXOTE_ROWS_FROM_PARQUET
+constexpr bool kFromParquet = true;
+#else
+constexpr bool kFromParquet = false;
+#endif
 // What a row has, or what an expression has to give for it.
 struct Value {
   enum Kind { Null, Fails, Number, Real, Text } kind = Null;
@@ -294,8 +307,8 @@ class Rows {
   Case operator[](const std::string& name) const { return {name, [this, name](size_t row) { return At(name, row); }}; }
   Session& session() { return session_; }
   Table Query(const std::string& sql, std::optional<uint64_t> memory = {}, std::optional<Layout> layout = {}) {
-    const auto rows = session_.FromTable(MakeTable(layout.value_or(Layout{0, 0, count_})));
-    return session_.Sql(sql, {{"t", rows}}).Collect({.memory_limit = memory, .max_contexts = 1});
+    return session_.Sql(sql,
+                        {{"t", MakeSource(layout.value_or(Layout{0, 0, count_}))()}}).Collect({.memory_limit = memory, .max_contexts = 1});
   }
   // The rows that a condition keeps.
   void CheckWhere(const Case& condition) {
@@ -316,35 +329,42 @@ class Rows {
         Add("ok" + std::to_string(c), Type::Boolean, [&](size_t row) { return N(want[row].kind != Value::Fails); });
     }
     const auto k = Col("k"), zero = Lit(int64_t{0});
-    // All rows, a third, few that are apart, and few that are not.
+    // All rows, a third, few that are apart, so that a batch can give one constant, and few that are not.
     const std::vector<std::pair<std::optional<Expr>, std::function<bool(size_t)>>> filters{
         {{}, [](size_t) { return true; }}, {k.Modulo(Lit(int64_t{3})).Equal(zero), [](size_t row) { return row % 3 == 0; }},
-        {k.Modulo(Lit(int64_t{50})).Equal(Lit(int64_t{7})), [](size_t row) { return row % 50 == 7; }},
+        {k.Modulo(Lit(int64_t{97})).Equal(Lit(int64_t{5})), [](size_t row) { return row % 97 == 5; }},
         {Lit(int64_t{250}).Less(k).And(k.Less(Lit(int64_t{270}))), [](size_t row) { return 250 < row && row < 270; }}};
+    const auto check = [&](const Source& source, size_t f, const std::vector<size_t>& which) {
+      const auto& [filter, passes] = filters[f];
+      std::vector<size_t> safe;  // Those that no row fails are computed together.
+      for (const auto c : which) {
+        bool fail = false;
+        for (size_t row = 0; row < count_; ++row) fail |= passes(row) && wanted[c][row].kind == Value::Fails;
+        if (!fail) { safe.push_back(c); continue; }
+        const auto ok = Col("ok" + std::to_string(c));
+        Compare(source, filter ? filter->And(ok) : ok, {c}, cases, wanted,
+                [&](size_t row) { return passes(row) && wanted[c][row].kind != Value::Fails; });
+        CheckFails(source, filter, cases[c]);
+      }
+      Compare(source, filter, safe, cases, wanted, passes);
+    };
+    std::vector<size_t> all(cases.size());
+    std::iota(all.begin(), all.end(), size_t{0});
     for (size_t l = 0; l < kLayouts.size(); ++l) {
       if (only && l != *only % kLayouts.size()) continue;
-      const auto table = MakeTable(kLayouts[l]);
-      for (size_t f = 0; f < filters.size(); ++f) {
-        if (only && f != *only % filters.size()) continue;
-        const auto& [filter, passes] = filters[f];
-        std::vector<size_t> safe;  // Those that no row fails are computed together.
-        for (size_t c = 0; c < cases.size(); ++c) {
-          bool fail = false;
-          for (size_t row = 0; row < count_; ++row) fail |= passes(row) && wanted[c][row].kind == Value::Fails;
-          if (!fail) { safe.push_back(c); continue; }
-          const auto ok = Col("ok" + std::to_string(c));
-          Compare(table, filter ? filter->And(ok) : ok, {c}, cases, wanted,
-                  [&](size_t row) { return passes(row) && wanted[c][row].kind != Value::Fails; });
-          CheckFails(table, filter, cases[c]);
-        }
-        Compare(table, filter, safe, cases, wanted, passes);
-      }
+      const auto source = MakeSource(kLayouts[l]);
+      for (size_t f = 0; f < filters.size(); ++f)
+        if (only ? f == *only % filters.size() : !kFromParquet || f % kLayouts.size() == l) check(source, f, all);
+      // Each is alone in a query, too. Beside others, it can share parts with them. And a scan gives decimals in 4 or 8 bytes
+      // only if every expression can take them.
+      if (!only || kFromParquet)
+        for (size_t c = l; c < cases.size(); c += kLayouts.size()) check(source, c / kLayouts.size() % filters.size(), {c});
     }
     // Every kind of row that fails does so alone.
-    const auto table = MakeTable({0, 0, count_});
+    const auto source = MakeSource({0, 0, count_});
     for (size_t c = 0; c < cases.size(); ++c)
-      for (size_t row = 0, left = only ? 5 : 60; row < count_ && left; ++row)
-        if (wanted[c][row].kind == Value::Fails) --left, CheckFails(table, k.Equal(Lit(static_cast<int64_t>(row))), cases[c]);
+      for (size_t row = 0, left = only || kFromParquet ? 5 : 60; row < count_ && left; ++row)
+        if (wanted[c][row].kind == Value::Fails) --left, CheckFails(source, k.Equal(Lit(static_cast<int64_t>(row))), cases[c]);
   }
 
  private:
@@ -362,8 +382,28 @@ class Rows {
     }
     return Table::FromBatches(schema, std::move(batches));
   }
-  Table Run(const Table& table, const std::optional<Expr>& filter, const std::vector<const Case*>& cases) {
-    auto rows = session_.FromTable(table);
+  using Source = std::function<quixote::Query()>;
+  Source MakeSource(const Layout& layout) {
+    const auto table = MakeTable(layout);
+#ifdef QUIXOTE_ROWS_FROM_PARQUET
+    const auto path = (dir_ / (std::to_string(files_++) + ".parquet")).string();
+    const auto group = static_cast<uint32_t>(layout.batch);
+    WriteParquet(session_.FromTable(table), path, {.row_group_rows = group, .page_rows = std::min(group, 200U)});
+    return [this, path, fields = table.schema().fields] {
+      const auto rows = ScanParquet(session_, path);
+      std::vector<Expr> columns;
+      for (size_t c = 0; c < fields.size(); ++c) {  // A file has no seconds.
+        const auto x = Col(fields[c].name);
+        columns.push_back(rows.schema().fields[c].type == fields[c].type ? x : x.Cast(fields[c].type).Alias(fields[c].name));
+      }
+      return rows.Select(columns);
+    };
+#else
+    return [this, table] { return session_.FromTable(table); };
+#endif
+  }
+  Table Run(const Source& source, const std::optional<Expr>& filter, const std::vector<const Case*>& cases) {
+    auto rows = source();
     if (filter) rows = rows.Filter(*filter);
     if (std::holds_alternative<Expr>(cases[0]->expression)) {
       std::vector<Expr> select;
@@ -375,12 +415,12 @@ class Rows {
       sql += (i ? ", " : "SELECT ") + std::get<std::string>(cases[i]->expression) + " AS x" + std::to_string(i);
     return session_.Sql(sql + " FROM t", {{"t", rows}}).Collect();
   }
-  void Compare(const Table& table, const std::optional<Expr>& filter, const std::vector<size_t>& which, const std::vector<Case>& cases,
+  void Compare(const Source& source, const std::optional<Expr>& filter, const std::vector<size_t>& which, const std::vector<Case>& cases,
                const std::vector<std::vector<Value>>& wanted, const std::function<bool(size_t)>& passes) {
     if (which.empty()) return;
     std::vector<const Case*> run;
     for (const auto c : which) run.push_back(&cases[c]);
-    const auto result = Run(table, filter, run);
+    const auto result = Run(source, filter, run);
     std::vector<size_t> rows;
     for (size_t row = 0; row < count_; ++row) if (passes(row)) rows.push_back(row);
     CHECK(result.num_rows() == rows.size());
@@ -396,8 +436,8 @@ class Rows {
       first += batch.num_rows();
     }
   }
-  void CheckFails(const Table& table, const std::optional<Expr>& filter, const Case& c) {
-    try { (void)Run(table, filter, {&c}); }
+  void CheckFails(const Source& source, const std::optional<Expr>& filter, const Case& c) {
+    try { (void)Run(source, filter, {&c}); }
     catch (const EngineError& error) {
       if (std::string_view(error.what()).find(c.error) != std::string_view::npos) return;
       throw std::runtime_error(c.name() + " has another error: " + error.what());
@@ -407,6 +447,15 @@ class Rows {
 
   size_t count_;
   std::map<std::string, Input> inputs_;
+#ifdef QUIXOTE_ROWS_FROM_PARQUET
+  struct Directory {
+    const std::filesystem::path path = MakeTestDirectory("quixote-expression-blocks");
+    ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+  };
+  const Directory made_;
+  const std::filesystem::path& dir_ = made_.path;
+  int files_ = 0;
+#endif
   std::shared_ptr<Runtime> runtime_;
   Session session_;
 };
@@ -510,13 +559,17 @@ void Integers() {
           return [&rows, value, x, y](size_t row) { return rows.At(x, row).kind && rows.At(y, row).kind ? value(row) : null; };
         };
         cases.push_back({op.build(Col(on_a), Col("b")), beside(on_a, "b")});
+        if (*op.error) cases.push_back({op.build(Col("an"), Col("b")), beside("an", "b"), op.error});
         if (!op.unary) cases.push_back({op.build(Col(on_a), Col(on_b)), beside(on_a, on_b)});
       }
       if (left == right)
         for (const auto& to : integers) {
           const Range range(to);
-          cases.push_back({Col("a").Cast(to), [&, range](size_t row) { return range.Fits(a[row].number); }, "overflow"});
-          cases.push_back({Col("a").TryCast(to), [&, range](size_t row) { return NullIfFails(range.Fits(a[row].number)); }});
+          for (const std::string column : {"a", "an"}) {
+            const Rule value = [=, &rows](size_t row) { const auto v = rows.At(column, row); return v.kind ? range.Fits(v.number) : null; };
+            cases.push_back({Col(column).Cast(to), value, "overflow"});
+            cases.push_back({Col(column).TryCast(to), [value](size_t row) { return NullIfFails(value(row)); }});
+          }
         }
       if (left == right) cases.push_back({Col("a").Cast(Type::Float64), [&](size_t row) { return R(static_cast<double>(a[row].number)); }});
       rows.Check(cases, left == right ? std::nullopt : std::optional(pair++));
@@ -595,20 +648,27 @@ void Choices() {
                  "a string cannot be converted to int32");
   std::vector<Case> cases{
       When({{i1 > 0, d2}}, 0), When({{i1 > 0, d2n}}, Dec(15, 1)), When({{i1 > 0, 7}}, d4), When({{i1 > 0, w2}}, Dec(125, 3)),
-      When({{i1 > 0, d2n}}, d4), When({{i1 > 0, d4}}, w2), When({{i1 > 0, d2 + 1}}, d2 - 1), When({{i1 > 0, u8}}, {"0::UBIGINT", N(0)}),
-      When({{i1 > 0, Text("yes")}}, Text("no")), When({{i1 > 0, Text("yes")}}, sn),
-      When({{i1 > 3, Text("high")}, {i1 > 0, Text("some")}, {i1 == 0, Text("")}}), Best(1, {d2n, Dec(125, 2)}), Best(-1, {i4n, 3}),
-      Best(-1, {s, sn, Text("aa")}), Coalesce({d2n, 0}), Coalesce({sn, Text("none")}), NullIf(i4, 3), NullIf(d2, 0), NullIf(s, Text("")),
-      NullIf(i1n, {"(SELECT min(i1) FROM t)", N(-5)}), When({{i1 != 0, 100 / i1}}, 0), Switch(i1, {{0, 0}}, 100 / i1),
-      Coalesce({When({{i1 == 0, 0}}), 100 % i1}), When({{i1n >= 0, 100 / i1n}}), When({{k != 777, bad}}, 0), Switch(k, {{777, 0}}, bad),
-      Coalesce({When({{k == 777, 1}}), bad}), When({{k == 777, 1}, {bad == 5, 2}}), When({{k > 5, bad}}, 0), When({{bad == 5, 1}}),
-      Coalesce({bad, 1}), Coalesce({When({{k < 777, 1}}), bad}), Best(1, {1, bad}), NullIf(bad, 3), NullIf(3, bad), Switch(bad, {{1, 1}}),
-      {"nullif(CASE WHEN k <> 777 THEN 1 END, " + bad.sql() + ")", [](size_t r) { return r == 777 ? null : N(1); }}};
+      When({{i1 > 0, d2n}}, d4), When({{i1 > 0, d2}}, d4), When({{i1 > 0, d4}}, w2), When({{i1 > 0, d2}}, w2), Coalesce({d2n, w2}),
+      When({{i1 > 0, d2 + 1}}, d2 - 1), When({{i1 > 0, u8}}, {"0::UBIGINT", N(0)}), When({{i1 > 0, Text("yes")}}, Text("no")),
+      When({{i1 > 0, Text("yes")}}, sn), When({{i1 > 3, Text("high")}, {i1 > 0, Text("some")}, {i1 == 0, Text("")}}),
+      Best(1, {d2n, Dec(125, 2)}), Best(-1, {i4n, 3}), Best(-1, {s, sn, Text("aa")}), Coalesce({d2n, 0}), Coalesce({sn, Text("none")}),
+      NullIf(i4, 3), NullIf(d2, 0), NullIf(s, Text("")), NullIf(i1n, {"(SELECT min(i1) FROM t)", N(-5)}), When({{i1 != 0, 100 / i1}}, 0),
+      Switch(i1, {{0, 0}}, 100 / i1), Coalesce({When({{i1 == 0, 0}}), 100 % i1}), When({{i1n >= 0, 100 / i1n}}), When({{k != 777, bad}}, 0),
+      Switch(k, {{777, 0}}, bad), Coalesce({When({{k == 777, 1}}), bad}), When({{k == 777, 1}, {bad == 5, 2}}), When({{k > 5, bad}}, 0),
+      When({{bad == 5, 1}}), Coalesce({bad, 1}), Coalesce({When({{k < 777, 1}}), bad}), Best(1, {1, bad}), NullIf(bad, 3), NullIf(3, bad),
+      Switch(bad, {{1, 1}}), {"nullif(CASE WHEN k <> 777 THEN 1 END, " + bad.sql() + ")", [](size_t r) { return r == 777 ? null : N(1); }}};
+  for (const auto& c : cases) {
+    int64_t count = 0;
+    bool fail = false;
+    for (size_t r = 0; r < 1100; ++r) if (r != 777) count += c.value(r).kind != Value::Null, fail |= c.value(r).kind == Value::Fails;
+    if (!fail) CHECK(Values(rows.Query("SELECT count(" + c.sql() + ") FROM t WHERE k <> 777")) == std::vector<Cell>{count});
+  }
   const std::vector<std::vector<Case>> chains{  // An operand and what it is compared with.
       {i1n, 1, none, 4}, {i8, -3, INT64_MAX, 5}, {d2n, Dec(75, 2), Dec(-125, 2), 3}, {t, OnDay(19727), OnDay(19729), tn},
       {rows["f8n"], {"1.5", R(1.5)}, 0, {"'nan'::DOUBLE", R(NAN)}}, {sn, Text("a"), Text(""), Text("b")}, {i1 % 3, 0, 1, 2},
       {i4n, i1, i1n, 3}};
-  const std::vector<std::vector<Case>> results{{10, 20, 30, 0}, {10, 20, 30, none}, {sn, Text("x"), s, Text("none")}, {d2n, none, d2, 0}};
+  const std::vector<std::vector<Case>> results{{10, 20, 30, 0}, {10, 20, 30, none}, {sn, Text("x"), s, Text("none")}, {d2n, none, d2, 0},
+                                               {rows["d4n"], 5, d4, 0}};
   for (const auto& c : chains)
     for (const auto& r : results) cases.push_back(Switch(c[0], {{c[1], r[0]}, {c[2], r[1]}, {c[3], r[2]}}, r[3]));
   Branches many;
@@ -656,7 +716,9 @@ void Bounds() {
     for (const auto& x : {rows["all"], rows["n"]})
       for (const auto& condition : {x < least, most < x, x <= most, least >= x, x != most, most == x, x > 1, Between(x, 1, 2),
                                     Between(x, 2, 1), Between(x, -1, 256), x > number(range.most + 1), x < 1 || (x > 2 && x < most),
-                                    IsNull(x) || x >= most, !IsNull(x) && x < 3, (Between(x, 0, 3) && y != 0) || (y == 1 || x >= 4)})
+                                    IsNull(x) || x >= most, !IsNull(x) && x < 3,
+                                    Case(x.sql() + " BETWEEN SYMMETRIC 2 AND 1", Between(x, 1, 2).value),
+                                    (Between(x, 0, 3) && y != 0) || (y == 1 || x >= 4)})
         rows.CheckWhere(condition);
   }
 }
@@ -831,7 +893,7 @@ void Dates() {
   const Units seconds{{"week", 7 * kDay}, {"day", kDay}, {"hour", 3600}, {"minute", 60}, {"second", 1}};
   std::vector<Case> cases, in_sql;
   for (const auto& [name, type, width] : kinds)
-    for (const std::string column : {name, name + "n"}) {
+    for (const std::string& column : {name, name + "n"}) {
       const auto x = Col(column);
       // A rule for the days and the ticks since the last one began, or for all ticks and another column.
       const auto on_day = [&, column, width = width](const Expr& expression,
@@ -934,6 +996,7 @@ void Dates() {
            {Type::Date32, INT32_MAX - 4, 1}, {Type::Date64(), 106751991167 * kDay * 1000, kDay * 1000},
            {Type::TimestampUs(), INT64_MAX - 4, kDay * 1'000'000},
            {Type::Timestamp(TimeUnit::Nano), INT64_MAX - 4, kDay * 1'000'000'000}}) {
+    if (kFromParquet && type == Type::Date64()) continue;  // The largest ones are none of a file.
     Rows ends(400);
     const int64_t step = type.is_date() ? width : 1;
     ends.Add("x", type, [&, large = large](size_t r) { return N(r % 4 == 2 ? large : static_cast<int64_t>(r % 4) * step); });
@@ -1115,16 +1178,21 @@ void Reals() {
           if (!std::isfinite(x) || std::abs(x) >= 0x1p100) return fails;
           return range.Fits(static_cast<Int128>(rounding == Rounding::Nearest ? std::nearbyint(x) : x));
         };
-        cases.push_back({x.Cast(to, rounding), [=](size_t r) { return cast(a(r)); }, "overflow"});
-        cases.push_back({Col("n").TryCast(to, rounding),
-                         [=, &rows](size_t r) { const auto v = rows.At("n", r); return v.kind ? NullIfFails(cast(v.real)) : null; }});
+        for (const std::string column : {"a", "n"}) {
+          const Rule value = [=, &rows](size_t r) { const auto v = rows.At(column, r); return v.kind ? cast(v.real) : null; };
+          cases.push_back({Col(column).Cast(to, rounding), value, "overflow"});
+          cases.push_back({Col(column).TryCast(to, rounding), [value](size_t r) { return NullIfFails(value(r)); }});
+        }
       }
     // The first DOUBLE that is too large for a FLOAT is half a step above the largest one.
     const auto to_float = [=](double x) {
       return std::isfinite(x) && std::abs(x) >= 0x1.ffffffp127 ? fails : R(static_cast<double>(static_cast<float>(x)));
     };
-    cases.push_back({x.Cast(Type::Float32), [=](size_t r) { return to_float(a(r)); }, "overflow"});
-    cases.push_back({x.TryCast(Type::Float32), [=](size_t r) { return NullIfFails(to_float(a(r))); }});
+    for (const std::string column : {"a", "n"}) {
+      const Rule value = [=, &rows](size_t r) { const auto v = rows.At(column, r); return v.kind ? to_float(v.real) : null; };
+      cases.push_back({Col(column).Cast(Type::Float32), value, "overflow"});
+      cases.push_back({Col(column).TryCast(Type::Float32), [value](size_t r) { return NullIfFails(value(r)); }});
+    }
     cases.push_back({x.Cast(Type::Float64), [=](size_t r) { return R(a(r)); }});
     rows.Check(cases);
     // SQL rounds to the nearest whole number, and halves to an even one.
@@ -1143,15 +1211,19 @@ void Reals() {
   rows.Add("a", Type::Float64, [&](size_t) { return R(a); });
   rows.Add("b", Type::Float64, [&](size_t) { return R(a * a); });
   // With and without a sign, and with other bits, as a sum of two NaN can have.
-  for (const auto* name : {"x", "y"})
-    rows.Add(name, Type::Float64,
-             [&](size_t r) { return R(std::bit_cast<double>((0x7ff8ULL << 48) | uint64_t{(r + (*name == 'y')) % 2} << 63 | r / 2 % 2)); });
-  rows.Add("z", Type::Float64, [](size_t) { return R(-0.0); });
+  for (const auto& [type, f] : {std::pair(Type::Float64, ""), {Type::Float32, "f"}}) {
+    for (const std::string name : {"x", "y"})
+      rows.Add(name + f, type, [&](size_t r) {
+        return R(std::bit_cast<double>((0x7ff8ULL << 48) | uint64_t{(r + (name == "y")) % 2} << 63 | uint64_t{r / 2 % 2} << 29));
+      });
+    rows.Add(std::string("z") + f, type, [](size_t) { return R(-0.0); });
+  }
   std::vector<Case> cases{{"i::DOUBLE", [&](size_t r) { return R(static_cast<double>(wide[r % 8])); }},
                           {"i::FLOAT", [&](size_t r) { return R(static_cast<double>(static_cast<float>(wide[r % 8]))); }},
-                          {"z::VARCHAR", T("-0.0")}};
+                          {"z::VARCHAR", T("-0.0")}, {"zf::VARCHAR", T("-0.0")}};
   for (const auto* zero : {"a * a - b", "b - a * a", "a * a + -b"}) cases.push_back({zero, R(0)});
-  for (const std::string nan : {"x", "-x", "x + y", "x * y", "x - z", "z / z"}) cases.push_back({"(" + nan + ")::VARCHAR", T("nan")});
+  for (const std::string nan : {"x", "-x", "x + y", "x * y", "x - z", "z / z", "xf", "-xf", "xf + yf", "zf / zf"})
+    cases.push_back({"(" + nan + ")::VARCHAR", T("nan")});
   rows.Check(cases);
   CHECK(Values(rows.Query("SELECT count(DISTINCT x + y) FROM t")) == std::vector<Cell>{1});
 }
@@ -1171,12 +1243,13 @@ void Totals() {
   for (const bool filter : {false, true}) {
     // Row by row, as another order would round differently.
     double sum = 0, least = HUGE_VAL, most = -HUGE_VAL;
-    int64_t count = 0, quotients = 0, chosen = 0, texts = 0;
+    int64_t count = 0, quotients = 0, chosen = 0, texts = 0, threes = 0, taken = 0;
     for (size_t r = 0; r < 3000; ++r) {
       if (filter && r % 3 == 1) continue;
       if (const auto y = rows.At("y", r); y.kind) sum += y.real, least = std::min(least, y.real), most = std::max(most, y.real), ++count;
       if (r % 10) quotients += 100 / static_cast<int64_t>(r % 10);
       if (r % 10 > 4) chosen += static_cast<int64_t>(r % 7) - 3;
+      ++taken, threes += r % 10 == 3;
       if (r % 10 && r % 7 != 3) texts += static_cast<int64_t>(r % 10);
     }
     const std::string where = filter ? " FROM t WHERE k % 3 <> 1" : " FROM t";
@@ -1193,6 +1266,10 @@ void Totals() {
              {"CASE WHEN d > 4 THEN tiny ELSE 0 END", chosen}, {"CASE WHEN s <> 'none' THEN CAST(s AS INTEGER) END", texts}})
       CHECK(Values(rows.Query("SELECT sum(" + sql + ")::BIGINT" + where)) == std::vector<Cell>{want});
     CHECK(Values(rows.Query("SELECT (sum(100 // d) FILTER (WHERE d > 0))::BIGINT" + where)) == std::vector<Cell>{quotients});
+    CHECK(Values(rows.Query("SELECT count(nullif(d, 3))" + where)) == std::vector<Cell>{taken - threes});
+    CHECK(Values(rows.Query("SELECT count(CASE WHEN d = 3 THEN CAST(s AS INTEGER) ELSE 1 END)" + where + (filter ? " AND" : " WHERE")
+                            + " k < 7"))
+          == std::vector<Cell>{filter ? 4 : 6});
     for (const auto* sql : {"100 // d", "CASE WHEN d < 5 THEN 100 // d ELSE 0 END", "CAST(s AS INTEGER)"}) {
       bool failed = false;
       try { (void)rows.Query("SELECT sum(" + std::string(sql) + ")" + where); }
@@ -1322,8 +1399,9 @@ void Texts() {
   const auto add = [&](const std::string& name, const Type& type, const Rule& value, const std::function<std::string(Int128)>& text) {
     rows.Add("all" + name, type, value);
     rows.Hide(name, "all" + name, [](size_t r) { return r % 7 == 3; });
-    cases.push_back({name + "::VARCHAR",
-                     [&rows, name, text](size_t r) { const auto v = rows.At(name, r); return v.kind ? T(text(v.number)) : null; }});
+    for (const auto& column : {name, "all" + name})
+      cases.push_back({column + "::VARCHAR",
+                       [&rows, column, text](size_t r) { const auto v = rows.At(column, r); return v.kind ? T(text(v.number)) : null; }});
   };
   for (const auto& type : integers) {  // The ends of the type, and the numbers next to a power of ten.
     const Range range(type);
@@ -1418,6 +1496,7 @@ void Texts() {
   format("z", 1000, "%Z%z", "UTC+00");
   rows.Check(cases);
 
+  if (kFromParquet) return;
   // The storage grows with the texts, and not with the longest that a number could have. A null needs none.
   Rows few(512);
   few.Add("x", Type::Float64, [](size_t r) { return R(static_cast<double>(r)); });
@@ -1457,7 +1536,7 @@ int main(int argc, char** argv) {
       {"LongLists", LongLists}};
   int failed = 0;
   for (const auto& [name, test] : parts) {
-    if (argc > 1 && std::string_view(argv[1]) != name) continue;
+    if (argc > 1 ? std::string_view(argv[1]) != name : kFromParquet && test == LongLists) continue;
     try { test(); }
     catch (const std::exception& error) { ++failed, std::cerr << name << ": " << error.what() << '\n'; }
   }
