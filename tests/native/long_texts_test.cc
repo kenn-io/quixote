@@ -4,6 +4,7 @@
 // texts are built in can take twice of what is in them. So each query fits however the threads are scheduled. Where 16
 // threads each make a whole batch of the input, all but the window need more than the limit.
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <string>
@@ -129,9 +130,11 @@ class Engine {
     const auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
     return {result, filter == profile->operators.end() ? OperatorProfile() : *filter};
   }
-  bool Fails(const std::string& sql, const Table& table, uint64_t limit = 8 * M) {
+  bool Fails(const std::string& sql, const Table& table, uint64_t limit = 8 * M, std::string_view message = {}) {
     try { (void)Stream(sql, table, limit); }
-    catch (const EngineError& error) { return error.code() == ErrorCode::ResourceLimit; }
+    catch (const EngineError& error) {
+      return error.code() == ErrorCode::ResourceLimit && std::string_view(error.what()).find(message) != std::string_view::npos;
+    }
     return false;
   }
 
@@ -376,6 +379,60 @@ void RoomForOthers() {
   // The first attempt makes room for 32,768 texts, and then the long one does not fit beside it.
   CHECK(collect(32'768, [](size_t i) { return i ? 0 : 8'000'000; }, 1) == std::vector<std::string>{"8000000"});
 }
+
+// A text of more than 2 GiB fails the query, but only if the query needs its row.
+void TooLongTexts() {
+  constexpr size_t rows = 40;
+  // The last text has 1.1 GiB. Nobody reads its zeros, so they take no memory.
+  constexpr size_t large = 1100 * M, bytes = 2 * (rows - 1) + large;
+  const std::shared_ptr<std::byte> zeros(static_cast<std::byte*>(std::calloc(bytes, 1)), [](std::byte* memory) { std::free(memory); });
+  CHECK(zeros);
+  auto ends = std::make_shared<std::vector<int32_t>>(1);
+  auto fits = std::make_shared<std::vector<uint8_t>>(rows / 8, uint8_t{0xff});
+  for (size_t i = 1; i < rows; ++i) ends->push_back(static_cast<int32_t>(2 * i));
+  ends->push_back(static_cast<int32_t>(bytes)), fits->back() = 0x7f;
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  const auto import = [&](const auto& owner, std::span<const std::byte> memory) { return detail::Buffer::Import(ledger, owner, memory); };
+  const auto small = Make({rows}, {{"short", [](size_t) { return "q"; }}},
+                          {{"g", [](size_t i) { return static_cast<int64_t>(i % 3); }},
+                           {"kind", [](size_t i) { return i + 1 < rows ? 1 : 2; }}});
+  auto schema = small.schema();
+  const auto from = detail::Columns(small.batches()[0]);
+  std::vector<detail::Column> columns(from.begin(), from.end());
+  schema.fields.push_back({"fits", Type::Boolean, true, {}}), columns.push_back({import(fits, std::as_bytes(std::span(*fits)))});
+  schema.fields.push_back({"s", Type::Utf8, true, {}});
+  columns.push_back({import(zeros, {zeros.get(), bytes}), {}, 0, 0, import(ends, std::as_bytes(std::span(*ends)))});
+  const auto budget = std::make_shared<detail::QueryBudget>(ledger, 1ULL << 30);
+  const auto table = Table::FromBatches(schema, {detail::MakeBatch(budget, schema, rows, columns)});
+
+  Engine engine(false);
+  // Nearly all rows take the arm with the text. It is then computed for all of them at once.
+  for (const std::string value : {"CASE WHEN fits THEN byte_length(s || s) END",
+                                  "CASE WHEN NOT fits THEN NULL ELSE byte_length(s || s) END",
+                                  "CASE kind WHEN 1 THEN byte_length(s || s) WHEN 2 THEN NULL END",
+                                  "CASE WHEN i = 0 THEN 4 WHEN fits THEN byte_length(s || s) END",
+                                  "CASE WHEN fits THEN byte_length(upper(s || s)) END",
+                                  "nullif(byte_length(CASE WHEN fits THEN s || s ELSE short END), 1)",
+                                  "nullif(coalesce(CASE WHEN fits THEN NULL ELSE 1 END, byte_length(s || s)), 1)"})
+    Same(value, engine.Stream("SELECT i, " + value + " AS v FROM t ORDER BY i", table, 1 << 30).rows,
+         Want(rows, [](size_t i) { return i + 1 < rows ? "4" : "NULL"; }));
+  for (const std::string key : {"g", "struct_pack(g := g)", "[g]"})
+    for (const std::string total : {"sum(CASE WHEN fits THEN x END)", "sum(x) FILTER (WHERE fits)"})
+      Same(total, engine.Stream("SELECT min(g) AS g, " + total + "::BIGINT AS v FROM (SELECT g, " + key
+                                + " AS k, fits, byte_length(s || s) AS x FROM t) GROUP BY k ORDER BY g", table, 1 << 30).rows,
+           {{0, "52"}, {1, "52"}, {2, "52"}});
+  for (const std::string sql : {"SELECT s || s FROM t", "SELECT byte_length(upper(s || s)) FROM t",
+                                "SELECT CASE WHEN i >= 0 THEN byte_length(s || s) END FROM t",
+                                "SELECT CASE WHEN fits THEN short ELSE s || s END FROM t", "SELECT i FROM t WHERE s || s = 'x'",
+                                "SELECT i FROM t WHERE s || s IS NULL", "SELECT count(s || s) FROM t",
+                                "SELECT g, max(s || s) FROM t GROUP BY g", "SELECT count(DISTINCT s || s) FROM t",
+                                "SELECT s || s, count(*) FROM t GROUP BY 1", "SELECT i FROM t ORDER BY s || s",
+                                "SELECT i, lag(s || s) OVER (ORDER BY i) FROM t",
+                                "SELECT t.i FROM t LEFT JOIN (SELECT 'q' AS y) AS u ON t.s || t.s = u.y",
+                                "SELECT i FROM t WHERE s || s IN (SELECT short FROM t)"})
+    if (!engine.Fails(sql, table, 1 << 30, "concatenated text exceeds the output offset limit"))
+      throw std::runtime_error(sql + " does not fail");
+}
 }  // namespace
 
 int main() {
@@ -388,4 +445,5 @@ int main() {
     for (const size_t threads : {size_t{1}, size_t{3}, kThreads}) RUN(OneOrManyThreads(from_source, threads));
   }
   RUN(RoomForOthers());
+  RUN(TooLongTexts());
 }
