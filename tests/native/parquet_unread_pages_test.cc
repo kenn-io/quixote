@@ -239,6 +239,17 @@ void SeveralConditionsTogether() {
     }
     CannotRead({damaged}, "SELECT payload FROM t WHERE mode LIKE 'A%'");
   }
+  // One condition of an application, which SQL would have taken apart: the bounds of a part of it count if no other part can fail.
+  Places places;
+  auto ids = Integers("i", {0, 1, 2, 3, 4, 5});
+  ids.statistics = true;
+  const auto file = Destroy(MakeFile({ids, Integers("flags", {0, 1, 2, 5, 6, 7})}, {.group_rows = 3}, &places), places, [](const PagePlace& page) { return page.group == 0; });
+  Session session(MakeTestRuntime({.cpu_threads = 1}));
+  const auto rows = ScanParquet(session, {InMemory(file)});
+  const auto i = Col("i"), flags = Col("flags");
+  for (const auto& [part, expected] : std::vector<std::pair<Expr, Lines>>{{flags.BitwiseAnd(Lit(int64_t{1})).Equal(Lit(int64_t{1})), {"3", "5"}}, {flags.ShiftRight(Lit(int64_t{1})).Equal(Lit(int64_t{3})), {"4", "5"}},
+                                                                           {flags.IsFinite(), {"3", "4", "5"}}, {flags.Sin().Greater(Lit(-2.0)), {"3", "4", "5"}}})
+    Same(Rows(rows.Filter(i.Greater(Lit(int64_t{2})).And(part)).Select({i}).Collect()), expected, "a part with a function");
 }
 // A condition on a text leaves the bounds of another column in charge, and a prefix has a place among the bounds of texts.
 void BoundsBesideTexts() {

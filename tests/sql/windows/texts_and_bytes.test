@@ -1,0 +1,181 @@
+# Texts and bytes in windows and groups. CI also runs this table with 64-bit offsets and with dictionaries.
+statement ok
+CREATE TABLE t (i INTEGER, p INTEGER, s VARCHAR, b BLOB)
+
+statement count 8
+INSERT INTO t VALUES (1, 1, 'é', '\xFF'), (2, 1, '', NULL), (3, 2, NULL, ''), (4, 1, 'a text of more than twelve bytes', '\xFF'), (5, 2, 'b', 'a'), (6, 2, NULL, 'b'), (7, NULL, 'é', '\x00'), (8, 1, NULL, NULL)
+
+query
+SELECT i, lag(s) OVER w AS before, lead(s, 2, 'none') OVER w AS after, first_value(s) OVER w AS first, last_value(s) OVER w AS last, nth_value(s, 2) OVER w AS second FROM t WINDOW w AS (PARTITION BY p ORDER BY i) ORDER BY i
+----
+i int32  before utf8                       after utf8                        first utf8  last utf8                         second utf8
+1        NULL                              a text of more than twelve bytes  é           é                                 NULL
+2        é                                 NULL                              é           ""                                ""
+3        NULL                              NULL                              NULL        NULL                              NULL
+4        ""                                none                              é           a text of more than twelve bytes  ""
+5        NULL                              none                              NULL        b                                 b
+6        b                                 none                              NULL        NULL                              b
+7        NULL                              none                              é           é                                 NULL
+8        a text of more than twelve bytes  none                              é           NULL                              ""
+
+query
+SELECT i, lag(b, 1, '\x00none') OVER w AS before, lead(b) OVER w AS after, min(b) OVER w AS least, max(b) OVER w AS most, count(b) OVER w AS n FROM t WINDOW w AS (PARTITION BY p ORDER BY i) ORDER BY i
+----
+i int32  before binary  after binary  least binary  most binary  n int64
+1        0x006e6f6e65   NULL          0xff          0xff         1
+2        0xff           0xff          0xff          0xff         1
+3        0x006e6f6e65   0x61          0x            0x           1
+4        NULL           NULL          0xff          0xff         2
+5        0x             0x62          0x            0x61         2
+6        0x61           NULL          0x            0x62         3
+7        0x006e6f6e65   NULL          0x00          0x00         1
+8        0xff           NULL          0xff          0xff         2
+
+query
+SELECT i, min(s) OVER w AS least, max(s) OVER w AS most, min(s) OVER (PARTITION BY p ORDER BY i ROWS 1 PRECEDING) AS near FROM t WINDOW w AS (PARTITION BY p ORDER BY i) ORDER BY i
+----
+i int32  least utf8  most utf8  near utf8
+1        é           é          é
+2        ""          é          ""
+3        NULL        NULL       NULL
+4        ""          é          ""
+5        b           b          b
+6        b           b          b
+7        é           é          é
+8        ""          é          a text of more than twelve bytes
+
+query
+SELECT i, row_number() OVER w AS n, rank() OVER (ORDER BY s) AS r, dense_rank() OVER (ORDER BY b DESC NULLS LAST) AS d FROM t WINDOW w AS (PARTITION BY s ORDER BY i) ORDER BY i
+----
+i int32  n int64  r int64  d int64
+1        1        4        1
+2        1        1        6
+3        1        6        5
+4        1        2        1
+5        1        3        3
+6        2        6        2
+7        2        4        4
+8        3        6        6
+
+query
+SELECT s, count(*) AS n, min(b) AS least, max(b) AS most, count(DISTINCT b) AS others FROM t GROUP BY s ORDER BY s
+----
+s utf8                            n int64  least binary  most binary  others int64
+""                                1        NULL          NULL         0
+a text of more than twelve bytes  1        0xff          0xff         1
+b                                 1        0x61          0x61         1
+é                                 2        0x00          0xff         2
+NULL                              3        0x            0x62         2
+
+query
+SELECT b, s, count(*) AS n FROM t GROUP BY b, s ORDER BY b NULLS FIRST, s
+----
+b binary  s utf8                            n int64
+NULL      ""                                1
+NULL      NULL                              1
+0x        NULL                              1
+0x00      é                                 1
+0x61      b                                 1
+0x62      NULL                              1
+0xff      a text of more than twelve bytes  1
+0xff      é                                 1
+
+query
+SELECT min(s) AS a, max(s) AS b, min(b) AS c, max(b) AS d, count(DISTINCT s) AS e, count(DISTINCT b) AS f FROM t
+----
+a utf8  b utf8  c binary  d binary  e int64  f int64
+""      é       0x        0xff      4        5
+
+query
+SELECT i, s, b FROM t ORDER BY s, i LIMIT 4 OFFSET 1
+----
+i int32  s utf8                            b binary
+4        a text of more than twelve bytes  0xff
+5        b                                 0x61
+1        é                                 0xff
+7        é                                 0x00
+
+query
+SELECT i, s, b FROM t ORDER BY s DESC, i LIMIT 4 OFFSET 1
+----
+i int32  s utf8                            b binary
+7        é                                 0x00
+5        b                                 0x61
+4        a text of more than twelve bytes  0xff
+2        ""                                NULL
+
+query
+SELECT i, s, b FROM t ORDER BY s NULLS FIRST, i LIMIT 4 OFFSET 1
+----
+i int32  s utf8                            b binary
+6        NULL                              0x62
+8        NULL                              NULL
+2        ""                                NULL
+4        a text of more than twelve bytes  0xff
+
+query
+SELECT i, s, b FROM t ORDER BY b DESC NULLS FIRST, i LIMIT 4 OFFSET 1
+----
+i int32  s utf8                            b binary
+8        NULL                              NULL
+1        é                                 0xff
+4        a text of more than twelve bytes  0xff
+6        NULL                              0x62
+
+query
+SELECT i, s, b FROM t ORDER BY b, i LIMIT 4 OFFSET 1
+----
+i int32  s utf8  b binary
+7        é       0x00
+5        b       0x61
+6        NULL    0x62
+1        é       0xff
+
+# What a choice makes has the offsets of its widest argument, and a filter keeps some of the texts.
+query
+SELECT i, CASE WHEN i % 2 = 0 THEN 'even' ELSE lower(s) END AS a, coalesce(b, 'none'::BLOB) AS b, nullif(s, 'é') AS c, nullif(b, '') AS d, greatest(s, 'b') AS e, s || '!' AS f, s[1:1] AS g, s IN ('é', 'b') AS h, s LIKE '%é' AS k, length(s) AS n, octet_length(b) AS m FROM t WHERE i <> 6 ORDER BY i
+----
+i int32  a utf8  b binary    c utf8                            d binary  e utf8  f utf8                             g utf8  h boolean  k boolean  n int64  m int64
+1        é       0xff        NULL                              0xff      é       é!                                 é       true       true       1        1
+2        even    0x6e6f6e65  ""                                NULL      b       !                                  ""      false      false      0        NULL
+3        NULL    0x          NULL                              NULL      b       NULL                               NULL    NULL       NULL       NULL     0
+4        even    0xff        a text of more than twelve bytes  0xff      b       a text of more than twelve bytes!  a       false      false      32       1
+5        b       0x61        b                                 0x61      b       b!                                 b       true       false      1        1
+7        é       0x00        NULL                              0x00      é       é!                                 é       true       true       1        1
+8        even    0x6e6f6e65  NULL                              NULL      b       NULL                               NULL    NULL       NULL       NULL     NULL
+
+# Comparisons with constants of different lengths, over the whole table.
+query
+SELECT list(i ORDER BY i) FILTER (WHERE s = 'é') AS c0, list(i ORDER BY i) FILTER (WHERE s <> 'é') AS c1, list(i ORDER BY i) FILTER (WHERE 'b' < s) AS c2, list(i ORDER BY i) FILTER (WHERE s <= 'a text of more than twelve bytes') AS c3, list(i ORDER BY i) FILTER (WHERE s = '') AS c4, list(i ORDER BY i) FILTER (WHERE s = 'a text of more than twelve bytes') AS c5, list(i ORDER BY i) FILTER (WHERE b = '\xFF') AS c6, list(i ORDER BY i) FILTER (WHERE b <> '') AS c7, list(i ORDER BY i) FILTER (WHERE b >= 'a') AS c8, list(i ORDER BY i) FILTER (WHERE s IN ('b', '')) AS c9, list(i ORDER BY i) FILTER (WHERE starts_with(s, 'a text')) AS c10, list(i ORDER BY i) FILTER (WHERE contains(s, 'é')) AS c11 FROM t
+----
+c0 list<item: int32>  c1 list<item: int32>  c2 list<item: int32>  c3 list<item: int32>  c4 list<item: int32>  c5 list<item: int32>  c6 list<item: int32>  c7 list<item: int32>  c8 list<item: int32>  c9 list<item: int32>  c10 list<item: int32>  c11 list<item: int32>
+[1, 7]                [2, 4, 5]             [1, 7]                [2, 4]                [2]                   [4]                   [1, 4]                [1, 4, 5, 6, 7]       [1, 4, 5, 6]          [2, 5]                [4]                    [1, 7]
+
+query
+SELECT i, s FROM t WHERE s = 'é' ORDER BY i
+----
+i int32  s utf8
+1        é
+7        é
+
+query
+SELECT i, s FROM t WHERE s <> '' ORDER BY i
+----
+i int32  s utf8
+1        é
+4        a text of more than twelve bytes
+5        b
+7        é
+
+query
+SELECT i, s FROM t WHERE b = '\xFF' AND s <> 'é' ORDER BY i
+----
+i int32  s utf8
+4        a text of more than twelve bytes
+
+query
+SELECT i, s FROM t WHERE s = 'a text of more than twelve bytes' OR s = 'b' ORDER BY i
+----
+i int32  s utf8
+4        a text of more than twelve bytes
+5        b
