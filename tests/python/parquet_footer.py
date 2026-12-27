@@ -69,50 +69,6 @@ def declare_precision(path, column, precision):
     _replace(path, data[:end], footer)
 
 
-def annotate_time(path, column, converted=None, unit=None, utc=True, of_day=False):
-    """Declare an integer column to be a timestamp or a time of day: with the old annotation, a unit in the new one, or both."""
-    data = path.read_bytes()
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = _read_struct(io.BytesIO(data[end:-8]))
-    for element in footer[2][1][1]:
-        if element.get(4) == (8, column.encode()):
-            if converted:
-                element[6] = (5, {"ms": 9, "us": 10}[converted] - 2 * of_day)
-            if unit:
-                timestamp = {1: _field(utc), 2: (12, {{"ms": 1, "us": 2, "ns": 3}[unit]: (12, {})})}
-                element[10] = (12, {7 if of_day else 8: (12, timestamp)})
-    footer.pop(5, None)  # The metadata, where Arrow keeps its own schema.
-    _replace(path, data[:end], footer)
-
-
-def declare_type(path, column, length=None, converted=None, logical=None):
-    """Change what the footer says about the type of a column: its length in bytes, and the numbers of its old and new annotation."""
-    data = path.read_bytes()
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = _read_struct(io.BytesIO(data[end:-8]))
-    for element in footer[2][1][1]:
-        if element.get(4) == (8, column.encode()):
-            changes = {2: length is not None and (5, length), 6: converted and (5, converted), 10: logical and (12, {logical: (12, {})})}
-            element.update({number: field for number, field in changes.items() if field})
-    footer.pop(5, None)  # The metadata, where Arrow keeps its own schema.
-    _replace(path, data[:end], footer)
-
-
-def declare_int96(path):
-    """Turn the columns of pa.binary(12) into INT96, also those inside of lists and structs. The bytes stay as they are."""
-    data = path.read_bytes()
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = _read_struct(io.BytesIO(data[end:-8]))
-    changed = [element.update({1: (5, 3)}) for element in footer[2][1][1] if element.get(1) == (5, 7) and element.pop(2) == (5, 12)]
-    for group in footer[4][1][1]:
-        for chunk in group[1][1][1]:
-            if chunk[3][1][1] == (5, 7):
-                chunk[3][1][1] = (5, 3)
-    assert changed
-    footer.pop(5, None)  # The metadata, where Arrow keeps its own schema.
-    _replace(path, data[:end], footer)
-
-
 def _replace(path, pages, footer):
     out = io.BytesIO()
     _write_struct(out, footer)

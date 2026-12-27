@@ -425,10 +425,7 @@ bool IsLiteralOf(const Expr& expr, const Type& type) {
   return (node.op == detail::Op::Literal || node.op == detail::Op::TypedNull) && node.type == type;
 }
 
-Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& rows,
-                    Position pos, std::string qualifier,
-                    const std::vector<std::string>* col_aliases = nullptr,
-                    const std::vector<Type>* column_types = nullptr) {
+Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& rows, Position pos, const std::vector<Type>* column_types) {
   if (rows.empty()) Fail(pos, "VALUES requires at least one row");
   const size_t ncols = rows[0].size();
   if (ncols == 0) Fail(pos, "VALUES row cannot be empty");
@@ -480,11 +477,8 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   phys_names.reserve(ncols);
   std::vector<ColumnRef> out_cols;
   out_cols.reserve(ncols);
-  const std::string fq = detail::FoldAscii(qualifier);
-  const size_t named = col_aliases ? col_aliases->size() : 0;
-  if (named > ncols) Fail(pos, TooManyNames(named, ncols));
   for (size_t c = 0; c < ncols; ++c) {
-    std::string disp = c < named ? (*col_aliases)[c] : "col" + std::to_string(c + 1);
+    const std::string name = "col" + std::to_string(c + 1);
     std::string phys = st.FreshCol("__c");
     phys_names.push_back(phys);
     std::vector<size_t> col_untyped_params;
@@ -503,8 +497,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
       }
     }
     // A column of only bare NULLs takes its type from the other arm of a set operation.
-    out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, pure_null_col,
-                        std::move(col_untyped_params)});
+    out_cols.push_back({"", "", name, name, phys, t, true, false, pure_null_col, std::move(col_untyped_params)});
   }
 
   // Rows of literals that follow each other become one table. Every other row is a branch of a union, and the
@@ -1899,10 +1892,6 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       }
       return {std::move(q), std::move(cols)};
     }
-    case TableRefKind::Values: {
-      const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
-      return PlanValues(st, ref.values_rows, ref.pos, ref.alias, aliases);
-    }
     case TableRefKind::TableFunc: {
       CheckTableFunctionSchema(st, ref);
       const auto fn = detail::FoldAscii(ref.name);
@@ -2085,6 +2074,13 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         }
         if (c.unreadable && expanded.expr.physical == c.physical)
           Fail(it.expr.pos, *c.unreadable + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
+        // Stop while expanding, not after the whole list is built, so a star over a wide input or
+        // stars multiplied through nested views cannot allocate an unbounded SELECT list. Each level's
+        // output feeds the next as input, so capping every expansion bounds the whole chain.
+        if (out.size() >= sql_max_expanded_columns)
+          Fail(it.expr.pos, "SELECT * expands to more than " + std::to_string(sql_max_expanded_columns) +
+                                " columns; name the columns to read, or select from fewer or narrower inputs",
+               ErrorCode::ResourceLimit);
         out.push_back(std::move(expanded));
       }
       if (matched == 0) {
@@ -4679,8 +4675,7 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggreg
     return CombineSetOp(st, *setop, std::move(left), std::move(right), ast.order_by, ast.limit, ast.offset);
   }
   const auto& vals = std::get<ValuesAst>(ast.body);
-  Relation rel = PlanValues(st, vals.rows, vals.pos, "", nullptr,
-                            &vals == st.insert_values ? &st.insert_value_types : nullptr);
+  Relation rel = PlanValues(st, vals.rows, vals.pos, &vals == st.insert_values ? &st.insert_value_types : nullptr);
   // Rename physicals to col1..colN for standalone VALUES output.
   std::vector<Expr> proj;
   for (auto& c : rel.columns) {
@@ -5862,11 +5857,6 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       if (ref.left) CollectUnboundTableConstraints(st, *ref.left);
       if (ref.right) CollectUnboundTableConstraints(st, *ref.right);
       if (ref.on) CollectUnboundExprConstraints(st, *ref.on, Type::Boolean);
-      break;
-    case TableRefKind::Values:
-      for (const auto& row : ref.values_rows) {
-        for (const auto& cell : row) CollectUnboundExprConstraints(st, cell);
-      }
       break;
     case TableRefKind::Table:
       break;

@@ -74,6 +74,9 @@ def test_as_in_sql(query):
         theirs = pa.table(session.sql(f"SELECT {', '.join(f'{sql} AS c{k}' for k, (_, sql) in enumerate(SAME))} FROM t", tables={"t": TABLE}).collect()).columns
     for a, b, (_, sql) in zip(ours, theirs, SAME, strict=True):
         assert (a.type, repr(a.to_pylist())) == (b.type, repr(b.to_pylist())), sql
+    # The types are the same without a row.
+    nothing = columns(query.limit(0), *(expression for expression, _ in SAME))
+    assert [(column.type, len(column)) for column in nothing] == [(column.type, 0) for column in theirs]
 
 
 def test_what_sql_says_otherwise(query):
@@ -86,9 +89,9 @@ def test_what_sql_says_otherwise(query):
 
 def test_names_and_nulls(query):
     """The names of columns without an alias, and which columns cannot have a NULL."""
-    selected = query.select(i, i.round(), m.round(-1), s.like(p), s.like(p, escape="!"), i.is_null(), qe.coalesce(i, n), qe.coalesce(i, 1), i.is_not_null().try_cast(qe.Type.int8))
+    selected = query.select(i, i.round(), m.round(-1), s.like(p), s.like(p, escape="!"), i.is_null(), qe.coalesce(i, n), qe.coalesce(i, 1), i.is_not_null().try_cast(qe.Type.int8), (b & c).alias("and"), ~b.is_null(), (i - j).is_null())
     assert [(field.name, field.nullable) for field in selected.schema.fields] == [
-        ("i", True), ("round(i, 0)", True), ("round(m, -1)", True), ("like(s, p)", True), ("like(s, p, '!')", True), ("is_null(i)", False), ("coalesce(i, n)", True), ("coalesce(i, 1)", False), ("try_cast(is_not_null(i))", True)]
+        ("i", True), ("round(i, 0)", True), ("round(m, -1)", True), ("like(s, p)", True), ("like(s, p, '!')", True), ("is_null(i)", False), ("coalesce(i, n)", True), ("coalesce(i, 1)", False), ("try_cast(is_not_null(i))", True), ("and", True), ("not(is_null(b))", False), ("is_null((i - j))", False)]
 
 
 REFUSED = [

@@ -239,7 +239,7 @@ struct KernelScratch {
   // What CastPart reads while a nested value is cast.
   const Vector* parts = nullptr;
   // The place of the first row of the batch at hand among all rows of the input. The places of later rows follow, and
-  // those of later batches are all greater. Below 2^48. Only aggregates that keep one of several equal rows read it.
+  // those of later batches are all greater. Below 2^48. Also the row offset in an unfiltered table.
   uint64_t place = 0;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
@@ -257,17 +257,29 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
 using Selection = std::optional<std::span<const uint32_t>>;
 Column GatherColumn(const std::shared_ptr<QueryBudget>&, const Field&, const Column&,
                     std::span<const uint32_t> selection, bool preserve_storage = false);
+// `checked` if the input is a part of a table or comes from a stage of the query, so that nobody has to check its
+// offsets again.
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage = false,
-    std::optional<Column> row_positions = {});
+    std::optional<Column> row_positions = {}, bool checked = false);
+// A scalar collection can use a contiguous input range directly. Otherwise
+// the workers fill a buffer, or the merge does if the size is not known yet.
+struct CollectedColumn {
+  Buffer view;
+  MutableBuffer buffer;
+  size_t size() const { return view.size() ? view.size() : buffer.size(); }
+  Buffer Freeze() && { return view.size() ? std::move(view) : std::move(buffer).Freeze(); }
+  // The bytes per row for an unfiltered table, or zero to build partials.
+  size_t Prepare(const std::shared_ptr<QueryBudget>& budget, const BoundExpr& aggregate, const Table& table);
+};
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
-    std::span<Accumulator> state, std::span<DecimalSum> decimals);
+    std::span<Accumulator> state, std::span<DecimalSum> decimals, std::span<CollectedColumn> collected = {});
 // A long list or text can take a while to build. With a query, both functions stop when that is cancelled.
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
-    const QueryState* query = nullptr);
+    const QueryState* query = nullptr, std::span<CollectedColumn> collected = {});
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
 // Rows for a count of distinct tuples: the keys of the count, and one or zero

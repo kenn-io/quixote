@@ -127,4 +127,18 @@ def two_types(left, right, file):
     ask(file, left, right, always, fails, wide)
 
 
-FILES = {kind.lower(): functools.partial(one_type, kind) for kind in BITS} | {f"{a}_and_{b}".lower(): functools.partial(two_types, a, b) for a, b in PAIRS}
+def bounds(file):
+    """Constants at the ends of a type and beyond them. If one took the type of the column, it would come back at the other end."""
+    for kind in BITS:
+        low, high = limits(kind)
+        file.table(kind.lower() + "s", {"nr": "BIGINT", "x": kind}, enumerate([low, 1, high, None]))
+        constants = sorted({low - 1, low, 1, high, high + 1, -(2**63), 2**63 - 1})
+        expressions = [form.format(op, c) for c in constants for op in ("=", "<>", "<", "<=", ">", ">=") for form in ("x {0} {1}", "{1} {0} x")]
+        expressions += [f"x BETWEEN {a} AND {b}" for a in constants for b in constants]
+        expressions += [f"x {word} ({values})" for word in ("IN", "NOT IN") for values in (f"{low}, {high}", f"{low - 1}, 1, {high + 1}", f"{high}, NULL", f"{high + 1}, NULL")]
+        file.compare(kind.lower() + "s", expressions)
+        # DuckDB does not know this word.
+        file.query(f"SELECT nr, x BETWEEN SYMMETRIC {high + 1} AND 1 AS inside FROM {kind.lower()}s ORDER BY nr", ["nr int64", "inside boolean"], [[0, False], [1, True], [2, True], [3, None]])
+
+
+FILES = {kind.lower(): functools.partial(one_type, kind) for kind in BITS} | {f"{a}_and_{b}".lower(): functools.partial(two_types, a, b) for a, b in PAIRS} | {"bounds": bounds}

@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -529,24 +530,30 @@ void ASecondPassFetchesTheOtherColumns() {
        {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, true}}, {4});
 }
 
-// Each of twelve row groups has one of the first rows, on a page of its own size. The rows leave such pages behind, which would
-// not fit into the memory of the query.
+// Each of twelve row groups has one of the first rows, at the end of a large page. Random numbers are stored as they are, so a
+// fetched row points into its page. All pages together would not fit into the memory of the query.
 void FetchedRowsLeaveTheirPages() {
+  constexpr int64_t kGroups = 12, kRows = 16384;
   Folder folder;
   std::filesystem::create_directory(folder.path / "spill");
   Session session(MakeTestRuntime({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"}));
-  WriteParquet(session.Sql("SELECT CASE WHEN range % 16384 = 16383 THEN 1000000 - range // 16384 ELSE 0 END AS k, range AS a, range * 2 AS b, range * 3 AS c, range * 5 AS d FROM range(196608)"),
-               folder / "t.parquet", {.compression = ParquetCompression::Uncompressed, .row_group_rows = 16384, .page_rows = 16384 / 2});
+  Schema schema;
+  for (const char* name : {"k", "a", "b", "c", "d"}) schema.fields.push_back({name, Type::Int64, false, {}});
+  std::vector<std::vector<Cell>> columns(5), expected(5);
+  std::mt19937_64 random(7);
+  for (int64_t row = 0; row < kGroups * kRows; ++row) {
+    const bool wins = row % kRows == kRows - 1;
+    columns[0].push_back(wins ? kGroups - row / kRows : 0);
+    for (int c = 1; c < 5; ++c) columns[c].push_back(static_cast<int64_t>(random()));
+    for (int c = 0; wins && c < 5; ++c) expected[c].push_back(columns[c].back());
+  }
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, columns)})), folder / "t.parquet",
+               {.compression = ParquetCompression::Uncompressed, .row_group_rows = kRows, .page_rows = kRows});
   session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
   const auto result = session.Sql("SELECT * FROM t ORDER BY k DESC LIMIT 12").Collect({.memory_limit = 2 << 20, .max_contexts = 1, .profile = true});
   const auto profile = *result.profile();
   CHECK(Find(profile, "Fetch"));
-  std::vector<Cell> a, d;
-  for (int64_t group = 1; group <= 12; ++group) {
-    a.push_back(group * 16384 - 1);
-    d.push_back(5 * (group * 16384 - 1));
-  }
-  CHECK(Values(result, 1) == a && Values(result, 4) == d);
+  for (int c = 0; c < 5; ++c) CHECK(Values(result, c) == expected[c]);
 }
 }  // namespace
 

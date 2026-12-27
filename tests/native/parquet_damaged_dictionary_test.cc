@@ -103,6 +103,46 @@ void EntriesThatAreNotThere() {
   }
 }
 
+// The same with rows that are NULL, which have no number in the page.
+void NumbersBehindTheLastValue() {
+  Reader reader;
+  const auto type = PageType("n", Physical::INT64, true);
+  const auto dictionary = DictionaryPage(pages::Encode({Raw(int64_t{10}), Raw(int64_t{20}), Raw(int64_t{30})}, Coding::Plain, Physical::INT64), 3);
+  for (const bool version_2 : {false, true}) {
+    PageParts page;
+    page.count = page.rows = 12, page.nulls = 2, page.encoding = format::Encoding::RLE_DICTIONARY;
+    page.definition = pages::Packed({1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1}, 1);
+    const auto file = [&](uint64_t last) {
+      page.values = "\x02" + pages::Packed({0, 1, 2, 2, 1, 0, 0, 1, 2, last, 3, 3, 3, 3, 3, 3}, 2);
+      return OneColumn(type, 12, dictionary + DataPage(page, version_2));
+    };
+    const auto raw = [](int64_t value) { return std::optional(Raw(value)); };
+    reader.Set(file(0));
+    CHECK(reader.Ask("SELECT n FROM t") == (Cells{raw(10), raw(20), std::nullopt, raw(30), raw(30), raw(20), raw(10), raw(10), raw(20), raw(30), std::nullopt, raw(10)}));
+    reader.Set(file(3));
+    reader.Refuses("SELECT n FROM t", "dictionary index out of bounds");
+  }
+}
+
+// The header of a page begins with the end of its fields.
+void PagesWithoutAHeader() {
+  Reader reader;
+  for (const bool version_2 : {false, true}) {
+    auto column = Integers("n", {2, 3, 1});
+    column.coding = Coding::Dictionary;
+    std::vector<PagePlace> places;
+    const auto file = MakeFile({column}, {.version_2 = version_2}, &places);
+    reader.Set(file);
+    CHECK(reader.Ask("SELECT n FROM t").size() == 3);
+    for (const size_t at : {size_t{4}, places.at(0).offset}) {  // The dictionary is behind the four bytes at the start.
+      auto damaged = std::make_shared<Bytes>(*file);
+      damaged->at(at) = std::byte{0};
+      reader.Set(damaged);
+      reader.Refuses("SELECT n FROM t", "");
+    }
+  }
+}
+
 // The number of entries in the header of a dictionary and the lengths in it have to fit together.
 void WrongCountsOfTexts() {
   Reader reader;
@@ -139,6 +179,8 @@ void DamageInRowsThatAreLeftOut() {
 int main() {
   RUN(NumbersThatDoNotFitTheirType());
   RUN(EntriesThatAreNotThere());
+  RUN(NumbersBehindTheLastValue());
+  RUN(PagesWithoutAHeader());
   RUN(WrongCountsOfTexts());
   RUN(DamageInRowsThatAreLeftOut());
 }
