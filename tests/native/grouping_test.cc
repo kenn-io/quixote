@@ -3994,16 +3994,14 @@ void MergedQuantileValues() {
   add(1, FixtureBatch(schema, {{4, 2, {}, 7}, {{}, 11, 12, {}}}, 3, true));
   add(0, FixtureBatch(schema, {{2, 2, {}, 9, 4}, {13, 14, {}, 15, 16}}));
   add(3, FixtureBatch(schema, {{7, 2, {}, 6}, {{}, 17, 18, {}}}));
-  CHECK(!GroupNumberMerge::ShouldBatch(groups, 31));  // One group is larger than this.
-  CHECK(GroupNumberMerge::ShouldBatch(groups, 32));
-  CHECK(!GroupNumberMerge::ShouldBatch(groups, 64));  // Everything fits in one batch.
+  CHECK(!GroupNumberMerge::BatchBytes(groups, 31));  // One key alone exceeds the limit.
   auto& target = *groups[1].state;
   std::vector<Batch> batches;
   {
-    GroupNumberMerge merge(&resource, groups, target, nullptr);
+    GroupNumberMerge merge(&resource, groups, target, 32, nullptr);
     for (size_t begin = 0; begin < target.size();) {
       // The four values of key 2 take a whole batch by themselves.
-      batches.push_back(merge.Output(budget, &resource, target, begin, 32, nullptr));
+      batches.push_back(merge.Output(budget, &resource, target, begin, nullptr));
       CHECK(batches.back().num_rows() > 0);
       begin += batches.back().num_rows();
     }
@@ -4025,6 +4023,23 @@ void MergedQuantileValues() {
       }
     }
   }
+
+  // Just over the limit, the first batch used to copy nearly the entire
+  // collection while every worker still held the same numbers.
+  for (auto& group : groups) group.Init(&resource, plan);
+  std::vector<Cell> keys;
+  for (int64_t i = 0; i < 32; ++i) keys.push_back(i);
+  auto input = FixtureBatch(schema, {keys, keys});
+  add(0, input);
+  add(1, input);
+  const auto total = 2 * keys.size() * sizeof(int64_t);
+  CHECK(!GroupNumberMerge::BatchBytes(groups, total));
+  const auto bytes = GroupNumberMerge::BatchBytes(groups, total - sizeof(int64_t));
+  CHECK(bytes);
+  auto& first = *groups[0].state;
+  GroupNumberMerge merge(&resource, groups, first, bytes, nullptr);
+  auto batch = merge.Output(budget, &resource, first, 0, nullptr);
+  CHECK(batch.num_rows() > 0 && batch.num_rows() < keys.size() / 2);
 }
 
 // Each group gets some of its numbers in a partial and the rest as staged

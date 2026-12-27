@@ -636,7 +636,7 @@ std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, 
 
 // Only keep the workers alive if their values need several batches and
 // each key fits in one. Each worker contributes at most one piece per key.
-bool GroupNumberMerge::ShouldBatch(std::span<const GroupContext> groups, size_t byte_target) {
+size_t GroupNumberMerge::BatchBytes(std::span<const GroupContext> groups, size_t limit) {
   size_t total = 0, largest_group_bound = 0;
   for (const auto& group : groups) {
     size_t largest = 0;
@@ -645,14 +645,18 @@ bool GroupNumberMerge::ShouldBatch(std::span<const GroupContext> groups, size_t 
       largest = std::max(largest, bytes.size());
     }
     largest_group_bound += largest;
-    if (largest_group_bound > byte_target) return false;
+    if (largest_group_bound > limit) return 0;
   }
-  return total > byte_target;
+  // Keep the output small even just above the limit. At that point a
+  // full batch could double the live value bytes before any are released.
+  if (total <= limit) return 0;
+  const auto bytes = std::min(limit, total / 16);
+  return largest_group_bound <= bytes ? bytes : 0;
 }
 
 GroupNumberMerge::GroupNumberMerge(BudgetResource* resource, std::span<const GroupContext> groups,
-                                   GroupState& target, const QueryState* query)
-    : offsets_(resource), pieces_(resource) {
+                                   GroupState& target, size_t batch_bytes, const QueryState* query)
+    : batch_bytes_(batch_bytes), offsets_(resource), pieces_(resource) {
   const auto initial = target.size();
   size_t partials = 0;
   for (const auto& group : groups) partials += group.state->size();
@@ -693,13 +697,13 @@ GroupNumberMerge::GroupNumberMerge(BudgetResource* resource, std::span<const Gro
 }
 
 Batch GroupNumberMerge::Output(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-                               const GroupState& target, size_t begin, size_t byte_target, const QueryState* query) const {
+                               const GroupState& target, size_t begin, const QueryState* query) const {
   // Keep all of a group's numbers in the same batch.
   size_t total = 0, count = 0;
   while (begin + count < target.size()) {
     size_t bytes = 0;
     for (auto piece : Pieces(begin + count)) bytes += piece.size();
-    if (count && total + bytes > byte_target) break;
+    if (count && total + bytes > batch_bytes_) break;
     total += bytes;
     ++count;
   }

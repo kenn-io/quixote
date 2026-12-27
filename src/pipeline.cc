@@ -4827,14 +4827,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   InvokeResult FinishGroups(QueryState& query, std::unique_lock<std::mutex>& lock) {
-    constexpr size_t kNumberBatchBytes = 4 << 20;
     auto& target = *groups_[*merge_target_].state;
     if (!merged_ && !merge_source_ && CanMergeCollectedNumbers(target)) {
       // Only merger_ may change these groups.
       lock.unlock();
-      if (GroupNumberMerge::ShouldBatch(groups_, kNumberBatchBytes))
+      if (const auto bytes = GroupNumberMerge::BatchBytes(groups_, 4 << 20))
         number_merge_ = std::allocate_shared<GroupNumberMerge>(ResourceAllocator<GroupNumberMerge>(resource_),
-                                                               resource_.get(), groups_, target, &query);
+                                                               resource_.get(), groups_, target, bytes, &query);
       lock.lock();
       if (number_merge_) {
         merged_ = true;
@@ -4917,7 +4916,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         // Let the projection start selecting ranks while the next batch is copied.
         output_lock.unlock();
         lock.unlock();
-        batch = number_merge_->Output(budget_, resource_.get(), target, group_output_, kNumberBatchBytes, &query);
+        batch = number_merge_->Output(budget_, resource_.get(), target, group_output_, &query);
         if (group_output_ + batch->num_rows() == end) {
           number_merge_.reset();
           for (auto& group : groups_) if (&*group.state != &target) group.Reset();
