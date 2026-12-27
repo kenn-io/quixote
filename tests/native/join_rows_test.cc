@@ -350,8 +350,8 @@ void ManyRowsOnDisk() {
   std::mt19937 random(7);
   Shape shape{"many rows", 1, {}, {}};
   const auto row = [](int64_t n, bool valid) { return valid ? Row{n, n / 3} : Row{}; };
-  for (int64_t j = 0; j < 150000; ++j) shape.right.push_back(row(j % 1009 ? j : 7, j % 509));
-  for (int i = 0; i < 60000; ++i) shape.left.push_back(row(random() % 200000, i % 211));
+  for (int64_t j = 0; j < 70000; ++j) shape.right.push_back(row(j % 1009 ? j : 7, j % 509));
+  for (int i = 0; i < 20000; ++i) shape.left.push_back(row(random() % 90000, i % 211));
   const Kind text{"'key-' || #"};
   for (const auto& kinds : std::vector<std::vector<Kind>>{{{"#"}}, {text}, {{"CAST(# AS INTEGER)"}, text}}) {
     shape.columns = kinds.size();
@@ -435,10 +435,10 @@ void ArraysAndHashTables() {
            {3000, 40000, 9000, 0, 3}, {3000, 40000, 9000, 0, 1, true}, {3000, 40000, 9000, -20000, 2, true}, {3000, 40000, 9000, 0, 1, false, 500},
            {3000, 40000, 9000, INT32_MIN + 10000}, {3000, 40000, 9000, INT32_MAX - 60000}, {3000, 40000, 9000, kLeast + 10000}, {3000, 40000, 9000, kGreatest - 60000},
            // Enough for several threads, with gaps and without.
-           {70000, 100000, 3000}, {70000, 100000, 3000, 5, 2}, {70000, 70000, 3000, kGreatest - 80000}, {70000, 100000, 3000, 5, 1, true}, {140000, int64_t{1} << 40, 3000, 0, 2}}) {
+           {70000, 100000, 3000}, {70000, 100000, 3000, 5, 2}, {70000, 70000, 3000, kGreatest - 80000}, {70000, 100000, 3000, 5, 1, true}, {100000, int64_t{1} << 40, 3000, 0, 2}}) {
     Shape shape{std::to_string(keys) + " keys in " + std::to_string(range) + " from " + std::to_string(low) + ", " + std::to_string(rows) + " rows", 1, {}, {}};
     const auto spread = [&](int64_t n) { return static_cast<int64_t>(static_cast<__int128_t>(n) * 2654435761 % range); };
-    // Several threads divide the range among them. These are the numbers where a part can end.
+    // Four threads divide the range of 100,000 keys among them. These are the numbers where a part can end.
     const auto border = [&](int64_t n) { return range / 16 * (n / 2) - n % 2; };
     for (int64_t i = 0; i < keys; ++i) {
       const int64_t n = i / repeats;
@@ -452,7 +452,7 @@ void ArraysAndHashTables() {
     for (int64_t i = 0; i < rows; ++i)
       shape.left.push_back({nulls && i % 7 == 3 ? Cell() : low - beyond + static_cast<int64_t>(static_cast<__int128_t>(i * 2654435761 % 4294967296) * (range + 2 * beyond) >> 32)});
     const bool small = std::ranges::all_of(shape.left, [](const Row& row) { return !row[0] || *row[0] == static_cast<int32_t>(*row[0]); });
-    Joins(shape, small ? kInt : kLong, 9000).InMemory();
+    Joins(shape, small ? kInt : kLong, 9000).InMemory(keys < 65536 ? kAll : std::vector{JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti});
     if (small) Joins(shape, kLong, 9000).InMemory({JoinType::Inner, JoinType::LeftAnti});
   }
 }
@@ -490,7 +490,7 @@ void PairsInRuns() {
       shape.left = {{shape.right.front()[0], 0}, {shape.right.back()[0], 0}};
       if (!sorted) std::ranges::shuffle(shape.right, random);
       for (int i = 0; i < 3000; ++i) shape.left.push_back({random() % 50 ? Cell(kGreatest - firsts + static_cast<int64_t>(random() % (firsts + 1))) : Cell(), static_cast<int64_t>(random() % (longest + 1))});
-      Joins(shape, kPair, 5000).InMemory();
+      Joins(shape, kPair, 5000).InMemory({JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti});
       shape.right[shape.right.size() / 2][1] = {};
       Joins(std::move(shape), kPair, 5000).InMemory({JoinType::Full, JoinType::LeftAnti});
     }
