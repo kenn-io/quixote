@@ -316,9 +316,13 @@ Also faster:
   #786), and writing Parquet with more than about 30 threads (#955);
 - several queries at once (#596, #754, #879), and queries with very many threads (#864).
 
-Two things can disappoint. A `LEFT JOIN` whose `WHERE` drops the rows without a partner is now planned as a `JOIN`, and a few
-of these queries get a worse plan than in 0.5.1. And a join that goes to disk gains much with up to 64 threads, but hardly
-anything with 128, so give it fewer (#1050).
+Three things can disappoint:
+
+- A `LEFT JOIN` whose `WHERE` drops the rows without a partner is now planned as a `JOIN`, and a few of these queries get a
+  worse plan than in 0.5.1.
+- A join that goes to disk gains much with up to 64 threads, but hardly anything with 128, so give it fewer (#1050).
+- On a Mac, files that are compressed with Zstd are read a little more slowly than they could be, because of the compiler that
+  builds the wheel. We plan to change that in 0.6.1.
 
 <!-- To measure again on the release commit. -->
 **Small statements take about 40 % longer to plan than in 0.5.1**, roughly 10 µs for each, because SQL can do much more now. They
