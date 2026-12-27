@@ -799,8 +799,9 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   faster there than functions and texts. The join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.
   A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
-  condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` and
-  `WHERE NOT EXISTS` with the same condition are much faster.
+  condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
+  same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in
+  place of an `ANTI JOIN`.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
@@ -819,7 +820,8 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
   a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
-  made. Without `LIMIT` or an aggregate in the subquery, put it inside.
+  made. After a comma or `CROSS JOIN`, and if the subquery has only `SELECT`, `FROM`
+  and `WHERE`, write the condition inside of it.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
