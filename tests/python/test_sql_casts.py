@@ -207,12 +207,12 @@ def test_python_casts(session):
     }
 
 
-def test_python_cast_to_decimal_truncates_and_sql_rounds(session):
+def test_python_cast_of_text_to_decimal_rounds_as_in_sql(session):
     session.register("w", pa.table({"s": ["1.999", "-1.999", "oops"]}))
     query = session.sql("SELECT s FROM w")
     kind = qe.Type.decimal128(5, 2)
-    assert pa.table(query.select(qe.col("s").try_cast(kind).alias("d")).collect())["d"].to_pylist() == [
-        Decimal("1.99"), Decimal("-1.99"), None]
+    got = pa.table(query.select(qe.col("s").try_cast(kind).alias("d"), qe.col("s").try_cast(kind, rounding="truncate").alias("cut")).collect())
+    assert got.to_pydict() == {"d": [Decimal("2.00"), Decimal("-2.00"), None], "cut": [Decimal("1.99"), Decimal("-1.99"), None]}
     assert column(session, "SELECT TRY_CAST(s AS DECIMAL(5,2)) FROM w").to_pylist() == [Decimal("2.00"), Decimal("-2.00"), None]
     with pytest.raises(ValueError, match="decimal"):
         query.select(qe.col("s").cast(kind)).collect()

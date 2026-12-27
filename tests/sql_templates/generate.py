@@ -45,7 +45,7 @@ def literal(value):
 def differ(names):
     """Quixote gives the second column with a name another one, and DuckDB does not."""
     seen, out = collections.Counter(), []
-    for name, kind in (column.split(" ", 1) for column in names):
+    for name, kind in names:
         out.append(f"{name}{f'_{seen[name]}' if seen[name] else ''} {kind}")
         seen[name] += 1
     return out
@@ -94,8 +94,12 @@ class File:
         else:
             self.parts.append("\n".join([f"query{'' if ordered else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
 
+    def all(self, **dimensions):
+        """Every combination of the values."""
+        return [dict(zip(dimensions, values)) for values in itertools.product(*dimensions.values())]
+
     def some(self, count, **dimensions):
-        """Combinations of values, and as many as asked for if there are more. Each value is in at least one of them."""
+        """So many combinations of the values, or all if there are no more. Each value is in at least one of them."""
         whole = list(itertools.product(*dimensions.values()))
         if len(whole) > count:
             most = max(map(len, dimensions.values()))

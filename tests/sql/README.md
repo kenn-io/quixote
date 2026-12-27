@@ -50,8 +50,8 @@ A query has to give the same answer under all of them, and a file needs nothing 
 
 | Condition | What it does | Runs as |
 |---|---|---|
-| `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and 1,000 times each night |
-| `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. | `sql_memory/NAME` in CTest, and 1,000 times each night |
+| `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
+| `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
 | Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. | `check_sql_tests.py quixote-parquet` in CI |
 
 `--little-memory` can hang in a build with the thread sanitizer, which does not support a `std::call_once` that throws.
@@ -72,7 +72,8 @@ uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sql
 
 A test for each of twenty types or for two hundred conditions would be a long file of copies. Such tests come from templates in
 `tests/sql_templates`. Python writes the files, with the answers of its own arithmetic or of DuckDB, and `sqltest` runs them like
-the files here. They are not in the repository, and the same seed gives the same files.
+the files here. They are not in the repository, and the same seed gives the same files. A pull request has always the same
+seed, and each night has another one, which its log names.
 
 ```sh
 uv run --no-sync python tests/sql_templates/generate.py build/generated-sql

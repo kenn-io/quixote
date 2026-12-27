@@ -259,7 +259,7 @@ def test_date_cast_units_and_chunked_buffers():
         ds, ts = (qe.col(k).cast(qe.Type.date64()).cast(qe.Type.int64) for k in ("d", "t"))
         got = pa.table(q.select(ds.alias("d"), ts.alias("t"), "s").stream())
         assert got["d"].to_pylist() == [-DAY, 0, None, 0, None]
-        assert got["t"].to_pylist() == [-2, -1, None, -1, None]
+        assert got["t"].to_pylist() == [-DAY, -DAY, None, -DAY, None]
         assert got["s"].equals(chunks["s"])
 
 
