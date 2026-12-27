@@ -1,0 +1,246 @@
+# Lists and structs as keys, where a type of its own would not show the difference. The templates nested_keys and lists have the
+# many types and statements.
+
+statement ok
+CREATE TABLE z (i BIGINT, x DOUBLE, l DOUBLE[])
+
+statement count 5
+INSERT INTO z VALUES (0, -0.0::DOUBLE, ['-0.0'::DOUBLE]), (1, 0, [0, 1]), (2, 1, ['-0.0'::DOUBLE, 1]), (3, 1, [1]), (4, 0, [0])
+
+# 0.0 and -0.0 are equal, but a sort gives back what it got.
+query
+SELECT i, l FROM z ORDER BY l, i
+----
+i int64  l list<item: float64>
+0        [-0.0]
+4        [0.0]
+1        [0.0, 1.0]
+2        [-0.0, 1.0]
+3        [1.0]
+
+query
+SELECT i, l <= [0.0::DOUBLE] AS a, l < [0.0::DOUBLE] AS b, l > ['-0.0'::DOUBLE] AS c, l = [0.0::DOUBLE] AS d FROM z ORDER BY i
+----
+i int64  a boolean  b boolean  c boolean  d boolean
+0        true       false      false      true
+1        false      false      true       false
+2        false      false      true       false
+3        false      false      true       false
+4        true       false      false      true
+
+query
+SELECT i, l <= m AS a, l < m AS b, l = m AS c, l > m AS d FROM (SELECT i, l, first_value(l) OVER (ORDER BY i DESC) AS m FROM z) q ORDER BY i
+----
+i int64  a boolean  b boolean  c boolean  d boolean
+0        true       false      true       false
+1        false      false      false      true
+2        false      false      false      true
+3        false      false      false      true
+4        true       false      true       false
+
+# A group has 0.0 for both, also if only -0.0 is in it. DuckDB keeps the first one.
+skipif duckdb
+query
+SELECT DISTINCT l FROM z WHERE i IN (0, 2, 3) ORDER BY l
+----
+l list<item: float64>
+[0.0]
+[0.0, 1.0]
+[1.0]
+
+# The same for plain numbers.
+skipif duckdb
+query
+SELECT x, count(*) AS n FROM z WHERE i IN (0, 3) GROUP BY x ORDER BY x
+----
+x float64  n int64
+0.0        1
+1.0        1
+
+# The comparison of a part can fail. That is an error only in a row that needs it.
+statement ok
+CREATE TABLE u (x BIGINT, g BIGINT)
+
+statement count 5
+INSERT INTO u VALUES (15, 1), (16, 1), (17, 1), (18, 2), (19, 2)
+
+query
+SELECT x, CASE WHEN x <> 17 THEN {'a': 100 % (x - 17)} < {'a': 1} END AS a FROM u ORDER BY x
+----
+x int64  a boolean
+15       true
+16       true
+17       NULL
+18       true
+19       true
+
+statement error Invalid
+SELECT x, {'a': 100 % (x - 17)} < {'a': 1} AS a FROM u
+----
+invalid modulo
+
+# The same for a column that a subquery computes, beside the least of structs, which are computed before the groups. DuckDB computes the
+# column for all rows, and fails.
+skipif duckdb
+query
+SELECT max(CASE WHEN x > 17 THEN r END) AS a, min({'a': x}) AS b FROM (SELECT x, g, 100 % (x - 17) AS r FROM u) q
+----
+a int64  b struct<a: int64>
+0        {a: 15}
+
+# DuckDB fails, see above.
+skipif duckdb
+query
+SELECT CAST(sum(r) FILTER (WHERE x <> 17) AS BIGINT) AS a, max({'a': g, 'b': x}) AS b FROM (SELECT x, g, 100 % (x - 17) AS r FROM u) q
+----
+a int64  b struct<a: int64, b: int64>
+0        {a: 2, b: 19}
+
+# DuckDB fails, see above.
+skipif duckdb
+query
+SELECT g, max(CASE WHEN x > 17 THEN r END) AS a, min({'a': x}) AS b FROM (SELECT x, g, 100 % (x - 17) AS r FROM u) q GROUP BY g ORDER BY g
+----
+g int64  a int64  b struct<a: int64>
+1        NULL     {a: 15}
+2        0        {a: 18}
+
+# DuckDB fails, see above.
+skipif duckdb
+query
+SELECT {'g': g} AS k, max(CASE WHEN x > 17 THEN r END) AS a FROM (SELECT x, g, 100 % (x - 17) AS r FROM u) q GROUP BY 1 ORDER BY 1
+----
+k struct<g: int64>  a int64
+{g: 1}              NULL
+{g: 2}              0
+
+statement error Invalid
+SELECT max(r) AS a, min({'a': x}) AS b FROM (SELECT x, g, 100 % (x - 17) AS r FROM u) q
+----
+invalid modulo
+
+# Maps find a common type in any order, although two of the types have none.
+statement ok
+CREATE TABLE m (a MAP(VARCHAR, DECIMAL(38, 0)), b MAP(VARCHAR, DECIMAL(38, 38)), c MAP(VARCHAR, DOUBLE))
+
+statement count 1
+INSERT INTO m VALUES (NULL, NULL, map(['k'], [1.5]))
+
+foreach order "a, b, c" "c, b, a" "b, c, a"
+
+query
+SELECT coalesce(${order}) AS v FROM m
+----
+v map<utf8, float64>
+{"k" = 1.5}
+
+endloop
+
+# A number of either type may not fit into the other one. DuckDB finds that out only for a row with such numbers.
+skipif duckdb
+statement error Type
+SELECT coalesce(a, b) FROM m
+----
+38 decimal digits
+
+# Structs in maps have to have the same fields. DuckDB gives NULL to a field that one of them does not have.
+statement ok
+CREATE TABLE f (m MAP(VARCHAR, STRUCT(a INTEGER)), n MAP(VARCHAR, STRUCT(b INTEGER)))
+
+statement count 1
+INSERT INTO f VALUES (map(['k'], [{'a': NULL}]), map(['k'], [{'b': NULL}]))
+
+query
+SELECT m = m AS x FROM f
+----
+x boolean
+true
+
+foreach comparison "m = n" "nullif(m, n)" "m < n"
+
+# DuckDB has no error, see above.
+skipif duckdb
+statement error Type
+SELECT ${comparison} FROM f
+----
+only one of the compared structs has a field
+
+endloop
+
+# Lists that are slices of the elements of a column, and not all of it.
+statement ok
+CREATE TABLE s (i BIGINT, l BIGINT[])
+
+statement count 5
+INSERT INTO s VALUES (1, [5, 2, 3]), (2, NULL), (3, [7]), (4, [1, NULL]), (5, [6, 2, 1])
+
+query
+SELECT i, l[2:] AS v FROM s ORDER BY v, i
+----
+i int64  v list<item: int64>
+3        []
+5        [2, 1]
+1        [2, 3]
+4        [NULL]
+2        NULL
+
+query
+SELECT max(i) AS i, coalesce(l[2:], [i]) AS v FROM s GROUP BY v ORDER BY v
+----
+i int64  v list<item: int64>
+3        []
+2        [2]
+5        [2, 1]
+1        [2, 3]
+4        [NULL]
+
+# The keys of a map are looked at once, if they are the same in every row.
+query
+SELECT i, MAP {'a': i, 'b': l[1]} AS m FROM s ORDER BY i
+----
+i int64  m map<utf8, int64>
+1        {"a" = 1, "b" = 5}
+2        {"a" = 2, "b" = NULL}
+3        {"a" = 3, "b" = 7}
+4        {"a" = 4, "b" = 1}
+5        {"a" = 5, "b" = 6}
+
+# Structs of a table, whose fields can begin at another place than the structs do.
+statement ok
+CREATE TABLE p (i BIGINT, s STRUCT(a BIGINT, b VARCHAR, l BIGINT[]))
+
+statement count 6
+INSERT INTO p VALUES (1, {'a': 2, 'b': 'x', 'l': [1]}), (2, {'a': 1, 'b': 'y', 'l': []}), (3, NULL), (4, {'a': 2, 'b': 'x', 'l': [1]}),
+                     (5, {'a': 2, 'b': NULL, 'l': [1]}), (6, {'a': 1, 'b': 'y', 'l': [NULL]})
+
+query
+SELECT i, s FROM p ORDER BY s DESC, i
+----
+i int64  s struct<a: int64, b: utf8, l: list<item: int64>>
+5        {a: 2, b: NULL, l: [1]}
+1        {a: 2, b: "x", l: [1]}
+4        {a: 2, b: "x", l: [1]}
+6        {a: 1, b: "y", l: [NULL]}
+2        {a: 1, b: "y", l: []}
+3        NULL
+
+query
+SELECT s, count(*) AS n, min(i) AS i FROM p GROUP BY s ORDER BY i
+----
+s struct<a: int64, b: utf8, l: list<item: int64>>  n int64  i int64
+{a: 2, b: "x", l: [1]}                             2        1
+{a: 1, b: "y", l: []}                              1        2
+NULL                                               1        3
+{a: 2, b: NULL, l: [1]}                            1        5
+{a: 1, b: "y", l: [NULL]}                          1        6
+
+query
+SELECT i, s < first_value(s) OVER (ORDER BY i) AS a, max(s) OVER (ORDER BY i) = s AS b FROM p ORDER BY i
+----
+i int64  a boolean  b boolean
+1        false      true
+2        true       false
+3        NULL       NULL
+4        false      true
+5        false      true
+6        true       false

@@ -241,12 +241,16 @@ def short(text):
 
 
 def later(array):
-    """The same values from the fourth place on, in buffers that begin at odd addresses."""
-    if len(array):
-        array = pa.concat_arrays([array[:1], array[:1], array[:1], array])[3:]
-    if pa.types.is_nested(array.type):
+    """The same values from the fourth place on, in buffers that begin at odd addresses. Their elements and fields are such arrays too."""
+    if not len(array):
         return array
-    return pa.Array.from_buffers(array.type, len(array), [b and pa.py_buffer(b"\xff" + b.to_pybytes()).slice(1) for b in array.buffers()], offset=array.offset)
+    kind, array = array.type, pa.concat_arrays([array[:1], array[:1], array[:1], array])
+    if pa.types.is_map(kind):
+        parts = [pa.StructArray.from_arrays([later(array.keys), later(array.items)], fields=[kind.key_field, kind.item_field])]
+    else:
+        parts = [later(array.field(i)) for i in range(kind.num_fields)] if pa.types.is_struct(kind) else [later(array.values)] if pa.types.is_nested(kind) else None
+    buffers = [b and pa.py_buffer(b"\xff" + b.to_pybytes()).slice(1) for b in array.buffers()[:kind.num_buffers]]
+    return pa.Array.from_buffers(kind, len(array), buffers, children=parts)[3:]
 
 
 def wide(t):
