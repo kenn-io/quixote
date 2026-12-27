@@ -92,3 +92,20 @@ def test_deep_columns(tmp_path):
                 kind = pa.struct([("x", kind)]) if shape == "struct" else pa.list_(kind)
             columns[f"{depth} times {shape}"] = pa.array([value(depth, generator.randrange(-1, depth + 1)) for _ in range(400)], kind)
     write(tmp_path / "t.parquet", pa.table(columns), page_rows=77)
+
+
+def test_all_bits_of_floating_point_numbers(tmp_path):
+    """The first page has the bytes of its numbers apart. The second one has no order and stays plain."""
+    generator, path = random.Random(3), tmp_path / "t.parquet"
+    special = {32: [0x80000000, 0x7FC00011, 0xFF800000], 64: [2**63, 0x7FF8000000000011, 0xFFF0000000000000]}
+    words = {}
+    for bits, kind, word in ((32, pa.float32(), pa.uint32()), (64, pa.float64(), pa.uint64())):
+        even = pa.array([i / 4 for i in range(3, 2048)], kind).view(word).to_pylist()
+        words[bits] = pa.array(special[bits] + even + [generator.getrandbits(bits) for _ in range(2048)], word)
+    table = pa.table({"32": words[32].view(pa.float32()), "64": words[64].view(pa.float64())})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        session.from_arrow(table).write_parquet(path, page_rows=2048)
+        for i, back in enumerate((session.scan_parquet(path).to_arrow(), pq.read_table(path), db.sql(f"SELECT * FROM '{path}'").to_arrow_table())):
+            assert all(back[str(bits)].combine_chunks().view(values.type).equals(values) for bits, values in words.items()), i
+    file = pq.read_metadata(path).row_group(0)
+    assert all({"PLAIN", "BYTE_STREAM_SPLIT"} <= set(file.column(i).encodings) for i in range(2))

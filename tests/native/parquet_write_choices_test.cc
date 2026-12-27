@@ -103,11 +103,15 @@ void CheckSame(const Table& a, const Table& b, const Footer& footer) {
         if (x.valid && (!high.valid || detail::CompareCells(type, x, high) > 0)) high = x;
         if (++done < footer.data.row_groups.at(group).num_rows) continue;
         const auto& known = footer.chunk(leaf, group++).statistics;
+        CHECK(known.null_count == nulls);
+        CHECK(type.is_floating() || (known.__isset.min_value == low.valid && known.__isset.max_value == low.valid));
         const auto is = [&](const std::string& bound, const detail::CellValue& value) {
           if (type.is_floating() || type == Type::Boolean || type.precision() > 18 || value.text.size() > 256) return true;
-          return type.has_byte_offsets() ? bound == value.text : !std::memcmp(bound.data(), &value.number, bound.size());
+          if (type.has_byte_offsets()) return bound == value.text;
+          const bool short_one = type.precision() ? type.precision() <= 9 : detail::ValueBitWidth(type) <= 32;
+          return bound.size() == (short_one ? 4 : 8) && !std::memcmp(bound.data(), &value.number, bound.size());
         };
-        CHECK(known.null_count == nulls && (!low.valid || (is(known.min_value, low) && is(known.max_value, high))));
+        CHECK(!low.valid || (is(known.min_value, low) && is(known.max_value, high)));
         done = nulls = 0, low = high = {};
       }
   }
@@ -173,7 +177,7 @@ class Files {
     CheckSame(table, ScanParquet(session_, path_).Collect(), footer);
     return footer;
   }
-  // Nothing if the limit is too small. A file of the same size as one before is not read again.
+  // Nothing if the limit is too small. The very file that this table gave the last time is not read again.
   std::optional<Footer> WriteWithin(uint64_t limit, const Table& table, ParquetWriteOptions options,
                                     const std::shared_ptr<Runtime>& runtime = MakeTestRuntime({1, 1, 4ULL << 30})) {
     options.overwrite = true;
@@ -181,7 +185,9 @@ class Files {
     try { WriteParquet(session.FromTable(table), path_, options, {.memory_limit = limit}); }
     catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); return {}; }
     Footer footer(path_);
-    if (checked_.emplace(table.num_rows(), footer.file->size()).second) CheckSame(table, ScanParquet(session_, path_).Collect(), footer);
+    if (!last_table_ || &last_table_->batches()[0] != &table.batches()[0] || *last_file_ != *footer.file)
+      CheckSame(table, ScanParquet(session_, path_).Collect(), footer);
+    last_table_ = table, last_file_ = footer.file;
     return footer;
   }
   // A limit that is enough, of which one that is `step` smaller is not.
@@ -197,7 +203,8 @@ class Files {
   test::Folder folder_;
   Session session_;
   const std::string path_ = (folder_.dir / "t.parquet").string();
-  std::set<std::pair<uint64_t, size_t>> checked_;
+  std::optional<Table> last_table_;
+  std::shared_ptr<const test::Bytes> last_file_;
 };
 
 // A type, how SQL stores value number a of it, and at most how many bytes that takes in a dictionary. All are different.
@@ -364,10 +371,17 @@ void Floats(Files& files) {
       CHECK(footer.Has(Encoding::BYTE_STREAM_SPLIT) == (codec != kPlain));
       CHECK(codec == kPlain || footer.size() < footer.chunk().total_uncompressed_size / 2);
     }
-    // Pages without any order stay plain. All bits come back, also those of NaN.
-    const Number any = [&, wide = type == Type::Float64](size_t) { return wide ? static_cast<int64_t>(Random()()) : Below(1LL << 32); };
-    const auto mixed = files.Write(As(files.Make(2048, {any}, "a::" + bits), type), {.page_rows = 1024});
-    CHECK(mixed.Has(Encoding::PLAIN) && !mixed.Has(Encoding::BYTE_STREAM_SPLIT));
+    // A page without any order stays plain, also behind one that is split. All bits come back, among them those of NaN.
+    const bool wide = type == Type::Float64;
+    const std::vector<int64_t> special = wide ? std::vector<int64_t>{INT64_MIN, 0x7FF8000000000011, -0x10000000000000}
+                                              : std::vector<int64_t>{0x80000000, 0x7FC00011, 0xFF800000};
+    const Number words = [&](size_t r) {
+      if (r >= 2048) return wide ? static_cast<int64_t>(Random()()) : Below(1LL << 32);
+      const double x = static_cast<double>(r) / 4;
+      return r < 3 ? special[r] : wide ? std::bit_cast<int64_t>(x) : int64_t{std::bit_cast<uint32_t>(static_cast<float>(x))};
+    };
+    const auto mixed = files.Write(As(files.Make(4096, {words}, "a::" + bits), type), {.page_rows = 2048});
+    CHECK(mixed.Has(Encoding::PLAIN) && mixed.Has(Encoding::BYTE_STREAM_SPLIT) && !mixed.Dictionary());
     // The bounds count a zero with both signs, whichever comes first, and leave out NaN.
     const std::string text = type == Type::Float32 ? "WHEN i % 2 = 0 THEN '-0' ELSE '0'" : "WHEN i % 2 = 0 THEN '0' ELSE '-0'";
     const auto footer = files.Write(files.Make(14, {},
