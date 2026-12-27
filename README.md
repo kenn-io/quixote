@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kenn-io/quixote/main/docs/user/assets/logo.svg" width="160" height="160" alt="Quixote logo">
+  <img src="https://quixote.sh/assets/logo.svg" width="160" height="160" alt="Quixote logo">
 </p>
 
 <h1 align="center">Quixote</h1>
@@ -25,7 +25,7 @@ SQL. Quixote runs it on as many threads as you give it, and also ships an ADBC
 driver.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kenn-io/quixote/main/.github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
+  <img src="https://raw.githubusercontent.com/kenn-io/quixote/d5df65f4c9c06d11002dbc2451b9e091a14032dd/.github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
 </p>
 
 > **Alpha software.** Quixote is an alpha release (`0.5.1`), and its APIs will

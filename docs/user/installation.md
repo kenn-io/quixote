@@ -95,6 +95,10 @@ Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building
 `examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python. The
 Parquet target bundles its codecs.
 
+On Linux, link your program with the GCC that built the SDK, or a newer one. The
+program then needs the glibc of the system that you build on, or a newer one: 2.38 for
+Ubuntu 24.04.
+
 ### Optional CMake components
 
 | Build option | CMake component | Link target | Use |
