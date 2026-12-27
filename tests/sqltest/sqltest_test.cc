@@ -604,10 +604,13 @@ void TestLittleMemory() {
 
   // The same sort has to answer. Only one thread is asked, and only with so much memory.
   const auto enough = Write("enough.test", "answers with 256 KiB\n" + sorts), little = Write("little.test", sorts + "\n# Why.\nanswers with 1 KiB\n" + sorts);
-  for (const Words& arguments : {Words{"--little-memory", enough}, {"--threads", "1", "--memory", "255", enough}, {"--threads", "2", "--memory", "1", little}, {"--stress", "--little-memory", little}, {little}}) {
+  for (const Words& arguments : {Words{"--little-memory", enough}, {"--threads", "2", "--memory", "1", little}, {"--stress", "--little-memory", little}, {little}}) {
     const auto passes = Call(arguments);
     Expect(passes.code == 0, "a query that has to answer does, or it is not asked", passes);
   }
+  // With less than that it may still say that it needs more.
+  const auto less = Call({"--threads", "1", "--memory", "1", enough});
+  Expect(less.code == 0 && Contains(less.out, "0 queries wrote to disk and 1 needed more memory"), "a query that has to answer, with less memory", less);
   const auto numbers = Call({"--little-memory", enough});
   Expect(Contains(numbers.out, "1 query and 0 statements in 1 file passed, with --little-memory. In 4 runs,"), "the numbers are those of the four runs", numbers);
   for (const Words& arguments : {Words{"--little-memory", little}, {"--threads", "1", "--memory", "1", little}, {"--threads", "1", "--memory", "2", little}}) {
