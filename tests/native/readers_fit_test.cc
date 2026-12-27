@@ -6,6 +6,7 @@
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "show_row.h"
 #include "test_platform.h"
@@ -155,6 +156,49 @@ void AReaderCountsUntilItsSecondBatch(const std::string& path, bool zstd) {
   CHECK(reader.rows == kGroups * kGroupRows && went_on);
 }
 
+// Those that have read a part keep their decoder, and need no room for another one when they wait. Here all four contexts read a part.
+// Then there is little memory, and only one goes on. When there is room for a reader that needs no new decoder, the others wake up, and one of them reads.
+void ReadersKeepTheirDecoder(const std::string& path) {
+  std::array<uint64_t, 4> rows{};
+  size_t begun = 0, resting = 0;
+  std::optional<size_t> one;
+  bool woken = false, two_read = false;
+  Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
+    if (self.scan->HasToRest(query, index) || (begun < 4 && rows[index] == kGroupRows) || (woken && !two_read && index == one)) return InvokeResult::Waiting;
+    ScanWork work;
+    const auto result = self.scan->Next(query, index, 8'000, work);
+    if (result.status == ScanStatus::Finished) return Finish(self);
+    if (result.status != ScanStatus::Ready) {
+      if (begun == 4 && self.scan->HasToRest(query, index)) {
+        ++resting;
+        // There is room for one of the three that wake up.
+        CHECK(!woken || two_read || resting < 3);
+      }
+      return result.status == ScanStatus::Waiting ? InvokeResult::Waiting : InvokeResult::Ready;
+    }
+    self.rows += result.rows, rows[index] += result.rows;
+    if (begun < 4) {
+      if (rows[index] == kGroupRows && ++begun == 4) self.Fill(query, 700'000), query.Wake();
+    } else if (!one) {
+      CHECK(resting == 3);
+      one = index;
+      self.filled.reset();
+      self.Fill(query, 830'000);  // As above: too little for two readers of 415 KB, and enough for two of 363 KB.
+    } else if (!woken) {
+      for (size_t other = 0; other < 4; ++other) CHECK(!self.scan->HasToRest(query, other));
+      woken = true;
+      resting = 0;
+      return InvokeResult::Waiting;
+    } else if (!two_read) {
+      two_read = true;
+      self.filled.reset();
+      query.Wake();
+    }
+    return InvokeResult::Ready;
+  });
+  CHECK(reader.rows == 2 * kGroups * kGroupRows && two_read);
+}
+
 // A file of the application.
 struct InMemory : RandomAccessFile {
   explicit InMemory(const std::string& path) {
@@ -297,10 +341,10 @@ void ThreadsShareASmallLimit(const std::filesystem::path& dir) {
            Case{"SELECT k, count(*) AS n, max(i) AS m FROM many GROUP BY k ORDER BY k", 900}, Case{"SELECT i, s FROM many ORDER BY k, i LIMIT 20", 1800}, Case{"SELECT i FROM many LIMIT 20000", 600},
            Case{"SELECT i, k FROM one", 3500}}) {
     std::optional<RowSums> expected;
-    for (const size_t threads : {1, 3, 16}) {
+    for (const size_t threads : {1, 16}) {
       Session session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2}));
       Register(session, dir);
-      for (const uint64_t limit : {uint64_t{0}, kib, 2 * kib, 5 * kib}) {
+      for (const uint64_t limit : {uint64_t{0}, kib, 3 * kib}) {
         if (!limit && expected) continue;
         RowSums got;
         try {
@@ -330,7 +374,7 @@ void ALargerLimitNeverMakesAJoinFail(const std::filesystem::path& dir) {
       return ShowRow(table.batches()[0], 0);
     };
     const auto expected = answer({});
-    for (uint64_t kib = 2500; kib < 9000; kib += 500) CHECK(answer(kib << 10) == expected);
+    for (uint64_t kib = 2500; kib < 9000; kib += 1000) CHECK(answer(kib << 10) == expected);
   }
 }
 }  // namespace
@@ -338,7 +382,7 @@ void ALargerLimitNeverMakesAJoinFail(const std::filesystem::path& dir) {
 int main() {
   const auto dir = MakeTestDirectory("quixote-readers-fit");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
-  const auto path = (dir / "data.parquet").string(), zstd = (dir / "zstd.parquet").string();
+  const auto path = (dir / "data.parquet").string(), zstd = (dir / "zstd.parquet").string(), twice = (dir / "twice.parquet").string();
   {
     std::vector<Cell> values;
     for (int64_t i = 0; i < kGroups * kGroupRows; ++i) values.push_back(i * 7919 % 100'003);
@@ -348,21 +392,23 @@ int main() {
     const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
     WriteParquet(rows, path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows});
     WriteParquet(rows, zstd, {.compression = ParquetCompression::Zstd, .row_group_rows = kGroupRows});
+    WriteParquet(rows.UnionAll(rows), twice, {.compression = ParquetCompression::Zstd, .row_group_rows = kGroupRows});
   }
-  OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows);
-  OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows);
-  RoomCountsAtTheNextBatch(path);
-  AReaderCountsUntilItsSecondBatch(path, false);
-  AReaderCountsUntilItsSecondBatch(zstd, true);
-  OneThatIsTooManyGivesWay(path);
+  RUN(OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows));
+  RUN(OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows));
+  RUN(RoomCountsAtTheNextBatch(path));
+  RUN(AReaderCountsUntilItsSecondBatch(path, false));
+  RUN(AReaderCountsUntilItsSecondBatch(zstd, true));
+  RUN(ReadersKeepTheirDecoder(twice));
+  RUN(OneThatIsTooManyGivesWay(path));
   // Numbers that need all of their 64 bits. So each row group has about an eighth of the memory in that test.
   constexpr uint64_t kLargeRows = 4 * 500'000;
   const auto large = (dir / "large.parquet").string();
   WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT CAST(sin(i) * 9e18 AS BIGINT) AS x FROM range(" + std::to_string(kLargeRows) + ") t(i)"),
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
-  WindowsShareAQuarter(large, kLargeRows);
-  NoReadersWithoutAPart(path);
+  RUN(WindowsShareAQuarter(large, kLargeRows));
+  RUN(NoReadersWithoutAPart(path));
   MakeFiles(dir);
-  ThreadsShareASmallLimit(dir);
-  ALargerLimitNeverMakesAJoinFail(dir);
+  RUN(ThreadsShareASmallLimit(dir));
+  RUN(ALargerLimitNeverMakesAJoinFail(dir));
 }

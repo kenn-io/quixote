@@ -40,6 +40,7 @@ class ZstdDecoder {
   void Begin(std::span<const std::byte> input, std::span<std::byte> output);
   bool Advance(std::size_t& available_bytes);
   bool pending() const { return pending_; }
+  bool has_memory() const { return workspace_.size() != 0; }
  private:
   std::shared_ptr<QueryBudget> budget_;
   MutableBuffer workspace_;

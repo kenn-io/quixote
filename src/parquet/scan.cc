@@ -640,7 +640,7 @@ struct Context {
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
   // See State::MayRead().
-  bool counted = false, has_batch = false, has_read = false;
+  bool counted = false, has_result = false, has_read = false;
   uint64_t starting = 0;
   std::optional<uint32_t> rests;
 #if defined(__APPLE__)
@@ -691,7 +691,8 @@ class State final : public ScanState {
   // Whether a reader that needs `bytes` can start beside those that need `starting` in all. What the others take goes up
   // and down as they get to the next page. So as much as this one needs has to stay free, and some for the next stages.
   bool HasRoom(uint64_t starting, uint64_t bytes) const;
-  uint64_t Needs(const Range&, bool has_read) const;
+  uint64_t Needs(const Range&, bool has_decoder) const;
+  void CountResting(const Context&, int by);
   // Whether no context reads any more.
   bool EndRead(Context&);
   void NoteRoom(QueryState&, bool nobody_reads = false);
@@ -813,7 +814,7 @@ class State final : public ScanState {
   const size_t threads_;  // The memory is shared among all of them, also if they do not read.
   // With little memory not all contexts read at once, see MayRead(). The number of contexts that read, and what those of
   // them still take that have not returned rows yet. How many rest, and how often there was room for one of these.
-  std::atomic<uint32_t> readers_{0}, resting_{0}, room_{0};
+  std::atomic<uint32_t> readers_{0}, resting_{0}, resting_with_decoder_{0}, room_{0};
   std::atomic<uint64_t> starting_{0};
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
@@ -1131,8 +1132,8 @@ class Plan final : public ScanPlan {
   }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A page that a batch empties is gone before the next column needs one.
-  // One that has read before keeps its decoder for ZSTD.
-  uint64_t ReaderBytes(const RowGroup& group, std::span<const size_t> columns, uint64_t rows, bool has_read) const {
+  // One that has read ZSTD pages before keeps the decoder.
+  uint64_t ReaderBytes(const RowGroup& group, std::span<const size_t> columns, uint64_t rows, bool has_decoder) const {
     double bytes = 0, largest = 0, decoder = 0;
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1)), batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
@@ -1143,7 +1144,7 @@ class Plan final : public ScanPlan {
       const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
       const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
       // One for all columns. That of Brotli keeps as much of a page as its window has, which is less than two pages.
-      if (column.codec == Codec::Zstd && !has_read) decoder = std::max(decoder, static_cast<double>(ZSTD_estimateDCtxSize()));
+      if (column.codec == Codec::Zstd && !has_decoder) decoder = std::max(decoder, static_cast<double>(ZSTD_estimateDCtxSize()));
       if (column.codec == Codec::Brotli) decoder = std::max(decoder, std::min(2 * page, double{16U << 20}));
       if (all / pages > batch) bytes += page;
       else largest = std::max(largest, page);
@@ -2080,8 +2081,13 @@ bool State::Claim(Context& context, const Part& part) {
   return true;
 }
 
-uint64_t State::Needs(const Range& range, bool has_read) const {
-  return plan_.ReaderBytes(plan_.metadata.groups[range.group], selected_, range.end - range.begin, has_read);
+uint64_t State::Needs(const Range& range, bool has_decoder) const {
+  return plan_.ReaderBytes(plan_.metadata.groups[range.group], selected_, range.end - range.begin, has_decoder);
+}
+
+void State::CountResting(const Context& context, int by) {
+  resting_.fetch_add(static_cast<uint32_t>(by), std::memory_order_seq_cst);
+  if (context.decoder.has_memory()) resting_with_decoder_.fetch_add(static_cast<uint32_t>(by), std::memory_order_seq_cst);
 }
 
 bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
@@ -2098,18 +2104,18 @@ bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
 // waits with a part in hand: the parts are taken in the order of their rows, which a stage can need.
 std::optional<State::Part> State::MayRead(Context& context, bool larger) {
   EndRead(context);
-  if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
+  if (std::exchange(context.rests, std::nullopt)) CountResting(context, -1);
   for (bool noted = false;;) {
     const auto room = room_.load(std::memory_order_seq_cst);
     const auto part = NextPart(larger);
-    const auto needs = part.range ? Needs(*part.range, context.has_read) : 0;
+    const auto needs = part.range ? Needs(*part.range, context.decoder.has_memory()) : 0;
     context.counted = true;
-    context.has_batch = false;
+    context.has_result = false;
     context.starting = needs;
     const bool first = readers_.fetch_add(1, std::memory_order_seq_cst) == 0;
     const auto starting = starting_.fetch_add(context.starting, std::memory_order_seq_cst);
     if (first || !part.range || HasRoom(starting, needs)) {
-      if (noted) resting_.fetch_sub(1, std::memory_order_seq_cst);
+      if (noted) CountResting(context, -1);
       return part;
     }
     context.counted = false;
@@ -2121,7 +2127,7 @@ std::optional<State::Part> State::MayRead(Context& context, bool larger) {
       return {};
     }
     // Look again once the others can see that somebody rests.
-    resting_.fetch_add(1, std::memory_order_seq_cst);
+    CountResting(context, 1);
     noted = true;
   }
 }
@@ -2137,8 +2143,8 @@ bool State::EndRead(Context& context) {
 void State::NoteRoom(QueryState& query, bool nobody_reads) {
   if (!resting_.load(std::memory_order_seq_cst)) return;
   const auto part = NextPart(query.OthersWork());
-  // One that waits may not have a decoder yet.
-  if (!nobody_reads && part.range && !HasRoom(starting_.load(std::memory_order_seq_cst), Needs(*part.range, false))) return;
+  if (!nobody_reads && part.range && !HasRoom(starting_.load(std::memory_order_seq_cst),
+                                              Needs(*part.range, resting_with_decoder_.load(std::memory_order_seq_cst) != 0))) return;
   room_.fetch_add(1, std::memory_order_seq_cst);
   query.Wake();
 }
@@ -2584,7 +2590,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (index >= contexts_.size()) return {ScanStatus::Finished, {}, 0};
   if (IsReading(index)) return {ScanStatus::Waiting, {}, 0};
   const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
-  if (auto& before = contexts_[index]; before.has_batch && before.starting) starting_.fetch_sub(std::exchange(before.starting, 0), std::memory_order_seq_cst);
+  if (auto& before = contexts_[index]; before.has_result && before.has_read && before.starting) starting_.fetch_sub(std::exchange(before.starting, 0), std::memory_order_seq_cst);
   auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
   // result has been read, so it is good if the file still has its old content.
@@ -2595,11 +2601,13 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   }
   auto& context = contexts_[index];
   // With its first batch, a reader has about half of what it takes. The next stage can take as much again while it works on
-  // that batch, so the other half counts until it asks for more. Only at the start of a scan do all contexts come at once.
-  if (!std::exchange(context.has_batch, true)) {
-    const auto rest = std::exchange(context.has_read, true) ? 0 : context.starting / 2;
+  // that batch, so the other half counts until it asks for more. This is only so until it has given out its first batch at
+  // all, because all contexts come at once at the start of a scan. Rows that are skipped are no batch.
+  if (!std::exchange(context.has_result, true)) {
+    const auto rest = context.has_read ? 0 : context.starting / 2;
     starting_.fetch_sub(std::exchange(context.starting, rest) - rest, std::memory_order_seq_cst);
   }
+  context.has_read |= !result.columns.empty();
   // Somebody else in the query may have given memory back.
   if (resting_.load(std::memory_order_relaxed)) NoteRoom(query);
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged(context.file->path());
@@ -2654,7 +2662,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   if (!context.active) {
     if (IsSurplus(query, index)) {
       // From here on it neither reads nor waits for room. Those that do must not count on it.
-      if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
+      if (std::exchange(context.rests, std::nullopt)) CountResting(context, -1);
       NoteRoom(query, EndRead(context));
       return {ScanStatus::Waiting, {}, 0};
     }
