@@ -50,7 +50,8 @@ def text(value):
 
 
 def literal(value):
-    if isinstance(value, float) and not math.isfinite(value):
+    # A plain -0.0 is a decimal number, which has no negative zero.
+    if isinstance(value, float) and (not math.isfinite(value) or value == 0 and math.copysign(1, value) < 0):
         return f"'{value}'"
     return "'" + value.replace("'", "''") + "'" if isinstance(value, str) else text(value)
 

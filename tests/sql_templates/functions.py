@@ -2,7 +2,7 @@
 over it. An expression in a pair has the type that Quixote gives it: DuckDB takes a small number in a statement as an INTEGER, and
 Quixote as a BIGINT."""
 import datetime as dt
-from decimal import Decimal as D
+from decimal import Decimal as D, ROUND_HALF_UP, localcontext
 import itertools
 import math
 
@@ -39,6 +39,31 @@ PRECEDENCE = [
     ("~5 & 3", "int64"), ("- ~1", "int64"), ("~ -1", "int64"), ("~ ~1", "int64"), ("2 * ~1 + 1", "int64"), ("~2 * 3 | 1", "int64"),
     "TRUE IS DISTINCT FROM NULL = FALSE", "TRUE IS NOT DISTINCT FROM 1 < 2", "1 IS DISTINCT FROM 2 IS NULL", "NULL IS DISTINCT FROM NULL IS NOT NULL",
     "i IS DISTINCT FROM j AND i = 1", "TRUE IS DISTINCT FROM 1 IN (1, 2)"]
+
+
+def rounding(file):
+    """Doubles that are rounded to a number of digits, by Python's exact arithmetic, and other numbers as DuckDB rounds them."""
+    around = lambda x: (math.nextafter(x, 0.0), x, math.nextafter(x, math.inf))  # noqa: E731
+    numbers = [2.0**53 - 1, 2.0**52 - 0.5, 2.0**51 - 0.25, 562949953421312.125, 70368744177664.0625, *around(450359962737049.25), *around(1.25), 2.675, 0.15, 0.0, 99.5,
+               125.5, 995.0, 150.0, 1.25e17, *around(1e308)[:2], math.nextafter(math.inf, 0.0),
+               # Near the smallest numbers a power of ten has few digits of its own.
+               1e-310, 8e-310, 1e-309, 8e-315, 5e-324, 8e-324, 1.6044497325619615e-294, 3.717224755468287e-299, 4.3052648789141413e-308]
+    x = [signed for number in numbers for signed in (number, -number)] + [math.inf, -math.inf, math.nan, None]
+    digits = [-309, -308, -17, -2, -1, 0, 1, 2, 15, 22, 23, 100, 308, 309, 314, 323]
+    with localcontext() as context:
+        context.prec = 1000
+        rounded = {f"r{k}": pa.array([one if one is None or not math.isfinite(one) else float(D(one).quantize(D(1).scaleb(-many), ROUND_HALF_UP)) for one in x])
+                   for k, many in enumerate(digits)}
+    file.arrow("t", table(x=(pa.float64(), x)))
+    whole = pa.table({"nr": pa.array(range(len(x)), pa.int64()), **rounded})
+    sql = f"SELECT nr, {', '.join(f'round(x, {many}) AS r{k}' for k, many in enumerate(digits))} FROM t"
+    file.table_of(sql + " ORDER BY nr", whole)
+    file.table_of(sql + " WHERE nr % 3 <> 1 ORDER BY nr", whole.take([nr for nr in range(len(x)) if nr % 3 != 1]))
+
+    some = ["-125.500", "-1.250", "-0.500", "0.000", "0.500", "1.250", "125.500", None]
+    file.arrow("v", table(x=(pa.float64(), [one and float(one) for one in some]), d=(pa.decimal128(7, 3), [one and D(one) for one in some])))
+    file.compare("v", [f"{function}({column})" for function in ("abs", "floor", "ceil", "round") for column in "xd"] + [
+        f"round({column}, {many})" for column in "xd" for many in (-100, -2, -1, 1, 6, 100) if (column, many) != ("x", 100)])  # DuckDB changes 125.5 there.
 
 
 def arithmetic(file):
@@ -440,4 +465,4 @@ def type_names(file):
     file.refused("Invalid", "unexpected type parameters for timestamp_ms", "SELECT CAST(NULL AS TIMESTAMP_MS(3))")
 
 
-FILES = {function.__name__: function for function in (arithmetic, quoted_literals, large_integers, nullif, dates, formats, texts, splits, casts, blobs, type_names)}
+FILES = {function.__name__: function for function in (arithmetic, rounding, quoted_literals, large_integers, nullif, dates, formats, texts, splits, casts, blobs, type_names)}

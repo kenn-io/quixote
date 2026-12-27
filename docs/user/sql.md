@@ -38,6 +38,36 @@ To use a source for one statement only, pass `tables={"name": source}`, or any o
 mapping, to `sql()` or `execute()`. From an Arrow table or stream, the statement then takes
 only the columns that it needs.
 
+## Pass values to a statement
+
+Write `?` where a value belongs, and give the values in `params`:
+
+```python
+qe.sql("SELECT * FROM orders WHERE region = ? AND amount > ?", params=("east", 50))
+qe.execute("INSERT INTO orders VALUES ($1, $2)", params=("west", 75))
+```
+
+Do not put values into the text yourself. A value in `params` is never read as SQL, so quotes
+in it do no harm.
+
+- Each `?` takes the next value. `$1`, `$2` and so on take a value by its number, as often as
+  you like. One statement can use `?` or `$1`, not both. The number of values has to fit.
+- A value has a type, like a column, and nothing converts it as a quoted literal: for a
+  `DATE` column pass a `datetime.date`, or write `CAST(? AS DATE)`.
+- Python values get the types that `qe.lit()` gives them. An integer above the range of
+  `BIGINT` is a `UBIGINT`. For another type, pass a literal, such as `qe.lit_float32(1.5)`.
+- `None` is a NULL of the type that the statement expects, and an `INTEGER` if it does not
+  say, as in `SELECT ?`.
+- Values can stand where an expression can, in `read_parquet(?)`, and after `LIMIT`, `OFFSET`
+  and `FETCH FIRST`. There a value is a whole number from 0 on, and a NULL means no limit. Values
+  cannot stand for the name of a table or a column. A script of several statements and a view
+  cannot have any.
+
+In C++, pass a `Value` for each parameter:
+`session.Sql("SELECT * FROM orders WHERE amount > ?", {Value::Int64(50)})`. `Execute` takes them
+too. The tables of the call and the options come after them. For
+[ADBC](adbc.md), use the parameters of its cursor.
+
 ## Query Polars and Arrow variables directly
 
 By default, `sql()` and `execute()` (both top-level `qe.*` helpers and explicit
@@ -76,7 +106,7 @@ Run `examples/sql_parquet.py` to query two files with a glob pattern:
 Only `read_parquet` also takes:
 
 - a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
-- a bound string parameter in an ADBC prepared statement: `FROM read_parquet(?)`
+- a string parameter: `FROM read_parquet(?)`
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
@@ -417,6 +447,9 @@ is special about some of them.
   on integers (raising on zero or signed-minimum overflow) and floating-point
   division with a zero check on floats and decimals, matching DuckDB. `//` and `%`
   of a `UBIGINT` and a signed number, such as `id // 10`, return a `DECIMAL(20, 0)`.
+- `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
+  gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
+  `floor` and `ceil`, and a wider type for `round` of an unsigned integer.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
