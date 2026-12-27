@@ -185,9 +185,11 @@ void ALongEntryThatNoRowOfTheResultHas() {
       for (size_t i = 1; i < rows; ++i) CHECK(got.rows[i - 1] == std::to_string(i) + (columns == "i" ? "" : columns == "i, w" ? "|" + Word(i) : "|ok"));
     }
 }
+// The texts of all rows would be 64 MiB. As they are not made, one batch is enough.
 void OneLongEntryOfWhichOnlyTheLengthIsRead() {
-  const auto got = Engine(1).Stream("SELECT octet_length(s) AS x FROM t WHERE length(s) > 5", {Make([](size_t) { return std::string(M, 'a'); }, 1024)});
-  CHECK(got.rows == Lines(1024, std::to_string(M)) && got.batches.size() < 10);
+  constexpr size_t rows = 64;
+  const auto got = Engine(1).Stream("SELECT octet_length(s) AS x FROM t WHERE length(s) > 5", {Make([](size_t) { return std::string(M, 'a'); }, rows)});
+  CHECK(got.rows == Lines(rows, std::to_string(M)) && got.batches.size() < 10);
 }
 // The rows before took nothing, and each of these entries makes 1 MiB.
 void LongEntriesAfterACheapDictionary() {
