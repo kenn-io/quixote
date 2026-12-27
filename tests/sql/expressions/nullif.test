@@ -26,10 +26,19 @@ a boolean  b boolean
 true       true
 true       false
 
-# If the first argument stood twice in the plan, twenty levels would take a million copies.
+# If the first argument stood twice in the plan, forty levels would never end. Each has an argument of a wider type.
+statement ok
+CREATE TABLE deep (i INTEGER, b BIGINT, d DECIMAL(3, 1), f DOUBLE, w DECIMAL(38, 20))
+
+statement ok
+INSERT INTO deep VALUES (1, 9007199254740993, 1.5, 9007199254740992, 1.5), (10, 10, 10.0, 10, 10), (NULL, 3, NULL, 0.5, NULL)
+
+# In DuckDB it does stand there twice.
+skipif duckdb
 query
-SELECT nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(
-  1::INTEGER, 2.5), 3::BIGINT), 4::DOUBLE), 5), 6.5), 7::BIGINT), 8::DOUBLE), 9), 10.5), 11), 12.5), 13::BIGINT), 14::DOUBLE), 15), 16.5), 17::BIGINT), 18::DOUBLE), 19), 20.5), 21) AS v
+SELECT i, nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(i, b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w) AS v FROM deep ORDER BY i
 ----
-v int32
-1
+i int32  v int32
+1        1
+10       NULL
+NULL     NULL
