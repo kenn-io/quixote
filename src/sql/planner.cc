@@ -2574,8 +2574,8 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
       .Sort({{rank}}).Select(std::move(output));
 }
 
-// Whether something in the arguments of an aggregate can fail for a row. Not asked of the plan of the grouping, where an
-// aggregate such as count(DISTINCT x) has several steps.
+// Whether something in the arguments of an aggregate can fail for a row, other than a number that becomes too large. Not
+// asked of the plan of the grouping, where an aggregate such as count(DISTINCT x) has several steps.
 bool ArgumentsCanFail(const std::vector<ColumnRef>& columns, const AggBinding& aggregate) {
   Schema schema;
   for (const auto& c : columns) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
@@ -2583,7 +2583,7 @@ bool ArgumentsCanFail(const std::vector<ColumnRef>& columns, const AggBinding& a
   const auto can_fail = [&](const auto& part) {
     if (!part) return false;
     const auto plan = detail::BindSelect(input, {detail::ExprAccess::Share(part)});
-    return std::ranges::any_of(plan.values, [](const auto& value) { return detail::CanFailOnAnyRow(*value); });
+    return std::ranges::any_of(plan.values, [](const auto& value) { return detail::CanFailOnAnyRow(*value, detail::Overflow::Accepted); });
   };
   const auto& call = *detail::ExprAccess::Get(aggregate.agg_expr).left;  // beneath Alias
   return can_fail(call.left) || can_fail(call.right) || can_fail(call.otherwise) ||
@@ -2606,7 +2606,9 @@ bool ArgumentsCanFail(const std::vector<ColumnRef>& columns, const AggBinding& a
 //   - no key from the looked-up input is floating-point or nested: it now comes
 //     out as stored, and grouping would have folded -0.0 into 0.0;
 //   - nothing in the arguments of the aggregates can fail, as a cast of a text
-//     can: the grouping now also computes them for rows that the join drops.
+//     can: the grouping now also computes them for rows that the join drops. A
+//     product that becomes too large is an error there, although no row needs
+//     it. Else sum(a * b) would have to group every row of the join.
 // A group whose lookup finds nothing is dropped by the inner join, as its rows
 // were before. Joins are taken out from the top while that holds.
 //
