@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "outer_joins"]
+TEMPLATES = ["integers", "set_operations", "outer_joins", "join_conditions"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
