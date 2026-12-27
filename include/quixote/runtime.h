@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -13,6 +14,7 @@
 
 #include "quixote/export.h"
 #include "quixote/memory.h"
+#include "quixote/value.h"
 
 namespace quixote {
 class Table;
@@ -176,6 +178,17 @@ class QUIXOTE_EXPORT Session {
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables = {});
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables,
+                             ExecutionOptions options);
+  // The same for one statement with parameters: a value for each `?` in their order, or for `$1`, `$2` and so on. A
+  // value is never read as SQL. It has the type that it says, like a column.
+  Query Sql(std::string_view statement, const std::vector<Value>& params, const std::map<std::string, Query>& tables = {}) const;
+  SqlExecutionResult Execute(std::string_view statement, const std::vector<Value>& params, const std::map<std::string, Query>& tables = {});
+  SqlExecutionResult Execute(std::string_view statement, const std::vector<Value>& params, const std::map<std::string, Query>& tables,
+                             ExecutionOptions options);
+  // For values in braces.
+  Query Sql(std::string_view statement, std::initializer_list<Value> params, const std::map<std::string, Query>& tables = {}) const;
+  SqlExecutionResult Execute(std::string_view statement, std::initializer_list<Value> params, const std::map<std::string, Query>& tables = {});
+  SqlExecutionResult Execute(std::string_view statement, std::initializer_list<Value> params, const std::map<std::string, Query>& tables,
                              ExecutionOptions options);
  private:
   friend struct detail::RuntimeAccess;

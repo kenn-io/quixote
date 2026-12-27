@@ -12,6 +12,7 @@
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "table_function.h"
+#include "value.h"
 #include "window.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -648,7 +649,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
-  if (!parsed) parsed = std::make_shared<const ParsedView>(v.sql, NamesOf(st.catalog.aggregates));
+  if (!parsed) parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates));
   if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
@@ -4761,6 +4762,32 @@ TableResolver CachedResolver(const TableResolver& resolver) {
 
 }  // namespace
 
+static HostAggregateNames HostAggregatesOf(const Session& session) {
+  return NamesOf(detail::CatalogAccess::Get(session)->Aggregates());
+}
+
+// The statement with a number in the place of each parameter after LIMIT, OFFSET and FETCH. Nothing if it has none of
+// these. Everything that looks at a limit then finds it as if it were written there.
+static std::unique_ptr<const ParsedText> WithLimits(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
+  if (stmt.limit_params.empty()) return {};
+  LimitValues limits(stmt.param_count);
+  for (const auto& [index, pos, clause] : stmt.limit_params) {
+    const auto place = static_cast<size_t>(index) - 1;
+    if (place >= params.size()) Fail(pos, "unbound SQL parameter $" + std::to_string(index));
+    const auto& param = params[place];
+    if (param.is_null) continue;
+    const auto refuse = [&, index = index, pos = pos, clause = clause](const std::string& given, ErrorCode code) {
+      Fail(pos, "parameter $" + std::to_string(index) + " after " + clause + " must be a whole number from 0 on, not " + given, code);
+    };
+    if (!param.type.integer_bits()) refuse("a value of type " + param.type.ToString(), ErrorCode::Type);
+    if (!param.type.is_unsigned_integer() && param.int_val < 0) refuse(std::to_string(param.int_val), ErrorCode::Invalid);
+    limits[place] = param.type.is_unsigned_integer() ? param.uint_val : static_cast<uint64_t>(param.int_val);
+  }
+  // As far down and right as it was, for the places in later errors.
+  auto text = std::string(stmt.source_pos.line - 1, '\n') + std::string(stmt.source_pos.column - 1, ' ') + stmt.source_text;
+  return std::make_unique<const ParsedText>(std::move(text), HostAggregatesOf(session), &limits);
+}
+
 namespace {
 Query PlanAs(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
              const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
@@ -4808,18 +4835,87 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver,
                     std::optional<int64_t> statement_time_us) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    return PlanAs(statement, session, stmt, tables, params, resolver, statement_time_us);
+    const auto limited = WithLimits(session, stmt, params);
+    return PlanAs(statement, session, limited ? limited->statement : stmt, tables, params, resolver, statement_time_us);
   });
 }
 
-static HostAggregateNames HostAggregatesOf(const Session& session) {
-  return NamesOf(detail::CatalogAccess::Get(session)->Aggregates());
+namespace {
+std::vector<std::optional<Type>> PlanForTypesAs(
+    StatementState& statement, const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables,
+    const std::vector<BoundParam>& params,
+    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver = nullptr);
+
+BoundParam ToParam(const Value& value) {
+  BoundParam param;
+  param.type = value.type();
+  param.is_null = value.is_null();
+  if (param.is_null) return param;
+  if (param.type == Type::Boolean) param.bool_val = value.as_bool();
+  else if (param.type.is_unsigned_integer()) param.uint_val = value.as_uint64();
+  else if (param.type == Type::Float32) param.float32_val = static_cast<float>(value.as_double());
+  else if (param.type == Type::Float64) param.float_val = value.as_double();
+  else if (param.type.has_byte_offsets()) param.text_val = value.as_string();
+  else if (param.type.id() == TypeId::Decimal128) param.decimal_str = detail::DecimalString(detail::ValueAccess::Decimal(value), param.type.scale());
+  else param.int_val = value.as_int64();
+  return param;
+}
+
+void InferNullTypesAs(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
+                      const std::map<std::string, Query>& tables, const TableResolver* resolver,
+                      const std::vector<bool>& untyped, std::vector<BoundParam>& params) {
+  // The others are known: read_parquet(?) needs its path before anything can have a type.
+  std::vector<std::optional<BoundParam>> known(params.size());
+  for (size_t i = 0; i < params.size(); ++i) if (!untyped[i]) known[i] = params[i];
+  std::vector<std::optional<Type>> inferred;
+  try {
+    StatementState statement(active);
+    inferred = PlanForTypesAs(statement, session, stmt, tables, {}, &known, resolver);
+  } catch (const EngineError& error) {
+    // A mistake in the statement is reported when it is planned with all values.
+    if (error.code() == ErrorCode::Cancelled) throw;
+  }
+  for (size_t i = 0; i < params.size(); ++i)
+    if (untyped[i]) params[i].type = i < inferred.size() && inferred[i] ? *inferred[i] : Type(Type::Int32);
+}
+
+std::vector<BoundParam> BindValues(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
+                                   const std::map<std::string, Query>& tables, const TableResolver& resolver, const ParamValues& values) {
+  // Without any value, the error at the first parameter says more.
+  if (values.empty()) return {};
+  if (values.size() != stmt.param_count)
+    throw EngineError(ErrorCode::Invalid, "the number of parameters in the statement is " + std::to_string(stmt.param_count) +
+                                              ", but the number of values for them is " + std::to_string(values.size()));
+  std::vector<BoundParam> params;
+  std::vector<bool> untyped;
+  for (const auto& value : values) {
+    params.push_back(value ? ToParam(*value) : BoundParam{});
+    untyped.push_back(!value);
+  }
+  if (std::ranges::find(untyped, true) != untyped.end())
+    InferNullTypesAs(active, session, stmt, tables, resolver ? &resolver : nullptr, untyped, params);
+  return params;
+}
+}  // namespace
+
+void InferNullTypes(const Session& session, const StatementAst& stmt, const std::vector<bool>& untyped,
+                    std::vector<BoundParam>& params) {
+  detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
+    InferNullTypesAs(active, session, stmt, {}, nullptr, untyped, params);
+    return 0;
+  });
 }
 
 Query PlanText(const Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-               const TableResolver& resolver) {
+               const TableResolver& resolver, const ParamValues& params) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    return PlanAs(statement, session, ParseStatement(text, HostAggregatesOf(session)), tables, {}, resolver, std::nullopt);
+    const auto parsed = ParseStatement(text, HostAggregatesOf(session));
+    // One for the types and the plan: a reader that the caller has can be opened once.
+    const auto cached = CachedResolver(resolver);
+    const auto bound = BindValues(statement, session, parsed, tables, cached, params);
+    const auto limited = WithLimits(session, parsed, bound);
+    return PlanAs(statement, session, limited ? limited->statement : parsed, tables, bound, cached, std::nullopt);
   });
 }
 
@@ -5213,10 +5309,10 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params,
                     const TableResolver& resolver) {
-  const auto* ex = std::get_if<ExplainAst>(&stmt.body);
-  if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
+  if (!std::holds_alternative<ExplainAst>(stmt.body)) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    return PlanExplainedAs(statement, session, *ex, tables, params, resolver);
+    const auto limited = WithLimits(session, stmt, params);
+    return PlanExplainedAs(statement, session, std::get<ExplainAst>((limited ? limited->statement : stmt).body), tables, params, resolver);
   });
 }
 
@@ -5602,7 +5698,9 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
   bool error_stands = false;
   return detail::WithCleanup([&] {
-    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, error_stands);
+    const auto limited = WithLimits(session, stmt, params);
+    auto result = ExecuteAs(statement, session, limited ? limited->statement : stmt, tables, options, params, stopped, resolver,
+                            statement_time_us, error_stands);
     // One that writes has decided when it published.
     if (reads) statement.Finish();
     return result;
@@ -5624,12 +5722,20 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 }
 
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver) {
+                                 ExecutionOptions options, const TableResolver& resolver, const ParamValues& params) {
   // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
   // one or between two of them counts.
   const detail::ActiveStatement script(session);
   const auto statements = ParseScript(text, HostAggregatesOf(session));
   if (statements.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
+  if (!params.empty()) {
+    if (statements.size() > 1)
+      throw EngineError(ErrorCode::Invalid, "a script of " + std::to_string(statements.size()) +
+                                                " statements cannot have parameters; run them one by one");
+    const auto cached = CachedResolver(resolver);
+    const auto bound = BindValues(script, session, statements[0], tables, cached, params);
+    return ExecuteOne(&script, session, statements[0], tables, options, bound, {}, cached, std::nullopt);
+  }
   SqlExecutionResult last;
   for (const auto& statement : statements)
     last = ExecuteOne(&script, session, statement, tables, options, {}, {}, resolver, std::nullopt);
@@ -5819,11 +5925,13 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
                                      const std::map<std::string, Query>& tables,
                                      const std::vector<BoundParam>& params,
                                      Type placeholder_type,
-                                     const std::vector<std::optional<BoundParam>>* known_params = nullptr) {
+                                     const std::vector<std::optional<BoundParam>>* known_params = nullptr,
+                                     const TableResolver* resolver = nullptr) {
   InferencePassResult out;
   out.candidates.resize(stmt.param_count);
   PlannerState st{session, statement, tables, params};
   st.ends_at_unknown = true;
+  st.table_resolver = resolver;
   if (params.empty()) {
     st.inferred_params = &out.candidates;
     st.placeholder_type = placeholder_type;
@@ -5865,14 +5973,15 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     StatementState& statement, const Session& session, const StatementAst& stmt,
     const std::map<std::string, Query>& tables,
     const std::vector<BoundParam>& params,
-    const std::vector<std::optional<BoundParam>>* known_params) {
+    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver) {
   // With bound values, validate with them; otherwise infer parameter types from their uses.
   if (!params.empty()) {
-    (void)RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params);
+    const auto limited = WithLimits(session, stmt, params);
+    (void)RunInferencePass(statement, session, limited ? limited->statement : stmt, tables, params, Type::Int32, known_params, resolver);
     return std::vector<std::optional<Type>>(stmt.param_count);
   }
 
-  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params);
+  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver);
 
   // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
   // re-plan with a different placeholder type. Candidates that vary with the placeholder
@@ -5889,7 +5998,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
   if (needs_probe) {
     for (Type probe : {Type::Utf8, Type::Date32, Type::Int64}) {
       try {
-        pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params);
+        pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params, resolver);
         break;
       } catch (const EngineError&) {
       }
@@ -5920,6 +6029,8 @@ std::vector<std::optional<Type>> PlanForTypesAs(
       inferred[i] = pass1.defaults[i];
     }
   }
+  for (const auto& limit : stmt.limit_params)
+    if (auto& type = inferred[static_cast<size_t>(limit.index) - 1]; !type) type = Type::Int64;
   return inferred;
 }
 }  // namespace
@@ -5992,12 +6103,38 @@ Query Session::Sql(std::string_view sql_text, const SqlCatalog& tables) const {
   return sql::PlanText(*this, sql_text, tables);
 }
 
+Query Session::Sql(std::string_view sql_text, const std::vector<Value>& params, const SqlCatalog& tables) const {
+  return sql::PlanText(*this, sql_text, tables, {}, {params.begin(), params.end()});
+}
+
 SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables) {
   return Execute(sql_text, tables, ExecutionOptions{});
 }
 
 SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables, ExecutionOptions options) {
   return sql::ExecuteScript(*this, sql_text, tables, options);
+}
+
+Query Session::Sql(std::string_view sql_text, std::initializer_list<Value> params, const SqlCatalog& tables) const {
+  return Sql(sql_text, std::vector<Value>(params), tables);
+}
+
+SqlExecutionResult Session::Execute(std::string_view sql_text, std::initializer_list<Value> params, const SqlCatalog& tables) {
+  return Execute(sql_text, std::vector<Value>(params), tables, ExecutionOptions{});
+}
+
+SqlExecutionResult Session::Execute(std::string_view sql_text, std::initializer_list<Value> params, const SqlCatalog& tables,
+                                    ExecutionOptions options) {
+  return Execute(sql_text, std::vector<Value>(params), tables, options);
+}
+
+SqlExecutionResult Session::Execute(std::string_view sql_text, const std::vector<Value>& params, const SqlCatalog& tables) {
+  return Execute(sql_text, params, tables, ExecutionOptions{});
+}
+
+SqlExecutionResult Session::Execute(std::string_view sql_text, const std::vector<Value>& params, const SqlCatalog& tables,
+                                    ExecutionOptions options) {
+  return sql::ExecuteScript(*this, sql_text, tables, options, {}, {params.begin(), params.end()});
 }
 
 }  // namespace quixote

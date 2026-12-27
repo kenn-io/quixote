@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from datetime import date as _date, datetime as _datetime, timedelta as _timedelta
+from datetime import date as _date, time as _time, datetime as _datetime, timedelta as _timedelta
 from decimal import Decimal as _Decimal
 from enum import Enum as _Enum
 from os import PathLike as _PathLike
@@ -9,7 +9,7 @@ from typing import Any, Final, Literal, Never, TypeAlias, TypedDict, overload
 __version__: str
 _ScanPath: TypeAlias = str | _PathLike[str]
 _Bytes: TypeAlias = int | str
-_Scalar: TypeAlias = int | float | str | bytes | bool | _date | _Decimal
+_Scalar: TypeAlias = int | float | str | bytes | bool | _date | _time | _Decimal
 _Operand: TypeAlias = Expr | _Scalar
 _Boolean: TypeAlias = Expr | bool
 _Selection: TypeAlias = str | _Operand
@@ -184,9 +184,11 @@ class Session:
     def register(self, name: str, source: object, *, primary_key: str | Sequence[str] | None = None) -> None: ...
     def unregister(self, name: str) -> bool: ...
     def tables(self) -> list[str]: ...
-    def sql(self, statement: str, *, tables: Mapping[str, object] | None = None,
+    def sql(self, statement: str, *, params: Sequence[_Scalar | Expr | None] | None = None,
+            tables: Mapping[str, object] | None = None,
             python_tables: bool = False) -> Query: ...
-    def execute(self, statement: str, *, tables: Mapping[str, object] | None = None,
+    def execute(self, statement: str, *, params: Sequence[_Scalar | Expr | None] | None = None,
+                tables: Mapping[str, object] | None = None,
                 memory_limit: _Bytes | None = None, max_contexts: int | None = None,
                 profile: bool = False, python_tables: bool = False) -> SqlExecutionResult: ...
     def cancel(self) -> None: ...
@@ -206,9 +208,11 @@ def scan_vortex(path: _ScanPath | Iterable[_ScanPath], *, columns: Sequence[str]
 def register(name: str, source: object, *, primary_key: str | Sequence[str] | None = None) -> None: ...
 def unregister(name: str) -> bool: ...
 def tables() -> list[str]: ...
-def sql(statement: str, *, tables: Mapping[str, object] | None = None,
+def sql(statement: str, *, params: Sequence[_Scalar | Expr | None] | None = None,
+        tables: Mapping[str, object] | None = None,
         python_tables: bool = False) -> Query: ...
-def execute(statement: str, *, tables: Mapping[str, object] | None = None,
+def execute(statement: str, *, params: Sequence[_Scalar | Expr | None] | None = None,
+            tables: Mapping[str, object] | None = None,
             memory_limit: _Bytes | None = None, max_contexts: int | None = None,
             profile: bool = False, python_tables: bool = False) -> SqlExecutionResult: ...
 
