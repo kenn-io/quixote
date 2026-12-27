@@ -67,7 +67,7 @@ void PartsOfRows(const Type& type, unsigned nulls) {
       {"p[2].x", type, [](const Items& r) { return Field(Element(r[5], 2), 0); }},
       {"p[-1].y", Type::Utf8, [](const Items& r) { return Field(Element(r[5], -1), 1); }},
       {"(CASE WHEN id % 2 = 0 THEN p[1] ELSE p[2] END).x", type, [](const Items& r) { return Field(Element(r[5], r[0].number % 2 ? 2 : 1), 0); }},
-      {"map_keys(m)", Type::List(Type::Utf8), [](const Items& r) { return Side(r[4], 0); }},
+      {"map_keys(m)", Type::List(quixote::Field{"item", Type::Utf8, false}), [](const Items& r) { return Side(r[4], 0); }},
       {"map_values(m)", Type::List(type), [](const Items& r) { return Side(r[4], 1); }},
       {"map_values(m)[1]", type, [](const Items& r) { return Element(Side(r[4], 1), 1); }},
       {"len(l)", Type::Int64, [](const Items& r) { return Length(r[2]); }},
@@ -91,6 +91,8 @@ void PartsOfRows(const Type& type, unsigned nulls) {
   const auto session = Threads();
   std::string sql = "SELECT ";
   for (size_t i = 0; i < reads.size(); ++i) sql += (i ? ", " : "") + reads[i].sql + " AS c" + std::to_string(i);
+  std::vector<Type> types;
+  for (const auto& read : reads) types.push_back(read.type);
   for (const auto& filter : filters) {
     std::vector<std::string> want;
     for (int64_t id = 0; id < kRows; ++id) {
@@ -101,7 +103,9 @@ void PartsOfRows(const Type& type, unsigned nulls) {
       for (const auto& read : reads) text += (text.empty() ? "" : " | ") + Show(read.type, read.of(row));
     }
     const auto statement = sql + " FROM t" + filter.sql;
-    CheckRows(session.Sql(statement, {{"t", session.FromTable(table)}}).Collect(), want, where + ": " + statement);
+    const auto got = session.Sql(statement, {{"t", session.FromTable(table)}}).Collect();
+    CheckTypes(got, types, where + ": " + statement);
+    CheckRows(got, want, where + ": " + statement);
   }
 }
 
@@ -128,23 +132,25 @@ void RowsOfElements(const Type& type, unsigned nulls) {
   const auto session = Threads(2);
   const auto parts = [](const Item& list) { return list.null ? Items{} : list.parts; };
   // `want` gets the lists of each row of the table, and adds the rows of the answer.
-  const auto check = [&](const std::string& sql, const std::function<void(int64_t, const Items&, const Items&, std::vector<std::string>&)>& want) {
+  const auto check = [&](const std::string& sql, const std::vector<Type>& types, const std::function<void(int64_t, const Items&, const Items&, std::vector<std::string>&)>& want) {
     std::vector<std::string> rows;
     for (int64_t id = 0; id < kRows; ++id) want(id, parts(values[1][static_cast<size_t>(id)]), parts(values[2][static_cast<size_t>(id)]), rows);
-    CheckRows(Run(session, sql, table), rows, type.ToString() + ": " + sql);
+    const auto got = Run(session, sql, table);
+    CheckTypes(got, types, type.ToString() + ": " + sql);
+    CheckRows(got, rows, type.ToString() + ": " + sql);
   };
   const auto show = [&](const Items& list, size_t i) { return i < list.size() ? Show(type, list[i]) : "NULL"; };
-  check("SELECT id, unnest(a) AS x, unnest(b) AS y FROM t", [&](int64_t id, const Items& a, const Items& b, auto& rows) {
+  check("SELECT id, unnest(a) AS x, unnest(b) AS y FROM t", {Type::Int64, type, type}, [&](int64_t id, const Items& a, const Items& b, auto& rows) {
     for (size_t i = 0; i < std::max(a.size(), b.size()); ++i) rows.push_back(std::to_string(id) + " | " + show(a, i) + " | " + show(b, i));
   });
-  check("SELECT unnest(b) AS y, id FROM t WHERE id % 3 = 1", [&](int64_t id, const Items&, const Items& b, auto& rows) {
+  check("SELECT unnest(b) AS y, id FROM t WHERE id % 3 = 1", {type, Type::Int64}, [&](int64_t id, const Items&, const Items& b, auto& rows) {
     if (id % 3 == 1) for (size_t i = 0; i < b.size(); ++i) rows.push_back(show(b, i) + " | " + std::to_string(id));
   });
-  check("SELECT x FROM t, unnest(a) AS u(x)", [&](int64_t, const Items& a, const Items&, auto& rows) {
+  check("SELECT x FROM t, unnest(a) AS u(x)", {type}, [&](int64_t, const Items& a, const Items&, auto& rows) {
     for (size_t i = 0; i < a.size(); ++i) rows.push_back(show(a, i));
   });
   // An empty or missing list keeps its row here.
-  check("SELECT id, x FROM t LEFT JOIN unnest(a) AS u(x) ON true", [&](int64_t id, const Items& a, const Items&, auto& rows) {
+  check("SELECT id, x FROM t LEFT JOIN unnest(a) AS u(x) ON true", {Type::Int64, type}, [&](int64_t id, const Items& a, const Items&, auto& rows) {
     for (size_t i = 0; i < std::max<size_t>(a.size(), 1); ++i) rows.push_back(std::to_string(id) + " | " + show(a, i));
   });
 }
