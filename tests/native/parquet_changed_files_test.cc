@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // A plan holds the footers of its files, so it must not read a file that has changed since. The tests change real files between
 // planning and running, and while a stream reads them.
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,18 @@
 #include "test_platform.h"
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+// Stands in for that of the system, so that a read which must not wait gets nothing, as on Linux 5.9 and 5.10.
+namespace { std::atomic<int> gets_nothing = -1; }  // How often that was, or -1.
+extern "C" ssize_t preadv2(int file, const iovec* ranges, int count, off_t offset, int flags) {
+  if (gets_nothing >= 0) return ++gets_nothing, 0;
+  return syscall(SYS_preadv2, file, ranges, count, offset, 0, flags);
+}
 #endif
 
 using namespace quixote;
@@ -433,6 +446,26 @@ void AFileReplacedWhileItIsReadKeepsItsRows() {
   CHECK(rows == kGroups);
 }
 #endif
+
+#if defined(__linux__)
+// 0 is not the end of the file then. A file that has really become shorter is still an error.
+void AReadThatMustNotWaitGetsNothing() {
+  const Directory folder;
+  const auto paths = Files(folder, 3);
+  gets_nothing = 0;
+  Engine engine;
+  engine.session.RegisterQuery("t", Scan(engine.session, paths));
+  const Planned planned(engine.session, paths.size());
+  CHECK(gets_nothing > 0);
+  const auto path = folder.dir / "shorter";
+  Save(path, ManyGroups(1));
+  auto stream = Scan(engine.session, {path}).Stream({.max_contexts = 1});
+  CHECK(First(*stream.Next()) == 1);
+  fs::resize_file(path, fs::file_size(path) / 2);
+  (void)Fails(ErrorCode::IO, [&] { while (stream.Next()) {} });
+  gets_nothing = -1;
+}
+#endif
 }  // namespace
 
 int main() {
@@ -451,5 +484,8 @@ int main() {
   RUN(AScanOfOneFileKeepsItOpen());
   RUN(APipeInPlaceOfTheFileIsNotOpened());
   RUN(AFileReplacedWhileItIsReadKeepsItsRows());
+#endif
+#if defined(__linux__)
+  RUN(AReadThatMustNotWaitGetsNothing());
 #endif
 }
