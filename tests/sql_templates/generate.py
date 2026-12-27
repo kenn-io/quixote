@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search"]
+TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search", "pairs_of_types"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
@@ -55,6 +55,8 @@ class File:
         self.random = random.Random(f"{name} {seed}")
         self.parts = [f"{MARK}{name}, seed {seed}.\n"]
         self.duckdb = duckdb and duckdb.connect(config={"threads": 1})
+        if self.duckdb:
+            self.duckdb.execute("SET TimeZone = 'UTC'")  # The files are the same on every machine.
 
     def statement(self, sql):
         self.parts.append(f"statement ok\n{sql}\n")
