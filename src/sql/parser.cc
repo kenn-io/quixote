@@ -1704,8 +1704,12 @@ class Parser {
       auto build = [&](auto& self, size_t lo, size_t hi) -> ExprAst {
         if (lo + 1 == hi) return std::move(terms[lo]);
         const size_t mid = lo + (hi - lo) / 2;
-        auto both = Node(ExprKind::Binary, p, "and");
-        Finish(both, self(self, lo, mid), self(self, mid, hi));
+        ExprAst both;
+        both.kind = ExprKind::Binary;
+        both.pos = p;
+        both.text = "and";
+        SetArgs(both, self(self, lo, mid), self(self, mid, hi));
+        FinalizeExpr(both);
         return both;
       };
       return build(build, 0, terms.size());

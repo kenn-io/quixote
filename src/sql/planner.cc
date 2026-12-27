@@ -3789,7 +3789,14 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         rel.query = rel.query.Select(std::move(pproj));
         rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, bv.type, true, true});
       }
-      if (!phys.empty()) ast = PhysicalColumn(phys, ast.pos);
+      if (!phys.empty()) {
+        ExprAst col;
+        col.kind = ExprKind::Column;
+        col.pos = ast.pos;
+        col.text = phys;
+        col.physical = phys;
+        ast = std::move(col);
+      }
       return;
     }
     for (auto& a : ast.args) self(self, a, in_probe);
