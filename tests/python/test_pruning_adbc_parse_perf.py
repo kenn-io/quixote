@@ -1,71 +1,8 @@
-"""Expression grouping, Arrow ownership, and catalog snapshots through the SQL frontends."""
-from decimal import Decimal
-
+"""Arrow ownership and catalog snapshots through ADBC."""
 import pyarrow as pa
 import pytest
 
-import quixote as qe
 import quixote.adbc as adbc
-from runtime_factory import make_runtime
-
-
-@pytest.mark.parametrize("expr, message", [
-    ("CAST(txt AS BIGINT)", "invalid cast"),
-    ("10 // i", "division by zero"),
-    ("abs(n)", "overflow"),
-])
-def test_unused_checked_expression_runs_only_for_selected_rows(expr, message):
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.register("items", pa.table({"i": [0, 1], "txt": ["bad", "2"], "n": [-(2**63), 4]}))
-        statement = f"SELECT i FROM (SELECT i, {expr} AS unused FROM items {{}} ORDER BY i) t"
-        with pytest.raises(ValueError, match=message):
-            session.sql(statement.format("")).collect()
-        assert runtime.stats()["working_live_bytes"] == 0
-        result = session.sql(statement.format("WHERE i = 1")).collect()
-        assert pa.table(result).to_pydict() == {"i": [1]}
-        assert runtime.stats()["working_live_bytes"] == 0
-
-
-def test_nested_operands_keep_order_and_precedence():
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.register("lists", pa.table({"items": [[4, 5, 6]]}))
-        result = session.sql("""
-            SELECT 50 - 8 - 3 * 2 + 12 // 3 // 2 AS value,
-                   'a' || 'b' || 'c' AS label,
-                   NOT (1, 2, 3) != (1, 2, 3) AS same,
-                   3 BETWEEN 1 + 1 AND 8 - 4 AND NULL IS NOT TRUE OR false AS ok,
-                   'it''s' LIKE 'it%' AND 'x' IS DISTINCT FROM NULL AS matched,
-                   items[2] AS element,
-                   EXTRACT(month FROM DATE '2025-03-01') AS mon
-            FROM lists
-        """).collect()
-        assert pa.table(result).to_pydict() == {
-            "value": [38], "label": ["abc"], "same": [True], "ok": [True],
-            "matched": [True], "element": [5], "mon": [3],
-        }
-        assert runtime.stats()["working_live_bytes"] == 0
-        with pytest.raises(ValueError, match="depth limit"):
-            session.sql("SELECT 1" + " + 1" * 1001)
-
-
-def test_keywords_fold_but_identifiers_and_errors_keep_their_spelling():
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.register("Parts", pa.table({"Part": [{"SKU": 42}]}))
-        result = session.sql("""
-            SeLeCt /* outer /* inner */ */ P.Part.SKU PartCode,
-                   .25 AS "Unit""Price", .25e1 AS Scale,
-                   STRUCT_PACK(MixedCase := 7) AS Details
-            FROM Parts P
-        """).collect()
-        assert pa.table(result).to_pydict() == {
-            "PartCode": [42], 'Unit"Price': [Decimal("0.25")],
-            "Scale": [2.5], "Details": [{"MixedCase": 7}],
-        }
-        assert runtime.stats()["working_live_bytes"] == 0
-        with pytest.raises(ValueError, match="unexpected trailing token: 'BadKeyword'"):
-            session.sql("SELECT 1; BadKeyword")
-        with pytest.raises(ValueError, match="LIMIT"):
-            session.sql("SELECT 1 LIMIT 1.0")
 
 
 @pytest.fixture

@@ -149,6 +149,14 @@ def patterns(file):
             groups = groups_of(pattern)
             rewrite = "".join(file.random.choices(["-", "", r"\0", "<", "é", r"\\", *(rf"\{g}" for g in range(1, min(groups, 9) + 1))], k=file.random.randint(0, 3)))
             ask(file, name, pattern, rewrite, file.random.randint(0, min(groups, 9)))
+    # In a key, a window, a join and a condition.
+    for name in ("t1", "t2"):
+        for pattern in ("^[a-c]", r"[0-9]+|\s", "(?i)[ks]"):
+            file.query(f"SELECT regexp_extract(s, '{pattern}') AS k, count(*) AS n, min(i) AS first FROM {name} GROUP BY 1 ORDER BY first")
+            file.query(f"SELECT i, lag(regexp_replace(s, '{pattern}', '!', 'g')) OVER (ORDER BY i) AS before FROM {name} ORDER BY i")
+            file.query(f"SELECT a.i, b.i AS j FROM {name} AS a JOIN t3 AS b ON a.i = b.i AND regexp_matches(a.s || b.s, '{pattern}') ORDER BY a.i")
+            file.query(f"SELECT i, CASE WHEN regexp_matches(s, '{pattern}') OR s IS NULL THEN regexp_extract(s, '{pattern}') ELSE s END AS x FROM {name} "
+                       f"WHERE coalesce(NOT regexp_matches(s, 'x'), true) ORDER BY i")
     for message, wrong in REFUSED.items():
         file.refused("Invalid", message, *wrong, form="SELECT regexp_matches(s, '{}') FROM t0")
     for message, wrong in {"trailing backslash": ["\\"], "follow a backslash with a digit": [r"\x"], "refers to a group that does not exist": [r"\2"]}.items():
