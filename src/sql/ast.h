@@ -185,7 +185,7 @@ struct SelectItemAst {
   std::vector<std::string> replace;
 };
 
-enum class TableRefKind : uint8_t { Table, Subquery, Values, TableFunc, Join };
+enum class TableRefKind : uint8_t { Table, Subquery, TableFunc, Join };
 
 struct TableRefAst {
   TableRefKind kind = TableRefKind::Table;
@@ -201,7 +201,6 @@ struct TableRefAst {
   // The name of an unnest that was written as range(...) or generate_series(...). Otherwise empty.
   std::string series;
   bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
-  std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
   // f(value, name => value): one entry for each of func_args up to the last named one, without text for a
   // value by position. Empty if no argument has a name.

@@ -24,6 +24,7 @@
 #include "utf8.h"
 #include "string_ops_view.h"
 #include "filtered_collect.h"
+#include "table_input.h"
 #include "masked_reduce.h"
 #include "decimal_reduce.h"
 #include <algorithm>
@@ -912,6 +913,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);
     FindLongTexts(projection);
     if (plan_->row_limit == 0) eof_ = true;
+    if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
+        [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
   }
 
 #if defined(__APPLE__)
@@ -1612,7 +1615,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else if (plan_->aggregate) {
         SizeScalarState(local);
         Accumulate(local.scratch, InputPlan(), columns, begin, count,
-                   selection, local.accumulators, local.decimals);
+                   selection, local.accumulators, local.decimals, collections_);
+        if (!collections_.empty() && !copy_rows_) KeepCollectionBlocks(local);
+        if (work && !work->following.empty()) {
+          local.scratch.place += begin + count;
+          for (const auto& batch : work->following) {
+            RequireCanonicalBatch(batch);
+            Accumulate(local.scratch, InputPlan(), Columns(batch), 0, batch.num_rows(), {},
+                       local.accumulators, local.decimals, collections_);
+            local.scratch.place += batch.num_rows();
+            CountCollectionRows(batch.num_rows());
+          }
+        }
         if (distinct_) {
           ProfileScope dbuild(output_->op, "Distinct.Build", ProfilePhase::Build);
           distinct_->IngestBatch(index, local.scratch, columns, begin, count, selection);
@@ -1969,12 +1983,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   struct Local {
     explicit Local(std::pmr::memory_resource* resource)
-        : scratch(resource), selection(resource), payload_rows(resource), accumulators(resource), decimals(resource) {}
+        : scratch(resource), selection(resource), payload_rows(resource), accumulators(resource), decimals(resource),
+          collection_blocks(resource) {}
     KernelScratch scratch;
     std::pmr::vector<uint32_t> selection, payload_rows;
     double filter_bytes = 0;  // The texts that a scan built to test a row of its last filter batch.
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
+    std::pmr::vector<std::pmr::vector<std::pmr::string>> collection_blocks;
     bool finished = false, pruning = false;
   };
 
@@ -2293,6 +2309,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     Batch input;
     uint64_t begin, count;
     uint64_t place = 0;  // See KernelScratch.
+    std::span<const Batch> following{};  // More whole batches of a fixed-width copy.
   };
 
   // Whether a source may be asked for more rows than the steps need now. Not if the query can end early for a limit.
@@ -2432,7 +2449,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         place_ = std::exchange(taken_rows_, taken_rows_ + current_->num_rows());
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
-      if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
+      if (current_ && collection_input_) {
+        RequireCanonicalBatch(*current_);
+      } else if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
         current_ = ImportBatch(budget_, resource_.get(), *current_, !input_->table && !passes_on_);
       }
     }
@@ -2448,6 +2467,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (count && texts_ && plan_->aggregate) count = RowsInShare(index, *current_, position_, count);
     Work work{*current_, position_, count, place_};
     position_ += count;
+    // A pure copy takes little time per row. Claim adjacent small batches
+    // together to avoid contending for the next one after each copy.
+    if (count < copy_rows_ && position_ == current_->num_rows()) {
+      const auto batches = collection_input_->table().batches();
+      const auto first = table_index_;
+      auto left = copy_rows_ - count;
+      // Bound the work under the lock even for one-row batches.
+      while (table_index_ < batches.size() && table_index_ - first < 32) {
+        const auto n = batches[table_index_].num_rows();
+        if (!n || n > left) break;
+        left -= n;
+        taken_rows_ += n;
+        ++table_index_;
+      }
+      work.following = batches.subspan(first, table_index_ - first);
+    }
     return work;
   }
 
@@ -4866,6 +4901,89 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  void CountCollectionRows(uint64_t rows) {
+    if (output_->scan_op) {
+      output_->scan_op->Input(rows);
+      output_->scan_op->Output(rows);
+    }
+    if (output_->op) output_->op->Input(rows);
+  }
+
+  // Without keys, a collection is a single LargeBinary value. An unfiltered
+  // table may already have it, or give each context a disjoint range to fill.
+  void PrepareCollections() {
+    collections_.resize(plan_->values.size());
+    if (!input_->table || !input_rows_ || replay_ || has_distinct_) return;
+    ProfileScope scan(output_->scan_op);
+    // Keep the immutable batches instead of importing each one under the input lock.
+    collection_input_.emplace(budget_->state()->ledger, *input_->table, resource_.get());
+    if (!plan_->predicates.empty()) return;
+    size_t bytes = 0;
+    bool only_copies = true;
+    for (size_t c = 0; c < plan_->values.size(); ++c) {
+      const auto& value = *plan_->values[c];
+      if (const auto width = collections_[c].Prepare(budget_, value, *input_->table)) bytes += width;
+      else if (value.op != Op::CountRows) only_copies = false;
+    }
+    if (!only_copies || !bytes) return;
+    if (std::ranges::any_of(collections_, [](const auto& col) { return col.buffer.size(); })) {
+      copy_rows_ = (1 << 20) / bytes;
+      return;
+    }
+    // Only views and count(*). Nothing remains for the workers to copy.
+    for (const auto& batch : input_->table->batches()) RequireCanonicalBatch(batch);
+    SizeScalarState(locals_.front());
+    for (auto& state : locals_.front().accumulators) state.count = input_rows_;
+    CountCollectionRows(input_rows_);
+    eof_ = true;
+  }
+
+  // If the final size is unknown, set aside each large partial before
+  // another batch can make its string grow and copy everything so far.
+  void KeepCollectionBlocks(Local& local) {
+    for (size_t c = 0; c < collections_.size(); ++c) {
+      const auto& state = local.accumulators[c];
+      if (plan_->values[c]->op != Op::Collect || collections_[c].size() || !state.count) continue;
+      auto& bytes = local.scratch.aggregate_storage.strings[state.sum];
+      if (bytes.size() < (64 << 10)) continue;
+      if (local.collection_blocks.empty()) local.collection_blocks.resize(collections_.size());
+      local.collection_blocks[c].push_back(std::move(bytes));
+      bytes.clear();
+    }
+  }
+
+  // Copy the partials in context order straight into the final buffer.
+  void MergeCollection(size_t c, const QueryState& query) {
+    const auto parts = [&](auto visit) {
+      for (auto& local : locals_) {
+        if (local.accumulators.empty() || !local.accumulators[c].count) continue;
+        if (!local.collection_blocks.empty()) {
+          for (auto& bytes : local.collection_blocks[c]) visit(bytes);
+        }
+        visit(local.scratch.aggregate_storage.strings[local.accumulators[c].sum]);
+      }
+    };
+    size_t total = 0;
+    parts([&](std::string_view bytes) {
+      if (bytes.size() > INT64_MAX - total) throw EngineError(ErrorCode::ResourceLimit, "byte data exceeds 64-bit offsets");
+      total += bytes.size();
+    });
+    collections_[c].buffer = MutableBuffer::Allocate(budget_, total);
+    auto* out = collections_[c].buffer.data();
+    parts([&](std::pmr::string& bytes) {
+      std::string_view source = bytes;
+      while (!source.empty()) {
+        if (query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "aggregate cancelled");
+        const auto n = std::min<size_t>(source.size(), 8 << 20);
+        std::memcpy(out, source.data(), n);
+        out += n;
+        source.remove_prefix(n);
+      }
+      // Give this column's space back before merging the next.
+      std::pmr::string(bytes.get_allocator()).swap(bytes);
+    });
+  }
+
   void Finish(QueryState& query) {
     ProfileScope phase(output_->op);
     std::lock_guard output_lock(output_->mutex);
@@ -4879,6 +4997,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       for (const auto& local : locals_) {
         for (std::size_t c = 0; c < local.accumulators.size(); ++c) {
           const auto& expr = *plan_->values[c];
+          if (expr.op == Op::Collect) {
+            merged[c].count += local.accumulators[c].count;
+            continue;
+          }
           if (ExtendedAggregate(expr)) {
             MergeExtended(expr, merged[c], WideAggregate(expr) ? &decimals[c] : nullptr, aggregate_storage,
                           local.accumulators[c], WideAggregate(expr) ? &local.decimals[c] : nullptr,
@@ -4898,10 +5020,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           merged[c].count += local.accumulators[c].count;
         }
       }
+      for (size_t c = 0; c < collections_.size(); ++c) {
+        if (plan_->values[c]->op != Op::Collect || !merged[c].count) continue;
+        if (!collections_[c].size()) MergeCollection(c, query);
+        else if (merged[c].count != input_rows_) throw EngineError(ErrorCode::Internal, "incomplete collection");
+      }
       // Final columns and their published descriptors overlap. Once all
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
-      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage, &query);
+      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage, &query, collections_);
       output_->CountOutput(batch.num_rows());
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
@@ -4919,6 +5046,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
+  std::pmr::vector<CollectedColumn> collections_{resource_.get()};
+  std::optional<TableInputLease> collection_input_;
+  size_t copy_rows_ = 0;
   // Outlives locals_, whose kept results refer to it.
   std::unique_ptr<const RepeatedParts> repeated_;
   size_t moment_bytes_per_group_ = 0;

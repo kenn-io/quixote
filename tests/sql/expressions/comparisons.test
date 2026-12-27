@@ -145,3 +145,13 @@ b boolean  any_true boolean  n int64
 false      true              1
 true       true              2
 NULL       true              0
+
+# The larger of the two bounds can be the first one. An integer beside a decimal keeps all of its digits. DuckDB does not know SYMMETRIC.
+skipif duckdb
+query
+SELECT b, 5 BETWEEN SYMMETRIC 9.5 AND b AS v, 1 BETWEEN SYMMETRIC 10 AND 2.5 AS w FROM (VALUES (1), (1000), (NULL)) AS t(b) ORDER BY b
+----
+b int64  v boolean  w boolean
+1        true       false
+1000     false      false
+NULL     NULL       false
