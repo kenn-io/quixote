@@ -665,6 +665,25 @@ def test_integers_from_pyarrow_and_for_other_readers(tmp_path, codec):
         assert not plain.has_dictionary_page and "PLAIN" in plain.encodings
 
 
+def test_less_common_types_from_pyarrow(tmp_path):
+    ticks = [0, None, 43_200_123, 86_399_999]
+    columns = {f"time_{unit}": pa.array(ticks, pa.int32() if unit == "ms" else pa.int64()).cast((pa.time32 if unit == "ms" else pa.time64)(unit)) for unit in ("ms", "us", "ns")}
+    columns |= {f"stamp_{unit}": pa.array([-1, None, 0, 1_790_000_000_123], pa.timestamp(unit, zone)) for unit, zone in (("ms", None), ("us", "UTC"), ("ns", None))}
+    table = pa.table({**columns, "half": pa.array([1.5, None, -2.0, float("inf")], pa.float16()), "nothing": pa.nulls(4)})
+    inside = pa.table({"list": pa.ListArray.from_arrays([0, 3, 3, 4], columns["time_ns"]), "map": pa.MapArray.from_arrays([0, 1, 1, 4], pa.array(["a", "b", "c", "d"]), columns["stamp_ms"])})
+    pq.write_table(table, tmp_path / "t.parquet", version="2.6")
+    pq.write_table(inside, tmp_path / "inside.parquet", version="2.6")
+    # INT96, as Impala, Hive and Spark wrote it, reads as microseconds.
+    pq.write_table(table.select(["stamp_ns"]), tmp_path / "int96.parquet", use_deprecated_int96_timestamps=True)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        back = session.scan_parquet(tmp_path / "t.parquet").collect().to_arrow()
+        assert back.select([*columns]).equals(table.select([*columns]))
+        assert back.schema.types[-2:] == [pa.float32(), pa.int32()] and back["half"].to_pylist() == table["half"].to_pylist() and back["nothing"].null_count == 4
+        assert session.scan_parquet(tmp_path / "inside.parquet").collect().to_arrow().equals(inside)
+        old = session.scan_parquet(tmp_path / "int96.parquet").collect().to_arrow()["stamp_ns"]
+        assert old.type == pa.timestamp("us") and old.cast(pa.int64()).to_pylist() == [-1, None, 0, 1_790_000_000]
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 def test_duckdb_copy_page_indexes(tmp_path, indexed):
     import duckdb
