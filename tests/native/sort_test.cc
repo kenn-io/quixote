@@ -2023,6 +2023,125 @@ void LimitsAreStableSorts() {
   }
 }
 
+// A heap takes up to 2,048 rows in a step. If the last row of a batch is better than those it has, it begins at the end of
+// the batch, and in each step with as many rows as it holds. No row may be left out where two of these pieces meet, and
+// equal rows keep their order, whatever came first. So the batches have several steps, and the rows rise, fall or mislead.
+void HeapsTakeLongBatchesFromEitherEnd() {
+  using namespace quixote::detail;
+  using Shape = int64_t (*)(int64_t row);
+  constexpr int64_t kRows = 2600;  // Little more than one step.
+  // From one of these rows to the next it is 120 to 135 rows.
+  static constexpr auto rare = [](int64_t row) {
+    int64_t at = 0;
+    for (int64_t distance = 120; at < row % 2040; ++distance) at += distance;
+    return at == row % 2040;
+  };
+  const std::array<Shape, 10> shapes{
+      [](int64_t row) { return row; },
+      [](int64_t row) { return kRows - row; },
+      [](int64_t row) { return row / 200; },         // Each value many times, as days in a log.
+      [](int64_t row) { return row % 900; },         // Rises again and again.
+      [](int64_t) { return int64_t{7}; },
+      [](int64_t row) { return row - (row % 2048 > 2040 ? 5000 : 0); },             // The last rows of a step mislead.
+      [](int64_t row) { return row + (row % 32 == 0 || row % 32 == 31 ? 20'000 : 0); },  // Winners on both sides of each step.
+      [](int64_t row) { return row * 7919 % kRows; },
+      // Few rows win. The heap looks at 64 together, counted from the last winner, and the next is at each place among them.
+      [](int64_t row) { return rare(row) ? 5000 + row : 5000; },
+      [](int64_t row) { return rare(row) ? 5000 - row : 5000; },
+  };
+  // An odd number, so that each has NULLs in every second shape.
+  const std::array<std::pair<Type, size_t>, 7> types{{{Type::Int64, 8}, {Type::Int16, 2}, {Type::Date32, 4}, {Type::Float64, 8},
+                                                      {Type::Int32, 4}, {Type::Decimal128(38, 0), 16}, {Type::Utf8, 8}}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  auto runtime = MakeTestRuntime({3, 1, 256 << 20});
+  std::mt19937 random(3);
+  const auto pick = [&](auto... options) {
+    const std::array all{int64_t(options)...};
+    return all[random() % all.size()];
+  };
+  bool nulls = false;
+  for (const auto shape : shapes) for (const auto& [type, width] : types) {
+    nulls = !nulls;
+    const Schema schema{{{"k", type, true, {}}, {"l", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+    MaybeValues keys, second, ids;
+    for (int64_t row = 0; row < kRows; ++row) {
+      keys.push_back(nulls && random() % 100 == 0 ? std::nullopt : std::optional(shape(row)));
+      second.push_back(row * 7919 % 13);
+      ids.push_back(row);
+    }
+    const auto rows = pick(kRows, 2100);  // Of a batch.
+    std::vector<std::pair<uint64_t, Batch>> batches;
+    for (int64_t first = 0; first < kRows; first += rows) {
+      const auto count = std::min(rows, kRows - first);
+      const auto part = [&](const MaybeValues& values) { return std::span(values).subspan(first, count); };
+      batches.emplace_back(first, MakeSinkBatch(storage, schema, count, std::vector<Column>{
+          LimitKeys(storage, type, part(keys), width), LimitKeys(storage, Type::Int64, part(second), 8), LimitKeys(storage, Type::Int64, part(ids), 8)}));
+    }
+    for (const auto& [descending, nulls_first] : {std::pair{false, false}, {true, true}, {true, false}}) {
+      const bool two_keys = pick(0, 1);
+      std::vector<SortKey> by{{"k", descending, nulls_first}};
+      if (two_keys) by.push_back({"l", true, false});
+      // First by the second key, so that this order stays among equal first keys.
+      std::vector<int64_t> order(kRows);
+      std::iota(order.begin(), order.end(), int64_t{0});
+      if (two_keys) std::ranges::stable_sort(order, std::greater{}, [&](int64_t row) { return *second[row]; });
+      std::ranges::stable_sort(order, [&](int64_t a, int64_t b) {
+        if (!keys[a] || !keys[b]) return keys[a].has_value() != keys[b].has_value() && keys[a].has_value() != nulls_first;
+        return descending ? *keys[a] > *keys[b] : *keys[a] < *keys[b];
+      });
+      for (const auto limit : {int64_t{1}, int64_t{10}, pick(600, 600, 600, 2048, 2049, kRows)})
+        CHECK(Values(SortWithLimit(runtime, {schema, batches, by, uint64_t(limit)}, pick(1, 3)), 2) == std::vector<Cell>(order.begin(), order.begin() + limit));
+    }
+  }
+}
+
+// With a small offset the sort leaves out the first rows itself, otherwise the next stage does.
+void OffsetsOfLongLimits() {
+  constexpr int64_t kRows = 3000;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys, ids;
+  for (int64_t row = 0; row < kRows; ++row) {
+    keys.push_back(row / 200);
+    ids.push_back(row);
+  }
+  Session session(MakeTestRuntime({3, 1, 256 << 20}), 192 << 20);
+  const auto table = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, ids})}));
+  for (const auto& [limit, offset] : {std::pair{2048, 0}, {2049, 0}, {2500, 0}, {10, 5}, {700, 2000}, {2000, 48}, {3001, 0}, {3001, 2000}, {5, 3000}}) {
+    const auto end = std::min<int64_t>(kRows, int64_t{limit} + offset);
+    auto expected = StableOrder(keys, true, true, end);
+    expected.erase(expected.begin(), expected.begin() + offset);
+    for (const size_t contexts : {1, 3})
+      CHECK(Values(table.Sort({{"k", true, true}}).Limit(limit, offset).Collect({.max_contexts = contexts}), 1) == expected);
+  }
+}
+
+// The projection makes its own columns, which count towards the memory limit, and hands on its rows in order. So the memory
+// runs short in the middle of a batch, and equal rows end up in different files.
+void EqualRowsKeepTheirOrderInDifferentFiles() {
+  constexpr int64_t kRows = 40'000;
+  const auto folder = MakeTestDirectory("quixote-sort-equal-rows");
+  {
+    const auto runtime = MakeTestRuntime({1, 1, 64 << 20, folder});
+    Session session(runtime, 32 << 20);
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+    std::vector<Cell> keys, ids;
+    for (int64_t row = 0; row < kRows; ++row) {
+      keys.push_back(row / 3000);
+      ids.push_back(row);
+    }
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, ids})}))
+        .Select({Col("k").Add(Lit(int64_t{0})).Alias("k"), Col("id").Add(Lit(int64_t{0})).Alias("id")}).Limit(1'000'000);
+    for (const uint64_t limit : {600, 2000, 5000}) {
+      const auto expected = StableOrder(keys, true, true, limit);
+      const auto spilled = runtime->stats().total_spilled_bytes;
+      for (uint64_t kib = 1024; kib < 4096; kib += 256)
+        CHECK(Values(rows.Sort({{"k", true, true}}).Limit(limit).Collect({.memory_limit = kib << 10}), 1) == expected);
+      CHECK(runtime->stats().total_spilled_bytes > spilled);
+    }
+  }
+  std::filesystem::remove_all(folder);
+}
+
 // The search for a bound looks at ten of 400 rows. Here those come before all others, so fewer rows than the limit come
 // before the bound that they suggest. In two cases, one batch makes that hard to see. Either it stores its decimals in 4
 // bytes, and none of them can be compared with the bound without losing its upper half. Or it only has nulls, which come
@@ -4526,14 +4645,6 @@ void SortsWithParallelOutput() {
   ParallelSortMaterializeNarrowDecimals();
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
-  LimitsAreStableSorts();
-  for (const auto kind : {Misleading::Integers, Misleading::Decimals, Misleading::Nulls}) MisleadingSampleGivesNoBound(kind);
-  for (const bool two_keys : {false, true}) TiesOfTheBound(two_keys);
-  RowsKeepTheirPlacesInACut();
-  for (const bool nulls : {false, true}) WinnersFarIntoABatch(nulls);
-  LargeLimitWorksInSteps();
-  SampleDoesNotFollowRepeatingKeys();
-
   SortWakesProducersOnceForHalfAQueue();
   for (const bool cancel : {false, true}) {
     ProducersWakeAfterEachPause({}, cancel);
@@ -4541,6 +4652,19 @@ void SortsWithParallelOutput() {
   }
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
+}
+
+void Limits() {
+  LimitsAreStableSorts();
+  HeapsTakeLongBatchesFromEitherEnd();
+  OffsetsOfLongLimits();
+  EqualRowsKeepTheirOrderInDifferentFiles();
+  for (const auto kind : {Misleading::Integers, Misleading::Decimals, Misleading::Nulls}) MisleadingSampleGivesNoBound(kind);
+  for (const bool two_keys : {false, true}) TiesOfTheBound(two_keys);
+  RowsKeepTheirPlacesInACut();
+  for (const bool nulls : {false, true}) WinnersFarIntoABatch(nulls);
+  LargeLimitWorksInSteps();
+  SampleDoesNotFollowRepeatingKeys();
 }
 
 void Windows() {
@@ -4615,12 +4739,13 @@ void Sorts() {
   MergeWorkspaceUsesQueryBudget();
 }
 
-// Two tests, because under sanitizers all of this takes longer than one test may: `windows` runs the windows, and without
-// an argument the program runs the rest.
+// Three tests, because under sanitizers all of this takes longer than one test may: `windows` runs the windows, `limits`
+// the sorts of which only the first rows are asked for, and without an argument the program runs the rest.
 int main(int argc, char** argv) {
   if (argc > 1) {
-    CHECK(argc == 2 && std::string_view(argv[1]) == "windows");
-    Windows();
+    const std::string_view part = argv[1];
+    CHECK(argc == 2 && (part == "windows" || part == "limits"));
+    part == "windows" ? Windows() : Limits();
     return 0;
   }
   SortsWithParallelOutput();

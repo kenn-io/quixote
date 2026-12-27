@@ -222,9 +222,10 @@ double EqualsSeveralFrom(const Type& type) {
   return type.id() == TypeId::Decimal128 ? 1e15 / static_cast<double>(DecimalPower(type.scale())) : 1e15;
 }
 
-bool CanBeAsLarge(const Type& type, double number) {
-  const double most = type.id() == TypeId::Decimal128 ? 0x1p128 / static_cast<double>(DecimalPower(type.scale())) : 0x1p64;
-  return std::abs(number) <= most;
+bool IsInRange(double number, const Type& type) {
+  if (type.id() == TypeId::Decimal128) return std::abs(number) <= 0x1p128 / static_cast<double>(DecimalPower(type.scale()));
+  const auto least = IntegerMinimum(type), most = least + (Int128{1} << type.integer_bits()) - 1;
+  return number >= static_cast<double>(least) && number <= static_cast<double>(most);
 }
 
 static bool EqualsAsDouble(Int128 value, const Type& type, double number) {
@@ -243,7 +244,7 @@ class Needle {
     if (from == Type::Float64 && !to.is_floating())
       if (const double number = FloatValue(cell.number, from); !(std::abs(number) < EqualsSeveralFrom(to))) {
         number_ = number;
-        possible_ = CanBeAsLarge(to, number);
+        possible_ = IsInRange(number, to);
         return;
       }
     possible_ = ConvertExactly(cell_.number, from, to);
@@ -858,7 +859,7 @@ void FindPlaces(const Type& type, const Column& column, uint64_t start, const Ve
       find([&](uint64_t row) -> std::optional<Wanted> {
         auto value = ReadLane(wanted, row);
         const double number = FloatValue(value, wanted_type);
-        if (!(std::abs(number) < limit)) return CanBeAsLarge(type, number) ? std::optional(Wanted{{}, number, true}) : std::nullopt;
+        if (!(std::abs(number) < limit)) return IsInRange(number, type) ? std::optional(Wanted{{}, number, true}) : std::nullopt;
         if (!ConvertExactly(value, wanted_type, type)) return {};
         return Wanted{static_cast<Value>(value), number, false};
       }, [&](uint64_t place, const Wanted& value) {

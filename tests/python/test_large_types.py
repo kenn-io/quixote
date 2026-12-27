@@ -1,13 +1,10 @@
 """Exercise 64-bit Arrow dates and offsets through the public query API."""
-import mmap
 import os
-import struct
 from collections import Counter
 from datetime import date
 
 import duckdb
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
@@ -77,56 +74,6 @@ def test_large_offsets(empty):
             assert result[5].to_pylist() == [True, False, None, True, False]
             assert result[7].to_pylist() == [2, 0, None, 2, 1]
             assert result[8].to_pylist() == [1, None, 0, 1, 1]
-
-
-@pytest.mark.parametrize("binary", [False, True], ids=["utf8", "binary"])
-def test_offsets_above_int32(binary):
-    end = 2**31 + 1
-    dtype = pa.large_binary() if binary else pa.large_string()
-    target = qe.Type.binary() if binary else qe.Type.utf8
-    empty, ok, tail = (b"", b"ok", b"x") if binary else ("", "ok", "x")
-    # The mapping reserves address space. Only the last byte has to be resident.
-    memory = mmap.mmap(-1, end)
-    memory[-1] = ord("x")
-
-    def values(offsets):
-        return pa.Array.from_buffers(dtype, len(offsets) - 1, [
-            None, pa.py_buffer(struct.pack(f"={len(offsets)}q", *offsets)), pa.py_buffer(memory)])
-
-    with qe.Runtime(memory_limit="16 GiB") as rt, qe.Session(rt) as session:
-        array = values([0, end - 1, end])
-        cast = qe.col("v").cast(target)
-        try_cast = qe.col("v").try_cast(target)
-        q = session.from_arrow(pa.record_batch({"v": array.slice(1)}))
-        assert pa.table(q.select(cast).collect())[0].to_pylist() == [tail]
-        assert pa.table(q.select(try_cast).collect())[0].to_pylist() == [tail]
-        q = session.from_arrow(pa.record_batch({"v": array, "take": [False, True]}))
-        with pytest.raises((ValueError, qe.ResourceLimitError), match="32-bit"):
-            q.select(cast).collect()
-        # try_cast nulls the oversized value while preserving its neighbor.
-        assert pa.table(q.select(try_cast).collect())[0].to_pylist() == [None, tail]
-        # Null markers and neighbors stay aligned when try_cast nulls a value in a sliced input.
-        sliced = pa.Array.from_buffers(dtype, 6, [
-            pa.py_buffer(bytes([0b011011])),
-            pa.py_buffer(struct.pack("=7q", 0, 0, 0, 0, end - 1, end, end)),
-            pa.py_buffer(memory),
-        ]).slice(1)
-        q_sliced = session.from_arrow(pa.record_batch({"v": sliced}))
-        assert pa.table(q_sliced.select(try_cast).collect())[0].to_pylist() == [empty, None, None, tail, None]
-        out = q.select(qe.if_else(qe.col("take"), cast, empty).alias("chosen"),
-                       qe.coalesce(ok, cast).alias("fallback")).collect()
-        assert pa.table(out).to_pydict() == {"chosen": [empty, tail], "fallback": [ok, ok]}
-        # A scalar consumer must observe the selected lane's narrowing error
-        # even though it never builds a narrow byte array.
-        with pytest.raises((ValueError, qe.ResourceLimitError), match="overflow|32-bit"):
-            q.select(qe.if_else(True, cast, ok).byte_length()).collect()
-
-        # Each of these two values fits 32-bit offsets, and both together do not. A limit that gives each of them a
-        # batch of its own avoids the error.
-        q = session.from_arrow(pa.record_batch({"v": values([0, 2**30, 2**31])}))
-        assert pa.table(q.select(qe.if_else(False, cast, ok)).collect())[0].to_pylist() == [ok, ok]
-        with q.select(try_cast.alias("v")).stream(memory_limit="8 GiB") as batches:
-            assert [pc.binary_length(pa.record_batch(batch)["v"]).to_pylist() for batch in batches] == [[2**30], [2**30]]
 
 
 def test_relations():

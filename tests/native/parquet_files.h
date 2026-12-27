@@ -57,7 +57,7 @@ class Remote : public RandomAccessFile {
   const std::string name_;
 };
 
-// The rows as text. Columns are BIGINT, DOUBLE or VARCHAR.
+// The rows as text. Columns are BIGINT, DOUBLE, VARCHAR, BOOLEAN or DECIMAL without its point.
 inline std::vector<std::string> Rows(const Table& table) {
   std::vector<std::string> rows;
   for (const auto& batch : table.batches()) {
@@ -73,6 +73,13 @@ inline std::vector<std::string> Rows(const Table& table) {
           row += "null";
         } else if (type.is_text()) {
           row += *detail::StringAt(column, r);
+        } else if (type == Type::Boolean) {
+          row += std::to_integer<unsigned>(column.values.data()[at / 8]) >> (at % 8) & 1 ? "true" : "false";
+        } else if (type.id() == TypeId::Decimal128) {
+          int64_t halves[2];
+          std::memcpy(halves, column.values.data() + 16 * at, 16);
+          CHECK(halves[1] == (halves[0] < 0 ? -1 : 0));
+          row += std::to_string(halves[0]);
         } else {
           CHECK(type == Type::Int64 || type == Type::Float64);
           int64_t bits;

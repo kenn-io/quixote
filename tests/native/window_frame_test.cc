@@ -191,7 +191,8 @@ void FramesAcrossPartitionRanges() {
   const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {partitions, positions, values}, 3, true)});
   auto runtime = MakeTestRuntime({4, 1, 512 << 20});
   Session session(runtime, 384 << 20);
-  for (const auto& [start, end] : {std::pair<int64_t, int64_t>{-2, 0}, {-1, 1}, {-9, -1}, {1, 6}, {-100, 100}, {0, 100}}) {
+  for (const auto& [start, end, exclude] : {std::tuple<int64_t, int64_t, bool>{-2, 0, false}, {-1, 1, false}, {-9, -1, false}, {1, 6, false},
+                                            {-100, 100, false}, {0, 100, false}, {-9, 6, true}, {-100, 100, true}}) {
     std::vector<Cell> count, sum, low, high, distinct, first;
     for (size_t row = 0; row < values.size(); ++row) {
       std::vector<int64_t> frame;
@@ -199,7 +200,7 @@ void FramesAcrossPartitionRanges() {
       bool started = false;
       for (size_t other = 0; other < values.size(); ++other) {
         const auto distance = *positions[other] - *positions[row];
-        if (partitions[other] != partitions[row] || distance < start || distance > end) continue;
+        if (partitions[other] != partitions[row] || distance < start || distance > end || (exclude && other == row)) continue;
         if (!std::exchange(started, true)) leading = values[other];
         if (values[other]) frame.push_back(*values[other]);
       }
@@ -217,24 +218,27 @@ void FramesAcrossPartitionRanges() {
       high.push_back(most);
     }
     const auto v = Col("v");
-    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
-        .Window({"p"}, {{"o"}},
-                {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
-                 v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first")},
-                {WindowFrame::Unit::Rows, start, end})
-        .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
-                 Col("d"), Col("first")})
-        .Collect({.profile = true});
-    CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
-    CHECK(Values(result, 2) == count);
-    CHECK(Values(result, 3) == sum);
-    CHECK(Values(result, 4) == sum);
-    CHECK(Values(result, 5) == low);
-    CHECK(Values(result, 6) == high);
-    CHECK(Values(result, 7) == distinct);
-    CHECK(Values(result, 8) == first);
-    // The ranges did run apart.
-    CHECK(HasSpan(result.profile(), "Window.Partition"));
+    // The order key counts the rows of a partition, so a distance in it is as many rows.
+    for (const auto unit : {WindowFrame::Unit::Rows, WindowFrame::Unit::Range}) {
+      auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({"p"}, {{"o"}},
+                  {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
+                   v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first")},
+                  {unit, start, end, exclude ? WindowFrame::Exclude::CurrentRow : WindowFrame::Exclude::None})
+          .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
+                   Col("d"), Col("first")})
+          .Collect({.profile = true});
+      CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
+      CHECK(Values(result, 2) == count);
+      CHECK(Values(result, 3) == sum);
+      CHECK(Values(result, 4) == sum);
+      CHECK(Values(result, 5) == low);
+      CHECK(Values(result, 6) == high);
+      CHECK(Values(result, 7) == distinct);
+      CHECK(Values(result, 8) == first);
+      // The ranges did run apart.
+      CHECK(HasSpan(result.profile(), "Window.Partition"));
+    }
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }

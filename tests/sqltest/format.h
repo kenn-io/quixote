@@ -33,6 +33,7 @@ struct Record {
 
   // A query. `answer` is the number of lines before the first one of the answer. The first row has the names and types.
   bool rowsort = false, nosort = false;
+  bool same = false;  // Without an answer in the file: that of a plain run is the right one.
   std::size_t answer = 0;
   std::vector<Row> expected{};
 

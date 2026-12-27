@@ -222,6 +222,8 @@ class QuixoteFiles(Quixote):
 
 def difference(engine, test):
     """What the engine does otherwise, or nothing."""
+    if "same" in test:
+        return "`query same` is for generated tests, which only the test program runs. Give this query an answer"
     try:
         if "answer" in test:
             names, rows = rows_of(engine.query(test["sql"]))
