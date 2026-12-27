@@ -9,25 +9,17 @@ import threading
 
 from . import _native
 from ._native import (
-    Batch, CancelledError, Expr, Field, GroupedQuery, Query, QueryProfile, ResourceLimitError, Result, Runtime,
+    Batch, CancelledError, Expr, Field, GroupedQuery, Query, QueryProfile, ResourceLimitError, Runtime,
     lit_int8, lit_int16, lit_uint8, lit_uint16, lit_uint32, lit_uint64,
-    Schema, Session, SortKey, Stream, Type, TypeId, WindowFrame, __version__, coalesce, col, count_rows, dense_rank, greatest, groups_between, if_else, least, make_date, make_time, make_timestamp, null_if, lit, list_, lit_float32, lit_null, range_between, rank, row_number, rows_between, struct_,
+    Schema, Session, SortKey, SqlExecutionResult, Stream, Table, Type, TypeId, WindowFrame, __version__, coalesce, col, count_rows, dense_rank, greatest, groups_between, if_else, least, make_date, make_time, make_timestamp, null_if, lit, list_, lit_float32, lit_null, range_between, rank, row_number, rows_between, struct_,
 )
 
-int8 = Type.int8
-int16 = Type.int16
-uint8 = Type.uint8
-uint16 = Type.uint16
-uint32 = Type.uint32
-uint64 = Type.uint64
-float32 = Type.float32
-
 __all__ = [
-    "Batch", "CancelledError", "Expr", "Field", "GroupedQuery", "Query", "QueryProfile", "ResourceLimitError", "Result",
-    "int8", "lit_int8", "int16", "lit_int16", "uint8", "lit_uint8", "uint16", "lit_uint16", "uint32", "lit_uint32", "uint64", "lit_uint64",
-    "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "WindowFrame", "__version__",
+    "Batch", "CancelledError", "Expr", "Field", "GroupedQuery", "Query", "QueryProfile", "ResourceLimitError",
+    "lit_int8", "lit_int16", "lit_uint8", "lit_uint16", "lit_uint32", "lit_uint64",
+    "Runtime", "Schema", "Session", "SortKey", "SqlExecutionResult", "Stream", "Table", "Type", "TypeId", "WindowFrame", "__version__",
     "close_default_session", "coalesce", "col", "count_rows", "default_runtime", "default_session", "dense_rank",
-    "execute", "float32", "from_arrow", "from_polars", "greatest", "groups_between", "if_else", "least", "list_", "lit", "lit_float32", "lit_null", "make_date", "make_time", "make_timestamp", "null_if", "range_between", "rank",
+    "execute", "from_arrow", "from_polars", "greatest", "groups_between", "if_else", "least", "list_", "lit", "lit_float32", "lit_null", "make_date", "make_time", "make_timestamp", "null_if", "range_between", "rank",
     "register", "row_number", "rows_between", "scan_parquet", "scan_vortex", "set_default_session", "sql", "struct_",
     "tables", "union_all", "unregister",
 ]
@@ -249,7 +241,7 @@ def sql(statement: str, *, tables: Mapping[str, object] | None = None,
 
 def execute(statement: str, *, tables: Mapping[str, object] | None = None,
             memory_limit: int | str | None = None, max_contexts: int | None = None,
-            profile: bool = False, python_tables: bool = False) -> Result | None:
+            profile: bool = False, python_tables: bool = False) -> SqlExecutionResult:
     """Run one or more semicolon-separated SQL statements on the default Session.
 
     Pass python_tables=True (when tables is omitted) to resolve missing

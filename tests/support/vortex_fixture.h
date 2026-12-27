@@ -55,7 +55,7 @@ inline Expr NullEveryTenth(Expr value, Type type) {
 
 // Date32 day `value` (the engine casts to dates only through Date64 milliseconds).
 inline Expr Day(Expr value) {
-  return value.Multiply(Lit(int64_t{86400000})).Cast(Type::Date64()).Cast(Type::Date32);
+  return value.Multiply(Lit(int64_t{86400000})).Cast(Type::Date64).Cast(Type::Date32);
 }
 
 // Binary values that cycle through three byte strings, including an embedded zero.

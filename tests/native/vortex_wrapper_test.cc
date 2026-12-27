@@ -63,7 +63,7 @@ void RoundTripAllTypes(Session& s) {
       NullEveryTenth(id.Cast(Type::Float64).Divide(Lit(3.0)), Type::Float64).Alias("f64"),
       NullEveryTenth(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{0})), Type::Boolean).Alias("flag"),
       NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("text"),
-      NullEveryTenth(Bytes(id), Type::Binary()).Alias("bytes"),
+      NullEveryTenth(Bytes(id), Type::Binary).Alias("bytes"),
       NullEveryTenth(Day(id), Type::Date32).Alias("day"),
       NullEveryTenth(id.Multiply(Lit(int64_t{1000000})).Cast(Type::TimestampUs()), Type::TimestampUs()).Alias("at"),
       NullEveryTenth(id.Cast(Type::Decimal128(18, 2)), Type::Decimal128(18, 2)).Alias("price"),
@@ -88,15 +88,15 @@ void LargeTypesBecomeOrdinary(Session& s) {
   const auto path = dir.File("large.vortex");
   const auto source = Ids(s, 50).Select({
       Col("id"),
-      NullEveryTenth(Col("id").Cast(Type::LargeUtf8()), Type::LargeUtf8()).Alias("text"),
-      NullEveryTenth(Bytes(Col("id")).Cast(Type::LargeBinary()), Type::LargeBinary()).Alias("bytes"),
+      NullEveryTenth(Col("id").Cast(Type::LargeUtf8), Type::LargeUtf8).Alias("text"),
+      NullEveryTenth(Bytes(Col("id")).Cast(Type::LargeBinary), Type::LargeBinary).Alias("bytes"),
   });
   Write(source, path);
   const auto read = Read(path);
   CHECK(read.schema().fields[1].type == Type::Utf8);
-  CHECK(read.schema().fields[2].type == Type::Binary());
+  CHECK(read.schema().fields[2].type == Type::Binary);
   const auto expected = source.Select({Col("id"), Col("text").Cast(Type::Utf8).Alias("text"),
-                                       Col("bytes").Cast(Type::Binary()).Alias("bytes")});
+                                       Col("bytes").Cast(Type::Binary).Alias("bytes")});
   CHECK(SameRows(s.FromTable(read), expected));
 }
 

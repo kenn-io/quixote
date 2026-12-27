@@ -84,7 +84,7 @@ struct ParquetSchema {
           leaf.path.assign(path.begin(), path.end());
         }
         out.leaves.push_back(std::move(leaf));
-      } else if (type.id() == TypeId::kMap) {
+      } else if (type.id() == TypeId::Map) {
         Descend(0, type.fields().front(), "key_value", definition, repetition, true);
       } else if (type.has_list_offsets()) {
         if (writes) AddNode("list", Type::Int64, false, true, 1);

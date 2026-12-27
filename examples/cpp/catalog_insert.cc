@@ -82,7 +82,7 @@ int main() {
   session.RegisterCatalog("shop", std::make_shared<Shop>());
   session.Execute("INSERT INTO shop.eu.orders VALUES (1, 20), (2, 35)");
   const auto copied = session.Execute("INSERT INTO shop.eu.orders SELECT id + 2, amount * 2 FROM shop.eu.orders");
-  std::cout << "copied=" << copied.rows_affected << '\n';
+  std::cout << "copied=" << *copied.rows_affected << '\n';
   try {
     session.Execute("INSERT INTO shop.eu.orders VALUES (5, 10), (6, NULL)");
   } catch (const EngineError&) {

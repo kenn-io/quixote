@@ -1106,16 +1106,16 @@ void WindowLargeLiteralDefaults() {
   const Schema schema{{{"k", Type::Int64}}};
   auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1}})}));
   const auto day = Lit(std::chrono::sys_days{std::chrono::days{-2}});
-  for (const auto& [type, fallback] : {std::pair{Type::LargeUtf8(), LitUtf8("é")},
-                                       std::pair{Type::LargeBinary(), LitBinary(std::string_view("\0x", 2))},
-                                       std::pair{Type::Date64(), day}}) {
+  for (const auto& [type, fallback] : {std::pair{Type::LargeUtf8, LitUtf8("é")},
+                                       std::pair{Type::LargeBinary, LitBinary(std::string_view("\0x", 2))},
+                                       std::pair{Type::Date64, day}}) {
     auto value = type.is_date() ? Col("k") : type.is_text() ? LitUtf8("") : LitBinary("");
     auto q = input.Select({Col("k"), value.Cast(type).Alias("v")});
     auto w = q.Window({}, {{"k"}}, {Col("v").Lag(1, fallback).Alias("p"),
                                     Col("v").Lead(1, fallback).Alias("n")});
     auto table = w.Collect();
     CHECK(table.schema().fields[2].type == type && table.schema().fields[3].type == type);
-    auto expected = type == Type::Date64() ? Lit(int64_t{-172800000}).Cast(type) : fallback;
+    auto expected = type == Type::Date64 ? Lit(int64_t{-172800000}).Cast(type) : fallback;
     auto matches = w.Select({Col("p").Equal(expected).Alias("p"), Col("n").Equal(expected).Alias("n")}).Collect();
     CHECK(Values(matches, 0) == (std::vector<Cell>{1}));
     CHECK(Values(matches, 1) == (std::vector<Cell>{1}));
@@ -3914,7 +3914,7 @@ void ParallelSortMaterializeCollectAndStream() {
       {"k", Type::Int64, true, {}},
       {"id", Type::Int64, false, {}},
       {"s", Type::Utf8, true, {}},
-      {"ls", Type::LargeUtf8(), true, {}},
+      {"ls", Type::LargeUtf8, true, {}},
   }, {}};
   // Five input batches cross two radix slices. Three output chunks leave
   // one of the four contexts idle and the last chunk short.

@@ -522,7 +522,7 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
       });
       items = cells.vector();
     }
-    if (from.id() == TypeId::kMap) {
+    if (from.id() == TypeId::Map) {
       for (size_t field = 0; field < 2; ++field) parts.push_back(FieldVector(scratch, item, items, field, elements, {}));
     } else parts.push_back(items);
   } else {
@@ -578,7 +578,7 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     result.packed_fields = nested.fields.data();
     return result;
   }
-  const bool map = from.id() == TypeId::kMap;
+  const bool map = from.id() == TypeId::Map;
   const bool can_fail = std::ranges::any_of(nested.fields, [](const Vector& v) { return v.errors != nullptr; });
   each_row([&](uint64_t row) {
     auto& list = nested.rows[row];
@@ -601,7 +601,7 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 }
 }  // namespace
 
-// Leaves the elements `first` to `last` of a list. Positions count from one, or from the end if negative.
+// Leaves the elements `first` to `last` of a list, as SlicePositions() gives them.
 static void Narrow(NestedRow& list, Int128 first, Int128 last) {
   const Int128 size = ListSize(list);
   if (first < 0) first += size + 1;
@@ -1145,7 +1145,8 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         failed = positions && (error(b) || error(c));
         if (positions && !failed) {
           value = left;
-          Narrow(value.nested, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
+          const auto [first, last] = SlicePositions(expr.value, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
+          Narrow(value.nested, first, last);
         }
       } else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
       else if (expr.op == Op::ListElement) {

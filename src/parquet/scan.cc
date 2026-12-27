@@ -1476,10 +1476,10 @@ class Plan final : public ScanPlan {
         case TypeId::Int32:
         case TypeId::Int64:
         case TypeId::Date32:
-        case TypeId::kDate64:
+        case TypeId::Date64:
         case TypeId::Timestamp:
-        case TypeId::kTime32:
-        case TypeId::kTime64:
+        case TypeId::Time32:
+        case TypeId::Time64:
         case TypeId::Decimal128:
           return true;
         default:
@@ -1885,7 +1885,7 @@ void State::BindSettledColumns(std::span<const ScanKeyFilter> keys) {
     if (slot >= EarlyColumns()) break;
     const auto type = plan_.schema().fields[selected_[slot]].type;
     // The reader widens smaller integers in a step of its own. A bound of a floating-point column can be NaN.
-    const bool plain = type.integer_bits() >= 32 || type == Type::Date32 || type == Type::Date64() ||
+    const bool plain = type.integer_bits() >= 32 || type == Type::Date32 || type == Type::Date64 ||
         type.id() == TypeId::Timestamp || type.is_time() || type.id() == TypeId::Decimal128;
     if (!plain || std::ranges::find(output_columns_, slot) != output_columns_.end() ||
         std::ranges::any_of(keys, [&](const auto& key) { return key.column == slot; })) continue;

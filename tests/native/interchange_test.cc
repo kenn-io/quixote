@@ -88,8 +88,8 @@ void StringSlices(bool binary) {
   offsets[2] = 4;
   std::memcpy(storage + 1, offsets, sizeof(offsets));
   auto batch = ImportArray(&schema,&array);
-  const Type type = sizeof(Offset) == 8 ? (binary ? Type::LargeBinary() : Type::LargeUtf8())
-                                        : (binary ? Type::Binary() : Type::Utf8);
+  const Type type = sizeof(Offset) == 8 ? (binary ? Type::LargeBinary : Type::LargeUtf8)
+                                        : (binary ? Type::Binary : Type::Utf8);
   CHECK(batch.schema().fields[0].type == type);
   ArrowSchema out_schema{}; ArrowArray out{};
   ExportArray(batch,&out_schema,&out);
@@ -234,7 +234,7 @@ void ReplayEmptyLargeStream() {
       nullptr, [](ArrowArrayStream* s) { s->release = nullptr; }, &producer};
     auto q = session.FromSource(ImportStream(&stream));
     auto table = q.UnionAll(q).Collect();
-    CHECK(table.schema().fields[0].type == (format[0] == 'U' ? Type::LargeUtf8() : Type::LargeBinary()));
+    CHECK(table.schema().fields[0].type == (format[0] == 'U' ? Type::LargeUtf8 : Type::LargeBinary));
     auto lengths = session.FromTable(table).Select({Col("v").ByteLength()}).Collect();
     CHECK(Values(lengths) == (std::vector<Cell>{3, 3}));
   }
@@ -1137,14 +1137,14 @@ void MapSlice() {
 
 void TypeValueSemantics() {
   static_assert([]() constexpr {
-    Type a = Type::Binary();
+    Type a = Type::Binary;
     Type b = a;
     Type c;
     c = b;
     Type d = std::move(c);
     b = std::move(d);
-    return b == Type::Binary() && Type::Int64 != Type::Utf8 &&
-           Type::Date64() == Type::Date64() && Type::TimestampUtc() != Type::TimestampUs();
+    return b == Type::Binary && Type::Int64 != Type::Utf8 &&
+           Type::Date64 == Type::Date64 && Type::TimestampUtc() != Type::TimestampUs();
   }());
   auto make_nested = [](bool sorted) {
     return Type::Struct({

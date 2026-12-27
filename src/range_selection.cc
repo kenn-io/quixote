@@ -32,13 +32,13 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
   auto extract_bound = [](const BoundExpr& column, const Column& data, const BoundExpr& literal,
                           bool allow_int64, unsigned& width, Int128& bound) -> bool {
     if (literal.op != Op::Literal) return false;
-    if (column.type == Type::Int32 || column.type == Type::Date32 || column.type.id() == TypeId::kTime32) {
+    if (column.type == Type::Int32 || column.type == Type::Date32 || column.type.id() == TypeId::Time32) {
       width = 4;
       bound = literal.value;
       return true;
     }
-    if (allow_int64 && (column.type == Type::Int64 || column.type == Type::Date64() ||
-                        column.type.id() == TypeId::Timestamp || column.type.id() == TypeId::kTime64)) {
+    if (allow_int64 && (column.type == Type::Int64 || column.type == Type::Date64 ||
+                        column.type.id() == TypeId::Timestamp || column.type.id() == TypeId::Time64)) {
       width = 8;
       bound = literal.value;
       return true;
@@ -284,7 +284,7 @@ bool IsSimple(const BoundExpr& e) {
   const auto number = [](const auto& side) {
     const auto t = side ? side->type : Type::Int64;
     return !side || ((side->op == Op::Literal || side->op == Op::Column) &&
-        (t.integer_bits() || t == Type::Boolean || t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::kTime64));
+        (t.integer_bits() || t == Type::Boolean || t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::Time64));
   };
   switch (e.op) {
     case Op::And: return IsSimple(*e.left) && IsSimple(*e.right);

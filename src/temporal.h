@@ -22,7 +22,7 @@ constexpr int64_t TicksPerSecond(TimeUnit unit) {
 // Ticks of a date, timestamp or time of day per day.
 inline int64_t TicksPerDay(const Type& type) {
   if (type == Type::Date32) return 1;
-  return type == Type::Date64() ? 86400'000 : 86400 * TicksPerSecond(type.unit());
+  return type == Type::Date64 ? 86400'000 : 86400 * TicksPerSecond(type.unit());
 }
 
 // Converts a tick count between units: exact when finer, floored when coarser.
@@ -150,7 +150,7 @@ inline size_t FormatTemporal(int64_t value, const Type& type, char* buf) {
 
   if (type == Type::Date32) {
     append_date(value);
-  } else if (type == Type::Date64()) {
+  } else if (type == Type::Date64) {
     append_date(FloorQuotient(value, 86400000LL));
   } else if (type.id() == TypeId::Timestamp) {
     const int64_t tpd = 86400LL * TicksPerSecond(type.unit());
@@ -271,7 +271,7 @@ inline bool ParseTemporal(std::string_view text, const Type& target, int64_t& ou
     }
     const int64_t per_sec = TicksPerSecond(target.unit());
     const int64_t ticks = clock_sec * per_sec + nanos / (1000000000 / per_sec);
-    if (target.id() == TypeId::kTime32 && (ticks < INT32_MIN || ticks > INT32_MAX)) return false;
+    if (target.id() == TypeId::Time32 && (ticks < INT32_MIN || ticks > INT32_MAX)) return false;
     out = ticks;
     return true;
   }
@@ -292,7 +292,7 @@ inline bool ParseTemporal(std::string_view text, const Type& target, int64_t& ou
     out = days;
     return true;
   }
-  if (target == Type::Date64()) {
+  if (target == Type::Date64) {
     return !__builtin_mul_overflow(days, int64_t{86400000}, &out);
   }
   if (target.id() == TypeId::Timestamp) {

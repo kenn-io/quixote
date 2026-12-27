@@ -1035,7 +1035,7 @@ void CheckLargeTable(const std::filesystem::path& directory, size_t half) {
     if (index++ % 2 != half) continue;
     const size_t limit = test.limit, part = limit / 64;
     const auto previous = LargestTextBatch().exchange(test.batch * part);
-    const Schema schema{{{"k", test.offset_width == 8 ? Type::LargeUtf8() : Type::Utf8, false, {}},
+    const Schema schema{{{"k", test.offset_width == 8 ? Type::LargeUtf8 : Type::Utf8, false, {}},
                          {"v", Type::Int64, false, {}}, {"w", Type::Utf8, false, {}}}, {}};
     // Every key comes once, and then the first five come again, up to five times.
     const size_t length = test.length, others = test.size * part / length;
@@ -1310,7 +1310,7 @@ int main(int argc, char** argv) {
     RUN(CheckGroupReplay(ledger));
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
     RUN(CheckFrameBatches(ledger));
-    Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary()}}};
+    Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary}}};
     const std::array bits{std::byte{0xa6}, std::byte{0x01}};
     auto flags = Buffer::Copy(budget, bits);
     std::array columns{Column{flags, flags, 2}, MakeStrings(budget, 9, 4, [](size_t i) -> StringValue {

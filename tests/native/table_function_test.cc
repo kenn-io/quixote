@@ -243,7 +243,7 @@ void ArgumentsBecomeValues() {
   std::optional<Call> last;
   const std::pair<const char*, Type> types[]{
       {"i8", Type::Int8}, {"i32", Type::Int32}, {"i64", Type::Int64}, {"u8", Type::UInt8}, {"u64", Type::UInt64}, {"f32", Type::Float32},
-      {"f64", Type::Float64}, {"bool", Type::Boolean}, {"text", Type::Utf8}, {"large", Type::LargeUtf8()}, {"bin", Type::Binary()},
+      {"f64", Type::Float64}, {"bool", Type::Boolean}, {"text", Type::Utf8}, {"large", Type::LargeUtf8}, {"bin", Type::Binary},
       {"date", Type::Date32}, {"ts", Type::TimestampUs()}, {"tz", Type::TimestampUtc()}, {"time", Type::Time(TimeUnit::Micro)},
       {"dec", Type::Decimal128(5, 2)}, {"wide", Type::Decimal128(38, 10)},
       {"digits", Type::Decimal128(19, 0)}};

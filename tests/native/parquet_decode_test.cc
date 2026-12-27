@@ -227,10 +227,10 @@ void PageReuseChecksTheSecondRead() {
 void NamesInAnArrowSchemaAreLimited() {
   using namespace quixote::detail;
   const auto encoded = EncodeArrowSchema(Schema{{
-      {"id", Type::Int64, false, {}}, {"tags", Type::LargeList({"item", Type::LargeUtf8(), true, {}}), true, {}}}, {}});
+      {"id", Type::Int64, false, {}}, {"tags", Type::LargeList({"item", Type::LargeUtf8, true, {}}), true, {}}}, {}});
   const auto hints = ReadArrowHints(encoded);
-  CHECK(hints.size() == 2 && hints[1].kind == TypeId::kLargeList && hints[1].children.size() == 1);
-  CHECK(hints[1].Child(0)->name == "item" && hints[1].Child(0)->kind == TypeId::kLargeUtf8);
+  CHECK(hints.size() == 2 && hints[1].kind == TypeId::LargeList && hints[1].children.size() == 1);
+  CHECK(hints[1].Child(0)->name == "item" && hints[1].Child(0)->kind == TypeId::LargeUtf8);
   constexpr size_t kNames = 2 + 4 + 4;
   CHECK(ReadArrowHints(encoded, kNames).size() == 2);
   bool refused = false;

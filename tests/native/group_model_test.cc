@@ -323,7 +323,7 @@ Table MakeRows(const Shape& shape) {
   const bool wide = shape.name.size() % 2;
   if (wide)
     for (auto& field : schema.fields)
-      if (field.type.has_byte_offsets()) field.type = field.type.is_text() ? Type::LargeUtf8() : Type::LargeBinary();
+      if (field.type.has_byte_offsets()) field.type = field.type.is_text() ? Type::LargeUtf8 : Type::LargeBinary;
   const int64_t sizes[]{shape.rows / 11 + 1, shape.rows / 11 + 1, 61, shape.rows / 7 + 1, 1, shape.rows / 60 + 1};
   std::vector<Batch> batches;
   for (const auto& batch : rows.batches()) {

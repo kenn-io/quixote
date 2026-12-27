@@ -40,17 +40,17 @@ class TextFunctionBinder {
       auto value = Argument(0, Type::Utf8);
       if (!value.type.is_text() && !value.type.is_list())
         Fail(ast_.args[0].pos, "a slice requires a string or a list, got " + value.type.ToString(), ErrorCode::Type);
-      auto slice = Value(value.expr.Slice(Position(1), Position(2)), value.type);
+      auto slice = Value(detail::ExprAccess::SqlSlice(value.expr, Position(1), Position(2)), value.type);
       slice.untyped_parts = value.untyped_parts;
       return slice;
     }
     if (fn_ == "encode" || fn_ == "decode") {
       Arguments(1, 1, "one argument");
       const bool encode = fn_ == "encode";
-      const auto v = encode ? Text(0) : Argument(0, Type::Binary());
+      const auto v = encode ? Text(0) : Argument(0, Type::Binary);
       if (!encode && !v.type.is_binary()) Fail(ast_.args[0].pos, "decode requires a BLOB", ErrorCode::Type);
       const bool large = v.type.offset_width() == 8;
-      const auto type = encode ? (large ? Type::LargeBinary() : Type::Binary()) : (large ? Type::LargeUtf8() : Type::Utf8);
+      const auto type = encode ? (large ? Type::LargeBinary : Type::Binary) : (large ? Type::LargeUtf8 : Type::Utf8);
       return Value(v.expr.Cast(type), type);
     }
     if (fn_ == "hex" || fn_ == "to_hex" || fn_ == "md5" || fn_ == "bit_length") {
@@ -66,7 +66,7 @@ class TextFunctionBinder {
         Fail(ast_.args[0].pos, fn_ + " does not accept " + v.type.ToString(), ErrorCode::Type);
       if (fn_ == "bit_length") return Value(v.expr.ByteLength().Multiply(Lit(int64_t{8})), Type::Int64);
       if (fn_ == "md5") return Value(v.expr.Md5(), v.type.is_text() ? v.type : Type::Utf8);
-      return Value(v.expr.Hex(), v.type.offset_width() == 8 ? Type::LargeUtf8() : Type::Utf8);
+      return Value(v.expr.Hex(), v.type.offset_width() == 8 ? Type::LargeUtf8 : Type::Utf8);
     }
     return std::nullopt;
   }

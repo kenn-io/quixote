@@ -741,7 +741,7 @@ class ColumnEncoder {
   // Flat columns of these types look for a dictionary before they write their pages.
   static bool HasDictionary(Type type) {
     return (type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() ||
-           type == Type::Date64() || type.id() == TypeId::Timestamp || type.is_time();
+           type == Type::Date64 || type.id() == TypeId::Timestamp || type.is_time();
   }
 
   // Moves on by `count` rows and collects their values without the nulls: texts in `texts`, and all others in raw_ as the
@@ -1099,7 +1099,7 @@ class ColumnEncoder {
   // values stay plain.
   bool TryDeltas(Type type, size_t count, ParquetCompression compression) {
     if (type.is_floating() || type.has_byte_offsets()) return false;
-    if (type == Type::Int32 || type == Type::Date64()) return false;  // Tried already, see EncodePageValues.
+    if (type == Type::Int32 || type == Type::Date64) return false;  // Tried already, see EncodePageValues.
     // The page is little-endian, and the encoder reads native words.
     if (std::endian::native != std::endian::little || count < 128 || !use_deltas_.value_or(true)) return false;
     const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };

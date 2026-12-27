@@ -39,7 +39,7 @@ std::string Show(const Column& column, const Type& type, uint64_t row) {
   const auto index = column.offset + row;
   if (column.validity.size() && !Bit(column.validity, index)) return "NULL";
   if (type.has_byte_offsets()) return "'" + std::string(*StringAt(column, row)) + "'";
-  if (type.id() == TypeId::kStruct || type.has_list_offsets()) {
+  if (type.id() == TypeId::Struct || type.has_list_offsets()) {
     const bool list = type.has_list_offsets();
     std::string text = list ? "[" : "{";
     const auto add = [&](size_t child, uint64_t at) {

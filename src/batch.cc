@@ -45,7 +45,7 @@ Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
   }
   fields_ = new detail::TypeFields(std::move(fields));
 }
-Type Type::Struct(std::vector<Field> fields) { return Type(TypeId::kStruct, std::move(fields)); }
+Type Type::Struct(std::vector<Field> fields) { return Type(TypeId::Struct, std::move(fields)); }
 Type Type::Timestamp(TimeUnit unit, std::string_view timezone) {
   if (static_cast<uint8_t>(unit) > static_cast<uint8_t>(TimeUnit::Nano))
     throw EngineError(ErrorCode::Invalid, "invalid time unit");
@@ -58,13 +58,13 @@ std::string_view Type::timezone() const& {
   if (id_ != TypeId::Timestamp || !utc_) return {};
   return fields_ ? std::string_view(fields_->timezone) : std::string_view("UTC");
 }
-Type Type::List(Field item) { return Type(TypeId::kList, {std::move(item)}); }
+Type Type::List(Field item) { return Type(TypeId::List, {std::move(item)}); }
 Type Type::List(Type item) { return List(Field{"item", std::move(item)}); }
-Type Type::LargeList(Field item) { return Type(TypeId::kLargeList, {std::move(item)}); }
+Type Type::LargeList(Field item) { return Type(TypeId::LargeList, {std::move(item)}); }
 Type Type::LargeList(Type item) { return LargeList(Field{"item", std::move(item)}); }
 Type Type::Map(Field key, Field item, bool sorted) {
   if (key.nullable) throw EngineError(ErrorCode::Invalid, "map keys must be non-nullable");
-  Type result(TypeId::kMap, {{"entries", Struct({std::move(key), std::move(item)}), false}});
+  Type result(TypeId::Map, {{"entries", Struct({std::move(key), std::move(item)}), false}});
   result.keys_sorted_ = sorted;
   return result;
 }
@@ -72,11 +72,11 @@ Type Type::Map(Type key, Type item, bool sorted) {
   return Map({"key", std::move(key), false}, {"value", std::move(item)}, sorted);
 }
 const Field& Type::key_field() const& {
-  if (id_ != TypeId::kMap) throw EngineError(ErrorCode::Type, "key_field requires a map");
+  if (id_ != TypeId::Map) throw EngineError(ErrorCode::Type, "key_field requires a map");
   return fields().front().type.fields()[0];
 }
 const Field& Type::item_field() const& {
-  if (id_ != TypeId::kMap) throw EngineError(ErrorCode::Type, "item_field requires a map");
+  if (id_ != TypeId::Map) throw EngineError(ErrorCode::Type, "item_field requires a map");
   return fields().front().type.fields()[1];
 }
 std::span<const Field> Type::fields() const& {
@@ -103,25 +103,25 @@ const char* UnitName(TimeUnit unit) {
 
 std::string Type::ToString() const {
   switch (id()) {
-    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
-      std::string name = is_list() ? (id() == TypeId::kList ? "list<" : "large_list<") : "struct<";
+    case TypeId::Struct: case TypeId::List: case TypeId::LargeList: {
+      std::string name = is_list() ? (id() == TypeId::List ? "list<" : "large_list<") : "struct<";
       for (const auto& f : fields()) {
         if (name.back() != '<') name += ", ";
         name += f.name + ": " + f.type.ToString();
       }
       return name + ">";
     }
-    case TypeId::kMap: return "map<" + key_field().type.ToString() + ", " + item_field().type.ToString() + (keys_sorted() ? ", keys_sorted>" : ">");
+    case TypeId::Map: return "map<" + key_field().type.ToString() + ", " + item_field().type.ToString() + (keys_sorted() ? ", keys_sorted>" : ">");
     case TypeId::Timestamp: {
       std::string name = std::string("timestamp(") + UnitName(unit());
       if (!timezone().empty()) name += ", " + std::string(timezone());
       return name + ")";
     }
-    case TypeId::kTime32: case TypeId::kTime64:
-      return std::string(id() == TypeId::kTime32 ? "time32(" : "time64(") + UnitName(unit()) + ")";
-    case TypeId::kDate64: return "date64";
-    case TypeId::kLargeUtf8: return "large_utf8";
-    case TypeId::kLargeBinary: return "large_binary";
+    case TypeId::Time32: case TypeId::Time64:
+      return std::string(id() == TypeId::Time32 ? "time32(" : "time64(") + UnitName(unit()) + ")";
+    case TypeId::Date64: return "date64";
+    case TypeId::LargeUtf8: return "large_utf8";
+    case TypeId::LargeBinary: return "large_binary";
     case TypeId::Binary: return "binary";
     case TypeId::Int8: return "int8";
     case TypeId::Int16: return "int16";
@@ -156,11 +156,11 @@ std::size_t ValueBitWidth(Type type) {
   switch (type.id()) {
     case TypeId::UInt64:
     case TypeId::Float64:
-    case TypeId::kDate64:
+    case TypeId::Date64:
     case TypeId::Timestamp:
-    case TypeId::kTime64:
+    case TypeId::Time64:
     case TypeId::Int64: return 64;
-    case TypeId::kTime32: return 32;
+    case TypeId::Time32: return 32;
     case TypeId::Int8: case TypeId::UInt8: return 8;
     case TypeId::Int16: case TypeId::UInt16: return 16;
     case TypeId::Boolean: return 1;
@@ -264,7 +264,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   auto bitmap_size = end / 8 + (end % 8 != 0);
   std::size_t bytes;
   switch (field.type.id()) {
-    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: case TypeId::kMap: {
+    case TypeId::Struct: case TypeId::List: case TypeId::LargeList: case TypeId::Map: {
       bytes = 0;
       if (!column.children || column.children->type != field.type)
         throw EngineError(ErrorCode::Invalid, "nested children differ from schema");
@@ -282,18 +282,18 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     }
     case TypeId::UInt64:
     case TypeId::Float64:
-    case TypeId::kDate64:
+    case TypeId::Date64:
     case TypeId::Timestamp:
-    case TypeId::kTime64:
+    case TypeId::Time64:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
     case TypeId::UInt32:
     case TypeId::Float32:
     case TypeId::Int32:
-    case TypeId::kTime32:
+    case TypeId::Time32:
     case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
     case TypeId::Decimal128: bytes = CheckedSize(static_cast<std::size_t>(end), column.value_width ? column.value_width : 16); break;
-    case TypeId::kLargeUtf8:
-    case TypeId::kLargeBinary:
+    case TypeId::LargeUtf8:
+    case TypeId::LargeBinary:
     case TypeId::Binary:
     case TypeId::Utf8: {
       bytes = 0;

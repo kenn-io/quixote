@@ -290,7 +290,7 @@ void DictionaryFallback(const std::filesystem::path& dir) {
   }
 }
 void ByteArraySizeStatistics(const std::filesystem::path& dir) {
-  const Schema schema{{{"text", Type::Utf8}, {"raw", Type::Binary()}, {"number", Type::Int64}}};
+  const Schema schema{{{"text", Type::Utf8}, {"raw", Type::Binary}, {"number", Type::Int64}}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
   const std::string wide(160, 'x'), other(160, 'y'), raw("\xff\0", 2);
   constexpr size_t group_rows = 256, rows = 3 * group_rows + 1;

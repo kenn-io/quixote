@@ -57,10 +57,10 @@ Column Make(const Fixture& f, Random& random, const Type& type, uint64_t rows, b
     out.validity = Values(f, valid);
   }
   switch (type.id()) {
-    case TypeId::kStruct:
+    case TypeId::Struct:
       out.children = NestedColumns::Make(f.budget, type, count, [&](size_t i) { return Make(f, random, type.fields()[i].type, count, type.fields()[i].nullable); });
       break;
-    case TypeId::kList: case TypeId::kLargeList: case TypeId::kMap: {
+    case TypeId::List: case TypeId::LargeList: case TypeId::Map: {
       std::vector<int64_t> ends{static_cast<int64_t>(random() % 2)};
       for (uint64_t i = 0; i < count; ++i) ends.push_back(ends.back() + static_cast<int64_t>(random() % 3));
       out.offset_width = type.offset_width();
@@ -71,7 +71,7 @@ Column Make(const Fixture& f, Random& random, const Type& type, uint64_t rows, b
       });
       break;
     }
-    case TypeId::Utf8: case TypeId::kLargeBinary: {
+    case TypeId::Utf8: case TypeId::LargeBinary: {
       std::string bytes;
       std::vector<int64_t> ends{0};
       for (const auto& text : Pick<std::string>(random, count, {"", "a", "ab", "b", std::string(1, '\0'), std::string("a\0", 2),
@@ -125,7 +125,7 @@ int Sign(int value) { return int(value > 0) - int(value < 0); }
 void KeysOrderAndDecode() {
   const auto pair = Type::Struct({{"a", Type::Int32}, {"b", Type::Utf8}});
   const std::vector<Type> types{
-      Type::List(Type::Int32), Type::LargeList(Type::Int8), Type::List(Type::Utf8), Type::List(Type::LargeBinary()),
+      Type::List(Type::Int32), Type::LargeList(Type::Int8), Type::List(Type::Utf8), Type::List(Type::LargeBinary),
       Type::List(Type::Boolean), Type::List(Type::Float32), Type::List(Type::Float64), Type::List(Type::Decimal128(38, 0)),
       Type::List(Type::UInt64), Type::List(Type::List(Type::UInt16)), Type::List(pair), pair, Type::Map(Type::Utf8, Type::Int64),
       Type::Struct({{"l", Type::List(Type::Int64)}, {"s", pair}, {"x", Type::Boolean}, {"d", Type::Float64}})};
@@ -350,14 +350,14 @@ void SearchesAndJoinsStopWithTheirQuery() {
   const std::vector columns{Make(f, random, numbers, 20), Make(f, random, texts, 20)};
   const auto one = Lit(int64_t{1}).Cast(Type::Int32), text = LitUtf8("a"), n = Col("n"), t = Col("t");
   const std::vector<std::pair<Expr, Expr>> pairs{
-      {n, one}, {n, LitNull(Type::Int32)}, {t, text}, {t, LitNull(Type::Utf8)}, {n.Slice(Lit(int64_t{1})), one}, {ListPack({LitNull(Type::Int32)}), one}};
+      {n, one}, {n, LitNull(Type::Int32)}, {t, text}, {t, LitNull(Type::Utf8)}, {n.SliceRange(0), one}, {ListPack({LitNull(Type::Int32)}), one}};
   std::vector<Expr> searches;
   for (const auto& [list, value] : pairs) {
     searches.push_back(ExprAccess::ListPosition(list, value).Alias("c" + std::to_string(searches.size())));
     searches.push_back(ExprAccess::ListAny(list, value, ExprAccess::kBefore).Alias("c" + std::to_string(searches.size())));
   }
   const auto nested = ListPack({n, n});
-  for (const auto& list : {n, t, n.Slice(Lit(int64_t{1})), ListPack({one}), nested})
+  for (const auto& list : {n, t, n.SliceRange(0), ListPack({one}), nested})
     searches.push_back(ExprAccess::ListConcat(list, list, true).Alias("c" + std::to_string(searches.size())));
   const auto plan = BindSelect(input, searches);
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});

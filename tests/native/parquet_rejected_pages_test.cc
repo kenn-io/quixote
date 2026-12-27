@@ -176,7 +176,7 @@ int main() {
   // filtered in place, and the last encoding is decoded first.
   const std::vector<std::string> some{"a", "", "bc", ""};
   const auto text_entries = MakePage(2, 2, Plain, PlainStrings({"x", "yz"}));
-  for (auto type : {Type::Utf8, Type::LargeUtf8()}) {
+  for (auto type : {Type::Utf8, Type::LargeUtf8}) {
     const auto text = Chunk({text_entries, coded, MakePage(0, 4, DeltaLength, DeltaStrings(some, false)), MakePage(0, 4, Plain, PlainStrings(some)), coded});
     CHECK(Read(text, type, 16, false, 0) == "skip 4; matches 10; matches 10; skip 4");
   }

@@ -160,7 +160,7 @@ std::vector<std::optional<bool>> BoolValues(const Table& table, std::size_t colu
 
 std::vector<std::optional<std::string>> StringValues(const Table& table, std::size_t column) {
   const auto id = table.schema().fields[column].type.id();
-  CHECK(id == TypeId::Utf8 || id == TypeId::kLargeUtf8);
+  CHECK(id == TypeId::Utf8 || id == TypeId::LargeUtf8);
   std::vector<std::optional<std::string>> out;
   for (const auto& batch : table.batches()) {
     const auto& data = detail::Columns(batch)[column];

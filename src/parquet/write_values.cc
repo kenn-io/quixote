@@ -35,7 +35,7 @@ auto WithWord(Type type, const Visit& visit) {
 
 size_t WordSize(Type type) {
   if (type.has_byte_offsets()) return 0;
-  return type == Type::Date64() ? 4 : std::max<size_t>(ValueBitWidth(type) / 8, 4);
+  return type == Type::Date64 ? 4 : std::max<size_t>(ValueBitWidth(type) / 8, 4);
 }
 
 void AppendWords(Type type, const std::byte* values, const uint8_t* valid, size_t index, size_t count, Bytes& words) {
@@ -76,7 +76,7 @@ void AppendWords(Type type, const std::byte* values, const uint8_t* valid, size_
     return lane == 4 ? append(int32_t{}, checked) : append(int64_t{}, checked);
   }
   switch (type.id()) {
-    case TypeId::kDate64:
+    case TypeId::Date64:
       return append(int64_t{}, [](int64_t value) {
         if (value % 86400000) throw EngineError(ErrorCode::Invalid, "Parquet DATE requires midnight Date64 values");
         const auto day = value / 86400000;
@@ -231,7 +231,7 @@ ValueEncoding EncodePageValues(Type type, const PageValues& values, bool first_p
   if (values.lane) {
     Bytes delta(resource), ids(resource);
     if constexpr (std::endian::native == std::endian::little) {
-      if ((type == Type::Int32 || type == Type::Date64() || type.id() == TypeId::kTime32) && TryEncodeDelta(output, 32, delta))
+      if ((type == Type::Int32 || type == Type::Date64 || type.id() == TypeId::Time32) && TryEncodeDelta(output, 32, delta))
         best = Delta;
     }
     const auto limit = best == Delta ? delta.size() : output.size();

@@ -1336,9 +1336,9 @@ void ACancelReachesASourceThatWaitsForAJoin() {
 // Which filters turn into hints. The table is empty; only the request counts.
 void FiltersBecomeHints() {
   const Schema typed{{{"i8", Type::Int8}, {"i32", Type::Int32}, {"i64", Type::Int64}, {"u8", Type::UInt8},
-                      {"u64", Type::UInt64}, {"d32", Type::Date32}, {"d64", Type::Date64()}, {"f", Type::Float64},
+                      {"u64", Type::UInt64}, {"d32", Type::Date32}, {"d64", Type::Date64}, {"f", Type::Float64},
                       {"dec", Type::Decimal128(10, 2)}, {"ts", Type::TimestampUs()}, {"s", Type::Utf8},
-                      {"b", Type::Boolean}, {"ls", Type::LargeUtf8()}, {"bin", Type::Binary()}}, {}};
+                      {"b", Type::Boolean}, {"ls", Type::LargeUtf8}, {"bin", Type::Binary}}, {}};
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 16 << 20);
   std::string seen;

@@ -141,7 +141,7 @@ Int128 ToDiffUnitTicks(int64_t raw, Type type, IntervalUnit unit) {
       default: return raw;
     }
   }
-  const int64_t src_tps = type == Type::Date64() ? 1000 : TicksPerSecond(type.unit());
+  const int64_t src_tps = type == Type::Date64 ? 1000 : TicksPerSecond(type.unit());
   if (unit == IntervalUnit::Hour || unit == IntervalUnit::Minute || unit == IntervalUnit::Second) {
     const int64_t sec_mult = unit == IntervalUnit::Hour ? 3600 : unit == IntervalUnit::Minute ? 60 : 1;
     return FloorQuotient(raw, src_tps * sec_mult);
@@ -183,7 +183,7 @@ bool DiffTemporalValues(int64_t end_raw, Type end_type, int64_t start_raw, Type 
 class EpochOf {
  public:
   explicit EpochOf(const Type& type)
-      : days_(type == Type::Date32), second_(type == Type::Date64() ? 1000 : days_ ? 1 : TicksPerSecond(type.unit())) {}
+      : days_(type == Type::Date32), second_(type == Type::Date64 ? 1000 : days_ ? 1 : TicksPerSecond(type.unit())) {}
   double operator()(int64_t ticks) const { return days_ ? static_cast<double>(ticks) * 86400 : static_cast<double>(ticks) / second_; }
 
  private:

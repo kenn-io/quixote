@@ -79,7 +79,7 @@ std::string DecodeAs(const std::vector<uint8_t>& bytes, uint32_t rows, Path path
     std::pmr::vector<int16_t> levels(&resource);
     std::pmr::vector<uint32_t> indices(&resource);
     ZstdDecoder zstd(budget);
-    ColumnReader reader(budget, zstd, sizeof(Offset) == 8 ? Type::LargeUtf8() : Type::Utf8, nullable, rows, Codec::Uncompressed, {0, false});
+    ColumnReader reader(budget, zstd, sizeof(Offset) == 8 ? Type::LargeUtf8 : Type::Utf8, nullable, rows, Codec::Uncompressed, {0, false});
     const StringPredicate nonempty = [] { StringPredicate p; p.require_empty = false; return p; }();
     if (path >= Path::Filter) reader.SetStringFilter({&nonempty, 1}, path != Path::Filter);
     if (path == Path::Lengths || path == Path::SelectLengths || path == Path::FilterLengths) reader.ProjectLengths();

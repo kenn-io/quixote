@@ -35,9 +35,9 @@ class QUIXOTE_EXPORT Value {
   static Value Float32(std::same_as<float> auto value) { return {Type::Float32, std::bit_cast<int32_t>(value), {}}; }
   static Value Boolean(std::same_as<bool> auto value) { return {Type::Boolean, value, {}}; }
   static Value Utf8(std::string_view text) { return {Type::Utf8, 0, std::string(text)}; }
-  static Value LargeUtf8(std::string_view text) { return {Type::LargeUtf8(), 0, std::string(text)}; }
-  static Value Binary(std::string_view bytes) { return {Type::Binary(), 0, std::string(bytes)}; }
-  static Value LargeBinary(std::string_view bytes) { return {Type::LargeBinary(), 0, std::string(bytes)}; }
+  static Value LargeUtf8(std::string_view text) { return {Type::LargeUtf8, 0, std::string(text)}; }
+  static Value Binary(std::string_view bytes) { return {Type::Binary, 0, std::string(bytes)}; }
+  static Value LargeBinary(std::string_view bytes) { return {Type::LargeBinary, 0, std::string(bytes)}; }
   static Value Utf8(std::nullptr_t) = delete;
   static Value LargeUtf8(std::nullptr_t) = delete;
   static Value Binary(std::nullptr_t) = delete;

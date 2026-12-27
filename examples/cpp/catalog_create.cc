@@ -98,7 +98,7 @@ int main() {
   session.Execute("CREATE TABLE shop.eu.orders (id BIGINT NOT NULL, amount BIGINT)");
   session.Execute("INSERT INTO shop.eu.orders VALUES (1, 20), (2, 35), (3, 80)");
   const auto copied = session.Execute("CREATE TABLE shop.eu.large AS SELECT id, amount FROM shop.eu.orders WHERE amount > 30");
-  std::cout << "large=" << copied.rows_affected << '\n';
+  std::cout << "large=" << *copied.rows_affected << '\n';
   session.Execute("DROP TABLE shop.eu.orders");
   session.Execute("DROP TABLE IF EXISTS shop.eu.orders");
   try {

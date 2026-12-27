@@ -4207,7 +4207,7 @@ void PartitionedSingleTextKeyHandoverAndSpill() {
   const std::string first = "ordinarykeys-123";
   const std::string second = "EFjLVIcoc!/)/r{8";
   const Schema schema{{
-      {"k", Type::LargeUtf8(), true, {}},
+      {"k", Type::LargeUtf8, true, {}},
       {"v", Type::Int64, true, {}},
       {"s", Type::Utf8, true, {}},
       {"tag", Type::Utf8, false, {}},

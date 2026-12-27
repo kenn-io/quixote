@@ -739,7 +739,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::DateAddDays: {
           // ReadLane widens both inputs to Int128 before addition.
-          const bool millis = expr.type == Type::Date64();
+          const bool millis = expr.type == Type::Date64;
           const auto days = ReadLane(left, row) + ReadLane(right, row) * (millis ? day_us / 1000 : 1);
           failed = millis ? days < INT64_MIN || days > INT64_MAX : days < INT32_MIN || days > INT32_MAX;
           if (!failed) out.values[row] = static_cast<int64_t>(days);
@@ -747,7 +747,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::DateDiffDays: {
           const auto days = [&](const Vector& v, Type t) {
-            return FloorQuotient(static_cast<int64_t>(ReadLane(v, row)), t == Type::Date64() ? day_us / 1000 : 1);
+            return FloorQuotient(static_cast<int64_t>(ReadLane(v, row)), t == Type::Date64 ? day_us / 1000 : 1);
           };
           out.values[row] = days(left, expr.left->type) - days(right, expr.right->type);
           break;
@@ -828,7 +828,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.strings[row] = !expr.right ? Substring(text_at(row), expr.value, expr.length)
               : Substring(text_at(row), ReadLane(right, row), expr.otherwise ? ReadLane(other, row) : Int128{1} << 100);
           break;
-        case Op::Slice: out.strings[row] = SliceString(text_at(row), ReadLane(right, row), ReadLane(expr.otherwise ? other : right, row)); break;
+        case Op::Slice: {
+          const auto [first, last] = SlicePositions(expr.value, ReadLane(right, row), ReadLane(expr.otherwise ? other : right, row));
+          out.strings[row] = SliceString(text_at(row), first, last);
+          break;
+        }
         case Op::Left: {
           const auto n = ReadLane(right, row);
           const bool neg = n < 0;

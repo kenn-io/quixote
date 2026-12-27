@@ -189,6 +189,19 @@ Expr Expression(nb::handle input) {
 Expr Named(nb::handle input) {
   return PyUnicode_Check(input.ptr()) ? Col(nb::cast<std::string>(input)) : Expression(input);
 }
+// The second value of a statistic such as corr(). A string is a name in select() and a text in concat(), so say which.
+Expr Variable(nb::handle input) {
+  if (PyUnicode_Check(input.ptr())) throw nb::type_error("x must be an expression, such as quixote.col('x') for a column");
+  return Expression(input);
+}
+// A position in a list or a text.
+Expr Position(nb::handle input) {
+  if (nb::isinstance<Expr>(input)) return nb::cast<Expr>(input);
+  if (!PyLong_Check(input.ptr()) || PyBool_Check(input.ptr())) throw nb::type_error("a position must be an integer or an expression");
+  const auto position = PyLong_AsLongLong(input.ptr());
+  if (PyErr_Occurred()) throw nb::python_error();
+  return Lit(static_cast<int64_t>(position));
+}
 std::optional<Expr> OptionalExpression(nb::handle input) {
   if (input.is_none()) return std::nullopt;
   return Expression(input);
@@ -796,7 +809,7 @@ void Bind(nb::module_& module) {
       return "Session(query_memory_limit=" + std::to_string(self.value->query_memory_limit()) + ")";
     })
     .def("from_arrow", FromArrow, "input"_a,
-         "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nA table or an array can execute repeatedly, a stream or a reader once.\nQuixote Result/Batch inputs reuse their immutable owners.")
+         "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nA table or an array can execute repeatedly, a stream or a reader once.\nQuixote Table and Batch inputs reuse their immutable owners.")
     .def("from_polars", FromPolars, "df"_a,
          "Import a Polars DataFrame or Series via the Arrow PyCapsule interface without requiring Polars.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
@@ -840,7 +853,7 @@ void Bind(nb::module_& module) {
       if (!primary_key.is_none() && key.empty()) throw nb::value_error("a primary key needs at least one column");
       RegisterSource(self, std::move(name), source, key);
     }, "name"_a, "source"_a, nb::kw_only(), "primary_key"_a = nb::none(),
-         "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
+         "Register a SQL table name. source is a Query, Table, Batch, Arrow PyCapsule producer,\n"
          "or a Parquet or Vortex file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
          "Registering an existing name replaces it.\n"
          "primary_key names columns whose values are unique and never null. It is a promise, not a check:\n"
@@ -881,7 +894,7 @@ void Bind(nb::module_& module) {
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle tables, nb::handle memory,
-                       nb::handle contexts, bool profile, bool python_tables) -> nb::object {
+                       nb::handle contexts, bool profile, bool python_tables) {
       CheckSignals();
       if (python_tables && !tables.is_none()) {
         throw nb::value_error("python_tables=True cannot be combined with explicit tables=");
@@ -900,21 +913,17 @@ void Bind(nb::module_& module) {
           };
         }
       }
-      auto result = [&] {
-        Starting starting;
-        WithoutGil unlock;
-        return sql::ExecuteScript(*self.value, script, extra, options, resolver);
-      }();
-      if (!result.table) return nb::none();
-      return nb::cast(std::move(*result.table));
+      Starting starting;
+      WithoutGil unlock;
+      return sql::ExecuteScript(*self.value, script, extra, options, resolver);
     }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "memory_limit"_a = nb::none(),
        "max_contexts"_a = nb::none(), "profile"_a = false, "python_tables"_a = false,
        "Run one or more semicolon-separated SQL statements, including CREATE/DROP VIEW,\n"
        "CREATE TABLE AS, DROP TABLE and COPY. Each statement commits on its own.\n"
        "Pass python_tables=True (when tables is omitted) to resolve missing unqualified names\n"
        "from the caller's Python scope (except inside CREATE VIEW).\n"
-       "Returns the last statement's Result, or None if that statement is not a query. A query that\n"
-       "finds nothing returns a Result without rows.")
+       "Returns a SqlExecutionResult for the last statement: the table of a query, or how many rows\n"
+       "another statement has added, changed or removed.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
     .def("close", [](PySession& self) { CloseNow(*self.value); })
     .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)
@@ -1035,12 +1044,20 @@ void Bind(nb::module_& module) {
       return key.is_none() ? self.MapGet(std::nullopt) : self.MapGet(Expression(key));
     }, nb::arg("key").none())
     .def("list_length", &Expr::ListLength)
-    .def("list_element", [](const Expr& self, nb::handle i) {
-      if (!PyLong_Check(i.ptr()) || PyBool_Check(i.ptr())) throw nb::type_error("list index must be an integer");
-      auto index = PyLong_AsLongLong(i.ptr());
+    .def("__getitem__", [](const Expr& self, nb::handle at) {
+      if (PySlice_Check(at.ptr())) {
+        if (!at.attr("step").is_none()) throw nb::value_error("the slice of an expression cannot have a step");
+        const nb::object begin = at.attr("start"), end = at.attr("stop");
+        return self.SliceRange(begin.is_none() ? Lit(int64_t{0}) : Position(begin), end.is_none() ? std::nullopt : std::optional(Position(end)));
+      }
+      if (!PyLong_Check(at.ptr()) || PyBool_Check(at.ptr()))
+        throw nb::type_error("write e[0] for an element of a list, and e[0:2] for a part of a list or text. "
+                             "struct_field() has the fields of a struct and map_get() the items of a map");
+      const auto index = PyLong_AsLongLong(at.ptr());
       if (PyErr_Occurred()) throw nb::python_error();
       return self.ListElement(index);
-    }, "index"_a)
+    }, "at"_a, "e[0] is the first element of a list, and e[-1] the last one. e[0:2] has the first two elements of a list, or\n"
+               "characters of a text. The ends of a slice can be expressions.")
     .def("list_contains", [](const Expr& self, nb::handle v) {
       return v.is_none() ? self.ListContains(std::nullopt) : self.ListContains(Expression(v));
     }, nb::arg("value").none())
@@ -1068,9 +1085,6 @@ void Bind(nb::module_& module) {
     .def("substr", [](const Expr& self, nb::handle start, nb::handle length) {
       return self.Substr(Expression(start), OptionalExpression(length));
     }, "start_1based"_a, "length"_a = nb::none())
-    .def("slice", [](const Expr& self, nb::handle first, nb::handle last) {
-      return self.Slice(Expression(first), OptionalExpression(last));
-    }, "first"_a, "last"_a = nb::none())
     .def("is_in", [](const Expr& self, nb::sequence items) {
       std::vector<InValue> values;
       values.reserve(nb::len(items));
@@ -1129,7 +1143,8 @@ void Bind(nb::module_& module) {
     .def("stddev_pop", &Expr::StddevPop)
     .def("var_samp", &Expr::VarSamp)
     .def("var_pop", &Expr::VarPop)
-    .def("any_value", &Expr::AnyValue)
+    .def("any_value", &Expr::AnyValue, nb::kw_only(), "ignore_nulls"_a = true,
+         "The value of any row of a group. With ignore_nulls it is only null if all are.")
     .def("median", &Expr::Median,
          "The middle value. Between two middle values it is halfway, or the lower one for strings and booleans.")
     .def("quantile_cont", &Expr::QuantileCont, "fraction"_a,
@@ -1141,8 +1156,8 @@ void Bind(nb::module_& module) {
     }, "separator"_a = ",", nb::kw_only(), "order_by"_a = nb::none(),
          "Join the non-null strings of a group. Without order_by they can come in any order.")
     .def("first", [](const Expr& e, nb::handle order_by) { return e.First(SortKeys(order_by)); },
-         nb::kw_only(), "order_by"_a = nb::none(),
-         "The value in the first row of a group, which can be null. Without order_by it is any row.")
+         nb::kw_only(), "order_by"_a,
+         "The value in the first row of a group in an order, which can be null. For any row, use any_value().")
     .def("last", [](const Expr& e, nb::handle order_by) { return e.Last(SortKeys(order_by)); },
          nb::kw_only(), "order_by"_a,
          "The value in the last row of a group in an order, which can be null.")
@@ -1150,11 +1165,11 @@ void Bind(nb::module_& module) {
          "The value in the row where by is least. Rows where either is null do not count.")
     .def("arg_max", [](const Expr& e, nb::handle by) { return e.ArgMax(Named(by)); }, "by"_a,
          "The value in the row where by is greatest. Rows where either is null do not count.")
-    .def("corr", [](const Expr& e, nb::handle x) { return e.Corr(Named(x)); }, "x"_a,
+    .def("corr", [](const Expr& e, nb::handle x) { return e.Corr(Variable(x)); }, "x"_a,
          "The correlation with x over the rows where both are present.")
-    .def("covar_pop", [](const Expr& e, nb::handle x) { return e.CovarPop(Named(x)); }, "x"_a)
-    .def("covar_samp", [](const Expr& e, nb::handle x) { return e.CovarSamp(Named(x)); }, "x"_a)
-    .def("regr_slope", [](const Expr& e, nb::handle x) { return e.RegrSlope(Named(x)); }, "x"_a,
+    .def("covar_pop", [](const Expr& e, nb::handle x) { return e.CovarPop(Variable(x)); }, "x"_a)
+    .def("covar_samp", [](const Expr& e, nb::handle x) { return e.CovarSamp(Variable(x)); }, "x"_a)
+    .def("regr_slope", [](const Expr& e, nb::handle x) { return e.RegrSlope(Variable(x)); }, "x"_a,
          "The slope of the least-squares line through the pairs of x and this value.")
     .def("list_agg", [](const Expr& e, nb::handle order_by) { return e.ListAgg(SortKeys(order_by)); },
          nb::kw_only(), "order_by"_a = nb::none(),
@@ -1301,7 +1316,7 @@ void Bind(nb::module_& module) {
   define_frame("groups_between", WindowFrame::Unit::Groups,
       "A frame between two offsets counted in groups of rows with equal order keys.");
   module.def("count_rows", CountRows, "Count selected rows, including null values. Empty input returns zero.");
-  nb::class_<PyQuery>(module, "Query", "Immutable bound query. Plan methods return new queries; collect/stream/sink execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
+  nb::class_<PyQuery>(module, "Query", "Immutable bound query. Plan methods return new queries; collect/stream/write execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
     .def_prop_ro("schema", [](const PyQuery& self) -> Schema { return self.value->schema(); },
                  "Independent output schema snapshot; does not execute or retain output buffers.")
     .def("filter", [](const PyQuery& self, Expr predicate) {
@@ -1356,12 +1371,16 @@ void Bind(nb::module_& module) {
       else if (how == "right_anti") type = JoinType::RightAnti;
       else if (how == "cross") type = JoinType::Cross;
       else throw nb::value_error("unknown join type");
-      auto left = ColumnNames(on.is_none() ? left_on : on);
-      auto right = ColumnNames(on.is_none() ? right_on : on);
-      return std::make_unique<PyQuery>(self.value->Join(*other.value, std::move(left), std::move(right),
+      if (!on.is_none())
+        return std::make_unique<PyQuery>(self.value->JoinUsing(*other.value, ColumnNames(on), type, std::move(filter),
+            std::move(suffix)), self.session);
+      return std::make_unique<PyQuery>(self.value->Join(*other.value, ColumnNames(left_on), ColumnNames(right_on),
           type, std::move(filter), std::move(suffix)), self.session);
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "left_on"_a = nb::none(),
-       "right_on"_a = nb::none(), "how"_a = "inner", "filter"_a = nb::none(), "suffix"_a = "_right")
+       "right_on"_a = nb::none(), "how"_a = "inner", "filter"_a = nb::none(), "suffix"_a = "_right",
+       "Join by columns with equal values. With on, each key is one column of the result, before all others, as with\n"
+       "USING in SQL. With left_on and right_on, the keys of both sides stay. A column of the other query whose name\n"
+       "is taken gets the suffix.")
     .def("asof_join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object by, nb::object left_on,
                          nb::object right_on, nb::object left_by, nb::object right_by, std::string direction,
                          nb::object within, bool strict, std::string suffix) {
@@ -1414,31 +1433,14 @@ void Bind(nb::module_& module) {
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
        "frame"_a = nb::none(),
        "Append named window functions over a partition, optional ordering and frame.")
-    .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
-      std::vector<SortKey> keys;
-      for (nb::handle name : names) {
-        if (!PyUnicode_Check(name.ptr())) throw nb::type_error("sort keys must be column names");
-        keys.push_back({nb::cast<std::string>(name), false, nulls_first});
-      }
-      if (PyBool_Check(descending.ptr())) {
-        for (auto& key : keys) key.descending = descending.ptr() == Py_True;
-      } else {
-        nb::object directions = nb::steal(PySequence_Fast(descending.ptr(), "descending must be a bool or a sequence of bools"));
-        if (!directions.is_valid()) throw nb::python_error();
-        if (static_cast<std::size_t>(PySequence_Fast_GET_SIZE(directions.ptr())) != keys.size())
-          throw nb::value_error("descending must have one bool per sort key");
-        for (std::size_t i = 0; i < keys.size(); ++i) {
-          auto* direction = PySequence_Fast_GET_ITEM(directions.ptr(), i);
-          if (!PyBool_Check(direction)) throw nb::type_error("descending must contain only bools");
-          keys[i].descending = direction == Py_True;
-        }
-      }
-      return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
-    }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
-       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
+    .def("sort", [](const PyQuery& self, nb::args by) {
+      return std::make_unique<PyQuery>(self.value->Sort(SortKeys(by)), self.session);
+    }, "by"_a,
+       "Stable sort by columns: names, or SortKey objects for another direction or place of nulls.\n"
+       "Consumes all input before output. A sort that does not fit the query budget needs a spill directory.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
-    .def("sink_parquet", [](const PyQuery& self, nb::handle path,
+    .def("write_parquet", [](const PyQuery& self, nb::handle path,
                             const std::string& compression, nb::handle compression_level,
                             nb::typed<nb::handle, int> row_group_rows,
                             nb::typed<nb::handle, int> page_rows, bool overwrite, nb::handle memory, nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
@@ -1470,7 +1472,7 @@ void Bind(nb::module_& module) {
     }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "compression_level"_a = nb::none(), "row_group_rows"_a = 131072,
        "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\ncompression_level is for zstd only, from 1 (the default) to 22.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
-    .def("sink_vortex", [](const PyQuery& self, nb::handle path, bool overwrite, nb::handle memory,
+    .def("write_vortex", [](const PyQuery& self, nb::handle path, bool overwrite, nb::handle memory,
                            nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_VORTEX
       const auto native_path = FilePath(path);
@@ -1490,7 +1492,7 @@ void Bind(nb::module_& module) {
       CheckSignals(); const auto options = Options(memory, contexts, profile);
       return Run([&] { return detail::QueryAccess::StartCollect(*self.value, options); });
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
-       "Execute and retain a Result. Complete output must fit the query working budget.\nmemory_limit overrides the session default; max_contexts is a positive CPU-context cap.\nUse stream() when the output would not fit. Python waits are interruptible.")
+       "Execute and retain a Table. Complete output must fit the query working budget.\nmemory_limit overrides the session default; max_contexts is a positive CPU-context cap.\nUse stream() when the output would not fit. Python waits are interruptible.")
     .def("to_arrow", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
       auto pyarrow = ImportOptional("pyarrow", "to_arrow");
       CheckSignals(); const auto options = Options(memory, contexts, profile);
@@ -1519,9 +1521,8 @@ void Bind(nb::module_& module) {
       return std::make_unique<PyStream>(self.value->Stream(options), self.session);
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Start bounded batch production. Iterate the single cursor or export it through Arrow.\nRetaining delivered batches does not block later pulls. Close or use a with block.\nmemory_limit and max_contexts have the same meaning as in collect().");
-  auto query_type = module.attr("Query");
-  query_type.attr("write_parquet") = query_type.attr("sink_parquet");
-  query_type.attr("write_vortex") = query_type.attr("sink_vortex");
+  // Without this, Python would take __getitem__ for a sequence without an end.
+  module.attr("Expr").attr("__iter__") = nb::none();
   nb::class_<PyGroupedQuery>(module, "GroupedQuery", "Grouped query builder; agg binds its reductions and returns a Query.")
     .def("agg", [](const PyGroupedQuery& self, nb::args expressions) {
       std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
@@ -1550,7 +1551,15 @@ void Bind(nb::module_& module) {
     .def_ro("cpu_threads", &QueryProfile::cpu_threads)
     .def_ro("io_threads", &QueryProfile::io_threads)
     .def_ro("spans_dropped", &QueryProfile::spans_dropped);
-  nb::class_<Table>(module, "Result", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
+  nb::class_<SqlExecutionResult>(module, "SqlExecutionResult", "What execute() returns for the last statement of a script.")
+    .def_ro("table", &SqlExecutionResult::table, "The rows of a query, also if there are none. None for other statements.")
+    .def_ro("rows_affected", &SqlExecutionResult::rows_affected,
+            "How many rows the statement has added, changed or removed. None for a query and for COPY.")
+    .def("__repr__", [](const SqlExecutionResult& self) {
+      const auto rows = self.rows_affected ? std::to_string(*self.rows_affected) : "None";
+      return "SqlExecutionResult(table=" + (self.table ? "Table(" + std::to_string(self.table->num_rows()) + " rows)" : "None") + ", rows_affected=" + rows + ")";
+    });
+  nb::class_<Table>(module, "Table", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
     .def_prop_ro("profile", &Table::profile)
     .def_prop_ro("num_rows", &Table::num_rows)
     .def_prop_ro("schema", [](const Table& self) { return self.schema(); })
@@ -1566,7 +1575,7 @@ void Bind(nb::module_& module) {
       return ImportOptional("polars", "to_polars").attr("DataFrame")(self);
     }, "Return a Polars DataFrame through the Arrow C Stream interface. Requires polars.\nPolars copies types that it stores in another way. Buffers that it shares count toward runtime\nheld_bytes until released.")
     .def("__repr__", [](const Table& self) {
-      return "Result(num_rows=" + std::to_string(self.num_rows()) +
+      return "Table(num_rows=" + std::to_string(self.num_rows()) +
              ", schema=" + FormatSchemaSummary(self.schema()) + ")";
     })
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());

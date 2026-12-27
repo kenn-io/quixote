@@ -52,7 +52,7 @@ void SplitText(std::string_view text, std::string_view separator, std::pmr::vect
 // character. A negative length takes the characters before `start`.
 std::string_view Substring(std::string_view text, int64_t start, int64_t length);
 std::string_view Substring(std::string_view text, Int128 start, Int128 length);
-// Characters `first` to `last`, both included. Negative positions count from the end.
+// Characters `first` to `last`, as SlicePositions() gives them.
 std::string_view SliceString(std::string_view text, Int128 first, Int128 last);
 std::string_view LeftString(std::string_view text, uint64_t count, bool negative);
 std::string_view RightString(std::string_view text, uint64_t count, bool negative);

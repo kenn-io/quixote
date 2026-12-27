@@ -2130,13 +2130,13 @@ void NumericPartitions::Finish() {
 }
 
 const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
-  static const Schema wide{{{"partial", Type::LargeBinary(), false, {}}}, {}};
+  static const Schema wide{{{"partial", Type::LargeBinary, false, {}}}, {}};
   const auto large = [](const auto& e) {
     return e->type.offset_width() == 8 || e->type.is_nested() ||
            (IsDistinctAggregate(e->op) && e->left->type.offset_width() == 8);
   };
   if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large)) return wide;
-  static const Schema schema{{{"partial", Type::Binary(), false, {}}}, {}};
+  static const Schema schema{{{"partial", Type::Binary, false, {}}}, {}};
   return schema;
 }
 

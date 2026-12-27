@@ -55,7 +55,8 @@ class QUIXOTE_EXPORT Expr {
   Expr StddevPop() const;
   Expr VarSamp() const;
   Expr VarPop() const;
-  Expr AnyValue() const;
+  // The value of any row of a group. With `ignore_nulls` it is only null if all are.
+  Expr AnyValue(bool ignore_nulls = true) const;
   // The middle value, or halfway between the two middle ones where the type allows it.
   Expr Median() const;
   // The value below which `fraction` of the values lie, from 0 to 1. The continuous
@@ -66,9 +67,8 @@ class QUIXOTE_EXPORT Expr {
   // Without an order the values can come in any.
   Expr StringAgg(std::string separator = ",", std::vector<SortKey> order_by = {}) const;
   Expr ListAgg(std::vector<SortKey> order_by = {}) const;
-  // The value in the first row of a group, which can be null. Without an order it is any row.
-  Expr First(std::vector<SortKey> order_by = {}) const;
-  // The value in the last row of a group in an order, which it needs. It can be null.
+  // The value in the first or last row of a group in an order, which they need. It can be null.
+  Expr First(std::vector<SortKey> order_by) const;
   Expr Last(std::vector<SortKey> order_by) const;
   // The value in the row where `by` is least or greatest. Rows where either is null do not count.
   Expr ArgMin(Expr by) const;
@@ -165,6 +165,7 @@ class QUIXOTE_EXPORT Expr {
   Expr MapGet(Expr key) const;
   Expr MapGet(std::nullopt_t) const;
   Expr ListLength() const;
+  // Positions in a list count from zero, and negative ones from the end. Null if there is no such element.
   Expr ListElement(int64_t index) const;
   Expr ListContains(Expr needle) const;
   Expr ListContains(std::nullopt_t) const;
@@ -192,9 +193,11 @@ class QUIXOTE_EXPORT Expr {
   // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;
-  // Characters `first` to `last` of a string, or these elements of a list, both included. Positions
-  // start at one, and negative ones count from the end.
-  Expr Slice(Expr first, std::optional<Expr> last = {}) const;
+  // The characters of a string, or the elements of a list, from `begin` up to but not including `end`, or all that
+  // follow. Positions count from zero, and negative ones from the end, as in Python: SliceRange(0, 2) has the first two
+  // and SliceRange(-2) the last two.
+  Expr SliceRange(int64_t begin, std::optional<int64_t> end = {}) const;
+  Expr SliceRange(Expr begin, std::optional<Expr> end = {}) const;
   Expr Left(Expr count) const;
   Expr Right(Expr count) const;
   Expr LPad(Expr length, std::optional<Expr> pad = {}) const;

@@ -16,7 +16,7 @@ ArrowFieldHint HintFor(const Field& field) {
   CheckStack();
   ArrowFieldHint hint{field.name, field.type.id()};
   for (const auto* child : FieldsInside(field.type)) hint.children.push_back(HintFor(*child));
-  if (field.type.id() == TypeId::kMap) hint.children = {{"entries", {}, false, std::move(hint.children)}};
+  if (field.type.id() == TypeId::Map) hint.children = {{"entries", {}, false, std::move(hint.children)}};
   return hint;
 }
 
@@ -45,7 +45,7 @@ std::shared_ptr<const ConstantColumn> MakeConstant(const ParquetColumn& column, 
 }  // namespace
 
 std::vector<const Field*> FieldsInside(const Type& type) {
-  if (type.id() == TypeId::kMap) return {&type.key_field(), &type.item_field()};
+  if (type.id() == TypeId::Map) return {&type.key_field(), &type.item_field()};
   std::vector<const Field*> fields;
   if (type.is_nested()) for (const auto& field : type.fields()) fields.push_back(&field);
   return fields;

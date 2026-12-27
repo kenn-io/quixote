@@ -293,7 +293,7 @@ void ParallelRowRanges(const std::filesystem::path& root) {
   const StringValue words[]{"x", "hit", {}, "hit", "hit", "", "hit", "hit", "x", "hit"};
   const StringValue bytes[]{"a", "b", "c", "d", {}, "f", "g", "h", "i", "j"};
   schema.fields.push_back({"word", Type::Utf8});
-  schema.fields.push_back({"payload", Type::Binary()});
+  schema.fields.push_back({"payload", Type::Binary});
   std::array columns{Columns(numbers)[0], Columns(numbers)[1],
       MakeStrings(budget, ids.size(), 4, [&](size_t i) { return words[i]; }),
       MakeStrings(budget, ids.size(), 4, [&](size_t i) { return bytes[i]; })};

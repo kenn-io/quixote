@@ -185,8 +185,8 @@ Int128 KeyValue(const Type& type, const Column& col, uint32_t row) {
   switch (type.id()) {
     case TypeId::Boolean: return bits::GetBit(
         reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + row);
-    case TypeId::kLargeBinary:
-    case TypeId::kLargeUtf8:
+    case TypeId::LargeBinary:
+    case TypeId::LargeUtf8:
     case TypeId::Binary:
     case TypeId::Utf8: break;  // Compared directly in the retained batch.
     case TypeId::Float32: return FloatKey(Read<float>(col, row));
@@ -198,11 +198,11 @@ Int128 KeyValue(const Type& type, const Column& col, uint32_t row) {
     case TypeId::UInt32: return Read<uint32_t>(col, row);
     case TypeId::UInt64: return Read<uint64_t>(col, row);
     case TypeId::Int32:
-    case TypeId::kTime32:
+    case TypeId::Time32:
     case TypeId::Date32: return Read<int32_t>(col, row);
-    case TypeId::kDate64:
+    case TypeId::Date64:
     case TypeId::Timestamp:
-    case TypeId::kTime64:
+    case TypeId::Time64:
     case TypeId::Int64: return Read<int64_t>(col, row);
     case TypeId::Decimal128:
       if (col.value_width == 4) return Read<int32_t>(col, row);

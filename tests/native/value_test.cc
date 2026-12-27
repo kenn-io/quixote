@@ -115,7 +115,7 @@ void EachTypeReadsAsItsOwnKind() {
       bytes(Value::LargeUtf8("x"), "x", "x"),
       bytes(Value::LargeBinary("\x01"), "\x01", "01"),
       temporal(Type::Date32, 31, "1970-02-01"),
-      temporal(Type::Date64(), 86400000, "1970-01-02"),
+      temporal(Type::Date64, 86400000, "1970-01-02"),
       temporal(Type::TimestampUs(), -1, "1969-12-31 23:59:59.999999"),
       temporal(Type::Time(TimeUnit::Second), 61, "00:01:01"),
       decimal(Type::Decimal128(10, 2), -1, static_cast<uint64_t>(-5), "-0.05"),
@@ -163,7 +163,7 @@ void AValueFitsItsType() {
   }
   for (const auto end : {INT64_MIN, INT64_MAX}) {
     CHECK(Value::Integer(Type::Int64, end).as_int64() == end);
-    for (const auto& type : {Type::TimestampUs(), Type::Date64()}) CHECK(Value::Temporal(type, end).as_int64() == end);
+    for (const auto& type : {Type::TimestampUs(), Type::Date64}) CHECK(Value::Temporal(type, end).as_int64() == end);
   }
   CHECK(Value::Integer(Type::UInt64, INT64_MAX) == Value::UInt64(INT64_MAX));
   CHECK(Value::Integer(Type::UInt64, UINT64_MAX).as_uint64() == UINT64_MAX);

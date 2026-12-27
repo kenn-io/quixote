@@ -88,7 +88,7 @@ Expr LitFloat32(float value) {
   return detail::ExprAccess::Make({detail::Op::Literal, {}, std::bit_cast<int32_t>(value), Type::Float32});
 }
 Expr LitBinary(std::string_view bytes) {
-  return detail::ExprAccess::Make({detail::Op::Literal, std::string(bytes), 0, Type::Binary()});
+  return detail::ExprAccess::Make({detail::Op::Literal, std::string(bytes), 0, Type::Binary});
 }
 Expr LitTimestamp(TimestampValue value) {
   return detail::ExprAccess::Make({detail::Op::Literal, {}, value.micros,
@@ -97,7 +97,7 @@ Expr LitTimestamp(TimestampValue value) {
 Expr LitTicks(int64_t ticks, Type type) {
   if (type.id() != TypeId::Timestamp && !type.is_time())
     throw EngineError(ErrorCode::Type, "LitTicks requires a Timestamp or time-of-day type");
-  if (type.id() == TypeId::kTime32 && (ticks < INT32_MIN || ticks > INT32_MAX))
+  if (type.id() == TypeId::Time32 && (ticks < INT32_MIN || ticks > INT32_MAX))
     throw EngineError(ErrorCode::Invalid, "time literal out of range for " + type.ToString());
   return detail::ExprAccess::Make({detail::Op::Literal, {}, ticks, std::move(type)});
 }
@@ -137,6 +137,11 @@ Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
 }
 Expr detail::ExprAccess::SliceAt(Expr value, Expr position) {
   return Make({Op::Slice, {}, 0, Type::Utf8, value.node_, position.node_});
+}
+Expr detail::ExprAccess::SqlSlice(Expr value, Expr first, Expr last) {
+  ExprNode node{Op::Slice, {}, 0, Type::Utf8, value.node_, first.node_};
+  node.otherwise = last.node_;
+  return Make(std::move(node));
 }
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
@@ -184,7 +189,7 @@ Expr detail::ExprAccess::AvgDistinct(Expr value) {
   return Make({Op::AvgDistinct, {}, 0, Type::Float64, value.node_});
 }
 Expr detail::ExprAccess::Store(Op op, Expr operand, Int128 order, int64_t required) {
-  ExprNode node{op, {}, required, Type::LargeBinary(), operand.node_};
+  ExprNode node{op, {}, required, Type::LargeBinary, operand.node_};
   node.decimal = order;
   return Make(std::move(node));
 }
@@ -219,6 +224,7 @@ Expr Expr::ListAgg(std::vector<SortKey> order_by) const {
   return detail::ExprAccess::OrderedAggregate(detail::Op::ListAgg, *this, OrderKeys(order_by));
 }
 Expr Expr::First(std::vector<SortKey> order_by) const {
+  if (order_by.empty()) throw EngineError(ErrorCode::Invalid, "first requires an order, because rows have none of their own. For any row, use any_value");
   return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "first");
 }
 Expr Expr::Last(std::vector<SortKey> order_by) const {
@@ -281,7 +287,10 @@ Expr Expr::StddevSamp() const { return detail::ExprAccess::Make({detail::Op::Std
 Expr Expr::StddevPop() const { return detail::ExprAccess::Make({detail::Op::StddevPop, {}, 0, Type::Int64, node_}); }
 Expr Expr::VarSamp() const { return detail::ExprAccess::Make({detail::Op::VarSamp, {}, 0, Type::Int64, node_}); }
 Expr Expr::VarPop() const { return detail::ExprAccess::Make({detail::Op::VarPop, {}, 0, Type::Int64, node_}); }
-Expr Expr::AnyValue() const { return detail::ExprAccess::Make({detail::Op::AnyValue, {}, 0, Type::Int64, node_}); }
+Expr Expr::AnyValue(bool ignore_nulls) const {
+  if (!ignore_nulls) return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, {}, "any_value");
+  return detail::ExprAccess::Make({detail::Op::AnyValue, {}, 0, Type::Int64, node_});
+}
 Expr Expr::Min() const { return detail::ExprAccess::Make({detail::Op::Min, {}, 0, Type::Int64, node_}); }
 Expr Expr::Max() const { return detail::ExprAccess::Make({detail::Op::Max, {}, 0, Type::Int64, node_}); }
 Expr Expr::Less(Expr other) const {
@@ -568,10 +577,10 @@ Expr Expr::IsIn(std::vector<InValue> values) const {
       type = Type::Utf8;
       list->strings.push_back(std::move(*text));
     } else if (auto binary = std::get_if<BinaryValue>(&value)) {
-      type = Type::Binary();
+      type = Type::Binary;
       list->strings.push_back(std::move(binary->bytes));
     } else if (auto date = std::get_if<DateValue>(&value)) {
-      type = Type::Date64();
+      type = Type::Date64;
       list->integers.push_back(date->millis);
     } else if (auto time = std::get_if<TimestampValue>(&value)) {
       type = time->utc ? Type::TimestampUtc() : Type::TimestampUs();
@@ -661,9 +670,12 @@ Expr Expr::Substr(Expr start, std::optional<Expr> length) const {
   if (length) node.otherwise = length->node_;
   return detail::ExprAccess::Make(std::move(node));
 }
-Expr Expr::Slice(Expr first, std::optional<Expr> last) const {
-  detail::ExprNode node{detail::Op::Slice, {}, 0, Type::Utf8, node_, first.node_};
-  node.otherwise = last ? last->node_ : Lit(int64_t{-1}).node_;
+Expr Expr::SliceRange(int64_t begin, std::optional<int64_t> end) const {
+  return SliceRange(Lit(begin), end ? std::optional(Lit(*end)) : std::nullopt);
+}
+Expr Expr::SliceRange(Expr begin, std::optional<Expr> end) const {
+  detail::ExprNode node{detail::Op::Slice, {}, detail::kSliceFromZero | (end ? 0 : detail::kSliceToEnd), Type::Utf8, node_, begin.node_};
+  if (end) node.otherwise = end->node_;
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr Expr::Left(Expr count) const {
@@ -771,7 +783,7 @@ void Promote(Binding& left, Binding& right, bool comparison = false) {
   const auto a = left.field.type, b = right.field.type;
   if (a == b) return;
   if ((a.is_text() && b.is_text()) || (a.is_binary() && b.is_binary()) || (a.is_date() && b.is_date())) {
-    const Type target = a.is_date() ? Type::Date64() : a.offset_width() == 8 ? a : b;
+    const Type target = a.is_date() ? Type::Date64 : a.offset_width() == 8 ? a : b;
     Widen(left, target);
     Widen(right, target);
     return;
@@ -811,12 +823,12 @@ Type NestedCommonType(const Type& a, const Type& b) {
     f.nullable |= g.nullable;
     fields.push_back(std::move(f));
   }
-  if (a.id() == TypeId::kMap) {
+  if (a.id() == TypeId::Map) {
     const auto entries = fields.front().type.fields();
     return Type::Map(entries[0], entries[1], a.keys_sorted() && b.keys_sorted());
   }
   if (!a.is_list()) return Type::Struct(std::move(fields));
-  return a.id() == TypeId::kList ? Type::List(std::move(fields[0])) : Type::LargeList(std::move(fields[0]));
+  return a.id() == TypeId::List ? Type::List(std::move(fields[0])) : Type::LargeList(std::move(fields[0]));
 }
 
 Type ConditionalType(Binding& yes, Binding& no) {
@@ -877,8 +889,8 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   const auto fail = [&](const std::string& why = {}) {
     throw EngineError(ErrorCode::Type, "cannot cast " + from.ToString() + " to " + to.ToString() + why);
   };
-  const bool maps = from.id() == TypeId::kMap && to.id() == TypeId::kMap;
-  const bool structs = from.id() == TypeId::kStruct && to.id() == TypeId::kStruct;
+  const bool maps = from.id() == TypeId::Map && to.id() == TypeId::Map;
+  const bool structs = from.id() == TypeId::Struct && to.id() == TypeId::Struct;
   if (!maps && !structs && !(from.is_list() && to.is_list())) fail();
   // The entries stay in their order, which other keys can break: 2 and 10 as text.
   if (maps && to.keys_sorted() && !(from.keys_sorted() && from.key_field().type == to.key_field().type))
@@ -1085,7 +1097,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->type = binding.field.type = Type::Float64;
       }
       if (StoresBytes(node.op)) {
-        result->type = binding.field.type = Type::LargeBinary();
+        result->type = binding.field.type = Type::LargeBinary;
         result->decimal = node.decimal;
       }
       if (node.op == Op::KeepNumber) {
@@ -1178,13 +1190,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
-  if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct) ||
+  if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::Struct) ||
                               (node.left->op == Op::ListPack && node.type.is_list())))
     if (auto packed = BindPackedAs(*node.left, node.type, node.value, input, extract)) return std::move(*packed);
   auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::StructField) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto fields = left.field.type.fields();
-    if (left.field.type.id() != TypeId::kStruct) throw EngineError(ErrorCode::Type, "struct_field requires a struct");
+    if (left.field.type.id() != TypeId::Struct) throw EngineError(ErrorCode::Type, "struct_field requires a struct");
     auto it = std::ranges::find(fields, node.name, &Field::name);
     if (it == fields.end()) throw EngineError(ErrorCode::Invalid, "unknown struct field: " + node.name);
     result->column = it - fields.begin();
@@ -1197,7 +1209,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op == Op::MapGet || node.op == Op::MapKeys || node.op == Op::MapValues)
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
     const auto& map = left.field.type;
-    if (map.id() != TypeId::kMap) throw EngineError(ErrorCode::Type, "map expression requires a map");
+    if (map.id() != TypeId::Map) throw EngineError(ErrorCode::Type, "map expression requires a map");
     result->left = left.expr;
     const bool lookup = node.op == Op::MapGet;
     result->value = node.value;
@@ -1252,6 +1264,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
+    result->value = node.value;
     result->type = left.field.type;
     result->nullable = left.field.nullable;
     auto name = "slice(" + left.field.name;
@@ -1460,7 +1473,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       auto item = Bind(*f.second, input, false, extract);
       if (!item.field.type.is_text())
         throw EngineError(ErrorCode::Type, "concat_ws requires UTF-8 arguments");
-      if (item.field.type.offset_width() == 8) out_type = Type::LargeUtf8();
+      if (item.field.type.offset_width() == 8) out_type = Type::LargeUtf8;
       result->fields.push_back(std::move(item.expr));
     }
     result->left = left.expr;
@@ -1763,7 +1776,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::IsIn: {
         const auto& list = *node.membership;
         const Type expected = type.integer_bits() ? Type::Int64 : type.is_text() ? Type::Utf8 :
-            type.is_binary() ? Type::Binary() : type.is_date() ? Type::Date64() : type;
+            type.is_binary() ? Type::Binary : type.is_date() ? Type::Date64 : type;
         if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && expected.id() != TypeId::Timestamp &&
              !expected.is_time()) ||
             (list.element_type && *list.element_type != expected))
@@ -1828,7 +1841,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         name = "hex";
         if (!type.has_byte_offsets() && !type.integer_bits())
           throw EngineError(ErrorCode::Type, "hex requires a string, bytes or an integer");
-        if (type.offset_width() == 8) result->type = Type::LargeUtf8();
+        if (type.offset_width() == 8) result->type = Type::LargeUtf8;
         break;
       case Op::Md5:
         name = "md5";
@@ -2007,7 +2020,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         ((is_temporal(from) && to.is_text()) || (from.is_text() && is_temporal(to)));
     if (temporal_text_cast) result->op = to.is_text() ? Op::FormatTemporal : Op::ParseTemporal;
     const auto date_peer = [&](Type t) { return time_storage(t) || t == Type::Date32; };
-    const bool date_cast = (from == Type::Date64() && date_peer(to)) || (to == Type::Date64() && date_peer(from)) ||
+    const bool date_cast = (from == Type::Date64 && date_peer(to)) || (to == Type::Date64 && date_peer(from)) ||
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     // SQL writes the bytes of a BLOB as text. Expr::Cast takes them as they are, as Arrow does.
@@ -2142,9 +2155,9 @@ Type UnifyTerms(std::span<Binding> terms, Op op) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
     if (type.is_nested()) {
       for (const auto& term : terms) type = NestedCommonType(type, term.field.type);
-    } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
-    else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();
-    else if (all([](Type t) { return t.is_date(); })) type = Type::Date64();
+    } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8;
+    else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary;
+    else if (all([](Type t) { return t.is_date(); })) type = Type::Date64;
     else if (all([](Type t) { return t.integer_bits(); })) {
       for (const auto& term : terms) type = CommonInteger(type, term.field.type);
     } else if (!keeps && all([](Type t) { return t.id() == TypeId::Decimal128; })) {
@@ -2615,7 +2628,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
 namespace {
 std::shared_ptr<const BoundExpr> EncodedKey(std::shared_ptr<const BoundExpr> value) {
   const bool nullable = value->nullable;
-  return std::make_shared<BoundExpr>(BoundExpr{Op::EncodeKey, Type::LargeBinary(), nullable, 0, 0, std::move(value)});
+  return std::make_shared<BoundExpr>(BoundExpr{Op::EncodeKey, Type::LargeBinary, nullable, 0, 0, std::move(value)});
 }
 
 std::shared_ptr<const BoundExpr> DecodedKey(std::shared_ptr<const BoundExpr> key, const Type& type) {
@@ -2677,7 +2690,7 @@ BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedK
     std::string name = "_key_" + std::to_string(i);
     while (std::ranges::find(fields, name, &Field::name) != fields.end()) name += "_";
     plan->values.push_back(EncodedKey(std::move(binding.expr)));
-    fields.push_back({name, Type::LargeBinary(), binding.field.nullable, binding.field.metadata});
+    fields.push_back({name, Type::LargeBinary, binding.field.nullable, binding.field.metadata});
     ++plan->hidden;
   }
   if (!plan) return input;
@@ -2697,7 +2710,7 @@ BoundPlan BindNestedKeys(const BoundPlan& input) {
   for (size_t i = 0; i < plan.values.size(); ++i) {
     auto& type = plan.schema.fields[i].type;
     if (!type.is_nested()) continue;
-    type = Type::LargeBinary();
+    type = Type::LargeBinary;
     plan.values[i] = EncodedKey(plan.values[i]);
   }
   return plan;
@@ -3161,10 +3174,10 @@ std::shared_ptr<const BoundExpr> NavigationDefault(const ExprNode& node, const B
   if (from == type) return literal;
   auto adjusted = std::make_shared<BoundExpr>(*literal);
   adjusted->type = type;
-  if ((from == Type::Utf8 && type == Type::LargeUtf8()) ||
-      (from == Type::Binary() && type == Type::LargeBinary())) return adjusted;
+  if ((from == Type::Utf8 && type == Type::LargeUtf8) ||
+      (from == Type::Binary && type == Type::LargeBinary)) return adjusted;
   if ((type.integer_bits() && from.integer_bits()) ||
-      (type == Type::Date64() && from == Type::Date32) ||
+      (type == Type::Date64 && from == Type::Date32) ||
       (type == Type::Float32 && (from == Type::Float64 || from.integer_bits()))) {
     Int128 lane;
     if (ConvertNumeric(LiteralNumber(*literal), from, type, lane)) {
@@ -3210,7 +3223,7 @@ std::vector<BoundPlan::OrderKey> SortColumns(BoundPlan& projected, const BoundPl
     const auto& field = source.schema.fields[column];
     auto& place = places[column];
     if (!field.type.is_nested()) place = column;
-    else if (!place) place = PrivateColumn(projected, {EncodedKey(source.values[column]), {{}, Type::LargeBinary(), field.nullable, {}}}, "_key_");
+    else if (!place) place = PrivateColumn(projected, {EncodedKey(source.values[column]), {{}, Type::LargeBinary, field.nullable, {}}}, "_key_");
     order.push_back({place, key.descending, key.nulls_first});
   }
   return order;
@@ -3268,7 +3281,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
       const bool keys = KeepsKey(node.op) && value.field.type.is_nested();
       if (keys) {
         from_keys.emplace_back(result.schema.fields.size(), value.field.type);
-        value = {EncodedKey(value.expr), {{}, Type::LargeBinary(), value.field.nullable, {}}};
+        value = {EncodedKey(value.expr), {{}, Type::LargeBinary, value.field.nullable, {}}};
       }
       fn.column = WindowValueColumn(projected, value);
       if (navigation) {

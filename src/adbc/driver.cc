@@ -594,11 +594,11 @@ Type ParamType(const ArrowSchemaView& view, const std::optional<Type>& inferred)
     case NANOARROW_TYPE_FLOAT: return Type::Float32;
     case NANOARROW_TYPE_DOUBLE: return Type::Float64;
     case NANOARROW_TYPE_STRING: case NANOARROW_TYPE_STRING_VIEW: return Type::Utf8;
-    case NANOARROW_TYPE_LARGE_STRING: return Type::LargeUtf8();
-    case NANOARROW_TYPE_BINARY: case NANOARROW_TYPE_BINARY_VIEW: return Type::Binary();
-    case NANOARROW_TYPE_LARGE_BINARY: return Type::LargeBinary();
+    case NANOARROW_TYPE_LARGE_STRING: return Type::LargeUtf8;
+    case NANOARROW_TYPE_BINARY: case NANOARROW_TYPE_BINARY_VIEW: return Type::Binary;
+    case NANOARROW_TYPE_LARGE_BINARY: return Type::LargeBinary;
     case NANOARROW_TYPE_DATE32: return Type::Date32;
-    case NANOARROW_TYPE_DATE64: return Type::Date64();
+    case NANOARROW_TYPE_DATE64: return Type::Date64;
     case NANOARROW_TYPE_TIMESTAMP: return Type::Timestamp(UnitOf(view.time_unit), view.timezone ? view.timezone : "");
     case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64: return Type::Time(UnitOf(view.time_unit));
     case NANOARROW_TYPE_DECIMAL128: return Type::Decimal128(view.decimal_precision, view.decimal_scale);
@@ -1230,8 +1230,8 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
           ScopedFlag ddl(st.ddl_running);
           result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
         }
-        if (result.rows_affected >= 0) {
-          affected += result.rows_affected;
+        if (result.rows_affected) {
+          affected += *result.rows_affected;
           any_count = true;
         }
         return result;
@@ -1314,7 +1314,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
           const auto result = execute(stmt, params);
           // As DuckDB does, a statement without result rows returns a Count column: one
           // row with the affected row count when known (CREATE TABLE AS), else none.
-          if (last && out) count = result.rows_affected >= 0 ? std::optional<int64_t>(result.rows_affected) : std::nullopt;
+          if (last && out) count = result.rows_affected;
         }
       }
     }

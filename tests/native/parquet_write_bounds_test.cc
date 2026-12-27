@@ -51,10 +51,10 @@ void CutByteBounds() {
           std::string value;
           while (value.size() < start) value += first;
           while (value.size() < size) value += rest;
-          for (auto type : {Type::Utf8, Type::LargeUtf8(), Type::Binary()}) check(type, value);
+          for (auto type : {Type::Utf8, Type::LargeUtf8, Type::Binary}) check(type, value);
         }
-  CHECK(check(Type::Binary(), std::string(300, '\xfe')) && !check(Type::Binary(), std::string(300, '\xff')));
-  CHECK(check(Type::Binary(), std::string(256, '\xff')) && check(Type::Binary(), std::string(400, '\0')));
+  CHECK(check(Type::Binary, std::string(300, '\xfe')) && !check(Type::Binary, std::string(300, '\xff')));
+  CHECK(check(Type::Binary, std::string(256, '\xff')) && check(Type::Binary, std::string(400, '\0')));
 }
 
 // Text that only the row group in the writer owns, as nothing else keeps the

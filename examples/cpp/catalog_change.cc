@@ -142,7 +142,7 @@ int main() {
 
   const auto changed = session.Execute("UPDATE lake.sales.orders SET amount = amount + 1 WHERE id >= 990");
   const auto deleted = session.Execute("DELETE FROM lake.sales.orders WHERE amount < 100 OR id = 995");
-  std::cout << "changed=" << changed.rows_affected << " deleted=" << deleted.rows_affected << '\n';
+  std::cout << "changed=" << *changed.rows_affected << " deleted=" << *deleted.rows_affected << '\n';
   const auto left = session.Execute("SELECT 1 FROM lake.sales.orders WHERE amount % 10 = 1");
   std::cout << "left=" << left.table->num_rows() << '\n';
 }

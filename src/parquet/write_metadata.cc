@@ -85,7 +85,7 @@ format::Type::type PhysicalType(Type type) {
   if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
   if (type == Type::Float32) return format::Type::FLOAT;
   if (type == Type::Float64) return format::Type::DOUBLE;
-  if ((type.integer_bits() && type.integer_bits() <= 32) || type.is_date() || type.id() == TypeId::kTime32)
+  if ((type.integer_bits() && type.integer_bits() <= 32) || type.is_date() || type.id() == TypeId::Time32)
     return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
     if (type.precision() <= 9) return format::Type::INT32;
@@ -274,16 +274,16 @@ void CountIds(const Field& field, size_t& count) {
   CheckStack();
   if (++count > ParquetSchemaLimits{}.nodes) throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
   const auto& type = field.type;
-  const auto parts = type.id() == TypeId::kMap ? type.fields().front().type.fields() : type.fields();
+  const auto parts = type.id() == TypeId::Map ? type.fields().front().type.fields() : type.fields();
   for (const auto& part : parts) CountIds(part, count);
 }
 
 // A bound as the file stores it, in the type of the column.
 Value BoundValue(const Type& type, std::string_view bytes) {
   if (type == Type::Utf8) return Value::Utf8(bytes);
-  if (type == Type::LargeUtf8()) return Value::LargeUtf8(bytes);
-  if (type == Type::Binary()) return Value::Binary(bytes);
-  if (type == Type::LargeBinary()) return Value::LargeBinary(bytes);
+  if (type == Type::LargeUtf8) return Value::LargeUtf8(bytes);
+  if (type == Type::Binary) return Value::Binary(bytes);
+  if (type == Type::LargeBinary) return Value::LargeBinary(bytes);
   const bool big = type.id() == TypeId::Decimal128 && type.precision() > 18;
   UInt128 word = 0;
   for (size_t i = 0; i < bytes.size(); ++i) word = word << 8 | uint8_t(bytes[big ? i : bytes.size() - 1 - i]);
@@ -297,7 +297,7 @@ Value BoundValue(const Type& type, std::string_view bytes) {
     return Value::Decimal(type, static_cast<int64_t>(number >> 64), static_cast<uint64_t>(number));
   if (type.integer_bits()) return Value::Integer(type, static_cast<int64_t>(number));
   // The file has days for both types of dates, and milliseconds in place of seconds.
-  if (type == Type::Date64()) return Value::Temporal(type, static_cast<int64_t>(number) * 86'400'000);
+  if (type == Type::Date64) return Value::Temporal(type, static_cast<int64_t>(number) * 86'400'000);
   const bool seconds = !type.is_date() && type.unit() == TimeUnit::Second;
   return Value::Temporal(type, static_cast<int64_t>(number) / (seconds ? 1000 : 1));
 }
@@ -392,7 +392,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       String(p, 4, field.name);
       I32(p, 5, node.children);
       if (field.type.has_list_offsets()) {
-        const bool map = field.type.id() == TypeId::kMap;
+        const bool map = field.type.id() == TypeId::Map;
         I32(p, 6, map ? format::ConvertedType::MAP : format::ConvertedType::LIST);
         format::LogicalType logical;
         if (map) logical.__set_MAP(format::MapType{});

@@ -46,15 +46,15 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
     case TypeId::UInt32: return Load<uint32_t>(column, row);
     case TypeId::UInt64: return Load<uint64_t>(column, row);
     case TypeId::Int32:
-    case TypeId::kTime32:
+    case TypeId::Time32:
     case TypeId::Date32: return Load<int32_t>(column, row);
     case TypeId::Decimal128:
       if (column.value_width == 4) return Load<int32_t>(column, row);
       if (column.value_width == 8) return Load<int64_t>(column, row);
       return Load<Int128>(column, row);
-    case TypeId::kDate64:
+    case TypeId::Date64:
     case TypeId::Timestamp:
-    case TypeId::kTime64:
+    case TypeId::Time64:
     case TypeId::Int64: return Load<int64_t>(column, row);
   }
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
@@ -84,7 +84,7 @@ class SortRanks {
     return plan.order.size() >= 2 && plan.order.size() <= 8 &&
         std::ranges::all_of(plan.order, [&](const auto& key) {
           const auto type = plan.schema.fields[key.column].type;
-          return type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.is_time() || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
+          return type == Type::Int64 || type == Type::Date64 || type.id() == TypeId::Timestamp || type.is_time() || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
         });
   }
 
@@ -144,7 +144,7 @@ class SortRanks {
           }
           return true;
         };
-        const bool wide = type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64;
+        const bool wide = type == Type::Int64 || type == Type::Date64 || type.id() == TypeId::Timestamp || type.id() == TypeId::Time64;
         const bool encoded = wide ? integers.template operator()<int64_t>() : integers.template operator()<int32_t>();
         if (!encoded) return false;
       }
@@ -299,9 +299,9 @@ bool WithIntegers(Type type, const Column& column, Work&& work) {
   else if (type == Type::UInt16) work.template operator()<uint16_t>();
   else if (type == Type::UInt32) work.template operator()<uint32_t>();
   else if (type == Type::UInt64) work.template operator()<uint64_t>();
-  else if (type == Type::Int32 || type == Type::Date32 || type.id() == TypeId::kTime32 || column.value_width == 4)
+  else if (type == Type::Int32 || type == Type::Date32 || type.id() == TypeId::Time32 || column.value_width == 4)
     work.template operator()<int32_t>();
-  else if (type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || column.value_width == 8)
+  else if (type == Type::Int64 || type == Type::Date64 || type.id() == TypeId::Timestamp || type.id() == TypeId::Time64 || column.value_width == 8)
     work.template operator()<int64_t>();
   else work.template operator()<Int128>();
   return true;
@@ -2986,8 +2986,8 @@ bool KeyOrder::Supports(std::span<const Key> keys) {
     switch (key.type.id()) {
       case TypeId::Boolean: case TypeId::Int8: case TypeId::Int16: case TypeId::Int32: case TypeId::Int64:
       case TypeId::UInt8: case TypeId::UInt16: case TypeId::UInt32: case TypeId::UInt64:
-      case TypeId::kTime32: case TypeId::Date32: case TypeId::kDate64: case TypeId::Timestamp:
-      case TypeId::kTime64: case TypeId::Decimal128: case TypeId::Float32: case TypeId::Float64:
+      case TypeId::Time32: case TypeId::Date32: case TypeId::Date64: case TypeId::Timestamp:
+      case TypeId::Time64: case TypeId::Decimal128: case TypeId::Float32: case TypeId::Float64:
         return true;
       default:
         return key.type.has_byte_offsets();
@@ -3023,15 +3023,15 @@ uint64_t KeyOrder::IntegerWord(const KeyState& state, const Column& column, uint
 void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end) {
   if (begin == end) return;
   const auto type = state.key.type.id();
-  if (!column.validity.size() && (type == TypeId::Int32 || type == TypeId::Date32 || type == TypeId::kTime32)) {
+  if (!column.validity.size() && (type == TypeId::Int32 || type == TypeId::Date32 || type == TypeId::Time32)) {
     const auto* data = column.values.data() + (column.offset + begin) * sizeof(int32_t);
     const auto [low, high] = MinMaxInt32(data, uint32_t(end - begin));
     state.low = std::min(state.low, uint64_t(low) ^ kSignBit);
     state.high = std::max(state.high, uint64_t(high) ^ kSignBit);
     return;
   }
-  if (!column.validity.size() && (type == TypeId::Int64 || type == TypeId::kDate64 ||
-                                  type == TypeId::Timestamp || type == TypeId::kTime64)) {
+  if (!column.validity.size() && (type == TypeId::Int64 || type == TypeId::Date64 ||
+                                  type == TypeId::Timestamp || type == TypeId::Time64)) {
     const auto* data = column.values.data() + (column.offset + begin) * sizeof(int64_t);
     int64_t low = INT64_MAX, high = INT64_MIN;
     for (uint64_t i = 0; i < end - begin; ++i) {

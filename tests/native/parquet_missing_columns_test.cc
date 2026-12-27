@@ -198,7 +198,7 @@ Expr Literal(const Value& value) {
   if (type == Type::Float32) return LitFloat32(static_cast<float>(value.as_double()));
   if (type == Type::Float64) return Lit(value.as_double());
   if (type.is_text()) return LitUtf8(value.as_string()).Cast(type);
-  if (type == Type::Binary() || type == Type::LargeBinary()) return LitBinary(value.as_string()).Cast(type);
+  if (type == Type::Binary || type == Type::LargeBinary) return LitBinary(value.as_string()).Cast(type);
   if (type == Type::Date32) return Lit(std::chrono::sys_days(std::chrono::days(value.as_int64())));
   if (type.id() == TypeId::Decimal128) return LitDecimal(value.ToString()).Cast(type);
   return LitTicks(value.as_int64(), type);

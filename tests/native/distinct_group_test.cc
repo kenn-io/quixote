@@ -265,7 +265,7 @@ int main() {
   LateNullKeys();
   PartitionsFitTheCache();
   PartitionLeftHalfFilledIsNotUsedAgain();
-  for (auto type : {Type::Binary(), Type::LargeBinary()}) {
+  for (auto type : {Type::Binary, Type::LargeBinary}) {
     SpillAcrossContexts(type, 3, 1024, {3, 2});
     SpillAcrossContexts(type, 8, 1, {1, 1, 1, 1, 1});
     // A byte remains after the first context. Retry the next key in a fresh frame.

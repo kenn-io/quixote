@@ -139,7 +139,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<co
       column.children = NestedColumns::Make(budget, type, length, [&](size_t i) {
         return self(self, type.fields()[i].type, child->children[i], 0, length);
       });
-      if (type.id() == TypeId::kMap && length) {
+      if (type.id() == TypeId::Map && length) {
         const auto& entries = column.children->columns.front();
         const auto& key = entries.children->columns.front();
         auto require_valid = [&](const Column& values, uint64_t offset) {

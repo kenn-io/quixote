@@ -52,7 +52,7 @@ the query uses them.
   `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))` or
   `LitTicks(seconds, Type::Time(TimeUnit::Second))`. `LitNull(type)` is a null.
   Dates use `std::chrono::sys_days`. Check type descriptors with
-  `Type::Date64()`, `Type::LargeUtf8()`, `Type::LargeBinary()`, `Type::Binary()`,
+  `Type::Date64`, `Type::LargeUtf8`, `Type::LargeBinary`, `Type::Binary`,
   `Type::TimestampUtc()` and `Type::TimestampUs()`.
 - **Dates and text.** Use `Col("shipped").DateDiffDays(Col("ordered"))` for
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,

@@ -94,9 +94,9 @@ Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
       type = view.type == NANOARROW_TYPE_LIST ? Type::List(std::move(item)) : Type::LargeList(std::move(item));
       break;
     }
-    case NANOARROW_TYPE_DATE64: type = Type::Date64(); break;
-    case NANOARROW_TYPE_LARGE_BINARY: type = Type::LargeBinary(); break;
-    case NANOARROW_TYPE_LARGE_STRING: type = Type::LargeUtf8(); break;
+    case NANOARROW_TYPE_DATE64: type = Type::Date64; break;
+    case NANOARROW_TYPE_LARGE_BINARY: type = Type::LargeBinary; break;
+    case NANOARROW_TYPE_LARGE_STRING: type = Type::LargeUtf8; break;
     case NANOARROW_TYPE_INT8: type = Type::Int8; break;
     case NANOARROW_TYPE_INT16: type = Type::Int16; break;
     case NANOARROW_TYPE_UINT8: type = Type::UInt8; break;
@@ -106,7 +106,7 @@ Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
     case NANOARROW_TYPE_INT32: type = Type::Int32; break;
     case NANOARROW_TYPE_FLOAT: type = Type::Float32; break;
     case NANOARROW_TYPE_DOUBLE: type = Type::Float64; break;
-    case NANOARROW_TYPE_BINARY: type = Type::Binary(); break;
+    case NANOARROW_TYPE_BINARY: type = Type::Binary; break;
     case NANOARROW_TYPE_TIMESTAMP:
       type = Type::Timestamp(UnitFromArrow(view.time_unit), view.timezone ? view.timezone : "");
       break;
@@ -154,22 +154,22 @@ void WriteField(const Field& field, ArrowSchema* child) {
     throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
   }
   switch (field.type.id()) {
-    case TypeId::kMap:
+    case TypeId::Map:
       Check(ArrowSchemaSetType(child, NANOARROW_TYPE_MAP), error);
       WriteField(field.type.key_field(), child->children[0]->children[0]);
       WriteField(field.type.item_field(), child->children[0]->children[1]);
       break;
-    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
+    case TypeId::Struct: case TypeId::List: case TypeId::LargeList: {
       if (field.type.is_list())
-        Check(ArrowSchemaSetType(child, field.type.id() == TypeId::kList ? NANOARROW_TYPE_LIST : NANOARROW_TYPE_LARGE_LIST), error);
+        Check(ArrowSchemaSetType(child, field.type.id() == TypeId::List ? NANOARROW_TYPE_LIST : NANOARROW_TYPE_LARGE_LIST), error);
       else Check(ArrowSchemaSetTypeStruct(child, field.type.fields().size()), error);
       for (size_t i = 0; i < field.type.fields().size(); ++i)
         WriteField(field.type.fields()[i], child->children[i]);
       break;
     }
-    case TypeId::kDate64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE64), error); break;
-    case TypeId::kLargeBinary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_BINARY), error); break;
-    case TypeId::kLargeUtf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_STRING), error); break;
+    case TypeId::Date64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE64), error); break;
+    case TypeId::LargeBinary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_BINARY), error); break;
+    case TypeId::LargeUtf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_STRING), error); break;
     case TypeId::Int8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT8), error); break;
     case TypeId::Int16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT16), error); break;
     case TypeId::UInt8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT8), error); break;
@@ -186,9 +186,9 @@ void WriteField(const Field& field, ArrowSchema* child) {
                                        zone.empty() ? nullptr : zone.c_str()), error);
       break;
     }
-    case TypeId::kTime32: case TypeId::kTime64:
+    case TypeId::Time32: case TypeId::Time64:
       Check(ArrowSchemaSetTypeDateTime(child,
-                                       field.type.id() == TypeId::kTime32 ? NANOARROW_TYPE_TIME32 : NANOARROW_TYPE_TIME64,
+                                       field.type.id() == TypeId::Time32 ? NANOARROW_TYPE_TIME32 : NANOARROW_TYPE_TIME64,
                                        UnitToArrow(field.type.unit()), nullptr), error);
       break;
     case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;

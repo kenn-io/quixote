@@ -388,7 +388,7 @@ void ColumnsCanBeFoundByName() {
   const auto one = f.Write("SELECT range AS id, 'a' || CAST(range AS VARCHAR) AS s, 1 AS more FROM range(0, 10)");
   const auto two = f.Write("SELECT 'b' || CAST(range AS VARCHAR) AS s, range AS id FROM range(10, 20)");
   // The offsets of a text are as wide as the table says, whatever the program that wrote the file used.
-  for (const auto& text : {Type::Utf8, Type::LargeUtf8()}) {
+  for (const auto& text : {Type::Utf8, Type::LargeUtf8}) {
     const auto scan = ScanParquet(f.session, {{.path = one}, {.path = two}},
                                   {.columns = {{.name = "s", .type = text}, {.name = "id", .type = Type::Int64}}});
     CHECK(scan.schema().fields[0].type == text);

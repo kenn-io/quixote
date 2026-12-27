@@ -87,7 +87,7 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     int64_t ticks;
     if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), to.unit(), ticks)) return false;
     result = ticks;
-    return to.id() != TypeId::kTime32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
+    return to.id() != TypeId::Time32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
   }
   if (from == Type::Date32 && to.id() == TypeId::Timestamp) {
     int64_t ticks;
@@ -108,9 +108,9 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     int64_t ticks;
     if (!ConvertTicks(tod, from.unit(), to.unit(), ticks)) return false;
     result = ticks;
-    return to.id() != TypeId::kTime32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
+    return to.id() != TypeId::Time32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
   }
-  if (from == Type::Date64() || to == Type::Date64()) {
+  if (from == Type::Date64 || to == Type::Date64) {
     constexpr int64_t day_ms = 86400000;
     result = input;
     if (from == Type::Date32) result *= day_ms;
@@ -131,7 +131,7 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
       result = ticks;
     }
     // A date has whole days, also one that counts milliseconds.
-    if (to == Type::Date64()) result = Int128(FloorQuotient(static_cast<int64_t>(result), day_ms)) * day_ms;
+    if (to == Type::Date64) result = Int128(FloorQuotient(static_cast<int64_t>(result), day_ms)) * day_ms;
     return result >= INT64_MIN && result <= INT64_MAX;
   }
   if (to == Type::Float32) {

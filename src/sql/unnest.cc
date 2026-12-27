@@ -71,7 +71,7 @@ std::optional<Expr> NullPlaceholder(Type type) {
   switch (type.id()) {
     case TypeId::Boolean: return Lit(false);
     case TypeId::Utf8: return LitUtf8("");
-    case TypeId::kLargeUtf8: return LitUtf8("").Cast(type);
+    case TypeId::LargeUtf8: return LitUtf8("").Cast(type);
     case TypeId::Date32: return Lit(std::chrono::sys_days{});
     case TypeId::Timestamp: return LitTicks(0, type);
     case TypeId::Int8: case TypeId::Int16: case TypeId::Int32: case TypeId::Int64:
@@ -1167,7 +1167,7 @@ const ColumnRef* NamedColumn(const std::vector<ColumnRef>& cols, const ExprAst& 
   if (const auto* c = ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true)) return c;
   if (ast.qualifier.empty()) return nullptr;
   const auto* c = ResolveColumn(cols, "", ast.qualifier, ast.pos, true);
-  return c && c->type.id() == TypeId::kStruct ? c : nullptr;
+  return c && c->type.id() == TypeId::Struct ? c : nullptr;
 }
 
 // The conditions of `where` that a relation with the columns `cols` can evaluate on its own. A name

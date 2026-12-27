@@ -148,7 +148,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
       (field.__isset.logicalType ? set.UUID && field.type_length == int32_t{kUuidBytes} : field.type_length > 0)) {
     const bool uuid = field.__isset.logicalType;
     encoding = {.bytes = 0, .big_endian = false, .fixed = static_cast<uint32_t>(field.type_length), .uuid = uuid};
-    return uuid ? Type(Type::Utf8) : Type::Binary();
+    return uuid ? Type(Type::Utf8) : Type::Binary;
   }
   // A column of a program that has a type for NULL alone. An untyped NULL is an INTEGER in SQL too.
   if (field.type == format::Type::INT32 && field.__isset.logicalType && set.UNKNOWN && !field.__isset.converted_type) {
@@ -161,7 +161,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
       return annotated && (!field.__isset.logicalType || logical) && (!field.__isset.converted_type || field.converted_type == converted);
     };
     encoding = {0, false};
-    if (!annotated || is(set.BSON, format::ConvertedType::BSON)) return Type::Binary();
+    if (!annotated || is(set.BSON, format::ConvertedType::BSON)) return Type::Binary;
     if (is(set.STRING, format::ConvertedType::UTF8) || is(set.JSON, format::ConvertedType::JSON) ||
         is(set.ENUM, format::ConvertedType::ENUM)) return Type::Utf8;
   }
@@ -1165,7 +1165,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   ids.Add(f, repeated_element);
   if (f.repetition_type == repeated && !repeated_element) {
     auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, true);
-    return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) : Type::List(std::move(item)), false};
+    return {f.name, hint && hint->kind == TypeId::LargeList ? Type::LargeList(std::move(item)) : Type::List(std::move(item)), false};
   }
   const bool list = IsList(f), map = IsMap(f);
   if (list || map) {
@@ -1185,7 +1185,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
     auto item = WrapsElement(node) ? ResolveField(wrapper.children[0], item_hint, encodings, ids)
                         : ResolveField(wrapper, item_hint, encodings, ids, true);
     if (item_hint) item.name = item_hint->name;
-    return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) :
+    return {f.name, hint && hint->kind == TypeId::LargeList ? Type::LargeList(std::move(item)) :
                                                                Type::List(std::move(item)), nullable};
   }
   if (!node.children.empty()) {
@@ -1197,8 +1197,8 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   ValueEncoding encoding{};
   auto type = ReadType(f, encoding);
   encodings.push_back(encoding);
-  if (hint && type == Type::Utf8 && hint->kind == TypeId::kLargeUtf8) type = Type::LargeUtf8();
-  if (hint && type == Type::Binary() && hint->kind == TypeId::kLargeBinary) type = Type::LargeBinary();
+  if (hint && type == Type::Utf8 && hint->kind == TypeId::LargeUtf8) type = Type::LargeUtf8;
+  if (hint && type == Type::Binary && hint->kind == TypeId::LargeBinary) type = Type::LargeBinary;
   return {f.name, type, nullable};
 }
 
@@ -1864,7 +1864,7 @@ struct FooterSchema {
 // so there the table decides.
 bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
   // The 16 bytes of a UUID are there for who asks for them.
-  if (encoding.uuid && want == Type::Binary()) {
+  if (encoding.uuid && want == Type::Binary) {
     encoding.uuid = false;
     return true;
   }
@@ -1905,7 +1905,7 @@ class ColumnCheck {
       return;
     }
     if (want.type.id() != field.type.id() ||
-        (want.type.id() == TypeId::kStruct && !std::ranges::equal(wants, has, {}, name, name)))
+        (want.type.id() == TypeId::Struct && !std::ranges::equal(wants, has, {}, name, name)))
       fail("is " + want.type.ToString(), "is " + field.type.ToString());
     for (size_t i = 0; i < wants.size(); ++i)
       Compare(*wants[i], *has[i], path + "." + wants[i]->name, path_in_file + "." + has[i]->name);

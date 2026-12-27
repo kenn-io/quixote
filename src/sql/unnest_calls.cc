@@ -25,7 +25,7 @@ BoundVal BindList(PlannerState& st, const std::string& fn, const ExprAst& arg, c
   const UnnestScope none(st, nullptr);
   auto list = BindExpr(st, arg, cols, group_env, windows);
   if (list.is_untyped_null) return CoerceTo(st, std::move(list), Type::List(Type::Int32), arg.pos);
-  if (list.type.id() == TypeId::kStruct)
+  if (list.type.id() == TypeId::Struct)
     Fail(arg.pos, fn + " of a struct is not supported; name its fields, as in (value).a, (value).b", ErrorCode::NotImplemented);
   if (!list.type.is_list()) Fail(arg.pos, fn + " requires a list, got " + list.type.ToString(), ErrorCode::Type);
   return list;

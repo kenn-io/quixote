@@ -562,14 +562,14 @@ void CastsBetweenTextAndBytes() {
   Session session(runtime, 16ULL << 20);
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
   const std::array<StringValue, 4> bytes{"abc", std::string_view("\xff\0", 2), "\xc3\xa4 and more than twelve", ""};
-  const Schema schema{{{"b", Type::Binary(), false}}};
+  const Schema schema{{{"b", Type::Binary, false}}};
   const std::vector columns{MakeStrings(budget, bytes.size(), 4, [&](size_t i) { return bytes[i]; })};
   const auto query = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, bytes.size(), columns)}));
-  for (const auto text : {Type::Utf8, Type::LargeUtf8()}) {
-    const auto result = query.Select({Col("b").TryCast(text).Alias("s"), Col("b").TryCast(text).Cast(Type::Binary()).Alias("b"),
+  for (const auto text : {Type::Utf8, Type::LargeUtf8}) {
+    const auto result = query.Select({Col("b").TryCast(text).Alias("s"), Col("b").TryCast(text).Cast(Type::Binary).Alias("b"),
                                       Col("b").TryCast(text).IsNull().Alias("n")}).Collect();
     CHECK(result.schema().fields[0].type == text && result.schema().fields[0].nullable);
-    CHECK(result.schema().fields[1].type == Type::Binary());
+    CHECK(result.schema().fields[1].type == Type::Binary);
     CHECK(Values(result, 2) == (std::vector<Cell>{0, 1, 0, 0}));
     for (const size_t column : {0, 1})
       for (const size_t row : {0, 2, 3}) CHECK(StringAt(Columns(result.batches()[0])[column], row) == bytes[row]);
@@ -586,7 +586,7 @@ void CastsBetweenTextAndBytes() {
 // A text or its bytes with 64-bit offsets, cast to 32-bit ones. The values point into memory that is only reserved, and
 // what is too long is found from its offsets, so nobody reads or copies the 2 GiB.
 void CastsToNarrowOffsets(bool binary) {
-  const Type wide = binary ? Type::LargeBinary() : Type::LargeUtf8(), narrow = binary ? Type::Binary() : Type::Utf8;
+  const Type wide = binary ? Type::LargeBinary : Type::LargeUtf8, narrow = binary ? Type::Binary : Type::Utf8;
   const auto literal = [&](std::string_view text) { return binary ? LitBinary(text) : LitUtf8(text); };
   constexpr int64_t kLong = int64_t{1} << 31;
   constexpr size_t kReserved = size_t{kLong} + 1;
@@ -723,9 +723,9 @@ void ListsOfValues() {
   CHECK(Values(result, 4) == (std::vector<Cell>{10, {}, 8}));
   // Both ends of a slice count, and a slice of a slice starts where that one does.
   const auto four = ListPack({Col("x"), Col("y"), Lit(int64_t{7}), Lit(int64_t{8})});
-  const auto slices = query.Select({four.Slice(Lit(int64_t{2}), Lit(int64_t{-2})).ListLength(), four.Slice(Col("x")).ListElement(0),
-                                    four.Slice(Lit(int64_t{2})).Slice(Lit(int64_t{2})).ListElement(0),
-                                    four.Slice(Lit(int64_t{4}), Lit(int64_t{3})).ListLength()}).Collect();
+  const auto slices = query.Select({four.SliceRange(1, -1).ListLength(), four.SliceRange(Col("x").Subtract(Lit(int64_t{1}))).ListElement(0),
+                                    four.SliceRange(1).SliceRange(1).ListElement(0),
+                                    four.SliceRange(3, 3).ListLength()}).Collect();
   CHECK(Values(slices, 0) == (std::vector<Cell>{2, 2, 2}) && Values(slices, 1) == (std::vector<Cell>{1, {}, 7}));
   CHECK(Values(slices, 2) == (std::vector<Cell>{7, 7, 7}) && Values(slices, 3) == (std::vector<Cell>{0, 0, 0}));
   // No column of the input is a list. An aggregate of lists asks for their type nevertheless.
@@ -764,7 +764,7 @@ void ComputedListsAreColumns() {
   for (const bool filtered : {false, true}) {
     const auto rows = filtered ? query.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : query;
     const auto lists = rows.Select({pair.Alias("pair"), pair.Cast(Type::LargeList(Type::Int8)).Alias("narrow"), text.Alias("text"),
-                                    pair.Cast(Type::List(Type::Utf8)).Slice(Lit(int64_t{2})).Alias("tail"),
+                                    pair.Cast(Type::List(Type::Utf8)).SliceRange(1).Alias("tail"),
                                     ListPack({Col("y").IsNull(), Lit(true)}).Alias("flags")}).Collect();
     const auto number = [](const Expr& value) { return value.Cast(Type::Int64); };
     std::vector<Expr> reads{
@@ -802,7 +802,7 @@ void ComputedStructsAreColumns() {
   for (const bool filtered : {false, true}) {
     const auto rows = filtered ? stored.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : stored;
     const auto made = rows.Select({
-        StructPack({{"a", Col("x")}, {"l", Col("l").Slice(Lit(int64_t{2}))}, {"s", pair}}).Alias("mixed"),
+        StructPack({{"a", Col("x")}, {"l", Col("l").SliceRange(1)}, {"s", pair}}).Alias("mixed"),
         ListPack({Col("l"), ListPack({Col("x").Add(Lit(int64_t{1}))})}).Alias("lists"),
         IfElse(even, Col("s"), pair).Alias("choice"),
         IfElse(even, Col("p"), ListPack({pair, Col("s")})).Alias("structs")}).Collect();
@@ -2768,7 +2768,7 @@ void MergedPairTotalsKeepLargeNumbers() {
     const Totals totals{1, value, value, 0, 0, 0};
     return std::string(reinterpret_cast<const char*>(&totals), sizeof(totals));
   };
-  const BoundExpr aggregate{Op::CoMoments, Type::LargeBinary(), true};
+  const BoundExpr aggregate{Op::CoMoments, Type::LargeBinary, true};
   std::pmr::string state(bytes(0));
   MergeStored(aggregate, bytes(1.5e154), state);
   Totals merged;
@@ -3288,7 +3288,7 @@ void SetOperations() {
 
 void SetCountGroupOffsetLimits() {
   using namespace quixote::detail;
-  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary()}, {"id", Type::Int64}}};
+  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary}, {"id", Type::Int64}}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("text"), Col("bytes"), Col("id")}, {CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
   BudgetResource resource(budget);
@@ -3326,7 +3326,7 @@ void SetCountGroupOffsetLimits() {
 
 void SetOperationOffsetLimits() {
   using namespace quixote::detail;
-  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary()},
+  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary},
                        {"left", Type::Int64}, {"total", Type::Int64}}};
   const Schema count_schema{{schema.fields[2], schema.fields[3]}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
@@ -4061,8 +4061,8 @@ int main() {
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{2})), "é🎉é🎉");
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{-1})), "");
       check_str(sliced.Reverse(), "🎉éfac");
-      check_str(sliced.Slice(Lit(int64_t{2}), Lit(int64_t{-2})), "afé");
-      check_str(sliced.Slice(Lit(int64_t{-2})), "é🎉");
+      check_str(sliced.SliceRange(1, -1), "afé");
+      check_str(sliced.SliceRange(-2), "é🎉");
       check_str(sliced.Substr(-2, 1), "é");
       check_str(sliced.Substr(Lit(int64_t{-2})), "é🎉");
       check_str(sliced.Substr(Lit(int64_t{3}), Lit(int64_t{-2})), "ca");

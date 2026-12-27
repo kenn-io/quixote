@@ -316,7 +316,7 @@ struct Fixture {
   explicit Fixture(uint64_t memory = 64 << 20) : runtime(MakeTestRuntime({2, 2, memory})), session(runtime, memory / 4) {
     session.RegisterCatalog("store", store);
   }
-  int64_t Run(const std::string& sql) { return session.Execute(sql).rows_affected; }
+  int64_t Run(const std::string& sql) { return session.Execute(sql).rows_affected.value(); }
   const Cells& Column(size_t column, const std::string& table = "t") { return store->tables.at(table).columns.at(column); }
   bool Empty() { return Column(0).empty(); }
   // The table `feed` with the column `x`.

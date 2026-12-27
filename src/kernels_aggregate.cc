@@ -122,7 +122,7 @@ void VisitIntegerType(TypeId type, Fn fn) {
   switch (type) {
     case TypeId::Int8: return fn.template operator()<int8_t>();
     case TypeId::Int16: return fn.template operator()<int16_t>();
-    case TypeId::Int32: case TypeId::Date32: case TypeId::kTime32:
+    case TypeId::Int32: case TypeId::Date32: case TypeId::Time32:
       return fn.template operator()<int32_t>();
     case TypeId::UInt8: return fn.template operator()<uint8_t>();
     case TypeId::UInt16: return fn.template operator()<uint16_t>();

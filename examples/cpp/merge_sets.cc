@@ -132,8 +132,8 @@ int main() {
   auto runtime = Runtime::Make({2, 1, 64 * 1024 * 1024});
   Session session(runtime, 16 * 1024 * 1024);
   session.RegisterAggregate("acme_merge_sets", Aggregate<Users>{
-      .arguments = {Type::Binary()},
-      .result = Type::Binary(),
+      .arguments = {Type::Binary},
+      .result = Type::Binary,
       .create = [](const AggregateRequest& request) { return Users(request.memory); },
       .update = AddSets,
       .merge = MergeSets,

@@ -323,7 +323,7 @@ void TheTableDecidesAboutUuids() {
   CHECK(Ask(session, "SELECT u FROM t ORDER BY id") == (Lines{"00050a0f-1419-1e23-282d-32373c41464b", "50555a5f-6469-6e73-787d-82878c91969b", "a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb"}));
   CHECK(Ask(session, "SELECT id FROM t WHERE u > '50555a5f-6469-6e73-787d-82878c91969b'") == Lines{"2"});
   CHECK(pruned("u > 'a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb'") && !pruned("u = 'a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb'"));
-  table(Type::Binary());
+  table(Type::Binary);
   CHECK(Ask(session, "SELECT hex(u) FROM t ORDER BY id LIMIT 1") == Lines{"00050A0F14191E23282D32373C41464B"});
   CHECK(Ask(session, "SELECT id FROM t WHERE u = X'50555a5f64696e73787d82878c91969b'") == Lines{"1"});
   CHECK(pruned("u > X'a0a5aaafb4b9bec3c8cdd2d7dce1e6eb'") && !pruned("u = X'a0a5aaafb4b9bec3c8cdd2d7dce1e6eb'"));
@@ -399,7 +399,7 @@ void OtherTypesAreErrors() {
   for (const auto& [name, type] : std::vector<std::pair<std::string, Type>>{
            {"i64", Type::Int32}, {"i32", Type::Int16}, {"i32", Type::UInt64}, {"u32", Type::Int64}, {"i32", Type::Float64}, {"i32", Type::Decimal128(20, 0)},
            {"f64", Type::Float32}, {"f32", Type::Int64}, {"p", Type::Decimal128(8, 2)}, {"p", Type::Decimal128(12, 3)}, {"p", Type::Decimal128(12, 1)},
-           {"dt", Type::Timestamp(TimeUnit::Micro)}, {"dt", Type::Int32}, {"s", Type::Binary()}, {"st", Type::Struct({{"x", Type::Int32}})}, {"st", Type::Int64}}) {
+           {"dt", Type::Timestamp(TimeUnit::Micro)}, {"dt", Type::Int32}, {"s", Type::Binary}, {"st", Type::Struct({{"x", Type::Int32}})}, {"st", Type::Int64}}) {
     const auto message = Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.path = path}}, {.columns = {{.name = name, .type = type}}}); });
     CHECK(Has(message, "'" + name) && Has(message, path) && Has(message, name == "st" && type.is_nested() ? "int32" : type.ToString()));
   }

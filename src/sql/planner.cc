@@ -2014,7 +2014,7 @@ static std::pair<const ColumnRef*, std::vector<ColumnRef>> FieldsOfStar(const Ex
   if (std::ranges::none_of(cols, [&](const auto& c) { return !c.hidden && c.folded_name == folded; })) return {};
   const auto* column = ResolveColumn(cols, "", star.qualifier, star.pos);
   RequireReadable(*column, star.pos);
-  if (column->type.id() != TypeId::kStruct)
+  if (column->type.id() != TypeId::Struct)
     Fail(star.pos, star.qualifier + ".* needs a table or a struct, but the column '" + column->name + "' is " +
                        column->type.ToString(), ErrorCode::Type);
   std::vector<ColumnRef> fields;
@@ -5386,18 +5386,18 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       std::holds_alternative<ShowTablesAst>(stmt.body) ||
       std::holds_alternative<DescribeAst>(stmt.body)) {
     Query q = PlanAs(active, session, stmt, tables, params, resolver, statement_time_us);
-    return {collect(q, options), -1};
+    return {collect(q, options), {}};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
     Query planned = PlanExplainedAs(active, session, *ex, tables, params, resolver);
     if (!ex->analyze) {
       check_cancelled();
-      return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+      return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), {}};
     }
     ExecutionOptions prof_opts = options;
     prof_opts.profile = true;
     Table res = collect(planned, prof_opts);
-    return {ExplainAnalyzeResult(planned, res.profile()), -1};
+    return {ExplainAnalyzeResult(planned, res.profile()), {}};
   }
 
   const auto cached = CachedResolver(resolver);
@@ -5586,7 +5586,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
     (void)running.Finish();
-    return {std::nullopt, -1};
+    return {};
   }
 
   throw EngineError(ErrorCode::Internal, "unhandled SQL statement kind");

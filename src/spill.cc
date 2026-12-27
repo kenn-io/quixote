@@ -362,7 +362,7 @@ void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::sha
     word(column.value_width);
     bitmap(column.validity, offset, rows);
     const auto values = std::span(column.values.data(), column.values.size());
-    if (type.id() == TypeId::kStruct) {
+    if (type.id() == TypeId::Struct) {
       for (size_t i = 0; i < type.fields().size(); ++i)
         self(self, column.children->columns[i], type.fields()[i].type, offset, rows);
     } else if (type.has_byte_offsets() || type.has_list_offsets()) {

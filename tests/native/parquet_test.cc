@@ -1628,7 +1628,7 @@ void SelectedPlainStringBudget() {
   writer->WriteDataPage(page);
   writer->Close(false, false);
   auto bytes = output->Finish().ValueOrDie();
-  for (auto type : {Type::Utf8, Type::LargeUtf8()}) {
+  for (auto type : {Type::Utf8, Type::LargeUtf8}) {
     auto ledger = std::make_shared<MemoryLedger>();
     auto input_budget = std::make_shared<QueryBudget>(ledger, 4096);
     parquet_scan::PageInput input(input_budget, 0, bytes->size());

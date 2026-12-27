@@ -15,8 +15,8 @@
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
-                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList, kMap,
-                              kTime32, kTime64 };
+                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, Date64, LargeUtf8, LargeBinary, Struct, List, LargeList, Map,
+                              Time32, Time64 };
 // Resolution of Timestamp and time-of-day values. Microseconds is the default.
 enum class TimeUnit : uint8_t { Micro = 0, Milli = 1, Second = 2, Nano = 3 };
 struct Field;
@@ -84,11 +84,8 @@ class QUIXOTE_EXPORT Type {
     if (old_fields) ReleaseFields(old_fields);
     return *this;
   }
-  static const Type Int64, Boolean, Date32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Int32, Float32, Float64, Utf8;
-  static constexpr Type Date64() { return Type(TypeId::kDate64); }
-  static constexpr Type LargeUtf8() { return Type(TypeId::kLargeUtf8); }
-  static constexpr Type LargeBinary() { return Type(TypeId::kLargeBinary); }
-  static constexpr Type Binary() { return Type(TypeId::Binary); }
+  static const Type Int64, Boolean, Date32, Date64, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Int32, Float32, Float64, Utf8, LargeUtf8,
+                    Binary, LargeBinary;
   static constexpr Type TimestampUs() { return Type(TypeId::Timestamp); }
   static constexpr Type TimestampUtc() { return Type(TypeId::Timestamp, 0, 0, true); }
   // Signed counts of `unit` since 1970-01-01 UTC. An empty timezone is naive; any
@@ -97,10 +94,10 @@ class QUIXOTE_EXPORT Type {
   // Time of day as a count of `unit` since midnight: Time32 for seconds and
   // milliseconds, Time64 for microseconds and nanoseconds.
   static constexpr Type Time(TimeUnit unit) {
-    return Type(unit == TimeUnit::Second || unit == TimeUnit::Milli ? TypeId::kTime32 : TypeId::kTime64,
+    return Type(unit == TimeUnit::Second || unit == TimeUnit::Milli ? TypeId::Time32 : TypeId::Time64,
                 static_cast<uint8_t>(unit));
   }
-  constexpr bool is_time() const { return id_ == TypeId::kTime32 || id_ == TypeId::kTime64; }
+  constexpr bool is_time() const { return id_ == TypeId::Time32 || id_ == TypeId::Time64; }
   // Unit of a Timestamp or time-of-day type.
   constexpr TimeUnit unit() const { return static_cast<TimeUnit>(precision_); }
   // Timestamp zone: empty when naive.
@@ -119,21 +116,21 @@ class QUIXOTE_EXPORT Type {
     }
   }
   constexpr bool is_floating() const { return id_ == TypeId::Float32 || id_ == TypeId::Float64; }
-  constexpr bool is_text() const { return id_ == TypeId::Utf8 || id_ == TypeId::kLargeUtf8; }
-  constexpr bool is_binary() const { return id_ == TypeId::Binary || id_ == TypeId::kLargeBinary; }
-  constexpr bool is_date() const { return id_ == TypeId::Date32 || id_ == TypeId::kDate64; }
+  constexpr bool is_text() const { return id_ == TypeId::Utf8 || id_ == TypeId::LargeUtf8; }
+  constexpr bool is_binary() const { return id_ == TypeId::Binary || id_ == TypeId::LargeBinary; }
+  constexpr bool is_date() const { return id_ == TypeId::Date32 || id_ == TypeId::Date64; }
   constexpr bool has_byte_offsets() const { return is_text() || is_binary(); }
   constexpr uint8_t offset_width() const {
-    return id_ == TypeId::kLargeUtf8 || id_ == TypeId::kLargeBinary || id_ == TypeId::kLargeList ? 8 : 4;
+    return id_ == TypeId::LargeUtf8 || id_ == TypeId::LargeBinary || id_ == TypeId::LargeList ? 8 : 4;
   }
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
   constexpr int precision() const noexcept { return precision_; }
   constexpr int scale() const noexcept { return scale_; }
   constexpr bool operator==(const Type& other) const;
-  bool is_list() const { return id_ == TypeId::kList || id_ == TypeId::kLargeList; }
-  bool has_list_offsets() const { return is_list() || id_ == TypeId::kMap; }
-  bool is_nested() const { return id_ == TypeId::kStruct || has_list_offsets(); }
+  bool is_list() const { return id_ == TypeId::List || id_ == TypeId::LargeList; }
+  bool has_list_offsets() const { return is_list() || id_ == TypeId::Map; }
+  bool is_nested() const { return id_ == TypeId::Struct || has_list_offsets(); }
   static Type Map(Field key, Field item, bool keys_sorted = false);
   static Type Map(Type key, Type item, bool keys_sorted = false);
   const Field& key_field() const&;
@@ -172,6 +169,7 @@ class QUIXOTE_EXPORT Type {
 inline constexpr Type Type::Int64{TypeId::Int64};
 inline constexpr Type Type::Boolean{TypeId::Boolean};
 inline constexpr Type Type::Date32{TypeId::Date32};
+inline constexpr Type Type::Date64{TypeId::Date64};
 inline constexpr Type Type::Int8{TypeId::Int8};
 inline constexpr Type Type::Int16{TypeId::Int16};
 inline constexpr Type Type::UInt8{TypeId::UInt8};
@@ -182,6 +180,9 @@ inline constexpr Type Type::Int32{TypeId::Int32};
 inline constexpr Type Type::Float32{TypeId::Float32};
 inline constexpr Type Type::Float64{TypeId::Float64};
 inline constexpr Type Type::Utf8{TypeId::Utf8};
+inline constexpr Type Type::LargeUtf8{TypeId::LargeUtf8};
+inline constexpr Type Type::Binary{TypeId::Binary};
+inline constexpr Type Type::LargeBinary{TypeId::LargeBinary};
 struct Field {
   std::string name;
   Type type;

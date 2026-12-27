@@ -181,7 +181,7 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
     SplitAtNulls(runs, split, stop);
     runs = split;
   }
-  if (type.id() == TypeId::kStruct) {
+  if (type.id() == TypeId::Struct) {
     out.children = NestedColumns::Make(budget, type, count, [&](size_t field) {
       inner.assign(runs.begin(), runs.end());
       for (auto& run : inner) {

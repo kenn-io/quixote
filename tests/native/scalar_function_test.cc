@@ -445,7 +445,7 @@ void ListsOfAGroupReachTheHost() {
     ArrowArray column{};
     ArrowArray* columns[1]{};
   };
-  f.session.RegisterFunction("acme_join", {{Type::List(Type::Binary())}, Type::Binary(), [](const CallRequest&) {
+  f.session.RegisterFunction("acme_join", {{Type::List(Type::Binary)}, Type::Binary, [](const CallRequest&) {
     return std::make_shared<Scripted>([](const Batch& arguments) {
       const Exported input(arguments);
       const auto& lists = *input.array.children[0];

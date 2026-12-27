@@ -437,6 +437,33 @@ Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<s
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
 }
+Query Query::JoinUsing(Query right, std::vector<std::string> keys, JoinType type, std::optional<Expr> residual_filter,
+                       std::string right_suffix) const {
+  if (keys.empty()) throw EngineError(ErrorCode::Invalid, "a join that shares its keys needs one");
+  const bool one_side = type == JoinType::LeftSemi || type == JoinType::LeftAnti || type == JoinType::RightSemi || type == JoinType::RightAnti;
+  if (one_side || type == JoinType::Cross)
+    return Join(std::move(right), keys, keys, type, std::move(residual_filter), std::move(right_suffix));
+  const auto &ours = schema().fields, &theirs = right.schema().fields;
+  const auto key = [&](const std::string& name) { return static_cast<size_t>(std::ranges::find(keys, name) - keys.begin()); };
+  // The keys of `right` get names that no other column has or gets.
+  std::string prefix = "key";
+  const auto taken = [&](const Field& field) { return (field.name + right_suffix).starts_with(prefix) || field.name.starts_with(prefix); };
+  while (std::ranges::any_of(ours, taken) || std::ranges::any_of(theirs, taken)) prefix += '_';
+  std::vector<std::string> right_keys;
+  for (size_t i = 0; i < keys.size(); ++i) right_keys.push_back(prefix + std::to_string(i));
+  std::vector<Expr> read;
+  for (const auto& field : theirs)
+    read.push_back(key(field.name) < keys.size() ? Col(field.name).Alias(right_keys[key(field.name)]) : Col(field.name));
+  const auto joined = Join(right.Select(std::move(read)), keys, right_keys, type, std::move(residual_filter), std::move(right_suffix));
+  std::vector<Expr> result;
+  for (size_t i = 0; i < keys.size(); ++i)
+    result.push_back(type == JoinType::Full ? Coalesce({Col(keys[i]), Col(right_keys[i])}).Alias(keys[i])
+                     : type == JoinType::Right ? Col(right_keys[i]).Alias(keys[i]) : Col(keys[i]));
+  const auto& fields = joined.schema().fields;
+  for (size_t i = 0; i < fields.size(); ++i)
+    if (key((i < ours.size() ? ours[i] : theirs[i - ours.size()]).name) == keys.size()) result.push_back(Col(fields[i].name));
+  return joined.Select(std::move(result));
+}
 Query Query::AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                       std::string left_time, std::string right_time, AsofOptions options) const {
   if (data_->binding.session != right.data_->binding.session)
@@ -551,9 +578,9 @@ Type detail::WithNullableFields(const Type& type) {
     field.nullable = true;
   }
   switch (type.id()) {
-    case TypeId::kStruct: return Type::Struct(std::move(fields));
-    case TypeId::kList: return Type::List(std::move(fields[0]));
-    case TypeId::kLargeList: return Type::LargeList(std::move(fields[0]));
+    case TypeId::Struct: return Type::Struct(std::move(fields));
+    case TypeId::List: return Type::List(std::move(fields[0]));
+    case TypeId::LargeList: return Type::LargeList(std::move(fields[0]));
     default: {
       auto item = type.item_field();
       item.type = WithNullableFields(item.type);
@@ -565,7 +592,7 @@ Type detail::WithNullableFields(const Type& type) {
 
 bool detail::SameValues(const Type& a, const Type& b) {
   if (!a.is_nested() || a.id() != b.id()) return a == b;
-  if (a.id() == TypeId::kMap) return a.key_field().type == b.key_field().type && SameValues(a.item_field().type, b.item_field().type);
+  if (a.id() == TypeId::Map) return a.key_field().type == b.key_field().type && SameValues(a.item_field().type, b.item_field().type);
   return std::ranges::equal(a.fields(), b.fields(), [&](const Field& x, const Field& y) {
     return (a.is_list() || x.name == y.name) && SameValues(x.type, y.type);
   });

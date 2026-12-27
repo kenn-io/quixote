@@ -68,7 +68,7 @@ bool Reads(const Record& record) {
 
 struct Answer {
   std::vector<Row> rows{};  // Nothing for a statement without rows.
-  int64_t rows_affected = -1;
+  std::optional<int64_t> rows_affected;
   std::string error_kind{}, error{};
 };
 
@@ -99,7 +99,7 @@ std::string Check(const Record& record, const Answer& answer) {
   if (!answer.error_kind.empty()) return "this failed";
   if (!answer.rows.empty()) return "this has rows, which `statement` does not check. Use `query`";
   if (record.count && *record.count != answer.rows_affected)
-    return "expected " + std::to_string(*record.count) + " changed rows, got " + std::to_string(answer.rows_affected);
+    return "expected " + std::to_string(*record.count) + " changed rows, got " + (answer.rows_affected ? std::to_string(*answer.rows_affected) : "none");
   return "";
 }
 

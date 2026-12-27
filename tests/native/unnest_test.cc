@@ -120,7 +120,7 @@ void ElementsOfAnyType() {
   const auto table = Lists(session, 300, 13, 9);
   const auto expect = Expand(300, true, true, 9);
   const auto list_of = [](const Type& type) { return Type::List(type); };
-  for (const auto& type : {Type::Utf8, Type::LargeUtf8(), Type::Int32, Type::Int16, Type::Float64, Type::Decimal128(20, 0)}) {
+  for (const auto& type : {Type::Utf8, Type::LargeUtf8, Type::Int32, Type::Int16, Type::Float64, Type::Decimal128(20, 0)}) {
     const auto lists = session.FromTable(table).Select({Col("id"), Col("a").Cast(list_of(type)).Alias("a"), Col("b").Cast(list_of(type)).Alias("b")}).Collect();
     for (const uint32_t batch_rows : {5U, 70U, 32768U}) {
       const auto before = std::exchange(detail::unnest_rows, batch_rows);

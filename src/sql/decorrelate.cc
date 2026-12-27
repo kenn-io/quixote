@@ -375,7 +375,7 @@ std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
   if (target.is_text()) return InValue{node.name};
   if (target.is_binary()) return InValue{BinaryValue{node.name}};
   if (target == Type::Date32) return InValue{DateValue{node.value * 86400000LL}};
-  if (target == Type::Date64()) return InValue{DateValue{node.value}};
+  if (target == Type::Date64) return InValue{DateValue{node.value}};
   return std::nullopt;
 }
 
@@ -446,7 +446,7 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
     if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) return true;
   }
   for (const auto& c : cols) {
-    if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq && c.type.id() == TypeId::kStruct) return true;
+    if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq && c.type.id() == TypeId::Struct) return true;
   }
   return false;
 }
@@ -577,7 +577,7 @@ void FailUngrouped(PlannerState& st, const ExprAst& ast, const std::vector<Colum
   RefuseOuterRead(st, ast, cols);
   if (ast.physical.empty() && !ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true)) {
     const auto* parent = ast.qualifier.empty() ? nullptr : ResolveColumn(cols, "", ast.qualifier, ast.pos, true);
-    if (!parent || parent->type.id() != TypeId::kStruct) FailToResolve(cols, ast);
+    if (!parent || parent->type.id() != TypeId::Struct) FailToResolve(cols, ast);
   }
   Fail(ast.pos, "column '" + WrittenName(ast) +
                     "' must appear in the GROUP BY clause or be used in an aggregate function");
@@ -606,7 +606,7 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
     }
     if (!ast.qualifier.empty()) {
       if (const auto* sc = ResolveColumn(outer_cols, "", ast.qualifier, ast.pos, true);
-          sc && sc->type.id() == TypeId::kStruct) {
+          sc && sc->type.id() == TypeId::Struct) {
         ast = FieldOf(*sc, ast.text, ast.pos);
         return;
       }
@@ -953,7 +953,7 @@ std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<Column
     if (found != cols.end()) column = &*found;
   } else if (column = ResolveColumn(cols, at->qualifier, at->text, at->pos, true); !column && !at->qualifier.empty()) {
     column = ResolveColumn(cols, "", at->qualifier, at->pos, true);
-    if (column && column->type.id() != TypeId::kStruct) return {};
+    if (column && column->type.id() != TypeId::Struct) return {};
     names.push_back(&at->text);
   }
   if (!column && at->physical.empty()) return {};
@@ -962,13 +962,13 @@ std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<Column
   if (column) type = column->type;
   for (const auto* name : std::views::reverse(names)) {
     // The names of fields have no case, but the keys of a map do.
-    const bool fields = type && type->id() == TypeId::kStruct;
+    const bool fields = type && type->id() == TypeId::Struct;
     path.push_back(fields ? detail::FoldAscii(*name) : *name);
     std::optional<Type> next;
     if (fields) {
       for (const auto& f : type->fields())
         if (!next && detail::FoldAscii(f.name) == path.back()) next = f.type;
-    } else if (type && type->id() == TypeId::kMap) {
+    } else if (type && type->id() == TypeId::Map) {
       next = type->item_field().type;
     }
     type = std::move(next);
@@ -1447,7 +1447,7 @@ class TickComparison {
   struct Around { Wide first, last; };  // The first tick from the constant on, and the last one up to it.
 
   explicit TickComparison(const BoundVal& value) : value_(value.expr), type_(value.type) {
-    if (type_.id() != TypeId::kTime32) return;
+    if (type_.id() != TypeId::Time32) return;
     least_ = std::numeric_limits<int32_t>::min();
     most_ = std::numeric_limits<int32_t>::max();
   }
@@ -1503,7 +1503,7 @@ struct Shaped {
 bool HasNoType(const std::shared_ptr<const Untyped>& untyped) { return untyped && untyped->parts.empty(); }
 // The field of a struct, whatever the case of its name, or null.
 const Field* FieldNamed(const Type& type, std::string_view name) {
-  if (type.id() != TypeId::kStruct) return nullptr;
+  if (type.id() != TypeId::Struct) return nullptr;
   const auto folded = detail::FoldAscii(name);
   for (const auto& field : type.fields()) if (detail::FoldAscii(field.name) == folded) return &field;
   return nullptr;
@@ -1560,7 +1560,7 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
     const bool large = std::ranges::any_of(typed, [](const Shaped* v) { return v->type.offset_width() == 8; });
     return {large ? Type::LargeList(item.type) : Type::List(item.type), UntypedPart("", item.untyped)};
   }
-  if (all([](const Type& t) { return t.id() == TypeId::kStruct; })) {
+  if (all([](const Type& t) { return t.id() == TypeId::Struct; })) {
     // All fields of all values, by name. A value has NULL where it has no such field.
     std::vector<std::pair<std::string, std::vector<Shaped>>> fields;
     std::unordered_map<std::string, size_t> places;
@@ -1581,7 +1581,7 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
     }
     return {Type::Struct(std::move(common)), parts->parts.empty() ? nullptr : parts};
   }
-  if (all([](const Type& t) { return t.id() == TypeId::kMap; })) {
+  if (all([](const Type& t) { return t.id() == TypeId::Map; })) {
     std::vector<Shaped> keys, items;
     for (const auto* v : typed) {
       keys.push_back({v->type.key_field().type, PartOf(v->untyped, "key")});
@@ -1608,10 +1608,10 @@ void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>&
   }
   if (type.is_list()) {
     if (const auto item = PartOf(untyped, "")) RecordUntypedParams(st, item, type.value_field().type);
-  } else if (type.id() == TypeId::kStruct) {
+  } else if (type.id() == TypeId::Struct) {
     for (const auto& field : type.fields())
       if (const auto part = PartOf(untyped, field.name)) RecordUntypedParams(st, part, field.type);
-  } else if (type.id() == TypeId::kMap) {
+  } else if (type.id() == TypeId::Map) {
     if (const auto key = PartOf(untyped, "key")) RecordUntypedParams(st, key, type.key_field().type);
     if (const auto item = PartOf(untyped, "value")) RecordUntypedParams(st, item, type.item_field().type);
   }
@@ -1626,10 +1626,10 @@ Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& unty
     const auto item = ResolveUntyped(from.value_field().type, PartOf(untyped, ""), to.value_field().type);
     return from.offset_width() == 8 ? Type::LargeList(item) : Type::List(item);
   }
-  if (from.id() == TypeId::kMap && to.id() == TypeId::kMap)
+  if (from.id() == TypeId::Map && to.id() == TypeId::Map)
     return Type::Map(ResolveUntyped(from.key_field().type, PartOf(untyped, "key"), to.key_field().type),
                      ResolveUntyped(from.item_field().type, PartOf(untyped, "value"), to.item_field().type));
-  if (from.id() != TypeId::kStruct || to.id() != TypeId::kStruct) return from;
+  if (from.id() != TypeId::Struct || to.id() != TypeId::Struct) return from;
   std::vector<Field> fields(from.fields().begin(), from.fields().end());
   for (auto& field : fields)
     if (const auto same = FieldNamed(to, field.name)) field.type = ResolveUntyped(field.type, PartOf(untyped, field.name), same->type);
@@ -1722,7 +1722,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       return cast(ListPack(std::move(items)));
     }
     case detail::Op::MapPack: {
-      if (type.id() != TypeId::kMap) return cast(expr);
+      if (type.id() != TypeId::Map) return cast(expr);
       const auto list = [&](const auto& of, const char* part, const Field& own, const Field& to) {
         return CastUntyped(detail::ExprAccess::Make(*of), Type::List(own.type), UntypedPart("", PartOf(untyped, part)), Type::List(to.type), try_cast);
       };
@@ -1730,7 +1730,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
                                               list(node.right, "value", from.item_field(), type.item_field())));
     }
     case detail::Op::StructPack: {
-      if (type.id() != TypeId::kStruct) return cast(expr);
+      if (type.id() != TypeId::Struct) return cast(expr);
       std::vector<std::pair<std::string, Expr>> fields;
       for (const auto& [name, value] : node.fields) fields.emplace_back(name, detail::ExprAccess::Share(value));
       for (auto& [name, value] : fields) {
@@ -2009,11 +2009,11 @@ void RequireSameFields(const Type& a, const Type& b, Position pos) {
   detail::CheckStack();
   if (a == b) return;
   if (a.is_list() && b.is_list()) return RequireSameFields(a.value_field().type, b.value_field().type, pos);
-  if (a.id() == TypeId::kMap && b.id() == TypeId::kMap) {
+  if (a.id() == TypeId::Map && b.id() == TypeId::Map) {
     RequireSameFields(a.key_field().type, b.key_field().type, pos);
     return RequireSameFields(a.item_field().type, b.item_field().type, pos);
   }
-  if (a.id() != TypeId::kStruct || b.id() != TypeId::kStruct) return;
+  if (a.id() != TypeId::Struct || b.id() != TypeId::Struct) return;
   const auto check = [&](const Type& in, const Type& from, bool deeper) {
     for (const auto& field : from.fields()) {
       const auto same = std::ranges::find(in.fields(), detail::FoldAscii(field.name), [](const Field& f) { return detail::FoldAscii(f.name); });
@@ -3083,11 +3083,11 @@ BoundVal BindListElement(PlannerState& st, const BoundVal& list, const ExprAst& 
 BoundVal BindField(BoundVal value, const std::string& name, Position pos) {
   if (value.is_untyped_null) return value;
   const auto type = value.type;
-  if (type.id() == TypeId::kMap && type.key_field().type.is_text()) {
+  if (type.id() == TypeId::Map && type.key_field().type.is_text()) {
     auto key = LitUtf8(name).Cast(type.key_field().type);
     return {value.expr.MapGet(std::move(key)), type.item_field().type, false, nullptr, {}, value.has_param};
   }
-  if (type.id() != TypeId::kStruct)
+  if (type.id() != TypeId::Struct)
     Fail(pos, "the value before '" + name + "' has no fields: it is " + type.ToString() + ", not a struct",
          ErrorCode::Type);
   const auto folded = detail::FoldAscii(name);
@@ -3146,7 +3146,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (!c && !ast.qualifier.empty()) {
         // Fallback: struct_col.field when qualifier matches an unqualified struct column.
         if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true)) {
-          if (sc->type.id() == TypeId::kStruct) {
+          if (sc->type.id() == TypeId::Struct) {
             RequireReadable(*sc, ast.pos);
             const auto target_f = detail::FoldAscii(ast.text);
             for (const auto& f : sc->type.fields()) {
@@ -3849,12 +3849,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
         return {detail::ExprAccess::SliceAt(container.expr, at), container.type, false, nullptr};
       }
-      if (container.type.id() == TypeId::kMap) {
+      if (container.type.id() == TypeId::Map) {
         const Type kt = container.type.key_field().type;
         auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
         return MapItem(st, container, std::move(key), ast.args[1].pos);
       }
-      if (container.type.id() == TypeId::kStruct) {
+      if (container.type.id() == TypeId::Struct) {
         const auto& name = ast.args[1];
         if (name.kind != ExprKind::String)
           Fail(name.pos, "the subscript of a struct is the name of a field, as in s['a']", ErrorCode::Type);
@@ -3962,22 +3962,22 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             case TypeId::Float64: return "DOUBLE";
             case TypeId::Decimal128:
               return "DECIMAL(" + std::to_string(t.precision()) + "," + std::to_string(t.scale()) + ")";
-            case TypeId::Utf8: case TypeId::kLargeUtf8: return "VARCHAR";
-            case TypeId::Binary: case TypeId::kLargeBinary: return "BLOB";
-            case TypeId::Date32: case TypeId::kDate64: return "DATE";
+            case TypeId::Utf8: case TypeId::LargeUtf8: return "VARCHAR";
+            case TypeId::Binary: case TypeId::LargeBinary: return "BLOB";
+            case TypeId::Date32: case TypeId::Date64: return "DATE";
             case TypeId::Timestamp:
               if (!t.timezone().empty()) return "TIMESTAMP WITH TIME ZONE";
               if (t.unit() == TimeUnit::Second) return "TIMESTAMP_S";
               if (t.unit() == TimeUnit::Milli) return "TIMESTAMP_MS";
               if (t.unit() == TimeUnit::Nano) return "TIMESTAMP_NS";
               return "TIMESTAMP";
-            case TypeId::kTime32: case TypeId::kTime64:
+            case TypeId::Time32: case TypeId::Time64:
               return t.unit() == TimeUnit::Nano ? "TIME_NS" : "TIME";
-            case TypeId::kList: case TypeId::kLargeList:
+            case TypeId::List: case TypeId::LargeList:
               return self(self, t.value_field().type) + "[]";
-            case TypeId::kMap:
+            case TypeId::Map:
               return "MAP(" + self(self, t.key_field().type) + ", " + self(self, t.item_field().type) + ")";
-            case TypeId::kStruct: {
+            case TypeId::Struct: {
               std::string s = "STRUCT(";
               for (size_t i = 0; i < t.fields().size(); ++i) {
                 if (i) s += ", ";
@@ -4333,7 +4333,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto arg = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
         const auto& arg_node = detail::ExprAccess::Get(arg.expr);
         if (arg.is_untyped_null || arg_node.op == detail::Op::TypedNull)
-          return {LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
+          return {LitNull(Type::Binary), Type::Binary, false, nullptr};  // from_hex(NULL) is NULL
         if (arg_node.op != detail::Op::Literal || !arg.type.is_text())
           Fail(ast.pos, "from_hex requires a constant string", ErrorCode::NotImplemented);
         const auto& hex = arg_node.name;
@@ -4347,7 +4347,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           Fail(ast.pos, "invalid hex digit in literal");
         };
         for (size_t i = 0; i < hex.size(); i += 2) bytes.push_back(static_cast<char>(digit(hex[i]) * 16 + digit(hex[i + 1])));
-        return {LitBinary(bytes), Type::Binary(), false, nullptr};
+        return {LitBinary(bytes), Type::Binary, false, nullptr};
       }();
       if (fn == "concat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         // SQL CONCAT ignores NULL arguments (unlike || which propagates NULL).
@@ -4513,7 +4513,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         else RecordParamType(st, to, Type::Utf8);
         if (!s.type.is_text() || !from.type.is_text() || !to.type.is_text())
           Fail(ast.pos, "TRANSLATE requires string arguments", ErrorCode::Type);
-        const Type out_t = (s.type.offset_width() == 8 || to.type.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;
+        const Type out_t = (s.type.offset_width() == 8 || to.type.offset_width() == 8) ? Type::LargeUtf8 : Type::Utf8;
         return {s.expr.Translate(std::move(from.expr), std::move(to.expr)), out_t, false, nullptr};
       }();
       if (fn == "regexp_matches" || fn == "regexp_like") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4583,7 +4583,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
         // A parameter gets a type that the function takes, so that a NULL can be bound to it.
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), fn == "len" ? Type::Utf8 : Type::List(Type::Int32), ast.args[0].pos);
-        if (v.type.is_list() || (fn == "cardinality" && v.type.id() == TypeId::kMap)) return {v.expr.ListLength(), Type::Int64, false, nullptr};
+        if (v.type.is_list() || (fn == "cardinality" && v.type.id() == TypeId::Map)) return {v.expr.ListLength(), Type::Int64, false, nullptr};
         if (v.type.is_text() && fn != "cardinality") return {v.expr.Length(), Type::Int64, false, nullptr};
         Fail(ast.pos, fn + " requires a list or " + (fn == "cardinality" ? "map" : "string"), ErrorCode::Type);
       }();
@@ -4655,19 +4655,19 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "map_keys") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_KEYS requires a map", ErrorCode::Type);
+        if (m.type.id() != TypeId::Map) Fail(ast.args[0].pos, "MAP_KEYS requires a map", ErrorCode::Type);
         return {m.expr.MapKeys(), Type::List(m.type.key_field()), false, nullptr};
       }();
       if (fn == "map_values") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_VALUES requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_VALUES requires a map", ErrorCode::Type);
+        if (m.type.id() != TypeId::Map) Fail(ast.args[0].pos, "MAP_VALUES requires a map", ErrorCode::Type);
         return {m.expr.MapValues(), Type::List(m.type.item_field()), false, nullptr};
       }();
       if (fn == "map_extract" || fn == "element_at") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
+        if (m.type.id() != TypeId::Map) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
         const Type kt = m.type.key_field().type;
         auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
         return MapItem(st, m, std::move(k), ast.args[1].pos);

@@ -231,7 +231,7 @@ void LimitsOfBytes(Session& session) {
   const auto bytes = [&](std::vector<std::string> values) {
     auto ledger = std::make_shared<detail::MemoryLedger>();
     auto budget = std::make_shared<detail::QueryBudget>(ledger, 1 << 20);
-    const Schema schema{{{"x", Type::Binary(), false, {}}}, {}};
+    const Schema schema{{{"x", Type::Binary, false, {}}}, {}};
     const std::vector<detail::Column> columns{
         detail::MakeStrings(budget, values.size(), 4, [&](size_t i) { return detail::StringValue(values[i]); })};
     auto batch = detail::MakeBatch(budget, schema, values.size(), columns);
@@ -240,7 +240,7 @@ void LimitsOfBytes(Session& session) {
     return std::move(info.columns[0]);
   };
   auto info = bytes({std::string(300, '\xff')});
-  CHECK(info.type == Type::Binary() && info.min->as_string() == std::string(256, '\xff') && !info.min_exact && !info.max);
+  CHECK(info.type == Type::Binary && info.min->as_string() == std::string(256, '\xff') && !info.min_exact && !info.max);
   info = bytes({std::string(255, '\xff') + "ab", std::string("\0", 1)});
   CHECK(info.min->as_string() == std::string("\0", 1) && info.min_exact);
   CHECK(info.max->as_string() == std::string(255, '\xff') + "b" && !info.max_exact);
@@ -295,12 +295,12 @@ void LimitsOfDecimals(Session& session) {
 // The file stores these types in the form of others. The limits have the type of the column again.
 void LimitsOfConvertedTypes(Session& session) {
   const auto rows = session.Sql("SELECT x, d FROM (VALUES ('b', DATE '1969-12-30'), ('a', DATE '2024-02-29')) AS v(x, d)");
-  for (const auto& type : {Type::LargeUtf8(), Type::Binary(), Type::LargeBinary()}) {
+  for (const auto& type : {Type::LargeUtf8, Type::Binary, Type::LargeBinary}) {
     const auto info = Write(rows.Select({Col("x").Cast(type).Alias("x")})).info.columns.at(0);
     CHECK(info.type == type && info.min->type() == type && info.min->as_string() == "a" && info.max->as_string() == "b");
   }
-  const auto info = Write(rows.Select({Col("d").Cast(Type::Date64()).Alias("d")})).info.columns.at(0);
-  CHECK(info.type == Type::Date64() && info.min->type() == Type::Date64());
+  const auto info = Write(rows.Select({Col("d").Cast(Type::Date64).Alias("d")})).info.columns.at(0);
+  CHECK(info.type == Type::Date64 && info.min->type() == Type::Date64);
   CHECK(info.min->as_int64() == -2 * 86'400'000LL && info.max->as_int64() == 19782 * 86'400'000LL && info.min_exact);
 
   // The file has milliseconds where a column has seconds.

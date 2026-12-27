@@ -58,24 +58,24 @@ std::vector<uint8_t> Unbase64(std::string_view in) {
 }
 
 std::pair<ipc::Type, fb::Offset<void>> ArrowType(fb::FlatBufferBuilder& b, Type t) {
-  if (t.id() == TypeId::kMap) return {ipc::Type_Map, ipc::CreateMap(b, t.keys_sorted()).Union()};
-  if (t.id() == TypeId::kStruct) return {ipc::Type_Struct_, ipc::CreateStruct_(b).Union()};
-  if (t.id() == TypeId::kList) return {ipc::Type_List, ipc::CreateList(b).Union()};
-  if (t.id() == TypeId::kLargeList) return {ipc::Type_LargeList, ipc::CreateLargeList(b).Union()};
+  if (t.id() == TypeId::Map) return {ipc::Type_Map, ipc::CreateMap(b, t.keys_sorted()).Union()};
+  if (t.id() == TypeId::Struct) return {ipc::Type_Struct_, ipc::CreateStruct_(b).Union()};
+  if (t.id() == TypeId::List) return {ipc::Type_List, ipc::CreateList(b).Union()};
+  if (t.id() == TypeId::LargeList) return {ipc::Type_LargeList, ipc::CreateLargeList(b).Union()};
   if (t.integer_bits()) return {ipc::Type_Int, ipc::CreateInt(b, t.integer_bits(), !t.is_unsigned_integer()).Union()};
   if (t.is_floating()) return {ipc::Type_FloatingPoint, ipc::CreateFloatingPoint(
       b, t == Type::Float32 ? ipc::Precision_SINGLE : ipc::Precision_DOUBLE).Union()};
   if (t.is_date()) return {ipc::Type_Date, ipc::CreateDate(b, t == Type::Date32 ? ipc::DateUnit_DAY : ipc::DateUnit_MILLISECOND).Union()};
   if (t == Type::Boolean) return {ipc::Type_Bool, ipc::CreateBool(b).Union()};
-  if (t == Type::LargeUtf8()) return {ipc::Type_LargeUtf8, ipc::CreateLargeUtf8(b).Union()};
-  if (t == Type::LargeBinary()) return {ipc::Type_LargeBinary, ipc::CreateLargeBinary(b).Union()};
+  if (t == Type::LargeUtf8) return {ipc::Type_LargeUtf8, ipc::CreateLargeUtf8(b).Union()};
+  if (t == Type::LargeBinary) return {ipc::Type_LargeBinary, ipc::CreateLargeBinary(b).Union()};
   if (t == Type::Utf8) return {ipc::Type_Utf8, ipc::CreateUtf8(b).Union()};
-  if (t == Type::Binary()) return {ipc::Type_Binary, ipc::CreateBinary(b).Union()};
+  if (t == Type::Binary) return {ipc::Type_Binary, ipc::CreateBinary(b).Union()};
   if (t.id() == TypeId::Timestamp || t.is_time()) {
     // The unit in the file, which has no seconds.
     const auto unit = t.unit() == TimeUnit::Micro ? ipc::TimeUnit_MICROSECOND
                       : t.unit() == TimeUnit::Nano ? ipc::TimeUnit_NANOSECOND : ipc::TimeUnit_MILLISECOND;
-    if (t.is_time()) return {ipc::Type_Time, ipc::CreateTime(b, unit, t.id() == TypeId::kTime32 ? 32 : 64).Union()};
+    if (t.is_time()) return {ipc::Type_Time, ipc::CreateTime(b, unit, t.id() == TypeId::Time32 ? 32 : 64).Union()};
     return {ipc::Type_Timestamp, ipc::CreateTimestamp(b, unit, t.timezone().empty() ? 0 : b.CreateString("UTC")).Union()};
   }
   if (t.id() == TypeId::Decimal128) return {ipc::Type_Decimal, ipc::CreateDecimal(b, t.precision(), t.scale()).Union()};
@@ -126,12 +126,12 @@ std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded, size_t max_
     if (name_bytes > max_name_bytes) Invalid();
     ArrowFieldHint hint{f.name() ? f.name()->str() : ""};
     switch (f.type_type()) {
-      case ipc::Type_LargeUtf8: hint.kind = TypeId::kLargeUtf8; break;
-      case ipc::Type_LargeBinary: hint.kind = TypeId::kLargeBinary; break;
-      case ipc::Type_LargeList: hint.kind = TypeId::kLargeList; break;
+      case ipc::Type_LargeUtf8: hint.kind = TypeId::LargeUtf8; break;
+      case ipc::Type_LargeBinary: hint.kind = TypeId::LargeBinary; break;
+      case ipc::Type_LargeList: hint.kind = TypeId::LargeList; break;
       case ipc::Type_Map:
         if (!f.type_as_Map()) Invalid();
-        hint.kind = TypeId::kMap;
+        hint.kind = TypeId::Map;
         hint.sorted = f.type_as_Map()->keysSorted();
         break;
       default: break;

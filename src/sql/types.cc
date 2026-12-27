@@ -274,7 +274,7 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "blob" || name == "bytea" || name == "varbinary" || name == "binary") {
     if (cast_node.args.size() > 2) Fail(cast_node.pos, "a binary type takes at most one length");
     if (cast_node.args.size() == 2) (void)int_arg(1);
-    return Type::Binary();
+    return Type::Binary;
   }
   if (cast_node.resolved_type) return *cast_node.resolved_type;
   // TIMESTAMP(p) and TIME(p): fractional-second digits choose the unit.
@@ -310,10 +310,10 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "timestamp_us") return Type::Timestamp(TimeUnit::Micro);
   if (name == "timestamp_ns") return Type::Timestamp(TimeUnit::Nano);
   if (name == "time_ns") return Type::Time(TimeUnit::Nano);
-  if (name == "date64") return Type::Date64();
-  if (name == "large_varchar" || name == "large_utf8") return Type::LargeUtf8();
+  if (name == "date64") return Type::Date64;
+  if (name == "large_varchar" || name == "large_utf8") return Type::LargeUtf8;
 
-  if (name == "large_binary") return Type::LargeBinary();
+  if (name == "large_binary") return Type::LargeBinary;
   Fail(cast_node.pos, "unsupported SQL type: " + cast_node.text);
 }
 
@@ -359,13 +359,13 @@ bool DecimalCommonFits(Type a, Type b) {
 
 Type CommonSqlType(Type a, Type b, Position pos) {
   if (a == b) return a;
-  if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;
-  if (a.is_binary() && b.is_binary()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeBinary() : Type::Binary();
-  if (a.is_date() && b.is_date()) return Type::Date64();
+  if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8 : Type::Utf8;
+  if (a.is_binary() && b.is_binary()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeBinary : Type::Binary;
+  if (a.is_date() && b.is_date()) return Type::Date64;
   if ((a.is_date() && b.id() == TypeId::Timestamp) || (b.is_date() && a.id() == TypeId::Timestamp)) {
     const Type& d = a.is_date() ? a : b;
     const Type& ts = a.is_date() ? b : a;
-    const auto unit = (d == Type::Date64() && detail::TicksPerSecond(ts.unit()) < 1000) ? TimeUnit::Milli : ts.unit();
+    const auto unit = (d == Type::Date64 && detail::TicksPerSecond(ts.unit()) < 1000) ? TimeUnit::Milli : ts.unit();
     return Type::Timestamp(unit, ts.timezone());
   }
   if (a.id() == TypeId::Timestamp && b.id() == TypeId::Timestamp) {
@@ -381,10 +381,10 @@ Type CommonSqlType(Type a, Type b, Position pos) {
     const auto item = CommonSqlType(a.value_field().type, b.value_field().type, pos);
     return a.offset_width() == 8 || b.offset_width() == 8 ? Type::LargeList(item) : Type::List(item);
   }
-  if (a.id() == TypeId::kMap && b.id() == TypeId::kMap)
+  if (a.id() == TypeId::Map && b.id() == TypeId::Map)
     return Type::Map(CommonSqlType(a.key_field().type, b.key_field().type, pos),
                      CommonSqlType(a.item_field().type, b.item_field().type, pos));
-  if (a.id() == TypeId::kStruct && b.id() == TypeId::kStruct) {
+  if (a.id() == TypeId::Struct && b.id() == TypeId::Struct) {
     // All fields of both, by name. A value has NULL where it has no such field.
     std::vector<Field> fields;
     for (const auto& type : {a, b}) {
@@ -447,9 +447,9 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
   if (literal_ast && literal_ast->kind == ExprKind::String) {
     try {
       if (target_type == Type::Date32) return Lit(ParseIsoDate(literal_ast->text, literal_ast->pos));
-      if (target_type == Type::Date64()) {
+      if (target_type == Type::Date64) {
         const auto days = ParseIsoDate(literal_ast->text, literal_ast->pos).time_since_epoch().count();
-        return Lit(std::chrono::sys_days{std::chrono::days{days}}).Cast(Type::Date64());
+        return Lit(std::chrono::sys_days{std::chrono::days{days}}).Cast(Type::Date64);
       }
       if (target_type.id() == TypeId::Timestamp)
         return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos,
@@ -472,7 +472,7 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
         if (!size) Fail(literal_ast->pos, std::string(detail::kInvalidBlobText));
         std::string bytes(*size, '\0');
         detail::ParseBlob(literal_ast->text, bytes.data());
-        return target_type == Type::Binary() ? LitBinary(bytes) : LitBinary(bytes).Cast(target_type);
+        return target_type == Type::Binary ? LitBinary(bytes) : LitBinary(bytes).Cast(target_type);
       }
       if (target_type == Type::Boolean) {
         bool value = false;
@@ -581,12 +581,12 @@ Expr ParamToExpr(const BoundParam& p) {
     case TypeId::Float32: return LitFloat32(p.float32_val);
     case TypeId::Float64: return Lit(p.float_val);
     case TypeId::Utf8: return LitUtf8(p.text_val);
-    case TypeId::kLargeUtf8: return LitUtf8(p.text_val).Cast(Type::LargeUtf8());
+    case TypeId::LargeUtf8: return LitUtf8(p.text_val).Cast(Type::LargeUtf8);
     case TypeId::Binary: return LitBinary(p.text_val);
-    case TypeId::kLargeBinary: return LitBinary(p.text_val).Cast(Type::LargeBinary());
+    case TypeId::LargeBinary: return LitBinary(p.text_val).Cast(Type::LargeBinary);
     case TypeId::Date32: return Lit(std::chrono::sys_days{std::chrono::days{p.int_val}});
-    case TypeId::kDate64: return detail::ExprAccess::Make({detail::Op::Literal, {}, p.int_val, Type::Date64()});
-    case TypeId::Timestamp: case TypeId::kTime32: case TypeId::kTime64: return LitTicks(p.int_val, p.type);
+    case TypeId::Date64: return detail::ExprAccess::Make({detail::Op::Literal, {}, p.int_val, Type::Date64});
+    case TypeId::Timestamp: case TypeId::Time32: case TypeId::Time64: return LitTicks(p.int_val, p.type);
     case TypeId::Decimal128: return LitDecimal(p.decimal_str).Cast(p.type);
     default: throw EngineError(ErrorCode::NotImplemented, "unsupported parameter type: " + p.type.ToString());
   }

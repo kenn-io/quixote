@@ -140,7 +140,7 @@ void VisitIntegerBinary(const BoundExpr& expr, const Vector& left, const Vector&
   const auto operand_type = expr.left->type;
   // Boolean inputs can be bit-packed or computed; dates and time32 values can be 32-bit
   // columns or sign-extended literals. Neither supports arithmetic here.
-  if (operand_type == Type::Date32 || operand_type.id() == TypeId::kTime32 || operand_type == Type::Boolean) {
+  if (operand_type == Type::Date32 || operand_type.id() == TypeId::Time32 || operand_type == Type::Boolean) {
     const auto lane = [&](const Vector& value, uint64_t row) {
       return static_cast<int32_t>(ReadLane(value, row));
     };

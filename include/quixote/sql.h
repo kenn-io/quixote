@@ -191,7 +191,8 @@ class QUIXOTE_EXPORT Catalog {
 
 struct SqlExecutionResult {
   std::optional<Table> table;
-  int64_t rows_affected = -1;
+  // How many rows the statement has added, changed or removed. Nothing for a query and for COPY.
+  std::optional<int64_t> rows_affected;
 };
 
 }  // namespace quixote
