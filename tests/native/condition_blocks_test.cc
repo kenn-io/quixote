@@ -98,15 +98,15 @@ void SeveralTypes() {
   rows.Add("day", Type::Date32, [&](size_t) { return maybe(N(start + below(400))); });
   rows.Add("s", Type::Utf8, [&](size_t) { return maybe(T(std::array{"a", "b", "c", "dd"}[random() % 4])); });
   rows.Add("b", Type::Boolean, [&](size_t) { return maybe(N(random() % 10 < 3)); });
-  const auto i = rows["i"], j = rows["j"], small = rows["small"], d = rows["d"], w = rows["w"], day = rows["day"], s = rows["s"],
+  const auto i = rows["i"], j = rows["j"], percent = rows["small"], d = rows["d"], w = rows["w"], day = rows["day"], s = rows["s"],
       b = rows["b"], k = rows["k"];
   const auto big = Dec(Power10(26), 0), minus = Dec(-Power10(26), 0);
   const std::vector<Case> all{
-      (s == Text("a") && i < 10) || (s == Text("b") && i > 40), (In(s, {Text("a"), Text("c")}) && small > 50) || (s == Text("dd") && b),
+      (s == Text("a") && i < 10) || (s == Text("b") && i > 40), (In(s, {Text("a"), Text("c")}) && percent > 50) || (s == Text("dd") && b),
       i <= 11 || i >= 40, (d >= 1 && d <= 11) || (d >= 10 && d <= 20) || (d >= 20 && d <= 30),
-      (i < 10 || small > 90) && (day < OnDay(start + 200) || s == Text("b")), i == 5 || d > 25 || s != Text("a"), w < minus || w > big,
+      (i < 10 || percent > 90) && (day < OnDay(start + 200) || s == Text("b")), i == 5 || d > 25 || s != Text("a"), w < minus || w > big,
       i < j || i == j, b || i < 3, i + 1 > 45 || j < 5, In(s, {Text("a"), Text("dd")}) || i > 45, !(i < 9 || IsNull(d)),
-      (i < j || IsNull(i) || In(i, {1, 3, 3})) && !(small <= 20), !(In(i, {1, none}) && i < j), !(In(i, {2, 7}) || i <= j),
+      (i < j || IsNull(i) || In(i, {1, 3, 3})) && !(percent <= 20), !(In(i, {1, none}) && i < j), !(In(i, {2, 7}) || i <= j),
       !(i < 0) && (IsNull(b) || i == j)};
   std::vector<Case> conditions;
   for (const auto& condition : all)

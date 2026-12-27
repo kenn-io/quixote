@@ -504,11 +504,11 @@ void TooLongTexts() {
   ends->push_back(static_cast<int32_t>(bytes)), fits->back() = 0x7f;
   const auto ledger = std::make_shared<detail::MemoryLedger>();
   const auto import = [&](const auto& owner, std::span<const std::byte> memory) { return detail::Buffer::Import(ledger, owner, memory); };
-  const auto small = Make({rows}, {{"short", [](size_t) { return "q"; }}},
+  const auto first_columns = Make({rows}, {{"short", [](size_t) { return "q"; }}},
                           {{"g", [](size_t i) { return static_cast<int64_t>(i % 3); }},
                            {"kind", [](size_t i) { return i + 1 < rows ? 1 : 2; }}});
-  auto schema = small.schema();
-  const auto from = detail::Columns(small.batches()[0]);
+  auto schema = first_columns.schema();
+  const auto from = detail::Columns(first_columns.batches()[0]);
   std::vector<detail::Column> columns(from.begin(), from.end());
   schema.fields.push_back({"fits", Type::Boolean, true, {}}), columns.push_back({import(fits, std::as_bytes(std::span(*fits)))});
   schema.fields.push_back({"s", Type::Utf8, true, {}});

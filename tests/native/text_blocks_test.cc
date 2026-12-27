@@ -280,14 +280,14 @@ void Patterns() {
 }
 
 void Functions() {
-  const std::string far = "\u96ea" + std::string(60, 'x'), nul(1, '\0'), smile = "\U0001f600";
+  const std::string shifted = "\u96ea" + std::string(60, 'x'), nul(1, '\0'), smile = "\U0001f600";
   std::string wide;
   for (int i = 0; i < 3; ++i) wide += "@AZ[az`{\u00ff" + smile;
-  const std::vector<std::string> pool{"", smile, "abababa", far + "abac", far + "abaaba", "a" + nul + "b", "/", "/\u00e9//\u96ea/", "abc",
-                                      "a/b/c", "foo" + nul + "bar", "hi" + smile, smile + "hi", "x" + smile + "y", "ABCDEFGH" + smile + "i",
-                                      "abcdefg\u96eahiJklmnoP", "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9tail",
-                                      "a" + nul + "Bc\u0394", wide + "aZ", wide.substr(1) + "aZ", "ab", "a" + nul, "zz", "xy",
-                                      std::string(125, 'b') + "abaXyZ", " two  words "};
+  const std::vector<std::string> pool{"", smile, "abababa", shifted + "abac", shifted + "abaaba", "a" + nul + "b", "/", "/\u00e9//\u96ea/",
+                                      "abc", "a/b/c", "foo" + nul + "bar", "hi" + smile, smile + "hi", "x" + smile + "y",
+                                      "ABCDEFGH" + smile + "i", "abcdefg\u96eahiJklmnoP",
+                                      "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9tail", "a" + nul + "Bc\u0394", wide + "aZ",
+                                      wide.substr(1) + "aZ", "ab", "a" + nul, "zz", "xy", std::string(125, 'b') + "abaXyZ", " two  words "};
   Rows rows(1100);
   const std::vector<std::string> names{"s", "large"};
   for (const auto& name : names)
