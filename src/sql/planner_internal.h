@@ -187,11 +187,9 @@ struct BoundVal {
   bool whole = false;
 };
 
-// Whether `//` takes a value of the type for a whole number, if it takes one. `whole` is as above.
-inline bool IsWhole(const Type& type, bool whole) {
-  if (type.is_nested()) return whole;
-  return type.id() == TypeId::Decimal128 ? whole && type.scale() == 0 : !type.is_floating();
-}
+// Whether `//` takes a value of the type for a whole number, if it takes one, and so what is in a list, a map or a struct.
+// `whole` is as above. Integers are whole without it.
+bool IsWhole(const Type& type, bool whole);
 
 struct CteEntry {
   std::string folded_name;

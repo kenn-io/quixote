@@ -111,6 +111,20 @@ SELECT median(x)::DECIMAL(9, 1) AS a, quantile_cont(x, 0.25)::DECIMAL(9, 1) AS b
 a decimal128(9, 1)  b decimal128(9, 1)
 7.0                 6.0
 
+# Large numbers that are one DOUBLE stay apart until the median is known.
+query
+SELECT median(DISTINCT x) AS a, median(x) AS b, quantile_cont(DISTINCT x, 0.25) AS c, percentile_cont(0.75) WITHIN GROUP (ORDER BY x DESC) AS d FROM (SELECT u - 0::BIGINT AS x FROM (VALUES (9007199254740992::UBIGINT), (9007199254740993), (9007199254740994), (5), (6)) v(u))
+----
+a float64           b float64           c float64  d float64
+9007199254740992.0  9007199254740992.0  6.0        6.0
+
+# A list of integers is whole, also if somebody declared its type.
+query
+SELECT (list_concat([5]::INTEGER[], [18446744073709551616])[1] // 2)::VARCHAR AS a, (list_append(l, 18446744073709551616)[1] // 2)::VARCHAR AS b, (s.a // 18446744073709551616)::VARCHAR AS c, (list_concat([5]::DECIMAL(5, 0)[], [18446744073709551616])[1] // 2)::VARCHAR AS d FROM (SELECT [7]::BIGINT[] AS l, {'a': 5}::STRUCT(a INTEGER) AS s)
+----
+a utf8  b utf8  c utf8  d utf8
+2       3       0       2.5
+
 # A NULL without a type takes that of the other value, and an empty list takes any.
 query
 SELECT (coalesce(18446744073709551616 // NULL, 25) // 10)::VARCHAR AS a, (coalesce(NULL // 18446744073709551616, 25) // 10)::VARCHAR AS b, (coalesce(NULL, 18446744073709551616) // 10)::VARCHAR AS c, (list_concat([], [18446744073709551616])[1] // 10)::VARCHAR AS d, ([NULL, 18446744073709551616][2] // 10)::VARCHAR AS e

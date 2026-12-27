@@ -67,8 +67,8 @@ ExactFraction::ExactFraction(double fraction) {
   scale = exact.type.scale();
 }
 
-std::optional<Type> InterpolatedType(const Type& input) {
-  if (input.integer_bits()) return Type::Float64;
+std::optional<Type> InterpolatedType(const Type& input, int64_t flags) {
+  if (input.integer_bits() || (flags & QuantileFlags::kWhole && input.id() == TypeId::Decimal128 && input.scale() == 0)) return Type::Float64;
   if (input.is_date()) return Type::TimestampUs();
   if (input.is_floating() || input.is_time() || input.id() == TypeId::Decimal128 || input.id() == TypeId::Timestamp)
     return input;
