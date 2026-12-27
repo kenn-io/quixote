@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "array_fixture.h"
-#include "batches_source.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #ifdef QUIXOTE_TEST_PARQUET
@@ -26,7 +25,7 @@ struct Directory {
 struct Run {
   size_t threads;
   uint64_t kib;
-  bool file = true, disk = false;
+  bool file = true, disk = false, spills = false;
 };
 struct Input {
   std::string rows;
@@ -44,9 +43,10 @@ class Texts {
 #endif
   }
 
-  // The first grouping of the query, or its filter, may get at most so many batches from each thread.
-  void Check(const std::string& sql, const std::vector<Run>& runs, uint64_t batches = UINT64_MAX) {
-    const auto expected = main_.Sql(sql).Collect();
+  // The first grouping of the query, or its filter, may get at most so many batches from each thread. The answer is that of
+  // the query itself with much memory, or of another one.
+  void Check(const std::string& sql, const std::vector<Run>& runs, uint64_t batches = UINT64_MAX, const std::string& other = "") {
+    const auto expected = main_.Sql(other.empty() ? sql : other).Collect();
     main_.RegisterTable("expected", expected);
     for (const auto& run : runs) {
 #ifndef QUIXOTE_TEST_PARQUET
@@ -58,14 +58,13 @@ class Texts {
 #ifdef QUIXOTE_TEST_PARQUET
       if (run.file) RegisterParquet(session, "t", file_); else
 #endif
-      // Of a table each thread takes at least 32,768 rows. The same batches from a source are for all threads.
-      if (run.threads == 1) session.RegisterTable("t", rows_);
-      else session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(rows_)));
+      session.RegisterTable("t", rows_);
       try {
         const auto got = session.Sql(sql).Collect({.profile = true});
         main_.RegisterTable("got", got);
         CHECK(got.num_rows() == expected.num_rows());
         CHECK(Values(main_.Sql("SELECT count(*) FROM (SELECT * FROM got EXCEPT ALL SELECT * FROM expected) x").Collect())[0] == 0);
+        CHECK(!run.spills || runtime->stats().total_spilled_bytes);
         const auto profile = got.profile();
         for (const auto& step : profile->operators)
           if (step.name == "GroupBy" || step.name == "Filter") CHECK(step.batches_in <= batches * run.threads);
@@ -76,7 +75,7 @@ class Texts {
   }
 
  private:
-  Session main_{MakeTestRuntime({1, 1, 1 << 30}), 512 << 20};
+  Session main_{MakeTestRuntime({1, 1, uint64_t{2} << 30}), 1 << 30};
   const Table rows_;
   const Directory folder_;
   const std::string file_ = (folder_.path / "t.parquet").string();
@@ -140,6 +139,22 @@ void Batches() {
   Texts two({"SELECT repeat(lpad(CAST(range % 80 AS VARCHAR), 4, '0'), 500) AS s, repeat(lpad(CAST(range % 80 AS VARCHAR), 4, '0'), 500) AS u FROM range(20000)", 4096, 20000});
   two.Check("SELECT s, u, count(*) AS n FROM t GROUP BY s, u", {{1, 4 << 10, true, true}}, 1000);
 }
+
+// With 128 MiB for each thread they write long keys to disk side by side, but not if one is longer than 1 MiB.
+void Flushes() {
+  Texts texts({"SELECT range AS i, lpad(CAST(range % 4300 AS VARCHAR), 6, '0') || repeat('a', CASE WHEN range = 2000 THEN 1200000 ELSE 65536 END) AS s FROM range(4600)", 64, 512});
+  for (const std::string where : {"WHERE i <> 2000", ""})
+    texts.Check("SELECT substr(s, 1, 6) AS k, length(s) AS l, n FROM (SELECT s, count(*) AS n FROM t " + where + " GROUP BY s) x", {{2, 256 << 10, false, true, true}});
+}
+
+// Of rows with the same `t`, first and last take the one that comes first and last in the table, also if it was on disk.
+void Ties() {
+  Texts texts({"SELECT range AS i, range % 60 AS g, range // 200 AS t, range || repeat(' x', 4500) AS s FROM range(400)", 8, 100});
+  const auto query = [](const std::string& order) {
+    return "SELECT g, substr(first(s ORDER BY " + order + "), 1, 4) AS a, substr(last(s ORDER BY " + order + "), 1, 4) AS b FROM t GROUP BY g";
+  };
+  texts.Check(query("t"), {{1, 3 << 10, false, true, true}, {8, 3 << 10, false, true, true}, {1, 4 << 10, true, true, true}}, UINT64_MAX, query("t, i"));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -149,6 +164,8 @@ int main(int argc, char** argv) {
     if (part.empty() || part == "keys") Keys();
     if (part.empty() || part == "values") Expressions();
     if (part.empty() || part == "batches") Batches();
+    if (part.empty() || part == "flushes") Flushes();
+    if (part.empty() || part == "ties") Ties();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

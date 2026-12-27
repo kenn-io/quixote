@@ -116,8 +116,10 @@ grouping_test = [
 group_model_test = [
   "group_model_small_0", "group_model_small_1", "group_model_small_2", "group_model_small_3",
   "group_model_small_4", "group_model_small_5", "group_model_small_6", "group_model_small_7",
+  "group_model_small_8", "group_model_small_9", "group_model_small_10", "group_model_small_11",
   "group_model_large_0", "group_model_large_1", "group_model_large_2", "group_model_large_3",
   "group_model_large_4", "group_model_large_5", "group_model_large_6", "group_model_large_7",
+  "group_model_large_8", "group_model_large_9", "group_model_large_10", "group_model_large_11",
 ]
 distinct_group_test = ["distinct_group"]
 coded_text_test = ["coded_text"]
@@ -127,7 +129,9 @@ small_keys_test = ["small_keys"]
 group_index_test = ["group_index"]
 group_choice_test = ["group_choice"]
 group_page_test = ["group_page_many", "group_page_few", "group_page_other"]
-long_text_groups_test = ["long_text_groups_keys", "long_text_groups_values", "long_text_groups_batches"]
+long_text_groups_test = [
+  "long_text_groups_keys", "long_text_groups_values", "long_text_groups_batches", "long_text_groups_flushes", "long_text_groups_ties",
+]
 partitioned_join_test = ["partitioned_join"]
 partitioned_keys_test = ["partitioned_keys"]
 swiss_table_test = ["swiss_table"]

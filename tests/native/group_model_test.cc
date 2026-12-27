@@ -46,13 +46,22 @@ struct Shape {
   std::string group, keys;
   // Two of its other columns. The sums of `w` have to fit into the type.
   std::string d = "CASE WHEN i % 17 <> 5 THEN CAST(r AS DECIMAL(9, 2)) END", w = "CAST(CAST(r AS VARCHAR) || repeat('0', 30) AS DECIMAL(38, 0))";
+  std::vector<std::string> computed = {};  // The query computes the keys from `g` like this.
+  std::vector<int64_t> batches = {};       // How many rows the batches have in turn, if it matters.
 };
+Shape Computed(std::string name, int64_t rows, std::string group, std::vector<std::string> keys) {
+  std::string columns;
+  for (size_t k = 0; k < keys.size(); ++k) columns += (k ? ", " : "") + keys[k] + " AS k" + std::to_string(k);
+  Shape shape{std::move(name), rows, std::move(group), columns};
+  shape.computed = std::move(keys);
+  return shape;
+}
 // Without NULLs, for rows in the order of their keys. A file has these numbers in 32 and in 64 bits, and a few of the last ones
 // add up to more than 64 bits.
 const std::string kSmall = "CAST(r AS DECIMAL(9, 2))", kLarge = "CAST(r * 1000003 AS DECIMAL(15, 2))", kHuge = "CAST(999999999999999999 - r AS DECIMAL(18, 0))";
-// Every group has four rows in this order: twice the largest value, and twice the smallest. Two are more than 128 bits hold.
+// Every group has five rows in this order: twice the largest value, twice the smallest, and NULL. Two are more than 128 bits hold.
 std::string Balanced(int groups) {
-  return "CAST(CASE WHEN i // " + std::to_string(groups) + " % 4 < 2 THEN '' ELSE '-' END || repeat('9', 38) AS DECIMAL(38, 0))";
+  return "CAST(CASE i // " + std::to_string(groups) + " % 5 WHEN 0 THEN '' WHEN 1 THEN '' WHEN 4 THEN NULL ELSE '-' END || repeat('9', 38) AS DECIMAL(38, 0))";
 }
 
 const std::string kText = "CASE WHEN g % 90 = 1 THEN NULL WHEN g % 90 = 2 THEN '' ELSE repeat('long-', g % 9) || g END";
@@ -62,10 +71,10 @@ const std::string kFloat = "CASE g % 60 WHEN 0 THEN 'nan' WHEN 1 THEN '-nan' WHE
 std::vector<Shape> SmallShapes() {
   std::vector<Shape> shapes{
       {"a number", 8000, "i * 7919 % 3000", "CASE WHEN g % 100 <> 7 THEN g - 1500 END AS k0"},
-      {"numbers in a wide range", 20000, "i * 7919 % 300007", "g AS k0"},
+      {"numbers in a wide range", 12000, "i * 7919 % 300007", "g AS k0"},
       {"a late number", 8000, "CASE WHEN i = 7990 THEN 1125899906842624 ELSE i % 2000 END", "g AS k0"},
       {"NULLs in the first and in the last rows", 8000, "CASE WHEN i BETWEEN 50 AND 7949 THEN i % 2000 END", "g AS k0"},
-      {"numbers far apart", 12000, "i % 3000", "g * 1000000007 AS k0", kLarge, Balanced(3000)},
+      {"numbers far apart", 15000, "i % 3000", "g * 1000000007 AS k0", kLarge, Balanced(3000)},
       {"numbers in order", 8000, "i // 3", "CAST(g AS INTEGER) AS k0", kSmall},
       {"large sums in order", 8000, "i // 14", "g AS k0", kHuge},
       {"in order, and some again", 8000, "CASE WHEN i < 7000 THEN i // 3 ELSE i * 7 % 2000 END", "CAST(g AS INTEGER) AS k0", kLarge},
@@ -83,18 +92,26 @@ std::vector<Shape> SmallShapes() {
       {"a number and a text", 8000, "i * 7919 % 3000", "g // 4 AS k0, " + kText + " AS k1"},
       {"two numbers and a text in order", 16000, "i // 2", "g // 4 AS k0, g % 31 AS k1, CASE WHEN g % 5 > 0 THEN 's' || g % 411 END AS k2"},
       {"the same, and some again", 16000, "CASE WHEN i < 14000 THEN i // 2 ELSE i * 7 % 7000 END", "g // 4 AS k0, g % 31 AS k1, CASE WHEN g % 5 > 0 THEN 's' || g % 411 END AS k2"},
-      {"three numbers that fit in one", 20000, "i % 15000", "CASE WHEN g % 19 > 0 THEN g % 509 END AS k0, g % 41 * 257 AS k1, g * 65537 % 4294967295 AS k2"},
+      {"three numbers that fit in one", 12000, "i // 2 % 4500", "CASE WHEN g % 19 > 0 THEN g % 509 END AS k0, g % 41 * 257 AS k1, g * 65537 % 4294967295 AS k2"},
+      {"two numbers with NULLs", 8000, "i % 3000", "CASE WHEN g % 19 > 0 THEN g * 1000000007 END AS k0, CASE WHEN g % 5 > 0 THEN CAST(g AS INTEGER) END AS k1"},
+      Computed("a year and a month", 8000, "i // 5 % 1400", {"year(DATE '1994-01-01' + CAST(g AS INTEGER))", "month(DATE '1994-01-01' + CAST(g AS INTEGER))"}),
+      Computed("computed numbers with few values", 8000, "CASE WHEN i % 97 > 4 THEN i // 5 END", {"g % 5", "g % 3 = 0", "g < 700", "CAST(g % 4 AS SMALLINT)"}),
+      Computed("computed numbers in runs", 8000, "CASE WHEN i % 97 > 4 THEN i // 5 END", {"g % 1000", "g % 7", "g * 3", "g % 3 = 0", "g < 700"}),
+      {"in order, and some are NULL", 8000, "i // 3", "CASE WHEN g % 700 <> 3 THEN CAST(g AS INTEGER) END AS k0", kSmall},
+      {"large ones in order, and some are NULL", 8000, "i // 3", "CASE WHEN g % 700 <> 3 THEN g END AS k0", kLarge},
+      {"in order, then a few again and NULL", 8000, "CASE WHEN i < 7900 THEN i ELSE i % 5 END", "CASE WHEN g <> 3 THEN CAST(g AS INTEGER) END AS k0", kHuge},
+      {"three numbers with NULLs", 8000, "i % 3000", "CASE WHEN g % 19 > 0 THEN g * 1000000007 END AS k0, CASE WHEN g % 5 > 0 THEN g % 41 END AS k1, CAST(CASE WHEN g % 7 > 0 THEN g END AS INTEGER) AS k2"},
       {"some numbers are too large for that", 8000, "CASE WHEN i % 1000 > 990 THEN -1 ELSE i // 2 % 2770 END",
        "CASE WHEN g % 3 > 0 THEN 'key ' || g % 3 END AS k0, CASE WHEN g < 0 THEN 1099511627776 ELSE g % 277 END AS k1"},
-      {"texts and numbers that fit in one", 20000, "i % 9000", "CASE WHEN g % 2 > 0 THEN 'x' ELSE '' END AS k0, CASE WHEN g % 3 > 0 THEN 'é' END AS k1, g % 13 AS k2, CASE WHEN g % 7 > 0 THEN g % 101 END AS k3"},
+      {"texts and numbers that fit in one", 10000, "i % 4500", "CASE WHEN g % 2 > 0 THEN 'x' ELSE '' END AS k0, CASE WHEN g % 3 > 0 THEN 'é' END AS k1, g % 13 AS k2, CASE WHEN g % 7 > 0 THEN g % 101 END AS k3"},
       {"two texts and two numbers", 8000, "i % 3000", "CASE g % 4 WHEN 0 THEN '' WHEN 1 THEN 'm' WHEN 2 THEN 'é' END AS k0, CAST(g // 16 AS INTEGER) AS k1,"
                                                        " CASE g // 4 % 4 WHEN 0 THEN '' WHEN 1 THEN 'm' WHEN 2 THEN 'æ' END AS k2, CASE WHEN g % 7 > 0 THEN 9223372036854775807 - g % 7 END AS k3"},
-      {"one of every kind", 6000, "i % 2000", "CASE WHEN g % 4 > 0 THEN 'é' END AS k0, CAST('x' || g % 3 AS BLOB) AS k1, CAST(" + kFloat + " AS DOUBLE) AS k2, g % 2 = 0 AS k3,"
+      {"one of every kind", 4000, "i % 1500", "CASE WHEN g % 4 > 0 THEN 'é' END AS k0, CAST('x' || g % 3 AS BLOB) AS k1, CAST(" + kFloat + " AS DOUBLE) AS k2, g % 2 = 0 AS k3,"
                                               " DATE '1980-01-02' + CAST(g % 2 AS INTEGER) AS k4, CASE WHEN g % 3 > 0 THEN TIMESTAMP '2013-04-05 00:00:00' END AS k5,"
                                               " CAST(g % 101 AS TINYINT) AS k6, CAST(g AS DECIMAL(30, 4)) AS k7"},
       {"one key has most rows", 8000, "CASE WHEN i % 10 < 7 THEN 0 ELSE i % 50 END", "'key ' || g AS k0"},
       {"long texts", 34, "i % 17", "repeat(chr(97 + g), 700000) AS k0"},
-      {"groups that share long texts", 6000, "i % 3000", "g AS k0, repeat(chr(97 + g % 4), 2000) AS k1"}};
+      {"groups that share long texts", 2400, "i % 1200", "g AS k0, repeat(chr(97 + g % 4), 2000) AS k1"}};
   for (const int digits : {9, 15, 18, 19, 38})  // At both ends of what the type holds.
     shapes.push_back({"decimals of " + std::to_string(digits) + " digits", 8000, "i * 7919 % 3000",
                       "CASE WHEN g <> 9 THEN CAST(CASE WHEN g % 2 = 0 THEN '-' ELSE '' END || repeat('9', " + std::to_string(digits - 6) +
@@ -113,11 +130,16 @@ const std::vector<Question> kQuestions{
     {{"count(v)"}},
     {{"sum(d)"}, ">"},
     {{"count(*)", "sum(v)", "avg(y)"}},
-    {{"count(*)", "sum(v)", "min(v)", "max(v)", "sum(d)", "min(t)", "max(t)", "any_value(c)"}},
+    {{"count(*)", "sum(v)", "min(v)", "max(v)", "sum(d)", "min(d)", "max(w)", "min(t)", "max(t)", "any_value(c)"}},
+    {{"count(*)", "min(v)", "max(y)", "arg_min(v, i)", "arg_max(v, i)"}},
     {{"avg(v)", "sum(f)", "avg(f)", "min(f)", "max(f)", "sum(u)", "avg(u)", "first(i ORDER BY v)", "last(i ORDER BY v)", "sum(w)"}},
+    {{"sum(p)", "max(p)", "avg(p)", "sum(h)", "min(h)", "avg(h)", "min(u)", "max(u)"}},
     {{"count(DISTINCT x)"}},
-    {{"count(*)", "count(DISTINCT x)", "sum(DISTINCT x)", "avg(DISTINCT x)", "avg(v)", "avg(u)", "avg(d)", "avg(f)"}},
-    {{"count(DISTINCT t)", "count(DISTINCT y)", "sum(DISTINCT v)", "avg(DISTINCT v)", "sum(DISTINCT d)", "sum(DISTINCT f)", "count(DISTINCT w)", "count(*)", "sum(v)", "sum(f)"}}};
+    {{"count(*)", "count(DISTINCT x)", "sum(DISTINCT x)", "avg(DISTINCT x)"}},
+    {{"count(DISTINCT y)", "sum(DISTINCT y)"}},
+    {{"count(DISTINCT x)", "avg(v)", "avg(u)", "avg(d)", "avg(f)"}},
+    {{"count(DISTINCT t)", "count(DISTINCT y)", "sum(DISTINCT v)", "avg(DISTINCT v)", "sum(DISTINCT d)", "sum(DISTINCT f)", "count(DISTINCT w)", "count(*)", "sum(v)", "sum(f)"}},
+    {{"count(DISTINCT u)", "sum(DISTINCT p)", "count(DISTINCT h)", "max(v)"}}};
 // These sums depend on the order in which the rows are added up. One thread adds them in the order of the input.
 const Question kInOrder{{"sum(o)", "avg(o)", "count(DISTINCT x)"}};
 const std::array<std::string, 6> kCompare{">", "<=", "<>", "<", ">=", "="};
@@ -182,7 +204,10 @@ struct Rows {
 
 // ---- The model ----
 
-double Number(const Value& value) { return std::bit_cast<double>(static_cast<uint64_t>(value.number)); }
+double Number(const Value& value, const Type& type) {
+  if (type == Type::Float32) return std::bit_cast<float>(static_cast<uint32_t>(value.number));
+  return std::bit_cast<double>(static_cast<uint64_t>(value.number));
+}
 Value FromNumber(double number) { return {false, std::bit_cast<uint64_t>(number)}; }
 
 // The nearest DOUBLE to the quotient.
@@ -202,6 +227,12 @@ Value Answer(const Rows& in, const std::string& aggregate, const std::vector<uin
   auto operand = aggregate.substr(open + 1, aggregate.size() - open - 2);
   const bool distinct = operand.starts_with("DISTINCT ");
   if (distinct) operand = operand.substr(9);
+  if (name.starts_with("arg_")) {  // The value of the first or the last row that has one, as the second operand is `i`.
+    const auto& column = in.columns[in.Find(operand.substr(0, operand.find(',')))];
+    const auto has = [&](uint32_t row) { return !column[row].null; };
+    if (std::ranges::none_of(rows, has)) return {};
+    return column[name == "arg_min" ? *std::ranges::find_if(rows, has) : *std::find_if(rows.rbegin(), rows.rend(), has)];
+  }
   if (const auto order = operand.find(" ORDER BY "); order != std::string::npos) {
     // Rows with the same number are taken by their place. NULL comes last.
     const auto& by = in.columns[in.Find(operand.substr(order + 10))];
@@ -222,12 +253,12 @@ Value Answer(const Rows& in, const std::string& aggregate, const std::vector<uin
   if (values.empty()) return {};
   if (name == "any_value") return values.front();  // Its column has one value for all rows of a group.
   if (name == "min" || name == "max") {
-    const auto less = [&](const Value& a, const Value& b) { return type.is_floating() ? Number(a) < Number(b) : a < b; };
+    const auto less = [&](const Value& a, const Value& b) { return type.is_floating() ? Number(a, type) < Number(b, type) : a < b; };
     return name == "min" ? std::ranges::min(values, less) : std::ranges::max(values, less);
   }
   if (type.is_floating()) {
     double sum = 0;
-    for (const auto& value : values) sum += Number(value);
+    for (const auto& value : values) sum += Number(value, type);
     return FromNumber(name == "avg" ? sum / static_cast<double>(values.size()) : sum);
   }
   UInt128 bits = 0;  // On the way the sum can be more than its type holds.
@@ -248,7 +279,7 @@ Type AnswerType(const Schema& in, const std::string& name) {
   if (name.starts_with("avg(")) return Type::Float64;
   auto column = name.substr(name.find('(') + 1);  // All of a key.
   if (column.starts_with("DISTINCT ")) column = column.substr(9);
-  const auto type = std::ranges::find(in.fields, column.substr(0, column.find_first_of(" )")), &Field::name)->type;
+  const auto type = std::ranges::find(in.fields, column.substr(0, column.find_first_of(" ,)")), &Field::name)->type;
   if (!name.starts_with("sum(")) return type;
   if (type.id() == TypeId::Decimal128) return Type::Decimal128(38, type.scale());
   return type.is_floating() ? Type::Float64 : type.is_unsigned_integer() ? Type::UInt64 : Type::Int64;
@@ -311,9 +342,10 @@ Table MakeRows(const Shape& shape) {
   Session session(MakeTestRuntime({1, 1, 1 << 30}), 1 << 30);
   const auto rows = session.Sql(
       "WITH a AS (SELECT range AS i FROM range(" + std::to_string(shape.rows) + ")), b AS (SELECT i, " + shape.group + " AS g FROM a),"
-      " c AS (SELECT " + shape.keys + ", i, i // 2 * 7919 % 2003 AS r FROM b)"
-      " SELECT * EXCLUDE (r), CASE WHEN i % 13 <> 5 THEN r - 1000 END AS v, i // 2 % CASE WHEN i % 4 < 2 THEN 5 ELSE 60013 END AS x, CAST(i // 3 % 3001 AS INTEGER) AS y,"
+      " c AS (SELECT " + shape.keys + ", i, g, i // 2 * 7919 % 2003 AS r FROM b)"
+      " SELECT * EXCLUDE (r), CASE WHEN i % 13 <> 5 AND i // 40 % 7 <> 3 THEN r - 1000 END AS v, i // 2 % CASE WHEN i % 4 < 2 THEN 5 ELSE 60013 END AS x, CASE WHEN i % 10 <> 7 THEN CAST(i // 3 % 3001 AS INTEGER) END AS y,"
       " " + shape.d + " AS d, " + shape.w + " AS w,"
+      " CASE WHEN i % 9 <> 4 THEN CAST(r % 200 - 100 AS TINYINT) END AS p, CAST(CASE WHEN i % 8 <> 1 THEN r / 8.0 END AS REAL) AS h,"
       " CAST(CASE WHEN i % 8 <> 1 THEN r / 8.0 END AS DOUBLE) AS f, CAST(r AS DOUBLE) / 7 AS o,"
       " CAST(18446744073709551615 - r % 50 AS UBIGINT) AS u, CASE WHEN i % 11 <> 5 THEN repeat('v', r % 40) || i // 2 END AS t,"
       " 'kind ' || CAST(k0 AS VARCHAR) AS c FROM c ORDER BY i").Collect();
@@ -324,7 +356,9 @@ Table MakeRows(const Shape& shape) {
   if (wide)
     for (auto& field : schema.fields)
       if (field.type.has_byte_offsets()) field.type = field.type.is_text() ? Type::LargeUtf8() : Type::LargeBinary();
-  const int64_t sizes[]{shape.rows / 11 + 1, shape.rows / 11 + 1, 61, shape.rows / 7 + 1, 1, shape.rows / 60 + 1};
+  auto sizes = shape.batches;
+  if (sizes.empty()) sizes = {shape.rows / 11 + 1, shape.rows / 11 + 1, 61, shape.rows / 7 + 1, 1, shape.rows / 60 + 1};
+  const size_t start = shape.batches.empty() ? shape.name.size() : 0;
   std::vector<Batch> batches;
   for (const auto& batch : rows.batches()) {
     std::vector<Column> whole(Columns(batch).begin(), Columns(batch).end());
@@ -333,7 +367,7 @@ Table MakeRows(const Shape& shape) {
       if (wide && schema.fields[c].type.has_byte_offsets()) whole[c] = WithWideOffsets(budget, whole[c], batch.num_rows());
     }
     for (uint64_t at = 0, count; at < batch.num_rows(); at += count) {
-      count = std::min<uint64_t>(batch.num_rows() - at, sizes[(batches.size() + shape.name.size()) % std::size(sizes)]);
+      count = std::min<uint64_t>(batch.num_rows() - at, sizes[(batches.size() + start) % sizes.size()]);
       auto columns = whole;
       for (auto& column : columns) column.offset += at;
       batches.push_back(MakeBatch(budget, schema, count, columns));
@@ -341,6 +375,27 @@ Table MakeRows(const Shape& shape) {
   }
   return Table::FromBatches(schema, std::move(batches));
 }
+
+// Cancels the query that reads it as soon as something is on disk, and still has rows for it.
+class CancelsWithFiles final : public BatchSource {
+ public:
+  CancelsWithFiles(const Table& rows, const Runtime& runtime, Session& session) : rows_(rows), runtime_(runtime), session_(session) {}
+  const Schema& schema() const override { return rows_.schema(); }
+  std::optional<Batch> Next() override {
+    if (!cancelled && runtime_.stats().spilled_bytes) {
+      cancelled = true;
+      session_.Cancel();
+    }
+    return rows_.Next();
+  }
+  void RequestCancel() noexcept override {}
+  bool cancelled = false;
+
+ private:
+  BatchesSource rows_;
+  const Runtime& runtime_;
+  Session& session_;
+};
 
 constexpr uint64_t kMuch = 512 << 20;
 struct Limits {
@@ -368,7 +423,10 @@ class Checker {
     if (!keys) std::erase(question.aggregates, "any_value(c)");
     std::string by, select;
     std::vector<std::string> columns;
-    for (size_t k = 0; k < keys; ++k) by += (k ? ", k" : "k") + std::to_string(k), columns.push_back("k" + std::to_string(k));
+    for (size_t k = 0; k < keys; ++k) {
+      columns.push_back("k" + std::to_string(k));
+      by += (k ? ", " : "") + (shape_.computed.empty() ? columns.back() : shape_.computed[k]);
+    }
     columns.insert(columns.end(), question.aggregates.begin(), question.aggregates.end());
     select = by;
     for (const auto& aggregate : question.aggregates) select += (select.empty() ? "" : ", ") + aggregate;
@@ -427,6 +485,7 @@ class Checker {
   }
 
   size_t keys() const { return in_.keys(); }
+  size_t cancelled_with_files = 0;
 
  private:
   const Groups& Of(bool filtered, size_t keys) {
@@ -477,15 +536,25 @@ class Checker {
       } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
     }
     NothingIsLeft(sql, limits, runtime->stats());
+    // Or it is cancelled while it still reads its input.
+    Session cancelled(runtime, limits.memory);
+    const auto rows = std::make_shared<CancelsWithFiles>(in_.table, *runtime, cancelled);
+    cancelled.RegisterQuery("t", cancelled.FromSource(rows));
+    try {
+      cancelled.Sql(sql).Collect();
+      if (rows->cancelled) Fail(sql, limits, "it was not cancelled");
+    } catch (const EngineError& error) {
+      if (error.code() != (rows->cancelled ? ErrorCode::Cancelled : ErrorCode::ResourceLimit)) throw;
+    }
+    cancelled_with_files += rows->cancelled;
+    NothingIsLeft(sql, limits, runtime->stats());
   }
 
-  // Of a table each thread takes at least 32,768 rows. The same batches from a source are for all threads.
   void Register(Session& session, const Limits& limits) const {
 #ifdef QUIXOTE_TEST_PARQUET
     if (limits.file) return RegisterParquet(session, "t", file_);
 #endif
-    if (limits.threads == 1 || in_.table.num_rows() >= limits.threads * 32768) session.RegisterTable("t", in_.table);
-    else session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(in_.table)));
+    session.RegisterTable("t", in_.table);
   }
 
   void NothingIsLeft(const std::string& sql, const Limits& limits, const MemoryStats& stats) const {
@@ -552,28 +621,29 @@ void SmallGroupings(size_t part, size_t parts) {
     for (size_t q = 0; q < kQuestions.size(); ++q) {
       const size_t turn = s + q;
       std::vector<Limits> all{{1, kMuch, false, turn % 2 == 0}, {4, kMuch, false, turn % 2 == 1}, {4, kMuch, false, turn % 4 == 0, 64}};
-      if (q == 1 || q == 2) all.push_back({20, kMuch});  // More than 16 threads count in smaller arrays.
-      const bool always = q == 3 || q == 5 || q == 6;  // Every kind of sum of every shape goes to disk.
+      if (q == 1 || q == 2) all.push_back({32, kMuch, s % 8 == 0});  // More than 16 threads count in smaller arrays.
+      const bool always = q == 3 || (q >= 5 && q <= 8);  // Every kind of sum of every shape goes to disk.
       if (always || turn % 3 == 0) all.push_back({turn % 2 ? size_t{4} : 1, little, true, turn % 4 == 1, turn % 5 == 0 ? size_t{64} : 0});
       auto question = kQuestions[q];
       if (!question.having.empty()) {
         question.having = kCompare[s % 3 + 3];
-        checker.Check(question, checker.keys(), turn % 3 == 1, all);
+        checker.Check(question, checker.keys(), turn % 3 != 1, all);
         question.having = kCompare[s % 3];
       }
       checker.Check(question, checker.keys(), turn % 3 == 1, all);
       if (turn % 4 == 0 && !question.aggregates.empty()) checker.Check({question.aggregates}, 0, turn % 3 == 1, {{1, kMuch}, {4, kMuch, false, true}});
     }
     checker.Check(kInOrder, checker.keys(), false, {{1, kMuch}, {1, little, true, s % 2 == 0}});
-    checker.CountTuples({{1, kMuch}, {4, kMuch, false, true}, {4, kMuch, false, false, 64}, {4, little, true}});
+    checker.CountTuples({{1, kMuch}, {4, kMuch, false, true}, {8, kMuch}, {4, kMuch, false, false, 64}, {4, little, true}});
+    CHECK(checker.cancelled_with_files);
   }
 }
 
 // Some steps begin only with tens of thousands of groups.
 void LargeGroupings(size_t part, size_t parts) {
   const std::vector<Question> some{{}, {{"count(*)", "max(t)"}}}, sums{{{"sum(d)"}, ">"}, {{"sum(d)"}, "<>"}}, few{{{"sum(d)"}, ">"}}, wide{{{"sum(w)"}}},
-      set{kQuestions[7], kQuestions[8]}, sets{kQuestions[9]}, texts{{{"count(DISTINCT t)"}}}, rows{{{"count(DISTINCT i)", "sum(d)", "count(*)"}}},
-      numbers{{}, kQuestions[4]}, counts{{{"count(*)"}}, {{"count(v)"}}}, any{{{"any_value(d)"}}}, none;
+      set{kQuestions[9], kQuestions[10], kQuestions[11], {{"count(DISTINCT v)"}}}, sets{kQuestions[13]}, texts{{{"count(DISTINCT t)"}}}, rows{{{"count(DISTINCT i)", "sum(d)", "count(*)"}}},
+      numbers{{}, kQuestions[4]}, counts{{{"count(*)"}}, {{"count(v)"}}}, each{{}, {{"count(*)"}}, {{"count(v)"}}}, any{{{"any_value(d)"}}}, none;
   std::vector<Question> many{{{"count(*)", "count(v)"}}};
   for (const std::string column : {"v", "x", "y", "f"})
     for (const std::string name : {"sum", "avg", "min", "max"}) many[0].aggregates.push_back(name + "(" + column + ")");
@@ -582,14 +652,26 @@ void LargeGroupings(size_t part, size_t parts) {
       table{{4, kMuch}, {4, kMuch, false, true}, {4, 8 << 20, true}}, merge{{4, 12 << 20, true, true}, {4, 8 << 20, true, true}};
   const struct { Shape shape; const std::vector<Question>& questions; std::vector<Limits> limits; } all[]{
       {{"many numbers and a text in order", 120000, "i // 2", "g // 4 AS k0, g % 31 AS k1, 's' || g % 411 AS k2"}, some, memory},
-      {{"many numbers in order", 120000, "(i + 1) // 2", "CAST(g AS INTEGER) AS k0", kSmall}, sums, disk},
+      {{"many numbers in order", 120000, "(i + 1) // 2", "CAST(g AS INTEGER) AS k0", kSmall}, sums, {{4, kMuch, false, true}, {4, 32 << 20, true, true}, {1, 3 << 20, true, true}}},
       {{"many large numbers in order", 120000, "(i + 1) // 2", "g + 4294967296 AS k0", kLarge}, sums, disk},
       {{"in order in each part of the file", 119994, "i % 17142 * 7 + i // 17142", "CAST(g AS INTEGER) AS k0", kSmall}, sums, merge},
+      {{"in order, then a few again", 120000, "CASE WHEN i < 119000 THEN i // 3 ELSE i * 7 % 30000 END", "CAST(g AS INTEGER) AS k0", kSmall}, sums, {{8, kMuch}, {4, kMuch, false, true}, {1, 4 << 20, true, true}}},
+      {{"in order, and some are NULL", 130000, "i // 3", "CASE WHEN g % 1400 <> 3 THEN CAST(g AS INTEGER) END AS k0", kSmall}, sums, {{1, kMuch, false, true}, {8, kMuch, false, true}}},
+      {{"each number once, in order", 160000, "i", "CAST(g AS INTEGER) AS k0", kSmall}, sums, {{1, 4 << 20, true, true}}},
+      // The first batches say little about how many keys there are, and how far apart.
+      {{"squares", 60000, "(i * 7919 % 60000) * (i * 7919 % 60000) // 2400", "CAST(g - 400000 AS INTEGER) AS k0"}, each, {{1, kMuch}, {3, kMuch}, {32, kMuch}}},
+      {{"small squares, and one is far", 60000, "CASE WHEN i = 31000 THEN 12000000 ELSE (i * 7919 % 60000) * (i * 7919 % 60000) // 12000 END", "g AS k0"}, each, {{1, kMuch}, {3, kMuch}, {32, kMuch}}},
+      // The first batch is too small for arrays, and the second is not asked. The third gets them, and they need room for its keys.
+      {{"squares, and an early one outside", 60000, "CASE WHEN i = 70 THEN 1800000 ELSE (i * 7919 % 60000) * (i * 7919 % 60000) // 2400 END", "g AS k0", kSmall, kSmall, {}, {61, 61, 8000, 8000}}, each, {{1, kMuch}, {3, kMuch}}},
+      {{"squares, and an early one is very far", 60000, "CASE WHEN i = 70 THEN 120000000 ELSE (i * 7919 % 60000) * (i * 7919 % 60000) // 2400 END", "g AS k0", kSmall, kSmall, {}, {61, 61, 8000, 8000}}, each, {{1, kMuch}, {3, kMuch}}},
       {{"one number has many rows", 300000, "CASE WHEN i % 10 < 5 THEN 7 ELSE i * 7919 % 100000 END", "g AS k0"}, counts, {{1, kMuch}, {4, kMuch}, {4, kMuch, false, true}, {20, kMuch}}},
       {{"partial sums beyond 128 bits", 4000, "i % 2", "g AS k0", kSmall, Balanced(2)}, wide, {{1, kMuch}, {4, kMuch}}},
       {{"many different texts", 120000, "i", "'customer ' || g AS k0"}, some, {{4, kMuch, false, true}, {2, kMuch, false, false, 40000}, {1, 8 << 20, true}}},
       {{"numbers over a very wide range", 120000, "i * 7919 % 1500007", "g AS k0"}, numbers, {{4, kMuch, false, true}, {4, 1 << 30, true, false, 64}}},
-      {{"runs of two keys, then of many", 240000, "CASE WHEN i < 120000 THEN i % 3 // 2 ELSE i // 4 END", "CAST(g AS INTEGER) - 1 AS k0"}, set, table},
+      {{"runs of two keys, then of many", 240000, "CASE WHEN i < 120000 THEN i % 3 // 2 ELSE i // 4 END", "CAST(g - 1 AS INTEGER) AS k0"}, set, table},
+      {{"runs of two large numbers", 120000, "i // 4 % 2", "g - 1099511627776 AS k0"}, set, {{2, kMuch}}},
+      {{"runs of two small numbers", 120000, "i // 4 % 2", "CAST(g AS SMALLINT) AS k0"}, set, {{2, kMuch}}},
+      {Computed("runs of two computed numbers", 120000, "i // 4", {"g % 2"}), set, {{2, kMuch}}},
       {{"decimals and texts", 60000, "i * 7919 % 50", "CAST(repeat('9', 30) || 1000 + g AS DECIMAL(38, 0)) AS k0, 'key ' || g AS k1"}, sets, disk},
       {{"one prefix for all", 140000, "i % 70001", "'same' AS k0, 9 AS k1, CASE WHEN g > 0 THEN g END AS k2"}, none, disk},
       {{"many groups on disk", 200000, "i", "g * 4294967296 AS k0"}, some, disk},
@@ -597,7 +679,8 @@ void LargeGroupings(size_t part, size_t parts) {
       {{"a key takes a third of the memory", 34, "i % 17", "repeat(chr(97 + g), 700000) AS k0"}, counts, {{1, 2 << 20, true}, {1, 5 << 19, true}}},
       {{"one key has most of the texts", 100000, "CASE WHEN i % 10 < 7 THEN 0 ELSE i % 50 END", "'key ' || g AS k0"}, texts, {{4, 22 << 20}}},
       {{"few of the possible tuples", 32768, "i % 1023", "CAST(g AS INTEGER) AS k0, CAST(g % 7 AS INTEGER) AS k1, CAST(g % 7 AS INTEGER) AS k2"}, counts, {{1, 256 << 10}}},
-      {{"large sets", 100000, "i % 50", "g AS k0"}, rows, {{2, 6 << 20}}},
+      {{"large sets", 200000, "i % 50", "g AS k0"}, rows, {{2, 12 << 20}}},
+      {{"large sets of a text", 200000, "i % 50", "'key ' || g AS k0"}, rows, {{2, 15 << 20}}},
       {{"most rows have the same keys", 120000, "CASE WHEN i < 64 THEN i ELSE 64 + i // 119999 END", "1 AS k0, 2 AS k1, g AS k2"}, none, {{2, 256 << 10}}},
       {{"sums in order, and few stay", 150000, "(i + 1) // 2", "CAST(g AS INTEGER) AS k0", kSmall}, few, {{1, 900 << 10, false, true}}},
       {{"a long key that many groups share", 20000, "i", "i AS k0, " + shared + " AS k1"}, counts, {{4, 2600 << 10}}},

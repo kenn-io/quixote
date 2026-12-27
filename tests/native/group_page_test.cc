@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "array_fixture.h"
-#include "batches_source.h"
 #include "grouping.h"
 #include "quixote/profile.h"
 #include "quixote/query.h"
@@ -80,7 +79,7 @@ class Groups {
   void FirstPages(const std::string& keys, const std::string& by, const std::string& direction, const std::string& having, const std::vector<Page>& pages,
                   const std::vector<Run>& runs) {
     const auto groups = " FROM t GROUP BY " + keys + having;
-    const auto all = main_.Sql("SELECT min(i) AS id, count(*) AS c, " + by + " AS o" + groups).Collect();
+    const auto all = main_.Sql("SELECT " + keys + ", min(i) AS id, count(*) AS c, " + by + " AS o" + groups).Collect();
     main_.RegisterTable("full", all);
     for (const auto& page : pages) {
       const auto& run = runs[turn_++ % runs.size()];
@@ -90,7 +89,7 @@ class Groups {
       const auto got = Collect(text, run, &profile);
       Expect(Values(got, got.schema().fields.size() - 2) == Values(main_.Sql(sorted + Text(page)).Collect()), text, run);
       main_.RegisterTable("page", got);
-      Expect(Number("SELECT count(*) FROM (SELECT id, c FROM page EXCEPT ALL SELECT id, c FROM full) x") == 0, text, run);
+      Expect(Number("SELECT count(*) FROM (SELECT * FROM page EXCEPT ALL SELECT * EXCLUDE (o) FROM full) x") == 0, text, run);
       // For a short page the sort only gets the groups up to the last one of it, and those that are equal to that one. An
       // expression over aggregates and a filter other than a range of counts come later, and up to 16 groups are not worth it.
       if (run.threads > 1 || all.num_rows() <= GroupState::small_groups || page.limit + page.offset > static_cast<int64_t>(GroupTopK::max_rows) || by.find(" + ") != std::string::npos ||
@@ -116,9 +115,7 @@ class Groups {
 #ifdef QUIXOTE_TEST_PARQUET
     if (run.file) RegisterParquet(session, "t", file_); else
 #endif
-    // Of a table each thread takes at least 32,768 rows. The same batches from a source are for all threads.
-    if (run.threads == 1) session.RegisterTable("t", *rows_);
-    else session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(*rows_)));
+    session.RegisterTable("t", *rows_);
     const auto result = session.Sql(sql).Collect({.profile = profile != nullptr});
     if (profile) *profile = *result.profile();
     Expect((runtime->stats().total_spilled_bytes > spilled) == run.disk, sql + "\nThe disk", run);
@@ -142,13 +139,14 @@ std::string Rows(int rows, int groups) {
          " b AS (SELECT *, CASE g % 50 WHEN 0 THEN 'nan' WHEN 1 THEN '-nan' WHEN 2 THEN '0.0' WHEN 3 THEN '-0.0' WHEN 4 THEN NULL WHEN 5 THEN 'inf' ELSE CAST(g / 8.0 AS VARCHAR) END AS z FROM a)" R"(
   SELECT i, CASE WHEN g % 9 <> 1 THEN (g - 7) * 1537228672809129 END AS k, CAST(CASE WHEN g % 10 <> 2 THEN g // 2 END AS INTEGER) AS n,
     CASE g % 11 WHEN 3 THEN NULL WHEN 4 THEN '' ELSE 'https://example.com/a/long/path/shared/by/every/key/' || g % 2000 END AS s,
-    CAST(g AS UBIGINT) + CAST('9223372036854775800' AS UBIGINT) AS u, CAST(repeat('9', 30) || 1000 + g AS DECIMAL(38, 0)) AS m,
-    DATE '1969-12-28' + CAST(g AS INTEGER) AS a, CAST(DATE '1969-12-28' + CAST(g AS INTEGER) AS TIMESTAMP) AS t, CAST(z AS DOUBLE) AS f, CAST(z AS REAL) AS r,
+    CASE WHEN g % 12 <> 5 THEN CAST(g AS UBIGINT) + CAST('9223372036854775800' AS UBIGINT) END AS u,
+    CASE WHEN g % 13 <> 6 THEN CAST(repeat('9', 30) || 1000 + g AS DECIMAL(38, 0)) END AS m, CASE WHEN g % 14 <> 7 THEN CAST(g - 9 AS SMALLINT) END AS b,
+    DATE '1969-12-28' + CAST(g AS INTEGER) AS a, CASE WHEN g % 15 <> 8 THEN CAST(DATE '1969-12-28' + CAST(g AS INTEGER) AS TIMESTAMP) END AS t, CAST(z AS DOUBLE) AS f, CAST(z AS REAL) AS r,
     CASE WHEN i % 13 > 0 AND g % 40 <> 3 THEN i * 31 % 2003 - 1000 END AS v, i % 4 AS x, CASE WHEN g % 30 > 0 THEN 'v' || i * 7 % 997 END AS e,
     CASE WHEN g % 60 > 0 THEN CAST(repeat('9', 33) || '.5' AS DECIMAL(38, 1)) - i END AS w FROM b)";
 }
 
-const std::vector<std::string> kKeys{"k", "n", "s", "u", "m", "a", "t", "f", "r"};
+const std::vector<std::string> kKeys{"k", "n", "s", "u", "m", "b", "a", "t", "f", "r"};
 const std::vector<Run> kRuns{{1}, {4}, {3, true}, {1, true}, {5}};
 
 void CheckAnyPages(Groups& groups, const std::vector<Page>& pages) {
@@ -170,7 +168,7 @@ void CheckFirstPages(Groups& groups, const std::vector<Page>& pages) {
     for (const auto& [by, direction] : std::vector<std::pair<std::string, std::string>>{
              {"sum(v)", "DESC NULLS LAST"}, {"sum(v)", "NULLS FIRST"}, {"min(v)", ""}, {"max(v)", "DESC NULLS FIRST"}, {"avg(v)", "DESC NULLS LAST"},
              {"avg(f)", "DESC NULLS FIRST"}, {"min(f)", ""}, {"max(f)", "DESC NULLS LAST"}, {"count(*)", "DESC"}, {"count(v)", ""}, {"count(DISTINCT x)", "DESC"},
-             {"max(e)", "DESC NULLS FIRST"}, {"min(e)", ""}, {"sum(w)", "DESC NULLS LAST"}, {"max(u)", "DESC"}, {"sum(v) + count(*)", "DESC"}})
+             {"max(e)", "DESC NULLS FIRST"}, {"min(e)", ""}, {"sum(w)", "DESC NULLS LAST"}, {"max(u)", "DESC NULLS LAST"}, {"sum(u)", "DESC NULLS LAST"}, {"sum(v) + count(*)", "DESC"}})
       groups.FirstPages(keys, by, direction, having[turn++ % having.size()], pages, kRuns);
   for (const auto& key : kKeys)
     for (const std::string direction : {"NULLS FIRST", "DESC NULLS LAST"}) groups.FirstPages(key, key, direction, "", pages, kRuns);
@@ -206,6 +204,12 @@ void OtherGroups() {
   // skip the row groups in which it comes again.
   Groups skipped("SELECT range AS i, CASE range WHEN 1 THEN 0 WHEN 2 THEN 10000000 ELSE 67895 END AS k FROM range(13)", 3, 3);
   skipped.AnyPages("SELECT k, count(*) AS c FROM t GROUP BY k", {{2, 0}, {2, 0}}, {{1, true}, {4, true}});
+  // Of a page with one group that is NULL, a scan needs none of the numbers.
+  Groups null("SELECT range AS i, CASE WHEN range % 9 > 1 THEN range END AS k FROM range(60)", 2, 6);
+  null.AnyPages("SELECT k, count(*) AS c FROM t GROUP BY k", {{1, 0}, {1, 0}, {1, 0}}, {{1}, {1, true}, {4, true}});
+  // Several threads read the groups back, and each keeps its first ones.
+  Groups numbers("SELECT range AS i, range * 7919 % 200003 * 4294967296 AS k, range % 1009 AS v FROM range(200000)", 4096, 20000);
+  for (const auto& [by, direction] : {std::pair{"sum(v)", "DESC"}, {"k", ""}}) numbers.FirstPages("k", by, direction, "", {{5, 0}, {9, 90}}, {{4, false, 16 << 20, true}, {2, false, 8 << 20, true}});
   // A page takes no more memory than all groups.
   Groups one("SELECT range AS i, 7 AS k FROM range(32768)", 32768, 32768);
   one.AnyPages("SELECT k, count(*) AS c FROM t GROUP BY k", {{1, 0}, {1, 0}}, {{1, false, 96 << 10}, {1, false, 192 << 10}});
