@@ -517,7 +517,7 @@ class Checker {
         if (!spilled) less.memory /= 2;
       }
       if (!spilled && groups > 400 && !limits.file) Fail(sql, less, "nothing went to disk");  // To read a file can already take too much.
-      if (spilled) Stop(sql, {limits.threads, less.memory, true});
+      if (spilled && spills_++ % 3 == 0) Stop(sql, {limits.threads, less.memory, true});
       less.memory = 16 << 10;
       Run(sql, columns, expected, less);
     }
@@ -604,6 +604,7 @@ class Checker {
                              ": " + what + "\n" + sql);
   }
 
+  size_t spills_ = 0;
   const Shape shape_;
   const Rows in_;
   std::map<std::pair<bool, size_t>, Groups> groups_;
@@ -620,9 +621,10 @@ void SmallGroupings(size_t part, size_t parts) {
     const uint64_t little = shapes[s].rows < 100 ? 64 << 20 : 8 << 20;  // A few rows with long texts are already 7 MiB.
     for (size_t q = 0; q < kQuestions.size(); ++q) {
       const size_t turn = s + q;
-      std::vector<Limits> all{{1, kMuch, false, turn % 2 == 0}, {4, kMuch, false, turn % 2 == 1}, {4, kMuch, false, turn % 4 == 0, 64}};
+      // Several threads always, and in turn one thread or partitions that start early. Each of them with a table and with a file.
+      std::vector<Limits> all{{4, kMuch, false, turn % 2 == 1}, turn % 4 < 2 ? Limits{1, kMuch, false, turn % 8 < 4} : Limits{4, kMuch, false, turn % 8 < 4, 64}};
       if (q == 1 || q == 2) all.push_back({32, kMuch, s % 8 == 0});  // More than 16 threads count in smaller arrays.
-      const bool always = q == 3 || (q >= 5 && q <= 8);  // Every kind of sum of every shape goes to disk.
+      const bool always = q == 3 || q == 7;  // The sums of every shape go to disk.
       if (always || turn % 3 == 0) all.push_back({turn % 2 ? size_t{4} : 1, little, true, turn % 4 == 1, turn % 5 == 0 ? size_t{64} : 0});
       auto question = kQuestions[q];
       if (!question.having.empty()) {

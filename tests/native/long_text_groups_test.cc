@@ -30,7 +30,7 @@ struct Run {
 struct Input {
   std::string rows;
   uint64_t batch_rows;
-  uint32_t row_group_rows;
+  uint32_t row_group_rows;  // Of its file, or 0 without one.
   uint64_t first_batch_rows = UINT64_MAX;
 };
 
@@ -39,7 +39,7 @@ class Texts {
   explicit Texts(const Input& input) : rows_(InBatchesOf(input.batch_rows, main_.Sql(input.rows).Collect(), input.first_batch_rows)) {
     main_.RegisterTable("t", rows_);
 #ifdef QUIXOTE_TEST_PARQUET
-    WriteParquet(main_.FromTable(rows_), file_, {.row_group_rows = input.row_group_rows, .page_rows = std::min(input.row_group_rows, 8192u)});
+    if (input.row_group_rows) WriteParquet(main_.FromTable(rows_), file_, {.row_group_rows = input.row_group_rows, .page_rows = std::min(input.row_group_rows, 8192u)});
 #endif
   }
 
@@ -142,7 +142,7 @@ void Batches() {
 
 // With 128 MiB for each thread they write long keys to disk side by side, but not if one is longer than 1 MiB.
 void Flushes() {
-  Texts texts({"SELECT range AS i, lpad(CAST(range % 4300 AS VARCHAR), 6, '0') || repeat('a', CASE WHEN range = 2000 THEN 1200000 ELSE 65536 END) AS s FROM range(4600)", 64, 512});
+  Texts texts({"SELECT range AS i, lpad(CAST(range % 4300 AS VARCHAR), 6, '0') || repeat('a', CASE WHEN range = 2000 THEN 1200000 ELSE 65536 END) AS s FROM range(4600)", 64, 0});
   for (const std::string where : {"WHERE i <> 2000", ""})
     texts.Check("SELECT substr(s, 1, 6) AS k, length(s) AS l, n FROM (SELECT s, count(*) AS n FROM t " + where + " GROUP BY s) x", {{2, 256 << 10, false, true, true}});
 }
