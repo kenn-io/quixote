@@ -523,6 +523,8 @@ class GroupState {
   bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit, size_t contexts, Read);
   // The arrays start with the groups that the hash table has.
   void StartDense(size_t words, bool blocks);
+  // Makes the arrays longer, and moves their first key down to `base`.
+  void WidenDense(int64_t base, size_t words, bool blocks);
   bool FitsCounters() const;
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;

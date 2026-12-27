@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <ranges>
 #include <utility>
 
 namespace quixote::detail {
@@ -399,6 +400,47 @@ void GroupState::StartDense(size_t words, bool blocks) {
   std::pmr::vector<uint32_t>(resource_).swap(slots_);
 }
 
+void GroupState::WidenDense(int64_t base, size_t words, bool blocks) {
+  assert(base <= distinct_base_ && words > distinct_bits_.size());
+  const auto shift = uint64_t(distinct_base_) - uint64_t(base);
+  // Without the memory for all of it, nothing changes.
+  std::pmr::vector<uint64_t> wide(words, resource_);
+  std::pmr::vector<CountBlock> counts(resource_);
+  std::pmr::map<size_t, uint64_t> carries(resource_);
+  if (aggregate_count_ && !blocks) {
+    counts.emplace_back(words * 64);
+    std::ranges::copy(dense_counts_.front(), counts.front().begin() + shift);
+  } else if (aggregate_count_) {
+    counts.resize(words / kDenseBlockWords);
+    if (dense_counts_.size() > 1) {
+      assert(shift % kBlockKeys == 0);
+      std::ranges::move(dense_counts_, counts.begin() + shift / kBlockKeys);
+    } else {
+      // One array for a small range, which can lie across two blocks.
+      const std::span from(dense_counts_.front());
+      for (size_t i = 0; i < from.size();) {
+        const auto at = (shift + i) % kBlockKeys, n = std::min(from.size() - i, kBlockKeys - at);
+        auto& block = counts[(shift + i) / kBlockKeys];
+        block.resize(kBlockKeys);
+        std::ranges::copy(from.subspan(i, n), block.begin() + at);
+        i += n;
+      }
+    }
+  }
+  std::ranges::copy(distinct_bits_, wide.begin() + shift / 64);
+  wide.swap(distinct_bits_);
+  counts.swap(dense_counts_);
+  if (shift) {
+    while (!count_carries_.empty()) {
+      auto entry = count_carries_.extract(count_carries_.begin());
+      entry.key() += shift;
+      carries.insert(std::move(entry));
+    }
+    carries.swap(count_carries_);
+  }
+  distinct_base_ = base;
+}
+
 bool GroupState::FitsDense(const GroupState& hashed) const {
   assert(!distinct_bits_.empty() && hashed.packed_rows_.empty() && !hashed.appended_);
   return hashed.distinct_bits_.empty() &&
@@ -438,7 +480,7 @@ void GroupState::AddToDense(const GroupState& hashed) {
   }
 }
 
-// Starts the arrays for a batch whose keys lie between `low` and `high`, if they are worth their memory. `read` gives its
+// Starts the arrays for a batch whose keys lie between `low` and `high`, or widens them, if they are worth their memory. `read` gives its
 // first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows changes how that
 // is compiled.
 template <class Read>
@@ -475,6 +517,13 @@ template <class Read>
     extend(refused_low_);
     extend(refused_high_);
   }
+  if (!distinct_bits_.empty()) {
+    const uint64_t last = distinct_bits_.size() * 64 - 1;
+    // Arrays at the end of all integers stay as they are.
+    if (last > uint64_t(INT64_MAX) - uint64_t(distinct_base_)) return false;
+    extend(distinct_base_);
+    extend(static_cast<int64_t>(uint64_t(distinct_base_) + last));
+  }
   // The keys of the hash table are only read if the arrays have a chance without them.
   if (!enough()) return refuse(needed);
   for (const auto key : keys_) extend(key);
@@ -483,13 +532,25 @@ template <class Read>
     refused_rows_ = 0;
     return false;
   }
-  const auto base = low & ~int64_t{4095};
-  const auto words = std::bit_ceil((uint64_t(high) - uint64_t(base)) / 64 + 1);
+  auto base = low & ~int64_t{4095};
+  const auto words_from = [&] { return std::bit_ceil((uint64_t(high) - uint64_t(base)) / 64 + 1); };
+  auto words = words_from();
+  // The arrays can become wider. Then whole blocks move, and the arrays of all contexts still have the same first key.
+  if (words > kDenseBlockWords) {
+    base = low & ~int64_t{kBlockKeys - 1};
+    words = words_from();
+  }
   if (words > byte_limit / (8 + (aggregate_count_ ? 64 * sizeof(uint16_t) : 0))) return refuse(2 * std::max(size(), rows));
-  distinct_base_ = low >= 0 && uint64_t(high) / 64 < words ? 0 : base;
+  if (low >= 0 && uint64_t(high) / 64 < words) base = 0;
   // With fewer contexts each sees more repeats, often enough to
   // expand every block. Keep direct counters for those scans.
-  StartDense(words, blocks && words > kDenseBlockWords);
+  const bool lists = blocks && words > kDenseBlockWords;
+  if (distinct_bits_.empty()) {
+    distinct_base_ = base;
+    StartDense(words, lists);
+  } else {
+    WidenDense(base, words, lists);
+  }
   return true;
 }
 
@@ -526,11 +587,19 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       high = std::max(high, value);
     }
     // If as many of the later rows are selected as here.
-    if (distinct_bits_.empty() && !ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
-          for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
-        })) return false;
-    if (low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size())
-      return false;
+    const bool started = !distinct_bits_.empty();
+    if (!started || low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size()) {
+      // Keys that only grow need no arrays: each context appends its own.
+      if (started && low >= distinct_base_ && std::ranges::is_sorted(std::views::iota(size_t{0}, rows), {},
+                                            [&](size_t i) { return lanes.Read<T>(row(i)); })) return false;
+      if (!ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
+            for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
+          })) {
+        // Arrays that are too narrow become a hash table, for good.
+        if (started) refused_rows_ = 0;
+        return false;
+      }
+    }
     const auto* validity = operand && operand->validity.size()
         ? reinterpret_cast<const uint8_t*>(operand->validity.data()) : nullptr;
     auto* const counters = dense_counts_.size() == 1 ? dense_counts_.front().data() : nullptr;
