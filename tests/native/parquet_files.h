@@ -65,6 +65,18 @@ inline std::string Digits(detail::Int128 value) {
   return value < 0 ? "-" + out : out;
 }
 
+inline std::string Hex(const std::string& bytes) {
+  std::string out;
+  for (const char byte : bytes)
+    for (const int half : {byte >> 4 & 15, byte & 15}) out += "0123456789abcdef"[half];
+  return out;
+}
+inline std::string UuidText(const std::string& bytes) {
+  auto out = Hex(bytes);
+  for (const size_t at : {20, 16, 12, 8}) out.insert(at, "-");
+  return out;
+}
+
 // The rows as text. Columns are BIGINT, DOUBLE, BOOLEAN, texts or their bytes, or DECIMAL without its point.
 inline std::vector<std::string> Rows(const Table& table) {
   std::vector<std::string> rows;

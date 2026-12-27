@@ -379,9 +379,9 @@ Expr Expr::ShiftLeft(Expr count) const {
 Expr Expr::ShiftRight(Expr count) const {
   return detail::ExprAccess::Make({detail::Op::ShiftRight, {}, 0, Type::Int64, node_, count.node_});
 }
-Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int32, node_}); }
-Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int32, node_}); }
-Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int32, node_}); }
+Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int64, node_}); }
+Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int64, node_}); }
+Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int64, node_}); }
 Expr Expr::DateTrunc(std::string unit) const {
   constexpr std::string_view units[]{"year", "quarter", "month", "week", "day", "hour", "minute", "second"};
   auto it = std::ranges::find(units, unit);
@@ -476,10 +476,10 @@ Expr Least(std::vector<Expr> expressions) {
   return expressions.front();
 }
 Expr Expr::Month() const {
-  return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int32, node_});
+  return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int64, node_});
 }
 Expr Expr::Day() const {
-  return detail::ExprAccess::Make({detail::Op::Day, {}, 0, Type::Int32, node_});
+  return detail::ExprAccess::Make({detail::Op::Day, {}, 0, Type::Int64, node_});
 }
 Expr Expr::DateAddDays(Expr days) const {
   return detail::ExprAccess::Make({detail::Op::DateAddDays, {}, 0, Type::Date32, node_, days.node_});

@@ -49,14 +49,15 @@ def check(session, name, expression, expected):
         assert got == [None if values[k] is None else expected(values[k]) for k in rows], (name, condition)
 
 
-@pytest.mark.parametrize("name", T.column_names[1:])
-def test_characters_and_bytes(session, name):
-    check(session, name, f"length({name})", len)
-    check(session, name, f"octet_length({name})", lambda x: len(x.encode()))
-    # Texts that the statement makes have no offsets.
-    check(session, name, f"length({name} || 'ä€')", lambda x: len(x) + 2)
-    check(session, name, f"octet_length({name} || 'ä€')", lambda x: len(x.encode()) + 5)
-    check(session, name, f"length(substr({name}, 2))", lambda x: max(len(x) - 1, 0))
+def test_characters_and_bytes(session, subtests):
+    for name in T.column_names[1:]:
+        with subtests.test(name=str(name)):
+            check(session, name, f"length({name})", len)
+            check(session, name, f"octet_length({name})", lambda x: len(x.encode()))
+            # Texts that the statement makes have no offsets.
+            check(session, name, f"length({name} || 'ä€')", lambda x: len(x) + 2)
+            check(session, name, f"octet_length({name} || 'ä€')", lambda x: len(x.encode()) + 5)
+            check(session, name, f"length(substr({name}, 2))", lambda x: max(len(x) - 1, 0))
 
 
 def test_long_texts_between_the_rows_of_a_filter():
@@ -69,18 +70,19 @@ def test_long_texts_between_the_rows_of_a_filter():
             assert got == [len(text) for k, text in enumerate(texts) if str(k % 4) in rest.split(", ")]
 
 
-@pytest.mark.parametrize("hidden", ["x" * 500, "é" * 300, ""])
-@pytest.mark.parametrize("share", [0, 2, 7, 1])
-def test_texts_under_a_null_do_not_count(hidden, share):
-    texts = [hidden if not share or k % share == 0 else "aé"[: k % 3] for k in range(600)]
-    nulls = pa.array([bool(share) and k % share > 0 for k in range(600)]).buffers()[1]
-    column = pa.StringArray.from_buffers(600, *pa.array(texts, pa.utf8()).buffers()[1:], nulls)
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        session.register("t", pa.table({"k": range(600), "s": column}))
-        for condition, rows in (("true", range(600)), ("k % 3 > 0", [k for k in range(600) if k % 3])):
-            got = pa.table(session.sql(f"SELECT k, length(s) AS n, octet_length(s) AS b FROM t WHERE {condition} ORDER BY k").collect())
-            assert got["n"].to_pylist() == [len(texts[k]) if share and k % share else None for k in rows]
-            assert got["b"].to_pylist() == [len(texts[k].encode()) if share and k % share else None for k in rows]
+def test_texts_under_a_null_do_not_count(subtests):
+    for share in [0, 2, 7, 1]:
+        for hidden in ["x" * 500, "é" * 300, ""]:
+            with subtests.test(share=str(share), hidden=str(hidden)):
+                texts = [hidden if not share or k % share == 0 else "aé"[: k % 3] for k in range(600)]
+                nulls = pa.array([bool(share) and k % share > 0 for k in range(600)]).buffers()[1]
+                column = pa.StringArray.from_buffers(600, *pa.array(texts, pa.utf8()).buffers()[1:], nulls)
+                with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+                    session.register("t", pa.table({"k": range(600), "s": column}))
+                    for condition, rows in (("true", range(600)), ("k % 3 > 0", [k for k in range(600) if k % 3])):
+                        got = pa.table(session.sql(f"SELECT k, length(s) AS n, octet_length(s) AS b FROM t WHERE {condition} ORDER BY k").collect())
+                        assert got["n"].to_pylist() == [len(texts[k]) if share and k % share else None for k in rows]
+                        assert got["b"].to_pylist() == [len(texts[k].encode()) if share and k % share else None for k in rows]
 
 
 def test_lengths_in_other_places(session):

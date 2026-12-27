@@ -19,15 +19,26 @@ import random
 import re
 import sys
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
-from check_sql_tests import quote, rows_of  # noqa: E402
+from check_sql_tests import quote, rows_of, type_name, value_text  # noqa: E402
 
 # Every module in this folder, so that a new one changes no line here. A helper that is no template has a name with an underscore in front.
 TEMPLATES = sorted(path.stem for path in HERE.glob("[!_]*.py") if path.stem != "generate")
 MARK = "# Written by tests/sql_templates/generate.py from the template "
+
+
+SQL_NAMES = {"int8": "TINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT", "uint8": "UTINYINT", "uint16": "USMALLINT", "uint32": "UINTEGER", "uint64": "UBIGINT",
+             "float32": "FLOAT", "float64": "DOUBLE", "boolean": "BOOLEAN", "utf8": "VARCHAR", "binary": "BLOB", "date32": "DATE", "timestamp(s)": "TIMESTAMP_S",
+             "timestamp(ms)": "TIMESTAMP_MS", "timestamp(us)": "TIMESTAMP", "timestamp(ns)": "TIMESTAMP_NS", "timestamp(us, UTC)": "TIMESTAMPTZ", "time64(us)": "TIME"}
+
+
+def sql_name(kind):
+    """The type of an Arrow column in a CREATE TABLE."""
+    return SQL_NAMES.get(type_name(kind)) or type_name(kind).replace("decimal128", "DECIMAL")
 
 
 def text(value):
@@ -40,7 +51,8 @@ def text(value):
 
 
 def literal(value):
-    if isinstance(value, float) and not math.isfinite(value):
+    # A plain -0.0 is a decimal number, which has no negative zero.
+    if isinstance(value, float) and (not math.isfinite(value) or value == 0 and math.copysign(1, value) < 0):
         return f"'{value}'"
     return "'" + value.replace("'", "''") + "'" if isinstance(value, str) else text(value)
 
@@ -71,9 +83,6 @@ class File:
         if self.duckdb:
             self.duckdb.execute(duckdb or sql)
 
-    def error(self, sql, message):
-        self.parts.append(f"statement error Invalid\n{sql}\n----\n{message}\n")
-
     def table(self, name, columns, rows):
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
@@ -83,6 +92,18 @@ class File:
         """Declares a primary key, with which the planner can do more. The rows have to be there: a change of the table takes the key away."""
         sql = f"ALTER TABLE {table} ADD PRIMARY KEY ({', '.join(columns)})"
         self.statement(sql + " NOT ENFORCED", duckdb=sql)
+
+    def arrow(self, name, table):
+        """A table with the rows of an Arrow table and their numbers, `nr`."""
+        def cell(value):
+            kind = value.type
+            if not value.is_valid or pa.types.is_boolean(kind) or pa.types.is_integer(kind):
+                return text(value.as_py())
+            if pa.types.is_binary(kind):
+                return f"X'{value.as_py().hex()}'"
+            return literal(value.as_py() if pa.types.is_string(kind) or pa.types.is_floating(kind) else value_text(value))
+        self.statement(f"CREATE TABLE {name} (nr BIGINT, {', '.join(f'{field.name} {sql_name(field.type)}' for field in table.schema)})")
+        self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({nr}, {', '.join(map(cell, row))})" for nr, row in enumerate(zip(*table.columns))))
 
     def parquet(self, name, table, files=1, **options):
         """A view of Parquet files with the rows of an Arrow table. The options are those of PyArrow's write_table."""
@@ -95,10 +116,28 @@ class File:
         """A query with this answer, in the form of rows_of()."""
         self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
-    def query(self, sql, names=None, rows=None, whole=None, duckdb=None):
-        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others. A number such as 1
-        is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own has `whole` = "int64". `duckdb` is the
-        same query in its words, if it needs others."""
+    def compare(self, source, expressions, rows=" WHERE nr % 3 <> 1"):
+        """The values of many expressions, over all rows of a source and over some of them, as DuckDB has them. An expression in a pair
+        has a type of its own there, because DuckDB has another one."""
+        for part in itertools.batched(expressions, 12):
+            pairs = [one if isinstance(one, tuple) else (one, None) for one in part]
+            for where in dict.fromkeys(("", rows)):
+                sql = f"SELECT nr, {', '.join(f'{one} AS x{k}' for k, (one, _) in enumerate(pairs))} FROM {source}{where} ORDER BY nr"
+                if not self.duckdb:
+                    self.query(sql)
+                    continue
+                names, found = rows_of(self.duckdb.sql(sql).to_arrow_table())
+                self.answer(sql, [names[0], *((name, own or kind) for (name, kind), (_, own) in zip(names[1:], pairs))], found)
+
+    def table_of(self, sql, table):
+        """A query whose answer is an Arrow table."""
+        self.answer(sql, *rows_of(table))
+
+    def query(self, sql, names=None, rows=None, whole=None, nosort=False, duckdb=None):
+        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others, or a function that
+        makes them of those. A number such as 1 is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own
+        has `whole` = "int64". With `nosort` the rows have an order without ORDER BY. `duckdb` is the same query in its words, if it needs
+        others."""
         outside = re.sub(r"'[^']*'", "''", sql)
         while outside != (outside := re.sub(r"\([^()]*\)", "", outside)):
             pass
@@ -107,15 +146,16 @@ class File:
             answer = self.duckdb.sql(duckdb or sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
-            # DuckDB adds up whole numbers in 128 bits.
-            names = names or differ((name, "int64" if sums else re.sub(r"\bint32\b", whole or self.whole, kind)) for (name, kind), sums in zip(theirs, wide))
+            # DuckDB adds up whole numbers in 128 bits, and a column of NULLs has no type there and INTEGER here.
+            theirs = [(name, "int64" if sums else "int32" if kind == "null" else re.sub(r"\bint32\b", whole or self.whole, kind)) for (name, kind), sums in zip(theirs, wide)]
+            names = differ(names(theirs) if callable(names) else theirs) if names is None or callable(names) else names
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
             rows = ["  ".join(map(text, row)) for row in rows]
         if rows is None:
             self.parts.append(f"query same\n{sql}\n")
         else:
-            self.parts.append("\n".join([f"query{'' if ordered else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
+            self.parts.append("\n".join([f"query{'' if ordered else ' nosort' if nosort else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
 
     def refused(self, kind, message, *statements, form="{}"):
         """Statements that all have to fail in this way, or the parts of them that stand in the {} of `form`."""
