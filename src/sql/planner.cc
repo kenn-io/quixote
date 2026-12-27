@@ -566,9 +566,14 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
 
 // The declared primary key of a table, as a dependency over this reference's columns. `cols` are those of `table`
 // in its order. A file can have others than when it was registered, or the same ones in another order. So the key goes
-// by name, and as when it was declared, each of its columns has to be there.
-std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const Schema& table, const std::vector<ColumnRef>& cols) {
+// by name, and as when it was declared, each of its columns has to be there. A query that needs none of them can go on
+// if one cannot be read now.
+std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const Schema& table, const std::vector<ColumnRef>& cols,
+                                        const detail::UnreadColumns* unread) {
   if (obj.primary_key.empty()) return {};
+  if (unread)
+    for (const auto& name : obj.primary_key)
+      if (std::ranges::any_of(*unread, [&](const auto& column) { return detail::FoldAscii(column.name) == detail::FoldAscii(name); })) return {};
   std::vector<std::string> key;
   try {
     key = detail::ResolvePrimaryKey(obj.name, table, obj.primary_key);
@@ -591,7 +596,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     std::vector<ColumnRef> cols;
     const Query table = q;
     q = RenameToFresh(st, table, std::move(qualifier), cols, col_aliases, unread);
-    auto keys = DeclaredKeys(obj, table.schema(), cols);
+    auto keys = DeclaredKeys(obj, table.schema(), cols, unread);
     Relation rel{q, std::move(cols), std::move(keys)};
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
     return rel;
@@ -4818,7 +4823,7 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
 }
 
 [[noreturn]] void RefuseWrite(const detail::SessionCatalog& cat, const std::string& catalog, Position pos) {
-  Fail(pos, (cat.Snapshot().FindHost(catalog) ? "only INSERT can write to a catalog of the application: "
+  Fail(pos, (cat.Snapshot().FindHost(catalog) ? "only INSERT, CREATE TABLE and DROP TABLE can write to a catalog of the application: "
                                               : "unknown catalog: ") + catalog);
 }
 
@@ -4988,16 +4993,17 @@ struct PreparedInsert {
   Query query;                  // the rows, cast from the INSERT's source
 };
 
-// The table of a host's catalog that an INSERT writes to. Null if it names none of these.
-const HostWrite* HostTarget(PlannerState& st, const InsertAst& ins) {
-  const auto catalog = ins.catalog.empty() ? nullptr : st.statement.catalog.FindHost(ins.catalog);
-  if (!catalog) return nullptr;
+// What a statement writes to a catalog of the host. Null if it names none of these. `verb` is for errors.
+HostWrite* WriteOf(PlannerState& st, std::string_view verb, const std::string& catalog, const std::string& schema,
+                   const std::string& table, Position pos) {
+  const auto host = catalog.empty() ? nullptr : st.statement.catalog.FindHost(catalog);
+  if (!host) return nullptr;
   auto& write = st.statement.write;
   if (write) return write.get();
-  detail::CheckStack();  // The host can run another INSERT to find its answer.
+  detail::CheckStack();  // The host can run another statement like this to find its answer.
   st.statement.ReadAlone();
-  const auto shown = ins.catalog + "." + ins.schema + "." + ins.name;
-  write = HostWrite::To(st.statement.active, catalog, ReadOf(st, catalog, shown, ins.pos).transaction, ins, shown);
+  auto transaction = ReadOf(st, host, catalog + "." + schema + "." + table, pos).transaction;
+  write = std::make_unique<HostWrite>(st.statement.active, host, std::move(transaction), std::string(verb), catalog, schema, table, pos);
   return write.get();
 }
 
@@ -5006,8 +5012,9 @@ const HostWrite* HostTarget(PlannerState& st, const InsertAst& ins) {
 PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st, const InsertAst& ins) {
   DdlTarget target;
   Schema schema;
-  const auto* const host = HostTarget(st, ins);
+  auto* const host = WriteOf(st, "INSERT into", ins.catalog, ins.schema, ins.name, ins.pos);
   if (host) {
+    host->Resolve();
     schema = host->schema();
   } else {
     // INSERT appends, so the version does not matter. The catalog checks the schema when it publishes.
@@ -5028,19 +5035,9 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
   }
   std::vector<size_t> columns;
   if (host) {
-    // Only the host knows what it puts into the other columns.
-    Schema named = schema;
-    named.fields.clear();
-    for (size_t i = 0; i < source_of.size(); ++i) {
-      if (source_of[i]) {
-        columns.push_back(i);
-        named.fields.push_back(schema.fields[i]);
-      } else if (!schema.fields[i].nullable && !host->HasDefault(i)) {
-        Fail(ins.pos, "INSERT into " + host->name() + " has to name the column " + schema.fields[i].name +
-                          ": it is NOT NULL and has no default");
-      }
-    }
-    schema = std::move(named);
+    columns = host->Filled(source_of);
+    schema.fields.clear();
+    for (const auto column : columns) schema.fields.push_back(host->schema().fields[column]);
     std::erase(source_of, std::nullopt);
   }
   // Checked first so a count mismatch is reported as such, not as an alias error. VALUES
@@ -5193,6 +5190,81 @@ Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfil
   return MakeUtf8Table({"plan"}, {{planned.Explain() + FormatProfileSummary(profile)}});
 }
 
+// The columns that CREATE TABLE lists.
+static Schema ColumnsOf(const CreateTableAsAst& create) {
+  Schema columns;
+  std::unordered_set<std::string> seen;
+  for (const auto& c : create.columns) {
+    if (!seen.insert(detail::FoldAscii(c.name)).second) Fail(c.pos, "duplicate column name: " + c.name);
+    columns.fields.push_back({c.name, ParseSqlType(c.type), !c.not_null, {}});
+  }
+  return columns;
+}
+
+// The rows of CREATE TABLE AS for the table that the host has made of its columns: with other types, in another order or
+// with more columns. `query` has given `created`.
+static PreparedInsert RowsForNewTable(PlannerState& st, const HostWrite& host, const Query& query, const Schema& created, Position pos) {
+  const Schema& table = host.schema();
+  std::vector<std::optional<size_t>> source_of(table.fields.size());
+  std::vector<bool> taken(table.fields.size());
+  for (size_t c = 0; c < created.fields.size(); ++c) {
+    const auto& name = created.fields[c].name;
+    if (std::ranges::none_of(table.fields, [&](const Field& f) { return detail::FoldAscii(f.name) == detail::FoldAscii(name); }))
+      Fail(pos, "the catalog has created " + host.name() + " without the column " + name);
+    source_of[StoredColumn(table, name, taken, "CREATE TABLE", pos)] = c;
+  }
+  Relation rows{query, {}};
+  rows.query = RenameToFresh(st, query, "", rows.columns);
+  PreparedInsert out{{}, {}, host.Filled(source_of), query};
+  std::vector<SelectItemAst> items;
+  for (const auto column : out.columns) {
+    const auto& field = table.fields[column];
+    out.schema.fields.push_back(field);
+    items.push_back({CastTo(PhysicalColumn(rows.columns[*source_of[column]].physical, pos), field.type, pos),
+                     "__qx_value" + std::to_string(column)});
+  }
+  out.query = PlanQuery(st, SelectFrom(PlannedTable(std::move(rows), pos), std::move(items), std::nullopt, pos)).query;
+  return out;
+}
+
+// CREATE TABLE in a catalog of the host, or nothing if the name is not in one. Returns the number of rows. With a
+// query, this is an INSERT into a table that is only staged, in the same transaction.
+template <class Plan>
+static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const Plan& plan, ExecutionOptions options,
+                                           const std::function<bool()>& cancelled, bool& error_stands) {
+  if (create.catalog.empty()) return {};
+  std::unique_ptr<HostWrite> write;  // rolls back if anything fails
+  std::optional<PreparedInsert> rows;
+  const bool in_host = plan([&](PlannerState& st) {
+    if (!st.statement.catalog.FindHost(create.catalog)) return false;
+    if (create.temporary) Fail(create.pos, "temporary objects cannot name a catalog of the application: " + create.catalog);
+    CreateTableRequest request{ColumnsOf(create), create.or_replace};
+    auto* const host = WriteOf(st, "CREATE TABLE", create.catalog, create.schema, create.name, create.pos);
+    std::optional<Query> query;
+    if (create.query) {
+      query = PlanQuery(st, *create.query).query;
+      request.schema = query->schema();
+      for (auto& field : request.schema.fields) field.nullable = true;
+    }
+    if (!host->Create(request)) {
+      if (create.if_not_exists) return true;
+      Fail(create.pos, "table already exists: " + host->name());
+    }
+    if (query) {
+      host->Resolve();
+      rows = RowsForNewTable(st, *host, *query, request.schema, create.pos);
+    }
+    write = std::move(st.statement.write);
+    return true;
+  });
+  if (!in_host) return {};
+  if (!write && cancelled()) detail::ThrowCancelled();
+  if (!write) return 0;
+  if (rows) return write->Insert(rows->query, rows->schema, rows->columns, options, cancelled, error_stands);
+  write->Commit(cancelled, error_stands);
+  return 0;
+}
+
 // `cancelled` also covers the statement itself, so a cancel between planning, running and publishing counts.
 static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
@@ -5343,6 +5415,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   }
 
   if (const auto* ct = std::get_if<CreateTableAsAst>(&stmt.body)) {
+    if (const auto rows = CreateInHost(*ct, plan, options, cancelled, error_stands)) return {std::nullopt, *rows};
     const auto target = ResolveDdlTarget(*cat, ct->catalog, ct->schema, ct->temporary, ct->pos);
     const auto& target_db = target.db;
     const std::string& schema = target.schema;
@@ -5357,13 +5430,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       // CREATE TABLE with their types.
       table = collect(detail::QueryAccess::Nullable(planned), options);
     } else {
-      Schema columns;
-      std::unordered_set<std::string> seen;
-      for (const auto& c : ct->columns) {
-        if (!seen.insert(detail::FoldAscii(c.name)).second) Fail(c.pos, "duplicate column name: " + c.name);
-        columns.fields.push_back({c.name, ParseSqlType(c.type), !c.not_null, {}});
-      }
-      table = Table::FromBatches(std::move(columns), {});
+      table = Table::FromBatches(ColumnsOf(*ct), {});
     }
     Table materialized = std::move(*table);
     const int64_t nrows = static_cast<int64_t>(materialized.num_rows());
@@ -5416,7 +5483,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return result;
     });
     if (write)
-      return {std::nullopt, write->Insert(active, prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
+      return {std::nullopt, write->Insert(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
       rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
@@ -5438,6 +5505,16 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   }
 
   if (const auto* dt = std::get_if<DropTableAst>(&stmt.body)) {
+    std::unique_ptr<HostWrite> write;
+    const bool in_host = !dt->catalog.empty() && plan([&](PlannerState& st) {
+      auto* const host = WriteOf(st, "DROP TABLE", dt->catalog, dt->schema, dt->name, dt->pos);
+      if (host && host->Drop()) write = std::move(st.statement.write);
+      return host != nullptr;
+    });
+    if (write) write->Commit(cancelled, error_stands);
+    else if (in_host && cancelled()) detail::ThrowCancelled();
+    else if (in_host && !dt->if_exists) Fail(dt->pos, "table does not exist: " + dt->catalog + "." + dt->schema + "." + dt->name);
+    if (in_host) return {std::nullopt, 0};
     const bool dropped = DropObject(*cat, dt->catalog, dt->schema, dt->name, CatalogObjectKind::Table, dt->pos, cancelled);
     if (!dropped && !dt->if_exists) Fail(dt->pos, "table does not exist: " + dt->name);
     return {std::nullopt, 0};
