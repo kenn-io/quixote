@@ -2320,7 +2320,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   const std::string sig = AstSignature(ast);
   for (const auto& existing : group_env.aggs) {
     if (existing.signature == sig && AstStructurallyEqual(existing.ast, ast)) {
-      st.whole_parts &= existing.whole;
+      st.CountPart(existing.whole);
       if (existing.untyped_null && st.inferred_params && st.params.empty()) {
         ++st.param_refs_seen;
         if (expected_type) {
@@ -2345,12 +2345,15 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (!st.outer_scopes.empty()) refuse_outer(refuse_outer, in);
     Fail(in.pos, error);
   };
-  bool whole = false;  // The result comes from the first argument. The others count, weigh or sort.
+  // The result comes from one argument, which stands second in percentile_disc(0.5) WITHIN GROUP (ORDER BY x). The others
+  // count, weigh or sort.
+  const auto* value_at = ast.args.data() + (fn.starts_with("percentile_") ? 1 : 0);
+  bool whole = false;
   auto bind_arg = [&](const ExprAst& a, std::optional<Type> expected = std::nullopt) -> BoundVal {
     if (ContainsWindow(a)) Fail(a.pos, "aggregate function calls cannot contain window function calls");
     refuse_aggregates(a, "nested aggregate functions are not allowed");
     auto value = BindExpr(st, a, cols, &nested_guard, nullptr, expected);
-    if (&a == ast.args.data()) whole = value.whole;
+    if (&a == value_at) whole = value.whole;
     return value;
   };
 
@@ -2701,6 +2704,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   Type result_type = Type::Int64;
   bool defer_type = false;
   std::vector<size_t> untyped_params;
+  bool whole = false;  // The result comes from the first argument.
 
   if (fn == "percent_rank" || fn == "cume_dist" || fn == "ntile") {
     auto part_only_spec = [&]() {
@@ -2781,6 +2785,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   } else if (fn == "lag" || fn == "lead") {
     if (ast.args.empty() || ast.args.size() > 3) Fail(ast.pos, fn + " requires 1 to 3 arguments");
     auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, expected_type);
+    whole = val.whole;
     int64_t offset = 1;
     if (ast.args.size() >= 2) {
       const auto constant = BindConstInt(st, ast.args[1], fn + " offset");
@@ -2794,6 +2799,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       if (!val.is_untyped_null) {
         fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
       } else if (!fb.is_untyped_null) {
+        whole = fb.whole;
         val = CoerceTo(st, std::move(val), fb.type, ast.args[0].pos);
       } else if (expected_type) {
         val = CoerceTo(st, std::move(val), *expected_type, ast.args[0].pos);
@@ -2833,6 +2839,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     const bool nth = fn == "nth_value";
     if (ast.args.size() != (nth ? 2 : 1)) Fail(ast.pos, fn + (nth ? " requires 2 arguments" : " requires 1 argument"));
     auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, expected_type);
+    whole = val.whole;
     if (val.is_untyped_null && expected_type) {
       val = CoerceTo(st, std::move(val), *expected_type, ast.args[0].pos);
     } else if (val.is_untyped_null) {
@@ -2877,6 +2884,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     if (ast.flag && numeric_win && fn != "sum" && fn != "avg")
       Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
     auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, numeric_win ? std::nullopt : expected_type);
+    whole = val.whole;
     if (numeric_win || !expected_type) KeepColumnType(st, val);
     if (val.is_untyped_null) {
       if (numeric_win) {
@@ -2913,6 +2921,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
   }
   result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
+  st.whole_parts = whole;
   ExprAst key = ast;
   if (!defer_type) {
     for (const auto& existing : windows) {
@@ -2922,7 +2931,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       }
     }
   }
-  windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, st.whole_parts});
+  windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, whole});
   return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
 }
 
@@ -3008,7 +3017,7 @@ WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::
 namespace {
 BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type, Position pos = {}) {
   RequireReadable(c, pos);
-  st.whole_parts &= c.whole;
+  st.CountPart(c.whole);
   if (c.untyped_null && st.inferred_params && st.params.empty()) {
     ++st.param_refs_seen;
     if (expected_type) {
@@ -3022,7 +3031,7 @@ BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type>
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
-  st.whole_parts &= gk.whole;
+  st.CountPart(gk.whole);
   if (gk.untyped_null && st.inferred_params && st.params.empty()) {
     ++st.param_refs_seen;
     if (expected_type) {
@@ -3058,12 +3067,16 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   std::optional<Type> expected_type) {
   detail::CheckStack(ast.nesting);
   const uint64_t refs_before = st.param_refs_seen;
-  // What a value is made of says whether it is whole. A failed try leaves the parts that it has seen.
+  // What a value is made of says whether it is whole. After an error, the value around this one is in doubt.
   struct Parts {
     PlannerState& st;
-    const bool others = std::exchange(st.whole_parts, true);
-    ~Parts() { st.whole_parts = st.whole_parts && others; }
-  } const parts{st};
+    const std::optional<bool> others = std::exchange(st.whole_parts, std::nullopt);
+    bool whole = false;
+    ~Parts() {
+      st.whole_parts = others;
+      st.CountPart(whole);
+    }
+  } parts{st};
   auto val = BindExprNode(st, ast, cols, group_env, windows, expected_type);
   if (st.inferred_params && st.params.empty() && st.param_refs_seen != refs_before) {
     val.has_param = true;
@@ -3071,7 +3084,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
   val = FoldConstantVal(st, std::move(val));
   const bool declared = ast.kind == ExprKind::Cast || ast.kind == ExprKind::Decimal || ast.kind == ExprKind::Param ||
                         (ast.kind == ExprKind::Number && ast.flag);  // `5.` is a DECIMAL.
-  val.whole = st.whole_parts = IsWhole(val.type, st.whole_parts && !declared);
+  const bool open = val.is_untyped_null || val.untyped_parts || ast.kind == ExprKind::Null;  // NULL and [] fit to any.
+  val.whole = parts.whole = IsWhole(val.type, st.whole_parts.value_or(open) && !declared);
   return val;
 }
 
@@ -3168,7 +3182,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true)) {
           if (sc->type.id() == TypeId::kStruct) {
             RequireReadable(*sc, ast.pos);
-            st.whole_parts &= sc->whole;
+            st.CountPart(sc->whole);
             const auto target_f = detail::FoldAscii(ast.text);
             for (const auto& f : sc->type.fields()) {
               if (detail::FoldAscii(f.name) == target_f) {
@@ -3208,7 +3222,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       return {Lit(ast.flag), Type::Boolean, false, &ast};
 
     case ExprKind::Number: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-      if (!ast.flag) return WholeNumber(ast.text, ast);
+      if (!ast.flag) {
+        st.CountPart(true);
+        return WholeNumber(ast.text, ast);
+      }
       if (ast.flag2) {
         // Fixed-point decimal literal (e.g. 0.06, 100.00, 0.0001000000).
         auto expr = LitDecimal(ast.text);
@@ -3273,7 +3290,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (ast.text == "-") {
         // Handle -9223372036854775808 (INT64_MIN) and negative decimal literals directly.
-        if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) return WholeNumber("-" + ast.args[0].text, ast);
+        if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) {
+          st.CountPart(true);
+          return WholeNumber("-" + ast.args[0].text, ast);
+        }
         if (ast.args[0].kind == ExprKind::Number && ast.args[0].flag && ast.args[0].flag2) {
           auto expr = LitDecimal("-" + ast.args[0].text);
           const Type t = detail::ExprAccess::Get(expr).type;
@@ -3449,6 +3469,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       // and keep exact decimal precision/scale rules from Quixote's Bind().
       if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        const bool whole = l.whole && r.whole;  // before one of them gets the type of the other
         if (l.is_untyped_null && r.is_untyped_null) {
           if (IsPureUntypedNullExpr(l.expr) && IsPureUntypedNullExpr(r.expr)) {
             const Type t = expected_type.value_or(Type::Int64);
@@ -3464,7 +3485,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
-        const bool whole = l.whole && r.whole;
         // The rules below go by the types. So a quoted number gets the type of the other one first.
         if (IsQuotedStringLiteral(l) && IsNumeric(r.type)) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (IsQuotedStringLiteral(r) && IsNumeric(l.type)) r = CoerceTo(st, std::move(r), l.type, ast.pos);
@@ -3818,6 +3838,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         arms.push_back({std::move(cv.expr), BindExpr(st, t_ast, cols, group_env, windows), t_ast.pos});
       }
       auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows);
+      st.whole_parts = else_val.whole && std::ranges::all_of(arms, [](const Arm& arm) { return arm.then_val.whole; });
 
       std::vector<std::pair<const BoundVal*, Position>> result_vals;
       result_vals.reserve(arms.size() + 1);
@@ -3874,7 +3895,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
+        const bool whole = container.whole;
         auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
+        st.whole_parts = whole;
         return MapItem(st, container, std::move(key), ast.args[1].pos);
       }
       if (container.type.id() == TypeId::kStruct) {
@@ -4086,6 +4109,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto c = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
         auto t = BindExpr(st, ast.args[1], cols, group_env, windows);
         auto e = BindExpr(st, ast.args[2], cols, group_env, windows);
+        st.whole_parts = t.whole && e.whole;
         const bool all_untyped = t.is_untyped_null && e.is_untyped_null;
         const bool untyped = all_untyped && !expected_type;
         std::vector<size_t> untyped_params;
@@ -4693,6 +4717,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
         const Type kt = m.type.key_field().type;
         auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
+        st.whole_parts = m.whole;
         return MapItem(st, m, std::move(k), ast.args[1].pos);
       }();
 

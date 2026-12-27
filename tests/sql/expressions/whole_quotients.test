@@ -74,6 +74,47 @@ id int32  a utf8               b utf8               c utf8
 3         1844674407370955161  1                    2767011611056432743
 4         1844674407370955161  1844674407370955161  2767011611056432743
 
+# Only the value counts that the result comes from. What it is compared with, or which part it is, can have a fraction.
+query
+SELECT id, (CASE WHEN d.x THEN u - b ELSE 25 END // 10)::VARCHAR AS a, (if(i / 2, u - b, 25) // 10)::VARCHAR AS b, (lag(u - b, 1, 25.0) OVER (ORDER BY id) // 10)::VARCHAR AS c, (lag(NULL, 0, 1.5) OVER (ORDER BY id) // 10)::VARCHAR AS d, (nth_value(u - b, 2) OVER (ORDER BY id * 1.5) // 10)::VARCHAR AS e, (MAP {1: u - b}[1.0] // 10)::VARCHAR AS f FROM n, (SELECT 0.5 AS x) AS d ORDER BY id
+----
+id int32  a utf8               b utf8               c utf8               d utf8  e utf8  f utf8
+1         922337203685477580   922337203685477580   2                    NULL    NULL    922337203685477580
+2         1                    1                    922337203685477580   NULL    1       1
+3         1844674407370955161  1844674407370955161  1                    NULL    1       1844674407370955161
+4         NULL                 2                    1844674407370955161  NULL    1       NULL
+
+# DuckDB's map_extract gives a list.
+skipif duckdb
+query
+SELECT map_extract(MAP {1: 18446744073709551616}, 1.0) // 10 AS a
+----
+a decimal128(20, 0)
+1844674407370955161
+
+query
+SELECT (percentile_disc(0.5) WITHIN GROUP (ORDER BY u - b) // 10)::VARCHAR AS a, (quantile_disc(u - b, 0.5) // 10)::VARCHAR AS b, (arg_min(u - b, id * 1.5) // 10)::VARCHAR AS c, (list(u - b ORDER BY id * 1.5)[2] // 10)::VARCHAR AS d FROM n
+----
+a utf8              b utf8              c utf8              d utf8
+922337203685477580  922337203685477580  922337203685477580  1
+
+# A NULL without a type takes that of the other value, and an empty list takes any.
+query
+SELECT (coalesce(18446744073709551616 // NULL, 25) // 10)::VARCHAR AS a, (coalesce(NULL // 18446744073709551616, 25) // 10)::VARCHAR AS b, (coalesce(NULL, 18446744073709551616) // 10)::VARCHAR AS c, (list_concat([], [18446744073709551616])[1] // 10)::VARCHAR AS d, ([NULL, 18446744073709551616][2] // 10)::VARCHAR AS e
+----
+a utf8  b utf8  c utf8               d utf8               e utf8
+2       2       1844674407370955161  1844674407370955161  1844674407370955161
+
+query rowsort
+SELECT (x // 10)::VARCHAR AS a FROM (SELECT u - b AS x FROM n UNION ALL BY NAME SELECT 1 AS y)
+----
+a utf8
+1
+1844674407370955161
+922337203685477580
+NULL
+NULL
+
 # With a column of a query.
 query rowsort
 SELECT (x // 10)::VARCHAR AS a FROM (VALUES (18446744073709551616), (25), (NULL)) v(x)
@@ -248,10 +289,10 @@ a float64               b float64  c float64               d float64            
 1.8446744073709553e+18  3.5        2.6352491533870787e+18  2.6352491533870787e+18  3.7947076036992655e-19  4.0        3.5        3.5        3.5        0.0
 
 query
-SELECT 18446744073709551616 // 2.0 AS a, 18446744073709551616::DECIMAL(20, 0) // 10 AS b, 5. // 2 AS c, DECIMAL '5' // 2 AS d, 18446744073709551616::DOUBLE // 10 AS e, round(18446744073709551616 / 1.5) // 10 AS f, CASE WHEN true THEN 18446744073709551616 ELSE 5.5 END // 10 AS g
+SELECT 18446744073709551616 // 2.0 AS a, 18446744073709551616::DECIMAL(20, 0) // 10 AS b, 5. // 2 AS c, -5. // 2 AS cc, -(5.) // 2 AS ccc, DECIMAL '5' // 2 AS d, 18446744073709551616::DOUBLE // 10 AS e, round(18446744073709551616 / 1.5) // 10 AS f, CASE WHEN true THEN 18446744073709551616 ELSE 5.5 END // 10 AS g
 ----
-a float64              b float64               c float64  d float64  e float64               f float64               g float64
-9.223372036854776e+18  1.8446744073709553e+18  2.5        2.5        1.8446744073709553e+18  1.2297829382473034e+18  1.8446744073709553e+18
+a float64              b float64               c float64  cc float64  ccc float64  d float64  e float64               f float64               g float64
+9.223372036854776e+18  1.8446744073709553e+18  2.5        -2.5        -2.5         2.5        1.8446744073709553e+18  1.2297829382473034e+18  1.8446744073709553e+18
 
 query rowsort
 SELECT x // 2 AS a FROM (SELECT s AS x FROM d UNION ALL SELECT 18446744073709551616)

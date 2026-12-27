@@ -57,12 +57,12 @@ BoundVal BindUnnestCall(PlannerState& st, const ExprAst& ast, const std::vector<
     const auto physical = st.FreshCol("__un");
     // The elements of [NULL] or [?] have no type either. But a column cannot change that of a part of its values.
     auto element = ElementOf(list, Col(physical));
-    element.whole = st.whole_parts;
+    element.whole = list.whole;
     element.untyped_parts = nullptr;
     calls.push_back({ast, physical, list.expr.Alias(physical), std::move(element)});
     found = calls.end() - 1;
   }
-  st.whole_parts &= found->element.whole;
+  st.whole_parts = found->element.whole;
   return found->element;
 }
 

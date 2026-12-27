@@ -4183,6 +4183,7 @@ void PairColumnsByName(Relation& left, Relation& right, Position pos) {
     c.folded_name = other.folded_name;
     c.type = other.type;
     c.untyped_null = true;
+    c.whole = other.whole;
     return c;
   };
   std::vector<ColumnRef> paired;

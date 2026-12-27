@@ -401,8 +401,10 @@ struct PlannerState {
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
   // column/key/aggregate flowing from one) is bound during inference, or one that is unknown.
   uint64_t param_refs_seen = 0;
-  // BoundVal::whole for all the parts, so far, of the value that is being bound.
-  bool whole_parts = true;
+  // BoundVal::whole for all the parts, so far, that the value being bound can come from. None if it has none, as for a
+  // literal that is made without binding its parts. Such a value is not whole unless something says so.
+  std::optional<bool> whole_parts;
+  void CountPart(bool whole) { whole_parts = whole_parts.value_or(true) && whole; }
   // Whether planning may end at a table that needs an unknown parameter, by UnboundTableParam.
   bool ends_at_unknown = false;
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
