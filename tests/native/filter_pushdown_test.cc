@@ -89,9 +89,11 @@ const std::vector<Case> kCases = {
      {{5, 9}}, {9}},
     {"SELECT a.day, b.n FROM days a LEFT JOIN " + kDaily + " b ON a.day = b.day WHERE a.day = 5", {{5, 8}}, {8}},
     {"SELECT day FROM days WHERE day = 5 AND NOT EXISTS (SELECT 1 FROM " + kDaily + " d WHERE d.day = days.day)", {}, {8}},
-    // The days that are computed all stay.
-    {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT day + 1 FROM days) GROUP BY day) WHERE day = 5",
+    // The days that are computed all stay, unless the computation can overflow.
+    {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT greatest(day, 0) FROM days) GROUP BY day) WHERE day = 5",
      {{5, 9}}, {8 + 25}},
+    {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT day + 1 FROM days) GROUP BY day) WHERE day = 5",
+     {{5, 9}}, {9}},
 
     // Of a grouping with several readers, the rows stay that one of them wants.
     {kTwoDays + " AND b.day = 6", {{8, 8}}, {16}},

@@ -380,12 +380,24 @@ size_t FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   const bool fast_pairs = plan.keys.size() == 2 && work.fast_pairs;
   if (rows < 64 || rows > kMostRunRows || OneInteger(plan) || fast_pairs || groups.Appending() || !work.run_gauge.Look()) return 0;
   alignas(uint64_t) std::array<uint8_t, kRunTile> changed;
+  const auto mark = [&](size_t first, size_t n) {
+    MarkKeyChanges(scratch, plan.keys, input, selection ? begin : begin + first, selection ? count : n,
+                   selection ? Selection(selection->subspan(first, n)) : selection, std::span(changed).first(n));
+  };
+  // The first rows of a small batch are looked at before, so that a search in vain costs little. In case of doubt the
+  // search decides. In a large batch, one tile costs little enough.
+  if (const size_t few = std::max<size_t>(64, rows / 8); few < std::min(rows, kRunTile)) {
+    mark(0, few);
+    if (2 * static_cast<size_t>(std::ranges::count(std::span(changed).first(few), uint8_t{1})) > few) {
+      work.run_gauge.Miss();
+      return 0;
+    }
+  }
   size_t runs = 0;
   for (size_t first = 0; first < rows; first += kRunTile) {
     const size_t n = std::min(kRunTile, rows - first);
     // The first row of a tile always starts a run.
-    MarkKeyChanges(scratch, plan.keys, input, selection ? begin : begin + first, selection ? count : n,
-                   selection ? Selection(selection->subspan(first, n)) : selection, std::span(changed).first(n));
+    mark(first, n);
     std::fill(changed.begin() + n, changed.end(), uint8_t{0});
     for (size_t w = 0; w * 64 < n; ++w) {
       uint64_t bits = 0;
@@ -565,6 +577,12 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
             }
           }
           if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+        } else if (expr.exact_sum) {
+          const bool is_unsigned = expr.type == Type::UInt64;
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            if (valid(row)) AddExactLane(state[std::size_t(ids[r]) * aggregates + c], static_cast<int64_t>(get(row)), is_unsigned);
+          }
         } else {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
@@ -636,6 +654,8 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const bool sum = plan.values[c]->op == Op::Sum;
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
+    if (expr.exact_sum)
+      for (size_t r = 0; r < count; ++r) if (!FitsResult(state[r * aggregates], expr.type)) ThrowSumOverflow();
     if (field.type.is_nested() && KeepsKey(expr.op)) {
       columns.push_back(DecodeKeys(budget, field.type, count, [&](size_t r) -> StringValue {
         const auto& a = state[r*aggregates];

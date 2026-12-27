@@ -243,13 +243,13 @@ struct OuterContext {
 
 struct PlannedSelect;
 
-// The SQL of a view with its syntax tree, which points into this text. A short string holds its
-// characters itself, so this must stay where it is.
-struct ParsedView {
-  ParsedView(std::string text, HostAggregateNames host_aggregates)
-      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates))) {}
-  ParsedView(const ParsedView&) = delete;
-  ParsedView& operator=(const ParsedView&) = delete;
+// SQL with its syntax tree, which points into this text. A short string holds its characters itself,
+// so this must stay where it is.
+struct ParsedText {
+  ParsedText(std::string text, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
+      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates), limits)) {}
+  ParsedText(const ParsedText&) = delete;
+  ParsedText& operator=(const ParsedText&) = delete;
   const std::string sql;
   const StatementAst statement;
 };
@@ -286,6 +286,11 @@ struct StatementState {
   void ReadAlone() noexcept;
   // What registering files has left for the first statement that reads any.
   std::unique_ptr<detail::OpenedFilesMap> left_open;
+  // The files that each path or pattern of the statement stands for, and the scans it has opened, by format. A statement
+  // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
+  // also parses its footer, so all references share the immutable scan.
+  std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
+  std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
@@ -301,10 +306,6 @@ struct PlannerState {
   const std::vector<BoundParam>& params;
   detail::CatalogSnapshot catalog = statement.catalog;
   const TableResolver* table_resolver = nullptr;
-  // The scans this statement has opened, by format and paths. Opening a file parses its
-  // footer, so later references reuse the immutable scan and its version of the file.
-  // Only the queries own a scan, so a file that the plan does not read is closed at once.
-  std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   // The common table expressions being planned, the innermost last. None of them can be read yet.
@@ -343,7 +344,7 @@ struct PlannerState {
   }
   // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
-  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedText>> parsed_views;
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
   // What a subquery has failed to read of the queries around it, set before the error says so. Whoever goes on after such
@@ -483,7 +484,8 @@ struct PlannedSelect {
   PlannedSelect& operator=(const PlannedSelect&) = delete;
 
   const SelectAst& sel;
-  std::vector<ColumnRef> from;  // the columns of its FROM, once that and WHERE are planned
+  // The columns of its FROM, once that and WHERE are planned. Only kept for the subqueries in its other clauses.
+  std::vector<ColumnRef> from;
 
  private:
   PlannerState& st_;
@@ -594,7 +596,7 @@ std::vector<bool> RepeatedOutputs(const std::vector<std::string>& names, const s
 // are different expressions. `names` holds the names as the query wrote them.
 void RequireOneOutput(const ExprAst& key, bool distinct_on, const std::vector<std::string>& names,
                       const std::vector<bool>& repeats);
-ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+std::optional<ExprAst> ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
 // All of them at once for a correlated subquery, whose names must be settled before the
 // remaining ones are looked up in the outer query.
 SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
@@ -799,6 +801,22 @@ void ForEachPart(const ExprAst& ast, const Visit& visit) {
   for (const auto& arg : ast.args) visit(arg);
   if (ast.filter) visit(*ast.filter);
   if (ast.window) ForEachPart(*ast.window, visit);
+}
+
+// The filter of an expression, to be changed. Copies of an expression share it with the original, and that belongs to the
+// statement, which can be planned again. So this gives `ast` one of its own.
+inline ExprAst& OwnFilter(ExprAst& ast) {
+  ast.filter = std::make_shared<ExprAst>(*ast.filter);
+  return *ast.filter;
+}
+
+// Whether an expression, or one that ForEachPart finds in it, is what `is` looks for.
+template <class Is>
+bool AnyPart(const ExprAst& ast, const Is& is) {
+  detail::CheckStack();
+  bool found = is(ast);
+  if (!found) ForEachPart(ast, [&](const ExprAst& part) { found = found || AnyPart(part, is); });
+  return found;
 }
 
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except

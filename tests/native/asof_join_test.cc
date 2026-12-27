@@ -5,6 +5,7 @@
 #include "batches_source.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "timeseries/series_probe.h"
 
@@ -272,6 +273,7 @@ void Rejects() {
   CHECK(code([&] { return left.AsofJoin(right, {"sym"}, {}, "ts", "ts"); }) == ErrorCode::Invalid);
   CHECK(code([&] { return left.AsofJoin(floating, {}, {}, "ts", "ts"); }) == ErrorCode::Invalid);
   CHECK(code([&] { return floating.AsofJoin(floating, {}, {}, "ts", "ts"); }) == ErrorCode::Type);
+  CHECK(code([&] { return floating.AsofJoin(floating, {"ts"}, {"ts"}, "v", "v"); }) == ErrorCode::Type);
   CHECK(code([&] { return left.AsofJoin(right, {}, {}, "ts", "ts", {.within = -1}); }) == ErrorCode::Invalid);
   CHECK(code([&] { return left.AsofJoin(right, {}, {}, "ts", "ts", {.within = {1, "second"}}); }) == ErrorCode::Type);
   CHECK(code([&] { return floating.AsofJoin(floating, {}, {}, "sym", "sym", {.within = {1, "month"}}); }) == ErrorCode::Invalid);
@@ -280,15 +282,15 @@ void Rejects() {
 }  // namespace
 
 int main() {
-  PicksOneRow();
-  NullsMatchNothing();
-  ExtremeTimes();
-  NoKeysAndEmptyInputs();
-  AgreesWithAllPairs();
-  PrunedColumnsAndLimit();
-  SourcesHearNoRange();
-  ReaderStopsEarly();
-  ErrorWhileCollecting();
-  MemoryLimit();
-  Rejects();
+  RUN(PicksOneRow());
+  RUN(NullsMatchNothing());
+  RUN(ExtremeTimes());
+  RUN(NoKeysAndEmptyInputs());
+  RUN(AgreesWithAllPairs());
+  RUN(PrunedColumnsAndLimit());
+  RUN(SourcesHearNoRange());
+  RUN(ReaderStopsEarly());
+  RUN(ErrorWhileCollecting());
+  RUN(MemoryLimit());
+  RUN(Rejects());
 }

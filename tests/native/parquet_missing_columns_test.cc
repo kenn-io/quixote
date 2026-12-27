@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "check.h"
-#include "parquet/constant_column.h"
+#include "parquet/made_up_column.h"
 #include "parquet_compare.h"
 #include "parquet_field_ids.h"
 #include "parquet_files.h"
@@ -142,7 +142,7 @@ void ThreadsShareARowGroup() {
   session.RegisterQuery("t", ScanParquet(session, folder.Write(session, "SELECT * FROM (" + Select(late, 0, 997, 0, true) + ") WHERE id < 160 OR id >= 180")));
   std::vector<std::vector<std::string>> want;
   for (const auto* sql : kQueries) want.push_back(Ask(session, sql));
-  session.RegisterQuery("t", InParts(session, {{.path = path, .hidden = {{160, 180}}}}, TableOf(late)));
+  session.RegisterQuery("t", InParts(session, {{.path = path, .hidden = {{160, 180}}}}, {.columns = TableOf(late)}));
   for (size_t q = 0; q < std::size(kQueries); ++q)
     if (Ask(session, kQueries[q]) != want[q]) throw std::runtime_error(kQueries[q]);
   for (const std::string sql : {"SELECT * FROM t", "SELECT sum(id), sum(i), max(s) FROM t WHERE a < 900", "SELECT s, count(*), sum(i4) FROM t GROUP BY s"}) {
@@ -368,7 +368,7 @@ void AMistakeIsAnError() {
   fails({.type = Type::Utf8, .missing = Value::Utf8(std::string((1 << 20) + 1, 'x'))}, {}, ErrorCode::ResourceLimit);
   // A damaged footer can name any number of rows. The size is not known then.
   const detail::parquet_scan::ConstantColumn longest(Value::Utf8(std::string(1 << 20, 'x')));
-  CHECK(longest.Range(1000).uncompressed_bytes > 1 << 20 && longest.Range(int64_t{1} << 62).uncompressed_bytes == -1);
+  CHECK(longest.Range(0, 1000).uncompressed_bytes > 1 << 20 && longest.Range(0, int64_t{1} << 62).uncompressed_bytes == -1);
   const auto list = Type::List(Type::Int64);
   fails({.type = list, .missing = Value::Null(list)}, {}, ErrorCode::NotImplemented);
   CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.path = path, .values = {{"id", Value::Int64(1)}}}}); }), "ParquetScanOptions"));

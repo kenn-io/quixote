@@ -3,7 +3,7 @@
 #include "file_metadata.h"
 #include "arrow_schema.h"
 #include "compact_reader.h"
-#include "constant_column.h"
+#include "made_up_column.h"
 #include "hidden_rows.h"
 #include "integer.h"
 #include "kernels_ext.h"
@@ -869,7 +869,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   // filter column. A null count is exact on a subinterval only for all/none.
   const auto stats_at = [&](size_t slot) -> const PageStats& { return filters[slot].segment; };
   // As for a row group, only a condition that can fail keeps those behind it from being used.
-  const auto can_fail = std::ranges::find_if(predicates, [](const auto& e) { return CanFailOnAnyRow(*e); }) - predicates.begin();
+  const auto can_fail = std::ranges::find_if(predicates, [](const auto& e) { return CanFailOnAnyRow(*e, Overflow::MayHide); }) - predicates.begin();
   uint64_t runtime_pruned = 0;
   for (int64_t start = begin; start < limit;) {
     int64_t end = limit;
@@ -974,7 +974,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
       return true;
     };
     for (const auto& expr : projection.predicates) {
-      if (!intersect(intersect, *expr) && CanFailOnAnyRow(*expr)) break;
+      if (!intersect(intersect, *expr) && CanFailOnAnyRow(*expr, Overflow::MayHide)) break;
       if (lower.value && upper.value) {
         int cmp = compare(*lower.value, *upper.value);
         if (cmp > 0 || (cmp == 0 && (lower.open || upper.open))) return true;
@@ -996,7 +996,7 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     // A condition behind this one counts too, unless this one can fail: then its rows have to be computed.
-    if (!possible && CanFailOnAnyRow(*expr)) break;
+    if (!possible && CanFailOnAnyRow(*expr, Overflow::MayHide)) break;
     if (possible && !*possible) return expr.get();
   }
   return nullptr;
@@ -1271,7 +1271,7 @@ std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table)
   std::vector<size_t> found;
   if (!table.by_id()) {
     for (const auto& column : table.columns()) {
-      const auto root = plan.positions.find(column.name);
+      const auto root = table.numbers(found.size()) ? plan.positions.end() : plan.positions.find(column.name);
       found.push_back(root == plan.positions.end() ? absent : root->second);
     }
     return found;
@@ -1292,6 +1292,10 @@ std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table)
   };
   for (size_t i = 0; i < plan.roots.size(); ++i) add(add, plan.roots[i], i);
   for (const auto& column : table.columns()) {
+    if (table.numbers(found.size())) {
+      found.push_back(absent);
+      continue;
+    }
     const auto id = column.field_ids.front();
     const auto field = ids.find(id);
     if (field != ids.end() && field->second) {
@@ -2163,23 +2167,6 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool type_order
 FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& schema, int64_t file_rows,
                       const std::shared_ptr<MemoryLedger>& ledger, const TableColumns* table, const TableFile* file) {
   FileMetadata result{schema.layout, {}, footer.length};
-  FooterColumns::Constants constants;
-  if (table) {
-    static const std::map<std::string, Value> none;
-    const auto& values = file && file->values ? *file->values : none;
-    for (size_t c = 0; c < schema.refused.size(); ++c)
-      if (schema.refused[c] && !values.contains(table->columns()[c].name)) std::rethrow_exception(schema.refused[c]);
-    // In a file without field IDs, the value of a partition comes before a field that has the right name.
-    const auto has = [&](size_t c) {
-      return !(*schema.sources)[c].leaves.empty() && !(schema.plan->ids_by_name && values.contains(table->columns()[c].name));
-    };
-    constants = table->Values(has, values);
-    for (size_t c = 0; c < constants.size(); ++c) {
-      if (!constants[c]) continue;
-      result.schema.fields[c].nullable = constants[c]->null();
-      result.encodings[c] = constants[c]->encoding();
-    }
-  }
   result.footer_start = footer.start;
   int64_t rows = 0;
   result.groups.reserve(decoded.rows.size());
@@ -2191,8 +2178,25 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
     rows += group_rows;
   }
   if (rows != file_rows) Invalid("Parquet row counts disagree");
+  FooterColumns::MadeUpColumns made_up;
+  if (table) {
+    static const std::map<std::string, Value> none;
+    const auto& values = file && file->values ? *file->values : none;
+    for (size_t c = 0; c < schema.refused.size(); ++c)
+      if (schema.refused[c] && !values.contains(table->columns()[c].name)) std::rethrow_exception(schema.refused[c]);
+    // In a file without field IDs, the value of a partition comes before a field that has the right name.
+    const auto has = [&](size_t c) {
+      return !(*schema.sources)[c].leaves.empty() && !(schema.plan->ids_by_name && values.contains(table->columns()[c].name));
+    };
+    made_up = table->MadeUp(has, values, decoded.rows, file ? file->number : 0);
+    for (size_t c = 0; c < made_up.size(); ++c) {
+      if (!made_up[c]) continue;
+      result.schema.fields[c].nullable = made_up[c]->null();
+      result.encodings[c] = made_up[c]->encoding();
+    }
+  }
   result.columns = std::make_shared<const FooterColumns>(std::move(footer.bytes), footer.length, schema.sources,
-      std::move(decoded.rows), std::move(decoded.positions), std::move(constants), ledger);
+      std::move(decoded.rows), std::move(decoded.positions), std::move(made_up), ledger);
   for (auto& group : result.groups) group.footer = result.columns.get();
   return result;
 }
@@ -2320,9 +2324,9 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
 
 FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes,
                              std::shared_ptr<const Sources> sources, std::vector<int64_t> rows,
-                             std::vector<uint32_t> positions, Constants constants, std::shared_ptr<MemoryLedger> ledger)
+                             std::vector<uint32_t> positions, MadeUpColumns made_up, std::shared_ptr<MemoryLedger> ledger)
     : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
-      rows_(std::move(rows)), positions_(std::move(positions)), constants_(std::move(constants)),
+      rows_(std::move(rows)), positions_(std::move(positions)), made_up_(std::move(made_up)),
       slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
   size_t bound_bytes = 0;
@@ -2345,7 +2349,7 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
   }
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t) +
-                                            constants_.capacity() * sizeof(constants_[0]) +
+                                            made_up_.capacity() * sizeof(made_up_[0]) +
                                             converted_bounds_.capacity() * sizeof(converted_bounds_[0]) + bound_bytes);
 }
 
@@ -2376,7 +2380,7 @@ FooterColumns::~FooterColumns() {
 }
 
 ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
-  if (const auto* constant = Constant(c)) return constant->Range(rows_[group]);
+  if (const auto* made_up = MadeUp(c)) return made_up->Range(group, rows_[group]);
   const auto& source = (*sources_)[c];
   if (source.type.is_nested()) return {};
   auto range = ReadStoredRange(source, group);
@@ -2406,7 +2410,7 @@ ColumnRange FooterColumns::ReadStoredRange(const Source& source, size_t group) c
 
 ColumnIndexes FooterColumns::Indexes(size_t c, size_t group) const {
   const auto& source = (*sources_)[c];
-  if (source.type.is_nested() || Constant(c)) return {};
+  if (source.type.is_nested() || MadeUp(c)) return {};
   const auto& leaf = source.leaves.front();
   return MakeIndexes(GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_}), leaf.type_order);
 }
@@ -2456,7 +2460,7 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
 }
 
 void FooterColumns::Keep(size_t c) const {
-  if (columns_[c].load(std::memory_order_acquire) || Constant(c)) return;
+  if (columns_[c].load(std::memory_order_acquire) || MadeUp(c)) return;
   auto column = std::make_unique<Column>();
   column->ranges.reserve(rows_.size());
   size_t bytes = 0;

@@ -3,17 +3,22 @@
 #include <set>
 #include <vector>
 
+#include "expression.h"
 #include "sql/planner_internal.h"
 
 namespace quixote::sql {
 
-// Checks whether a bound boolean Expr is guaranteed non-throwing on `cols`.
-bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr);
+// Checks whether a bound boolean Expr is guaranteed non-throwing on `cols`. An integer overflow does not count if
+// `overflow` says that it may stay hidden: then the answer only decides in which order rows meet conditions, and a
+// condition on several tables leaves the planner as free as one that cannot fail.
+bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr,
+                        detail::Overflow overflow = detail::Overflow::Fails);
 // Whether the expression makes a new text for each row, as substring and trim do.
 bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr);
 
 // Checks whether a bound scalar Expr (of any type) is guaranteed non-throwing on `cols`.
-bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr);
+bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr,
+                              detail::Overflow overflow = detail::Overflow::Fails);
 
 // True if appending a filter onto `query` cannot discard rows ahead of any potentially
 // throwing computation in `query`'s top stage (BindFilter merges predicates before values).

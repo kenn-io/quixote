@@ -23,40 +23,43 @@ def test_bars_of_fifteen_minutes():
         {"bar": nine, "volume": 3}, {"bar": nine + timedelta(minutes=15), "volume": 4}, {"bar": nine + timedelta(minutes=45), "volume": 8}]
 
 
-@pytest.mark.parametrize("width, size", [
-    (timedelta(minutes=7), 7 * 60 * 10**6), ((2, "week"), 14 * DAY), (timedelta(days=5), 5 * DAY), ((36, "hour"), DAY * 3 // 2),
-    (timedelta(seconds=1.5), 1_500_000), ((250, "millisecond"), 250_000), ((3, "microsecond"), 3)])
-@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
-@pytest.mark.parametrize("zone", [None, "America/New_York"])
-def test_timestamps_of_every_unit(width, size, unit, zone):
-    one, ticks = {"s": (10**6, 1), "ms": (1000, 1), "us": (1, 1), "ns": (1, 1000)}[unit]  # in microseconds, or in one
-    values = [-(10**12) - 1, -1, 0, 1, 10_959 * DAY * ticks // one, 1_772_442_000 * 10**6 * ticks // one + 12_345]
-    got = buckets(pa.array([*values, None], pa.timestamp(unit, zone)), width)
-    finer = size % one != 0  # The unit cannot hold the starts, so they come in microseconds.
-    assert got.type == pa.timestamp("us" if finer else unit, zone)
-    starts = []
-    for value in values:
-        micros = value * one // ticks
-        start = micros - (micros - MONDAY * DAY) % size
-        starts.append(start if finer else start * ticks // one)
-    assert got.cast(pa.int64()).to_pylist() == [*starts, None]
+def test_timestamps_of_every_unit(subtests):
+    for zone in [None, "America/New_York"]:
+        for unit in ["s", "ms", "us", "ns"]:
+            for width, size in [
+                (timedelta(minutes=7), 7 * 60 * 10**6), ((2, "week"), 14 * DAY), (timedelta(days=5), 5 * DAY), ((36, "hour"), DAY * 3 // 2),
+                (timedelta(seconds=1.5), 1_500_000), ((250, "millisecond"), 250_000), ((3, "microsecond"), 3)]:
+                with subtests.test(zone=str(zone), unit=str(unit), width=str(width), size=str(size)):
+                    one, ticks = {"s": (10**6, 1), "ms": (1000, 1), "us": (1, 1), "ns": (1, 1000)}[unit]  # in microseconds, or in one
+                    values = [-(10**12) - 1, -1, 0, 1, 10_959 * DAY * ticks // one, 1_772_442_000 * 10**6 * ticks // one + 12_345]
+                    got = buckets(pa.array([*values, None], pa.timestamp(unit, zone)), width)
+                    finer = size % one != 0  # The unit cannot hold the starts, so they come in microseconds.
+                    assert got.type == pa.timestamp("us" if finer else unit, zone)
+                    starts = []
+                    for value in values:
+                        micros = value * one // ticks
+                        start = micros - (micros - MONDAY * DAY) % size
+                        starts.append(start if finer else start * ticks // one)
+                    assert got.cast(pa.int64()).to_pylist() == [*starts, None]
 
 
-@pytest.mark.parametrize("kind", [pa.date32(), pa.date64()], ids=str)
-def test_dates(kind):
-    days = pa.array([date(2024, 2, 29), date(1999, 12, 31), None], kind)
-    for width, starts in {(1, "week"): [date(2024, 2, 26), date(1999, 12, 27)], (2, "month"): [date(2024, 1, 1), date(1999, 11, 1)],
-                          (1, "quarter"): [date(2024, 1, 1), date(1999, 10, 1)], (5, "year"): [date(2020, 1, 1), date(1995, 1, 1)],
-                          (6, "hour"): [date(2024, 2, 29), date(1999, 12, 31)], (10, "day"): [date(2024, 2, 26), date(1999, 12, 24)]}.items():
-        got = buckets(days, width)
-        assert got.type == kind and got.to_pylist() == [*starts, None], width
+def test_dates(subtests):
+    for kind in [pa.date32(), pa.date64()]:
+        with subtests.test(kind=str(kind)):
+            days = pa.array([date(2024, 2, 29), date(1999, 12, 31), None], kind)
+            for width, starts in {(1, "week"): [date(2024, 2, 26), date(1999, 12, 27)], (2, "month"): [date(2024, 1, 1), date(1999, 11, 1)],
+                                  (1, "quarter"): [date(2024, 1, 1), date(1999, 10, 1)], (5, "year"): [date(2020, 1, 1), date(1995, 1, 1)],
+                                  (6, "hour"): [date(2024, 2, 29), date(1999, 12, 31)], (10, "day"): [date(2024, 2, 26), date(1999, 12, 24)]}.items():
+                got = buckets(days, width)
+                assert got.type == kind and got.to_pylist() == [*starts, None], width
 
 
-@pytest.mark.parametrize("kind, midnight", [(pa.date32(), 10_960), (pa.date64(), 10_960 * 86_400_000)], ids=str)
-def test_a_bucket_that_starts_at_noon_is_the_date_of_that_day(kind, midnight):
-    # Buckets of 36 hours start on 3 January 2000, on the 4th at noon, and on the 6th.
-    got = buckets(pa.array([date(2000, 1, 5)], kind), (36, "hour"))
-    assert got.type == kind and got.cast(pa.int32() if kind == pa.date32() else pa.int64()).to_pylist() == [midnight]
+def test_a_bucket_that_starts_at_noon_is_the_date_of_that_day(subtests):
+    for kind, midnight in [(pa.date32(), 10_960), (pa.date64(), 10_960 * 86_400_000)]:
+        with subtests.test(kind=str(kind), midnight=str(midnight)):
+            # Buckets of 36 hours start on 3 January 2000, on the 4th at noon, and on the 6th.
+            got = buckets(pa.array([date(2000, 1, 5)], kind), (36, "hour"))
+            assert got.type == kind and got.cast(pa.int32() if kind == pa.date32() else pa.int64()).to_pylist() == [midnight]
 
 
 def bucket_of_months(day, months):
@@ -72,28 +75,29 @@ def bucket_of_minutes(day, minutes):
     return (day * 1440 - (day - MONDAY) * 1440 % minutes) // 1440
 
 
-@pytest.mark.parametrize("width, bucket, size", [
-    ((90, "minute"), bucket_of_minutes, 90), ((6, "hour"), bucket_of_minutes, 6 * 60), ((1, "day"), bucket_of_minutes, 1440),
-    ((7, "hour"), bucket_of_minutes, 7 * 60), ((36, "hour"), bucket_of_minutes, 36 * 60), ((10, "day"), bucket_of_minutes, 14_400),
-    ((1, "week"), bucket_of_minutes, 7 * 1440), ((1, "month"), bucket_of_months, 1), ((5, "month"), bucket_of_months, 5), ((1, "year"), bucket_of_months, 12)])
-def test_a_date_with_a_time_of_day_is_its_day(width, bucket, size):
+def test_a_date_with_a_time_of_day_is_its_day(subtests):
     """A Date64 holds milliseconds and can have a time of day in it. In SQL, in Python and as a Date32 only the day counts."""
-    per_day = 86_400_000
-    days = [-10_958, -366, -3, -2, -1, 0, 1, 2, 3, 10_958, 10_959, 10_960, 10_961, 10_962, 19_782]
-    raw = [day * per_day + time for day in days for time in (0, 1, per_day * 3 // 4, per_day - 1)]
-    want = [bucket(value // per_day, size) for value in raw]
-    dates = pa.Array.from_buffers(pa.date64(), len(raw), pa.array(raw, pa.int64()).buffers())
-    assert dates.cast(pa.int64()).to_pylist() == raw  # with the times of day
-    session = qe.Session()
-    session.register("t", pa.table({"i": range(len(raw)), "d": dates}))
-    source, d = session.sql("SELECT * FROM t"), qe.col("d")
-    for given in (d, d.cast(qe.Type.date32)):
-        got = source.select("i", given.time_bucket(width).alias("b")).sort("i").to_arrow()["b"]
-        per_unit = per_day if given is d else 1
-        assert got.type == (pa.date64() if given is d else pa.date32())
-        assert got.cast(pa.int64() if given is d else pa.int32()).to_pylist() == [day * per_unit for day in want]
-    in_sql = session.sql(f"SELECT time_bucket(INTERVAL '{width[0]} {width[1]}s', d) AS b FROM t ORDER BY i").to_arrow()["b"]
-    assert in_sql.type == pa.date32() and in_sql.cast(pa.int32()).to_pylist() == want
+    for width, bucket, size in [
+        ((90, "minute"), bucket_of_minutes, 90), ((6, "hour"), bucket_of_minutes, 6 * 60), ((1, "day"), bucket_of_minutes, 1440),
+        ((7, "hour"), bucket_of_minutes, 7 * 60), ((36, "hour"), bucket_of_minutes, 36 * 60), ((10, "day"), bucket_of_minutes, 14_400),
+        ((1, "week"), bucket_of_minutes, 7 * 1440), ((1, "month"), bucket_of_months, 1), ((5, "month"), bucket_of_months, 5), ((1, "year"), bucket_of_months, 12)]:
+        with subtests.test(width=str(width), bucket=str(bucket), size=str(size)):
+            per_day = 86_400_000
+            days = [-10_958, -366, -3, -2, -1, 0, 1, 2, 3, 10_958, 10_959, 10_960, 10_961, 10_962, 19_782]
+            raw = [day * per_day + time for day in days for time in (0, 1, per_day * 3 // 4, per_day - 1)]
+            want = [bucket(value // per_day, size) for value in raw]
+            dates = pa.Array.from_buffers(pa.date64(), len(raw), pa.array(raw, pa.int64()).buffers())
+            assert dates.cast(pa.int64()).to_pylist() == raw  # with the times of day
+            session = qe.Session()
+            session.register("t", pa.table({"i": range(len(raw)), "d": dates}))
+            source, d = session.sql("SELECT * FROM t"), qe.col("d")
+            for given in (d, d.cast(qe.Type.date32)):
+                got = source.select("i", given.time_bucket(width).alias("b")).sort("i").to_arrow()["b"]
+                per_unit = per_day if given is d else 1
+                assert got.type == (pa.date64() if given is d else pa.date32())
+                assert got.cast(pa.int64() if given is d else pa.int32()).to_pylist() == [day * per_unit for day in want]
+            in_sql = session.sql(f"SELECT time_bucket(INTERVAL '{width[0]} {width[1]}s', d) AS b FROM t ORDER BY i").to_arrow()["b"]
+            assert in_sql.type == pa.date32() and in_sql.cast(pa.int32()).to_pylist() == want
 
 
 def test_a_bucket_of_a_bucket_is_bound_once():

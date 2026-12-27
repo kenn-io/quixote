@@ -1,0 +1,3 @@
+# Two threads can own one exception, and each lets go of its std::exception_ptr when it has read it. The counter of the owners is in
+# libstdc++, which is built without ThreadSanitizer, so it reports the last owner that frees the exception as a race with one that read it.
+race:std::__exception_ptr::exception_ptr::_M_release

@@ -1,0 +1,93 @@
+# Sums, averages and extremes over the rows that a condition leaves, and sums of a CASE.
+statement ok
+CREATE TABLE t (i BIGINT, k INTEGER, v BIGINT, u UBIGINT, x DOUBLE)
+
+statement ok
+INSERT INTO t VALUES (0, NULL, NULL, 18446744073709551615, NULL), (1, 1, 9223372036854775799, NULL, 0.5), (2, NULL, 7, 18446744073709551615, 8),
+  (3, 2, 2, 0, 1), (4, 3, 9223372036854775807, 0, -8), (5, 5, NULL, 5, 'nan')
+
+# A row that takes ELSE counts as 0, and NULL is only the sum of no row.
+query
+SELECT CAST(sum(CASE WHEN k < 3 THEN v ELSE 0 END) AS BIGINT) AS s FROM t WHERE i < 0
+----
+s int64
+NULL
+
+query
+SELECT CAST(sum(CASE WHEN k < 3 THEN v ELSE 0 END) AS BIGINT) AS s FROM t WHERE i = 0
+----
+s int64
+0
+
+query
+SELECT CAST(sum(CASE WHEN k < 3 THEN v ELSE 0 END) AS BIGINT) AS a, CAST(sum(CASE WHEN k < 3 OR k IN (5) THEN i ELSE 0 END) AS BIGINT) AS b, CAST(sum(CASE WHEN k > 9 THEN v ELSE 0 END) AS BIGINT) AS c,
+  CAST(sum(CASE WHEN k < 3 THEN v END) AS BIGINT) AS d FROM t WHERE i < 4
+----
+a int64              b int64  c int64  d int64
+9223372036854775801  4        0        9223372036854775801
+
+query
+SELECT sum(x) AS s, avg(x) AS a, min(x) AS lo, max(x) AS hi, count(x) AS n FROM t WHERE i < 5
+----
+s float64  a float64  lo float64  hi float64  n int64
+1.5        0.375      -8.0        8.0         4
+
+query
+SELECT sum(x) AS s, avg(x) AS a, min(x) AS lo, max(x) AS hi, count(x) AS n FROM t WHERE i > 3
+----
+s float64  a float64  lo float64  hi float64  n int64
+nan        nan        -8.0        nan         2
+
+# A total can need more than 64 bits on the way to an average.
+query
+SELECT max(u) AS hi, min(u) AS lo, avg(u) AS a, count(u) AS n FROM t WHERE i < 4
+----
+hi uint64             lo uint64  a float64               n int64
+18446744073709551615  0          1.2297829382473034e+19  3
+
+query
+SELECT max(v) AS hi, min(v) AS lo, avg(v) AS a, count(v) AS n FROM t WHERE k > 0
+----
+hi int64             lo int64  a float64              n int64
+9223372036854775807  2         6.148914691236517e+18  3
+
+# A part of a condition that fails counts for a row that the other part does not decide.
+foreach where "k IN (1, 3) OR i % 0 = 1" "NOT (k IS NULL AND i % 0 = 1)"
+
+statement error Invalid
+SELECT k FROM t WHERE ${where}
+----
+division by zero
+
+endloop
+
+query
+SELECT count(*) AS n, count(k) AS k FROM t WHERE i IS NOT NULL OR CAST(i + 300 AS TINYINT) = 1
+----
+n int64  k int64
+6        4
+
+# A product of three decimals as in TPC-H, whose factors can be too large in a row that is left out.
+statement ok
+CREATE TABLE p AS SELECT k, CAST(a AS DECIMAL(18, 0)) AS a, CAST(b AS DECIMAL(18, 0)) AS b, CAST(c AS DECIMAL(18, 0)) AS c FROM (VALUES (0, 2, 1, 3), (1, -3, 2, -2), (2, 100000000000000000, 1, 100000000000000000),
+  (3, 100000000000000000, 0, 100000000000000000), (4, -100000000000000000, 0, 100000000000000000), (5, 100000000000000000, 100000000000000000, 100000000000000000), (6, NULL, 100000000000000000, 100000000000000000)) AS q(k, a, b, c)
+
+foreach where "k <> 5" "k < 4" "k > 5" "k < 0"
+
+query
+SELECT CAST(sum(a * (1 - b) * (1 + c)) AS VARCHAR) IS NOT DISTINCT FROM CASE '${where}' WHEN 'k <> 5' THEN '-3' WHEN 'k < 4' THEN '10000000000000000099999999999999997' END AS same,
+  CAST(sum((c + 1) * ((b - 1) * a)) AS VARCHAR) IS NOT DISTINCT FROM CASE '${where}' WHEN 'k <> 5' THEN '3' WHEN 'k < 4' THEN '-10000000000000000099999999999999997' END AS other FROM p WHERE ${where}
+----
+same boolean  other boolean
+true          true
+
+endloop
+
+foreach where "" "WHERE k = 5"
+
+statement error Invalid
+SELECT sum(a * (1 - b) * (1 + c)) FROM p ${where}
+----
+decimal arithmetic overflow
+
+endloop

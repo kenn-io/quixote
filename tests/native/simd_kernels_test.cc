@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include "run_test.h"
 #include "test_platform.h"
 
 using namespace quixote::detail;
@@ -577,29 +578,29 @@ void CheckDecimalBlockBoundaries() {
 }
 
 int main() {
-  CheckDecimalProducts();
-  CheckDecimalBlockBoundaries();
+  RUN(CheckDecimalProducts());
+  RUN(CheckDecimalBlockBoundaries());
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  CheckWideProductPrefix();
+  RUN(CheckWideProductPrefix());
 #endif
-  CheckUtf8Length();
-  CheckLiteralSearch();
-  CheckLiteralSearchIgnoringCase();
+  RUN(CheckUtf8Length());
+  RUN(CheckLiteralSearch());
+  RUN(CheckLiteralSearchIgnoringCase());
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
-  CheckPackedIndices();
+  RUN(CheckPackedIndices());
 #endif
 #if defined(QUIXOTE_TEST_DICTIONARY_AVX2)
-  CheckDictionaryGathers();
+  RUN(CheckDictionaryGathers());
 #endif
-  CheckDateParts();
-  CheckGroupHashes();
-  CheckGroupHashSpread();
+  RUN(CheckDateParts());
+  RUN(CheckGroupHashes());
+  RUN(CheckGroupHashSpread());
   CheckFilters<int32_t>();
   CheckFilters<int64_t>();
-  CheckCompoundMask();
-  CheckMaskOfOpenRows();
-  CheckCompaction();
+  RUN(CheckCompoundMask());
+  RUN(CheckMaskOfOpenRows());
+  RUN(CheckCompaction());
   CheckPairMasks<int32_t>();
   CheckPairMasks<int64_t>();
-  CheckProducts();
+  RUN(CheckProducts());
 }

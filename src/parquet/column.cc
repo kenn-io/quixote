@@ -1672,6 +1672,16 @@ Column ColumnReader::DictionaryEntries(std::span<const uint32_t> ids) const {
   return GatherColumn(budget_, {"", type_}, string_dictionary_, ids);
 }
 
+Column ColumnReader::EntriesOfRows(const Column& ids, std::span<const uint32_t> selection, uint32_t count) const {
+  const auto* entries = reinterpret_cast<const uint32_t*>(ids.values.data());
+  std::vector<bool> selected(count);
+  for (const auto row : selection) selected[row] = true;
+  return MakeStrings(budget_, count, type_.offset_width(), [&](size_t row) -> StringValue {
+    if (!selected[row]) return std::string_view{};
+    return entries[row] == UINT32_MAX ? StringValue{} : StringAt(string_dictionary_, entries[row]);
+  });
+}
+
 Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_t> selected) {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
   if (delta_strings_)

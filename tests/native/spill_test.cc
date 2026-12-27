@@ -17,6 +17,7 @@
 #include <iostream>
 #include <string_view>
 #include <vector>
+#include "run_test.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -106,7 +107,7 @@ void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
   rows.Append(initial.EncodePartials(budget, schema_out, position, 3, 1024));
   rows.Finish();
   auto input = FixtureBatch(schema, {{4, {}, 0, 0, INT64_MIN, 0}, {5, 0, 0, 0, 0, {}},
-                                     {9, 3, -10, 2, INT64_MAX, {}}}, 3, true);
+                                     {9, 3, -10, 2, INT64_MAX - 1, {}}}, 3, true);
   const std::array<uint32_t, 4> selected{0, 2, 3, 4};
   rows.Append(Columns(input), 1, 5, selected);
   rows.Append(Columns(input), 0, 0, {});
@@ -143,7 +144,7 @@ void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
   std::sort(actual.begin(), actual.end());
   const std::vector<std::vector<Cell>> expected{
       {{}, 0, 2, 2, -4, std::bit_cast<int64_t>(-2.0)},
-      {INT64_MIN, 0, 2, 2, INT64_MIN, std::bit_cast<int64_t>(0x1p62)},
+      {INT64_MIN, 0, 2, 2, INT64_MAX, std::bit_cast<int64_t>(0x1p62)},
       {0, {}, 3, 0, {}, {}},
       {0, 0, 1, 1, 2, std::bit_cast<int64_t>(2.0)}};
   CHECK(actual == expected);
@@ -1099,7 +1100,7 @@ void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   // frames, first with a short total and then with a full accumulator.
   for (const auto& input : {
            FixtureBatch(schema, {{{}, 0, INT64_MIN, 0}, {0, {}, 7, 0}, {1, {}, 1, -3}}, 2, true),
-           FixtureBatch(schema, {{INT64_MIN, {}, 0}, {7, 0, {}}, {INT64_MAX, -2, {}}})}) {
+           FixtureBatch(schema, {{INT64_MIN, {}, 0}, {7, 0, {}}, {INT64_MAX - 1, -2, {}}})}) {
     GroupState groups(&resource, plan, &resource);
     AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, groups);
     size_t pos = 0;
@@ -1111,11 +1112,10 @@ void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   }
   SpillFile file(std::move(output));
   CHECK(file.rows() == 7);
-  // The integer sum wraps, but the average divides the wide total.
   // Values reads a floating-point column as its bits.
   const std::vector<std::vector<Cell>> expected{
       {{}, 0, 2, -1, std::bit_cast<int64_t>(-0.5)},
-      {INT64_MIN, 7, 2, INT64_MIN, std::bit_cast<int64_t>(0x1p62)},
+      {INT64_MIN, 7, 2, INT64_MAX, std::bit_cast<int64_t>(0x1p62)},
       {0, {}, 2, {}, {}},
       {0, 0, 1, -3, std::bit_cast<int64_t>(-3.0)}};
   // A tight allowance leaves the table to grow as keys arrive.
@@ -1275,40 +1275,40 @@ int main(int argc, char** argv) {
     ledger->spill = std::make_shared<SpillDirectory>(name);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (argc == 3 && argv[1] == std::string_view("large-table")) {
-      CheckLargeTable(name, argv[2] == std::string_view("1"));
+      RUN(CheckLargeTable(name, argv[2] == std::string_view("1")));
       CHECK(std::filesystem::remove(name));
       return 0;
     }
 #endif
     CHECK(argc == 1);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
-    CheckFixedWidths(ledger, budget);
-    CheckMoveAssignment(ledger, budget);
-    CheckNarrowOperands(ledger);
-    CheckLargeAveragePartials(ledger);
-    CheckNumericPartitions(ledger);
+    RUN(CheckFixedWidths(ledger, budget));
+    RUN(CheckMoveAssignment(ledger, budget));
+    RUN(CheckNarrowOperands(ledger));
+    RUN(CheckLargeAveragePartials(ledger));
+    RUN(CheckNumericPartitions(ledger));
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    CheckBufferedReplay(name);
-    CheckPartitionTopK(name);
-    CheckMemoryOfLargeLimit(name);
-    CheckBoundWithoutOtherColumns();
-    CheckLargeLimitWithLittleMemory(name);
-    CheckLargeLimitChoosesHeapFirst();
-    CheckLargeLimitWithoutDisk();
-    CheckLargeLimitOfRowsInOrder();
-    CheckLargeLimitLeavesRoomForOutput();
-    CheckLargeKeyOfTheBound();
-    CheckLargeLimitWithUnevenTexts();
-    CheckLargeLimitOfManyBatches();
-    CheckLargeLimitOfSmallBatches();
-    CheckNumericPartitionDiskTransitions(name);
-    CheckRowsThatWait(name);
-    CheckGroupsThatStay(name);
-    CheckPrepareMergeHeadroomSpill(name);
+    RUN(CheckBufferedReplay(name));
+    RUN(CheckPartitionTopK(name));
+    RUN(CheckMemoryOfLargeLimit(name));
+    RUN(CheckBoundWithoutOtherColumns());
+    RUN(CheckLargeLimitWithLittleMemory(name));
+    RUN(CheckLargeLimitChoosesHeapFirst());
+    RUN(CheckLargeLimitWithoutDisk());
+    RUN(CheckLargeLimitOfRowsInOrder());
+    RUN(CheckLargeLimitLeavesRoomForOutput());
+    RUN(CheckLargeKeyOfTheBound());
+    RUN(CheckLargeLimitWithUnevenTexts());
+    RUN(CheckLargeLimitOfManyBatches());
+    RUN(CheckLargeLimitOfSmallBatches());
+    RUN(CheckNumericPartitionDiskTransitions(name));
+    RUN(CheckRowsThatWait(name));
+    RUN(CheckGroupsThatStay(name));
+    RUN(CheckPrepareMergeHeadroomSpill(name));
 #endif
-    CheckGroupReplay(ledger);
+    RUN(CheckGroupReplay(ledger));
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
-    CheckFrameBatches(ledger);
+    RUN(CheckFrameBatches(ledger));
     Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary()}}};
     const std::array bits{std::byte{0xa6}, std::byte{0x01}};
     auto flags = Buffer::Copy(budget, bits);

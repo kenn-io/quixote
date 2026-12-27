@@ -67,6 +67,15 @@ SELECT CAST(x AS INTEGER) IN (a, b) AS a, CAST(x AS INTEGER) = a OR CAST(x AS IN
 a boolean  b boolean
 NULL       NULL
 
+# A side that fails does not count if the other one decides.
+query rowsort
+SELECT i FROM range(3) AS t(i) WHERE i >= 0 OR i % 0 = 0
+----
+i int64
+0
+1
+2
+
 # CASE compares with =, for which NULL is no match. IS DISTINCT FROM takes NULL as a value.
 query nosort
 SELECT x, CASE x WHEN 0 THEN 2 WHEN NULL THEN 5 WHEN 1 THEN 1 ELSE 3 END AS a, CASE abs(x) - 1 WHEN 0 THEN 'one' WHEN 6 THEN 'seven' END AS b,
@@ -91,3 +100,48 @@ SELECT 'K' ILIKE 'k' AS a, 'K' ILIKE 'k' ESCAPE '!' AS b
 ----
 a boolean  b boolean
 true       true
+
+# false is less than true.
+statement ok
+CREATE TABLE answers (id INTEGER, a BOOLEAN, b BOOLEAN)
+
+statement count 9
+INSERT INTO answers VALUES (1, false, false), (2, false, true), (3, false, NULL), (4, true, false), (5, true, true), (6, true, NULL), (7, NULL, false), (8, NULL, true), (9, NULL, NULL)
+
+query
+SELECT id, a < b AS lt, a <= b AS le, a > b AS gt, a >= b AS ge, a < true AS no, a >= true AS yes, false < b AS b, (id > 3) <= a AS computed FROM answers ORDER BY id
+----
+id int32  lt boolean  le boolean  gt boolean  ge boolean  no boolean  yes boolean  b boolean  computed boolean
+1         false       true        false       true        true        false        false      true
+2         true        true        false       false       true        false        true       true
+3         NULL        NULL        NULL        NULL        true        false        NULL       true
+4         false       false       true        true        false       true         false      true
+5         false       true        false       true        false       true         true       true
+6         NULL        NULL        NULL        NULL        false       true         NULL       true
+7         NULL        NULL        NULL        NULL        NULL        NULL         false      NULL
+8         NULL        NULL        NULL        NULL        NULL        NULL         true       NULL
+9         NULL        NULL        NULL        NULL        NULL        NULL         NULL       NULL
+
+query
+SELECT id FROM answers WHERE a < true OR b > false ORDER BY id
+----
+id int32
+1
+2
+3
+5
+8
+
+query
+SELECT x.id, y.id AS other FROM answers x JOIN answers y ON x.a < y.b AND x.id > y.id ORDER BY ALL
+----
+id int32  other int32
+3         2
+
+query
+SELECT b, max(a) > false AS any_true, count(*) FILTER (WHERE a <= b) AS n FROM answers GROUP BY b HAVING min(a) < true ORDER BY b
+----
+b boolean  any_true boolean  n int64
+false      true              1
+true       true              2
+NULL       true              0

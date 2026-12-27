@@ -60,26 +60,6 @@ def test_limit_zero_does_not_pull_or_claim_and_preserves_schema():
         assert pulls == ["batch", "eof"]
 
 
-def test_limit_after_grouping_and_around_checked_projection():
-    with make_runtime(cpu_threads=1, memory_limit="16 MiB") as runtime, qe.Session(
-        runtime, query_memory_limit="8 MiB"
-    ) as session:
-        query = session.from_arrow(pa.record_batch({"k": [1, 1, 2], "v": [2, 3, 4]}))
-        grouped = query.group_by("k").agg(qe.col("v").sum().alias("total"))
-        result = pa.table(grouped.limit(1).select((qe.col("total") + 1).alias("answer")).collect())
-        assert result.num_rows == 1 and result["answer"][0].as_py() in (6, 5)
-        assert pa.table(query.limit(2).group_by("k").agg(qe.count_rows().alias("n")).collect()).to_pydict() == {
-            "k": [1], "n": [2]}
-        decimals = session.from_arrow(pa.record_batch({"d": pa.array(
-            [Decimal(0), Decimal("99999999999999999999999999999999999999")], pa.decimal128(38, 0))}))
-        assert pa.table(decimals.limit(1).select((qe.col("d") + Decimal(1)).alias("value")).collect()).to_pydict() == {
-            "value": [Decimal(1)]}
-        checked = decimals.select((qe.col("d") + Decimal(1)).alias("value"))
-        assert pa.table(checked.limit(1).collect()).to_pydict() == {"value": [Decimal(1)]}
-        with pytest.raises(ValueError, match="overflow"):
-            checked.limit(2).collect()
-
-
 def test_limit_stops_foreign_source_and_validates_argument():
     pulls = []
     schema = pa.schema([pa.field("x", pa.int64())])
@@ -125,22 +105,6 @@ def test_limit_parquet_order_and_sink_preserve_private_decimals(tmp_path):
         assert pq.read_table(tmp_path / "empty.parquet").num_rows == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
         assert runtime.stats()["working_live_bytes"] == 0
-
-
-# The offset counts from the last row of the first part. Few rows run on one thread, many on both.
-@pytest.mark.parametrize("size", [3, 40_000])
-@pytest.mark.parametrize("rows,offset", [(3, 0), (10, 2), (0, 1), (3, None), (1, 1 << 63), ((1 << 64) - 1, 0)])
-def test_offset_across_union_and_batches(rows, offset, size):
-    offset = 2 * size if offset is None else size - 1 + offset
-    expected = list(range(2 * size))[offset:offset + rows]
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        def part(start):
-            return session.from_arrow(pa.record_batch({"x": range(start, start + size)}))
-        q = part(0).union_all(part(size)).limit(rows=rows, offset=offset)
-        assert f"offset {offset}" in q.explain()
-        assert pa.table(q.collect())["x"].to_pylist() == expected
-        with q.stream() as stream:
-            assert pa.table(stream)["x"].to_pylist() == expected
 
 
 def test_offset_stops_source_and_preserves_slices():

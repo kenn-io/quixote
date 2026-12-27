@@ -14,20 +14,21 @@ int main(int argc, char** argv) try {
     auto scan = ScanParquet(session, argv[1]);
     const ExecutionOptions options{16 << 20, contexts};
     auto selected = scan.Filter(Col("p").Less(Lit(int64_t{0})));
-    CHECK(Values(selected.Select({Col("x").Add(Col("z")).Sum()}).Collect(options)) ==
-          (std::vector<Cell>{INT64_MAX - 9}));
+    const auto both = Col("x").Add(Col("z")).Sum();
+    CHECK(Values(scan.Filter(Col("p").Equal(Lit(int64_t{0}))).Select({both}).Collect(options)) == (std::vector<Cell>{13}));
+    const auto fails = [&](const Expr& sum) {
+      try { selected.Select({sum}).Collect(options); }
+      catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
+      return false;
+    };
+    // One row has the greatest value of x and more than 0 in each other column.
+    for (const char* name : {"x", "y", "z", "n"}) CHECK(fails(Col("x").Add(Col(name)).Sum()));
     // x is borrowable, y is dictionary encoded: a failed borrow must not consume x.
-    CHECK(Values(selected.Select({Col("x").Add(Col("y")).Sum()}).Collect(options)) ==
-          (std::vector<Cell>{INT64_MIN + 24}));
     CHECK(Values(scan.Filter(Col("p").Equal(Lit(int64_t{0})))
         .Select({Col("x").Add(Col("y")).Sum()}).Collect(options)) == (std::vector<Cell>{5}));
-    CHECK(Values(selected.Select({Col("x").Add(Col("x")).Sum()}).Collect(options)) ==
-          (std::vector<Cell>{32}));
-    CHECK(Values(selected.Select({Col("x").Add(Col("n")).Sum()}).Collect(options)) ==
-          (std::vector<Cell>{INT64_MIN + 19}));
-    CHECK(Values(scan.Filter(Col("z").Less(Lit(int64_t{0})))
-        .Select({Col("x").Add(Col("y")).Sum()}).Collect(options)) ==
-          (std::vector<Cell>{INT64_MIN + 46}));
+    for (const auto& [name, more] : {std::pair{"y", 46}, {"n", 50}})
+      CHECK(Values(scan.Filter(Col("z").Less(Lit(int64_t{0}))).Select({Col("x").Add(Col(name)).Sum()}).Collect(options)) ==
+            (std::vector<Cell>{INT64_MIN + more}));
     auto empty = scan.Filter(Col("p").Equal(Lit(int64_t{123})))
         .Select({Col("x").Add(Col("z")).Sum()}).Stream(options);
     auto result = empty.Next();

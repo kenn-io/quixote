@@ -200,6 +200,19 @@ def test_physical_cores_takes_one_cpu_per_core_on_the_node(tmp_path: Path, monke
     assert cpus.physical_cores(1) == []
 
 
+def test_equal_cores_leaves_out_the_faster_ones(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cpus, "SYSFS", tmp_path)
+    assert cpus.equal_cores([0, 1, 2], 1) == [0, 1, 2]  # The platform does not say.
+    for cpu in range(12):
+        path = tmp_path / "cpu" / f"cpu{cpu}" / "cpufreq"
+        path.mkdir(parents=True)
+        (path / "cpuinfo_max_freq").write_text("5157895\n" if cpu < 4 else "3289474\n")
+    assert cpus.equal_cores(list(range(12)), 8) == list(range(4, 12))
+    assert cpus.equal_cores([0, 1, 5], 2) == [0, 1]
+    assert cpus.equal_cores([0, 1, 5], 3) == [0, 1, 5]
+    assert cpus.equal_cores([], 8) == []
+
+
 def test_suite_is_complete_report_rejects_failed_or_unnormalized(tmp_path: Path):
     from benchmarks.tpch import suite
 

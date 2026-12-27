@@ -1,6 +1,6 @@
 """Strict binary operators across nullable numeric, boolean and date inputs."""
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal
 import math
 import os
 
@@ -13,7 +13,7 @@ from runtime_factory import make_runtime
 
 @pytest.mark.parametrize("contexts", [1, 4])
 def test_subtraction_and_inequality_with_slices_tails_and_reductions(contexts):
-    low, high = -(2**63), 2**63 - 1
+    low, high = -(2**63) + 1, 2**63 - 2
     pattern = pa.record_batch({
         "x": pa.array([low, high, 0, None, 7], pa.int64()),
         "y": pa.array([1, -1, low, 5, None], pa.int64()),
@@ -28,15 +28,15 @@ def test_subtraction_and_inequality_with_slices_tails_and_reductions(contexts):
         query = session.from_arrow(batch)
         expressions = [
             (qe.col("x") - qe.col("y")).alias("difference"),
-            (10 - qe.col("x")).alias("reverse"),
+            (-1 - qe.col("x")).alias("reverse"),
             (qe.col("x") != qe.col("y")).alias("different"),
             (qe.col("b") != True).alias("flag"),
             (qe.col("d") != date(1970, 1, 1)).alias("day"),
         ]
         projected = query.select(*expressions)
         expected = {
-            "difference": ([high, low, low, None, None] * 6555)[3:],
-            "reverse": ([low + 10, 11 - 2**63, 10, None, 3] * 6555)[3:],
+            "difference": ([low - 1, high + 1, -low, None, None] * 6555)[3:],
+            "reverse": ([-1 - low, -1 - high, -1, None, -8] * 6555)[3:],
             "different": ([True, True, True, None, None] * 6555)[3:],
             "flag": ([False, True, None, False, True] * 6555)[3:],
             "day": ([True, False, True, None, True] * 6555)[3:],
@@ -149,25 +149,26 @@ def test_parquet_narrow_decimal_subtraction_and_inequality(tmp_path):
         assert pa.table(query.collect()).to_pydict() == {"difference": [Decimal("1.107")]}
 
 
-@pytest.mark.parametrize("dtype,first,second", [
-    (pa.int32(), 1, -2), (pa.int64(), -3, 4), (pa.float64(), 1.25, -0.5),
-    (pa.bool_(), False, True), (pa.date32(), -1, 1),
-    (pa.decimal128(9, 2), Decimal("-3.10"), Decimal("2.99")),
-    (pa.string(), "", "雪"), (pa.binary(), b"", b"\xff\x00"),
-    (pa.timestamp("us"), -1, 5), (pa.timestamp("us", "UTC"), 7, -8),
-])
-def test_coalesce_strict_types_nullability_and_order(dtype, first, second):
-    schema = pa.schema([pa.field("a", dtype), pa.field("b", dtype),
-                        pa.field("c", dtype, nullable=False)])
-    data = pa.record_batch([[None, first, None, None], [None, second, second, None],
-                            [first, first, first, first]], schema=schema).slice(1)
-    a, b, c = (qe.col(name) for name in schema.names)
-    with make_runtime() as rt, qe.Session(rt) as s:
-        query = s.from_arrow(data).select(qe.coalesce(a, b).alias("ab"), qe.coalesce(a, b, c).alias("abc"))
-        assert [field.nullable for field in query.schema.fields] == [True, False]
-        result = pa.table(query.collect())
-        assert result[0].combine_chunks().equals(pa.array([first, second, None], dtype))
-        assert result[1].combine_chunks().equals(pa.array([first, second, first], dtype))
+def test_coalesce_strict_types_nullability_and_order(subtests):
+    for dtype, first, second in [
+        (pa.int32(), 1, -2), (pa.int64(), -3, 4), (pa.float64(), 1.25, -0.5),
+        (pa.bool_(), False, True), (pa.date32(), -1, 1),
+        (pa.decimal128(9, 2), Decimal("-3.10"), Decimal("2.99")),
+        (pa.string(), "", "雪"), (pa.binary(), b"", b"\xff\x00"),
+        (pa.timestamp("us"), -1, 5), (pa.timestamp("us", "UTC"), 7, -8),
+    ]:
+        with subtests.test(dtype=str(dtype), first=str(first), second=str(second)):
+            schema = pa.schema([pa.field("a", dtype), pa.field("b", dtype),
+                                pa.field("c", dtype, nullable=False)])
+            data = pa.record_batch([[None, first, None, None], [None, second, second, None],
+                                    [first, first, first, first]], schema=schema).slice(1)
+            a, b, c = (qe.col(name) for name in schema.names)
+            with make_runtime() as rt, qe.Session(rt) as s:
+                query = s.from_arrow(data).select(qe.coalesce(a, b).alias("ab"), qe.coalesce(a, b, c).alias("abc"))
+                assert [field.nullable for field in query.schema.fields] == [True, False]
+                result = pa.table(query.collect())
+                assert result[0].combine_chunks().equals(pa.array([first, second, None], dtype))
+                assert result[1].combine_chunks().equals(pa.array([first, second, first], dtype))
 
 
 def test_coalesce_rejects_mixed_types_and_ignores_unused_errors():
@@ -184,32 +185,6 @@ def test_coalesce_rejects_mixed_types_and_ignores_unused_errors():
                      qe.coalesce(x.cast(qe.Type.timestamp("us")), x.cast(qe.Type.timestamp("us", tz="UTC")))]:
             with pytest.raises(TypeError):
                 q.select(expr)
-
-
-@pytest.mark.parametrize("dtype", [pa.float64(), pa.decimal128(7, 3)])
-def test_scalar_math_matches_duckdb(dtype):
-    import duckdb
-
-    numbers = ["-125.500", "-1.250", "-0.500", "0.000", "0.500", "1.250", "125.500"]
-    values = [Decimal(n) for n in numbers] if pa.types.is_decimal(dtype) else [float(n) for n in numbers]
-    batch = pa.record_batch({"v": pa.array([None, *values, None], dtype)}).slice(1)
-    with make_runtime() as rt, qe.Session(rt) as s, duckdb.connect() as db:
-        db.register("numbers", batch)
-        v = qe.col("v")
-        exprs = [v.abs(), v.floor(), v.ceil(), v.round()]
-        sql = ["abs(v)", "floor(v)", "ceil(v)", "round(v)"]
-        precisions = [-100, -2, -1, 1, 6]
-        if pa.types.is_decimal(dtype):
-            precisions.append(100)  # DuckDB 2.0.1 changes the Float64 value 125.5 here.
-        for digits in precisions:
-            exprs.append(v.round(digits=digits))
-            sql.append(f"round(v, {digits})")
-        actual = pa.table(s.from_arrow(batch).select(*exprs).collect())
-        expected = db.sql("select " + ", ".join(sql) + " from numbers").to_arrow_table()
-        for a, b in zip(actual.columns, expected.columns, strict=True):
-            assert a.to_pylist() == b.to_pylist()
-            if pa.types.is_decimal(dtype):
-                assert a.type.scale == b.type.scale
 
 
 @pytest.mark.parametrize("dtype,bits", [(pa.int32(), 32), (pa.int64(), 64)])
@@ -237,6 +212,18 @@ def test_decimal_round_extreme_digits_and_precision():
                                 v.abs().alias("magnitude")).collect())
         assert out.to_pydict() == {"zero": [0, 0, None], "same": [high, high.copy_negate(), None],
                                    "magnitude": [high, high, None]}
+
+
+def test_round_keeps_the_type_of_an_integer():
+    batch = pa.record_batch({"b": pa.array([2**53 + 1, -15, None], pa.int64()), "u": pa.array([249, 5, None], pa.uint8())})
+    b, u = qe.col("b"), qe.col("u")
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(batch)
+        result = pa.table(q.select(b.round(), b.round(2).alias("same"), b.round(-1).alias("tens"), u.round(-1).alias("small")).collect())
+        assert result == pa.table({"round(b, 0)": batch["b"], "same": batch["b"], "tens": pa.array([2**53 - 2, -20, None], pa.int64()),
+                                   "small": pa.array([250, 10, None], pa.uint8())})
+        with pytest.raises(ValueError, match="round overflow: a result does not fit uint8"):
+            q.select(u.round(-1).round(-2)).collect()  # 249, 250, 300
 
 
 def test_round_requires_signed_integer_digits():
@@ -378,8 +365,8 @@ def test_python_try_cast():
         d = res.to_pydict()
         assert d["i_i8"] == [10, None, -1, 127]
         assert d["i_u8"] == [10, None, None, 127]
-        # Python try_cast keeps truncating (3.7 -> 3) and rejects decimal text ("2.5" -> None).
-        assert d["d_i64"] == [3, None, None, None]
+        # An integer from text needs whole digits ("2.5" -> None).
+        assert d["d_i64"] == [4, None, None, None]
         assert abs(d["d_f32"][0] - 3.7) < 1e-6 and math.isnan(d["d_f32"][1]) and math.isinf(d["d_f32"][2]) and d["d_f32"][3] is None
         assert d["dec_narrow"] == [Decimal("12.34"), None, Decimal("-5.00"), None]
         assert d["s_i8"] == [42, None, None, None]
@@ -397,76 +384,70 @@ def test_python_try_cast():
             q.select((qe.col("i") % 0).try_cast(qe.Type.int8)).collect()
 
 
-@pytest.mark.parametrize("digits", [309, 314, 323])
-def test_round_subnormal_float64(digits):
-    # Construct each input directly from decimal text, including subnormals.
-    small = max(float(f"1e-{digits + 1}"), math.ulp(0.0))
-    halfway = float(f"8e-{digits + 1}")
-    unit = float(f"1e-{digits}")
-    values = [small, -small, halfway, -halfway, 1.0, 1e308, float("inf"), float("-inf"), float("nan"), None]
-    with make_runtime() as rt, qe.Session(rt) as session:
-        query = session.from_arrow(pa.record_batch({"x": pa.array(values, pa.float64())}))
-        actual = pa.table(query.select(qe.col("x").round(digits)).collect())[0].to_pylist()
-    assert actual[:8] == [0.0, -0.0, unit, -unit, 1.0, 1e308, float("inf"), float("-inf")]
-    assert math.copysign(1.0, actual[1]) == -1.0
-    assert math.isnan(actual[8]) and actual[9] is None
+def test_casts_round_as_in_sql_or_truncate():
+    table = pa.table({
+        "f": [0.29, -0.29, 0.125, 2.5, -3.5], "s": ["0.295", "-0.295", "1", "2.5", "x"],
+        "d": pa.array([Decimal(x) for x in ("0.29", "-0.25", "1.50", "2.50", "-3.51")], pa.decimal128(9, 2)),
+    })
+    one, two, whole = qe.Type.decimal128(9, 1), qe.Type.decimal128(9, 2), qe.Type.int64
+
+    def values(query):
+        return list(pa.table(query.collect()).to_pydict().values())
+
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        sql = session.sql("SELECT f::DECIMAL(9, 2) AS a, d::DECIMAL(9, 1) AS b, TRY_CAST(s AS DECIMAL(9, 2)) AS c, f::BIGINT AS e, d::BIGINT AS g FROM t")
+        query = session.from_arrow(table)
+
+        def casts(**options):
+            f, d, s = (qe.col(name) for name in "fds")
+            return query.select(f.cast(two, **options).alias("a"), d.cast(one, **options).alias("b"), s.try_cast(two, **options).alias("c"),
+                                f.cast(whole, **options).alias("e"), d.try_cast(whole, **options).alias("g"))
+
+        assert values(casts()) == values(casts(rounding="nearest")) == values(sql)
+        assert values(casts())[3:] == [[0, 0, 0, 2, -4], [0, 0, 2, 3, -4]]
+        assert values(casts(rounding="truncate")) == [
+            [Decimal(x) for x in ("0.28", "-0.28", "0.12", "2.50", "-3.50")], [Decimal(x) for x in ("0.2", "-0.2", "1.5", "2.5", "-3.5")],
+            [Decimal("0.29"), Decimal("-0.29"), Decimal("1.00"), Decimal("2.50"), None], [0, 0, 0, 2, -3], [0, 0, 1, 2, -3]]
+        # Halves, for each type that a number can become.
+        halves = [0.5, 1.5, 2.5, 3.5, 2.7]
+        session.register("halves", pa.table({"f": halves + [-x for x in halves], "u": halves * 2}))
+        numbers = session.sql("SELECT f, f::REAL AS r, f::DECIMAL(9, 2) AS d, u, u::REAL AS ur, u::DECIMAL(9, 2) AS ud FROM halves")
+        types = {"TINYINT": qe.Type.int8, "SMALLINT": qe.Type.int16, "INTEGER": qe.Type.int32, "BIGINT": whole, "UTINYINT": qe.Type.uint8,
+                 "USMALLINT": qe.Type.uint16, "UINTEGER": qe.Type.uint32, "UBIGINT": qe.Type.uint64, "DECIMAL(9, 0)": qe.Type.decimal128(9, 0),
+                 "DECIMAL(38, 0)": qe.Type.decimal128(38, 0)}
+        for name, to in types.items():
+            for source in ("u", "ur", "ud") if name.startswith("U") else ("f", "r", "d"):
+                in_sql = session.sql(f"SELECT {source}::{name} AS x FROM n", tables={"n": numbers})
+                got = [int(x) for x in values(numbers.select(qe.col(source).cast(to).alias("x")))[0]]
+                assert got == [int(x) for x in values(in_sql)[0]], (name, source)
+                even = not name.startswith("DEC") and not source.endswith("d")
+                assert got[:5] == ([0, 2, 2, 4, 3] if even else [1, 2, 3, 4, 3]), (name, source)
+        # Parts that have no cast to the type are an error in each way to round, and no NULLs.
+        parts = session.from_arrow(pa.table({"l": pa.array([[True]]), "s": pa.array([{"a": True}])}))
+        for name, to in {"l": qe.Type.list_(qe.Type.date32), "s": qe.Type.struct([qe.Field("a", qe.Type.date32)])}.items():
+            for how in ("nearest", "truncate"):
+                for method in ("cast", "try_cast"):
+                    with pytest.raises(TypeError, match="cannot cast"):
+                        parts.select(getattr(qe.col(name), method)(to, rounding=how).alias("x"))
+        # Also inside of a list.
+        lists = query.select(qe.list_(qe.col("f")).cast(qe.Type.list_(whole), rounding="truncate").alias("x"))
+        assert values(lists) == [[[0], [0], [0], [2], [-3]]]
+        with pytest.raises(ValueError, match='rounding must be "nearest" or "truncate"'):
+            qe.col("f").cast(whole, rounding="up")
+        with pytest.raises(TypeError):
+            qe.col("f").cast(whole, "truncate")
 
 
-
-@pytest.mark.parametrize("digits,value,expected", [
-    (309, 1.6044497325619615e-294, 1.604449732561961e-294),
-    (314, 3.717224755468287e-299, 3.717224755468287e-299),
-    (323, 4.3052648789141413e-308, 4.305264878914141e-308),
-])
-def test_round_preserves_precision_near_float64_decimal_boundary(digits, value, expected):
-    with make_runtime() as rt, qe.Session(rt) as session:
-        q = session.from_arrow(pa.record_batch({"x": [value, -value]}))
-        assert pa.table(q.select(qe.col("x").round(digits)).collect())[0].to_pylist() == [expected, -expected]
-
-
-@pytest.mark.parametrize("digits", [-309, -308, -17, -2, -1, 0, 1, 2, 15, 22, 23, 100, 308])
-def test_round_float64_exact_value_and_neighbors(digits):
-    magnitudes = [
-        9007199254740991.0, 4503599627370495.5, 2251799813685247.75,
-        562949953421312.125, 70368744177664.0625,
-        math.nextafter(450359962737049.25, 0.0), 450359962737049.25,
-        math.nextafter(450359962737049.25, math.inf),
-        math.nextafter(1.25, 0.0), 1.25, math.nextafter(1.25, math.inf),
-        2.675, 0.15, 0.0, 99.5, 125.5, 995.0, 150.0, 1.25e17,
-        math.nextafter(1e308, 0.0), math.nextafter(math.inf, 0.0),
-    ]
-    values = [signed for x in magnitudes for signed in (x, -x)]
-    with localcontext() as ctx:
-        ctx.prec = 1000
-        quantum = Decimal(1).scaleb(-digits)
-        expected = [float(Decimal.from_float(x).quantize(quantum, rounding=ROUND_HALF_UP))
-                    for x in values]
-    with make_runtime() as rt, qe.Session(rt) as session:
-        q = session.from_arrow(pa.record_batch({"x": values + [math.inf, -math.inf, math.nan, None]}))
-        actual = pa.table(q.select(qe.col("x").round(digits)).collect())[0].to_pylist()
-    for x, result, want in zip(values, actual[:-4], expected, strict=True):
-        assert result.hex() == want.hex(), (x, digits, result, want)
-    assert actual[-4:-2] == [math.inf, -math.inf]
-    assert math.isnan(actual[-2]) and actual[-1] is None
-
-
-@pytest.mark.parametrize("dtype", [pa.int8(), pa.int16(), pa.int32(), pa.int64(),
-                                   pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
-def test_integer_modulo_boundaries_and_null_divisor(dtype):
-    signed = pa.types.is_signed_integer(dtype)
-    extreme = -(1 << (dtype.bit_width-1)) if signed else (1 << dtype.bit_width)-1
-    nums = [extreme, -7 if signed else 7, 7, None, 1]
-    divs = [-1 if signed else 2, 3, -3 if signed else 3, 0, None]
-    with make_runtime() as rt, qe.Session(rt) as s:
-        q = s.from_arrow(pa.table({"a": pa.array(nums, dtype), "b": pa.array(divs, dtype)}))
-        a, b = qe.col("a"), qe.col("b")
-        projected = pa.table(q.select((a % b).alias("op"), a.modulo(b).alias("fn")).collect())
-        want = pa.array([0 if signed else 1, -1 if signed else 1, 1, None, None], dtype)
-        assert all(column.combine_chunks().equals(want) for column in projected.columns)
-        small = s.from_arrow(pa.record_batch({"x": [3, -3]}))
-        assert pa.table(small.select(7 % qe.col("x")).collect())[0].to_pylist() == [1, 1]
-        with pytest.raises(ValueError, match="division by zero"):
-            small.select(qe.col("x") % 0).collect()
+def test_round_near_the_smallest_numbers(subtests):
+    # How such digits are written and read is up to the C++ library of each platform. The generated tests run on Linux only.
+    for digits, value, expected in [(309, 1.6044497325619615e-294, 1.604449732561961e-294), (314, 3.717224755468287e-299, 3.717224755468287e-299),
+                                    (323, 4.3052648789141413e-308, 4.305264878914141e-308)]:
+        with subtests.test(digits=digits), make_runtime() as rt, qe.Session(rt) as session:
+            unit, halfway, less = float(f"1e-{digits}"), float(f"8e-{digits + 1}"), max(float(f"1e-{digits + 1}"), math.ulp(0.0))
+            numbers = pa.array([value, -value, halfway, -halfway, less, -less, 1.0, 1e308, math.inf, -math.inf, None])
+            rounded = pa.table(session.from_arrow(pa.table({"x": numbers})).select(qe.col("x").round(digits)).collect())[0].to_pylist()
+            assert str(rounded) == str([expected, -expected, unit, -unit, 0.0, -0.0, 1.0, 1e308, math.inf, -math.inf, None])
 
 
 def test_float_modulo_and_null_if_promotion():

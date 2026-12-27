@@ -71,7 +71,7 @@ bool Value::as_bool() const {
   return bits_ != 0;
 }
 
-std::string_view Value::as_string() const {
+std::string_view Value::as_string() const& {
   if (null_ || !type_.has_byte_offsets()) Reject("text or binary");
   return text_;
 }

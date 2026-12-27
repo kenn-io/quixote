@@ -2,6 +2,7 @@
 // Groupings of rows whose equal keys stand together: a run is hashed, looked up and handed to a partition once.
 #include "array_fixture.h"
 #include "check.h"
+#include "run_test.h"
 #include "grouping.h"
 #include "kernels_ext.h"
 #include "query.h"
@@ -96,6 +97,60 @@ void RunsAndNulls() {
       if (const auto d = columns[3][r]) group[4] = group[4].value_or(0) + *d;
     }
     CHECK(Partition(plan, kSchema, columns, selection).groups == expected);
+  }
+}
+
+// The values of a run can leave 64 bits although the total of the group fits, and the other way round.
+void SumsOfARunThatDoNotFit() {
+  const int64_t all_bits = -1;  // The greatest value without a sign.
+  for (const auto type : {Type::Int64, Type::UInt64}) {
+    const Schema schema{{{"k", Type::Int64, true}, {"v", type, true}}};
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Sum()});
+    const auto most = type == Type::UInt64 ? all_bits : INT64_MAX;
+    // Runs of 64 rows with a few values at their begin. All others are 0.
+    const auto fails = [&](const std::vector<int64_t>& first, const std::vector<int64_t>& later) {
+      std::vector<std::vector<Cell>> columns(2);
+      for (int64_t i = 0; i < 1024; ++i) {
+        columns[0].push_back(i / 64 % 8);
+        const auto& values = i < 512 ? first : later;
+        columns[1].push_back(i % 512 < std::ssize(values) ? values[i % 512] : 0);
+      }
+      try {
+        const auto groups = Partition(plan, schema, columns).groups;
+        CHECK(groups.size() == 8 && groups.at({0}) == std::vector<Cell>{most} && groups.at({1}) == std::vector<Cell>{0});
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::Invalid);
+        return true;
+      }
+      return false;
+    };
+    CHECK(!fails({most}, {}) && !fails({most - 5, 2}, {3}));
+    CHECK(fails({most, 1}, {}) && fails({most, 1}, {1}) && fails({most}, {1}) && fails({1, most}, {}));
+    if (type == Type::Int64) CHECK(!fails({most, 1}, {-1}) && !fails({most, 1, -1}, {}) && fails({INT64_MIN, -1}, {}));
+  }
+}
+
+// A staged row has 4 bytes for a number of 16 bits, also if it comes from a wider column.
+void SumsOfNarrowedNumbers() {
+  const Schema schema{{{"k", Type::Int64, true}, {"v", Type::Int64, true}}};
+  for (const auto type : {Type::Int8, Type::Int16, Type::UInt16, Type::Int32, Type::UInt32}) {
+    const auto v = Col("v").Cast(type);
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {v.Sum(), v.Avg(), Col("v").Sum(), CountRows()});
+    for (const int64_t run : {1, 8}) {
+      std::vector<std::vector<Cell>> columns(2);
+      std::map<std::vector<Cell>, std::vector<Cell>> expected;
+      for (int64_t i = 0; i < 8192; ++i) {
+        const int64_t k = i / run % 512, value = 100 + i % 27;
+        columns[0].push_back(k);
+        columns[1].push_back(value);
+        auto& group = expected.try_emplace({k}, std::vector<Cell>{0, 0, 0, 0}).first->second;
+        *group[0] += value;
+        *group[2] += value;
+        ++*group[3];
+      }
+      for (auto& [k, group] : expected) group[1] = Bits(static_cast<double>(*group[0]) / static_cast<double>(*group[3]));
+      CHECK(Partition(plan, schema, columns).groups == expected);
+    }
   }
 }
 
@@ -410,19 +465,21 @@ void DecimalRunsBeyond64Bits() {
 
 int main() {
   try {
-    ARunIsOneStagedRow();
-    RunsAndNulls();
-    EndsOfEveryIntegerType();
-    FloatSumsStaySingle();
-    DecimalRunsBeyond64Bits();
-    RowsOfARunStillJoin();
-    LongRunsAtTheStartOfEachBatch();
-    RunsAreFoundAgain();
-    EqualRanksKeepTheFirstOfARun();
-    RowsOfARunAreHandedBack();
-    ErrorsAreThoseOfSingleRows();
-    ASearchTakesNoMemory();
-    ShortestRunsInEveryBatch();
+    RUN(ARunIsOneStagedRow());
+    RUN(RunsAndNulls());
+    RUN(SumsOfARunThatDoNotFit());
+    RUN(SumsOfNarrowedNumbers());
+    RUN(EndsOfEveryIntegerType());
+    RUN(FloatSumsStaySingle());
+    RUN(DecimalRunsBeyond64Bits());
+    RUN(RowsOfARunStillJoin());
+    RUN(LongRunsAtTheStartOfEachBatch());
+    RUN(RunsAreFoundAgain());
+    RUN(EqualRanksKeepTheFirstOfARun());
+    RUN(RowsOfARunAreHandedBack());
+    RUN(ErrorsAreThoseOfSingleRows());
+    RUN(ASearchTakesNoMemory());
+    RUN(ShortestRunsInEveryBatch());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

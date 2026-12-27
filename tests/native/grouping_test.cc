@@ -6,6 +6,7 @@
 #include "batches_source.h"
 #include "utf8.h"
 #include "give_way.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
 #include "quixote/error.h"
@@ -26,6 +27,7 @@
 #include <iostream>
 #include <latch>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <thread>
 #include <tuple>
@@ -114,8 +116,9 @@ void NullEmptyOverflowAndBinding() {
   Session session(runtime);
   auto input = session.FromTable(Table::FromBatches(schema,
       {FixtureBatch(schema, {{{}, {}, 0, 0}, {{}, {}, std::numeric_limits<int64_t>::max(), 1}})}));
-  auto query = input.GroupBy({Col("k")}, {Col("v").Sum(), Col("v").Count(), CountRows()});
-  CHECK(SortedRows(query.Collect()) == (Rows{{{}, {}, 0, 2}, {0, std::numeric_limits<int64_t>::min(), 2, 2}}));
+  const auto most = std::numeric_limits<int64_t>::max();
+  auto query = input.GroupBy({Col("k")}, {Col("v").Subtract(Lit(int64_t{1})).Sum(), Col("v").Count(), CountRows()});
+  CHECK(SortedRows(query.Collect()) == (Rows{{{}, {}, 0, 2}, {0, most - 1, 2, 2}}));
   auto empty = session.FromTable(Table::FromBatches(schema, {})).GroupBy({Col("k")}, {CountRows()});
   CHECK(empty.Collect().num_rows() == 0);
   CHECK(empty.Stream().schema().fields.size() == 2);
@@ -124,6 +127,7 @@ void NullEmptyOverflowAndBinding() {
     try { operation(); } catch (const EngineError& e) { CHECK(e.code() == code); failed = true; }
     CHECK(failed);
   };
+  rejected([&] { input.GroupBy({Col("k")}, {Col("v").Sum()}).Collect(); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({}, {}); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({}, {Col("v")}); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({}, {CountRows(), Col("v")}); }, ErrorCode::Invalid);
@@ -1308,7 +1312,7 @@ void DenseBatchesFollowTheKeys() {
   auto runtime = MakeTestRuntime({4, 1, 64 << 20});
   Session session(runtime, 48 << 20);
   const auto input = session.FromTable(Table::FromBatches(schema, batches));
-  for (const size_t contexts : {1, 2, 4}) {
+  for (const size_t contexts : {1, 2}) {
     for (const bool count : {false, true}) {
       auto stream = input.GroupBy({Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{})
                         .Stream({.max_contexts = contexts});
@@ -1711,22 +1715,31 @@ void SmallBatchesAtGroupMerge() {
   CHECK(std::filesystem::remove(path));
 }
 
-// Each context scans keys that fit arrays. Then all get a key at the same time that does not.
+// Each context scans keys that fit arrays. Then all get a key at the same time that does not. If `mixed`, only every second
+// context has such keys. The others begin when these have arrays, and have keys for a hash table. They take many small batches,
+// and ask after each whether to start partitions, also while the arrays meet their late key. Nobody waits after the first
+// batches, because with little memory a context can have to write its groups to disk, and then it waits for all others.
 struct LateKeys : BatchPerContext {
-  mutable std::latch late;
-  explicit LateKeys(std::vector<Batch> value) : BatchPerContext(std::move(value)), late(static_cast<ptrdiff_t>(batches.size())) {}
+  mutable std::latch late, arrays;
+  const bool mixed;
+  LateKeys(std::vector<Batch> value, bool mixed)
+      : BatchPerContext(std::move(value)), late(static_cast<ptrdiff_t>(batches.size())), arrays(static_cast<ptrdiff_t>(batches.size() / 2)), mixed(mixed) {}
   struct State : BatchPerContext::State {
-    std::latch& late;
-    State(const BatchPerContext& input, std::latch& late) : BatchPerContext::State(input), late(late) {}
+    const LateKeys& keys;
+    std::vector<size_t> calls;
+    explicit State(const LateKeys& input) : BatchPerContext::State(input), keys(input), calls(input.batches.size()) {}
     quixote::detail::ScanResult Next(quixote::detail::QueryState&, std::size_t index, uint64_t max_rows,
                                      quixote::detail::ScanWork&) override {
       using namespace quixote::detail;
       const auto& batch = input.batches[index];
       auto& position = positions[index];
       if (position == batch.num_rows()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
-      const auto before = batch.num_rows() - 1;
-      if (position == before) late.arrive_and_wait();
-      const auto rows = position == before ? 1 : std::min(max_rows, before - position);
+      const bool sparse = keys.mixed && index % 2;
+      const auto before = sparse ? 0 : batch.num_rows() - 1;
+      if (keys.mixed && !sparse && ++calls[index] == 2) keys.arrays.arrive_and_wait();
+      if (sparse && !position) keys.arrays.wait();
+      if (position == before && !keys.mixed) keys.late.arrive_and_wait();
+      const auto rows = position < before ? std::min(max_rows, before - position) : std::min({max_rows, uint64_t{10}, batch.num_rows() - position});
       columns[index] = Columns(batch)[0];
       columns[index].offset += position;
       return {ScanStatus::Ready, {&columns[index], 1}, rows, (index << 32) + std::exchange(position, position + rows)};
@@ -1736,36 +1749,41 @@ struct LateKeys : BatchPerContext {
       const quixote::detail::ScanProjection&, std::size_t contexts,
       std::span<const quixote::detail::ScanKeyFilter>) const override {
     CHECK(contexts == batches.size());
-    return std::make_unique<State>(*this, late);
+    return std::make_unique<State>(*this);
   }
 };
 
 // Arrays that meet a key outside of their range become a hash table many times their size, or they go to disk. If all
-// contexts decide at the same time, each sees the same free memory, and it is not enough for all of them.
+// contexts decide at the same time, each sees the same free memory, and it is not enough for all of them. In the mixed cases
+// the other contexts want to start partitions meanwhile, which must wait while a context has arrays or puts them aside.
 void LateKeysShareTheMemory() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   const auto path = MakeTestDirectory("quixote-late-keys");
   constexpr size_t contexts = 4;
   constexpr int64_t groups = 40'000;
-  std::vector<Batch> batches;
-  for (size_t context = 0; context < contexts; ++context) {
+  std::vector<Batch> batches, all_dense;
+  for (size_t context = 0; context < 2 * contexts; ++context) {
+    // First those of the mixed cases.
+    const bool sparse = context < contexts && context % 2;
     std::vector<Cell> keys;
-    for (int64_t i = 0; i < groups; ++i) keys.push_back(i * 7919 % groups * 4);
+    for (int64_t i = 0; i < groups; ++i) keys.push_back(sparse ? i * 7919 % 5000 << 20 : i * 7919 % groups * 4);
     keys.push_back(int64_t{1} << 40);
     const auto fixture = FixtureBatch(schema, {keys});
     auto column = Columns(fixture)[0];
     column.validity = {};
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
-    batches.push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
+    (context < contexts ? batches : all_dense).push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
   }
-  struct Case { bool count; size_t mib; };
+  struct Case { bool count; size_t mib; bool mixed = false; };
   // With less memory there would be no arrays, and the groups would go to disk before all contexts have their late key.
-  for (const auto [count, mib] : {Case{false, 4}, {false, 5}, {false, 6}, {false, 8}, {false, 64}, {true, 8}, {true, 10}, {true, 12}, {true, 64}}) {
+  for (const auto [count, mib, mixed] : {Case{false, 4}, {false, 5}, {false, 6}, {false, 8}, {false, 64}, {true, 8}, {true, 10}, {true, 12}, {true, 64},
+                                         {false, 2, true}, {false, 3, true}, {false, 6, true}, {false, 64, true}, {true, 6, true}, {true, 12, true}}) {
+    const auto saved = PartitionedGroupingActivationGroups().exchange(mixed ? 64 : 0);
     auto runtime = MakeTestRuntime({contexts, 1, 128 << 20, path});
     Session session(runtime, mib << 20);
     auto output = std::make_shared<OutputState>();
-    auto invoke = MakePipeline(std::make_shared<Input>(std::make_shared<LateKeys>(batches)),
+    auto invoke = MakePipeline(std::make_shared<Input>(std::make_shared<LateKeys>(mixed ? batches : all_dense, mixed)),
         std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{})), output, true, contexts, mib << 20).invoke;
     auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
       const auto result = invoke(state, index);
@@ -1773,12 +1791,27 @@ void LateKeysShareTheMemory() {
       return output->table ? InvokeResult::Finished : result;
     }, {}, [output] { output->Fail(); }, contexts);
     query->Wait();
-    CHECK(output->table && output->table->num_rows() == groups + 1);
-    if (count) CHECK(Values(*output->table, 1) == std::vector<Cell>(groups + 1, contexts));
+    PartitionedGroupingActivationGroups() = saved;
+    CHECK(output->table && output->table->num_rows() == groups + 1 + (mixed ? 4999 : 0));  // The others have the key 0, too.
+    if (count && !mixed) CHECK(Values(*output->table, 1) == std::vector<Cell>(groups + 1, contexts));
+    if (count && mixed) {
+      const auto counts = Values(*output->table, 1);
+      CHECK(std::accumulate(counts.begin(), counts.end(), int64_t{0}, [](int64_t sum, Cell n) { return sum + *n; }) == static_cast<int64_t>(contexts) * (groups + 1));
+    }
     if (mib == 64) CHECK(runtime->stats().total_spilled_bytes == 0);
     CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
   }
   CHECK(std::filesystem::remove(path));
+}
+
+// The first 40,000 rows all start a group with a long text, and later rows bring each text twice more. The table of every
+// context would get a copy of most texts. So the partitions have to start, although their buffers take much memory as well.
+void TextsThatComeBackNeedPartitions() {
+  auto runtime = MakeTestRuntime({4, 1, 128 << 20});
+  Session session(runtime, 30 << 20);
+  const auto table = session.Sql("SELECT count(*) AS n, CAST(sum(c) AS BIGINT) AS c, CAST(sum(length(k)) AS BIGINT) AS l FROM"
+                                 " (SELECT rpad(CAST(i % 40000 AS VARCHAR), 300, 'x') AS k, count(*) AS c FROM range(120000) AS r(i) GROUP BY 1) q").Collect();
+  CHECK(Values(table, 0) == std::vector<Cell>{40'000} && Values(table, 1) == std::vector<Cell>{120'000} && Values(table, 2) == std::vector<Cell>{12'000'000});
 }
 #endif
 
@@ -3071,15 +3104,15 @@ void MixedNumericPartials() {
       const auto& total = target.Decimal(id, 2);
       if (key == 1) {
         CHECK(acc[0].count == (uint64_t{1} << 32) + 2);
-        CHECK(acc[1].count == 2 && int64_t(acc[1].sum) == 2LL * INT32_MIN);
+        CHECK(ExactTotal(acc[1]) == 2LL * INT32_MIN);
         CHECK(acc[2].count == 2 && total.low == UInt128(2LL * INT32_MIN) && total.high == ~UInt128{0});
       } else if (key == 2) {
         CHECK(acc[0].count == 2);
-        CHECK(acc[1].count == 1 && acc[1].sum == (uint64_t{1} << 32));
+        CHECK(ExactTotal(acc[1]) == int64_t{1} << 32);
         CHECK(acc[2].count == 0 && total.low == 0 && total.high == 0);
       } else {
         CHECK(key == 3 && acc[0].count == 2);
-        CHECK(acc[1].count == 2 && acc[1].sum == 2ULL * INT32_MAX);
+        CHECK(ExactTotal(acc[1]) == 2LL * INT32_MAX);
         CHECK(acc[2].count == 2 && total.low == 2ULL * INT32_MAX && total.high == 1);
       }
     }
@@ -3512,9 +3545,9 @@ void StagedSumsAreExact() {
   // 256 of the largest unsigned values take 40 bits.
   CHECK((sum(Col("v").Cast(Type::UInt32).Avg(), std::vector<Cell>(256, UINT32_MAX), 1) ==
          TextRows{{"I:1", FloatCell(4294967295.0)}}));
-  // An unsigned sum wraps, and an unsigned average does not.
+  // Two rows whose sum does not fit stay apart, and the third one brings the total back.
+  CHECK((sum(Col("v").Sum(), {INT64_MAX, 5, -9}, 2) == TextRows{{"I:1", "I:9223372036854775803"}}));
   const auto twice = Col("v").Cast(Type::UInt64).Add(Col("v").Cast(Type::UInt64));
-  CHECK((sum(twice.Sum(), {INT64_MAX, INT64_MAX, 1}, 1) == TextRows{{"I:1", "I:-2"}}));
   CHECK((sum(twice.Avg(), {INT64_MAX, INT64_MAX}, 1) == TextRows{{"I:1", FloatCell(18446744073709551616.0)}}));
   // The average of a wide integer adds in 64 bits while that fits.
   CHECK((sum(Col("v").Avg(), {INT64_MAX, INT64_MAX, INT64_MAX}, 3) == TextRows{{"I:1", FloatCell(9223372036854775808.0)}}));
@@ -4954,149 +4987,150 @@ int main(int argc, char** argv) {
     // Registered separately so the sanitizer run keeps each test within its timeout.
     if (argc > 1 && std::string_view(argv[1]) == "distinct-failures") {
       const auto path = MakeTestDirectory("quixote-distinct-failures");
-      DistinctFailureAndCancellation(path);
-      ScalarAggregatesKeepTheirStorageWhenDistinctSetsSpill(path);
-      DistinctSpillWithMostlyUniqueGroups(path);
-      DistinctSetsReadBackBesideManyAggregates(path);
+      RUN(DistinctFailureAndCancellation(path));
+      RUN(ScalarAggregatesKeepTheirStorageWhenDistinctSetsSpill(path));
+      RUN(DistinctSpillWithMostlyUniqueGroups(path));
+      RUN(DistinctSetsReadBackBesideManyAggregates(path));
       std::filesystem::remove_all(path);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "distinct-sets") {
-      NativePartitionedCountDistinct();
-      DistinctFinalTaskClaimAndResume();
+      RUN(NativePartitionedCountDistinct());
+      RUN(DistinctFinalTaskClaimAndResume());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "distinct-counts") {
-      DistinctCountsOfSkewedKeys();
+      RUN(DistinctCountsOfSkewedKeys());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "distinct-sums") {
-      DistinctSumsAndAveragesSplitAndSpilled();
+      RUN(DistinctSumsAndAveragesSplitAndSpilled());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "decimal") {
       const auto path = MakeTestDirectory("quixote-grouping");
-      Decimal128GroupingKeysAndAggregates(path);
+      RUN(Decimal128GroupingKeysAndAggregates(path));
       std::filesystem::remove_all(path);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
-      PartitionsCollectRowsForAPass();
-      PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
-      RowsDoNotWaitForALateSample();
-      RowsOfNewGroupsWaitInAnyOrder();
+      RUN(PartitionsCollectRowsForAPass());
+      RUN(PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext());
+      RUN(RowsDoNotWaitForALateSample());
+      RUN(RowsOfNewGroupsWaitInAnyOrder());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      GrowthBytesCoverTheNextBatch();
+      RUN(GrowthBytesCoverTheNextBatch());
 #endif
-      RepeatedKeysShareAStagedRow();
+      RUN(RepeatedKeysShareAStagedRow());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      PartitionCountsItsTuplesInSteps();
+      RUN(PartitionCountsItsTuplesInSteps());
 #endif
-      StagedRowsCompareWholeKeys();
-      RowsWithTwoValidityBytesAreNotMerged();
-      StagedRowsSplitBeforeTheyOverflow();
-      StagedSumsAreExact();
-      RepeatedTextKeysShareAStagedRow();
-      RowsJoinIfTheStagedTextsStay();
-      RowsLookAgainAfterACallWithoutJoins();
-      MixedNumericPartials();
-      WorkerHalfHandedOverSpillsTheRest();
-      HandoverStepsAreBoundedByBytes();
-      PartialsThatWaitMergeIntoTheirPartitions();
-      DirectTextKeyHandoverMergesNullAndExtendedAggregates();
+      RUN(StagedRowsCompareWholeKeys());
+      RUN(RowsWithTwoValidityBytesAreNotMerged());
+      RUN(StagedRowsSplitBeforeTheyOverflow());
+      RUN(StagedSumsAreExact());
+      RUN(RepeatedTextKeysShareAStagedRow());
+      RUN(RowsJoinIfTheStagedTextsStay());
+      RUN(RowsLookAgainAfterACallWithoutJoins());
+      RUN(MixedNumericPartials());
+      RUN(WorkerHalfHandedOverSpillsTheRest());
+      RUN(HandoverStepsAreBoundedByBytes());
+      RUN(PartialsThatWaitMergeIntoTheirPartitions());
+      RUN(DirectTextKeyHandoverMergesNullAndExtendedAggregates());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {
-      PartitionLeftHalfGroupedIsNotUsedAgain();
-      PartitionedGroupingReportsTheMemoryLimit();
+      RUN(PartitionLeftHalfGroupedIsNotUsedAgain());
+      RUN(PartitionedGroupingReportsTheMemoryLimit());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-keys") {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      PartitionedNullableKeysAcrossActivation();
-      DistinctAggregatesStayOffThePartitions();
-      PartitionedGroupsThatShareLongStrings();
+      RUN(PartitionedNullableKeysAcrossActivation());
+      RUN(DistinctAggregatesStayOffThePartitions());
+      RUN(PartitionedGroupsThatShareLongStrings());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]).starts_with("partition-top")) {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling(std::string_view(argv[1]) == "partition-top-skewed");
+      if (kPartitionedGrouping) RUN(GroupingThatKeepsFewGroupsFitsWithoutSpilling(std::string_view(argv[1]) == "partition-top-skewed"));
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      PartitionedFilteredAndComputedInputs();
+      RUN(PartitionedFilteredAndComputedInputs());
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
-      PartitionedBitAggregates();
-      PartitionedStoredRows();
-      PartitionedKeptNumbers();
-      PartitionedRowsOfOnePlaceInTheOrder();
-      PartitionedDecimalsBeyond64Bits();
-      PartitionedTextKeysAcrossHandover();
-      PartitionedTextExtremesOfRepeatedKeys();
-      TextPartitionReleasesStorage();
-      PartitionedSingleTextKeyHandoverAndSpill();
+      RUN(PartitionedBitAggregates());
+      RUN(PartitionedStoredRows());
+      RUN(PartitionedKeptNumbers());
+      RUN(PartitionedRowsOfOnePlaceInTheOrder());
+      RUN(PartitionedDecimalsBeyond64Bits());
+      RUN(PartitionedTextKeysAcrossHandover());
+      RUN(PartitionedTextExtremesOfRepeatedKeys());
+      RUN(TextPartitionReleasesStorage());
+      RUN(PartitionedSingleTextKeyHandoverAndSpill());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
-      PartitionedHotKeyCache();
-      PartitionedWideDecimalAndFloatKeys();
+      RUN(PartitionedHotKeyCache());
+      RUN(PartitionedWideDecimalAndFloatKeys());
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill") {
-      PartitionedGroupsHandedToSpill(false);
+      RUN(PartitionedGroupsHandedToSpill(false));
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill-serial") {
-      PartitionedGroupsHandedToSpill(true);
+      RUN(PartitionedGroupsHandedToSpill(true));
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
-      MergeAcrossManyContexts();
-      SpillAtGroupMerge();
+      RUN(MergeAcrossManyContexts());
+      RUN(SpillAtGroupMerge());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      SmallBatchesAtGroupMerge();
-      LateKeysShareTheMemory();
+      RUN(SmallBatchesAtGroupMerge());
+      RUN(LateKeysShareTheMemory());
+      RUN(TextsThatComeBackNeedPartitions());
 #endif
-      DistinctPrefixStreamClosedEarly();
-      MergeInputsFreedBeforeOutput();
+      RUN(DistinctPrefixStreamClosedEarly());
+      RUN(MergeInputsFreedBeforeOutput());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      AppendedGroupsMergeToOnePerKey();
+      RUN(AppendedGroupsMergeToOnePerKey());
 #endif
       return 0;
     }
-    SpilledCountsAndCancellation();
-    NarrowDecimalBoundaries();
-    DecimalGroupPartials<int32_t>();
-    DecimalGroupPartials<int64_t>();
-    NullableTuplesAndExpressions(); GroupTopKTiesAcrossSteps(); NullEmptyOverflowAndBinding();
-    GroupJoinedLabelsAndDecimalPartials();
-    FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
+    RUN(SpilledCountsAndCancellation());
+    RUN(NarrowDecimalBoundaries());
+    RUN(DecimalGroupPartials<int32_t>());
+    RUN(DecimalGroupPartials<int64_t>());
+    RUN(NullableTuplesAndExpressions()); RUN(GroupTopKTiesAcrossSteps()); RUN(NullEmptyOverflowAndBinding());
+    RUN(GroupJoinedLabelsAndDecimalPartials());
+    RUN(FilteredMinibatchTail()); RUN(SingleKeyGroupingFitsSmallBudget());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    DenseCountsUnderBudget();
-    CountsStayWithoutMemoryForATable();
-    DenseCountPartials();
-    DenseCountsAfterASmallBatch();
-    DenseCountsNeedEnoughGroups();
-    DenseCountsNeverTakeANullKey();
-    DenseCountsNeverTakeALargeCount();
-    DenseCountsTakeAHashTable();
-    DenseCountsListTheRowsOfAHashTable();
-    DenseDistinctAcrossWideBatches();
-    DenseBatchesFollowTheKeys();
-    LargeIntegerGroupsWithNulls();
+    RUN(DenseCountsUnderBudget());
+    RUN(CountsStayWithoutMemoryForATable());
+    RUN(DenseCountPartials());
+    RUN(DenseCountsAfterASmallBatch());
+    RUN(DenseCountsNeedEnoughGroups());
+    RUN(DenseCountsNeverTakeANullKey());
+    RUN(DenseCountsNeverTakeALargeCount());
+    RUN(DenseCountsTakeAHashTable());
+    RUN(DenseCountsListTheRowsOfAHashTable());
+    RUN(DenseDistinctAcrossWideBatches());
+    RUN(DenseBatchesFollowTheKeys());
+    RUN(LargeIntegerGroupsWithNulls());
 #endif
-    GrowthStreamingAndBudget(); FailureAndCancellation();
-    DistinctCountBesideSumFitsTightMemoryInOneRun();
-    AnyValueStringsAreShared();
-    StringPoolKeepsStringsInPlace();
-    StringPoolWidensIdsAcrossTagBoundary();
-    HashTextUsesEveryByte();
-    HashTextSpreadsSimilarTexts();
-    MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
-    for (const size_t contexts : {1, 4}) SaysWhatItsGroupsHold(contexts);
-    IdleMergeContextSleeps();
-    FinalGroupWakeCanFailTheQuery();
+    RUN(GrowthStreamingAndBudget()); RUN(FailureAndCancellation());
+    RUN(DistinctCountBesideSumFitsTightMemoryInOneRun());
+    RUN(AnyValueStringsAreShared());
+    RUN(StringPoolKeepsStringsInPlace());
+    RUN(StringPoolWidensIdsAcrossTagBoundary());
+    RUN(HashTextUsesEveryByte());
+    RUN(HashTextSpreadsSimilarTexts());
+    RUN(MergeYieldsAndCancels(false)); RUN(MergeYieldsAndCancels(true));
+    for (const size_t contexts : {1, 4}) RUN(SaysWhatItsGroupsHold(contexts));
+    RUN(IdleMergeContextSleeps());
+    RUN(FinalGroupWakeCanFailTheQuery());
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

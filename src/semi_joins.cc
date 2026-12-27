@@ -99,7 +99,7 @@ class Rewriter {
     auto output = join.output_columns;
     // A semi-join does not test its condition on all pairs, so one that can fail has to stay.
     if (once && type == JoinType::Inner && !join.asof && !join.left_keys.empty() && !output.empty() &&
-        (!join.filter || std::ranges::all_of(join.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); }))) {
+        (!join.filter || std::ranges::all_of(join.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); }))) {
       if (std::ranges::all_of(output, [&](size_t c) { return c < left_columns; })) {
         // With one partner for each row, an inner join gives the same, and only its hash table is built on several
         // threads. A further condition can look at several partners in any case.

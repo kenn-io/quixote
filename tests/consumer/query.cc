@@ -32,9 +32,9 @@ void DateQuery() {
   int32_t day;
   std::memcpy(&day, static_cast<const char*>(out.children[0]->buffers[1]) + out.children[0]->offset * 4, 4);
   CHECK(day == 8766);
-  CHECK(std::strcmp(out_schema.children[1]->format, "i") == 0);
-  int32_t month;
-  std::memcpy(&month, out.children[1]->buffers[1], sizeof(month));
+  CHECK(std::strcmp(out_schema.children[1]->format, "l") == 0);
+  int64_t month;
+  std::memcpy(&month, static_cast<const char*>(out.children[1]->buffers[1]) + out.children[1]->offset * 8, 8);
   CHECK(month == 2);
   out.release(&out); out_schema.release(&out_schema);
 }

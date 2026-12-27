@@ -1,0 +1,94 @@
+# CASE over values of each type, and what it must not compute.
+
+statement ok
+CREATE TABLE t (nr BIGINT, flag BOOLEAN, i INTEGER, b BIGINT, l BOOLEAN, f DOUBLE, d DATE, s VARCHAR, m DECIMAL(5,2))
+
+statement ok
+INSERT INTO t VALUES (0, true, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (1, false, 1, -1, true, -2.5, '2000-01-01', '火', 1.50), (2, NULL, 2, 3, false, 0.0, '1991-01-01', '', 0.42)
+
+statement ok
+CREATE TABLE u AS SELECT nr, lead(i, 1, 1) OVER (ORDER BY nr) AS i, lead(b, 1, -1) OVER (ORDER BY nr) AS b, lead(l, 1, true) OVER (ORDER BY nr) AS l, lead(f, 1, -2.5) OVER (ORDER BY nr) AS f,
+  lead(d, 1, DATE '2000-01-01') OVER (ORDER BY nr) AS d, lead(s, 1, '火') OVER (ORDER BY nr) AS s, lead(m, 1, 1.50) OVER (ORDER BY nr) AS m FROM t
+
+query
+SELECT nr, CASE WHEN flag THEN t.i ELSE u.i END AS i, CASE WHEN flag THEN t.b ELSE u.b END AS b, CASE WHEN flag THEN t.l ELSE u.l END AS l, CASE WHEN flag THEN t.f ELSE u.f END AS f, CASE WHEN flag THEN t.d ELSE u.d END AS d, CASE WHEN flag THEN t.s ELSE u.s END AS s, CASE WHEN flag THEN t.m ELSE u.m END AS m FROM t JOIN u USING (nr) ORDER BY nr
+----
+nr int64  i int32  b int64  l boolean  f float64  d date32    s utf8  m decimal128(5, 2)
+0         NULL     NULL     NULL       NULL       NULL        NULL    NULL
+1         2        3        false      0.0        1991-01-01  ""      0.42
+2         1        -1       true       -2.5       2000-01-01  火       1.50
+
+query
+SELECT nr, CASE WHEN flag THEN 0.022 ELSE -10.5 END AS a, CASE WHEN flag THEN m ELSE 0::DECIMAL(5,2) END AS b, CASE WHEN flag THEN s ELSE 'z' END AS c FROM t ORDER BY nr
+----
+nr int64  a decimal128(5, 3)  b decimal128(5, 2)  c utf8
+0         0.022               NULL                NULL
+1         -10.500             0.00                z
+2         -10.500             0.00                z
+
+statement ok
+CREATE TABLE narrow (n BIGINT, s VARCHAR, compared BOOLEAN)
+
+statement ok
+INSERT INTO narrow VALUES (1, 'first', true), (1099511627776, 'second', false)
+
+# The second number is no INTEGER.
+query
+SELECT s, CASE WHEN compared THEN CASE WHEN n::INTEGER IS NOT NULL THEN 'match' ELSE s END = 'match' ELSE false END AS x FROM narrow ORDER BY s
+----
+s utf8  x boolean
+first   true
+second  false
+
+statement error Invalid
+SELECT CASE WHEN compared OR n > 1 THEN CASE WHEN n::INTEGER IS NOT NULL THEN 'match' ELSE s END = 'match' ELSE false END AS x FROM narrow
+----
+overflow
+
+# Two sums over the same number, one of them with a condition.
+statement ok
+CREATE TABLE parts (k VARCHAR, x DECIMAL(12,2), nr BIGINT)
+
+statement ok
+INSERT INTO parts VALUES ('part', 1.20, 1), ('part', NULL, 2), (NULL, 3.50, 3), ('other', NULL, 4)
+
+query
+SELECT sum(CASE WHEN starts_with(k, 'pa') THEN x * 2 ELSE 0 END) AS some, sum(x * 2) AS total FROM parts WHERE true
+----
+some decimal128(38, 2)  total decimal128(38, 2)
+2.40                    9.40
+
+query
+SELECT sum(CASE WHEN starts_with(k, 'pa') THEN x * 2 ELSE 0 END) AS some, sum(x * 2) AS total FROM parts WHERE nr = 2
+----
+some decimal128(38, 2)  total decimal128(38, 2)
+NULL                    NULL
+
+query
+SELECT sum(CASE WHEN starts_with(k, 'pa') THEN x * 2 ELSE 0 END) AS some, sum(x * 2) AS total FROM parts WHERE nr = 4
+----
+some decimal128(38, 2)  total decimal128(38, 2)
+0.00                    NULL
+
+query
+SELECT sum(CASE WHEN starts_with(k, 'pa') THEN x * 2 ELSE 0 END) AS some, sum(x * 2) AS total FROM parts WHERE nr > 4
+----
+some decimal128(38, 2)  total decimal128(38, 2)
+NULL                    NULL
+
+statement ok
+CREATE TABLE full_up AS SELECT false AS flag, 99999999999999999999999999999999999999 AS x
+
+# The sum that is too large counts only where it is asked for.
+query
+SELECT sum(CASE WHEN flag THEN x + 1 ELSE 0 END) AS some, sum(x) AS total FROM full_up
+----
+some decimal128(38, 0)  total decimal128(38, 0)
+0                       99999999999999999999999999999999999999
+
+# DuckDB adds in a type with more digits.
+skipif duckdb
+statement error Invalid
+SELECT sum(CASE WHEN flag THEN x + 1 ELSE 0 END) AS some, sum(x + 1) AS total FROM full_up
+----
+overflow

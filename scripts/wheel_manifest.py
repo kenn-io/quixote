@@ -116,21 +116,12 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
      "os.replace cannot replace a file another handle has open on Windows"),
     ("test_parquet", "test_multi_file_descriptor_lifetime",
      "requires a file descriptor directory"),
-    *(("test_parquet_many_files", f"test_one_free_file_handle_is_enough[{free}]", "Windows has no such limit")
-      for free in (1, 3)),
     ("test_file_errors", "test_reading_names_a_link_that_leads_nowhere", "needs symbolic links"),
     ("test_file_errors", "test_a_file_deleted_after_planning_is_named", "Windows does not delete an open file"),
     ("test_file_errors", "test_a_write_that_fails_halfway_names_the_file", "Windows has no limit for the size of a file"),
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
-    *(
-        ("test_cancellation",
-         f"test_sigint_while_python_producer_needs_gil[{contexts}-{cancel_first}-{operation}]",
-         "sends SIGINT and polls pipes with select(), which are POSIX-only")
-        for contexts in (1, 4)
-        for cancel_first in (False, True)
-        for operation in ("collect", "next", "sink")
-    ),
+    ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
 }
 
 EXPECTED_SKIPS = {
@@ -204,7 +195,7 @@ BINDING_TESTS = (
     "test_time_bucket",
     "test_timestamp_binary",
     "test_waiting_streams",
-    "test_window_frame_sides",
+    "test_window",
     "test_window_join",
 )
 

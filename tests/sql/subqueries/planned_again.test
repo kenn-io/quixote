@@ -1,0 +1,54 @@
+# A SELECT is planned a second time if one of its subqueries reads an aggregate of the query around it. Here a filter
+# names a group key by its alias, and the key is a subquery. The first plan must not leave its own names in the filter.
+# The names of a query that reads a table outside, as one with LATERAL, are settled before both plans.
+
+statement ok
+CREATE TABLE t (a BIGINT, b BIGINT)
+
+statement count 4
+INSERT INTO t VALUES (1, 10), (2, 20), (2, 30), (3, 40)
+
+statement ok
+CREATE TABLE u (a BIGINT, c BIGINT)
+
+statement count 3
+INSERT INTO u VALUES (1, 5), (2, 6), (3, 6)
+
+statement ok
+CREATE TABLE o (x BIGINT)
+
+statement count 2
+INSERT INTO o VALUES (1), (2)
+
+query
+SELECT x, k, n, again FROM o, LATERAL (
+  SELECT (SELECT max(c) FROM u WHERE u.a = t.a) AS k, count(*) FILTER (WHERE k > 5) AS n, (SELECT max(c) + max(t.b) FROM u) AS again
+  FROM t WHERE t.a >= o.x GROUP BY k) AS l
+ORDER BY x, k
+----
+x int64  k int64  n int64  again int64
+1        5        0        16
+1        6        3        46
+2        6        3        46
+
+# DuckDB does not find an alias in an aggregate of HAVING.
+skipif duckdb
+query
+SELECT x, k, again FROM o, LATERAL (
+  SELECT (SELECT max(c) FROM u WHERE u.a = t.a) AS k, (SELECT max(c) + max(t.b) FROM u) AS again
+  FROM t WHERE t.a >= o.x GROUP BY k HAVING count(*) FILTER (WHERE k > 5) > 0) AS l
+ORDER BY x, k
+----
+x int64  k int64  again int64
+1        6        46
+2        6        46
+
+query
+SELECT x, k, again FROM o, LATERAL (
+  SELECT (SELECT max(c) FROM u WHERE u.a = t.a) AS k, (SELECT max(c) + max(t.b) FROM u) AS again
+  FROM t WHERE t.a >= o.x GROUP BY k ORDER BY count(*) FILTER (WHERE k > 5), k LIMIT 1) AS l
+ORDER BY x, k
+----
+x int64  k int64  again int64
+1        5        16
+2        6        46

@@ -7,6 +7,7 @@
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/parquet.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "scan.h"
 #include "shared_subplan.h"
@@ -368,16 +369,16 @@ void WritesOfAScanKeepTheOrder(const std::filesystem::path& dir) {
 int main() {
   ReadAheadSettings().first_rows = kFirstLead;
   ReadAheadSettings().query_bytes = kContextMemory;
-  ANearRowGroupIsReadCompletely();
-  AContextWaitsAfterOnePage();
-  TheLeadGrowsForAConsumerThatWaits();
-  TheLeadHasALimit();
-  TheLeadStaysForASlowConsumer();
-  ALimitReadsNoFurther();
-  TheLeadStaysBelowALimit();
-  ASkippedRangeMovesTheWindow();
-  ManyContextsKeepTheOrder();
+  RUN(ANearRowGroupIsReadCompletely());
+  RUN(AContextWaitsAfterOnePage());
+  RUN(TheLeadGrowsForAConsumerThatWaits());
+  RUN(TheLeadHasALimit());
+  RUN(TheLeadStaysForASlowConsumer());
+  RUN(ALimitReadsNoFurther());
+  RUN(TheLeadStaysBelowALimit());
+  RUN(ASkippedRangeMovesTheWindow());
+  RUN(ManyContextsKeepTheOrder());
   const auto dir = MakeTestDirectory("quixote-read-ahead");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
-  WritesOfAScanKeepTheOrder(dir);
+  RUN(WritesOfAScanKeepTheOrder(dir));
 }

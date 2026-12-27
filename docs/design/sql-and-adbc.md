@@ -163,10 +163,15 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   also runs when it fails, cancels the token of the writer. An exception of the host ends
   the query through `QueryAccess::End`, which throws the query's own error if that came
   first. The query may be over when the host refuses its last batch, so the exception is
-  kept apart and thrown after that. The host cannot collect another query of the runtime
-  while it takes rows (`RuntimeAccess::GiveRows`), since the first one keeps its memory
-  until then. From `Commit` on, an error stays as it is, even if the
-  statement was cancelled.
+  kept apart and thrown after that. `CREATE TABLE` and `DROP TABLE` stage their change in the
+  same object and share its one commit. `CREATE TABLE AS` is an `INSERT` into a table that is
+  only staged. Its query is planned once. When the host has said what it has made of the
+  columns, a projection on top of that plan casts the rows to its types. `UPDATE` and `DELETE`
+  read `WriteTarget::rows`, plan their conditions and values as for a table of the session
+  (`PlanChangedRows`), and select the columns of the host that say which row it is, without looking
+  at them. The host cannot collect another query of the runtime while it takes rows
+  (`RuntimeAccess::GiveRows`), since the first one keeps its memory until then. From `Commit` on,
+  an error stays as it is, even if the statement was cancelled.
 - **Active statements** (`ActiveStatement`): the runtime lists each statement from
   before it is parsed until it ends, so that a cancel finds it while it is planned and
   has no query yet. `Session::Cancel()`, both `Close()` and the shutdown at the end of a

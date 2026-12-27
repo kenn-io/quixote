@@ -204,6 +204,9 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
     auto consume = [&](auto get) {
       VisitBinaryValidity(left, right, [&](auto valid) { fn(get, valid); });
     };
+    if (expr.can_overflow)
+      if (const auto row = FindOverflow(expr, left, right, count, selection, nullptr))
+        ThrowFailure(scratch, expr, batch, begin, count, *row);
     if (expr.left->type.id() == TypeId::Decimal128) VisitDecimalBinary(expr, left, right, errors, consume);
     else VisitIntegerBinary(expr, left, right, consume);
   }

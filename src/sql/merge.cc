@@ -92,8 +92,8 @@ class TakenRows {
   }
 
   void Join(bool places) {
-    auto [target, place] = ReadTarget(st_, merge_.alias, places);
-    place_ = std::move(place);
+    auto [target, place] = ReadTarget(st_, merge_.alias, places ? 1 : 0);
+    if (places) place_ = std::move(place.front());
     {
       SelectAst from;  // for the conditions of the joins in the source
       from.from = merge_.source;

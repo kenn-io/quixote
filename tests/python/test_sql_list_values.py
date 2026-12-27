@@ -183,6 +183,21 @@ def test_maps_find_a_common_type_in_any_order(session):
         session.sql("SELECT coalesce(a, b) FROM numbers")
 
 
+def test_a_date64_with_a_time_of_day_is_found_in_lists_and_maps(session):
+    """Arrow does not allow one, but data from outside can have it, and = finds it too."""
+    odd = pa.Array.from_buffers(pa.date64(), 3, [None, pa.array([1, 86_400_001, 86_400_000]).buffers()[1]])
+    late = pa.array([1000, 86_400_001_000, 86_400_001_000], pa.timestamp("us"))
+    session.register("odd", pa.table({"d": odd, "t": late, "of_d": pa.ListArray.from_arrays([0, 1, 2, 3], odd), "of_t": pa.ListArray.from_arrays([0, 1, 2, 3], late)}))
+    first = "TIMESTAMP '1970-01-01 00:00:00.001'"
+    for of_rows, of_first in (("d = t", f"d = {first}"), ("list_contains(of_d, t)", f"list_contains(of_d, {first})"), ("list_contains(of_t, d)", f"list_contains([{first}], d)"),
+                              ("map([d], [1])[t] IS NOT NULL", f"map([d], [1])[{first}] IS NOT NULL"), ("map([t], [1])[d] IS NOT NULL", f"map([{first}], [1])[d] IS NOT NULL")):
+        got = pa.table(session.sql(f"SELECT {of_rows} AS a, {of_first} AS b FROM odd").collect())
+        assert got["a"].to_pylist() == [True, True, False], of_rows
+        assert got["b"].to_pylist() == [True, False, False], of_first
+    found = pa.table(session.sql("SELECT list_contains(of_d, DATE '1970-01-02') AS a, list_contains([DATE '1970-01-02'], d) AS b FROM odd").collect())
+    assert found["a"].to_pylist() == found["b"].to_pylist() == [False, False, True]
+
+
 def test_maps_of_structs_are_compared_by_the_same_fields(session):
     kind = lambda name: pa.map_(pa.string(), pa.struct([(name, pa.int32())]))
     session.register("maps", pa.table({"m": pa.array([[("k", {"a": None})]], kind("a")), "n": pa.array([[("k", {"b": None})]], kind("b"))}))

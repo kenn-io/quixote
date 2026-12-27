@@ -2,6 +2,7 @@
 // Groupings by keys that take few values, which have a table with a place for each combination.
 #include "array_fixture.h"
 #include "check.h"
+#include "run_test.h"
 #include "expression.h"
 #include "grouping.h"
 #include "kernels_ext.h"
@@ -399,16 +400,16 @@ void ShortestRunsInEveryBatch() {
 
 int main() {
   try {
-    EveryWayFindsTheSameGroups();
-    EndsOfTheIntegers();
-    TablesThatDoNotPay();
-    FewCombinationsTakeLittleMemory();
-    CombinationsThatDoNotRepeat();
-    FewRowsOfLargeDictionaries();
-    OneTableForTwoRanges();
-    ManyDictionaries();
-    SortedKeysKeepTheirRanges();
-    ShortestRunsInEveryBatch();
+    RUN(EveryWayFindsTheSameGroups());
+    RUN(EndsOfTheIntegers());
+    RUN(TablesThatDoNotPay());
+    RUN(FewCombinationsTakeLittleMemory());
+    RUN(CombinationsThatDoNotRepeat());
+    RUN(FewRowsOfLargeDictionaries());
+    RUN(OneTableForTwoRanges());
+    RUN(ManyDictionaries());
+    RUN(SortedKeysKeepTheirRanges());
+    RUN(ShortestRunsInEveryBatch());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

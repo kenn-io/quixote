@@ -2,6 +2,7 @@
 #include "quixote/parquet.h"
 #include "quixote/error.h"
 #include "array_fixture.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "parquet/file.h"
 #include "parquet/file_metadata.h"
@@ -1178,21 +1179,21 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
-  DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet");
-  FusedDecimalProfile();
-  SparseIntegerJoinPayloads();
-  SparseBuildPrunesInteriorPages();
-  ParallelRowRanges(root);
-  SettledRowRanges(root);
-  IndexedPageReads();
-  FilteredReadPairs();
-  RepeatedLeafAcrossPages();
+  RUN(DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet"));
+  RUN(FusedDecimalProfile());
+  RUN(SparseIntegerJoinPayloads());
+  RUN(SparseBuildPrunesInteriorPages());
+  RUN(ParallelRowRanges(root));
+  RUN(SettledRowRanges(root));
+  RUN(IndexedPageReads());
+  RUN(FilteredReadPairs());
+  RUN(RepeatedLeafAcrossPages());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  LargeTextGroupingLeavesRoomForPages();
+  RUN(LargeTextGroupingLeavesRoomForPages());
 #endif
-  SplitPageLengths();
-  BlockCodecRoundtrip();
-  CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");
+  RUN(SplitPageLengths());
+  RUN(BlockCodecRoundtrip());
+  RUN(CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet"));
   std::ifstream cases(root / "cases.txt");
   CHECK(cases.good());
   std::string name, outcome;
@@ -1235,7 +1236,7 @@ int main(int argc, char** argv) {
             column.push_back(cell == "null" ? Cell{} : Cell{std::stoll(cell)});
           }
         }
-        if (name == "arrow-v2-zstd") CancelBetweenColumnReads(path, expected);
+        if (name == "arrow-v2-zstd") RUN(CancelBetweenColumnReads(path, expected));
         auto query = ScanParquet(session, path);
         auto collected = query.Collect({{}, 1});
         for (std::size_t c = 0; c < names.size(); ++c) CHECK(Values(collected, c) == expected[c]);

@@ -12,10 +12,14 @@
 #include <thread>
 #include <utility>
 
+#include "array_fixture.h"
 #include "check.h"
 #include "executor.h"
 #include "memory.h"
+#include "query.h"
 #include "quixote/error.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 
@@ -255,12 +259,20 @@ class CountsTasks final : public Executor {
   const std::unique_ptr<Executor> inner_;
 };
 
+std::shared_ptr<Runtime> MakeCountingRuntime(std::size_t threads, uint64_t memory) {
+  return RuntimeAccess::Make({threads, 1, memory},
+      [](std::size_t count) -> std::unique_ptr<Executor> { return std::make_unique<CountsTasks>(MakeThreadPool(count)); });
+}
+void WaitForTasks(int count) {
+  std::unique_lock lock(running.mutex);
+  running.changed.wait(lock, [&] { return running.tasks == count; });
+}
+
 // With many threads, only four look. All others sleep, although the look takes an hour. All contexts begin to look
 // together: one that looks while another has yet to begin would give way to it, and then sleep.
 void FewOfManyLook() {
   constexpr int kThreads = 20;
-  auto runtime = RuntimeAccess::Make({kThreads, 1, 16 << 20},
-      [](std::size_t threads) -> std::unique_ptr<Executor> { return std::make_unique<CountsTasks>(MakeThreadPool(threads)); });
+  auto runtime = MakeCountingRuntime(kThreads, 16 << 20);
   Session session(runtime, 1 << 20);
   std::atomic<bool> news{false};
   std::latch all{kThreads};
@@ -271,13 +283,29 @@ void FewOfManyLook() {
     return InvokeResult::Waiting;
   }, {}, {}, kThreads);
   all.wait();
-  {
-    std::unique_lock lock(running.mutex);
-    running.changed.wait(lock, [] { return running.tasks == 4; });
-  }
+  WaitForTasks(4);
   news = true;
   query->Wake();
   query->Wait();
+}
+
+// When all rows of a collected result are there, only the caller can go on. If the only context still looks when it comes,
+// the caller has to sleep once more until that one has ended the query.
+void ACompleteResultEndsIt() {
+  const Schema schema{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, false, {}}}, {}};
+  Session session(MakeCountingRuntime(2, 128 << 20), 64 << 20);
+  session.RegisterTable("t", Table::FromBatches(schema, {FixtureBatch(schema, {{0, 0, 1, 1, 1, 2}, {1, 2, 3, 1, 2, 3}})}));
+  const std::pair<const char*, uint64_t> queries[]{
+      {"SELECT 1", 1}, {"SELECT a, b FROM t", 6}, {"SELECT b FROM t WHERE a = 1", 3}, {"SELECT sum(b) FROM t", 1},
+      {"SELECT a, count(*) FROM t GROUP BY a", 3}, {"SELECT a, b FROM t ORDER BY b, a", 6},
+      {"SELECT a, b FROM t ORDER BY b, a LIMIT 2", 2}, {"SELECT x.b FROM t x JOIN t y ON x.a = y.a WHERE y.b = 3", 4},
+      {"SELECT a FROM t UNION ALL SELECT b FROM t", 12}, {"SELECT row_number() OVER (ORDER BY b) FROM t", 6}};
+  for (const auto& [sql, rows] : queries) {
+    auto collection = QueryAccess::StartCollect(session.Sql(sql), {.max_contexts = 1});
+    while (!collection.WaitFor(std::chrono::hours(1))) {}
+    WaitForTasks(0);
+    CHECK(collection.Finish().num_rows() == rows);
+  }
 }
 
 void TheRuntimeCloses() {
@@ -294,7 +322,8 @@ int main() {
   const std::pair<const char*, void (*)()> tests[]{{"AWakeEndsIt", AWakeEndsIt}, {"AnotherContextGetsTheThread", AnotherContextGetsTheThread},
       {"AnotherQueryGetsTheThread", AnotherQueryGetsTheThread}, {"ACleanupGetsTheThread", ACleanupGetsTheThread},
       {"AHelperGetsTheThread", AHelperGetsTheThread}, {"ACancelEndsIt", ACancelEndsIt}, {"ACancelKeepsItsHook", ACancelKeepsItsHook}, {"AnErrorEndsIt", AnErrorEndsIt},
-      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"MemoryOfTheApplicationGoesFirst", MemoryOfTheApplicationGoesFirst}, {"FewOfManyLook", FewOfManyLook}, {"TheRuntimeCloses", TheRuntimeCloses}};
+      {"AReadEndsIt", AReadEndsIt}, {"AReadThatIsOverEndsIt", AReadThatIsOverEndsIt}, {"MemoryOfTheApplicationGoesFirst", MemoryOfTheApplicationGoesFirst}, {"FewOfManyLook", FewOfManyLook},
+      {"ACompleteResultEndsIt", ACompleteResultEndsIt}, {"TheRuntimeCloses", TheRuntimeCloses}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     std::cerr << name << std::endl;  // At once, so that the log of a run that hangs ends with it.

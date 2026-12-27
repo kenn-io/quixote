@@ -1807,6 +1807,10 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
                     WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.aggregate_storage, &kept_strings);
       continue;
     }
+    if (expr.exact_sum) {
+      MergeExact(target, source);
+      continue;
+    }
     target.sum += source.sum;
     if (decimal_count_ && decimal_indices_[c] != SIZE_MAX) {
       if (source.count > UINT64_MAX - target.count)
@@ -1890,9 +1894,16 @@ bool PutShortPartial(Record& record, const GroupState& group, size_t row, std::s
   auto out = record;
   for (size_t c = 0; c < accs.size(); ++c) {
     const auto& acc = accs[c];
+    const auto& expr = *group.plan.values[c];
+    if (expr.exact_sum) {
+      const auto value = static_cast<int32_t>(acc.sum);
+      if (ExactTotal(acc) != value) return false;
+      out.Put(static_cast<uint32_t>(acc.count & 1));
+      out.Put(value);
+      continue;
+    }
     if (acc.count > UINT32_MAX) return false;
     out.Put(static_cast<uint32_t>(acc.count));
-    const auto& expr = *group.plan.values[c];
     if (expr.op == Op::Count || expr.op == Op::CountRows) continue;
     bool wide = WideAggregate(expr);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -1999,6 +2010,9 @@ void MergeShortPartial(GroupState& group, size_t id, std::string_view record) {
         group.Decimal(id, c).Add(value);
       } else if (expr.op == Op::Avg) {
         AddNarrowAverage(acc, group.aggregate_storage, expr.left->type, value, count);
+        continue;
+      } else if (expr.exact_sum) {
+        AddExact(acc, value, count != 0);
         continue;
       } else {
         acc.sum += static_cast<uint64_t>(value);
@@ -2540,6 +2554,15 @@ void GroupState::ReserveMore(size_t groups) {
   if (need * key_count_ > keys_.capacity()) Reserve(std::max(need, size() + size() / 8));
 }
 
+size_t GroupState::KeyTextBytes() const {
+  const auto count = std::min<size_t>(hashes_.size(), 16);
+  size_t bytes = 0;
+  for (size_t id = hashes_.size() - count; id < hashes_.size(); ++id)
+    for (size_t c = 0; c < key_count_; ++c)
+      if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += strings.Get(Key(id)[c]).size();
+  return count ? bytes / count : 0;
+}
+
 size_t GroupState::ReservedBytes() const {
   return keys_.capacity() * sizeof(int64_t) + valid_.capacity() + accumulators_.capacity() * sizeof(Accumulator) +
       decimal_sums_.capacity() * sizeof(DecimalSum);
@@ -2715,6 +2738,8 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
           throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
         target.count += partial.count;
         Decimal(id, slot).Merge(*wide);
+      } else if (reduction.exact_sum) {
+        MergeExact(target, partial);
       } else {
         target.count += partial.count;
         target.sum += partial.sum;
@@ -2793,10 +2818,13 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
   auto* ids = top.keep_ties ? scratch.ids.data() : local.data();
   auto* stop = ids + top.rows;
   if (top_output_ == SIZE_MAX) {
-    // ReduceGroups checks every decimal sum, including non-ordering columns.
+    // ReduceGroups checks every decimal or exact sum, including non-ordering columns.
     // Validate before discarding a row, even if HAVING would also reject it.
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& e = *plan.values[c];
+      if (e.exact_sum)
+        for (size_t i = begin; i < end; ++i)
+          if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow();
       if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
