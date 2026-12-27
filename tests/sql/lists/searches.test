@@ -17,6 +17,33 @@ NULL     NULL       1
 NULL     false      0
 NULL     false      NULL
 
+# These also run over lists with 64-bit offsets, see `quixote-arrow` in the README.
+query
+SELECT id, s = ANY(texts) AS a, s < ALL(texts) AS b, 'a' IN texts AS c, list_position(texts, 'a')::BIGINT AS p, i >= ANY(l) AS d, i + 0.5 > ANY(l) AS e FROM t ORDER BY id
+----
+id int32  a boolean  b boolean  c boolean  p int64  d boolean  e boolean
+1         false      false      true       1        true       true
+3         NULL       NULL       false      NULL     NULL       NULL
+4         NULL       NULL       true       1        NULL       NULL
+5         false      true       false      NULL     false      false
+6         false      true       NULL       NULL     false      false
+
+query
+SELECT id FROM t WHERE i = ANY(l) OR s <> ALL(texts) ORDER BY id
+----
+id int32
+1
+5
+6
+
+query
+SELECT t.id, u.i FROM t JOIN (SELECT DISTINCT i FROM t) AS u ON u.i IN t.l ORDER BY t.id, u.i
+----
+id int32  i int32
+1         1
+1         3
+4         1
+
 # These have no common type in 38 digits. DuckDB rounds 1.5 to 2 and finds it at place 1, and cannot compare the others.
 skipif duckdb
 query
