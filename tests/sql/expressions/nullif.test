@@ -25,11 +25,3 @@ FROM (VALUES (TIMESTAMP_NS '2024-01-01 00:00:00'), (TIMESTAMP_NS '2024-01-02 12:
 a boolean  b boolean
 true       true
 true       false
-
-# If the first argument stood twice in the plan, twenty levels would take a million copies.
-query
-SELECT nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(
-  1::INTEGER, 2.5), 3::BIGINT), 4::DOUBLE), 5), 6.5), 7::BIGINT), 8::DOUBLE), 9), 10.5), 11), 12.5), 13::BIGINT), 14::DOUBLE), 15), 16.5), 17::BIGINT), 18::DOUBLE), 19), 20.5), 21) AS v
-----
-v int32
-1

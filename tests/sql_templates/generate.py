@@ -16,6 +16,7 @@ import itertools
 import math
 from pathlib import Path
 import random
+import re
 import sys
 
 import pyarrow as pa
@@ -65,11 +66,6 @@ def differ(names):
     return out
 
 
-def bigint(names):
-    """DuckDB takes a small number of a statement as an INTEGER, and Quixote as a BIGINT."""
-    return [(name, kind.replace("int32", "int64")) for name, kind in names]
-
-
 class File:
     def __init__(self, name, seed, duckdb, path):
         self.path = path
@@ -78,12 +74,15 @@ class File:
         self.parts = [f"{MARK}{name}, seed {seed}.\n"]
         self.duckdb = duckdb and duckdb.connect(config={"threads": 1})
         if self.duckdb:
-            self.duckdb.execute("SET TimeZone = 'UTC'")
+            self.duckdb.execute("SET TimeZone = 'UTC'")  # The files are the same on every machine.
 
     def statement(self, sql):
         self.parts.append(f"statement ok\n{sql}\n")
         if self.duckdb:
             self.duckdb.execute(sql)
+
+    def error(self, sql, message):
+        self.parts.append(f"statement error Invalid\n{sql}\n----\n{message}\n")
 
     def table(self, name, columns, rows):
         """`columns` has the type of each name."""
@@ -126,25 +125,24 @@ class File:
                 names, found = rows_of(self.duckdb.sql(sql).to_arrow_table())
                 self.answer(sql, [names[0], *((name, own or kind) for (name, kind), (_, own) in zip(names[1:], pairs))], found)
 
-    def refused(self, kind, message, *statements, form="{}"):
-        """Statements that fail with a part of this message."""
-        for one in statements:
-            self.parts.append(f"statement error {kind}\n{form.replace('{}', one)}\n----\n{message}\n")
-
     def table_of(self, sql, table):
         """A query whose answer is an Arrow table."""
         self.answer(sql, *rows_of(table))
 
-    def query(self, sql, names=None, rows=None, nosort=False):
+    def query(self, sql, names=None, rows=None, whole="int32", nosort=False):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others, or a function that
-        makes them of those. With `nosort` the rows have an order without ORDER BY."""
-        ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
+        makes them of those. A number such as 1 is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own
+        has `whole` = "int64". With `nosort` the rows have an order without ORDER BY."""
+        outside = sql
+        while outside != (outside := re.sub(r"\([^()]*\)", "", outside)):
+            pass
+        ordered = "ORDER BY" in outside
         if rows is None and self.duckdb:
             answer = self.duckdb.sql(sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
             # DuckDB adds up whole numbers in 128 bits.
-            theirs = [(name, "int64" if sums else kind) for (name, kind), sums in zip(theirs, wide)]
+            theirs = [(name, "int64" if sums else re.sub(r"\bint32\b", whole, kind)) for (name, kind), sums in zip(theirs, wide)]
             names = differ(names(theirs) if callable(names) else theirs) if names is None or callable(names) else names
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
@@ -153,6 +151,11 @@ class File:
             self.parts.append(f"query same\n{sql}\n")
         else:
             self.parts.append("\n".join([f"query{'' if ordered else ' nosort' if nosort else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
+
+    def refused(self, kind, message, *statements, form="{}"):
+        """Statements that all have to fail in this way, or the parts of them that stand in the {} of `form`."""
+        for one in statements:
+            self.parts.append(f"statement error {kind}\n{form.replace('{}', one)}\n----\n{message}\n")
 
     def all(self, **dimensions):
         """Every combination of the values."""

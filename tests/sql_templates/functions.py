@@ -8,8 +8,6 @@ import math
 
 import pyarrow as pa
 
-from generate import bigint
-
 
 ONE = "CREATE TABLE one AS SELECT 1::BIGINT AS nr"  # For constants, which take another way than columns.
 
@@ -276,7 +274,7 @@ def formats(file):
                        "strftime(lower('X'), d)", "strftime(d, lower('X'))", "strftime('Year', d)", "strftime(d, 'Year')", "strftime(TIMESTAMPTZ '2024-01-01 01:02:03+02', '%c %z %Z')",
                        "strptime(s, '%Y-%m-%d %H:%M')", "strftime(strptime('1.123456789', '%S.%n'), '%n')", *(f"strftime(DATE '{day}', '%Y|%y|%G|%j')" for day in ("0044-03-15", "0044-03-15 (BC)", "12024-03-15"))])
     # Week numbers around New Year, and AM or PM of every hour.
-    file.query("SELECT i, strftime(DATE '2018-12-25' + i, '%Y %G %V %U %W %j %u %w') AS w FROM (VALUES (0), (6), (7), (12), (13), (371), (372), (378), (737), (738), (739), (1102), (1103), (1833), (1834)) v(i) ORDER BY i", bigint)
+    file.query("SELECT i, strftime(DATE '2018-12-25' + i, '%Y %G %V %U %W %j %u %w') AS w FROM (VALUES (0), (6), (7), (12), (13), (371), (372), (378), (737), (738), (739), (1102), (1103), (1833), (1834)) v(i) ORDER BY i", whole="int64")
     file.query("SELECT i, strftime(make_timestamp(2024, 1, 1, i, 30, 0), '%I %-I %p') AS h FROM range(24) r(i) ORDER BY i")
     # Each row has a format of its own. The formats with an offset give another type.
     file.arrow("texts", table(s=(pa.string(), [one for one, _ in READ + NOT_READ])))

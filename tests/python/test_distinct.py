@@ -38,10 +38,10 @@ def test_distinct_counts_in_expressions():
         q = session.from_arrow(pa.record_batch({"k": [None, None, None, None, "a"], "x": [1, 2, 1, None, None],
                                                 "y": [3, 3, 5, 5, None]}))
         aggs = [(x.count_distinct() + 1).alias("next"), y.count_distinct().alias("ys"),
-                (x + 1).count_distinct().alias("offsets"), x.sum(), y.avg()]
-        for keys, expected in (([], [[3, 2, 2, 4, 4.0]]), (["k"], [["a", 1, 0, 0, None, None], [None, 3, 2, 2, 4, 4.0]])):
+                (x + 1).count_distinct().alias("offsets"), x.sum(), y.avg(), (x.sum() + 1).alias("more"), x.count(), qe.count_rows().alias("rows")]
+        for keys, expected in (([], [[3, 2, 2, 4, 4.0, 5, 3, 5]]), (["k"], [["a", 1, 0, 0, None, None, None, 0, 1], [None, 3, 2, 2, 4, 4.0, 5, 3, 4]])):
             result = pa.table(q.group_by(*keys).agg(*aggs).collect())
-            assert result.column_names == keys + ["next", "ys", "offsets", "sum(x)", "avg(y)"]
+            assert result.column_names == keys + ["next", "ys", "offsets", "sum(x)", "avg(y)", "more", "count(x)", "rows"]
             assert [list(row.values()) for row in (result.sort_by("k") if keys else result).to_pylist()] == expected
         assert pa.table(q.select(x.count_distinct()).collect())[0].to_pylist() == [2]
         with pytest.raises(ValueError):

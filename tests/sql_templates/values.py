@@ -4,8 +4,6 @@ import re
 
 import pyarrow as pa
 
-from generate import bigint
-
 ROWS = [
     "(1), (2), (3)", "(3), (NULL), (1)", "(NULL), (NULL)", "(1, 'a'), (2, NULL), (NULL, 'c')",
     # A column has one type for all of its rows.
@@ -27,16 +25,16 @@ IN_QUERIES = [
 
 def names(theirs):
     """DuckDB counts columns without a name from 0, and has a type for a NULL that has none. A BIGINT beside a decimal has 19 digits."""
-    return [(re.sub(r"^col(\d+)$", lambda m: f"col{int(m[1]) + 1}", name), kind.replace("null", "int32").replace("(11, 1)", "(20, 1)")) for name, kind in bigint(theirs)]
+    return [(re.sub(r"^col(\d+)$", lambda m: f"col{int(m[1]) + 1}", name), kind.replace("null", "int32").replace("(11, 1)", "(20, 1)")) for name, kind in theirs]
 
 
 def rows(file):
     for values in ROWS:
         for form in FORMS:
             # The rows come as they are written, also without ORDER BY.
-            file.query(form.format(values), names, nosort=True)
+            file.query(form.format(values), names, whole="int64", nosort=True)
     for sql in IN_QUERIES:
-        file.query(sql, bigint)
+        file.query(sql, whole="int64")
 
 
 # A column that is a bare NULL takes the type of what it meets, as the NULL itself does.

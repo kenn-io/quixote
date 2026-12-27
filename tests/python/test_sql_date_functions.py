@@ -122,6 +122,61 @@ def test_sql_time_bucket_at_the_ends_of_the_type(session, duck):
         bucket(session, "2 seconds", -(2**63) + 2)
 
 
+WIDTHS = {  # in microseconds
+    "7 microseconds": 7, "250 milliseconds": 250_000, "1 second": 10**6, "7 seconds": 7 * 10**6, "15 minutes": 900 * 10**6,
+    "1 hour": 3600 * 10**6, "7 hours": 25_200 * 10**6, "36 hours": 129_600 * 10**6, "1 day": 86_400 * 10**6,
+    "5 days": 432_000 * 10**6, "1 week": 604_800 * 10**6,
+    "107000 days": 107_000 * 86_400 * 10**6, "200000 days": 200_000 * 86_400 * 10**6,  # more nanoseconds than 64 bits hold
+}
+
+
+def test_sql_time_bucket_of_every_type_and_unit(session, subtests):
+    """Against exact integers, from the first value of the type to the last. A bucket that does not fit is an error."""
+    for kind in (pa.date32(), *map(pa.timestamp, ("s", "ms", "us", "ns"))):
+        with subtests.test(kind=str(kind)):
+            day, bits = 86_400 * 10**6, 32 if kind == pa.date32() else 64
+            scale, over = {"date32[day]": (day, 1), "timestamp[s]": (10**6, 1), "timestamp[ms]": (1000, 1),
+                           "timestamp[us]": (1, 1), "timestamp[ns]": (1, 1000)}[str(kind)]
+            lowest, highest = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
+            values = [lowest, lowest + 1, lowest // 2, -1, 0, 10_959, 19_753, highest // 2, highest - 1, highest]
+            for width, size in WIDTHS.items():
+                for value in values:
+                    micros = value * scale // over
+                    start = micros - (micros - 10_959 * day) % size
+                    session.register("one", pa.table({"v": pa.array([value], kind)}))
+                    query = f"SELECT time_bucket(INTERVAL '{width}', v) AS b FROM one"
+                    finer = size % scale and kind != pa.date32()  # comes back in microseconds
+                    want = start if finer else start * over // scale
+                    fits = -(2**63) <= want < 2**63 if finer else lowest <= want <= highest
+                    if kind == pa.date32() and size % 1000:
+                        fits = -(2**63) <= micros < 2**63  # counts in microseconds, which end in the year 294247
+                    if not fits:
+                        with pytest.raises(ValueError, match="overflow|not fit|out of"):
+                            session.sql(query).collect()
+                        continue
+                    got = pa.table(session.sql(query).collect())["b"]
+                    assert got.type == (pa.timestamp("us") if finer else kind), (width, value)
+                    assert got.cast(pa.int32() if kind == pa.date32() else pa.int64()).to_pylist() == [want], (width, value)
+
+
+def test_sql_time_bucket_counts_in_the_unit_of_the_timestamp(session):
+    # Most of these lie far outside of what microseconds can hold.
+    monday = 946_857_600  # 3 January 2000 in seconds
+    for unit, size in (("s", 1), ("ms", 1000)):
+        values = [10**13 * size, 10**13 * size + 1, -(10**13) * size - 1, monday * size, monday * size - 1, 0, None]
+        session.register("coarse", pa.table({"u": pa.array(values, pa.timestamp(unit))}))
+        for seconds in (2, 7, 86400 * 5):
+            got = pa.table(session.sql(f"SELECT time_bucket(INTERVAL '{seconds} seconds', u) AS b FROM coarse").collect())["b"]
+            assert got.type == pa.timestamp(unit)
+            width, origin = seconds * size, monday * size
+            assert got.cast(pa.int64()).to_pylist() == [
+                None if v is None else v - (v - origin) % width for v in values], (unit, seconds)
+    low = -(2**63) + 3000
+    session.register("fine", pa.table({"u": pa.array([low], pa.timestamp("ns"))}))
+    got = pa.table(session.sql("SELECT time_bucket(INTERVAL '2 microseconds', u) AS b FROM fine").collect())["b"].cast(pa.int64())
+    assert got.to_pylist() == [low // 2000 * 2000]
+
+
 def test_sql_buckets_of_a_column(session, subtests):
     """Rows of a slice with nulls, all of them, some of them, and with a start that does not fit but is not needed."""
     for kind in [pa.date32(), pa.timestamp("ns", "UTC")]:

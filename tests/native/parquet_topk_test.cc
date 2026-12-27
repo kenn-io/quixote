@@ -485,7 +485,7 @@ void ASecondPassFetchesTheOtherColumns() {
       SameAsInMemory(session, rows, path, queries, contexts);
     }
   };
-  const ParquetWriteOptions small{.row_group_rows = 256, .page_rows = 8, .overwrite = true};
+  const ParquetWriteOptions few_rows{.row_group_rows = 256, .page_rows = 8, .overwrite = true};
   const auto unless = [](int every, const std::string& value) { return "CASE WHEN range % " + std::to_string(every) + " <> 0 THEN " + value + " END"; };
   with("range AS id, " + unless(17, "range * 13 % 19") + " AS k1, " + unless(23, "'k' || range * 7 % 11") + " AS k2, " + unless(13, "(range % 200 - 100)::TINYINT") + " AS i8, " +
            unless(15, "(range * 31 % 60000)::USMALLINT") + " AS u16, " + unless(19, "(range % 97 * 0.25)::FLOAT") + " AS f32, " + unless(21, "range * 1.125::DOUBLE") + " AS f64, " +
@@ -493,7 +493,7 @@ void ASecondPassFetchesTheOtherColumns() {
            unless(14, "DATE '2020-01-01' + (range % 400)::INTEGER") + " AS day, " + unless(16, "(DATE '2020-01-01' + (range % 777)::INTEGER)::TIMESTAMP") + " AS ts, " +
            unless(7, "'payload_' || range || repeat('x', range % 24)") + " AS text, " + unless(18, "encode('bin_' || range)") + " AS raw, " +
            unless(8, "{'a': range, 'b': " + unless(4, "'s' || range") + "}") + " AS st, " + unless(8, "CASE WHEN range % 3 = 0 THEN [] ELSE [range, range + 1, NULL] END") + " AS l, " +
-           unless(10, "['v' || range, 'w' || range]") + " AS words, " + unless(11, "MAP {'k1': range, 'k2': range * 2}") + " AS m FROM range(2048)", small, {
+           unless(10, "['v' || range, 'w' || range]") + " AS words, " + unless(11, "MAP {'k1': range, 'k2': range * 2}") + " AS m FROM range(2048)", few_rows, {
       {"SELECT * FROM t ORDER BY k1 DESC NULLS LAST LIMIT 15", 0, true}, {"SELECT * FROM t ORDER BY k1 ASC NULLS FIRST LIMIT 20", 0, true},
       {"SELECT * FROM t ORDER BY k1 DESC NULLS FIRST, k2 ASC NULLS LAST LIMIT 16 OFFSET 7", 0, true},
       // Few rows or none pass the condition.

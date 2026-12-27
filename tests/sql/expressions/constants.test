@@ -9,10 +9,10 @@ SELECT length(lag(s, 1, repeat('x', 17000000)) OVER (ORDER BY i)) AS n FROM t OR
 ----
 a constant takes more than 16 MiB to compute
 
-# DuckDB has no such limit.
+# Each text fits, and their sum does too, but not all three. DuckDB has no such limit.
 skipif duckdb
 statement error ResourceLimit
-SELECT length(lag(s, 1, repeat('x', 9000000) || repeat('y', 9000000)) OVER (ORDER BY i)) AS n FROM t ORDER BY i
+SELECT length(lag(s, 1, repeat('x', 6000000) || repeat('y', 6000000)) OVER (ORDER BY i)) AS n FROM t ORDER BY i
 ----
 a constant takes more than 16 MiB to compute
 

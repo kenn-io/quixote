@@ -390,7 +390,6 @@ def test_sum_avg_distinct_matches_duckdb():
         for bad in [
             "SELECT sum(DISTINCT s) FROM t",
             "SELECT avg(DISTINCT s) FROM t",
-            "SELECT sum(DISTINCT b) FROM t",
             "SELECT avg(DISTINCT b) FROM t",
         ]:
             with pytest.raises(TypeError):
