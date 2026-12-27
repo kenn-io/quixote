@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -38,6 +39,7 @@ struct Case {
   bool directory = true; // There is one for the disk.
   bool groups = false;   // The next step makes groups, and needs no order.
   std::vector<std::string> keys = {"k"};
+  std::optional<Expr> condition = std::nullopt;  // beside the equal keys
 };
 
 std::string Series(const std::string& columns, int64_t rows, int64_t first = 0) {
@@ -73,6 +75,8 @@ const std::map<std::string, std::pair<std::string, uint32_t>> kTables{
     // Each row group has 200 keys of its own. They go up by 17 keys at a time and start again. Some are NULL or have no partner, but
     // not the least and the greatest ones, so that a filter of the scan would seem to be of no use.
     {"steps", {Series("CASE i * 17 % 20 WHEN 5 THEN NULL WHEN 7 THEN 1 ELSE 0 END + (i // 200 * 200 + i * 17 % 200) * 1000 AS k, i AS u", 2000), 200}},
+    // All keys of a row group but one are NULL.
+    {"mostly_null", {Series("CASE WHEN i % 8 = 3 THEN i END AS k, i AS u", 512), 8}},
     // One key lies outside the range of the others in its row group.
     {"outside", {Series("CASE WHEN i = 11 THEN -3000 ELSE i END AS k, i AS u", 512), 8}},
     // Numbers that differ by multiples of 131,072.
@@ -122,7 +126,7 @@ Result Run(const Files& files, const Case& test, JoinType type, bool memory, Run
       if (!memory && kTables.at(name).second && (in(test.left) || (test.files && in(test.right)))) RegisterParquet(session, name, files.Path(name));
       else if (in(test.left) || in(test.right)) session.RegisterTable(name, table);
     }
-    auto query = session.Sql(test.left).Join(session.Sql(test.right), test.keys, test.keys, type);
+    auto query = session.Sql(test.left).Join(session.Sql(test.right), test.keys, test.keys, type, test.condition);
     std::vector<Expr> columns;
     for (const auto& name : test.columns)
       if (std::ranges::any_of(query.schema().fields, [&](const Field& field) { return field.name == name; })) columns.push_back(Col(name));
@@ -199,6 +203,11 @@ std::vector<Case> Cases() {
       // The keys on the right side are sorted and far apart. The join looks them up from the place of the last one on.
       {.name = "sorted keys", .left = all + "steps ", .right = Series("i * 1000 AS k, i AS v", 2500), .types = {Inner}, .columns = {"u", "v"}},
       {.name = "sorted keys, all of them twice", .left = all + "steps ", .right = Series("i // 2 * 1000 AS k, i AS v", 5000), .types = {Inner}, .columns = {"u", "v"}},
+      // A bitmap counts its keys to see that none repeats. A NULL is none, though a column stores a number for it.
+      {.name = "one NULL among many keys", .left = all + "row ", .right = "SELECT CASE WHEN k <> 0 THEN k END AS k FROM thirds ", .types = {Inner, Semi}, .workers = {1, 8}},
+      {.name = "a condition beside the keys", .left = all + "row ", .right = all + "thirds ", .types = {Inner, Semi, Anti}, .columns = {"u", "g"}, .workers = {1, 8},
+       .condition = Col("g").Less(Col("v").Subtract(Lit(int64_t{1000})))},
+      {.name = "one key among NULLs", .left = all + "mostly_null ", .right = Series("i * 3 AS k, i AS v", 100), .types = {Inner, Semi}},
       {.name = "a key outside the range of its neighbors", .left = all + "outside ", .right = "SELECT CASE k % 4 WHEN 0 THEN 0 WHEN 1 THEN -3000 WHEN 2 THEN 511 END AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 12 << 20, .workers = {4}},
       {.name = "few rows and a join on disk", .left = all + "few ", .right = "SELECT u AS k FROM row WHERE u < 300000", .types = {Inner, Semi}, .disk = true, .limit = 3 << 20, .workers = {2}, .files = false},
       {.name = "the range of the keys, with little memory", .left = all + "least ", .right = all + "evens ", .types = {Inner}, .limit = 384 << 10, .workers = {4}, .scan = Scan::Exact, .directory = false},
