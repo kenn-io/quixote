@@ -64,7 +64,6 @@ sdist.include = [
   "/CMakeLists.txt", "/CMakePresets.json", "/README.md", "/LICENSE", "/NOTICE",
   "/pyproject.toml", "/uv.lock", "/.python-version", "/cmake/**", "/include/**",
   "/src/**", "/python/**", "/third_party/**", "/tests/**", "/examples/**",
-  "/benchmarks/group_index_probe.cc",
   "/scripts/workspace.py", "/scripts/qualify_install.py", "/scripts/build_wheels.py",
   "/scripts/check_sql_tests.py",
   "/scripts/loaded_libraries.py",
@@ -79,7 +78,6 @@ sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]
 [tool.scikit-build.cmake.define]
 QUIXOTE_BUILD_PYTHON = true
 QUIXOTE_BUILD_PARQUET = true
-QUIXOTE_EXPERIMENTAL_ACERO_GROUPING = false
 BUILD_TESTING = false
 
 [[tool.scikit-build.overrides]]

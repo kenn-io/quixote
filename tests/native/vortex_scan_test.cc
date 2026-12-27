@@ -173,7 +173,6 @@ void GroupedSums(const Session& s, const TempDir& dir) {
   check({a, hidden}, {-1, 0, 1}, {301, 301, 301});
   check({a, nulls}, {0, 3, {}}, {301, 301, 301});
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // The budget fits one range and the retained endpoints, but not all
   // 4096 groups. Only the last group survives HAVING.
   const auto path = dir.File("ordered_sum.vortex");
@@ -183,7 +182,6 @@ void GroupedSums(const Session& s, const TempDir& dir) {
       .Filter(Col("total").Greater(LitDecimal("4094.00")));
   const auto result = query.Collect({.memory_limit = 64 << 10, .max_contexts = 1});
   CHECK(Values(result, 1) == (std::vector<Cell>{409500}));
-#endif
 }
 
 void BatchesLargerThanMaxRows(const Session& s, const TempDir& dir) {
