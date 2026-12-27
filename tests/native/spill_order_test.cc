@@ -5,11 +5,13 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "chosen_order.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "show_row.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -32,10 +34,73 @@ void NothingIsHeld(const std::string& select, uint64_t limit, uint64_t rows) {
   }
   CHECK(std::filesystem::remove(path));
 }
+
+// Pairs that are distinct, counted for each first key. With a little more memory than where they need the disk, there is
+// room for the pairs and none for the counts. Then the pairs go on without them.
+void CountsNeedRoomToo() {
+  const auto path = MakeTestDirectory("quixote-counts");
+  size_t in_memory = 0, on_disk = 0;
+  for (uint64_t kib = 256; kib <= 1536; kib += 16)
+    for (uint64_t seed = 0; seed < 2; ++seed) {
+      auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, path});
+      Session session(runtime, kib << 10);
+      order->Seed(seed);
+      auto stream = session.Sql("SELECT k, count(*) AS n FROM (SELECT DISTINCT i * 1000000007 AS k, i AS j FROM range(3000) AS r(i)) t GROUP BY k").Stream();
+      try {
+        CHECK(order->TakeAll(stream) == 3000);
+      } catch (const EngineError& error) {
+        throw std::runtime_error(std::to_string(kib) + " KiB, seed " + std::to_string(seed) + ": " + error.what());
+      }
+      ++(runtime->stats().total_spilled_bytes ? on_disk : in_memory);
+    }
+  CHECK(in_memory && on_disk);
+  CHECK(std::filesystem::remove(path));
+}
+
+// A join makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows and to
+// merge its runs with what is left, and then it must not write the same rows again and again.
+void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& limits, const std::vector<uint64_t>& seeds) {
+  const auto path = MakeTestDirectory("quixote-sort-join");
+  const std::string sql = "SELECT a.id, b.id AS other, a.p FROM t a JOIN t b ON a.m = b.m ORDER BY a.id, b.id", n = std::to_string(rows);
+  Session main(Runtime::Make({1, 1, 1 << 30}), 256 << 20);
+  const auto table = main.Sql("SELECT i * 7919 % " + n + " AS id, i * 31 % " + std::to_string(keys) +
+                              " AS m, repeat(chr(CAST(97 + i % 26 AS INTEGER)), 2000) || i AS p FROM range(" + n + ") AS r(i)").Collect();
+  main.RegisterTable("t", table);
+  detail::RowSums expected;
+  for (auto stream = main.Sql(sql).Stream(); const auto batch = stream.Next();) expected.Add(*batch);
+  for (const auto kib : limits)
+    for (const auto seed : seeds) {
+      const auto where = std::to_string(kib) + " KiB, seed " + std::to_string(seed) + ": ";
+      auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, path});
+      Session session(runtime, kib << 10);
+      session.RegisterTable("t", table);
+      order->Seed(seed);
+      detail::RowSums got;
+      try {
+        auto stream = session.Sql(sql).Stream();
+        for (;;) {
+          order->RunAll();
+          CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+          const auto batch = stream.Next();
+          if (!batch) break;
+          got.Add(*batch);
+        }
+      } catch (const EngineError& error) {
+        throw std::runtime_error(where + error.what());
+      }
+      CHECK(got.rows == expected.rows && got.ordered == expected.ordered);
+      if (const auto written = runtime->stats().total_spilled_bytes; written > 5 * 2000 * got.rows)
+        throw std::runtime_error(where + std::to_string(written) + " bytes were written for " + std::to_string(got.rows) + " rows");
+    }
+  CHECK(std::filesystem::remove(path));
+}
 }  // namespace
 
 int main() {
   try {
+    CountsNeedRoomToo();
+    ASortGoesOnBesideAJoin(2000, 667, {740, 820, 1010}, {1, 2, 3});
+    ASortGoesOnBesideAJoin(5000, 833, {1700}, {3});
     NothingIsHeld("SELECT k FROM t GROUP BY k", 256 << 10, 3000);
     NothingIsHeld("SELECT s, max(i), sum(k), count(*) FROM t GROUP BY s", 256 << 10, 3000);
     NothingIsHeld("SELECT k, count(DISTINCT i) FROM t GROUP BY k", 256 << 10, 3000);

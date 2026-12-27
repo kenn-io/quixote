@@ -54,8 +54,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 ## Build and run a query
 
 - Use `qe.from_arrow()` or `qe.from_polars()` (or the matching `Session`
-  methods) with a Polars `DataFrame` or `Series`, a PyArrow `Table` or
-  `RecordBatch`, or any Arrow C Array / C Stream producer. A query over a table, a
+  methods) with a Polars `DataFrame` or `Series`, a PyArrow `Table`, `ChunkedArray` or
+  `RecordBatch`, or any Arrow C Array / C Stream producer. A query over a table, an array, a
   frame or a batch can run any number of times. One over a stream or a reader, such
   as a PyArrow `RecordBatchReader`, runs once, because the rows are gone after that;
   `register()` keeps them. Call `.collect()` before passing a `polars.LazyFrame`.
@@ -64,8 +64,9 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
-  `int` to Int64, `float` to Float64, `datetime.date` to Date32,
-  `decimal.Decimal` to Decimal128, `bytes` to Binary, and a naive or UTC
+  `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
+  `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,
+  `decimal.Decimal` to Decimal128, and a naive or UTC
   `datetime.datetime` to a microsecond timestamp. Use helpers such as
   `qe.lit_int8(-128)`, `qe.lit_uint64(2**64 - 1)` and `qe.lit_float32(1.5)` for
   other numeric widths, and `qe.lit_null(qe.Type.int64)` for a null of a type.
@@ -74,13 +75,17 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   compare the fields of a schema with them. Simple types are values, such as
   `qe.Type.utf8`, `qe.Type.date32` and `qe.Type.uint16`. The others are calls:
   `qe.Type.decimal128(12, 2)`, `qe.Type.date64()`, `qe.Type.large_utf8()`,
-  `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.timestamp("us")` and
-  `qe.Type.timestamp("us", tz="UTC")`.
+  `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.time("us")`,
+  `qe.Type.timestamp("us")` and `qe.Type.timestamp("us", tz="UTC")`.
+- A cast rounds, as in SQL: 2.7 becomes 3 as an Int64. Polars, NumPy and pandas drop the
+  digits and give 2. Pass `rounding="truncate"` for that. `try_cast()` gives null for a value
+  that cannot be converted, where `cast()` raises an error.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
   Format a date with `.strftime("%Y-%m")` and parse text with
   `.strptime("%d/%m/%Y")`.
-  Extract calendar parts with `.month()` and `.day()`.
+  Extract calendar parts with `.month()` and `.day()`, and find the start of a time
+  bucket with `.time_bucket(timedelta(minutes=15))`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
   Use `.trim("-")` to remove other characters, `.slice(2, -2)` to cut by
@@ -91,6 +96,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Use `qe.null_if(qe.col("amount"), 0)` to treat zero as missing. Use
   `qe.col("amount") % 10` to compute a remainder.
 - Combine parenthesized comparisons with `&`, `|` and `~`.
+- In `agg()` and in `select()` without keys, use `sum()`, `avg()`, `min()`, `max()`, `count()`
+  and `count_distinct()`, but also `median()`, `quantile_cont(0.9)`, `quantile_disc(0.9)`,
+  `string_agg(",")`, `list_agg()`, `first(order_by="ts")`, `last(order_by="ts")`,
+  `arg_max("price")` and `arg_min("price")`. See [Aggregates](semantics.md#aggregates).
 - Read `query.schema` (and `query.schema.names`) or call `query.explain()` to
   inspect a plan before execution. Call `collect()`, `to_arrow()`, `to_polars()`
   or `stream()` to read results. Use `sink_parquet(path)` or
@@ -103,10 +112,11 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `batch.to_arrow()` (or `pa.record_batch(batch)`). The context manager closes
   the stream even if you stop early. A query cannot read a stream of its own
   runtime: use the first query itself in the same session, or its `collect()`.
-  Each open stream keeps the memory limit of its query, a quarter of the runtime's
-  unless you set another one. So the fourth or fifth query, whether you stream or
-  collect it, waits until you close a stream. Do not open several and read only the
-  last one. If you need more at once, pass a smaller `memory_limit` to each.
+  A stream that you have not read to its end counts like a running query, also while
+  nothing reads it. After three or four of them the next query
+  [waits](#runtimes-sessions-and-limits), without a message, and in a program with one
+  thread for ever. Read each stream to its end or close it. If you need more at once,
+  give each a smaller limit: `query.stream(memory_limit="256 MiB")`.
 
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
@@ -118,21 +128,35 @@ Importing `quixote` does not start any worker threads. The first top-level call
 or `qe.Session()` creates one shared default `Runtime` sized to your machine
 (and container cgroup limits on Linux):
 
-- `cpu_threads`: the CPU cores that the process may use
+- `cpu_threads`: the hardware threads that the process may use, which are two for each core on
+  many machines. With two CPU sockets, fewer are often faster, so try one for each core or less
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
   much of it is free at the moment does not matter
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits, so a fifth query waits for one of
-  the first four. Lower it to run more at the same time
+  all of it while they run, also while a stream waits
+
+With these defaults, three or four large queries reserve all the memory that queries can
+have. The next query waits until one of them ends, even if it only looks up one row. If
+small queries run beside large ones, give the large ones a session with a lower limit:
+
+```python
+limit = qe.default_runtime().memory_limit // 16
+reports = qe.Session(query_memory_limit=limit)
+```
+
+Four large queries then reserve only a quarter of the memory. A query that needs more than
+its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill_directory`.
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.
 Use `with qe.Session() as session:` when you want an isolated SQL catalog that
 still shares the default runtime's thread pools and memory limit. Use
 `qe.default_runtime()`, `qe.default_session()`, `qe.set_default_session()` and
-`qe.close_default_session()` to inspect, swap or reset the default session.
+`qe.close_default_session()` to inspect, swap or reset the default session. The limits that
+apply are in `runtime.cpu_threads`, `runtime.io_threads`, `runtime.memory_limit`,
+`runtime.kept_memory_limit` and `session.query_memory_limit`.
 
 For resource-bounded or multi-tenant embedding, create an explicit `Runtime`
 and `Session`. Results remain readable after both close:
@@ -225,7 +249,7 @@ Use `qe.col("amount").lag(default=0)` to read the preceding sale in the
 same region. Pass `frame=qe.rows_between(-2, 0)` to total each sale with the two
 before it, or `frame=qe.range_between(-timedelta(days=7), 0)` to total the last
 week of a date key. See [window functions](semantics.md#window-functions) for
-all frames. Chain another `window()` to change the partition, ordering or frame.
+all frames. `ewm_mean(span=20)` averages with weights that fall with age. Chain another `window()` to change the partition, ordering or frame.
 
 A frame by distance also takes later rows with the same key. In a backtest, a trade
 would then see others of the same moment that come after it. Pass

@@ -1,0 +1,155 @@
+# Lists and structs of which a part is stored, a part is made and a part is NULL. The templates made_values, list_joins and maps have
+# many more, but only the files of this folder also run over tables with other layouts, such as lists with 64-bit offsets.
+statement ok
+CREATE TABLE t (id BIGINT, a VARCHAR, l VARCHAR[], ll VARCHAR[][], s STRUCT(x VARCHAR, y VARCHAR[]), n BIGINT[], b BLOB[], m MAP(VARCHAR, BIGINT))
+
+statement count 7
+INSERT INTO t VALUES
+  (1, 'one', ['a', NULL, 'long enough to be no small string'], [['x'], NULL, []], {'x': 'u', 'y': ['v', NULL]}, [1, NULL, 3], [X'00', NULL], MAP {'k': 1, 'j': NULL}),
+  (2, NULL, [], [], {'x': NULL, 'y': NULL}, [], [], MAP {}),
+  (3, 'drei', NULL, NULL, NULL, NULL, NULL, NULL),
+  (4, '', [''], [['', 'é'], [NULL]], {'x': '', 'y': []}, [4], [X'', X'FF00'], MAP {'': 4}),
+  (5, 'fünf', ['e', 'f'], [[], ['g', 'h', 'i']], {'x': 'w', 'y': ['z']}, [NULL, 5], [X'05'], MAP {'k': NULL, 'i': 5}),
+  (6, NULL, [NULL, NULL], [NULL], {'x': 'q', 'y': [NULL, 'r']}, [6, 7], [NULL], MAP {'z': 6}),
+  (7, 'seven', ['g'], [['last']], {'x': NULL, 'y': ['p', 'o', 'n']}, [7], [X'07', X'08'], MAP {'k': 7})
+
+query
+SELECT id, coalesce(l, [a]) AS v, coalesce(s, {'x': a, 'y': [a]}) AS w, coalesce(n, [id]) AS x, coalesce(b, [X'AA']) AS y FROM t ORDER BY id
+----
+id int64  v list<item: utf8>                                w struct<x: utf8, y: list<item: utf8>>  x list<item: int64>  y list<item: binary>
+1         ["a", NULL, "long enough to be no small string"]  {x: "u", y: ["v", NULL]}                [1, NULL, 3]         [0x00, NULL]
+2         []                                                {x: NULL, y: NULL}                      []                   []
+3         ["drei"]                                          {x: "drei", y: ["drei"]}                [3]                  [0xaa]
+4         [""]                                              {x: "", y: []}                          [4]                  [0x, 0xff00]
+5         ["e", "f"]                                        {x: "w", y: ["z"]}                      [NULL, 5]            [0x05]
+6         [NULL, NULL]                                      {x: "q", y: [NULL, "r"]}                [6, 7]               [NULL]
+7         ["g"]                                             {x: NULL, y: ["p", "o", "n"]}           [7]                  [0x07, 0x08]
+
+query
+SELECT id, CASE id % 3 WHEN 0 THEN l WHEN 1 THEN [a, 'made', NULL] END AS v, CASE id % 3 WHEN 0 THEN ll WHEN 1 THEN [l, [a]] END AS w,
+       CASE id % 3 WHEN 1 THEN n WHEN 2 THEN [id, NULL] END AS x, CASE id % 2 WHEN 0 THEN b WHEN 1 THEN [X'AA', NULL] END AS y FROM t ORDER BY id
+----
+id int64  v list<item: utf8>       w list<item: list<item: utf8>>                               x list<item: int64>  y list<item: binary>
+1         ["one", "made", NULL]    [["a", NULL, "long enough to be no small string"], ["one"]]  [1, NULL, 3]         [0xaa, NULL]
+2         NULL                     NULL                                                         [2, NULL]            []
+3         NULL                     NULL                                                         NULL                 [0xaa, NULL]
+4         ["", "made", NULL]       [[""], [""]]                                                 [4]                  [0x, 0xff00]
+5         NULL                     NULL                                                         [5, NULL]            [0xaa, NULL]
+6         [NULL, NULL]             [NULL]                                                       NULL                 [NULL]
+7         ["seven", "made", NULL]  [["g"], ["seven"]]                                           [7]                  [0xaa, NULL]
+
+query
+SELECT id, [{'x': a, 'y': l}, NULL, s] AS v, [[a], [], [a, a], NULL, l] AS w, CASE WHEN id % 2 = 0 THEN {'x': a, 'y': l} END AS x FROM t WHERE id <> 3 ORDER BY id
+----
+id int64  v list<item: struct<x: utf8, y: list<item: utf8>>>            w list<item: list<item: utf8>>                      x struct<x: utf8, y: list<item: utf8>>
+1         [{x: "one", y: ["a", NULL, "long enough to be no small string"]}, NULL, {x: "u", y: ["v", NULL]}]  [["one"], [], ["one", "one"], NULL, ["a", NULL, "long enough to be no small string"]]  NULL
+2         [{x: NULL, y: []}, NULL, {x: NULL, y: NULL}]                  [[NULL], [], [NULL, NULL], NULL, []]                {x: NULL, y: []}
+4         [{x: "", y: [""]}, NULL, {x: "", y: []}]                      [[""], [], ["", ""], NULL, [""]]                    {x: "", y: [""]}
+5         [{x: "fünf", y: ["e", "f"]}, NULL, {x: "w", y: ["z"]}]        [["fünf"], [], ["fünf", "fünf"], NULL, ["e", "f"]]  NULL
+6         [{x: NULL, y: [NULL, NULL]}, NULL, {x: "q", y: [NULL, "r"]}]  [[NULL], [], [NULL, NULL], NULL, [NULL, NULL]]      {x: NULL, y: [NULL, NULL]}
+7         [{x: "seven", y: ["g"]}, NULL, {x: NULL, y: ["p", "o", "n"]}]  [["seven"], [], ["seven", "seven"], NULL, ["g"]]    NULL
+
+query
+SELECT id, l[2:] AS v, [l[2:], l] AS w, ll[1:2] AS x, {'x': s.y, 'y': ll[1]} AS y, CASE WHEN id < 5 THEN l[2:] ELSE s.y END AS z FROM t ORDER BY id
+----
+id int64  v list<item: utf8>                           w list<item: list<item: utf8>>  x list<item: list<item: utf8>>  y struct<x: list<item: utf8>, y: list<item: utf8>>  z list<item: utf8>
+1         [NULL, "long enough to be no small string"]  [[NULL, "long enough to be no small string"], ["a", NULL, "long enough to be no small string"]]  [["x"], NULL]                   {x: ["v", NULL], y: ["x"]}                          [NULL, "long enough to be no small string"]
+2         []                                           [[], []]                        []                              {x: NULL, y: NULL}                                  []
+3         NULL                                         [NULL, NULL]                    NULL                            {x: NULL, y: NULL}                                  NULL
+4         []                                           [[], [""]]                      [["", "é"], [NULL]]             {x: [], y: ["", "é"]}                               []
+5         ["f"]                                        [["f"], ["e", "f"]]             [[], ["g", "h", "i"]]           {x: ["z"], y: []}                                   ["z"]
+6         [NULL]                                       [[NULL], [NULL, NULL]]          [NULL]                          {x: [NULL, "r"], y: NULL}                           [NULL, "r"]
+7         []                                           [[], ["g"]]                     [["last"]]                      {x: ["p", "o", "n"], y: ["last"]}                   ["p", "o", "n"]
+
+query
+SELECT id, l || s.y AS v, list_concat([a], l[2:]) AS w, list_append(n, id) AS x, ll || [l] AS y, b || b AS z FROM t WHERE id <> 2 ORDER BY id
+----
+id int64  v list<item: utf8>                                           w list<item: utf8>                                  x list<item: int64>  y list<item: list<item: utf8>>     z list<item: binary>
+1         ["a", NULL, "long enough to be no small string", "v", NULL]  ["one", NULL, "long enough to be no small string"]  [1, NULL, 3, 1]      [["x"], NULL, [], ["a", NULL, "long enough to be no small string"]]  [0x00, NULL, 0x00, NULL]
+3         NULL                                                         ["drei"]                                            [3]                  NULL                               NULL
+4         [""]                                                         [""]                                                [4, 4]               [["", "é"], [NULL], [""]]          [0x, 0xff00, 0x, 0xff00]
+5         ["e", "f", "z"]                                              ["fünf", "f"]                                       [NULL, 5, 5]         [[], ["g", "h", "i"], ["e", "f"]]  [0x05, 0x05]
+6         [NULL, NULL, NULL, "r"]                                      [NULL, NULL]                                        [6, 7, 6]            [NULL, [NULL, NULL]]               [NULL, NULL]
+7         ["g", "p", "o", "n"]                                         ["seven"]                                           [7, 7]               [["last"], ["g"]]                  [0x07, 0x08, 0x07, 0x08]
+
+query
+SELECT id, l || ['made'] || coalesce(s.y, [a]) AS v, (CASE WHEN id > 3 THEN l END) || l AS w, n || [2.5::DOUBLE] AS x, len(l || l) AS y FROM t ORDER BY id
+----
+id int64  v list<item: utf8>               w list<item: utf8>        x list<item: float64>  y int64
+1         ["a", NULL, "long enough to be no small string", "made", "v", NULL]  NULL                      [1.0, NULL, 3.0, 2.5]  6
+2         ["made", NULL]                   NULL                      [2.5]                  0
+3         NULL                             NULL                      NULL                   NULL
+4         ["", "made"]                     ["", ""]                  [4.0, 2.5]             2
+5         ["e", "f", "made", "z"]          ["e", "f", "e", "f"]      [NULL, 5.0, 2.5]       4
+6         [NULL, NULL, "made", NULL, "r"]  [NULL, NULL, NULL, NULL]  [6.0, 7.0, 2.5]        4
+7         ["g", "made", "p", "o", "n"]     ["g", "g"]                [7.0, 2.5]             2
+
+query
+SELECT id, MAP(['k', 'made'], [m['k'], id]) AS v, {'m': m, 'l': [m]} AS w, map_keys(m) || [a] AS x, map_values(m)[1:1] AS y, m::MAP(VARCHAR, VARCHAR) AS z FROM t ORDER BY id
+----
+id int64  v map<utf8, int64>        w struct<m: map<utf8, int64>, l: list<item: map<utf8, int64>>>  x list<item: utf8>  y list<item: int64>  z map<utf8, utf8>
+1         {"k" = 1, "made" = 1}     {m: {"k" = 1, "j" = NULL}, l: [{"k" = 1, "j" = NULL}]}  ["k", "j", "one"]   [1]                  {"k" = "1", "j" = NULL}
+2         {"k" = NULL, "made" = 2}  {m: {}, l: [{}]}                                        [NULL]              []                   {}
+3         {"k" = NULL, "made" = 3}  {m: NULL, l: [NULL]}                                    NULL                NULL                 NULL
+4         {"k" = NULL, "made" = 4}  {m: {"" = 4}, l: [{"" = 4}]}                            ["", ""]            [4]                  {"" = "4"}
+5         {"k" = NULL, "made" = 5}  {m: {"k" = NULL, "i" = 5}, l: [{"k" = NULL, "i" = 5}]}  ["k", "i", "fünf"]  [NULL]               {"k" = NULL, "i" = "5"}
+6         {"k" = NULL, "made" = 6}  {m: {"z" = 6}, l: [{"z" = 6}]}                          ["z", NULL]         [6]                  {"z" = "6"}
+7         {"k" = 7, "made" = 7}     {m: {"k" = 7}, l: [{"k" = 7}]}                          ["k", "seven"]      [7]                  {"k" = "7"}
+
+# A NULL among the lists counts as none.
+query
+SELECT id, list_concat(l, s.y) AS v, list_concat(NULL, n, [id]) AS w, concat(ll, NULL, [l]) AS x FROM t ORDER BY id
+----
+id int64  v list<item: utf8>                                           w list<item: int64>  x list<item: list<item: utf8>>
+1         ["a", NULL, "long enough to be no small string", "v", NULL]  [1, NULL, 3, 1]      [["x"], NULL, [], ["a", NULL, "long enough to be no small string"]]
+2         []                                                           [2]                  [[]]
+3         []                                                           [3]                  [NULL]
+4         [""]                                                         [4, 4]               [["", "é"], [NULL], [""]]
+5         ["e", "f", "z"]                                              [NULL, 5, 5]         [[], ["g", "h", "i"], ["e", "f"]]
+6         [NULL, NULL, NULL, "r"]                                      [6, 7, 6]            [NULL, [NULL, NULL]]
+7         ["g", "p", "o", "n"]                                         [7, 7]               [["last"], ["g"]]
+
+query
+SELECT coalesce(l, [a]) AS v, count(*) AS c, min(ll || [[a]]) AS w FROM t GROUP BY v ORDER BY v
+----
+v list<item: utf8>                                c int64  w list<item: list<item: utf8>>
+[]                                                1        [[NULL]]
+[""]                                              1        [["", "é"], [NULL], [""]]
+["a", NULL, "long enough to be no small string"]  1        [["x"], NULL, [], ["one"]]
+["drei"]                                          1        NULL
+["e", "f"]                                        1        [[], ["g", "h", "i"], ["fünf"]]
+["g"]                                             1        [["last"], ["seven"]]
+[NULL, NULL]                                      1        [NULL, [NULL]]
+
+# The lists of a map meet a NULL without a type and other lists. Without ELSE, a CASE was refused once.
+statement ok
+CREATE TABLE maps AS SELECT * FROM (VALUES (1, MAP {'a': 1, 'b': 2}), (2, MAP {'c': NULL}), (3, NULL)) AS v(id, m)
+
+query
+SELECT id, CASE WHEN id < 3 THEN map_keys(m) END AS a, CASE WHEN id > 1 THEN map_values(m) END AS b, CASE id WHEN 1 THEN map_values(m) END AS c, if(id = 2, map_keys(m), NULL) AS d FROM maps ORDER BY id
+----
+id int64  a list<item: utf8>  b list<item: int64>  c list<item: int64>  d list<item: utf8>
+1         ["a", "b"]          NULL                 [1, 2]               NULL
+2         ["c"]               [NULL]               NULL                 ["c"]
+3         NULL                NULL                 NULL                 NULL
+
+query
+SELECT id, CASE WHEN id = 1 THEN map_values(m) WHEN id = 2 THEN [7] END AS a, CASE WHEN id = 1 THEN map_keys(m)[1:1] END AS b, coalesce(CASE WHEN id = 3 THEN map_keys(m) END, ['none']) AS c FROM maps ORDER BY id
+----
+id int64  a list<item: int64>  b list<item: utf8>  c list<item: utf8>
+1         [1, 2]               ["a"]               ["none"]
+2         [7]                  NULL                ["none"]
+3         NULL                 NULL                ["none"]
+
+query
+SELECT * FROM (SELECT id, map_keys(m) AS a, map_values(m) AS b FROM maps UNION ALL SELECT 4, NULL, NULL) UNION ALL (SELECT 0, NULL, NULL UNION ALL SELECT id + 4, map_keys(m), map_values(m) FROM maps) ORDER BY id
+----
+id int64  a list<item: utf8>  b list<item: int64>
+0         NULL                NULL
+1         ["a", "b"]          [1, 2]
+2         ["c"]               [NULL]
+3         NULL                NULL
+4         NULL                NULL
+5         ["a", "b"]          [1, 2]
+6         ["c"]               [NULL]
+7         NULL                NULL

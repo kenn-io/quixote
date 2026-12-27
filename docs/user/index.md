@@ -151,7 +151,7 @@ are checking the scripts of the other engines too.
 
     ```sh
     cmake -S examples/cpp -B build/quickstart -G Ninja -DCMAKE_PREFIX_PATH=/path/to/sdk
-    cmake --build build/quickstart && ./build/quickstart/quixote_quickstart
+    cmake --build build/quickstart --target quixote_quickstart && ./build/quickstart/quixote_quickstart
     ```
 
     ```cpp

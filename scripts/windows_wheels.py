@@ -11,18 +11,15 @@ import tempfile
 import zipfile
 
 
+# Windows itself has these. msvcp140*.dll and vcruntime140*.dll are not among them: they come with the
+# Visual C++ Redistributable, and Python brings only the two of vcruntime140.
 ALLOWED_WINDOWS_SYSTEM_DLLS = frozenset({
     "advapi32.dll",
     "bcrypt.dll",
     "bcryptprimitives.dll",
-    "concrt140.dll",
     "crypt32.dll",
     "dbghelp.dll",
     "kernel32.dll",
-    "msvcp140.dll",
-    "msvcp140_1.dll",
-    "msvcp140_2.dll",
-    "msvcp140_atomic_wait.dll",
     "ntdll.dll",
     "ole32.dll",
     "rpcrt4.dll",
@@ -30,8 +27,6 @@ ALLOWED_WINDOWS_SYSTEM_DLLS = frozenset({
     "shell32.dll",
     "ucrtbase.dll",
     "user32.dll",
-    "vcruntime140.dll",
-    "vcruntime140_1.dll",
     "ws2_32.dll",
 })
 

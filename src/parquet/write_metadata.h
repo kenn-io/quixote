@@ -87,6 +87,8 @@ struct ColumnSummary {
   int32_t locations_size = 0, bounds_size = 0;
   int64_t level_count = 0;
 };
+// For rows that are much longer than the others of their row group. Otherwise a page never gets so large.
+[[noreturn]] void PageTooLarge();
 void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int32_t encoded_size);
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,
     int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding, int32_t repetitions = 0, int32_t row_count = -1);

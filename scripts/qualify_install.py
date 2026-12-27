@@ -120,7 +120,7 @@ def main():
     parser.add_argument("--workspace-build-directory", type=Path, default=ROOT / "build",
                         help="Shared directory covered by the build budget")
     parser.add_argument("--build-timeout", type=int, default=1200,
-                        help="Seconds allowed for each build and each run of the whole Python suite (default: 1200)")
+                        help="Seconds allowed for each build and each run of a whole test suite (default: 1200)")
     args = parser.parse_args()
     # Preserve a venv's path: resolving its symlink loses installed build tools.
     python = args.python.absolute()
@@ -198,8 +198,9 @@ def main():
                 dotenv.write_text("".join(f"{key}={json.dumps(value)}\n"
                                           for key, value in loader.items()))
                 command[2:2] = ["--env-file", str(dotenv)]
-        # The whole Python suite takes seven to nine minutes on the machines of CI, so it gets as long as a build.
-        slow = command[:2] in (["cmake", "--build"], ["uv", "build"]) or "pytest" in command
+        # The whole Python suite takes seven to nine minutes on the machines of CI, so it gets as long as a build, and so do
+        # the native tests.
+        slow = command[:2] in (["cmake", "--build"], ["uv", "build"]) or "pytest" in command or command[0] == "ctest"
         with (logs / f"{name}.log").open("w") as log:
             log.write(json.dumps(command) + "\n")
             log.flush()
@@ -249,7 +250,7 @@ def main():
                 configure += [f"-DTBB_DIR={tbb / 'lib/cmake/TBB'}"]
         run(f"{preset}-configure", configure + linker_options)
         run(f"{preset}-build", ["cmake", "--build", sdk_build])
-        run(f"{preset}-test", ["ctest", "--test-dir", sdk_build, "--output-on-failure"])
+        run(f"{preset}-test", ["ctest", "--test-dir", sdk_build, "--parallel", str(os.process_cpu_count() or 1), "--output-on-failure"])
         seal_native_tests(sdk_build, work / f"native-{preset}")
         original = work / f"install-{preset}"
         run(f"{preset}-install", ["cmake", "--install", sdk_build,

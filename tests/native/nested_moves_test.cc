@@ -95,9 +95,7 @@ void CopiedRows(unsigned seed) {
     const auto got = session.Sql(sql, {{"t", session.FromTable(table)}, {"p", session.FromTable(maker.Batches(ids, p, {wanted.size()}))}}).Collect();
     answers.push_back({got, want, "seed " + std::to_string(seed) + ": " + sql});
     // Which fields must not be NULL belongs to the type. Only the column itself can become nullable.
-    for (size_t c = 0; c < kTypes.size(); ++c)
-      if (const auto& type = got.schema().fields[c].type; type != kTypes[c])
-        throw std::runtime_error(answers.back().what + "\n  column " + std::to_string(c) + " is " + type.ToString() + " and not " + kTypes[c].ToString());
+    CheckTypes(got, kTypes, answers.back().what);
     CheckRows(got, want, answers.back().what);
     for (const auto& batch : got.batches())
       for (size_t c = 0; c < kTypes.size(); ++c) CheckNothingHidden(detail::Columns(batch)[c], kTypes[c], batch.num_rows(), true, [](uint64_t) { return false; });
@@ -202,10 +200,14 @@ void LargeRowsOfAJoinOnDisk(JoinType how) {
   size_t rows = 0, nulls = 0, alone = 0;
   while (const auto batch = stream.Next()) {
     const auto& v = detail::Columns(*batch)[1];
-    const auto& x = v.children->columns[0];
+    const auto &x = v.children->columns[0], &y = v.children->columns[1];
     for (uint64_t row = 0; row < batch->num_rows(); ++row) {
-      nulls += v.validity.size() && !ShownBit(v.validity, v.offset + row);
+      const bool null = v.validity.size() && !ShownBit(v.validity, v.offset + row);
+      nulls += null;
       CHECK(!x.validity.size() || ShownBit(x.validity, x.offset + v.offset + row));
+      // Both have the number of the row.
+      CHECK((Show(y, Type::Int32, v.offset + row) == "NULL") == null);
+      CHECK(null || Show(y, Type::Int32, v.offset + row) == Show(x, Type::Int32, v.offset + row));
     }
     rows += batch->num_rows();
     const auto text = batch->num_rows() == 1 ? StringAt(detail::Columns(*batch)[0], 0) : std::nullopt;

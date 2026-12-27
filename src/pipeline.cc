@@ -652,13 +652,9 @@ bool KeepsRowByPlace(const BoundPlan& plan) {
 // Whether the output is the input, with each column as it is. Then Project() checks all of its rows, on all threads, and
 // nothing reads them before.
 bool PassesAllOn(const BoundPlan& plan, const Schema& input) {
-  if (plan.aggregate || plan.ExtendsRows() || plan.single_row || !plan.predicates.empty() || !plan.keys.empty() ||
-      !plan.order.empty() || plan.distinct != BoundPlan::Distinct::None) return false;
+  if (!PassesOn(plan)) return false;
   std::vector<bool> passed(input.fields.size());
-  for (const auto& value : plan.values) {
-    if (value->op != Op::Column) return false;
-    passed[value->column] = true;
-  }
+  for (const auto& value : plan.values) passed[value->column] = true;
   return std::ranges::all_of(passed, std::identity());
 }
 
@@ -1568,13 +1564,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           spill_->AccumulateFloatingRows(group, local.scratch, columns, begin, count, selection);
         } else {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+          // Without wider arrays all groups need a hash table, which takes more than these. So they get more of the limit
+          // than arrays that start, but all contexts can need them at the same point.
+          const auto wider = std::min(budget_->state()->limit / 2, GroupHeadroom()) / groups_.size();
           // The stored plan shows a distinct aggregate as its plain reduction. The
           // shortcuts below read that plan and would add every row, where only the
           // sets may add: they are for a plan without distinct aggregates.
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
                                      std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                     groups_.size(), input_rows_ / groups_.size())) {
+                                     groups_.size(), input_rows_ / groups_.size(), wider)) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             // Other contexts can be at the same point, and each sees the same
@@ -1640,7 +1639,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (plan_->emit_row_position)
           row_positions.emplace(MakePositionColumn(slice_ordinal, count, source_rows, hydrated_compacted, selection));
         result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
-                         begin, count, selection, output_->internal_sink, std::move(row_positions));
+                         begin, count, selection, output_->internal_sink, std::move(row_positions),
+                         input_->table || input_->channel || input_->shared);
         if (collect_ && output_->internal_sink)
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
         else if (output_->keeps_rows)
@@ -3305,7 +3305,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const size_t target_rows = budget_->state()->limit / groups_.size() >= (64u << 20) ? 49152 : 16384;
       const auto partitions = std::max(std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096}),
                                        std::min<size_t>(2048, 1 + rows / target_rows));
-      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get(), 2 * target_rows);
+      // The counts take a table beside that of the tuples. Without room for it the tuples go on as they are, as they can
+      // from RadixGroupState::CountPrefixes().
+      const uint64_t counted_bytes = GroupRowBytes() + 32 + 9 * prefix_->keys.size() + sizeof(Accumulator);
+      const bool counts = rows <= GroupHeadroom() / 2 / counted_bytes;
+      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, counts ? prefix_.get() : nullptr, 2 * target_rows);
       // A prefix with more tuples than a partition should hold would keep one
       // context busy while the others wait. Spread its tuples by all of their
       // keys. The next stage adds up its counts.
@@ -3319,7 +3323,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         while (i < sample.size() && sample[i] == sample[first]) ++i;
         if (i - first > 1 && (i - first) * rows > target_rows * sample.size()) heavy.push_back(sample[first]);
       }
-      output_->keys_once.store(heavy.empty(), std::memory_order_relaxed);
+      output_->keys_once.store(counts && heavy.empty(), std::memory_order_relaxed);
     } else if (to_merge >= 32768 || appended) {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (spillable && MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), true, largest)) {
@@ -3561,8 +3565,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     lock.unlock();
     for (size_t i = 0; i < groups_.size(); ++i) {
       const auto& source = *groups_[i].state;
-      if (i == *merge_target_ || begin >= source.DistinctWords()) continue;
-      added += target.MergeDistinctRange(source, begin, std::min(count, source.DistinctWords() - begin), carries);
+      if (i != *merge_target_ && source.size()) added += target.MergeDistinctRange(source, begin, count, carries);
     }
     const auto rows = static_cast<uint32_t>(target.DistinctRows(begin, count));
     lock.lock();
@@ -4820,7 +4823,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         size_t extent = source.size();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         if (target.CoversDistinct(source)) {
-          extent = source.DistinctWords();
+          extent = extent ? target.DistinctWords() : 0;
           const auto words = std::min((remaining + 63) / 64, extent - merge_offset_);
           target.MergeDistinctWords(source, merge_offset_, words);
           merge_offset_ += words;
@@ -5715,6 +5718,12 @@ bool KeepsBuildOrder(const JoinPlan& plan) {
   }
 }
 
+bool PassesOn(const BoundPlan& plan) {
+  return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.predicates.empty() && plan.keys.empty() &&
+         plan.order.empty() && plan.distinct == BoundPlan::Distinct::None &&
+         std::ranges::all_of(plan.values, [](const auto& value) { return value->op == Op::Column; });
+}
+
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
       plan.row_limit || plan.single_row || plan.schema != schema) return false;
@@ -6423,9 +6432,9 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
     if (!limit->row_limit || !plain(*limit) || !limit->predicates.empty() || !std::ranges::all_of(limit->values, is_column) ||
         !plain(*select) || select->row_limit || std::ranges::none_of(select->values, computed) ||
         // A filter computes the rows that pass without a copy of their columns. That is worth a batch of rows
-        // too many, if none of them can fail.
+        // too many, if none of them can fail or overflow.
         (!select->predicates.empty() && !limit->row_offset && *limit->row_limit >= 32768 &&
-         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value); }))) {
+         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value) && !MayOverflow(*value); }))) {
       ++i;
       continue;
     }

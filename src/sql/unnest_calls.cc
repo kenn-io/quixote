@@ -57,10 +57,12 @@ BoundVal BindUnnestCall(PlannerState& st, const ExprAst& ast, const std::vector<
     const auto physical = st.FreshCol("__un");
     // The elements of [NULL] or [?] have no type either. But a column cannot change that of a part of its values.
     auto element = ElementOf(list, Col(physical));
+    element.whole = list.whole;
     element.untyped_parts = nullptr;
     calls.push_back({ast, physical, list.expr.Alias(physical), std::move(element)});
     found = calls.end() - 1;
   }
+  st.whole_parts = found->element.whole;
   return found->element;
 }
 
@@ -75,7 +77,7 @@ void ApplyUnnestCalls(Relation& rel, std::vector<UnnestCall> calls, DomainRows* 
   }
   Expand(rel, std::move(lists), std::move(names));
   for (const auto& call : calls)
-    rel.columns.push_back({"", "", call.physical, detail::FoldAscii(call.physical), call.physical, call.element.type, true, true});
+    rel.columns.push_back({"", "", call.physical, detail::FoldAscii(call.physical), call.physical, call.element.type, true, true, false, call.element.whole});
 }
 
 bool IsUnnest(const TableRefAst& ref) { return ref.kind == TableRefKind::TableFunc && ref.name == "unnest"; }
@@ -102,11 +104,12 @@ Relation PlanUnnest(PlannerState& st, const TableRefAst& ref, Relation left, boo
   const auto physical = st.FreshCol("__un");
   const auto position = ref.with_ordinality ? st.FreshCol("__un") : std::string();
   const auto element = list.type.value_field().type;
+  const bool whole = list.whole;
   std::vector<Expr> lists;
   lists.push_back(std::move(list.expr).Alias(physical));
   Expand(left, std::move(lists), {physical}, keep_empty, position);
   const auto add = [&](const std::string& name, const std::string& column, const Type& type) {
-    left.columns.push_back({qualifier, detail::FoldAscii(qualifier), name, detail::FoldAscii(name), column, type, true});
+    left.columns.push_back({qualifier, detail::FoldAscii(qualifier), name, detail::FoldAscii(name), column, type, true, false, false, whole});
   };
   add(names[0], physical, element);
   if (ref.column_aliases.empty() && detail::FoldAscii(names[0]) != function) {

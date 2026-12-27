@@ -159,6 +159,14 @@ class Maker {
   }
 };
 
+// Stops if a column has another type, such as one without a sign or with another scale. Its rows would show the same bits.
+inline void CheckTypes(const Table& got, const std::vector<Type>& want, const std::string& what) {
+  const auto& fields = got.schema().fields;
+  for (size_t c = 0; c < std::max(fields.size(), want.size()); ++c)
+    if (c >= fields.size() || c >= want.size() || fields[c].type != want[c])
+      throw std::runtime_error(what + "\n  column " + std::to_string(c) + " is " + (c < fields.size() ? fields[c].type.ToString() : "missing") + " and not " +
+                               (c < want.size() ? want[c].ToString() : "there"));
+}
 // Stops with the first row that is not as `want` says.
 inline void CheckRows(const Table& got, const std::vector<std::string>& want, const std::string& what) {
   size_t row = 0;

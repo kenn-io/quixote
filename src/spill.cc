@@ -7,6 +7,7 @@
 #include "path_text.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -194,7 +195,7 @@ std::optional<SpillFile> SpillFile::TryCreate(const std::shared_ptr<MemoryLedger
 }
 SpillFile::SpillFile(SpillFile&& other) noexcept
     : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_),
-      size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)) {}
+      size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)), failure_(std::move(other.failure_)) {}
 SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
   if (this == &other) return *this;
   Discard();
@@ -203,6 +204,7 @@ SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
   profile_ = other.profile_;
   size_ = std::exchange(other.size_, 0);
   rows_ = std::exchange(other.rows_, 0);
+  failure_ = std::move(other.failure_);
   return *this;
 }
 SpillFile::~SpillFile() { Discard(); }
@@ -297,9 +299,11 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
 }
 
 void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) try {
+  if (file.failure_) std::rethrow_exception(file.failure_);
   WriteFrame(file, batch, budget);
 } catch (...) {
   file.Discard();
+  file.failure_ = std::current_exception();
   throw;
 }
 
@@ -321,7 +325,17 @@ bool SpillWriter::TryWrite(SpillFile& file, const Batch& batch, const std::share
 
 void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
   FrameHash hash;
-  auto staging = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
+  // Collects what is too short for a write of its own. A query writes to free memory, so this must not fail if other
+  // steps have taken all of it. Then a few bytes on the stack do.
+  std::array<std::byte, 512> few;
+  MutableBuffer more;
+  std::span<std::byte> staging = few;
+  try {
+    more = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
+    staging = {more.data(), more.size()};
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
   size_t used = 0;
   auto flush = [&] {
     file.Append({staging.data(), used});

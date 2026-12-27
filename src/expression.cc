@@ -1066,7 +1066,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->value = node.value;
         result->decimal = node.decimal;
         result->length = node.length;
-        auto type = node.op == Op::QuantileCont ? InterpolatedType(child.field.type) : child.field.type;
+        auto type = node.op == Op::QuantileCont ? InterpolatedType(child.field.type, node.value) : child.field.type;
         if (!type && node.value & QuantileFlags::kMedian) {
           result->op = Op::QuantileDisc;
           type = child.field.type;
@@ -2416,7 +2416,10 @@ bool DecimalCanFail(const BoundExpr& e) {
 
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
-  if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
+  if (e.type.id() == TypeId::Decimal128) {
+    const bool arithmetic = e.op == Op::Add || e.op == Op::Subtract || e.op == Op::Multiply || e.op == Op::Negate;
+    return !(arithmetic && overflow == Overflow::Accepted) && DecimalCanFail(e);
+  }
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;

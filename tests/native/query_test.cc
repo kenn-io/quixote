@@ -1662,7 +1662,7 @@ void QueriesOverFewRowsTakeFewThreads() {
   CHECK(contexts(join(twenty, twenty), {.max_contexts = 3}) == 3 && contexts(join(few, few), {.max_contexts = 3}) == 1);
 
   // Nobody knows how many rows these have.
-  const auto stream = session.FromSource(std::make_shared<WaitingSource>(FixtureBatch(schema, {{1}})));
+  const auto stream = session.FromSource(std::make_shared<WaitingSource>(FixtureBatch(schema, {{1}}))).Filter(Col("x").Less(Lit(int64_t{5})));
   const auto forever = detail::QueryAccess::Iterate(few, [](const Query& rows) { return rows; }, true);
   for (const auto& unknown : {stream, forever})
     CHECK(contexts(unknown) == 8 && contexts(join(few, unknown)) == 8 && contexts(unknown.UnionAll(few)) == 8);
@@ -1672,6 +1672,54 @@ void QueriesOverFewRowsTakeFewThreads() {
   for (int i = 0; i < 60; ++i) twice = twice.UnionAll(twice);
   CHECK(contexts(twice) == 8);
   CHECK(join(few, few).Collect().num_rows() == 10000);
+  detail::RowsPerContext() = in_tests;
+}
+
+// A step that only hands on columns takes a few microseconds, however many rows it has. More threads would only wake one
+// another: with 64 of them, 60 million rows took ten times as long as with one.
+void ColumnsThatAreHandedOnTakeOneThread() {
+  auto runtime = MakeTestRuntime({8, 1, 64 << 20});
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  Session session(runtime, 32 << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  // No query runs here, and only the number of rows matters. So the columns have one row, and the batches say more.
+  constexpr size_t rows = 10 * detail::kRowsPerContext;
+  const int64_t one = 1;
+  const Column numbers{Buffer::Copy(budget, std::as_bytes(std::span(&one, 1)))};
+  const auto texts = MakeStrings(budget, 1, 4, [](size_t) { return StringValue{"a"}; });
+  const auto pair = [&](bool nullable) {
+    const auto type = Type::Struct({{"n", Type::Int64, nullable, {}}});
+    Column column;
+    column.children = NestedColumns::Make(budget, type, 1, [&](size_t) { return numbers; });
+    return std::pair{type, column};
+  };
+  const auto [loose, loose_pairs] = pair(true);
+  const auto [strict, strict_pairs] = pair(false);
+  const Schema schema{{{"n", Type::Int64, false, {}}, {"t", Type::Utf8, true, {}}, {"p", loose, true, {}}, {"q", strict, true, {}}, {"r", loose, false, {}}}, {}};
+  const auto batch = MakeUncheckedBatch(budget, schema, rows, std::vector{numbers, texts, loose_pairs, strict_pairs, loose_pairs});
+  const auto table = Table::FromBatches(schema, {batch});
+  const auto threads = [&](const Query& query, bool collect = true) {
+    return detail::InputContexts(detail::QueryAccess::Data(query), {}, collect);
+  };
+  const auto all = session.FromTable(table);
+  for (const auto& query : {all.Select({Col("t"), Col("n").Alias("m")}), all.Select({Col("p")}), all.Select({Col("n")}).Limit(rows, 1)}) {
+    CHECK(threads(query) == 1 && threads(query, false) == 2);
+    CHECK(detail::InputContexts(detail::QueryAccess::Data(query), {.max_contexts = 1}, false) == 1);
+  }
+  // Each of these looks at the rows. The nulls of a required struct, or in one, are looked for row by row.
+  const auto some = Col("n").Less(Lit(int64_t{5}));
+  for (const auto& query : {all, all.Select({Col("q")}), all.Select({Col("r")}), all.Filter(some), all.Select({Col("t"), Col("n").Add(Col("n")).Alias("m")}),
+                            all.Select({Col("n").Sum().Alias("s")}), all.Sort({{"n"}}), all.Select({Col("n")}).Distinct(),
+                            all.Filter(some).Select({Col("t")}).Limit(rows)})
+    CHECK(threads(query) == 8 && threads(query, false) == 8);
+  CHECK(threads(session.FromTable(Table::FromBatches(schema, {})).Select({Col("n")}), false) == 1);
+  // The offsets of a stream are still to be checked, also in a column that the query leaves out.
+  const auto stream = [&](size_t columns) {
+    const Schema first{{schema.fields.begin(), schema.fields.begin() + ptrdiff_t(columns)}, {}};
+    return session.FromSource(std::make_shared<WaitingSource>(MakeUncheckedBatch(budget, first, rows, Columns(batch).first(columns))));
+  };
+  CHECK(threads(stream(1)) == 1 && threads(stream(1), false) == 2 && threads(stream(1).Filter(some)) == 8);
+  CHECK(threads(stream(2)) == 8 && threads(stream(2).Select({Col("n")})) == 8 && threads(stream(3)) == 8);
   detail::RowsPerContext() = in_tests;
 }
 
@@ -2446,6 +2494,7 @@ void ParallelSpillPublishRetryPreservesSource() {
       [invoke = std::move(invoke), output, &consumer_mutex, &seen, &seen_count,
        &batches_seen, &pressure, &wide_pad, &tiny_pad](QueryState& state, size_t index) {
         const auto res = invoke(state, index);
+        if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
         if (index == 0) {
           while (true) {
             std::optional<Batch> taken;
@@ -4240,6 +4289,7 @@ int main() {
     RUN(ExpressionScratchBudget());
     RUN(JoinsAndUnionsInTestsRunOnAllThreads());
     RUN(QueriesOverFewRowsTakeFewThreads());
+    RUN(ColumnsThatAreHandedOnTakeOneThread());
     RUN(LongTextsTakeThreadsForFewRows());
     RUN(UnionSourceLifetime());
     RUN(SelfJoinOfAStreamUnderAUnion());

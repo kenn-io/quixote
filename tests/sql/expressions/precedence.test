@@ -1,0 +1,64 @@
+# Which operator comes first, how names and keywords are written, and errors of expressions that nobody reads.
+
+statement ok
+CREATE TABLE lists AS SELECT [4, 5, 6] AS items
+
+query
+SELECT 50 - 8 - 3 * 2 + 12 // 3 // 2 AS value, 'a' || 'b' || 'c' AS label, NOT (1, 2, 3) != (1, 2, 3) AS same, 3 BETWEEN 1 + 1 AND 8 - 4 AND NULL IS NOT TRUE OR false AS ok,
+       'it''s' LIKE 'it%' AND 'x' IS DISTINCT FROM NULL AS matched, items[2]::BIGINT AS element
+FROM lists
+----
+value int64  label utf8  same boolean  ok boolean  matched boolean  element int64
+38           abc         true          true        true             5
+
+statement ok
+CREATE TABLE "Parts" AS SELECT {'SKU': 42} AS "Part"
+
+# Keywords and names can have any case. A result has the name as the query writes it, or as the table has it.
+query
+SeLeCt /* outer /* inner */ */ P.Part.SKU PartCode, .25 AS "Unit""Price", .25e1 AS Scale, STRUCT_PACK(MixedCase := 7) AS Details FROM Parts P
+----
+PartCode int64  "Unit\"Price" decimal128(2, 2)  Scale float64  Details struct<MixedCase: int64>
+42              0.25                            2.5            {MixedCase: 7}
+
+statement error Invalid
+SELECT 1; BadKeyword
+----
+'BadKeyword'
+
+# DuckDB rounds it.
+skipif duckdb
+statement error Invalid
+SELECT 1 LIMIT 1.0
+----
+LIMIT
+
+statement ok
+CREATE TABLE items AS SELECT * FROM (VALUES (0::BIGINT, 'bad', -9223372036854775807 - 1), (1, '2', 4)) AS t(i, txt, n)
+
+# An expression that can fail does so although nobody reads it, but only for the rows that are left. DuckDB leaves it out.
+skipif duckdb
+statement error Invalid
+SELECT i FROM (SELECT i, CAST(txt AS BIGINT) AS unused FROM items ORDER BY i) t
+----
+invalid cast
+
+# As above.
+skipif duckdb
+statement error Invalid
+SELECT i FROM (SELECT i, 10 // i AS unused FROM items ORDER BY i) t
+----
+division by zero
+
+# As above.
+skipif duckdb
+statement error Invalid
+SELECT i FROM (SELECT i, abs(n) AS unused FROM items ORDER BY i) t
+----
+overflow
+
+query
+SELECT i FROM (SELECT i, CAST(txt AS BIGINT) AS a, 10 // i AS b, abs(n) AS c FROM items WHERE i = 1 ORDER BY i) t
+----
+i int64
+1

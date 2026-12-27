@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // A plan holds the footers of its files, so it must not read a file that has changed since. The tests change real files between
 // planning and running, and while a stream reads them.
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,18 @@
 #include "test_platform.h"
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+// Stands in for that of the system, so that a read which must not wait can get nothing, as on Linux 5.9 and 5.10.
+namespace { std::atomic<unsigned> nothing_each = 0, no_wait_reads = 0; }  // 1: each read gets nothing. 3: each third one. 0: none.
+extern "C" ssize_t preadv2(int file, const iovec* ranges, int count, off_t offset, int flags) {
+  if (nothing_each && ++no_wait_reads % nothing_each == 0) return 0;
+  return syscall(SYS_preadv2, file, ranges, count, offset, 0, flags);
+}
 #endif
 
 using namespace quixote;
@@ -433,6 +446,29 @@ void AFileReplacedWhileItIsReadKeepsItsRows() {
   CHECK(rows == kGroups);
 }
 #endif
+
+#if defined(__linux__)
+// 0 is not the end of the file then. A file that has really become shorter is still an error.
+void AReadThatMustNotWaitGetsNothing() {
+  for (const unsigned each : {1, 2, 3}) {
+    nothing_each = each;
+    no_wait_reads = 0;
+    const Directory folder;
+    const auto paths = Files(folder, 3);
+    Engine engine;
+    engine.session.RegisterQuery("t", Scan(engine.session, paths));
+    const Planned planned(engine.session, paths.size());
+    CHECK(no_wait_reads >= each);
+    const auto path = folder.dir / "shorter";
+    Save(path, ManyGroups(1));
+    auto stream = Scan(engine.session, {path}).Stream({.max_contexts = 1});
+    CHECK(First(*stream.Next()) == 1);
+    fs::resize_file(path, fs::file_size(path) / 2);
+    (void)Fails(ErrorCode::IO, [&] { while (stream.Next()) {} });
+  }
+  nothing_each = 0;
+}
+#endif
 }  // namespace
 
 int main() {
@@ -451,5 +487,8 @@ int main() {
   RUN(AScanOfOneFileKeepsItOpen());
   RUN(APipeInPlaceOfTheFileIsNotOpened());
   RUN(AFileReplacedWhileItIsReadKeepsItsRows());
+#endif
+#if defined(__linux__)
+  RUN(AReadThatMustNotWaitGetsNothing());
 #endif
 }

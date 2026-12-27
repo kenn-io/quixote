@@ -259,6 +259,7 @@ struct ExternalSort {
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
+  size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
 };
@@ -923,7 +924,11 @@ class SortState {
     const auto rows = keys_ ? keys_->size() : order_.rows.size();
     emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), rows);
     const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
-    const std::size_t chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
+    auto& chunk_rows = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
+    // The next stage needs memory too. A window keeps such a batch and makes results that can be as large.
+    if (const auto bytes = EstimateEmitChunkBytes(chunk_rows), most = budget_->state()->limit / 8; bytes > most)
+      chunk_rows = std::max<std::size_t>(1, static_cast<std::size_t>(double(chunk_rows) * double(most) / double(bytes)));
+    const std::size_t chunk = chunk_rows;
     if (contexts_ <= 1 || remaining <= chunk || (external_ && external_->final_merge)) {
       emit_mode_.store(EmitMode::Serial, std::memory_order_release);
       return EmitMode::Serial;
@@ -1959,13 +1964,44 @@ class SortState {
   void ScheduleMerge() {
     auto& ext = *external_;
     // A single long string can exceed the normal frame target. Leave room for
-    // output and upstream work and reduce merge width for these runs.
+    // output and upstream work and reduce merge width for these runs. At the end of the input the steps below have given
+    // their memory back.
     const auto fan_in = std::clamp<size_t>(budget_->state()->limit / 2 / ext.largest_frame,
-                                            2, ExternalSort::max_fan_in);
+                                            2, input_finished_ ? ExternalSort::max_fan_in : ext.fan_in);
     const auto n = ext.runs.size();
-    if (!input_finished_ && (n < fan_in || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
-    ext.merge_count = std::min(n, fan_in);
+    if (!input_finished_) {
+      // All of one level, or a run that is already merged would be written again with every few new ones.
+      const auto newest = std::span(ext.runs).last(std::min(n, fan_in));
+      if (n < fan_in || !std::ranges::all_of(newest, [&](const auto& run) { return run.level == newest.back().level; })) return;
+    }
+    // At the end only so many that the last merge can take the rest. The newest runs are the shortest.
+    ext.merge_count = input_finished_ && n > fan_in ? std::min(fan_in, n - fan_in + 1) : std::min(n, fan_in);
     ext.final_merge = input_finished_ && n <= fan_in;
+  }
+
+  // A merge got no more memory while it held rows of `have` runs. A join below the sort can hold that now and give it back
+  // later. So begin again with half of these runs. Until the input ends, all merges then take only so many, but still of
+  // one level, so the rows are not written more often than that takes. False if there are no fewer to merge, or if the next
+  // stage has already got some of the rows.
+  bool MergeFewer(size_t have) {
+    auto& ext = *external_;
+    const auto count = std::max<size_t>(have / 2, 2);
+    if ((ext.emitted && ext.final_merge) || have < 2 || count >= ext.merge_count) return false;
+    const auto others = ext.runs.size() - count;
+    for (size_t i = ext.runs.size() - ext.merge_count; i < ext.runs.size(); ++i) {
+      auto& run = ext.runs[i];
+      run.row = 0;
+      if (i >= others && !ext.emitted) continue;  // This is still its first head.
+      run.head.reset();
+      run.reader = {};
+      run.eof = false;
+    }
+    ext.merge_count = count;
+    ext.final_merge = false;
+    ext.fan_in = count;
+    ext.emitted = 0;
+    ext.destination.reset();
+    return true;
   }
 
   InvokeResult MergeStep(QueryState& query) {
@@ -1979,11 +2015,17 @@ class SortState {
         std::lock_guard lock(output_->mutex);
         if (output_->batch) return output_->BlockProducer();
       }
-      for (auto& run : runs) {
+      for (size_t i = runs.size(); i--;) {  // The newest first: if there are fewer to merge, it is those.
+        auto& run = runs[i];
         if (run.head && run.row == run.head->num_rows()) run.head.reset();
         if (!run.head && !run.eof) {
-          query.StartIO(0, [this, &run] {
-            run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
+          query.StartIO(0, [this, &run, have = ext.emitted ? runs.size() : runs.size() - 1 - i] {
+            try {
+              run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
+            } catch (const EngineError& error) {
+              if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(have)) throw;
+              return;
+            }
             run.eof = !run.head;
             run.row = 0;
           });
@@ -2032,7 +2074,14 @@ class SortState {
           rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
         std::optional<Batch> batch;
         const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
-        if (!rows.empty()) batch.emplace(Materialize(rows, mode));
+        try {
+          if (!rows.empty()) batch.emplace(Materialize(rows, mode));
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(runs.size())) throw;
+          order_.rows.clear();
+          batches_.clear();
+          return InvokeResult::Ready;
+        }
         ext.emitted += order_.rows.size();
         order_.rows.clear();
         batches_.clear();
@@ -3053,7 +3102,7 @@ void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, ui
 }
 
 // Puts integer keys that follow one another in one word, as many as fit. A key alone keeps its own word
-// unless it has nulls, whose flag then shares the word with the value.
+// unless it has nulls, whose flag then shares the word with the value, or is the only one, for a compact index.
 void KeyOrder::Pack() {
   const auto integer = [&](std::size_t k) { return keys_[k].measured; };
   for (std::size_t first = 0; first < keys_.size();) {
@@ -3065,7 +3114,7 @@ void KeyOrder::Pack() {
       if (total + width > 64) break;
       total += width;
     }
-    if (end - first > 1 || (end - first == 1 && keys_[first].has_nulls)) {
+    if (end - first > 1 || (end - first == 1 && (keys_[first].has_nulls || keys_.size() == 1))) {
       keys_[first].packed = uint8_t(std::min<std::size_t>(end - first, UINT8_MAX));
       end = first + keys_[first].packed;
       for (auto k = first; k < end; ++k) {
@@ -3381,7 +3430,7 @@ bool KeyOrder::Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t
 }
 
 void KeyOrder::AllocateIndex() {
-  const auto& first = keys_.front();
+  auto& first = keys_.front();
   position_bits_ = row_bits_ + std::bit_width(batches_.size() - 1);
   const auto key_bits = first.bits + first.has_nulls + first.shift;
   // No later pass may need another word or a depth-first traversal.
@@ -3407,6 +3456,21 @@ void KeyOrder::AllocateIndex() {
     slices_.resize(active_);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
+    // One integer without nulls sorts faster unmeasured. But only its range shows whether a compact index will do, which
+    // takes half as much.
+    if (keys_.size() == 1 && !first.measured && (first.kind == Kind::Signed || first.kind == Kind::Unsigned)) {
+      if (entries_) wide.deallocate(std::exchange(entries_, nullptr), count_);
+      if (scratch_) wide.deallocate(std::exchange(scratch_, nullptr), count_);
+      std::pmr::vector<Shared>(resource_).swap(level_);
+      std::pmr::vector<Range>(resource_).swap(next_level_);
+      try {
+        ranges_.assign(active_, {UINT64_MAX, 0});
+        first.measured = true;
+        return;
+      } catch (const EngineError& no_ranges) {
+        if (no_ranges.code() != ErrorCode::ResourceLimit) throw;
+      }
+    }
     // Without histograms keep the serial passes and their fixed offsets.
     std::pmr::vector<Start>(resource_).swap(starts_);
     std::pmr::vector<Shared>(resource_).swap(level_);
@@ -3831,12 +3895,12 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
             }
           }
           if (build_batch_ < batches_.size()) break;
+          if (ranges_.empty()) AllocateIndex();
           if (!ranges_.empty()) {
             position_ = 0;
             phase_ = Phase::Measure;
             return Status::Parallel;
           }
-          AllocateIndex();
           if (!slices_.empty()) {
             if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
             active_ = 0;

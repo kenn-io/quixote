@@ -976,6 +976,47 @@ void SlicesMeasureAcrossUnevenBatches() {
         }
 }
 
+// One integer without nulls sorts in a wide index, which needs no range of the keys. Where that does not fit, a compact
+// index of half the size does, if the position of a row and the range of the keys share a word.
+void OneKeyNeedsHalfTheMemoryAtLeast() {
+  using namespace quixote::detail;
+  const std::vector<std::size_t> sizes{0, 7000, 1, 0, 9000};
+  for (const bool descending : {false, true})
+    for (const bool reverse : {false, true})
+      for (const int64_t spread : {int64_t{1}, int64_t{1} << 50}) {
+        const auto value = [&](std::size_t row, std::size_t) { return (int64_t(row * 7919 % 5000) - 2500) * spread; };
+        const KeyBatches input(sizes, 1, false, reverse, value);
+        std::vector<std::pair<int64_t, std::size_t>> expected;
+        std::size_t made = 0;
+        for (std::size_t b = 0; b < sizes.size(); ++b)
+          for (std::size_t r = 0; r < sizes[b]; ++r, ++made)
+            expected.emplace_back(descending ? -value(made, 0) : value(made, 0), input.first[b] + r);
+        std::ranges::sort(expected);
+        const std::array keys{KeyOrder::Key{0, Type::Int64, descending, false}};
+        // Whether the index is compact, or nothing if the sort needs more memory. Slices take 4 KiB at most.
+        const auto sort = [&](std::size_t bytes_per_row) -> std::optional<bool> {
+          const auto ledger = std::make_shared<MemoryLedger>();
+          auto budget = std::make_shared<QueryBudget>(ledger, bytes_per_row * input.rows + (32 << 10));
+          std::optional<bool> compact;
+          try {
+            BudgetResource resource(budget);
+            KeyOrder order(&resource, keys, input.batches, input.numbers, 2048);
+            std::pmr::vector<SortRow> rows(&resource);
+            FinishKeyOrder(order, rows, input.rows, true);
+            for (std::size_t i = 0; i < input.rows; ++i)
+              CHECK(input.first[order[i].batch] + order[i].row == expected[i].second);
+            compact = order.compact();
+          } catch (const EngineError& error) {
+            CHECK(error.code() == ErrorCode::ResourceLimit);
+          }
+          CHECK(ledger->stats().working_live_bytes == 0);
+          return compact;
+        };
+        CHECK(sort(2 * sizeof(SortRow)) == false);
+        CHECK(sort(sizeof(SortRow)) == (spread == 1 ? std::optional(true) : std::nullopt));
+      }
+}
+
 // Half a million tied pairs once queued one range each, which took a third
 // more memory than the index and its scratch copy. The sort has to fit a
 // budget with room for those two and little else.
@@ -2695,6 +2736,7 @@ void ParallelTopKTests() {
     auto query = RuntimeAccess::Start(session, [invoke = std::move(invoke), output, collect, &streamed, &out_mutex](
                                                    QueryState& state, size_t index) {
       const auto res = invoke(state, index);
+      if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
       if (collect) {
         bool ready = false;
         {
@@ -2896,6 +2938,7 @@ void ParallelTopKWideRowBudgetTests() {
         auto query = RuntimeAccess::Start(session,
             [invoke = std::move(invoke), output, collect, &streamed, &out_mutex](QueryState& state, size_t index) {
               const auto res = invoke(state, index);
+              if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
               if (collect) {
                 bool ready = false;
                 {
@@ -3127,6 +3170,7 @@ void ParallelTopKWideRowBudgetTests() {
               }
             }
             const auto res = invoke(state, index);
+            if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
             if (collect) {
               bool ready = false;
               {
@@ -4756,6 +4800,7 @@ void Sorts() {
   KeyOrderSpreadsBatchWorkOverSteps();
   ParallelSortNeedsNoMoreThanTheSerialOne();
   SlicesMeasureAcrossUnevenBatches();
+  OneKeyNeedsHalfTheMemoryAtLeast();
   SortedRowsCopyWithoutRoomForTheBatchTable();
   MergeWorkspaceUsesQueryBudget();
 }

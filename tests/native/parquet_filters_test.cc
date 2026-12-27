@@ -90,7 +90,9 @@ void EntriesOfTexts() {
            // This one also bounds the sort key of a top-k.
            "i > 100 AND (s IS NULL OR s LIKE '%3%')",
            // A filter over both columns keeps them as text.
-           "substr(s, 3, 1) = substr(u, 2, 1)", "substr(s, 3, 1) = '2' AND s > u", "length(s) < 0"})
+           "substr(s, 3, 1) = substr(u, 2, 1)", "substr(s, 3, 1) = '2' AND s > u", "length(s) < 0",
+           // Patterns and lists on the text as it is.
+           "s = ''", "s <> ''", "s LIKE 'k-_1%'", "s LIKE 'k!-1_' ESCAPE '!'", "s NOT LIKE '%x' AND s <> ''", "s ILIKE 'K-É'", "regexp_matches(s, '^k-.*x$')", "s IN ('k-01', 'k-é', '', NULL)", "s NOT IN ('k-01', NULL)"})
     for (const std::string& query : Lines{"SELECT i FROM {} WHERE " + filter + " ORDER BY i", "SELECT i, s, u FROM {} WHERE " + filter + " ORDER BY i",
                                     "SELECT count(*) AS n, min(s) AS a, sum(octet_length(s)) AS b FROM {} WHERE " + filter,
                                     // The scan returns lengths and no text.
@@ -109,6 +111,59 @@ void EntriesOfTexts() {
     }
   }
   for (const size_t threads : {1, 3}) answers.Check("an index", {Indexed(rows, 400, 30)}, threads);
+}
+
+// --- Texts and numbers that are stored as differences. ---
+
+// Texts without a length between them. Neighbors spell "google" across their border, also with an empty text or a NULL between them.
+void NeighborsThatSpellAWord() {
+  const std::string cycle = "'goo', 'gle', '', 'google', 'xgoo', NULL, 'gle.org', 'a google b google', 'goog', NULL, 'le', "
+                            "'https://www.example.org/a/long/path/that/does/not/fit/in/one/vector/google', 'GOOGLE', 'ogoogl', 'e'";
+  Lines queries;
+  for (const std::string filter : {"s LIKE '%google%'", "s NOT LIKE '%google%'", "s LIKE 'goo%'", "s LIKE '%gle'", "s = ''", "s <> ''", "s = 'google'", "s IN ('gle', 'goog', 'absent')",
+                                   "s LIKE '%google%' AND s <> 'google'", "s = 'absent'"})
+    for (const std::string& query : Lines{"SELECT count(*) AS n FROM {} WHERE " + filter, "SELECT i, other FROM {} WHERE " + filter + " ORDER BY i", "SELECT s, i FROM {} WHERE " + filter + " ORDER BY i",
+                                    // The second filter starts from the rows that the first one leaves.
+                                    "SELECT s, i FROM {} WHERE other LIKE '%7%' AND " + filter + " ORDER BY i"})
+      queries.push_back(query);
+  for (const bool nulls : {false, true}) {
+    // The 15 values are an odd number, and so are the 13 without NULL. So each comes at every place of a word of 64 rows.
+    const auto rows = [&] {
+      Session session(MakeTestRuntime({.cpu_threads = 1}));
+      return session.Sql("SELECT row_number() OVER (ORDER BY i) - 1 AS i, s, 'payload ' || i * 7919 AS other FROM (SELECT i, [" + cycle + "][1 + i % 15] AS s FROM range(1200) AS q(i)) AS a" +
+                         (nulls ? "" : " WHERE s IS NOT NULL") + " ORDER BY i").Collect();
+    }();
+    const Answers answers(rows, queries);
+    for (const auto coding : {Coding::DeltaLength, Coding::DeltaBytes})
+      for (const bool version_2 : {false, true}) {
+        auto columns = PagesOf(rows, {.coding = coding, .required = nulls ? Lines{"i"} : Lines{"i", "s"}});
+        // Pages of three sizes end at different rows, so one batch has parts of several.
+        columns[0].coding = Coding::Plain;
+        for (size_t c = 0; c < 3; ++c) columns[c].page_rows = std::array{250, 97, 37}[c];
+        answers.Check(coding == Coding::DeltaLength ? "lengths" : "prefixes", {MakeFile(columns, {.version_2 = version_2})}, version_2 ? 3 : 1);
+        answers.Check("one page", {MakeFile(PagesOf(rows, {.coding = coding}), {.version_2 = version_2})}, 1);
+      }
+  }
+}
+
+// Few and many rows on both sides of the blocks that a reader takes at once. Neighbors are far apart, so their differences are wide.
+void SelectedRowsOfDeltas() {
+  const auto rows = Make("SELECT i, CASE WHEN i % 7 = 2 THEN NULL ELSE CAST(n AS INTEGER) END AS a, n * 4000000007 AS b, DATE '1970-01-01' + CAST(n % 40000 AS INTEGER) AS day, CAST(n AS DECIMAL(12, 2)) AS price, "
+                         "lpad(CAST(i AS VARCHAR), 60, '0') AS s, CAST(i IN (0, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 4999) AS BIGINT) AS edges, CAST(i = 4500 AS BIGINT) AS late, CAST(i % 611 = 7 AS BIGINT) AS few, "
+                         "i % 2 AS half, CAST(i NOT IN (3, 1024, 3000) AS BIGINT) AS most, CAST(i % 7 = 2 AS BIGINT) AS nulls, 0 AS none "
+                         "FROM (SELECT i, (i * 2654435761) % 2147483648 - 1073741824 AS n FROM range(5000) AS q(i)) AS x ORDER BY i");
+  Lines queries;
+  for (const std::string column : {"edges", "late", "few", "half", "most", "nulls", "none"}) queries.push_back("SELECT a, b, day, price, s FROM {} WHERE " + column + " = 1 ORDER BY i");
+  const Answers answers(rows, std::move(queries));
+  for (const auto coding : {Coding::Deltas, Coding::WideDeltas})
+    for (const size_t page_rows : {size_t{3001}, SIZE_MAX}) {
+      auto columns = PagesOf(rows, {.decimals_as_integers = true});
+      for (size_t c = 1; c < 5; ++c) columns[c].coding = coding, columns[c].page_rows = page_rows;
+      // Shorter pages of the text, so that a page of numbers is read in several parts. With one page for each column, all rows are read
+      // at once, and whole blocks are passed over.
+      if (page_rows < rows.num_rows()) columns[5].page_rows = 480;
+      answers.Check(coding == Coding::Deltas ? "narrow differences" : "wide differences", {MakeFile(columns)}, 2);
+    }
 }
 
 // --- Filters that the footer settles for a whole row group. The scan still tests them where a range begins and ends. ---
@@ -131,6 +186,18 @@ void SettledRowGroups() {
                                       "SELECT kind, count(*) AS n, max(value) AS m FROM {} WHERE " + range + more + " GROUP BY kind ORDER BY kind",
                                       "SELECT id, ts, price, seq FROM {} WHERE " + range + more + " ORDER BY id LIMIT 300"})
         queries.push_back(query);
+  // Different row groups settle each of two conditions, and other stages take the rows.
+  const std::string keys = "(SELECT range * 13 AS k FROM range(462)) AS keys", where = " WHERE seq > -2700 AND seq < 2100";
+  for (const std::string condition : {"seq > -2700 AND ts < TIMESTAMP '2024-01-03 12:00:00' AND w > CAST('10000000000000000000000100' AS DECIMAL(30, 0))", "seq < -2300 OR price > 100",
+                                      "(seq < -2300 OR price > 100) AND seq <> 40", "holes >= 0 AND holes < 5500 AND id < 5300"})
+    queries.push_back("SELECT sum(value) AS v, count(*) AS n FROM {} WHERE " + condition);
+  for (const std::string& query : Lines{"SELECT sum(value) AS v, count(*) AS n FROM {} JOIN " + keys + " ON id = k" + where, "SELECT sum(value) AS v, count(*) AS n FROM {} JOIN " + keys + " ON id = k WHERE id > 620 AND id < 5100",
+                                  "SELECT * FROM {}" + where + " ORDER BY value DESC, id LIMIT 20", "SELECT id, value FROM {}" + where + " ORDER BY seq DESC, id LIMIT 5",
+                                  "SELECT id, seq, ts, price FROM {}" + where + " AND ts > TIMESTAMP '2024-01-01 03:00:00' ORDER BY id, ts", "SELECT sum(seq) AS s, max(price) AS p FROM {}" + where + " AND price > 20",
+                                  // The scan tests the keys of the subquery itself, on a column that it does not deliver.
+                                  "SELECT sum(value) AS v, count(*) AS n FROM {} WHERE id IN (SELECT k FROM " + keys + ") AND id > 620 AND id < 5100", "SELECT sum(value) AS v FROM {} WHERE id IN (SELECT k FROM " + keys + " WHERE k % 5 = 0) AND id >= 0",
+                                  "SELECT sum(value) AS v FROM {} WHERE id NOT IN (SELECT k FROM " + keys + ") AND id >= 100", "SELECT id FROM {}" + where + " ORDER BY id LIMIT 10 OFFSET 1000", "SELECT count(DISTINCT value) AS n FROM {}" + where})
+    queries.push_back(query);
   const auto file = [&](bool integers) { return MakeFile(PagesOf(rows, {.decimals_as_integers = integers, .statistics = true}), {.group_rows = 500}); };
   const Answers once(rows, queries), twice(rows, queries, "(SELECT * FROM rows UNION ALL SELECT * FROM rows) AS both_files");
   once.Check("plain", {file(false)}, 4);
@@ -138,6 +205,29 @@ void SettledRowGroups() {
   once.Check("one row group", {Indexed(rows, 6000, 50)}, 4);
   // The files store the decimals in different ways.
   twice.Check("two files", {file(true), file(false)}, 4);
+}
+
+// The column of a filter is read only in the row groups at the ends of its range, and the profile counts all rows all the same.
+void OnlyTheEndsOfARangeAreRead() {
+  const auto rows = Make("SELECT i AS id, i - 3000 AS seq, CASE WHEN i >= 1000 AND i < 1500 AND i % 7 = 0 THEN NULL ELSE i END AS holes, CAST(i // 10 AS DECIMAL(12, 2)) AS price, i * 7919 % 1001 AS value FROM range(6000) AS q(i) ORDER BY i");
+  Session session(MakeTestRuntime({.cpu_threads = 4}));
+  session.RegisterTable("rows", rows);
+  session.RegisterQuery("t", ScanParquet(session, {InMemory(MakeFile(PagesOf(rows, {.statistics = true}), {.group_rows = 500}))}));
+  for (const auto& [condition, read, ends] : {std::tuple<std::string, uint64_t, uint64_t>{"seq > -2700 AND seq < 2100", 11, 2}, {"id > 1440", 10, 1}, {"holes > 700", 11, 2},  // One of the two has a NULL.
+                                              {"price < 555.5", 12, 1}, {"seq > -2700 AND id < 4380", 9, 2}}) {
+    const auto got = session.Sql("SELECT sum(value) AS v FROM t WHERE " + condition).Collect({.profile = true});
+    CHECK(Exact(got) == Exact(session.Sql("SELECT sum(value) AS v FROM rows WHERE " + condition).Collect()));
+    uint64_t pages = 0, kept = 0;
+    const auto profile = got.profile();
+    for (const auto& op : profile->operators) {
+      if (op.name == "ParquetScan") pages += op.pages_total - op.pages_pruned;
+      if (op.name != "Filter") continue;
+      CHECK(op.rows_in <= rows.num_rows());
+      kept = op.rows_out;
+    }
+    CHECK(pages == read + ends);
+    CHECK(Exact(session.Sql("SELECT count(*) AS n FROM rows WHERE " + condition).Collect()) == Exact(session.Sql("SELECT CAST(" + std::to_string(kept) + " AS BIGINT) AS n").Collect()));
+  }
 }
 
 // Conditions that the statistics settle: one that holds for every row, or for none. Also for the first characters of a text.
@@ -185,6 +275,9 @@ void SettledConditions() {
 int main() {
   for (const auto& kind : kKinds) RUN(PagesWithoutAMatch(kind));
   RUN(EntriesOfTexts());
+  RUN(NeighborsThatSpellAWord());
+  RUN(SelectedRowsOfDeltas());
   RUN(SettledRowGroups());
+  RUN(OnlyTheEndsOfARangeAreRead());
   RUN(SettledConditions());
 }

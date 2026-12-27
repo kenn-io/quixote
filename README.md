@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/user/assets/logo.svg" width="160" height="160" alt="Quixote logo">
+  <img src="https://quixote.sh/assets/logo.svg" width="160" height="160" alt="Quixote logo">
 </p>
 
 <h1 align="center">Quixote</h1>
 
 <p align="center">
   <a href="https://quixote.sh/cpp/"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://github.com/kenn-io/quixote/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://quixote.sh/"><img src="https://img.shields.io/badge/Docs-quixote.sh-blue" alt="Docs"></a>
   <a href="https://discord.gg/fDnmxB8Wkq"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&amp;logoColor=white" alt="Discord"></a>
 </p>
@@ -25,7 +25,7 @@ SQL. Quixote runs it on as many threads as you give it, and also ships an ADBC
 driver.
 
 <p align="center">
-  <img src=".github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
+  <img src="https://raw.githubusercontent.com/kenn-io/quixote/d5df65f4c9c06d11002dbc2451b9e091a14032dd/.github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
 </p>
 
 > **Alpha software.** Quixote is an alpha release (`0.5.1`), and its APIs will
@@ -58,7 +58,7 @@ driver.
 ## Built by coding agents
 
 Quixote is also a research project. AI coding agents wrote most of its code
-under the rules in [AGENTS.md](AGENTS.md). Every change starts with a failing
+under the rules in [AGENTS.md](https://github.com/kenn-io/quixote/blob/main/AGENTS.md). Every change starts with a failing
 test, every benchmark answer is checked against a reference, every timing run
 happens on a quiet machine, and results that go badly stay in the record. A
 maintainer reviews and merges the work.
@@ -156,7 +156,7 @@ the release. The release has
 
 - Documentation: [quixote.sh](https://quixote.sh/)
 - Benchmarks: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
-- For collaborators: [contributor guide](docs/contributor-guide.md) · [open `agent-ready` issues](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
+- For collaborators: [contributor guide](https://github.com/kenn-io/quixote/blob/main/docs/contributor-guide.md) · [open `agent-ready` issues](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 - Agent exports: [llms.txt](https://quixote.sh/llms.txt) · [llms-full.txt](https://quixote.sh/llms-full.txt)
 - Examples: `examples/` and `benchmarks/tpch/`
 
@@ -164,12 +164,12 @@ the release. The release has
 
 We welcome bug reports and feature requests from everyone. To protect our users'
 security, we accept pull requests only from trusted collaborators, so please do
-not send unsolicited ones. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to
+not send unsolicited ones. See [CONTRIBUTING.md](https://github.com/kenn-io/quixote/blob/main/CONTRIBUTING.md) for how to
 report a problem, request a feature, or become a collaborator.
 
 ## License
 
-Quixote is released under the [MIT License](LICENSE). A few files adapted from
+Quixote is released under the [MIT License](https://github.com/kenn-io/quixote/blob/main/LICENSE). A few files adapted from
 Apache Arrow keep the Apache License 2.0, and the bundled libraries keep their
-own licenses. [NOTICE](NOTICE) lists them. Contributions are accepted under the
+own licenses. [NOTICE](https://github.com/kenn-io/quixote/blob/main/NOTICE) lists them. Contributions are accepted under the
 MIT License.

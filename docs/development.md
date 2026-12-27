@@ -255,6 +255,10 @@ Platform differences the build handles:
 - `cmake/msvc_int128_packing.h` is included first in every C++ source. MSVC's
   headers pack standard-library types to 8 bytes, which would place `__int128`
   members of `std::optional` and similar types where clang's aligned loads fault.
+- The wheel and the `windows` preset link the C++ runtime statically
+  (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`). Its DLLs come only with the Visual C++
+  Redistributable, and without them `import quixote` fails. The C runtime stays the one of
+  Windows. `scripts/windows_wheels.py` refuses a wheel that needs other DLLs.
 - Core links compiler-rt's builtins library for 128-bit division and
   conversions; the SDK installs a copy as `quixote_builtins.lib`.
 - Test executables reserve an 8 MiB stack, as Linux gives its main thread. With
