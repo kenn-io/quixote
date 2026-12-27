@@ -150,6 +150,24 @@ def test_a_table_has_a_row_for_each_engine_and_for_the_files_that_change_it(data
 No row for `v2`, because it changes the total by no more than the rounds differ: Quixote SQL, Quixote SQL 0.5.1, Quixote plans, Quixote plans 0.5.1, ClickHouse local, chDB, DataFusion, Polars plans."""
 
 
+def test_a_page_can_show_one_version_of_quixote(data: Path):
+    for suite in (data / "set").glob("*/*/release-round-*"):
+        shutil.move(suite, data / "before" / suite.relative_to(data / "set"))
+    # The third round is from a later commit, which a control found to be as fast.
+    later = "c" * 40
+    change(round_of(data, part="main", number=3), lambda suite: suite["source"].update(commit=later))
+    toml = (data / "published.toml").read_text().replace('release = "0.5.1"\n', "")
+    (data / "published.toml").write_text(toml)
+    with pytest.raises(ValueError, match=f"ran from {later}"):
+        publish.collect(data)
+    (data / "published.toml").write_text(f'also = ["{later}"]\n' + toml)
+    summary = publish.collect(data)
+    table = publish.render(f"threads {WARM}", summary)
+    assert "| Quixote SQL main (aaaaaaaa) | v1 | 2.22 s | 13.33 s |\n| Quixote plans main (aaaaaaaa) | v1 | 2.00 s | 12.00 s |" in table
+    assert "0.5.1" not in table + publish.render(f"settings {WARM}/v1 64", summary) + publish.render("reads tpch-100", summary)
+    assert [commit[2:10] for commit in publish.render("commit", summary).split(" and ")] == ["aaaaaaaa", "cccccccc"]
+
+
 def test_the_released_version_does_not_pass_for_the_development_build(data: Path):
     for threads in (64, 8):
         path = round_of(data, number=2) / result_name(NEXT, threads, WARM_SESSION)

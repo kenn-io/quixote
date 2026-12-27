@@ -9,7 +9,9 @@ that a reader could not trust. It then writes them between markers in the pages:
   uv run --no-sync python scripts/publish_benchmarks.py check
 
 `published.toml` on that branch names the directories of one set of measurements, and the
-release and the commit of Quixote that they compare. Every suite in these directories
+commit of Quixote that they measure (`main`). With `release` the tables also have the last
+release, to compare the two. `also` names commits that count as `main`, because a control
+showed that they take the same time. Every suite in these directories
 counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
 says what a set needs, and here an incomplete one is an error. A set has all machines, unless
 `machines` in that file names those whose results are ready. An engine's own client runs only on
@@ -111,12 +113,12 @@ def _new_version(spec: dict) -> str:
 
 
 def _name(engine: str, commit: str, spec: dict) -> str:
-    """The name of an engine in the tables. Quixote is there twice: its release, and one commit of main."""
-    if engine not in QUIXOTE or same_engine(commit, spec["main"]):
+    """The name of an engine in the tables. Quixote can be there twice: one commit of main, and the last release beside it."""
+    if engine not in QUIXOTE or any(same_engine(commit, known) for known in (spec["main"], *spec.get("also", []))):
         return engine
-    if same_engine(commit, f"v{spec['release']}"):
-        return f"{engine}@{spec['release']}"
-    raise ValueError(f"{engine} ran from {commit}, which is neither the release {spec['release']} nor main at {spec['main']}")
+    if (release := spec.get("release")) and same_engine(commit, f"v{release}"):
+        return f"{engine}@{release}"
+    raise ValueError(f"{engine} ran from {commit}, which is neither the release {release} nor main at {spec['main']}")
 
 
 def _runs(runs: list[dict]) -> str:
@@ -244,11 +246,13 @@ def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
             {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
 
 
-def _missing(tables: dict, clients: dict, release: str, machines: list[Machine]) -> list[str]:
+def _missing(tables: dict, clients: dict, release: str | None, machines: list[Machine]) -> list[str]:
     """What the set lacks to be complete, on any of these machines."""
     found = []
     for machine in machines:
         for cell in cells(machine):
+            if cell.part == RELEASE and not release:
+                continue
             engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
             name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
             result = engines.get(name, {}).get("threads", {}).get(str(cell.threads), {})
@@ -272,7 +276,7 @@ def collect(data: Path) -> dict:
     # Someone who knows the other engines has to have looked at how we ran them.
     if not (data / spec["review"]).read_text().strip():
         raise ValueError(f"{spec['review']} is empty")
-    if same_engine(spec["main"], f"v{spec['release']}"):
+    if "release" in spec and same_engine(spec["main"], f"v{spec['release']}"):
         raise ValueError(f"main at {spec['main']} is the same engine as the release {spec['release']}, so there is nothing to compare")
     older = older_results(data / spec["older"]) if "older" in spec else {}
     machines = _machines(spec)
@@ -383,9 +387,9 @@ def collect(data: Path) -> dict:
             if not any(defaults in t["engines"] for n, t in tables.items()
                        if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
-    if lacking := _missing(tables, clients, spec["release"], machines):
+    if lacking := _missing(tables, clients, spec.get("release"), machines):
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
-    return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec["release"], "main": spec["main"],
+    return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec.get("release"), "main": spec["main"], "also": spec.get("also", []),
             "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
 
 
@@ -460,9 +464,9 @@ class Pages:
         unless the caller asks for `both`.
         """
         tables = {files: self.summary["tables"].get(f"{place}/{files}", {}).get("engines", {}) for files in ("v1", "v2")}
-        rows = []
+        rows, release = [], self.summary["release"]
         for shown in SHOWN:
-            for engine in (shown, f"{shown}@{self.summary['release']}") if shown in QUIXOTE else (shown,):
+            for engine in (shown, f"{shown}@{release}") if shown in QUIXOTE and release else (shown,):
                 if shown in TPCH_ONLY and place.startswith("clickbench"):
                     continue
                 v1, v2 = (tables[files].get(engine) for files in ("v1", "v2"))
@@ -618,8 +622,8 @@ class Pages:
                           f"- [Review of the settings]({blob}/{self.summary['review']})"])
 
     def commit(self) -> str:
-        """The commit of main that these results come from. A version alone would not say what was measured."""
-        return f"[`{self.summary['main'][:8]}`]({BRANCH.split('/tree/')[0]}/commit/{self.summary['main']})"
+        """The commits of main that these results come from. A version alone would not say what was measured."""
+        return " and ".join(f"[`{commit[:8]}`]({BRANCH.split('/tree/')[0]}/commit/{commit})" for commit in (self.summary["main"], *self.summary["also"]))
 
     def time(self, table: str, threads: str, engine: str) -> str:
         return _seconds(self._time(table, threads, engine)["total_s"])
