@@ -8,7 +8,7 @@ rejected attempts up to December 25, 2026 are in
 [an old log](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md),
 each for the commit it names. Later ones are in the text of their pull requests.
 
-`0.5.1` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
+`0.6.0` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
 Linux and macOS, a SQL frontend and an ADBC 1.1 driver. Open priorities are
 tracked as `agent-ready` GitHub issues, led by SQL query planning and scaling
 past 32 cores. Keep the Python, C++, SQL and ADBC APIs, installed-artifact

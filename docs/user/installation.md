@@ -11,18 +11,11 @@ Install Quixote as a Python package, ADBC driver, or C++ SDK. Put
 `quixote-engine` in its own virtual environment and import it as `quixote`. An
 unrelated web framework uses the same import name.
 
-!!! note "This guide describes the `main` branch"
-
-    The latest release, 0.5.1, cannot do all of it: recursive queries, `MERGE`,
-    window frames and `asof_join`, for example, need a
-    [build from source](#python-from-source). See also the
-    [guide of 0.5.1](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
-
 ## Python wheel
 
-Release 0.5.1 has wheels for CPython 3.11 through 3.14 on Linux x86-64
+Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
-The next release adds CPython 3.15. The wheel has no Python dependencies. Add
+The wheel has no Python dependencies. Add
 `pyarrow` to run the examples, which pass PyArrow batches and tables.
 
 === "uv"
@@ -95,9 +88,9 @@ Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building
 `examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python. The
 Parquet target bundles its codecs.
 
-On Linux, link your program with the GCC that built the SDK, or a newer one. The
-program then needs the glibc of the system that you build on, or a newer one: 2.38 for
-Ubuntu 24.04.
+On Linux, link your program with the GCC that built the SDK, or a newer one. A
+program that you build on a new system may not start on an older one: built on
+Ubuntu 24.04, it needs glibc 2.38 or newer.
 
 ### Optional CMake components
 

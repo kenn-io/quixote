@@ -19,13 +19,6 @@ rules, and a maintainer reviews every change.
 
 </div>
 
-!!! note "This guide describes the `main` branch"
-
-    The latest release, 0.5.1, cannot do all of it: recursive queries, `MERGE`,
-    window frames and `asof_join`, for example, need a
-    [build from source](installation.md#python-from-source). See also the
-    [guide of 0.5.1](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
-
 ## Benchmarks
 
 Every query in both suites runs on local Parquet files and is verified against
@@ -230,7 +223,7 @@ Perfetto and OTLP.
 ## Status
 
 Quixote is alpha software and runs on a single machine. The latest release is
-`0.5.1`. The Python, C++, and SQL APIs will change as development continues (see
+`0.6.0`. The Python, C++, and SQL APIs will change as development continues (see
 [SQL optimizer and known limits](sql.md#query-optimizer)).
 
 For coding agents, the full site is published as [llms.txt](llms.txt) and

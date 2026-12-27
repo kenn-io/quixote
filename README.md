@@ -28,7 +28,7 @@ driver.
   <img src="https://raw.githubusercontent.com/kenn-io/quixote/d5df65f4c9c06d11002dbc2451b9e091a14032dd/.github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
 </p>
 
-> **Alpha software.** Quixote is an alpha release (`0.5.1`), and its APIs will
+> **Alpha software.** Quixote is an alpha release (`0.6.0`), and its APIs will
 > change.
 
 ## What you can do
@@ -144,13 +144,10 @@ uv run --no-project --python .venv/bin/python sales.py
 
 On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
 
-Release 0.5.1 has wheels for CPython 3.11 through 3.14 on Linux x86-64
-(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. The
-next release adds CPython 3.15. See the
+Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
+(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. See the
 [installation guide](https://quixote.sh/installation/) for source builds and the
-C++20 SDK. The documentation describes the `main` branch, which can do more than
-the release. The release has
-[its own guide](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
+C++20 SDK.
 
 ## Links
 
