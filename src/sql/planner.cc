@@ -2574,6 +2574,12 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
       .Sort({{rank}}).Select(std::move(output));
 }
 
+// Whether nothing in the arguments of an aggregate can fail for a row.
+bool ReadsWhatCannotFail(const std::shared_ptr<const detail::BoundExpr>& aggregate) {
+  const auto safe = [](const auto& part) { return !part || !detail::CanFailOnAnyRow(*part); };
+  return safe(aggregate->left) && safe(aggregate->right) && safe(aggregate->otherwise) && std::ranges::all_of(aggregate->fields, safe);
+}
+
 // Groups below the joins that only look up what describes a group, and joins
 // those tables to the groups afterwards. `SELECT c.id, c.name, sum(o.amount)
 // FROM orders o JOIN customer c ON o.cust = c.id GROUP BY c.id, c.name` then
@@ -2588,7 +2594,9 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
 //     group finds the same row or none, and grouping by those columns and the
 //     keys that are left splits the rows exactly as before;
 //   - no key from the looked-up input is floating-point or nested: it now comes
-//     out as stored, and grouping would have folded -0.0 into 0.0.
+//     out as stored, and grouping would have folded -0.0 into 0.0;
+//   - nothing in the arguments of the aggregates can fail, as a cast of a text
+//     can: the grouping now also computes them for rows that the join drops.
 // A group whose lookup finds nothing is dropped by the inner join, as its rows
 // were before. Joins are taken out from the top while that holds.
 //
@@ -2678,6 +2686,7 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
     }
     for (const auto& aggregate : genv.aggs) values.push_back(aggregate.agg_expr);
     grouped = rows.query.GroupBy(std::move(compared), std::move(values));
+    if (!std::ranges::all_of(detail::QueryAccess::Data(*grouped).plan->values, ReadsWhatCannotFail)) return std::nullopt;
   }
   std::vector<std::string> columns = keys;
   for (const auto& aggregate : genv.aggs) columns.push_back(aggregate.physical);
