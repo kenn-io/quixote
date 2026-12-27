@@ -87,6 +87,11 @@ fit the query budget together with its result, or the query raises
 | Map | Ordered key-value pairs with required keys. Values can be nullable. |
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
 
+A sum of integers is added up exactly, also in a window. If the total does not fit
+into 64 bits, the query fails, whatever the order of the rows. To get such a total,
+cast the values first: `qe.col("x").cast(qe.Type.decimal128(38, 0)).sum()`. A group that a later
+filter drops can cause the error, too.
+
 A null list and an empty list are distinct. List length counts null elements.
 Python and C++ count the elements of a list in two ways, and SQL only from 1. A
 negative number counts from the end everywhere. For the list `[10, 20]`:
@@ -494,9 +499,8 @@ with a null shows the mean so far. Rows with equal order keys count one after th
 other. An infinity or NaN stays in all later results of its partition. The function takes
 no notice of the frame.
 
-Integer and decimal totals over a
-moving frame are exact. A floating-point sum, average or variance adds up only
-the values in its frame, so a NaN, an infinity or a much larger number leaves
+Integer and decimal totals over a moving frame are exact. A floating-point sum,
+average or variance adds up only the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
