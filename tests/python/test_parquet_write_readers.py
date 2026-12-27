@@ -27,7 +27,7 @@ KINDS = {
 }
 ORDERS = {"in order": lambda i, generator: i, "mixed": lambda i, generator: generator.randrange(10**6), "with few values": lambda i, generator: generator.randrange(9)}
 NULLS = {"without nulls": lambda i: True, "of nulls": lambda i: False, "with every other null": lambda i: i % 2 == 0,
-         "with runs of nulls": lambda i: i // 75 % 2 == 1, "with few nulls": lambda i: i % 50 != 7}
+         "with runs of nulls": lambda i: i // 150 % 2 == 1, "with few nulls": lambda i: i % 50 != 7}
 
 
 def column(kind, numbers):

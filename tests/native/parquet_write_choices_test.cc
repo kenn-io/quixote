@@ -331,12 +331,28 @@ void DeltasOrPlain(Files& files) {
     CHECK(files.Write(As(table, Type::List(type)), {.compression = kPlain}).Deltas());
     CHECK(!files.Write(As(table, Type::List(type)), {.compression = Codec::Zstd}).Deltas());
   }
+  // Steps of every width, and a rest of every length behind the last eight of them.
+  for (const int bits : {32, 64})
+    for (int width = 1; width < bits; ++width) {
+      const auto rows = static_cast<size_t>(280 + width);
+      std::vector<int64_t> numbers{0};
+      while (numbers.size() < rows) {
+        const auto next = static_cast<uint64_t>(numbers.back()) + (Random()() >> (64 - width));
+        numbers.push_back(bits == 64 ? static_cast<int64_t>(next) : static_cast<int32_t>(next));
+      }
+      const auto table = files.Make(rows, {[&](size_t r) { return numbers[r]; }}, bits == 64 ? "a" : "a::INTEGER");
+      CHECK(files.Write(table, {.compression = kPlain}).Deltas() || width > bits * 3 / 4);
+    }
   // A page chooses again if it looks different from the one before: here numbers in order, and then some that repeat.
   const auto part = [&](size_t from, size_t to) {
     const Number number = [&, from](size_t r) { return from + r < 500 ? Cell(r) : some[(from + r - 500) / 4] % (1 << 28); };
     return files.Write(files.Make(to - from, {number}, "a::UINTEGER"), {.page_rows = 500}).size();
   };
   CHECK(part(0, 4500) <= part(0, 500) + part(500, 4500) + 100);
+  // Or if the codec finds more in it: first numbers that all differ, and then each of them five times.
+  const Number later_equal = [&](size_t r) { return r < 1000 ? Below(1LL << 45) : some[(r - 1000) / 5]; };
+  const auto twice = files.Write(As(files.Make(5000, {later_equal}, "{'x': a}"), StructOf(Type::UInt64)), {.page_rows = 1000});
+  CHECK(twice.Deltas() && twice.Has(Encoding::PLAIN));
   // Each row group chooses with its first page. A BIGINT can choose for each page.
   const Number mixed = [](size_t r) { return r / 1000 % 3 ? static_cast<int64_t>(r % 1000) : static_cast<int64_t>(Random()()); };
   const auto numbers = files.Make(4000, {mixed}, "a");
@@ -474,8 +490,9 @@ void DictionaryOrNot(Files& files) {
   for (const auto& [type, storage, low] : std::vector<std::tuple<Type, std::string, int64_t>>{
            {Type::Int16, "SMALLINT", -20}, {Type::Int32, "INTEGER", -100}, {Type::Int32, "INTEGER", INT32_MIN},
            {Type::UInt32, "UINTEGER", UINT32_MAX - 30'000}, {Type::UInt64, "BIGINT", -30'000}, {Type::TimestampUs(), "BIGINT", -100}}) {
-    const auto far = type == Type::Int16 ? -30'000 : 50'000;
-    const Number number = [&, low = low](size_t r) { return r / 100 == 45 ? far + static_cast<int64_t>(r % 7) : low + 100 * Below(300); };
+    const auto distant = type == Type::Int16 ? -30'000 : 50'000;
+    const Number number = [&, low = low](size_t r) { return r / 100 == 45 ? distant + static_cast<int64_t>(r % 7) : low + 100 * Below(300);
+                                                    };
     CHECK(files.Write(As(files.Make(9100, {number}, "a::" + storage), type), {.compression = kPlain, .page_rows = 1000}).Dictionary());
   }
   // Numbers that are equal but have other bits stay apart: two zeros, and NaN.
@@ -505,6 +522,9 @@ void DictionaryOrNot(Files& files) {
     const auto footer = files.Write(files.Make(3 * 131'072, {from(values)}, "a / 4611686018427387904"));
     for (const size_t group : {0, 1, 2}) CHECK(footer.Dictionary(0, group) == expected);
   }
+  // More entries than the first caches hold.
+  const auto many_values = Draw(40'000, 1LL << 62);
+  CHECK(dictionaries(262'144, {from(many_values)}, "a, a::VARCHAR", {.row_group_rows = 262'144, .page_rows = 65'536}) == All(2, true));
 
   // The first pages are in order. On the fifth, which is not, the writer compares a dictionary with deltas. The rest has only new
   // values, so there is no dictionary, and the first pages have to look at deltas for themselves.
