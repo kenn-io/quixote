@@ -9,8 +9,9 @@ ROOT = Path(__file__).parents[2]
 
 
 def generate(folder, *options):
+    """What it says, and the text of its files. A test that reads Parquet files names the folder, which is left out here."""
     result = subprocess.run([sys.executable, ROOT / "tests/sql_templates/generate.py", folder, *options], capture_output=True, text=True, check=False)
-    return result, {path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8") for path in folder.rglob("*.test")}
+    return result, {path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8").replace(folder.resolve().as_posix(), "") for path in folder.rglob("*.test")}
 
 
 def test_a_seed_gives_the_same_files(tmp_path):
@@ -23,8 +24,10 @@ def test_a_seed_gives_the_same_files(tmp_path):
 
 def test_duckdb_answers(tmp_path):
     pytest.importorskip("duckdb")
+    (tmp_path / "mine.parquet").touch()
     result, files = generate(tmp_path)
     assert result.returncode == 0, result.stderr
+    assert (tmp_path / "mine.parquet").exists() and (tmp_path / "orders/peers.t0.0.parquet").exists()
     assert not any("query same\n" in text for text in files.values())
 
 
