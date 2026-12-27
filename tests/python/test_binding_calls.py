@@ -41,6 +41,17 @@ def test_join_suffix_and_a_named_limit():
             left.join(right, on="k", suffix=1)
 
 
+def test_a_primary_key_is_not_made_distinct():
+    sql = "SELECT id, (SELECT max(v) FROM f WHERE f.k = d.id) AS v FROM d ORDER BY id"
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("f", pa.table({"k": range(300), "v": range(300)}))
+        for key, steps in ((None, 1), (["id"], 0)):
+            session.register("d", pa.table({"id": [7, 8]}), primary_key=key)
+            query = session.sql(sql)
+            assert query.explain().count("distinct [") == steps
+            assert pa.table(query.collect())["v"].to_pylist() == [7, 8]
+
+
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
 def test_parquet_columns_by_name(tmp_path):
     pq.write_table(pa.table({"a": [1, 2], "b": ["x", "y"], "c": [0.5, 1.5]}), tmp_path / "t.parquet")

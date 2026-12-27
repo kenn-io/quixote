@@ -185,7 +185,6 @@ BINDING_TESTS = (
     "test_sql_create_table_as",
     "test_sql_dates",
     "test_sql_nested_casts",
-    "test_sql_scalar_input",
     "test_stats_expr",
     "test_stream_inputs",
     "test_string_and_list_aggregates",
