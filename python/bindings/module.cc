@@ -355,6 +355,11 @@ template <class Start> auto Run(Start start) {
   }
   return Wait(*operation.value, [&] { return operation.value->Finish(); });
 }
+Rounding RoundingOf(const std::string& name) {
+  if (name == "nearest") return Rounding::Nearest;
+  if (name == "truncate") return Rounding::Truncate;
+  throw nb::value_error("rounding must be \"nearest\" or \"truncate\"");
+}
 Table Materialize(const Query& query) {
   return Run([&] { return detail::QueryAccess::StartCollect(query); });
 }
@@ -791,7 +796,7 @@ void Bind(nb::module_& module) {
       return "Session(query_memory_limit=" + std::to_string(self.value->query_memory_limit()) + ")";
     })
     .def("from_arrow", FromArrow, "input"_a,
-         "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nArray inputs can execute repeatedly; imported streams admit one execution.\nQuixote Result/Batch inputs reuse their immutable owners.")
+         "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nA table or an array can execute repeatedly, a stream or a reader once.\nQuixote Result/Batch inputs reuse their immutable owners.")
     .def("from_polars", FromPolars, "df"_a,
          "Import a Polars DataFrame or Series via the Arrow PyCapsule interface without requiring Polars.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
@@ -926,8 +931,14 @@ void Bind(nb::module_& module) {
     .def("__mod__", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, nb::is_operator())
     .def("__rmod__", [](const Expr& self, nb::handle other) { return Expression(other).Modulo(self); }, nb::is_operator())
     .def("__neg__", &Expr::Negate, nb::is_operator())
-    .def("cast", &Expr::Cast, "type"_a)
-    .def("try_cast", &Expr::TryCast, "type"_a)
+    .def("cast", [](const Expr& self, Type type, const std::string& rounding) { return self.Cast(std::move(type), RoundingOf(rounding)); },
+         "type"_a, nb::kw_only(), "rounding"_a = "nearest",
+         "Convert to another type. A number with more digits than the type keeps is rounded as in a SQL CAST:\n"
+         "2.7 becomes 3 as an int64, unlike in NumPy, pandas and Polars, which drop the digits. A half goes to the\n"
+         "even integer from a floating-point number, and away from zero otherwise.\n"
+         "rounding=\"truncate\" drops the digits, so that 2.7 becomes 2.")
+    .def("try_cast", [](const Expr& self, Type type, const std::string& rounding) { return self.TryCast(std::move(type), RoundingOf(rounding)); },
+         "type"_a, nb::kw_only(), "rounding"_a = "nearest", "The same as cast(), but gives null in place of an error.")
     .def("abs", &Expr::Abs)
     .def("floor", &Expr::Floor)
     .def("ceil", &Expr::Ceil)
@@ -1542,7 +1553,7 @@ void Bind(nb::module_& module) {
   nb::class_<Table>(module, "Result", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
     .def_prop_ro("profile", &Table::profile)
     .def_prop_ro("num_rows", &Table::num_rows)
-    .def_prop_ro("schema", &Table::schema, nb::rv_policy::copy)
+    .def_prop_ro("schema", [](const Table& self) { return self.schema(); })
     .def("iter_batches", [](const Table& self) {
       const auto batches = self.batches();
       return nb::make_iterator<nb::rv_policy::copy>(nb::type<Table>(), "_BatchIterator",
@@ -1561,7 +1572,7 @@ void Bind(nb::module_& module) {
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
   nb::class_<Batch>(module, "Batch", "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
     .def_prop_ro("num_rows", &Batch::num_rows)
-    .def_prop_ro("schema", &Batch::schema, nb::rv_policy::copy)
+    .def_prop_ro("schema", [](const Batch& self) { return self.schema(); })
     .def("to_arrow", [](nb::handle self) {
       return ImportOptional("pyarrow", "to_arrow").attr("record_batch")(self);
     }, "Return a PyArrow RecordBatch (zero-copy via Arrow C Data). Requires pyarrow.\nRetained buffers count toward runtime held_bytes until released.")

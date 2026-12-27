@@ -130,6 +130,8 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
         return false;
       result = ticks;
     }
+    // A date has whole days, also one that counts milliseconds.
+    if (to == Type::Date64()) result = Int128(FloorQuotient(static_cast<int64_t>(result), day_ms)) * day_ms;
     return result >= INT64_MIN && result <= INT64_MAX;
   }
   if (to == Type::Float32) {
@@ -321,8 +323,8 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     Int128 v = 0;
     bool ok = true;
     if (e.op == Op::Cast) {
-      ok = ConvertNumeric(a, type, e.type, v, (e.value & 1) != 0);
-      if (!ok && (e.value & 2)) {
+      ok = ConvertNumeric(a, type, e.type, v, !(e.value & kCastTruncates));
+      if (!ok && (e.value & kCastTries)) {
         ok = true;
         v = 0;
         if (validity) bits::SetBitTo(validity, i, false);

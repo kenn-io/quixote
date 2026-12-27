@@ -908,24 +908,25 @@ void Dates() {
   rows.Check(cases), rows.Check(in_sql);
 
   // A date for "no end" and a number without meaning under a null, in blocks of recent dates.
-  Rows far(600);
-  far.Add("all", Type::Date32, [&](size_t r) {
+  Rows distant(600);
+  distant.Add("all", Type::Date32, [&](size_t r) {
     for (const size_t at : {0, 31, 32, 255, 300, 301, 599}) if (r == at) return N(r % 2 ? DayOf(9999, 12, 31) : DayOf(1, 1, 1));
     return N(r % 100 == 50 ? INT32_MAX : DayOf(2020, 1, 31) + static_cast<int64_t>(r));
   });
-  far.Hide("d", "all", [](size_t r) { return r % 100 == 50; });
+  distant.Hide("d", "all", [](size_t r) { return r % 100 == 50; });
   const auto of = [&](const std::function<Value(int64_t days)>& value) {
-    return [&far, value](size_t r) { const auto d = far.At("d", r); return d.kind ? value(static_cast<int64_t>(d.number)) : null; };
+    return [&distant, value](size_t r) { const auto d = distant.At("d", r); return d.kind ? value(static_cast<int64_t>(d.number)) : null; };
   };
   const auto text = of([](int64_t v) { return T(DateText(v)); });
   const auto d = Col("d");
-  far.Check({{d.Year(), of([](int64_t v) { return N(Day(v).year); })},
+  distant.Check({{d.Year(), of([](int64_t v) { return N(Day(v).year); })},
              {d.DayOfYear(), of([](int64_t v) { return N(v - FirstOfYear(v) + 1); })},
              {d.DateAddInterval("month", Lit(int64_t{-1})), of([](int64_t v) { return N(Later(v, -1)); })},
              {d.DateTrunc("month"), of([](int64_t v) { return N(FirstDay(Months(v))); })}, {d.Cast(Type::Utf8), text},
              {d.DateDiff("month", Lit(sys_days{std::chrono::days{DayOf(2020, 1, 1)}})),
               of([](int64_t v) { return N(Months(v) - 24240); })}});
-  far.Check({{"strftime('%Y-%m-%d', d::TIMESTAMP)", text}, {"last_day(d)", of([](int64_t v) { return N(FirstDay(Months(v) + 1) - 1); })},
+  distant.Check({{"strftime('%Y-%m-%d', d::TIMESTAMP)", text},
+                 {"last_day(d)", of([](int64_t v) { return N(FirstDay(Months(v) + 1) - 1); })},
              {"strftime(d, '%d.%m.%Y')", of([](int64_t v) { return T(Print("%02d.%02d.%04d", Day(v).day, Day(v).month, Day(v).year)); })}});
 
   // Only the rows that count can fail, also with a value under a null.
@@ -1107,13 +1108,17 @@ void Reals() {
       whole(z.NotEqual(y), [=](double u, double v) { return less(u, v) || less(v, u); });
       whole(z.Sign(), [](double u, double) { return (u > 0) - (u < 0); });
     }
-    for (const auto& to : integers) {
-      const Range range(to);
-      const auto cast = [=](double x) { return std::isfinite(x) && std::abs(x) < 0x1p100 ? range.Fits(static_cast<Int128>(x)) : fails; };
-      cases.push_back({x.Cast(to), [=](size_t r) { return cast(a(r)); }, "overflow"});
-      cases.push_back({Col("n").TryCast(to),
-                       [=, &rows](size_t r) { const auto v = rows.At("n", r); return v.kind ? NullIfFails(cast(v.real)) : null; }});
-    }
+    // To the nearest whole number, and halves to an even one, or without the digits behind the point.
+    for (const auto& to : integers)
+      for (const auto rounding : {Rounding::Nearest, Rounding::Truncate}) {
+        const auto cast = [range = Range(to), rounding](double x) {
+          if (!std::isfinite(x) || std::abs(x) >= 0x1p100) return fails;
+          return range.Fits(static_cast<Int128>(rounding == Rounding::Nearest ? std::nearbyint(x) : x));
+        };
+        cases.push_back({x.Cast(to, rounding), [=](size_t r) { return cast(a(r)); }, "overflow"});
+        cases.push_back({Col("n").TryCast(to, rounding),
+                         [=, &rows](size_t r) { const auto v = rows.At("n", r); return v.kind ? NullIfFails(cast(v.real)) : null; }});
+      }
     // The first DOUBLE that is too large for a FLOAT is half a step above the largest one.
     const auto to_float = [=](double x) {
       return std::isfinite(x) && std::abs(x) >= 0x1.ffffffp127 ? fails : R(static_cast<double>(static_cast<float>(x)));
@@ -1166,12 +1171,12 @@ void Totals() {
   for (const bool filter : {false, true}) {
     // Row by row, as another order would round differently.
     double sum = 0, least = HUGE_VAL, most = -HUGE_VAL;
-    int64_t count = 0, quotients = 0, small = 0, texts = 0;
+    int64_t count = 0, quotients = 0, chosen = 0, texts = 0;
     for (size_t r = 0; r < 3000; ++r) {
       if (filter && r % 3 == 1) continue;
       if (const auto y = rows.At("y", r); y.kind) sum += y.real, least = std::min(least, y.real), most = std::max(most, y.real), ++count;
       if (r % 10) quotients += 100 / static_cast<int64_t>(r % 10);
-      if (r % 10 > 4) small += static_cast<int64_t>(r % 7) - 3;
+      if (r % 10 > 4) chosen += static_cast<int64_t>(r % 7) - 3;
       if (r % 10 && r % 7 != 3) texts += static_cast<int64_t>(r % 10);
     }
     const std::string where = filter ? " FROM t WHERE k % 3 <> 1" : " FROM t";
@@ -1185,7 +1190,7 @@ void Totals() {
     }
     for (const auto& [sql, want] : std::vector<std::pair<std::string, int64_t>>{
              {"CASE WHEN d <> 0 THEN 100 // d ELSE 0 END", quotients}, {"CASE d WHEN 0 THEN 0 ELSE 100 // d END", quotients},
-             {"CASE WHEN d > 4 THEN tiny ELSE 0 END", small}, {"CASE WHEN s <> 'none' THEN CAST(s AS INTEGER) END", texts}})
+             {"CASE WHEN d > 4 THEN tiny ELSE 0 END", chosen}, {"CASE WHEN s <> 'none' THEN CAST(s AS INTEGER) END", texts}})
       CHECK(Values(rows.Query("SELECT sum(" + sql + ")::BIGINT" + where)) == std::vector<Cell>{want});
     CHECK(Values(rows.Query("SELECT (sum(100 // d) FILTER (WHERE d > 0))::BIGINT" + where)) == std::vector<Cell>{quotients});
     for (const auto* sql : {"100 // d", "CASE WHEN d < 5 THEN 100 // d ELSE 0 END", "CAST(s AS INTEGER)"}) {
@@ -1281,6 +1286,8 @@ void Conversions() {
           const auto& all = exact[r];
           const auto point = all.size() - std::min<size_t>(all.size(), 1074);
           if (!std::isfinite(x) || point > 39) return fails;
+          // The DOUBLE 1e38 is a little less than 10^38. Rounded, it still does not fit DECIMAL(38, 0), as in DuckDB.
+          if (rounds && std::abs(x) >= static_cast<double>(Power10(precision - scale))) return fails;
           Int128 digits = 0;
           for (size_t i = 0; i < point + static_cast<size_t>(scale); ++i) {
             if (digits >= Power10(37)) return fails;
@@ -1295,11 +1302,13 @@ void Conversions() {
           return digits >= Power10(precision) ? fails : N(x < 0 ? -digits : digits, scale);
         };
         const auto cast = "CAST(x AS DECIMAL(" + std::to_string(precision) + ", " + std::to_string(scale) + "))";
-        cases.push_back({Col("x").TryCast(Type::Decimal128(precision, scale)), [=](size_t r) { return NullIfFails(value(r, false)); }});
+        const auto type = Type::Decimal128(precision, scale);
+        cases.push_back({Col("x").TryCast(type), [=](size_t r) { return NullIfFails(value(r, true)); }});
+        cases.push_back({Col("x").TryCast(type, Rounding::Truncate), [=](size_t r) { return NullIfFails(value(r, false)); }});
         in_sql.push_back({"TRY_" + cast, [=](size_t r) { return NullIfFails(value(r, true)); }});
         if (scale == 2) in_sql.push_back({cast, [=](size_t r) { return value(r, true); }, "overflow"});
       }
-    rows.Check(cases, 0), rows.Check(in_sql, 5);
+    rows.Check(cases, 0), rows.Check(in_sql, 4);
   }
 }
 
@@ -1355,8 +1364,8 @@ void Texts() {
            {"time", Type::Time(TimeUnit::Micro), 1000}, {"nanos", Type::Time(TimeUnit::Nano), 1}}) {
     add(name, type, [&, tick = tick, type = type](size_t r) {
       // The second half has blocks with other centuries.
-      const bool far = r > count / 2 && r % 20 < 3 && type != Type::Timestamp(TimeUnit::Nano);
-      const auto days = far ? std::array{-719162, -25568, 2932896}[r % 20] : static_cast<int>(random() % 73049) - 25567;
+      const bool other = r > count / 2 && r % 20 < 3 && type != Type::Timestamp(TimeUnit::Nano);
+      const auto days = other ? std::array{-719162, -25568, 2932896}[r % 20] : static_cast<int>(random() % 73049) - 25567;
       const int64_t fractions[]{0, 0, 500'000'000, static_cast<int64_t>(random() % kSecond),
                                 static_cast<int64_t>(random() % 10'000) * 10'000};
       const auto rest = type.is_date() ? 0 : static_cast<int64_t>(random() % 86400) * kSecond + fractions[r % 5];

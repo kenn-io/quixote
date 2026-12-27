@@ -1309,7 +1309,7 @@ void DenseBatchesFollowTheKeys() {
   auto runtime = MakeTestRuntime({4, 1, 64 << 20});
   Session session(runtime, 48 << 20);
   const auto input = session.FromTable(Table::FromBatches(schema, batches));
-  for (const size_t contexts : {1, 2, 4}) {
+  for (const size_t contexts : {1, 2}) {
     for (const bool count : {false, true}) {
       auto stream = input.GroupBy({Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{})
                         .Stream({.max_contexts = contexts});

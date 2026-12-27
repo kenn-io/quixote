@@ -21,16 +21,18 @@ def tables(file, name, rows, columns):
 
 
 def write(columns, sizes, count, file):
+    """All combinations, or `count` of them."""
     for name, rows in sizes.items():
         tables(file, name, rows, columns)
     order = " ORDER BY " + ", ".join(f"{n + 1} NULLS LAST" for n in range(len(columns))) if sizes is SMALL else ""
-    for one in file.some(count, operation=OPERATIONS, names=list(itertools.permutations(sizes)), left=["", "_nulls"], right=["", "_nulls"]):
+    dimensions = {"operation": OPERATIONS, "names": list(itertools.permutations(sizes)), "left": ["", "_nulls"], "right": ["", "_nulls"]}
+    for one in file.some(count, **dimensions) if count else file.all(**dimensions):
         left, right = one["names"][0] + one["left"], one["names"][1] + one["right"]
         file.query(f"SELECT * FROM {left} {one['operation']} SELECT * FROM {right}{order}")
 
 
 SMALL, LARGE = {"a": 900, "b": 300}, {"few": 700, "many": 12_000}
-FILES = {"_and_".join(columns): functools.partial(write, columns, SMALL, 80) for columns in COLUMNS}
+FILES = {"_and_".join(columns): functools.partial(write, columns, SMALL, None) for columns in COLUMNS}
 # All combinations for the two that become different joins. The others are slow with little memory.
-for some, number in ((["integer"], 40), (["decimal"], 40), (["text"], 10), (["number", "integer"], 10)):
+for some, number in ((["integer"], None), (["decimal"], None), (["text"], 10), (["number", "integer"], 10)):
     FILES[f"large_{'_and_'.join(some)}"] = functools.partial(write, some, LARGE, number)
