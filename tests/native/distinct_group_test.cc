@@ -197,6 +197,61 @@ void PartitionsFitTheCache() {
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
 }
 
+// Flushing a worker's local distinct table into partitions packs a row's text columns with 32-bit
+// offsets. A single row whose combined text exceeds the limit must fail with ResourceLimit rather
+// than wrapping the offset and silently corrupting the flushed key/value.
+void LocalFlushChecksRowTextLimit() {
+  const Schema schema{{{"k", Type::Utf8, false}, {"v", Type::Utf8, false}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(
+      BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+
+  // Worker 0 ingests one 20-byte text row into its local table; worker 1 ingests enough short distinct
+  // rows to activate partitioned mode so FinishWorkerFlush(0) runs FlushWorkerLocalToPartitions.
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto wide_table = session.Sql("SELECT 'aaaaaaaaaa' AS k, 'bbbbbbbbbb' AS v").Collect();
+  constexpr size_t promote_rows = DistinctState::kPartitionThreshold + 64;
+  const auto promote_table =
+      session.Sql("SELECT 'k' || CAST(r AS VARCHAR) AS k, 'v' AS v FROM range(" + std::to_string(promote_rows) + ") t(r)")
+          .Collect();
+
+  struct LimitGuard {
+    uint32_t saved = DistinctState::max_row_text;
+    explicit LimitGuard(uint32_t limit) { DistinctState::max_row_text = limit; }
+    ~LimitGuard() { DistinctState::max_row_text = saved; }
+  };
+
+  const auto run_flush = [&](uint32_t limit) {
+    LimitGuard guard(limit);
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    DistinctState state(&resource, budget, *plan, operands, 2, promote_rows + 1);
+    KernelScratch scratch(&resource);
+    for (const auto& b : wide_table.batches()) {
+      state.CountInput(0, b.num_rows());
+      state.IngestBatch(0, scratch, Columns(b), 0, b.num_rows(), {});
+    }
+    for (const auto& b : promote_table.batches()) {
+      state.CountInput(1, b.num_rows());
+      state.IngestBatch(1, scratch, Columns(b), 0, b.num_rows(), {});
+    }
+    while (!state.FinishWorkerFlush(0)) {}
+  };
+
+  bool threw = false;
+  try {
+    run_flush(16);
+  } catch (const EngineError& error) {
+    threw = error.code() == ErrorCode::ResourceLimit;
+  }
+  CHECK(threw);
+  run_flush(20);
+}
+
 // Like a file with a filter: one context gets slices of which an eighth passes, packed without the rows between, and
 // skips as many rows after each, or hides them. It has to take the same steps in the end as an input without the other
 // rows. With too many partitions, none would have enough rows for a table before the end.
@@ -264,6 +319,7 @@ int main() {
   PackedRowsCountAsAllThatWereRead();
   LateNullKeys();
   PartitionsFitTheCache();
+  LocalFlushChecksRowTextLimit();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {
     SpillAcrossContexts(type, 3, 1024, {3, 2});

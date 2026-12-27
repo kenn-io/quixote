@@ -196,6 +196,10 @@ class DistinctState {
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
+  // Maximum total text bytes per distinct row in a staged chunk (StrRef uses uint32_t offsets).
+  // Tests lower max_row_text on the calling thread to exercise the limit without 4 GiB inputs.
+  static constexpr uint32_t kMaxRowText = UINT32_MAX;
+  inline static thread_local uint32_t max_row_text = kMaxRowText;
 
   enum class LaneKind : uint8_t { Fixed64, Text, WideDecimal128 };
 

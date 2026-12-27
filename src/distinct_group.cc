@@ -834,8 +834,9 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
         if (tbl.ValidAt(r * width + c) && op.layout.tuple_types[c].has_byte_offsets())
           row_text += tbl.GetText(tbl.KeyAt(r * width + c)).size();
       }
+      if (row_text > max_row_text) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
       if (st.count > 0 && (st.text.size() + row_text >= kChunkTextBytes ||
-                           st.text.size() > UINT32_MAX - row_text)) {
+                           st.text.size() > max_row_text - row_text)) {
         FlushChunkToPartition(d, wo, p, !at_eof);
       }
     }
@@ -1457,9 +1458,9 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           for (size_t ts = 0; ts < key_text_count_; ++ts)
             row_text += w.tile_key_strs[r * key_text_count_ + ts].length;
           if (vkind == LaneKind::Text) row_text += w.tile_val_strs[r].length;
-          if (row_text > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
+          if (row_text > max_row_text) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
           if (st.count > 0 && (st.text.size() + row_text >= kChunkTextBytes ||
-                               st.text.size() > UINT32_MAX - row_text)) {
+                               st.text.size() > max_row_text - row_text)) {
             FlushChunkToPartition(d, wo, p, true);
           }
           if (st.rows.empty()) st.rows.resize(op.chunk_rows * stride);
