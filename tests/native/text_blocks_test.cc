@@ -184,13 +184,175 @@ void Lengths() {
                                                                 {"count(*) FILTER (WHERE length(many) < octet_length(many))", rest}})
     CHECK(Values(rows.Query("SELECT " + sql + " AS x FROM t")) == std::vector<Cell>{want});
 }
+using Letters = std::vector<std::string>;  // The characters of a text.
+Letters Split(const std::string& text) {
+  Letters all;
+  for (const char c : text) (c & 0xc0) == 0x80 ? all.back() += c : all.emplace_back(1, c);
+  return all;
+}
+std::string Join(const Letters& letters, size_t first = 0, size_t count = SIZE_MAX) {
+  std::string all;
+  for (size_t i = first; i < letters.size() && i - first < count; ++i) all += letters[i];
+  return all;
+}
+std::string Change(std::string text, int (*change)(int)) {  // Of ASCII letters only.
+  for (auto& c : text) if (static_cast<unsigned char>(c) < 128) c = static_cast<char>(change(c));
+  return text;
+}
+// U+017F matches s, and U+212A matches k. No other character outside ASCII matches an ASCII letter, but some match each other.
+std::string Fold(const std::string& letter) {
+  static const std::map<std::string, std::string> others{{"\u017f", "s"}, {"\u212a", "k"}, {"\u00c9", "\u00e9"}, {"\u042f", "\u044f"}};
+  const auto other = others.find(letter);
+  return other == others.end() ? Change(letter, std::tolower) : other->second;
+}
+// The rest after the escape character stands for itself.
+bool Matches(const Letters& text, const Letters& pattern, bool fold, const std::string& escape = "") {
+  std::vector<char> here(text.size() + 1);  // Whether the pattern so far matches so many letters.
+  here[0] = 1;
+  for (size_t k = 0; k < pattern.size(); ++k) {
+    const bool plain = pattern[k] == escape;
+    const auto& p = pattern[k += plain];
+    if (p == "%" && !plain) {
+      for (size_t i = 0; i < text.size(); ++i) here[i + 1] |= here[i];
+      continue;
+    }
+    for (size_t i = text.size(); i; --i)
+      here[i] = here[i - 1] && ((p == "_" && !plain) || p == text[i - 1] || (fold && Fold(p) == Fold(text[i - 1])));
+    here[0] = 0;
+  }
+  return here.back();
+}
+
+void Patterns() {
+  constexpr size_t count = 900;
+  std::mt19937_64 random(7);
+  const Letters ascii{"s", "S", "k", "K", "a", "A", "@", "`", "[", "{", " ", "\n"}, folds{"s", "k", "\u017f", "\u212a"};
+  auto letters = ascii;
+  for (const auto* letter : {"\u017f", "\u212a", "\u00e9", "\u00c9", "\u044f", "\U0001f600"}) letters.emplace_back(letter);
+  // Neighbours of one kind, so that some blocks of values are ASCII and others are not.
+  const auto text = [&](size_t r) {
+    const auto& from = r / 150 % 3 == 0 ? letters : r / 150 % 3 == 1 ? ascii : folds;
+    std::string all;
+    for (size_t n = std::array{0, 1, 2, 3, 5, 15, 16, 17, 31, 33, 64, 90}[random() % 12]; n; --n) all += from[random() % from.size()];
+    return all;
+  };
+  Rows rows(count);
+  rows.Add("s", Type::Utf8, [&](size_t r) { return r >= 300 && r < 600 && r % 7 == 6 ? null : T(text(r)); });
+  rows.Add("large", Type::LargeUtf8(), [&](size_t r) { return T(text(r)); });
+  // A false candidate comes before the real match, which lies over the end of a block.
+  const std::vector<std::string> pool{"", "A%", "a_b", "\u00e9abc", "\u96ea" + std::string(123, 'a') + "abcabc", "\U0001f600abc", "abc",
+                                      "xabcxabcx", "ab", std::string(48, 'x') + "bc"};
+  rows.Add("t", Type::Utf8, [&](size_t r) { return r % 11 ? T(pool[r * 7 % pool.size()]) : null; });
+  std::vector<Case> cases, conditions;
+  const auto add = [&](const std::string& column, const std::string& op, const std::string& pattern) {
+    const auto split = Split(pattern);
+    const auto like = [&rows, column, split, fold = op == " ILIKE "](size_t r) {
+      const auto v = rows.At(column, r);
+      return v.kind ? N(Matches(Split(v.text), split, fold)) : null;
+    };
+    const Case condition{column + op + "'" + pattern + "'", like};
+    cases.insert(cases.end(), {condition, !condition}), conditions.insert(conditions.end(), {condition, !condition});
+  };
+  for (const auto* pattern : {"%S%", "%k%", "%a%", "%sK%", "%AsK%", "%@%", "%[%", "%s%K%", "%a%%a%s%", "sk%", "%KS", "ask", "%s_%", "_k%",
+                              "%a%k", "s%a", "%_K_%", "a_%s%", "%", "", "_", "%%", "%\u00c9%", "%\u042f_%", "\u00e9%s"})
+    for (const std::string op : {" ILIKE ", " LIKE "}) add("s", op, pattern), add("large", op, pattern);
+  for (const auto* pattern : {"%abc%", "a%", "%abc", "%abc%%abc%", "_abc", "%abc%abc%", "abc%", "%bc", "abc"})
+    add("t", " LIKE ", pattern), add("t", " ILIKE ", pattern);
+  // A pattern of its own for each row, and an escape character.
+  const Letters patterns{"%abc%", "a!_b", "A!%", "%", "_", "", "%\u00e9%", "ab%", "%!_%", "!!", "%K%", "_%s_%", "a_b", "%\u017f"};
+  rows.Add("p", Type::Utf8, [&](size_t r) { return r % 13 ? T(patterns[r % patterns.size()]) : null; });
+  std::vector<Case> calls;
+  for (const std::string column : {"s", "large", "t"})
+    for (const bool fold : {false, true})
+      for (const std::string escape : {"", "!"}) {
+        const auto text = rows[column], pattern = rows["p"];
+        const auto like = [=](const std::optional<std::string>& fixed) {
+          return [=](size_t r) {
+            const auto x = text.value(r), y = fixed ? T(*fixed) : pattern.value(r);
+            return x.kind && y.kind ? N(Matches(Split(x.text), Split(y.text), fold, escape)) : null;
+          };
+        };
+        const auto call = [&](const Expr& from) { return fold ? Col(column).ILike(from, escape) : Col(column).Like(from, escape); };
+        calls.push_back({call(Col("p")), like({})});
+        for (const auto* fixed : {"a!_b", "a!%", "%b_"}) calls.push_back({call(Lit(fixed)), like(fixed)});
+      }
+  rows.Check(cases), rows.Check(calls), rows.CheckWhere(conditions);
+}
+
+void Functions() {
+  const std::string far = "\u96ea" + std::string(60, 'x'), nul(1, '\0'), smile = "\U0001f600";
+  std::string wide;
+  for (int i = 0; i < 3; ++i) wide += "@AZ[az`{\u00ff" + smile;
+  const std::vector<std::string> pool{"", smile, "abababa", far + "abac", far + "abaaba", "a" + nul + "b", "/", "/\u00e9//\u96ea/", "abc",
+                                      "a/b/c", "foo" + nul + "bar", "hi" + smile, smile + "hi", "x" + smile + "y", "ABCDEFGH" + smile + "i",
+                                      "abcdefg\u96eahiJklmnoP", "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9tail",
+                                      "a" + nul + "Bc\u0394", wide + "aZ", wide.substr(1) + "aZ", "ab", "a" + nul, "zz", "xy",
+                                      std::string(125, 'b') + "abaXyZ", " two  words "};
+  Rows rows(1100);
+  const std::vector<std::string> names{"s", "large"};
+  for (const auto& name : names)
+    rows.Add(name, name == "s" ? Type::Utf8 : Type::LargeUtf8(),
+             [&](size_t r) { return r % 9 == 4 ? null : T(pool[(r * 7 + name.size()) % pool.size()]); });
+  std::vector<Case> cases;
+  for (const auto& name : names) {
+    const auto s = Col(name);
+    const auto add = [&](const Expr& expression, const std::function<Value(const std::string&)>& of) {
+      cases.push_back({expression, [&rows, name, of](size_t r) { const auto v = rows.At(name, r); return v.kind ? of(v.text) : null; }});
+    };
+    const auto replace = [](std::string text, const std::string& from, const std::string& to) {
+      for (size_t at = 0; !from.empty() && (at = text.find(from, at)) != std::string::npos; at += to.size())
+        text.replace(at, from.size(), to);
+      return text;
+    };
+    for (const auto& [from, to] : std::vector<std::pair<std::string,
+         std::string>>{{"aba", smile}, {"aba", ""}, {"", "!"}, {nul, "\u00e9"}, {smile, ""}, {smile, "\u00e9"}, {"x", "xx"}})
+      add(s.Replace(from, to), [=](auto& v) { return T(replace(v, from, to)); });
+    // The second Upper can use the storage of the first one again.
+    add(s.Upper().Replace("/", "\u2026").Concat(s.Upper()),
+        [=](auto& v) { return T(replace(Change(v, std::toupper), "/", "\u2026") + Change(v, std::toupper)); });
+    add(s.Upper().Replace("", "-").Concat(s.Lower()), [](auto& v) { return T(Change(v, std::toupper) + Change(v, std::tolower)); });
+    add(Lit("abc").Replace("missing", "x").Concat(s), [](auto& v) { return T("abc" + v); });
+    for (const auto& [by, part] : std::vector<std::pair<std::string,
+         int64_t>>{{"/", -1}, {"/", -2}, {"/", -4}, {"/", INT64_MIN}, {"aba", -1}, {nul, -1}, {"/", 2}, {"/", 1}, {"aba", 2}})
+      add(s.SplitPart(by, part), [=](const std::string& v) {
+        std::vector<std::string> fields{v};
+        for (size_t at = 0, next; (next = v.find(by, at)) != std::string::npos; at = next + by.size()) fields.back()
+          = v.substr(at, next - at), fields.push_back(v.substr(next + by.size()));
+        const auto index = part > 0 ? static_cast<Int128>(part) - 1 : static_cast<Int128>(fields.size()) + part;
+        return T(index >= 0 && index < static_cast<Int128>(fields.size()) ? fields[static_cast<size_t>(index)] : "");
+      });
+    add(s.Lower(), [](auto& v) { return T(Change(v, std::tolower)); }), add(s.Upper(), [](auto& v) { return T(Change(v, std::toupper)); });
+    for (const auto& [first, length] : {std::pair<size_t, size_t>{9, 8}, {1, 3}, {3, 1}, {64, 70}})
+      add(s.Substr(static_cast<int64_t>(first), static_cast<int64_t>(length)),
+          [=, first = first, length = length](auto& v) { return T(Join(Split(v), first - 1, length)); });
+    add(s.Substr(0, 9), [](auto& v) { return T(Join(Split(v), 0, 8)); });
+    for (const std::string needle : {std::string("aba"), std::string(), smile, "a" + nul + "b", std::string("abc")}) {
+      const auto place = [=](const std::string& v) { const auto at = v.find(needle);
+                                                    return N(at == std::string::npos ? 0
+                                                             : static_cast<Int128>(Characters(v.substr(0, at)) + 1)); };
+      add(s.Strpos(Lit(needle)), place), add(s.Contains(needle), [=](auto& v) { return N(place(v).number > 0); });
+      add(s.StartsWith(needle), [=](auto& v) { return N(v.starts_with(needle)); }),
+          add(s.EndsWith(needle), [=](auto& v) { return N(v.ends_with(needle)); });
+    }
+    // Lists of short texts, of which some begin like others or have a zero byte, and one with a null.
+    const std::vector<std::string> keys{"ab", "a" + nul, "zz", "\u00e9", "cd", "ef", "ab", "xy"};
+    std::vector<InValue> list(keys.begin(), keys.end());
+    const auto in = [=](const std::string& v) { return std::ranges::count(keys, v) > 0; };
+    add(s.IsIn(list), [=](auto& v) { return N(in(v)); });
+    list.emplace_back(std::monostate{});
+    add(s.IsIn(list), [=](auto& v) { return in(v) ? N(1) : null; });
+    add(s.IsIn({"", "a" + nul + "b", "abc"}), [=](auto& v) { return N(v.empty() || v == "a" + nul + "b" || v == "abc"); });
+  }
+  rows.Check(cases);
+}
 }  // namespace
 }  // namespace blocks
 
 int main(int argc, char** argv) {
   using namespace blocks;
   const std::vector<std::pair<std::string_view,
-      void (*)()>> parts{{"OneByte", OneByte}, {"Lists", Lists}, {"Arms", Arms}, {"Lengths", Lengths}};
+      void (*)()>> parts{{"OneByte", OneByte}, {"Lists", Lists}, {"Arms", Arms}, {"Lengths", Lengths}, {"Patterns", Patterns},
+                                                                      {"Functions", Functions}};
   int failed = 0;
   for (const auto& [name, test] : parts) {
     if (argc > 1 && argv[1] != name) continue;

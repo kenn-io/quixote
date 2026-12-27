@@ -444,7 +444,8 @@ class Rows {
         const auto column = detail::ColumnVector(type, detail::Columns(batch)[c]);
         for (uint64_t i = 0; i < batch.num_rows(); ++i)
           if (const auto row = rows[first + i]; !Same(type, detail::CellAt(type, column, i), wanted[which[c]][row], run[c]->nearly))
-            throw std::runtime_error(run[c]->name() + " is wrong in row " + std::to_string(row) + " of type " + type.ToString());
+            throw std::runtime_error("Case " + std::to_string(which[c]) + ", " + run[c]->name() + ", is wrong in row " +
+                                     std::to_string(row) + " of type " + type.ToString());
       }
       first += batch.num_rows();
     }
