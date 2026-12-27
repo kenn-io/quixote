@@ -2695,6 +2695,7 @@ void ParallelTopKTests() {
     auto query = RuntimeAccess::Start(session, [invoke = std::move(invoke), output, collect, &streamed, &out_mutex](
                                                    QueryState& state, size_t index) {
       const auto res = invoke(state, index);
+      if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
       if (collect) {
         bool ready = false;
         {
@@ -2896,6 +2897,7 @@ void ParallelTopKWideRowBudgetTests() {
         auto query = RuntimeAccess::Start(session,
             [invoke = std::move(invoke), output, collect, &streamed, &out_mutex](QueryState& state, size_t index) {
               const auto res = invoke(state, index);
+              if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
               if (collect) {
                 bool ready = false;
                 {
@@ -3127,6 +3129,7 @@ void ParallelTopKWideRowBudgetTests() {
               }
             }
             const auto res = invoke(state, index);
+            if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
             if (collect) {
               bool ready = false;
               {
