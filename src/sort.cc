@@ -3057,7 +3057,7 @@ void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, ui
 }
 
 // Puts integer keys that follow one another in one word, as many as fit. A key alone keeps its own word
-// unless it has nulls, whose flag then shares the word with the value.
+// unless it has nulls, whose flag then shares the word with the value, or is the only one, for a compact index.
 void KeyOrder::Pack() {
   const auto integer = [&](std::size_t k) { return keys_[k].measured; };
   for (std::size_t first = 0; first < keys_.size();) {
@@ -3069,7 +3069,7 @@ void KeyOrder::Pack() {
       if (total + width > 64) break;
       total += width;
     }
-    if (end - first > 1 || (end - first == 1 && keys_[first].has_nulls)) {
+    if (end - first > 1 || (end - first == 1 && (keys_[first].has_nulls || keys_.size() == 1))) {
       keys_[first].packed = uint8_t(std::min<std::size_t>(end - first, UINT8_MAX));
       end = first + keys_[first].packed;
       for (auto k = first; k < end; ++k) {
@@ -3385,7 +3385,7 @@ bool KeyOrder::Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t
 }
 
 void KeyOrder::AllocateIndex() {
-  const auto& first = keys_.front();
+  auto& first = keys_.front();
   position_bits_ = row_bits_ + std::bit_width(batches_.size() - 1);
   const auto key_bits = first.bits + first.has_nulls + first.shift;
   // No later pass may need another word or a depth-first traversal.
@@ -3411,6 +3411,21 @@ void KeyOrder::AllocateIndex() {
     slices_.resize(active_);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
+    // One integer without nulls sorts faster unmeasured. But only its range shows whether a compact index will do, which
+    // takes half as much.
+    if (keys_.size() == 1 && !first.measured && (first.kind == Kind::Signed || first.kind == Kind::Unsigned)) {
+      if (entries_) wide.deallocate(std::exchange(entries_, nullptr), count_);
+      if (scratch_) wide.deallocate(std::exchange(scratch_, nullptr), count_);
+      std::pmr::vector<Shared>(resource_).swap(level_);
+      std::pmr::vector<Range>(resource_).swap(next_level_);
+      try {
+        ranges_.assign(active_, {UINT64_MAX, 0});
+        first.measured = true;
+        return;
+      } catch (const EngineError& no_ranges) {
+        if (no_ranges.code() != ErrorCode::ResourceLimit) throw;
+      }
+    }
     // Without histograms keep the serial passes and their fixed offsets.
     std::pmr::vector<Start>(resource_).swap(starts_);
     std::pmr::vector<Shared>(resource_).swap(level_);
@@ -3835,12 +3850,12 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
             }
           }
           if (build_batch_ < batches_.size()) break;
+          if (ranges_.empty()) AllocateIndex();
           if (!ranges_.empty()) {
             position_ = 0;
             phase_ = Phase::Measure;
             return Status::Parallel;
           }
-          AllocateIndex();
           if (!slices_.empty()) {
             if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
             active_ = 0;
