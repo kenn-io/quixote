@@ -682,7 +682,8 @@ void LargeGroupings(size_t part, size_t parts) {
       {{"decimals and texts", 60000, "i * 7919 % 50", "CAST(repeat('9', 30) || 1000 + g AS DECIMAL(38, 0)) AS k0, 'key ' || g AS k1"}, sets, disk},
       {{"one prefix for all", 140000, "i % 70001", "'same' AS k0, 9 AS k1, CASE WHEN g > 0 THEN g END AS k2"}, none, disk},
       {{"many groups on disk", 200000, "i", "g * 4294967296 AS k0"}, some, disk},
-      // The limits of these are about a quarter above what they need.
+      // The limits of these are about a quarter above the most that they need, on busy cores too. There the threads share the rows
+      // in any way, and the table that takes in the others can have to double while they are all still there.
       {{"a key takes a third of the memory", 34, "i % 17", "repeat(chr(97 + g), 700000) AS k0"}, counts, {{1, 2 << 20, true}, {1, 5 << 19, true}}},
       {{"one key has most of the texts", 100000, "CASE WHEN i % 10 < 7 THEN 0 ELSE i % 50 END", "'key ' || g AS k0"}, texts, {{4, 22 << 20}}},
       {{"few of the possible tuples", 32768, "i % 1023", "CAST(g AS INTEGER) AS k0, CAST(g % 7 AS INTEGER) AS k1, CAST(g % 7 AS INTEGER) AS k2"}, counts, {{1, 256 << 10}}},
@@ -690,8 +691,11 @@ void LargeGroupings(size_t part, size_t parts) {
       {{"large sets of a text", 200000, "i % 50", "'key ' || g AS k0"}, rows, {{2, 15 << 20}}},
       {{"most rows have the same keys", 120000, "CASE WHEN i < 64 THEN i ELSE 64 + i // 119999 END", "1 AS k0, 2 AS k1, g AS k2"}, none, {{2, 256 << 10}}},
       {{"sums in order, and few stay", 150000, "(i + 1) // 2", "CAST(g AS INTEGER) AS k0", kSmall}, few, {{1, 900 << 10, false, true}}},
-      {{"a long key that many groups share", 20000, "i", "i AS k0, " + shared + " AS k1"}, counts, {{4, 2600 << 10}}},
-      {{"a long text that many groups share", 20000, "i", "g AS k0", shared}, any, {{4, 2 << 20}, {4, 512 << 10, true}}},
+      {{"a long key that many groups share", 20000, "i", "i AS k0, " + shared + " AS k1"}, counts, {{4, 3500 << 10}}},
+      // Partitions would have every group twice for a time, and the long key in each of their buffers. That takes more than
+      // 10 MiB, and tables take less than 6.
+      {{"a long key, and early partitions", 40000, "i", "i AS k0, " + shared + " AS k1"}, counts, {{4, 8 << 20, false, false, 4096}}},
+      {{"a long text that many groups share", 20000, "i", "g AS k0", shared}, any, {{4, 3 << 20}, {4, 512 << 10, true}}},
       {{"many aggregates", 20000, "i", "g AS k0"}, many, {{4, 2 << 20, true}}},
       {{"many aggregates of a number and a text", 10400, "i", "g AS k0, 'group ' || g || repeat('z', 48) AS k1"}, many, {{4, 1 << 20, true}}}};
   for (size_t s = part; s < std::size(all); s += parts) {

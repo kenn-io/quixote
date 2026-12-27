@@ -84,6 +84,18 @@ jobs:
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG"
           cmake --build --preset parquet
           ctest --preset parquet --no-tests=error -j 4
+      - name: Compile the Python module without Parquet
+        # The release builds it like this first, and no other job of a pull request does. An include that only the optional
+        # parts bring along is missing then.
+        run: |
+          python3 - <<'PY'
+          import json, shlex, subprocess
+          units = [unit for unit in json.load(open("build/parquet/compile_commands.json")) if "/python/bindings/" in unit["file"]]
+          assert units
+          for unit in units:
+              command = [word for word in shlex.split(unit["command"]) if not word.startswith("-DQUIXOTE_WITH_")]
+              subprocess.run([*command, "-fsyntax-only"], cwd=unit["directory"], check=True)
+          PY
       - name: Audit native SIMD instruction emission
         run: |
           uv run --no-sync python -m benchmarks.tpch.simd_audit \

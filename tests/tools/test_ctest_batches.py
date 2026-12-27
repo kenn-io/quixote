@@ -119,6 +119,42 @@ def test_a_name_can_stand_for_several_tests(batches, names, complete):
         assert result.returncode != 0 and "registered tests differ from ctest.targets" in result.stderr
 
 
+def test_all_parts_together_run_each_target_once(batches):
+    work, recipe, paths = batches
+    for part, targets, tests in (("1/2", ["one", "three"], 3), ("2/2", ["two"], 1)):
+        (work / "built").unlink(missing_ok=True)
+        output = work / part.replace("/", "of")
+        result = invoke(recipe, paths, output, "--part", part)
+        assert result.returncode == 0, result.stderr
+        assert (work / "built").read_text().splitlines() == targets
+        assert json.loads((output / "complete.json").read_text()) == {"targets": len(targets), "tests": tests}
+    for part, message in (("3/2", "a number and a count such as 2/3"), ("0/2", "a number and a count"), ("2", "a number and a count"), ("4/4", "part 4/4 has no targets")):
+        result = invoke(recipe, paths, work / f"wrong {part.replace('/', 'of')}", "--part", part)
+        assert result.returncode != 0 and message in result.stderr
+    # Each part looks at all targets, so one that nobody names stops all of them.
+    recipe.write_text(recipe.read_text().replace('two = ["second"]\n', ""))
+    result = invoke(recipe, paths, work / "forgotten", "--part", "1/2")
+    assert result.returncode != 0 and "registered tests differ from ctest.targets" in result.stderr
+
+
+def test_objects_are_built_together_before_the_first_program(batches):
+    work, recipe, paths = batches
+    lister = work / "lister.py"
+    lister.write_text("import sys\nfor name in sys.argv[1:]: print(name + '.cc', name + '.o', sep='\\n')\n")
+    builder = work / "builder.py"
+    builder.write_text(builder.read_text().replace("target=sys.argv[2]\n", "target=sys.argv[2]\nif target.endswith('.o'):\n"
+                                                   "    (root/'objects').write_text(' '.join(sys.argv[2:])); sys.exit((root/'broken').exists())\n"))
+    recipe.write_text(recipe.read_text().replace("reserve_bytes", f'objects = [{json.dumps(sys.executable)}, "$work/lister.py"]\nreserve_bytes'))
+    result = invoke(recipe, paths, work / "output", "--part", "1/2")
+    assert result.returncode == 0, result.stderr
+    assert (work / "objects").read_text() == "one.o three.o" and "2 objects for 2 targets built in" in result.stdout
+    assert (work / "built").read_text().splitlines() == ["one", "three"]
+    (work / "broken").touch()
+    result = invoke(recipe, paths, work / "failed")
+    assert result.returncode != 0 and "an object does not build; see " in result.stderr
+    assert (work / "built").read_text().splitlines() == ["one", "three"]
+
+
 def test_ctest_filter_does_not_hide_failure_in_the_selected_suite(batches):
     work, recipe, paths = batches
     text = recipe.read_text().split('[ctest.targets]')[0]

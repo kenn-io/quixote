@@ -225,6 +225,15 @@ class RadixGroupState {
   static size_t TableLimit(const BoundPlan& plan, size_t contexts, size_t cache_bytes, uint64_t memory_limit);
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
+  // Whether partitions of this form may not fit into the memory that is free, and need more for `groups` groups than the
+  // contexts' own tables do. This can be only where many groups share a few long texts, as in `table`, which one context has.
+  //
+  // A context keeps its table until it has handed over all its groups, so for a time they are in memory twice. And each
+  // context has buffers for each partition. They repeat the text of every row, which a table stores once. If the groups
+  // have texts of their own, each context can get a copy of them once they come back. Nobody knows that before, so
+  // then the partitions are the safe choice.
+  static bool TablesNeedLess(const BoundPlan& plan, const GroupState& table, size_t contexts, std::pair<size_t, size_t> config,
+                             uint64_t groups, size_t group_bytes, uint64_t headroom_bytes);
 
   // Leaves rows in the queues; see above. Call it before any worker scatters
   // rows. Rows with text drain as usual: their text is in memory twice while a
