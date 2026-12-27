@@ -239,6 +239,18 @@ def test_decimal_round_extreme_digits_and_precision():
                                    "magnitude": [high, high, None]}
 
 
+def test_round_keeps_the_type_of_an_integer():
+    batch = pa.record_batch({"b": pa.array([2**53 + 1, -15, None], pa.int64()), "u": pa.array([249, 5, None], pa.uint8())})
+    b, u = qe.col("b"), qe.col("u")
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(batch)
+        result = pa.table(q.select(b.round(), b.round(2).alias("same"), b.round(-1).alias("tens"), u.round(-1).alias("small")).collect())
+        assert result == pa.table({"round(b, 0)": batch["b"], "same": batch["b"], "tens": pa.array([2**53 - 2, -20, None], pa.int64()),
+                                   "small": pa.array([250, 10, None], pa.uint8())})
+        with pytest.raises(ValueError, match="round overflow: a result does not fit uint8"):
+            q.select(u.round(-1).round(-2)).collect()  # 249, 250, 300
+
+
 def test_round_requires_signed_integer_digits():
     for bad in [True, False, 1.5, "1", 1 << 31, -(1 << 31) - 1]:
         with pytest.raises((TypeError, OverflowError)):

@@ -1179,10 +1179,10 @@ if(BUILD_TESTING)
     target_link_libraries(group_model_test PRIVATE Quixote::parquet)
     target_compile_definitions(group_model_test PRIVATE QUIXOTE_TEST_PARQUET=1)
   endif()
-  # Most of their queries are short, so that a part uses little more than one processor.
   foreach(size small large)
     foreach(part RANGE 11)
       add_test(NAME group_model_${size}_${part} COMMAND group_model_test ${size} ${part} 12)
+      # A part has one thread at work most of the time, so four of them go side by side on four cores.
       set_tests_properties(group_model_${size}_${part} PROPERTIES LABELS core TIMEOUT 120)
     endforeach()
   endforeach()
