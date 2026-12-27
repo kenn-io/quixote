@@ -230,7 +230,8 @@ struct ReadAheadLimits {
   // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
   // up to a quarter more CPU time.
   std::atomic<uint64_t> part_bytes{4 << 20};
-  // How many rows of a batch in memory a step takes at most, unless the query can go to disk.
+  // How many rows of a batch in memory a step takes at most. Spillable
+  // queries and steps that only copy fixed-width values have their own limits.
   std::atomic<uint64_t> step_rows{32768};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
@@ -497,6 +498,8 @@ struct PreparedPipeline {
 // then have to wait. Up to 131,072 rows a group the order can pay for that; with 1,048,576
 // it made joins ten times as slow. A test can lower it.
 std::atomic<uint64_t>& OrderedBuildGroupRows();
+// Whether the last step of the plan gives only columns of its input, for all rows or the first ones, in the same order.
+bool PassesOn(const BoundPlan& plan);
 // Whether the plan gives the columns of `schema` as they are.
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema);
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,

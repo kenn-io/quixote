@@ -349,7 +349,8 @@ Table MakeRows(const Shape& shape) {
       " CAST(CASE WHEN i % 8 <> 1 THEN r / 8.0 END AS DOUBLE) AS f, CAST(r AS DOUBLE) / 7 AS o,"
       // The sum of `n` over all 20,000 rows just fits into its type.
       " CAST(18446744073709551615 - r % 50 AS UBIGINT) AS u, CAST(922337203685477 - r % 50 AS UBIGINT) AS n, CASE WHEN i % 11 <> 5 THEN repeat('v', r % 40) || i // 2 END AS t,"
-      " 'kind ' || CAST(k0 AS VARCHAR) AS c FROM c ORDER BY i").Collect();
+      // Of the same text in a whole group: 0.0 and -0.0 are one key.
+      " 'kind ' || replace(CAST(k0 AS VARCHAR), '-0.0', '0.0') AS c FROM c ORDER BY i").Collect();
   // In batches that begin inside of their columns, and have different sizes. Half of the shapes have texts with 64-bit offsets.
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
   auto schema = rows.schema();

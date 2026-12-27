@@ -35,16 +35,17 @@ with SQL, returning two rows: west with 200 and east with 120.
 ```
 
 - **Python.** Call `qe.scan_vortex(path, columns=["region", "amount"])` or
-  `session.scan_vortex(...)` with a file, folder, glob pattern or nonempty list
+  `session.scan_vortex(...)` with a file, directory, glob pattern or nonempty list
   of them as strings or `pathlib.Path` objects. Include columns used by filters as well as outputs.
   Omit `columns` to read every field, or pass `columns=[]` to count rows from
   metadata without reading column data.
 - **[SQL](sql.md#query-vortex-files).** Use `read_vortex('sales.vortex')`,
-  `read_vortex(['a.vortex', 'b.vortex'])`, or `read_vortex('folder/')`. A bare
+  `read_vortex(['a.vortex', 'b.vortex'])`, `read_vortex('directory/')`, a glob pattern
+  such as `read_vortex('sales/*.vortex')`, or a string parameter, `read_vortex(?)`. A bare
   `FROM 'sales.vortex'` invokes the Parquet reader. Python's
   `session.register(name, path)` and `tables={"t": path}` choose Vortex when
-  every entry is a `.vortex` file or a directory containing `.vortex` files and
-  no `.parquet` files.
+  every entry is a `.vortex` file, a pattern for such files, or a directory containing
+  `.vortex` files and no `.parquet` files.
 - **[C++](cpp.md).** Request the `vortex` component of the
   [SDK](installation.md#optional-cmake-components), link `Quixote::vortex`, and
   include `<quixote/vortex.h>`. Use `ScanVortex` and `WriteVortex` for files.
@@ -53,7 +54,7 @@ with SQL, returning two rows: west with 200 and east with 120.
 
 ## File and type limits
 
-- **Paths and order.** Lists keep their order. A folder stands for its `.vortex`
+- **Paths and order.** Lists keep their order. A directory stands for its `.vortex`
   files and a pattern such as `sales/*.vortex` for the files that match, both in
   sorted path order. Quixote rejects a file whose resolved path has one of
   `*?[]{}` in it. Keep files unchanged while any query refers to them.
@@ -65,10 +66,10 @@ with SQL, returning two rows: west with 200 and east with 120.
   `Binary`, and `List`. Numeric nested columns work. The writer rejects structs,
   lists, and maps containing strings or binary values.
 - **Writes.** Quixote writes to a temporary file and publishes it only after the
-  write succeeds. To replace an existing file, pass `overwrite=True` to
-  `sink_vortex` or its alias `write_vortex`. In SQL, use
-  `COPY (SELECT * FROM sales) TO 'out.vortex' (FORMAT VORTEX, OVERWRITE true)`.
-  Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
+  write succeeds. `sink_vortex` and its alias `write_vortex` refuse to replace an
+  existing file unless you pass `overwrite=True`. In SQL,
+  `COPY (SELECT * FROM sales) TO 'out.vortex' (FORMAT VORTEX)` replaces it, unless you add
+  `OVERWRITE false`. Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
 
 ## What the scan can skip
 

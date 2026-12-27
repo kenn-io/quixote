@@ -16,26 +16,7 @@ using namespace quixote;
 using namespace quixote::test;
 
 namespace {
-using File = std::shared_ptr<const Bytes>;
 constexpr size_t kRows = 3000, kGroup = 500;
-
-struct Asked {
-  Table table;
-  uint64_t pages = 0, groups_skipped = 0, rows_in = 0, rows_out = 0;  // Of all scans.
-};
-Asked Ask(const Session& session, const std::string& sql, size_t threads = 4) {
-  Asked out{session.Sql(sql).Collect({.max_contexts = threads, .profile = true})};
-  const auto profile = *out.table.profile();
-  for (const auto& op : profile.operators)
-    if (op.name == "ParquetScan") out.pages += op.pages_total, out.groups_skipped += op.row_groups_pruned, out.rows_in += op.rows_in, out.rows_out += op.rows_out;
-  return out;
-}
-void SetFiles(Session& session, const std::string& name, const std::vector<File>& files) {
-  std::vector<ParquetFile> scanned;
-  for (const auto& file : files) scanned.push_back(InMemory(file, name));
-  session.RegisterQuery(name, ScanParquet(session, std::move(scanned)));
-}
-Session MakeSession(size_t threads = 4) { return Session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2})); }
 
 // Scans answer these from the footer, but not for BOOLEAN, for numbers with a point, whose bounds leave out NaN, or for INT96,
 // whose bounds can be any.
@@ -105,7 +86,7 @@ void EveryType(bool nulls) {
         const bool counts = query[0] == 'c' && query.find("(*)") == query.npos;
         for (size_t at; (at = query.find("{}")) != query.npos;) query.replace(at, 2, name);
         for (const size_t threads : {1, 4}) {
-          const auto [table, pages, skipped, in, read] = Ask(session, "SELECT " + query + " FROM t", threads);
+          const auto [table, pages, pages_skipped, skipped, in, read] = Ask(session, "SELECT " + query + " FROM t", threads);
           CHECK(table.num_rows() == 1);
           bool right = true;
           for (size_t i = 0; i < wanted.size(); ++i) {

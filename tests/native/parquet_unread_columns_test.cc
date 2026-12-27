@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MIT
+// A file can have columns of a type that Quixote cannot read, here a decimal of 32 bytes. That is an error only for a query that needs
+// one, and then the error names the column. No star leaves it out without a word, and no other column of this name stands in for it.
+#include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "parquet_field_ids.h"
+#include "parquet_pages.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+
+using namespace quixote;
+using namespace quixote::test;
+
+namespace {
+using File = std::shared_ptr<const Bytes>;
+using Lines = std::vector<std::string>;
+using Repetition = format::FieldRepetitionType;
+const std::string kUnread = "cannot read the Parquet column 'x'", kAmbiguous = "ambiguous column reference";
+
+PageColumn Wide(const std::string& name = "x") {
+  auto type = PageType(name, format::Type::FIXED_LEN_BYTE_ARRAY, true);
+  type.__set_type_length(32);
+  type.__set_converted_type(format::ConvertedType::DECIMAL);
+  type.__set_precision(70);
+  type.__set_scale(0);
+  return {type, std::vector<std::optional<std::string>>(3, std::string(32, '\1'))};
+}
+PageColumn Numbers(const std::string& name, const std::vector<int64_t>& values) {
+  auto out = Integers(name, values);
+  out.type.__set_repetition_type(Repetition::OPTIONAL);
+  return out;
+}
+// Three rows with a number i, the column x, a text s, and others.
+File Made(PageColumn x = Wide(), std::vector<PageColumn> others = {}) {
+  std::vector columns{Numbers("i", {1, 2, 3}), std::move(x), Texts("s", {"a", "b", std::nullopt}, Coding::Plain, true)};
+  for (auto& other : others) columns.push_back(std::move(other));
+  return MakeFile(columns);
+}
+
+enum class Inside { Nothing, List, Struct, Map };
+// The same with x inside of something else. Nobody reads its pages, so only the footer has to say so.
+File MadeInside(Inside inside) {
+  if (inside == Inside::Nothing) return Made();
+  const auto group = [](const std::string& name, Repetition::type repetition, int children) {
+    format::SchemaElement out;
+    out.__set_name(name);
+    out.__set_repetition_type(repetition);
+    out.__set_num_children(children);
+    return out;
+  };
+  // A struct has a field a as well, and a map has keys.
+  const bool list = inside == Inside::List;
+  return WithFooter(*Made(Wide(), list ? std::vector<PageColumn>{} : std::vector{Numbers("a", {1, 2, 3})}), [&](format::FileMetaData& footer) {
+    auto& schema = footer.schema;  // The root, i, x, s and perhaps a.
+    auto wide = schema[2], other = schema.back();
+    auto& columns = footer.row_groups[0].columns;
+    std::vector<format::SchemaElement> made;
+    if (list) {
+      made = {group("x", Repetition::OPTIONAL, 1), group("list", Repetition::REPEATED, 1), wide};
+      made[0].__set_converted_type(format::ConvertedType::LIST);
+      made[2].__set_name("element");
+      columns[1].meta_data.__set_path_in_schema({"x", "list", "element"});
+      schema.erase(schema.begin() + 2);
+      schema.insert(schema.begin() + 2, made.begin(), made.end());
+      return;
+    }
+    // The column a goes in front of the wide one: as a field, or as the key.
+    const bool map = inside == Inside::Map;
+    made = {group("x", Repetition::OPTIONAL, map ? 1 : 2)};
+    if (map) made[0].__set_converted_type(format::ConvertedType::MAP), made.push_back(group("key_value", Repetition::REPEATED, 2));
+    other.__set_name(map ? "key" : "a"), wide.__set_name(map ? "value" : "b");
+    if (map) other.__set_repetition_type(Repetition::REQUIRED);
+    made.push_back(other), made.push_back(wide);
+    schema = {schema[0], schema[1], schema[3]};
+    schema.insert(schema.begin() + 2, made.begin(), made.end());
+    schema[0].__set_num_children(3);
+    auto first = columns[3], second = columns[1];
+    first.meta_data.__set_path_in_schema(map ? Lines{"x", "key_value", "key"} : Lines{"x", "a"});
+    second.meta_data.__set_path_in_schema(map ? Lines{"x", "key_value", "value"} : Lines{"x", "b"});
+    columns = {columns[0], first, second, columns[2]};
+  });
+}
+
+class Tables : public Directory {
+ public:
+  explicit Tables(const File& file = Made()) {
+    EnableParquetSql(session);
+    Put("t", file);
+    session.Execute("CREATE TABLE u AS SELECT CAST(1 AS BIGINT) AS i, CAST(7 AS BIGINT) AS x");
+  }
+  // A table that reads this file.
+  void Put(const std::string& name, const File& file) {
+    Save(dir / name, *file);
+    RegisterParquet(session, name, Path(name));
+  }
+  std::string Path(const std::string& name) const { return (dir / name).generic_string(); }
+  void Is(const std::string& sql, const Lines& rows) const {
+    const auto got = Rows(session.Sql(sql).Collect());
+    if (got != rows) std::fprintf(stderr, "%s: %zu rows, the first is \"%s\"\n", sql.c_str(), got.size(), got.empty() ? "" : got[0].c_str());
+    CHECK(got == rows);
+  }
+  void Refuses(const std::string& sql, const std::string& message, ErrorCode code) {
+    std::string got = "nothing";
+    try { session.Execute(sql); }
+    catch (const EngineError& error) { if (error.code() == code) got = error.what(); else got = std::string("another kind: ") + error.what(); }
+    if (got.find(message) == got.npos) std::fprintf(stderr, "%s: %s\n", sql.c_str(), got.c_str());
+    CHECK(got.find(message) != got.npos);
+  }
+  void Unread(const std::string& sql) { Refuses(sql, kUnread, ErrorCode::NotImplemented); }
+  Session session = Session(MakeTestRuntime({.cpu_threads = 2}));
+};
+
+void OtherColumnsCanBeRead(Inside inside) {
+  Tables tables(MadeInside(inside));
+  for (const auto& table : {std::string("t"), "read_parquet('" + tables.Path("t") + "')"}) {
+    tables.Is("SELECT sum(i) AS n, count(*) AS c FROM " + table, {"6|3"});
+    tables.Is("SELECT s FROM " + table + " WHERE i > 1 AND s IS NOT NULL", {"b"});
+    tables.Is("SELECT * EXCLUDE (x) FROM " + table + " LIMIT 1", {"1|a"});
+    for (const std::string query : {"SELECT x FROM ", "SELECT i, X IS NULL AS n FROM ", "SELECT * FROM ", "SELECT count(x) AS n FROM "})
+      tables.Refuses(query + table, kUnread + ": ", ErrorCode::NotImplemented);
+  }
+  const auto message = [&](const std::optional<Lines>& columns) { return Fails(ErrorCode::NotImplemented, [&] { ScanParquet(tables.session, tables.Path("t"), columns); }); };
+  CHECK(Rows(ScanParquet(tables.session, tables.Path("t"), Lines{"s", "i"}).Collect()) == (Lines{"a|1", "b|2", "null|3"}));
+  CHECK(message(Lines{"i", "x"}).find(kUnread) != std::string::npos);
+  // Here is no name to wait for.
+  const auto all = message({});
+  CHECK(all.find(kUnread) != all.npos && all.find("byte widths above 16") != all.npos && all.find("Choose the columns to read") != all.npos);
+}
+
+void AFileWithoutAnyColumnThatCanBeRead() {
+  Tables tables;
+  Save(tables.dir / "none", *MakeFile({Wide()}));
+  tables.Unread("SELECT count(*) AS n FROM read_parquet('" + tables.Path("none") + "')");
+}
+
+void NoStarLeavesItOut() {
+  Tables tables;
+  for (const std::string query :
+       {"SELECT * FROM t", "SELECT t.* FROM t", "SELECT * FROM t AS a JOIN u USING (i)", "SELECT a.* FROM t AS a, u", "SELECT * EXCLUDE (i) FROM t", "WITH c AS (SELECT * FROM t) SELECT count(*) AS n FROM c",
+        "SELECT count(*) AS n FROM (SELECT * FROM t) AS q", "TABLE t", "SELECT i, x AS a, 'b' AS b FROM u UNION ALL SELECT * FROM t", "SELECT * REPLACE (0 AS i) FROM t", "SELECT * FROM t AS a(p, q)",
+        "SELECT q FROM t AS a(p, q)", "SELECT * EXCLUDE (a.x) FROM t AS a, t AS b", "CREATE TABLE c AS SELECT * FROM t", "CREATE VIEW c AS SELECT * FROM t", "INSERT INTO u SELECT * FROM t"})
+    tables.Unread(query);
+  const auto described = Rows(*tables.session.Execute("DESCRIBE t").table);
+  CHECK(described.size() == 3);
+  const std::string columns[] = {"i|int64", "x|cannot be read", "s|utf8"};
+  for (size_t i = 0; i < 3; ++i) CHECK(described[i].starts_with(columns[i]));
+  tables.Is("SELECT u.* FROM t JOIN u USING (i)", {"1|7"});
+  tables.Is("SELECT * EXCLUDE (t.x, s) FROM t JOIN u USING (i)", {"1|7"});
+  tables.Is("SELECT * EXCLUDE (a.x, b.x, s) FROM t AS a, t AS b WHERE a.i + b.i = 6", {"3|3"});
+}
+
+void WhatAQueryMakesOfTheFileHasItsOwnColumns() {
+  Tables tables;
+  for (const std::string query : {"SELECT * FROM (SELECT i FROM t) AS q", "WITH q AS (SELECT i FROM t) SELECT * FROM q", "SELECT * FROM (SELECT i FROM t GROUP BY i) AS q",
+                                  "SELECT * FROM (SELECT i FROM t UNION SELECT i FROM t) AS q", "SELECT * FROM (SELECT DISTINCT i FROM t) AS q", "SELECT * FROM (SELECT i FROM t ORDER BY i LIMIT 9) AS q"})
+    tables.Is("SELECT * FROM (" + query + ") AS o ORDER BY i", {"1", "2", "3"});
+  tables.session.Execute("CREATE VIEW v AS SELECT i, s FROM t");
+  tables.Is("SELECT * FROM v WHERE i = 1", {"1|a"});
+  tables.Refuses("SELECT x FROM (SELECT i FROM t) AS q", "unknown column: x", ErrorCode::Invalid);
+  // An alias is not the column of the file.
+  tables.Is("SELECT -i AS x FROM t ORDER BY x LIMIT 1", {"-3"});
+}
+
+void NoOtherColumnStandsInForIt() {
+  Tables tables;
+  for (const std::string query : {"SELECT x FROM u JOIN t ON u.i = t.i", "SELECT t.i FROM u, t WHERE x = 7", "SELECT u.i FROM u JOIN t ON x = 7 AND t.i = 1"})
+    tables.Refuses(query, kAmbiguous + ": x", ErrorCode::Invalid);
+  tables.Is("SELECT u.x FROM u JOIN t ON u.i = t.i", {"7"});
+  // It has a place, so names by position mean the same columns as if it could be read.
+  tables.Is("SELECT p, r FROM t AS a(p, q, r) WHERE p = 2", {"2|b"});
+  tables.Is("SELECT * REPLACE ('no' AS x) FROM t WHERE i = 2", {"2|no|b"});
+  for (const std::string query :
+       {"SELECT i FROM u WHERE i IN (SELECT x FROM t)", "SELECT (SELECT max(x) FROM t) AS m FROM u", "SELECT i AS x FROM t WHERE x = 1", "SELECT i AS x FROM t GROUP BY x", "SELECT x.* FROM t",
+        "SELECT i FROM u WHERE i = (SELECT count(*) FROM t WHERE t.x IS NULL)", "SELECT i FROM u WHERE EXISTS (SELECT 1 FROM t WHERE x = 7)", "SELECT u.i FROM u JOIN t USING (x)",
+        "SELECT i FROM u NATURAL JOIN t", "SELECT i FROM t NATURAL JOIN u", "SELECT a.i FROM t AS a NATURAL JOIN t AS b"})
+    tables.Unread(query);
+}
+
+// A name with a dot can mean a field of it, also if another table has a struct of this name that can be read.
+void AStructThatCannotBeRead() {
+  Tables tables(MadeInside(Inside::Struct));
+  tables.session.Execute("CREATE TABLE w AS SELECT CAST(1 AS BIGINT) AS i, {'a': CAST(7 AS BIGINT)} AS x");
+  for (const std::string query : {"SELECT x.a FROM t", "SELECT x.* FROM t", "SELECT t.i FROM t WHERE x.a = 1", "SELECT i FROM w WHERE EXISTS (SELECT 1 FROM t WHERE x.a = 7)"}) tables.Unread(query);
+  for (const std::string query : {"SELECT x.a FROM t, w", "SELECT t.i FROM t, w WHERE x.a = 7", "SELECT t.i FROM w JOIN t ON x.a = 7"}) tables.Refuses(query, kAmbiguous, ErrorCode::Invalid);
+  tables.Is("SELECT w.x.a AS a FROM t JOIN w USING (i)", {"7"});
+}
+
+void NamesThatDifferOnlyInCase() {
+  Tables tables(Made(Wide(), {Numbers("X", {4, 5, 6})}));
+  for (const std::string query : {"SELECT x FROM t", "SELECT X FROM t", "SELECT t.X FROM t", "SELECT i FROM t WHERE t.x = 4"}) tables.Refuses(query, kAmbiguous, ErrorCode::Invalid);
+  tables.Is("SELECT sum(i) AS n FROM t", {"6"});
+}
+
+void ASubqueryThatReadsTheOuterQuery() {
+  Tables tables;
+  // The x of the subquery is that of u, and nobody reads the other one.
+  tables.Is("SELECT i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i = t.i AND x = 7)", {"1"});
+  tables.Is("SELECT CAST((SELECT sum(x) FROM u WHERE u.i = t.i) AS BIGINT) AS n FROM t ORDER BY i LIMIT 1", {"7"});
+  tables.Unread("SELECT i FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.i = u.i AND x IS NULL)");
+}
+
+// These carry all columns of the file through several steps.
+void NobodyReadsItForNothing() {
+  Tables tables;
+  tables.Is("SELECT i, row_number() OVER (PARTITION BY s ORDER BY i) AS n FROM t ORDER BY i LIMIT 1", {"1|1"});
+  tables.Is("SELECT i, (SELECT count(*) FROM t) AS n FROM t WHERE i = 3", {"3|3"});
+  tables.Is("SELECT a.i FROM t AS a FULL JOIN t AS b USING (i) WHERE b.s = 'b'", {"2"});
+  tables.Is("SELECT i FROM t WHERE i IN (SELECT i + 1 FROM t) ORDER BY i DESC LIMIT 1", {"3"});
+  tables.Is("SELECT DISTINCT ON (s) i FROM t WHERE s = 'a'", {"1"});
+}
+
+// Also those that cannot be read.
+void AllFilesHaveTheSameColumns() {
+  Tables tables;
+  tables.Put("same", Made());
+  tables.Put("without", MakeFile({Numbers("i", {1, 2, 3}), Texts("s", {"a", "b", std::nullopt}, Coding::Plain, true)}));
+  tables.Put("another", Made(Numbers("x", {1, 2, 3})));
+  tables.Put("more", Made(Wide(), {Wide("y")}));
+  const auto both = [&](const std::string& a, const std::string& b) { return " FROM read_parquet(['" + tables.Path(a) + "', '" + tables.Path(b) + "'])"; };
+  tables.Is("SELECT sum(i) AS n" + both("t", "same"), {"12"});
+  tables.Unread("SELECT x" + both("t", "same"));
+  for (const auto& [a, b] : {std::pair{"t", "without"}, {"without", "t"}, {"t", "more"}, {"more", "t"}}) tables.Refuses("SELECT sum(i) AS n" + both(a, b), "Parquet column: ", ErrorCode::Invalid);
+  // Only the first file decides what is left out.
+  tables.Unread("SELECT sum(i) AS n" + both("another", "t"));
+}
+
+void ARegisteredFileThatChanges() {
+  Tables tables;
+  for (int i = 0; i < 2; ++i) {
+    tables.Is("SELECT sum(i) AS n FROM t", {"6"});
+    tables.Unread("SELECT * FROM t");
+  }
+  Save(tables.dir / "t", *Made(Numbers("x", {4, 5, 6})));
+  tables.Is("SELECT * FROM t WHERE i = 2", {"2|5|b"});
+}
+}  // namespace
+
+int main() {
+  for (const auto inside : {Inside::Nothing, Inside::List, Inside::Struct, Inside::Map}) RUN(OtherColumnsCanBeRead(inside));
+  RUN(AFileWithoutAnyColumnThatCanBeRead());
+  RUN(NoStarLeavesItOut());
+  RUN(WhatAQueryMakesOfTheFileHasItsOwnColumns());
+  RUN(NoOtherColumnStandsInForIt());
+  RUN(AStructThatCannotBeRead());
+  RUN(NamesThatDifferOnlyInCase());
+  RUN(ASubqueryThatReadsTheOuterQuery());
+  RUN(NobodyReadsItForNothing());
+  RUN(AllFilesHaveTheSameColumns());
+  RUN(ARegisteredFileThatChanges());
+}

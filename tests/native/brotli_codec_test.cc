@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -13,12 +14,17 @@
 #include <string>
 #include <vector>
 #include "check.h"
+#include "give_way.h"
 #include "memory.h"
 #include "parquet/brotli_codec.h"
 #include "parquet/column.h"
 #include "parquet/file.h"
+#include "parquet_field_ids.h"
+#include "parquet_pages.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 
@@ -127,6 +133,18 @@ void CorruptStreams() {
     }
   }
   CHECK(!Decode(repeated, 99999) && !Decode(repeated, 100001));
+  // What a query says about a page.
+  const auto says = [](const Wire& wire, size_t size) {
+    std::string output(size, '?');
+    return test::Fails(ErrorCode::Invalid, [&] {
+      Decoder decoder(std::make_shared<TestMemory>());
+      decoder.Begin(std::as_bytes(std::span(wire)), std::as_writable_bytes(std::span(output)));
+      for (size_t quantum = 1000; !decoder.Advance(quantum); quantum = 1000) {}
+    });
+  };
+  CHECK(says({0x20, 0, 0x10, 'a'}, 3).starts_with("truncated Brotli data") && says({0x20, 0, 0x10, 'a', 'b', 'c', 3, 0}, 3).starts_with("unexpected data after the Brotli stream"));
+  CHECK(says(stored, 4).starts_with("Brotli data is shorter than") && says(stored, 2).starts_with("Brotli data is longer than"));
+  CHECK(says(Wire(30, 0xff), 3).starts_with("corrupt Brotli data"));
   CHECK(!Decode(Wire{0x11, 0x3f, 0x06}, 0));  // Only the large-window extension defines this header.
 }
 
@@ -230,6 +248,58 @@ void ColumnPages() {
   }
 }
 
+// The page of `flat` has 13 bytes in the file and 400,000 behind the decoder, which takes several steps. That of `mixed` is stored,
+// so it still has to be read when the first step is done. Another query on the only thread interrupts the scan there. The scan has to
+// finish `flat` before it starts on `mixed`, or it holds the pages and the windows of both.
+void OneWindowAtATime() {
+  using namespace quixote::test;
+  constexpr int32_t kRows = 100'000;
+  constexpr size_t kBytes = 4 * size_t{kRows};
+  const Wire many{91, 127, 26, 6, 64, 34, 44, 30, 11, 36, 71, 194, 0};  // 400,000 times "a" at quality 5.
+  std::string values;
+  for (size_t i = 0; i < kBytes; ++i) values += static_cast<char>(i * 2654435761 >> 13);
+  const auto mixed = DataPage({.values = values, .count = kRows}, false, Codec::BROTLI);
+  auto header = pages::Header(format::PageType::DATA_PAGE, kBytes, many.size());
+  format::DataPageHeader data;
+  data.__set_num_values(kRows);
+  data.__set_encoding(format::Encoding::PLAIN);
+  data.__set_definition_level_encoding(format::Encoding::RLE);
+  data.__set_repetition_level_encoding(format::Encoding::RLE);
+  header.__set_data_page_header(data);
+  const auto flat = pages::Thrift(header) + std::string(many.begin(), many.end());
+  const auto file = WithFooter(*OneColumn(PageType("mixed", format::Type::INT32), kRows, mixed + flat), [&](format::FileMetaData& footer) {
+    footer.schema[0].__set_num_children(2);
+    footer.schema.push_back(PageType("flat", format::Type::INT32));
+    footer.column_orders.push_back(footer.column_orders[0]);
+    auto& columns = footer.row_groups[0].columns;
+    columns.push_back(columns[0]);
+    columns[1].meta_data.__set_path_in_schema({"flat"});
+    columns[1].meta_data.__set_data_page_offset(static_cast<int64_t>(4 + mixed.size()));
+    for (const auto& [column, bytes] : {std::pair{0, mixed.size()}, {1, flat.size()}}) {
+      columns[static_cast<size_t>(column)].meta_data.__set_codec(Codec::BROTLI);
+      columns[static_cast<size_t>(column)].meta_data.__set_total_compressed_size(static_cast<int64_t>(bytes));
+    }
+  });
+  const GiveWayAtOnce give_way;
+  const auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 1});
+  Session session(runtime), other(runtime);
+  const auto peak = [&] {
+    // With more memory, the scan would read all of `mixed` at once.
+    const auto table = ScanParquet(session, {InMemory(file)}).Collect({.memory_limit = 8 << 20, .max_contexts = 1, .profile = true});
+    CHECK(table.num_rows() == kRows);
+    return table.profile()->peak_working_bytes;
+  };
+  const auto alone = peak();
+  std::atomic<bool> stop{false};
+  const auto busy = quixote::detail::RuntimeAccess::Start(other, [&](quixote::detail::QueryState&, size_t) {
+    return stop ? quixote::detail::InvokeResult::Finished : quixote::detail::InvokeResult::Ready;
+  }, 1 << 10, {}, 1);
+  const auto shared = peak();
+  stop = true;
+  busy->Wait();
+  CHECK(shared < alone + (200 << 10));  // The page of `mixed` and its window would add more than 400 KiB.
+}
+
 // A Parquet sink sizes its own memory from this bound. Each scan context can
 // hold one window, whatever the number of row groups in flight.
 void SinkBound(const std::filesystem::path& fixtures) {
@@ -290,6 +360,7 @@ int main(int argc, char** argv) {
   FailedAllocations();
   AbandonedPages();
   ColumnPages();
+  OneWindowAtATime();
   SinkBound(argv[1]);
   for (const char* name : {"arrow-v1-brotli.parquet", "arrow-v2-brotli.parquet"})
     DamagedFile(std::filesystem::path(argv[1]) / name);

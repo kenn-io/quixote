@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
-// Files that are not in memory are opened a few ahead. Nobody may notice that but by the time it takes: the error is always that of
-// the first bad file, and one free file handle is enough.
+// Data sets of several files. Each file has its own layout, statistics and compression, and what is wrong with one is found when the
+// scan is made. Files that are not in memory are opened a few ahead. Nobody may notice that but by the time it takes: the error is
+// always that of the first bad file, and one free file handle is enough.
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include "parquet_field_ids.h"
 #include "parquet_pages.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -176,9 +178,115 @@ void AFewFreeFileHandlesAreEnough(size_t free) {
   CHECK(scan->Collect().num_rows() == 2 * kFiles);
 }
 #endif
+
+// --- What each file has of its own. ---
+
+using Shared = std::shared_ptr<const Bytes>;
+Query Scan(const Session& session, const std::vector<Shared>& files, std::optional<std::vector<std::string>> columns = {}) {
+  std::vector<ParquetFile> inputs;
+  for (const auto& file : files) inputs.push_back(InMemory(file, "file " + std::to_string(inputs.size())));
+  return ScanParquet(session, std::move(inputs), std::move(columns));
+}
+// A key and a text of `count` rows from `first` on.
+std::vector<PageColumn> Keyed(int64_t first, size_t count, Coding coding = Coding::Plain) {
+  std::vector<int64_t> keys(count);
+  std::vector<std::optional<std::string>> texts;
+  for (size_t i = 0; i < count; ++i) keys[i] = first + static_cast<int64_t>(i), texts.push_back("text " + std::to_string(keys[i]));
+  std::vector columns{Integers("key", keys), Texts("label", std::move(texts), coding)};
+  for (auto& column : columns) column.statistics = true;
+  return columns;
+}
+
+// Only the second page of one row group in one file can have the key. A page before it is damaged, and nobody reads that.
+void StatisticsAndPagesOfEachFile() {
+  for (const auto coding : {Coding::Plain, Coding::Dictionary}) {
+    std::vector<Shared> files;
+    std::vector<PagePlace> places;
+    for (const auto codec : {Codec::SNAPPY, Codec::ZSTD, Codec::LZ4_RAW}) {
+      std::vector<PagePlace> here;
+      files.push_back(MakeFile(Keyed(static_cast<int64_t>(8 * files.size()), 8, coding), {.group_rows = 4, .page_rows = 2, .codec = codec, .index = true}, &here));
+      if (files.size() == 2) places = here;
+    }
+    auto damaged = *files[1];
+    for (const auto& place : places)
+      if (place.group == 1 && place.column == 1 && place.first_row == 4) std::memset(damaged.data() + place.offset, 0, 8);
+    CHECK(damaged != *files[1]);
+    files[1] = std::make_shared<Bytes>(std::move(damaged));
+    const auto runtime = MakeTestRuntime({.cpu_threads = 4, .io_threads = 2});
+    const Session session(runtime);
+    const auto scan = Scan(session, files, std::vector<std::string>{"label", "key"});
+    Fails(ErrorCode::Invalid, [&] { scan.Collect(); });
+    const auto found = scan.Filter(Col("key").Equal(Lit(int64_t{14}))).Collect({.profile = true});
+    CHECK(Rows(found) == std::vector<std::string>{"text 14|14"});
+    const auto profile = found.profile();
+    const auto op = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
+    CHECK(op != profile->operators.end() && op->row_groups_pruned == 5 && op->pages_pruned >= 1);
+    CHECK(runtime->stats().working_live_bytes == 0);
+  }
+}
+
+// The footers of later files are checked as well, also for columns that nobody asks for.
+void LaterFootersThatAreWrong() {
+  const Session session(MakeTestRuntime());
+  const auto good = MakeFile(Keyed(0, 2));
+  const auto refuses = [&](const Shared& bad, const std::vector<std::string>& columns, const std::string& message) {
+    CHECK(Scan(session, {good}, columns).Collect().num_rows() == 2);
+    CHECK(Has(Fails(ErrorCode::Invalid, [&] { Scan(session, {good, bad}, columns); }), message));
+  };
+  refuses(WithFooter(*good, [](format::FileMetaData& footer) { footer.row_groups[0].columns[1].meta_data.__set_path_in_schema({"other"}); }), {"key"}, "disagrees with schema");
+  // The end of the footer in the middle of a name, and a second number of rows behind it.
+  uint32_t length;
+  std::memcpy(&length, good->data() + good->size() - 8, 4);
+  for (const bool cut : {true, false}) {
+    const auto body = good->size() - 8;
+    Bytes bad(good->begin(), good->begin() + static_cast<std::ptrdiff_t>(body));
+    if (cut) bad.resize(body - 20);
+    else for (int i = 0; i < 3; ++i) bad.insert(bad.end() - 1, std::byte{6});
+    const auto now = static_cast<uint32_t>(length + bad.size() - body);
+    bad.resize(bad.size() + 8);
+    std::memcpy(bad.data() + bad.size() - 8, &now, 4);
+    std::memcpy(bad.data() + bad.size() - 4, "PAR1", 4);
+    refuses(std::make_shared<Bytes>(std::move(bad)), {}, "");
+  }
+}
+
+// What a writer notes about Arrow types can differ, but not in a column that somebody reads.
+void AnotherWidthOfOffsets() {
+  const Session session(MakeTestRuntime());
+  const auto file = [](Type type) { return MakeFile(Keyed(1, 1), {.arrow = Schema{{{"key", Type::Int64, false, {}}, {"label", std::move(type), false, {}}}}}); };
+  const std::vector<Shared> files{file(Type::Utf8), file(Type::LargeUtf8())};
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { Scan(session, files); }), "incompatible Parquet type"));
+  CHECK((Rows(Scan(session, files, std::vector<std::string>{"key"}).Collect()) == std::vector<std::string>{"1", "1"}));
+}
+
+// Two files without rows, one of them with an empty row group, and two with a row in each group.
+void AQueryRunsAgainAfterACancelAndALowLimit() {
+  const auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 2});
+  Session session(runtime);
+  const auto rows = MakeFile(Keyed(1, 4), {.group_rows = 1, .codec = Codec::ZSTD});
+  const auto empty = MakeFile(Keyed(1, 0)), no_rows_in_group = WithFooter(*MakeFile(Keyed(1, 1)), [](format::FileMetaData& footer) {
+    footer.__set_num_rows(0);
+    footer.row_groups[0].__set_num_rows(0);
+    for (auto& column : footer.row_groups[0].columns) column.meta_data.__set_num_values(0);
+  });
+  const auto scan = Scan(session, {empty, no_rows_in_group, rows, rows});
+  Fails(ErrorCode::ResourceLimit, [&] { scan.Collect({.memory_limit = 1 << 10}); });
+  {
+    auto stream = scan.Stream({.max_contexts = 1});
+    CHECK(Rows(Table::FromBatches(stream.schema(), {*stream.Next()})) == std::vector<std::string>{"1|text 1"});
+    session.Cancel();
+    Fails(ErrorCode::Cancelled, [&] { while (stream.Next()) {} });
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  CHECK(Rows(scan.Collect({.memory_limit = 2 << 20, .max_contexts = 2})) == (std::vector<std::string>{"1|text 1", "2|text 2", "3|text 3", "4|text 4", "1|text 1", "2|text 2", "3|text 3", "4|text 4"}));
+}
 }  // namespace
 
 int main() {
+  RUN(StatisticsAndPagesOfEachFile());
+  RUN(LaterFootersThatAreWrong());
+  RUN(AnotherWidthOfOffsets());
+  RUN(AQueryRunsAgainAfterACancelAndALowLimit());
   RUN(TheFirstBadFileIsReported());
   RUN(AFileThatCannotBeReadComesBeforeOneThatDoesNotFit());
   RUN(FootersOfVeryDifferentLength());
