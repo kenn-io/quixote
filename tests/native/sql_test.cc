@@ -508,6 +508,44 @@ void PlanWorkLimitTests() {
   }, ErrorCode::ResourceLimit, "too complex to plan");
 }
 
+void NestedTypeLimitTests() {
+  // Nested types share their child descriptors by reference, so doubling a struct at each level reaches
+  // millions of expanded fields while staying well under the depth limit of 32. Type construction caps both
+  // the expanded field count and the expanded name/metadata bytes.
+  Type shared = Type::Int64;
+  for (int i = 0; i < 15; ++i) shared = Type::Struct({{"a", shared}, {"b", shared}});
+  CHECK(Type::List(shared).is_list());
+  ExpectThrows([&] {
+    (void)Type::Struct({{"a", shared}, {"b", shared}});
+  }, ErrorCode::ResourceLimit, "fields");
+
+  Type long_names = Type::Struct({{std::string(32 << 10, 'n'), Type::Int64}});
+  for (int i = 0; i < 8; ++i) long_names = Type::Struct({{"a", long_names}, {"b", long_names}});
+  ExpectThrows([&] {
+    (void)Type::Struct({{"a", long_names}, {"b", long_names}});
+  }, ErrorCode::ResourceLimit, "size limit");
+
+  // The same check stops chained CTEs that double a struct before DESCRIBE or result collection can walk it.
+  auto rt = MakeTestRuntime({1, 1, 8 << 20});
+  Session s(rt, 2 << 20);
+  const auto chain = [](int levels, int fanout) {
+    std::string sql = "WITH t0 AS (SELECT 1 AS x)";
+    for (int i = 1; i <= levels; ++i) {
+      sql += ", t" + std::to_string(i) + " AS (SELECT struct_pack(";
+      for (int f = 0; f < fanout; ++f) {
+        if (f) sql += ", ";
+        sql += "f" + std::to_string(f) + " := x";
+      }
+      sql += ") AS x FROM t" + std::to_string(i - 1) + ")";
+    }
+    return sql + " SELECT x FROM t" + std::to_string(levels);
+  };
+  CHECK(s.Sql("DESCRIBE " + chain(4, 2)).Collect().num_rows() == 1);
+  CHECK(s.Sql(chain(4, 2) + " LIMIT 0").Collect().num_rows() == 0);
+  ExpectThrows([&] { (void)s.Sql("DESCRIBE " + chain(16, 2)); }, ErrorCode::ResourceLimit, "fields");
+  ExpectThrows([&] { (void)s.Sql(chain(9, 4) + " LIMIT 0"); }, ErrorCode::ResourceLimit, "fields");
+}
+
 void ExpressionsAndTypedNullTests() {
   auto rt = MakeTestRuntime({1, 1, 8 << 20});
   Session s(rt, 2 << 20);
@@ -3583,6 +3621,7 @@ int main() {
   RUN(GroupingLimitTests());
   RUN(StarExpansionLimitTests());
   RUN(PlanWorkLimitTests());
+  RUN(NestedTypeLimitTests());
   RUN(ExpressionsAndTypedNullTests());
   RUN(MapLiteralTests());
   RUN(DecorrelationEdgeCaseTests());
