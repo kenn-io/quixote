@@ -967,11 +967,11 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
 
 std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
 bool CanOverflow(const BoundExpr& e);
-// Whether 2^40 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
+// Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 bool SumAlwaysFits(const BoundExpr& e) {
   if (!e.type.integer_bits()) return false;
   const auto [least, most] = IntegerBounds(e);
-  return least >= -(Int128{1} << 23) && most <= Int128{1} << 23;
+  return least >= -(Int128{1} << 16) && most <= Int128{1} << 16;
 }
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
