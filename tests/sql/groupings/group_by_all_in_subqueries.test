@@ -126,3 +126,66 @@ SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x
 id int32  k utf8  n int64
 1         NULL    1
 1         one     2
+
+# The FROM of the item reads the query around, and its WHERE may read the rows here.
+statement ok
+CREATE TABLE q (id INTEGER, l INTEGER[])
+
+statement count 2
+INSERT INTO q VALUES (1, [5, 6]), (2, [5])
+
+query
+SELECT q.id, l.k, l.n FROM q, LATERAL (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b)) AS k, count(*) AS n FROM p WHERE p.a = q.id GROUP BY ALL) l ORDER BY q.id
+----
+id int32  k int32  n int64
+1         6        3
+2         5        0
+
+query
+SELECT q.id, l.k, l.n FROM q, LATERAL (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b) WHERE u.b = p.b) AS k, count(*) AS n FROM p WHERE p.a = q.id GROUP BY ALL) l ORDER BY q.id, l.k
+----
+id int32  k int32  n int64
+1         5        2
+1         6        1
+
+query
+SELECT q.id, (SELECT sum(z.k) FROM (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b) WHERE u.b = p.b) AS k, count(*) AS n FROM p WHERE p.a = q.id GROUP BY ALL) z)::BIGINT AS s FROM q ORDER BY q.id
+----
+id int32  s int64
+1         11
+2         NULL
+
+query
+SELECT q.id FROM q WHERE EXISTS (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b)), count(*) FROM p WHERE p.a = q.id GROUP BY ALL) ORDER BY q.id
+----
+id int32
+1
+2
+
+query
+SELECT q.id FROM q WHERE EXISTS (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b) WHERE u.b = p.b), count(*) FROM p WHERE p.a = q.id GROUP BY ALL) ORDER BY q.id
+----
+id int32
+1
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(d.name) FROM (SELECT a AS b, name FROM x WHERE a = o.id) AS d WHERE b < 5) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id
+----
+id int32  k utf8  n int64
+1         one     3
+2         two     0
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(d.name) FROM (SELECT a AS b, name FROM x WHERE a = o.id) AS d WHERE d.b = p.b - 4) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id, l.n
+----
+id int32  k utf8  n int64
+1         NULL    1
+1         one     2
+
+# This one reads the query around in its own WHERE, and the rows here only further in.
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id AND EXISTS (SELECT 1 FROM x AS y WHERE y.a = p.b - 4 AND y.a = x.a)) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id, l.n
+----
+id int32  k utf8  n int64
+1         NULL    1
+1         one     2
