@@ -81,9 +81,6 @@ class File:
         if self.duckdb:
             self.duckdb.execute(sql)
 
-    def error(self, sql, message):
-        self.parts.append(f"statement error Invalid\n{sql}\n----\n{message}\n")
-
     def table(self, name, columns, rows):
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
@@ -141,8 +138,8 @@ class File:
             answer = self.duckdb.sql(sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
-            # DuckDB adds up whole numbers in 128 bits.
-            theirs = [(name, "int64" if sums else re.sub(r"\bint32\b", whole, kind)) for (name, kind), sums in zip(theirs, wide)]
+            # DuckDB adds up whole numbers in 128 bits, and a column of NULLs has no type there and INTEGER here.
+            theirs = [(name, "int64" if sums else "int32" if kind == "null" else re.sub(r"\bint32\b", whole, kind)) for (name, kind), sums in zip(theirs, wide)]
             names = differ(names(theirs) if callable(names) else theirs) if names is None or callable(names) else names
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
