@@ -218,6 +218,10 @@ operation that would appear more than eight times gets a number, as in
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
+A table with rows straight from Parquet files takes 1 or 2 bytes more for each row of a text column
+whose values repeat, plus at most as much again for a list of the different values. `GROUP BY` such a
+column is faster for it. Columns of other tables take only their texts.
+
 An option of `COPY` that is unknown, repeated or has a wrong value counts as a syntax
 error: nothing in the script runs, and a file that is there already stays as it is.
 

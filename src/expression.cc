@@ -3814,19 +3814,36 @@ void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
     if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
 }
 
-void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
+std::vector<size_t> TextKeySlots(const BoundPlan& plan) {
+  std::vector<size_t> slots;
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  return;  // That grouping reads its keys as text.
+  return slots;  // That grouping reads its keys as text.
 #endif
-  if (!plan.aggregate) return;
-  std::vector<bool> needs_text(projection.outputs.size());
-  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
+  if (!plan.aggregate) return slots;
+  std::vector<bool> needs_text;
+  const auto mark = [&](size_t slot) {
+    if (needs_text.size() <= slot) needs_text.resize(slot + 1);
+    needs_text[slot] = true;
+  };
+  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, mark); };
   for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
   for (const auto& value : plan.values) reads(*value);
   for (const auto& key : plan.keys) {
-    if (key->op != Op::Column || !key->type.has_byte_offsets() || needs_text[key->column]) continue;
-    projection.coded_text.push_back(projection.outputs[key->column]);
-    needs_text[key->column] = true;  // Listed once.
+    if (key->op != Op::Column || !key->type.has_byte_offsets()) continue;
+    if (key->column < needs_text.size() && needs_text[key->column]) continue;
+    slots.push_back(key->column);
+    mark(key->column);  // Listed once.
   }
+  return slots;
+}
+
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
+  for (const auto slot : TextKeySlots(plan)) projection.coded_text.push_back(projection.outputs[slot]);
+}
+
+void ProjectStoredText(const BoundPlan& plan, ScanProjection& projection) {
+  if (plan.aggregate) return;
+  for (const auto& value : plan.values)
+    if (value->op == Op::Column && value->type.has_byte_offsets()) projection.stored_text.push_back(projection.outputs[value->column]);
 }
 }  // namespace quixote::detail

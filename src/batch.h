@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "memory.h"
+#include <cstring>
 #include <functional>
 #include "quixote/batch.h"
 
 namespace quixote::detail {
 std::size_t ValueBitWidth(Type type);
 struct NestedColumns;
+struct TextEntries;
 struct Column {
   Column() = default;
   Column(Buffer values, Buffer validity = {}, uint64_t offset = 0, uint8_t value_width = 0,
@@ -23,6 +25,9 @@ struct Column {
   // Of a nested type. A text column has one in a slot that ScanProjection::coded_text names, and only there:
   // see Dictionary.
   std::shared_ptr<const NestedColumns> children;
+  // Of a text column in a stored table whose rows a scan has read from a dictionary. The column has its text as well, so
+  // nothing has to know of this. It must go when the buffers are replaced: a column that is computed or copied is a new one.
+  std::shared_ptr<const TextEntries> entries;
   bool ChargedTo(const QueryBudget&) const;
 };
 
@@ -41,6 +46,27 @@ struct NestedColumns {
   std::pmr::vector<Column> columns;
   Type type;
   uint64_t length;
+};
+
+// Which entry of a dictionary each row of a text column has. All batches that come from the same dictionary share it, so
+// that a grouping can tell by its address that it has met the entries before.
+struct TextEntries {
+  static constexpr uint32_t kMost = 1 << 16;
+  static uint8_t WidthFor(uint64_t entries) { return entries <= 256 ? 1 : 2; }
+  // For at least one row.
+  static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, std::span<const uint32_t> numbers,
+                                                 uint64_t dictionary_rows, std::shared_ptr<const NestedColumns> dictionary);
+  Buffer numbers;  // In the same places as the rows in the buffers of the column. Any number under a null.
+  uint8_t width;   // Of a number, 1 or 2 bytes.
+  uint32_t Number(uint64_t row) const {
+    if (width == 1) return static_cast<uint32_t>(numbers.data()[row]);
+    uint16_t number;
+    std::memcpy(&number, numbers.data() + row * 2, 2);
+    return number;
+  }
+  uint64_t dictionary_rows;  // About how many rows of all batches have an entry of this dictionary.
+  std::shared_ptr<const NestedColumns> dictionary;
+  MetadataCharge metadata;  // The last member, because the numbers keep its ledger.
 };
 
 Batch BuildBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, uint64_t rows,
@@ -93,7 +119,10 @@ uint64_t ExportTableBuffers(const Table& table);
 // write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
 // that the query leaves out, and takes longer than many queries do. So the batches of a table, which stay as they
 // are, go without. So do those that a query hands on as they are, because it checks its output.
-// With `needed`, one for each column, those with a zero stay empty: nothing may read them.
+// With `needed`, one for each column, those that nothing reads stay empty. A column that is needed as a group key alone
+// comes as numbers of dictionary entries if it has them and that is the shorter way when so many `threads` divide the
+// table: see Dictionary in utf8.h. No column of the new batch has TextEntries.
+enum class Needed : uint8_t { No, Yes, AsGroupKey };
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check = true, std::span<const uint8_t> needed = {});
+                  const Batch& input, bool check = true, std::span<const Needed> needed = {}, size_t threads = 1);
 }  // namespace quixote::detail

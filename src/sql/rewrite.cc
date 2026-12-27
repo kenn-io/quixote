@@ -131,6 +131,27 @@ void ForEachBuffer(const Type& type, const Column& col, uint64_t start, uint64_t
   }
 }
 
+// The dictionary of the entries of a column, or null.
+const detail::NestedColumns* DictionaryOf(const Batch& batch, size_t column) {
+  const auto& entries = detail::Columns(batch)[column].entries;
+  return entries ? entries->dictionary.get() : nullptr;
+}
+
+// The entries of rows that become one batch, if all batches with these rows share a dictionary, as neighbors from one file do.
+std::shared_ptr<const detail::TextEntries> JoinedEntries(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Batch> sources,
+                                                         size_t column, const std::pmr::vector<detail::SortRow>& rows) {
+  if (rows.empty() || !DictionaryOf(sources.front(), column)) return {};
+  for (const auto& batch : sources) if (DictionaryOf(batch, column) != DictionaryOf(sources.front(), column)) return {};
+  std::pmr::vector<uint32_t> numbers(rows.get_allocator());
+  numbers.reserve(rows.size());
+  for (const auto& [batch, row] : rows) {
+    const auto& from = detail::Columns(sources[batch])[column];
+    numbers.push_back(from.entries->Number(from.offset + row));
+  }
+  const auto& entries = *detail::Columns(sources.front())[column].entries;
+  return detail::TextEntries::Make(budget, numbers, entries.dictionary_rows, entries.dictionary);
+}
+
 class NewVersion {
  public:
   NewVersion(const Table& table, const TableChanges& changes) : table_(table), changes_(changes) {
@@ -169,7 +190,10 @@ class NewVersion {
     std::vector<Batch> sources;
     const auto gather = [&](const Schema& schema, const Places& at, const std::pmr::vector<detail::SortRow>& from) {
       const auto made = detail::MaterializeRows(budget, &scratch, schema, sources, from);
-      for (size_t c = 0; c < at.size(); ++c) columns[at[c].first] = detail::Columns(made)[c];
+      for (size_t c = 0; c < at.size(); ++c) {
+        columns[at[c].first] = detail::Columns(made)[c];
+        columns[at[c].first].entries = JoinedEntries(budget, sources, c, from);
+      }
       sources.clear();
     };
     if (!updated_at_.empty()) {
@@ -359,7 +383,12 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
     }
     // Where rows go away, all columns are made anew. So neighbors can become one batch at no further cost.
     const auto stay = piece.rows - std::min(piece.rows, piece.removed);
-    if (!room || stay > room->rows || size > room->bytes) {
+    // But not where a file goes on with another dictionary, because the entries of the texts would be lost.
+    const auto same_dictionaries = [&](const Batch& before) {
+      return std::ranges::all_of(std::views::iota(size_t{0}, fields.size()),
+                                 [&](size_t c) { return DictionaryOf(before, c) == DictionaryOf(batch, c); });
+    };
+    if (!room || stay > room->rows || size > room->bytes || !same_dictionaries(old[std::get<1>(parts.back()).back().batch])) {
       room = Room{most, std::max(size, kMostBytes)};
       parts.push_back(std::vector<Piece>());
     }

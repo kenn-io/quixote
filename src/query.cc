@@ -386,7 +386,7 @@ Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool col
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
-                                           bool collect, std::function<void()> on_stop = {}) {
+                                           bool collect, std::function<void()> on_stop = {}, bool stored = false) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
   const auto counts = QueryContexts(data, options, collect);
@@ -394,6 +394,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   auto execution = std::make_unique<StreamData>();
   execution->runtime = data.binding.runtime;
   execution->output = std::make_shared<OutputState>();
+  execution->output->stored = stored;
   if (!collect) {
     execution->schema = data.plan->schema;
     execution->output->may_stop = OutputState::kCaller;
@@ -895,9 +896,9 @@ void ResultStream::Close() { if (data_) data_->Close(); }
 }  // namespace quixote
 
 namespace quixote::detail {
-Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options) {
+Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options, bool stored) {
   RuntimeAccess::CheckExternal(query.data_->binding);
-  return Collection(StartExecution(query.data_, options, true));
+  return Collection(StartExecution(query.data_, options, true, {}, stored));
 }
 ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<void()> on_stop) {
   return ResultStream(StartExecution(query.data_, options, false, std::move(on_stop)));

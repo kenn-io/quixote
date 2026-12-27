@@ -738,8 +738,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (rows) input_rows_ = *rows;
     if (input_->table) {
       needed_columns_.resize(input_->schema.fields.size());
-      for (const auto* list : {&plan->keys, &plan->values, &plan->predicates})
-        for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { needed_columns_[c] = 1; });
+      for (const auto& e : plan->predicates) VisitColumnRefs(*e, [&](size_t c) { needed_columns_[c] = Needed::Yes; });
+      for (const auto c : TextKeySlots(*plan))
+        if (needed_columns_[c] == Needed::No) needed_columns_[c] = Needed::AsGroupKey;
+      for (const auto* list : {&plan->keys, &plan->values})
+        for (const auto& e : *list)
+          VisitColumnRefs(*e, [&](size_t c) { if (needed_columns_[c] == Needed::No) needed_columns_[c] = Needed::Yes; });
     }
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
@@ -2331,7 +2335,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // deliver them. The others are empty. Called without mutex_.
   void Bind(Work& work) {
     ProfileScope acquire(output_->scan_op);
-    work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_);
+    work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_, locals_.size());
   }
 
   // Goes on with the next batch that the step has taken, if there is one. So a step holds one bound batch at a time.
@@ -5196,7 +5200,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // others need not wait: see Bind. Only a batch that several steps share is bound under mutex_, once for all of them.
   // A shared batch keeps all columns: BoundRows looks at the texts in every one again before each step.
   bool unbound_ = false;
-  std::pmr::vector<uint8_t> needed_columns_{resource_.get()};
+  std::pmr::vector<Needed> needed_columns_{resource_.get()};
   // What a source of the application has given and the steps have not used yet.
   struct SourceRows {
     struct Received {
@@ -5389,6 +5393,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     lazy->projection.filtering |= selects_rows;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
     input->scan->ProjectCodedText(*bound, lazy->projection);
+    if (output->stored) ProjectStoredText(*bound, lazy->projection);
     ProjectCounts(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
@@ -6796,6 +6801,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->ordered_output = false;
       }
       if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
+      // Such as the stage that lets the columns of a new table hold nulls.
+      destination->stored = output->stored && std::all_of(next, plans.rend(), [](const auto& later) { return PassesOn(*later); });
       if (next != plans.rend() && (*next)->window && !stage->order.empty() && !stage->row_limit)
         destination->totals = WindowTotals::For(stage->schema, *next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))

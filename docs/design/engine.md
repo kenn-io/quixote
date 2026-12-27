@@ -455,6 +455,15 @@ an Arrow array or scalar object at each operator boundary. Retain coarse shared
 ownership where independent consumers need it; no new intrusive pointer scheme
 or general allocator is justified by current measurements.
 
+A text column in a stored table is always text. If a Parquet scan has read it from
+dictionary pages, it also says which entry each row has (`Column::entries`), and all
+batches of a row group share the dictionary. The scan has these numbers anyway, so
+nothing is hashed to get them, and dictionaries of different row groups are not
+unified. Only a grouping that needs the column as a key and for nothing else reads
+them. Everything else may ignore them: slices keep them, a column that is computed or
+copied has none, and none leave the engine. The one danger is a number that does not
+fit its text, so builds with assertions compare both for each batch that a query reads.
+
 Parquet page views retain their backing allocation. A refill may reclaim that
 allocation only when it has one owner, belongs to the same active query budget,
 has sufficient capacity and has never been exported. Reclamation consumes the

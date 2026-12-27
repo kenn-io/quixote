@@ -5507,9 +5507,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     out.profile = false;  // A statement that returns no rows has no place for one, and it would take memory beside the limit.
     return out;
   };
-  auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
+  auto collect = [&](const Query& q, ExecutionOptions opts, bool stored = false) -> Table {
     check_cancelled();
-    auto running = detail::QueryAccess::StartCollect(q, opts);
+    auto running = detail::QueryAccess::StartCollect(q, opts, stored);
     error_stands = true;
     // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
     const auto on_cancel = active.token().OnCancel(running.Canceller());
@@ -5652,7 +5652,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *ct->query).query; });
       // The rows can come from columns that hold no null. The columns of the new table can, as after
       // CREATE TABLE with their types.
-      table = collect(detail::QueryAccess::Nullable(planned), options);
+      table = collect(detail::QueryAccess::Nullable(planned), options, true);
     } else {
       table = Table::FromBatches(ColumnsOf(*ct), {});
     }
@@ -5722,7 +5722,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return {std::nullopt, write->Write(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
-      rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
+      rows = detail::WithSchema(collect(prepared.query, options, true), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());

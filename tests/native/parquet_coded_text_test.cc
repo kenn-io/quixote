@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Text columns that a reader hands over as numbers of dictionary entries, against the text of the same pages. The
-// pages are built here, so that numbers can also be wrong and two entries can have the same text.
+// Text columns that a reader hands over as numbers of dictionary entries, or with them beside the text for a stored table,
+// against the text of the same pages. The pages are built here, so that numbers can also be wrong and two entries can have
+// the same text.
 #include "check.h"
 #include "parquet/column.h"
 #include "quixote/error.h"
@@ -70,11 +71,12 @@ Bytes DataPage(const std::vector<std::optional<uint32_t>>& rows, unsigned width,
 }
 
 struct Reading {
-  explicit Reading(const Bytes& chunk, int64_t rows, int64_t part_rows)
+  explicit Reading(const Bytes& chunk, int64_t rows, int64_t part_rows, int64_t stored_rows = 0)
       : chunk(chunk), budget(std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 24)), resource(budget),
         levels(&resource), indices(&resource), zstd(budget),
         reader(budget, zstd, Type::Utf8, true, rows, Codec::Uncompressed, {0, false}), input(budget, 0, chunk.size()) {
     reader.AllowCoded(part_rows);
+    reader.KeepEntries(stored_rows);
   }
   void Prepare() {
     size_t quantum = SIZE_MAX;
@@ -104,8 +106,19 @@ std::string Show(const Column& column, size_t rows) {
   return out;
 }
 
+// Whether the number of each row is that of an entry with its text.
+bool EntriesFit(const Column& column, size_t rows) {
+  const auto& entries = *column.entries;
+  for (size_t i = 0; i < rows; ++i) {
+    const auto text = StringAt(column, i);
+    const auto number = entries.Number(column.offset + i);
+    if (text && (number >= entries.dictionary->length || StringAt(entries.dictionary->columns.front(), number) != text)) return false;
+  }
+  return true;
+}
+
 void SameTextInBothForms() {
-  size_t coded_batches = 0, text_batches = 0;
+  size_t coded_batches = 0, text_batches = 0, stored_batches = 0;
   for (uint32_t seed = 0; seed < 300; ++seed) {
     std::mt19937 random(seed);
     const auto pick = [&](int low, int high) { return std::uniform_int_distribution<int>(low, high)(random); };
@@ -123,17 +136,25 @@ void SameTextInBothForms() {
       chunk.insert(chunk.end(), more.begin(), more.end());
       total += int64_t(rows.size());
     }
-    Reading coded(chunk, total, total), text(chunk, total, 0);
-    const NestedColumns* dictionary = nullptr;
+    Reading coded(chunk, total, total), text(chunk, total, 0), stored(chunk, total, 0, total);
+    const NestedColumns *dictionary = nullptr, *stored_dictionary = nullptr;
     for (int64_t row = 0; row < total;) {
       coded.Prepare();
       text.Prepare();
+      stored.Prepare();
       const auto count = uint32_t(pick(1, int(coded.reader.BatchSize())));
       std::vector<uint32_t> some;
       for (uint32_t i = 0; i < count; ++i) if (pick(0, 3)) some.push_back(i);
       const bool all = some.empty() || pick(0, 1);
       const auto selection = all ? std::optional<std::span<const uint32_t>>{} : std::optional(std::span<const uint32_t>(some));
       const auto expected = all ? text.reader.Read(count, text.levels) : text.reader.ReadSelected(count, some, text.levels, text.indices);
+      const auto kept = all ? stored.reader.Read(count, stored.levels) : stored.reader.ReadSelected(count, some, stored.levels, stored.indices);
+      CHECK(!Dictionary(kept) && !expected.entries && Show(kept, all ? count : some.size()) == Show(expected, all ? count : some.size()));
+      if (kept.entries) {
+        CHECK(EntriesFit(kept, all ? count : some.size()) && (!stored_dictionary || stored_dictionary == kept.entries->dictionary.get()));
+        stored_dictionary = kept.entries->dictionary.get();
+        ++stored_batches;
+      }
       auto found = coded.reader.ReadCoded(count, selection, coded.levels, coded.indices);
       if (found) {
         // All batches of a chunk refer to one dictionary.
@@ -149,7 +170,7 @@ void SameTextInBothForms() {
       row += count;
     }
   }
-  CHECK(coded_batches > 1000 && text_batches > 50);
+  CHECK(coded_batches > 1000 && text_batches > 50 && stored_batches > 1000 && stored_batches < coded_batches);
 }
 
 void NumbersOutsideOfTheDictionaryAreRefused() {
@@ -184,6 +205,15 @@ void TextWhereEntriesDoNotRepeat() {
     return reading.reader.ReadCoded(200, std::span<const uint32_t>(some), reading.levels, reading.indices).has_value();
   };
   CHECK(coded(200, 200) && !coded(199, 200) && !coded(200, 199) && coded(400, 100) && !coded(400, 0) && !coded(0, 200));
+  // A stored table keeps the dictionary beside the texts. That has 790 bytes and 101 offsets, and each number one byte.
+  const auto stored = [&](int64_t part_rows, size_t selected) {
+    Reading reading(chunk, 200, 0, part_rows);
+    reading.Prepare();
+    std::vector<uint32_t> some;
+    for (uint32_t i = 0; i < selected; ++i) some.push_back(i);
+    return reading.reader.ReadSelected(200, some, reading.levels, reading.indices).entries != nullptr;
+  };
+  CHECK(stored(1194, 200) && !stored(1193, 200) && stored(2388, 100) && !stored(2387, 100) && !stored(2388, 0) && !stored(0, 200));
 }
 }  // namespace
 

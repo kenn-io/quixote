@@ -84,7 +84,8 @@ struct QueryAccess {
   static std::function<void()> CancelHandle(const ResultStream&);
   static bool BelongsTo(const Session& session, const Query& query);
   static Query Make(const Session&, std::shared_ptr<Input>);
-  static Collection StartCollect(const Query&, ExecutionOptions = {});
+  // With `stored`, for a table that later queries read: see OutputState::stored.
+  static Collection StartCollect(const Query&, ExecutionOptions = {}, bool stored = false);
   // `on_stop` runs once if the query fails or is cancelled, on any thread and before it has ended. It must not throw.
   static ResultStream StartStream(const Query&, ExecutionOptions = {}, std::function<void()> on_stop = {});
   // Ends a stream whose rows nobody wants any more. Throws the error of its query, if that has failed before.

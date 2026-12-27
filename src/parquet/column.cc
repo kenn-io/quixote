@@ -1738,17 +1738,51 @@ Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_
 
 // To pass on a dictionary pays if about two of the rows that are read share an entry. How many of the part's rows
 // that will be follows from this batch.
+constexpr uint64_t kRowsPerEntry = 2;
 bool ColumnReader::PaysCoded(uint32_t count, size_t rows) const {
-  constexpr uint64_t kRowsPerEntry = 2;
   return coded_rows_ && dictionary_indices_ && kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
 }
 
-Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {
+const std::shared_ptr<const NestedColumns>& ColumnReader::SharedDictionary() {
   if (!shared_dictionary_)
     shared_dictionary_ = NestedColumns::MakeDictionary(budget_, type_, dictionary_size_, string_dictionary_);
+  return shared_dictionary_;
+}
+
+Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {
   Column coded(std::move(numbers).Freeze(), std::move(validity).Freeze());
-  coded.children = shared_dictionary_;
+  coded.children = SharedDictionary();
   return coded;
+}
+
+std::shared_ptr<const TextEntries> ColumnReader::EntriesOf(std::span<const uint32_t> numbers, uint32_t count,
+    std::span<const int16_t> levels, std::optional<std::span<const uint32_t>> selection) {
+  if (!stored_rows_ || !dictionary_size_ || dictionary_size_ > TextEntries::kMost) return {};
+  const size_t rows = selection ? selection->size() : count;
+  // The table keeps the dictionary too, so that must take no more than the numbers of the rows that share it. Where memory
+  // is short, the texts alone have to do.
+  const uint64_t dictionary_rows = uint64_t(stored_rows_) * rows / count;
+  const auto& memory = *budget_->state();
+  if (kRowsPerEntry * dictionary_size_ > dictionary_rows ||
+      string_dictionary_.values.capacity() + string_dictionary_.offsets.capacity() > TextEntries::WidthFor(dictionary_size_) * dictionary_rows ||
+      memory.Used() > memory.limit / 2) return {};
+  BudgetResource scratch(budget_);
+  std::pmr::vector<uint32_t> picked(&scratch);
+  if (selection || numbers.size() != count) {
+    picked.resize(rows);
+    uint32_t row = 0, next = 0;
+    for (size_t i = 0; i < rows; ++i) {
+      const uint32_t wanted = selection ? (*selection)[i] : i;
+      if (numbers.size() == count) {
+        picked[i] = numbers[wanted];
+        continue;
+      }
+      for (; row < wanted; ++row) next += levels[row];
+      if (levels[row++]) picked[i] = numbers[next++];
+    }
+    numbers = picked;
+  }
+  return TextEntries::Make(budget_, numbers, dictionary_rows, SharedDictionary());
 }
 
 std::optional<Column> ColumnReader::ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
@@ -2001,9 +2035,11 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
     return result;
   }
   std::pmr::vector<uint32_t> indices(&scratch);
+  std::shared_ptr<const TextEntries> entries;
   if (dictionary_indices_) {
     indices.resize(present);
     ReadIndices(indices);
+    entries = EntriesOf(indices, count, levels, selection);
   } else if (uint32_t(present) > string_count_ - string_index_ ||
              (count == page_left_ && uint32_t(present) != string_count_ - string_index_)) {
     Invalid("Parquet string count disagrees with definition levels");
@@ -2023,7 +2059,9 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
     if (!dictionary_indices_) string_index_ += present;
     rows_left_ -= count;
     page_left_ -= count;
-    return MakeStrings(budget_, rows, 8, [&](size_t i) { return values[i]; });
+    auto result = MakeStrings(budget_, rows, 8, [&](size_t i) { return values[i]; });
+    result.entries = std::move(entries);
+    return result;
   }
   const auto* source_offsets = reinterpret_cast<const int32_t*>(source.offsets.data());
   const auto* source_bytes = source.values.data();
@@ -2093,6 +2131,8 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
   if (!dictionary_indices_) string_index_ += present;
   rows_left_ -= count;
   page_left_ -= count;
-  return {std::move(bytes).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze()};
+  Column result(std::move(bytes).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze());
+  result.entries = std::move(entries);
+  return result;
 }
 }  // namespace quixote::detail::parquet_scan
