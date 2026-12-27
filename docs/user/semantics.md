@@ -96,7 +96,7 @@ as the tables that it reads are joined, also on rows that a later join leaves ou
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
 cast the values first: `qe.col("x").cast(qe.Type.decimal128(38, 0)).sum()`. A group that a later
-filter drops can cause the error, too.
+filter or `LIMIT` drops can cause the error, too.
 
 A null list and an empty list are distinct. List length counts null elements.
 Python and C++ count the elements of a list in two ways, and SQL only from 1. A

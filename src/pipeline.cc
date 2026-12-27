@@ -6223,7 +6223,9 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
 std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto end) {
   if (input.keys.empty() || next == end) return {};
   // A dropped row must not hide an error. A sum of wide decimals can pass 38
-  // digits, which 2^64 values of at most 18 digits cannot.
+  // digits, which 2^64 values of at most 18 digits cannot. A sum of integers can
+  // leave 64 bits, too. But nobody asks for the total of a group that is left out,
+  // and to read all rows for it would make these queries many times slower.
   const auto can_skip = [](const BoundPlan& group) {
     return std::ranges::all_of(group.keys, [](const auto& key) {
       return !key->type.is_nested() && GroupChoice::CanSkip(*key);
