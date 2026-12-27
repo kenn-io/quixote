@@ -194,8 +194,9 @@ from a Parquet file with many small row groups can keep the limit too.
   which cancels the connection's running queries.
 - When you ingest or bind string views, binary views, fixed-size binary,
   float16, or dictionaries, Quixote stores them as strings, binary, float32, or
-  the dictionary's value type, also inside lists, structs and maps. Dictionaries
-  of nested values, list views and lists of a fixed size are not supported.
+  the dictionary's value type, also inside lists, structs and maps. Lists of a
+  [fixed size](semantics.md#fixed-size-lists) become lists. Dictionaries of nested
+  values and list views are not supported.
 - Partitioned results, Substrait plans, and statistics are not supported.
 
 ## C and C++

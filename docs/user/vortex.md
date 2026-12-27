@@ -60,10 +60,10 @@ with SQL, returning two rows: west with 200 and east with 120.
   `*?[]{}` in it. Keep files unchanged while any query refers to them.
 - **Schemas.** Each selected column must have the same name and type in every
   file, and selecting all columns requires the same column set. If a file has an
-  unsupported column such as a fixed-size list, select the other columns
+  unsupported column such as a decimal of 256 bits, select the other columns
   explicitly.
 - **Types.** `LargeUtf8`, `LargeBinary`, and `LargeList` read back as `Utf8`,
-  `Binary`, and `List`. Numeric nested columns work. The writer rejects structs,
+  `Binary`, and `List`. [Fixed-size lists](semantics.md#fixed-size-lists) read as `List`. Numeric nested columns work. The writer rejects structs,
   lists, and maps containing strings or binary values.
 - **Writes.** Quixote writes to a temporary file and publishes it only after the
   write succeeds. `sink_vortex` and its alias `write_vortex` refuse to replace an
