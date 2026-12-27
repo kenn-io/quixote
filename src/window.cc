@@ -726,6 +726,15 @@ class WindowState {
     return std::min({batch_rows_, size_t(batches_[b].num_rows() - (position_ - starts_[b])), ReadyRows() - position_});
   }
 
+  // As many of `rows` as take a quarter of the memory that is left, if each result were as large as the longest string so
+  // far allows.
+  size_t RowsThatFit(size_t rows) const {
+    uint64_t row = 0;
+    for (const auto bytes : result_bytes_)
+      if (bytes != SIZE_MAX) row += bytes;
+    return std::clamp<uint64_t>(MemoryLeft(*budget_) / 4 / std::max<uint64_t>(row, 1), 1, rows);
+  }
+
   // Whether the output may get another batch before the last ones have left. A result can repeat a
   // long string in every row. So all batches of a call together may take an eighth of what is left,
   // if each were as large as the longest string so far allows. The steps that follow need memory
@@ -1417,7 +1426,7 @@ class WindowState {
     const size_t b = RangeIndex(starts_, position_);
     const auto& batch = batches_[b];
     const auto offset = position_ - starts_[b];
-    if (emit_count_ == 0) emit_count_ = NextRows();
+    if (emit_count_ == 0) emit_count_ = RowsThatFit(NextRows());
     const auto count = emit_count_;
     const size_t original = plan_.schema.fields.size() - spec_.functions.size();
     if (columns_.empty() && next_cell_ == 0) {
