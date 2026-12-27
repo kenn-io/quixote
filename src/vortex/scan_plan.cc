@@ -7,6 +7,7 @@
 
 #include "batch.h"
 #include "kernels.h"
+#include "narrow_decimal.h"
 #include "pipeline.h"
 #include "profile.h"
 #include "query.h"
@@ -17,7 +18,6 @@
 #include "sql/catalog.h"
 #include "vortex/arrow_filter.h"
 #include "vortex/deferred_payload.h"
-#include "vortex/narrow_decimal.h"
 #include "vortex/pushdown.h"
 #include "vortex/source.h"
 #include "vortex/write.h"
@@ -88,19 +88,6 @@ bool SmallDecimal(const Field& field) {
 
 bool Narrowable(const Field& field, const Column& column) {
   return SmallDecimal(field) && !column.value_width;
-}
-
-uint64_t ColumnBytes(const Column& column) {
-  uint64_t bytes = column.values.size() + column.validity.size() + column.offsets.size();
-  if (column.children)
-    for (const auto& child : column.children->columns) bytes += ColumnBytes(child);
-  return bytes;
-}
-
-uint64_t BatchBytes(std::span<const Column> columns) {
-  uint64_t bytes = 0;
-  for (const auto& column : columns) bytes += ColumnBytes(column);
-  return bytes;
 }
 
 // Vortex 0.93 exposes no per-range key bounds. Check the projected key on
@@ -368,7 +355,7 @@ class State final : public ScanState {
       if (const auto* strings = c.strings ? c.strings->At(position) : nullptr) {
         c.compacted.push_back(GatherText(c, position, *strings, selection));
       } else if (Narrowable(field, column)) {
-        c.compacted.push_back(NarrowDecimal(budget_, field, column, selection.size(), selection));
+        c.compacted.push_back(NarrowDecimal(budget_, field, column, "Vortex", selection.size(), selection));
       } else {
         c.compacted.push_back(GatherColumn(budget_, field, column, selection, true));
       }
@@ -609,7 +596,7 @@ class State final : public ScanState {
       Iota(c, rows);
       column = GatherText(c, position, *strings, std::span(c.rows).first(rows));
     } else if (Narrowable(field, column)) {
-      column = NarrowDecimal(budget_, field, column, rows);
+      column = NarrowDecimal(budget_, field, column, "Vortex", rows);
     } else if (!column.validity.size() && !field.type.is_nested() && !field.type.has_byte_offsets() &&
                field.type != Type::Boolean) {
       const auto width = ValueBitWidth(field.type) / 8;

@@ -1,34 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "held_charge.h"
 #include "scan.h"
 #include "vortex/source.h"
 
 namespace quixote::detail::vortex {
-// Charges a held Vortex batch's buffers to the query budget until released.
-class HeldCharge {
- public:
-  HeldCharge() = default;
-  HeldCharge(const HeldCharge&) = delete;
-  HeldCharge& operator=(const HeldCharge&) = delete;
-  ~HeldCharge() { Release(); }
-  void Charge(const std::shared_ptr<BudgetState>& state, uint64_t bytes) {
-    Release();
-    state->ledger->MakeRoom(*state->Reserve(bytes));
-    state_ = state;
-    bytes_ = bytes;
-  }
-  void Release() noexcept {
-    if (bytes_) state_->ReleaseWorking(bytes_);
-    bytes_ = 0;
-    state_.reset();
-  }
-
- private:
-  std::shared_ptr<BudgetState> state_;
-  uint64_t bytes_ = 0;
-};
-
 // Split the ordinary or pushed projection into disjoint sets of slots.
 // The scan still sees the original layout after the second read.
 struct DeferredPayload {

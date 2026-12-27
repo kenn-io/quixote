@@ -4,6 +4,7 @@
 // retain these representations until the output rows are known.
 #include "vortex/source.h"
 
+#include "interchange/file_columns.h"
 #include "interchange/internal.h"
 #include "vortex/arrow_filter.h"
 
@@ -11,8 +12,6 @@ namespace quixote::detail::vortex {
 namespace {
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 
-// Converts each column on its own, so an unsupported column fails only when it
-// is selected, and its error names it.
 std::vector<FileSource::Column> ColumnsFromDtype(const SessionHandle& session, const vx_dtype* dtype,
                                                  const std::string& path) {
   if (vx_dtype_get_variant(dtype) != DTYPE_STRUCT)
@@ -21,33 +20,7 @@ std::vector<FileSource::Column> ColumnsFromDtype(const SessionHandle& session, c
   ErrorSlot error;
   if (vx_dtype_to_arrow_schema(session.get(), dtype, &arrow.value, error.out()) != 0)
     error.Check("read schema of Vortex file " + Quoted(path), ErrorCode::Type);
-  std::vector<FileSource::Column> columns;
-  for (int64_t i = 0; i < arrow.value.n_children; ++i) {
-    ArrowSchema* child = arrow.value.children[i];
-    FileSource::Column column{child->name ? child->name : ""};
-    // A one-column struct that borrows the child. Its release only marks it
-    // released; the child stays owned by `arrow`.
-    ArrowSchema probe{};
-    probe.format = "+s";
-    probe.name = "";
-    probe.n_children = 1;
-    probe.children = &child;
-    probe.release = [](ArrowSchema* self) { self->release = nullptr; };
-    try {
-      if (!interop::NeedsNormalize(&probe)) {
-        column.field = interop::ReadSchema(&probe).fields.at(0);
-      } else {
-        interop::Owned<ArrowSchema> normalized;
-        interop::NormalizeSchema(&probe, &normalized.value);
-        column.field = interop::ReadSchema(&normalized.value).fields.at(0);
-      }
-    } catch (const EngineError& e) {
-      column.code = e.code();
-      column.error = "Vortex file " + Quoted(path) + " column " + column.name + ": " + e.what();
-    }
-    columns.push_back(std::move(column));
-  }
-  return columns;
+  return interop::ReadFileColumns(arrow.value, "Vortex file " + Quoted(path));
 }
 }  // namespace
 
@@ -186,22 +159,7 @@ std::optional<Batch> RangeReader::Next(uint64_t max_converted_bytes, ArrowFilter
     if (array.value.length == 0) continue;
     auto schema = schema_;
     if (strings) strings->Project(schema, array.value);
-    if (!interop::NeedsNormalize(&schema)) return interop::ReadArray(&schema, &array.value);
-    interop::Owned<ArrowSchema> normalized_schema;
-    interop::NormalizeSchema(&schema, &normalized_schema.value);
-    ArrowArray normalized{};
-    // Takes ownership of the array only on success.
-    interop::NormalizeArray(&schema, &normalized_schema.value, &array.value, &normalized,
-                            {.max_bytes = max_converted_bytes});
-    // The scan holds the batch and charges its buffers; Vortex's views and
-    // dictionaries for converted columns would otherwise stay alive uncharged.
-    interop::ReleaseConvertedSources(&normalized);
-    try {
-      return interop::ReadArray(&normalized_schema.value, &normalized);
-    } catch (...) {
-      interop::RestoreNormalized(&normalized, &array.value);
-      throw;
-    }
+    return interop::ReadFileBatch(schema, array.value, max_converted_bytes);
   }
   return std::nullopt;
 }

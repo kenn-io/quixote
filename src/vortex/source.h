@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "interchange/file_columns.h"
 #include "quixote/batch.h"
 #include "vortex/ffi.h"
 
@@ -14,13 +15,7 @@ class ArrowFilter;
 // One local Vortex file: its columns and exact row count, read at open.
 class FileSource {
  public:
-  // A column the engine cannot represent keeps its error until it is selected.
-  struct Column {
-    std::string name;
-    std::optional<Field> field;
-    ErrorCode code = ErrorCode::NotImplemented;
-    std::string error;
-  };
+  using Column = interop::FileColumn;
   static FileSource Open(const SessionHandle& session, const std::string& path);
   const std::vector<Column>& columns() const noexcept { return columns_; }
   const Column* Find(const std::string& name) const noexcept;

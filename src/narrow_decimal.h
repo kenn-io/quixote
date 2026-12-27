@@ -12,8 +12,8 @@
 #include "decimal.h"
 #include "kernels_output.h"
 
-namespace quixote::detail::vortex {
-// Vortex exports 16-byte decimals. For precision <= 18 the low word is
+namespace quixote::detail {
+// Arrow has decimals of 16 bytes. For precision <= 18 the low word is
 // the signed coefficient, also for negative values. Arrow may be unaligned.
 // The high word then only repeats the sign. If it does not, `fit` becomes false.
 #if defined(__x86_64__)
@@ -59,8 +59,9 @@ inline void NarrowValues(const std::byte* src, std::byte* dst, size_t rows, bool
   for (; i < rows; ++i) NarrowValue(src + i * 16, dst + i * 8, fit);
 }
 
+// `format` is that of the file, for the error.
 inline Column NarrowDecimal(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& column,
-                            size_t rows, std::span<const uint32_t> selection = {}) {
+                            const char* format, size_t rows, std::span<const uint32_t> selection = {}) {
   if (!rows) return {};
   const auto* src = column.values.data() + column.offset * 16;
   const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
@@ -83,11 +84,11 @@ inline Column NarrowDecimal(const std::shared_ptr<QueryBudget>& budget, const Fi
     }
   }
   if (!fit)
-    throw EngineError(ErrorCode::Invalid, "Vortex column \"" + field.name + "\" has a value with more digits than its type " +
+    throw EngineError(ErrorCode::Invalid, std::string(format) + " column \"" + field.name + "\" has a value with more digits than its type " +
                                           field.type.ToString() + " allows");
   auto result = out.Finish();
   if (!has_nulls) result.validity = {};
   result.value_width = 8;
   return result;
 }
-}  // namespace quixote::detail::vortex
+}  // namespace quixote::detail

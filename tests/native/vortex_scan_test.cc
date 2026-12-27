@@ -3,7 +3,7 @@
 // files, column selection, filters, repeatability, cancellation and budgets.
 #include "quixote/vortex.h"
 #include "vortex/deferred_payload.h"
-#include "vortex/narrow_decimal.h"
+#include "narrow_decimal.h"
 #include "vortex/scan_plan.h"
 #include "vortex/file_sink.h"
 #include "expression.h"
@@ -311,8 +311,8 @@ void DecimalSlices() {
       if (validity == Absent) input.validity = {};
       const uint32_t identity[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
       for (size_t n = 1; n <= values.size(); ++n) {
-        const auto dense = vx::NarrowDecimal(budget, amount, input, n);
-        const auto scalar = vx::NarrowDecimal(budget, amount, input, n, std::span(identity).first(n));
+        const auto dense = quixote::detail::NarrowDecimal(budget, amount, input, "Vortex", n);
+        const auto scalar = quixote::detail::NarrowDecimal(budget, amount, input, "Vortex", n, std::span(identity).first(n));
         for (const auto* result : {&dense, &scalar}) {
           CHECK(result->value_width == 8);
           if (validity != SomeNulls || n == 1) CHECK(!result->validity.size());
@@ -325,13 +325,13 @@ void DecimalSlices() {
         }
       }
       const uint32_t present[]{0, 2, 9};
-      CHECK(!vx::NarrowDecimal(budget, amount, input, std::size(present), present).validity.size());
+      CHECK(!quixote::detail::NarrowDecimal(budget, amount, input, "Vortex", std::size(present), present).validity.size());
       // A gap between two complete vectors, then a tail. Move the gap
       // through each lane so a gather must not read the skipped value.
       for (size_t skip = 0; skip < values.size(); ++skip) {
         std::vector<uint32_t> rows(std::begin(identity), std::end(identity));
         rows.erase(rows.begin() + skip);
-        const auto result = vx::NarrowDecimal(budget, amount, input, rows.size(), rows);
+        const auto result = quixote::detail::NarrowDecimal(budget, amount, input, "Vortex", rows.size(), rows);
         for (size_t i = 0; i < rows.size(); ++i) {
           int64_t value;
           std::memcpy(&value, result.values.data() + i * 8, 8);
@@ -340,7 +340,7 @@ void DecimalSlices() {
         }
       }
       const uint32_t selected[]{0, 1, 4, 6, 8, 10};
-      const auto sparse = vx::NarrowDecimal(budget, amount, input, std::size(selected), selected);
+      const auto sparse = quixote::detail::NarrowDecimal(budget, amount, input, "Vortex", std::size(selected), selected);
       for (size_t i = 0; i < std::size(selected); ++i) {
         int64_t value;
         std::memcpy(&value, sparse.values.data() + i * 8, 8);
@@ -373,7 +373,7 @@ void DecimalsBeyond64Bits() {
       const auto null = detail::Buffer::Copy(budget, std::as_bytes(std::span(valid)));
       const auto narrow = [&](const detail::Column& column, std::span<const uint32_t> selection) {
         const auto count = selection.empty() ? rows : selection.size();
-        const auto out = vx::NarrowDecimal(budget, amount, column, count, selection);
+        const auto out = quixote::detail::NarrowDecimal(budget, amount, column, "Vortex", count, selection);
         for (size_t i = 0; i < count; ++i) {
           int64_t got;
           std::memcpy(&got, out.values.data() + i * 8, 8);
