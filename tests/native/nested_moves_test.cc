@@ -94,6 +94,10 @@ void CopiedRows(unsigned seed) {
     for (size_t i = 0; i < wanted.size(); ++i) p[0].push_back(Number(static_cast<Int128>(i))), p[1].push_back(Number(wanted[i]));
     const auto got = session.Sql(sql, {{"t", session.FromTable(table)}, {"p", session.FromTable(maker.Batches(ids, p, {wanted.size()}))}}).Collect();
     answers.push_back({got, want, "seed " + std::to_string(seed) + ": " + sql});
+    // Which fields must not be NULL belongs to the type. Only the column itself can become nullable.
+    for (size_t c = 0; c < kTypes.size(); ++c)
+      if (const auto& type = got.schema().fields[c].type; type != kTypes[c])
+        throw std::runtime_error(answers.back().what + "\n  column " + std::to_string(c) + " is " + type.ToString() + " and not " + kTypes[c].ToString());
     CheckRows(got, want, answers.back().what);
     for (const auto& batch : got.batches())
       for (size_t c = 0; c < kTypes.size(); ++c) CheckNothingHidden(detail::Columns(batch)[c], kTypes[c], batch.num_rows(), true, [](uint64_t) { return false; });
