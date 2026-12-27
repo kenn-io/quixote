@@ -72,7 +72,7 @@ This gives each query 16 MiB, a quarter. Read resolved values with
 
 | Option | Unit | Default |
 | --- | --- | --- |
-| `quixote.cpu_threads` | threads | The CPU cores that the process may use |
+| `quixote.cpu_threads` | threads | The hardware threads that the process may use, often two for each core |
 | `quixote.io_threads` | threads | `min(cpu_threads, 8)` |
 | `quixote.memory_limit` | bytes | 80% of the memory of the machine or the container, however much of it is free |
 | `quixote.query_memory_limit` | bytes | A quarter of `quixote.memory_limit` |

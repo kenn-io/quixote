@@ -127,7 +127,8 @@ Importing `quixote` does not start any worker threads. The first top-level call
 or `qe.Session()` creates one shared default `Runtime` sized to your machine
 (and container cgroup limits on Linux):
 
-- `cpu_threads`: the CPU cores that the process may use
+- `cpu_threads`: the hardware threads that the process may use, which are two for each core on
+  many machines. With two CPU sockets, fewer are often faster, so try one for each core or less
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
