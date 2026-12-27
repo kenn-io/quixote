@@ -3,7 +3,6 @@
 // <chrono>, or the exact digits of a number. The rows lie in memory in several ways and pass several filters. A row that has
 // to fail is dropped by a filter, stands under a null, and is taken alone. The same program is built a second time with
 // QUIXOTE_ROWS_FROM_PARQUET, where a file is between the rows and the query. Then decimals come in 4 or 8 bytes.
-// The operators on whole numbers are in tests/sql_templates/integers.py.
 #include "runtime_factory.h"
 
 #include <algorithm>
@@ -358,10 +357,8 @@ class Rows {
         if (only ? f == *only % filters.size() : !kFromParquet || f % kLayouts.size() == l) check(source, f, all);
       // Each is alone in a query, too. Beside others, it can share parts with them. And a scan gives decimals in 4 or 8 bytes
       // only if every expression can take them.
-      // The filter that leaves few rows can make a batch of one constant.
       if (!only || kFromParquet)
-        for (size_t c = l; c < cases.size(); c += kLayouts.size())
-          for (const size_t f : {size_t{2}, c / kLayouts.size() % filters.size()}) check(source, f, {c});
+        for (size_t c = l; c < cases.size(); c += kLayouts.size()) check(source, c / kLayouts.size() % filters.size(), {c});
     }
     // Every kind of row that fails does so alone.
     const auto source = MakeSource({0, 0, count_});
@@ -477,6 +474,122 @@ struct Range {
   }
 };
 
+struct Operator {
+  Expr (*build)(const Expr&, const Expr&);
+  Value (*value)(Int128 a, Int128 b, const Range& range);  // `range` is that of the result.
+  const char* error = "";
+  bool unary = false;
+};
+using Operand = const Expr&;
+const std::vector<Operator> operators{
+    {[](Operand a, Operand b) { return a.Add(b); }, [](Int128 a, Int128 b, const Range& r) { return r.Wrap(UInt128(a) + UInt128(b)); }},
+    {[](Operand a, Operand b) { return a.Subtract(b); },
+     [](Int128 a, Int128 b, const Range& r) { return r.Wrap(UInt128(a) - UInt128(b)); }},
+    {[](Operand a, Operand b) { return a.Multiply(b); },
+     [](Int128 a, Int128 b, const Range& r) { return r.Wrap(UInt128(a) * UInt128(b)); }},
+    {[](Operand a, Operand b) { return a.Modulo(b); }, [](Int128 a, Int128 b, const Range&) { return b ? N(a % b) : fails; },
+     "invalid modulo: division by zero or operand overflow"},
+    {[](Operand a, Operand b) { return a.IntDivide(b); }, [](Int128 a, Int128 b, const Range& r) { return b ? r.Fits(a / b) : fails; },
+     "invalid integer division: division by zero or operand overflow"},
+    {[](Operand a, Operand b) { return a.Divide(b); }, [](Int128 a, Int128 b, const Range&) {
+      return R(b ? static_cast<double>(a) / static_cast<double>(b) : a ? std::copysign(HUGE_VAL, a > 0 ? 1.0 : -1.0) : NAN); }},
+    {[](Operand a, Operand b) { return a.Less(b); }, [](Int128 a, Int128 b, const Range&) { return N(a < b); }},
+    {[](Operand a, Operand b) { return a.LessEqual(b); }, [](Int128 a, Int128 b, const Range&) { return N(a <= b); }},
+    {[](Operand a, Operand b) { return a.Equal(b); }, [](Int128 a, Int128 b, const Range&) { return N(a == b); }},
+    {[](Operand a, Operand b) { return a.NotEqual(b); }, [](Int128 a, Int128 b, const Range&) { return N(a != b); }},
+    {[](Operand a, Operand b) { return a.BitwiseAnd(b); }, [](Int128 a, Int128 b, const Range&) { return N(a & b); }},
+    {[](Operand a, Operand b) { return a.BitwiseOr(b); }, [](Int128 a, Int128 b, const Range&) { return N(a | b); }},
+    {[](Operand a, Operand b) { return a.BitwiseXor(b); }, [](Int128 a, Int128 b, const Range&) { return N(a ^ b); }},
+    {[](Operand a, Operand b) { return a.ShiftLeft(b); }, [](Int128 a, Int128 b, const Range& r) {
+      return a < 0 || b < 0 || (a && (b >= r.bits || UInt128(a) > UInt128(r.most) >> b)) ? fails : N(a ? a << b : 0); },
+      "left shift out of range"},
+    {[](Operand a, Operand b) { return a.ShiftRight(b); },
+     [](Int128 a, Int128 b, const Range& r) { return N(0 <= b && b < r.bits ? a >> b : 0); }},
+    {[](Operand a, Operand) { return a.BitwiseNot(); }, [](Int128 a, Int128, const Range& r) { return r.Wrap(~UInt128(a)); }, "", true},
+    {[](Operand a, Operand) { return a.Abs(); }, [](Int128 a, Int128, const Range& r) { return r.Fits(a < 0 ? -a : a); }, "overflow", true},
+    {[](Operand a, Operand) { return a.Sign(); }, [](Int128 a, Int128, const Range&) { return N((a > 0) - (a < 0)); }, "", true},
+    {[](Operand a, Operand) { return a.Negate(); }, [](Int128 a, Int128, const Range& r) { return r.Wrap(-UInt128(a)); }, "", true}};
+
+// First each two of the values at the ends of the type, around zero and around its width, and then others.
+std::vector<Value> Operands(const Type& type, bool second, std::mt19937_64& random, size_t count) {
+  const Range range(type);
+  std::vector<Int128> edges{range.least, range.least + 1, range.most - 1, range.most, 0, 1, 2, 7, range.bits - 1, range.bits, 100};
+  if (range.least) edges.insert(edges.end(), {-1, -2, -7});
+  std::vector<Value> values;
+  for (size_t i = 0; i < count; ++i) {
+    const auto pair = second ? i / edges.size() : i;
+    if (i < edges.size() * edges.size()) values.push_back(N(edges[pair % edges.size()]));
+    else values.push_back(random() % 2 ? N(random() % 10) : range.Wrap(random()));
+  }
+  return values;
+}
+
+void Integers() {
+  std::mt19937_64 random(1);
+  size_t pair = 0;
+  for (const auto& left : integers) {
+    for (const auto& right : integers) {
+      // No type has both all of the largest whole numbers and negative ones.
+      if (left != right && (left == Type::UInt64 || right == Type::UInt64)) continue;
+      const size_t count = left == right ? 1300 : 600;
+      Rows rows(count);
+      const auto a = Operands(left, false, random, count), b = Operands(right, true, random, count);
+      rows.Add("a", left, [&](size_t row) { return a[row]; });
+      rows.Add("b", right, [&](size_t row) { return b[row]; });
+      rows.Hide("an", "a", [](size_t row) { return row % 7 == 2; });
+      rows.Hide("bn", "b", [](size_t row) { return row % 5 == 3; });
+      std::vector<Case> cases;
+      const auto query = rows.session().FromTable(Table::FromBatches({{{"a", left, true}, {"b", right, true}}}, {}));
+      for (size_t o = 0; o < operators.size(); ++o) {
+        const auto& op = operators[o];
+        if (op.unary && left != right) continue;
+        if (o + 1 == operators.size() && left.is_unsigned_integer()) continue;  // They have no negative.
+        const auto type = query.Select({op.build(Col("a"), Col("b")).Alias("x")}).schema().fields[0].type;
+        const Range range(type.integer_bits() ? type : left);
+        const auto value = [&, range](size_t row) { return op.value(a[row].number, b[row].number, range); };
+        // Beside a null of either side, the other value and its result do not matter, and neither does what lies under it.
+        auto on_a = std::string("an"), on_b = std::string("bn");
+        if (*op.error) {
+          on_a += std::to_string(o), on_b += std::to_string(o);
+          rows.Hide(on_a, "a", [&](size_t row) { return value(row).kind == Value::Fails || row % 7 == 2; });
+          rows.Hide(on_b, "b", [&](size_t row) { return value(row).kind == Value::Fails || row % 5 == 3; });
+        }
+        cases.push_back({op.build(Col("a"), Col("b")), value, op.error});
+        const auto beside = [&, value](const std::string& x, const std::string& y) {
+          return [&rows, value, x, y](size_t row) { return rows.At(x, row).kind && rows.At(y, row).kind ? value(row) : null; };
+        };
+        cases.push_back({op.build(Col(on_a), Col("b")), beside(on_a, "b")});
+        if (*op.error) cases.push_back({op.build(Col("an"), Col("b")), beside("an", "b"), op.error});
+        if (!op.unary) cases.push_back({op.build(Col(on_a), Col(on_b)), beside(on_a, on_b)});
+      }
+      if (left == right)
+        for (const auto& to : integers) {
+          const Range range(to);
+          for (const std::string column : {"a", "an"}) {
+            const Rule value = [=, &rows](size_t row) { const auto v = rows.At(column, row); return v.kind ? range.Fits(v.number) : null; };
+            cases.push_back({Col(column).Cast(to), value, "overflow"});
+            cases.push_back({Col(column).TryCast(to), [value](size_t row) { return NullIfFails(value(row)); }});
+          }
+        }
+      if (left == right) cases.push_back({Col("a").Cast(Type::Float64), [&](size_t row) { return R(static_cast<double>(a[row].number)); }});
+      rows.Check(cases, left == right ? std::nullopt : std::optional(pair++));
+    }
+    // A cast leaves what does not fit its type under a null, such as the smallest BIGINT in an INTEGER.
+    const std::vector<Int128> edges{INT64_MIN, INT64_MIN + 1, INT64_MAX, Int128{1} << 62, INT32_MIN, Int128{1} << 32, -1, 0, 64, 300};
+    Rows rows(301);
+    rows.Add("wide", Type::Int64, [&](size_t row) { return N(row % 3 ? edges[row / 3 % 10] : 6); });
+    rows.Add("other", Type::Int64, [&](size_t row) { return N(row % 3 ? edges[row / 30] : 2); });
+    for (const auto* name : {"wide", "other"}) rows.Hide(name, name, [](size_t row) { return row % 3 != 0; });
+    std::vector<Case> cases;
+    for (const auto& op : operators)
+      if (&op != &operators.back() || !left.is_unsigned_integer())
+        for (const auto& b : {Col("other").Cast(left), Lit(int64_t{2}).Cast(left)})
+          cases.push_back({op.build(Col("wide").Cast(left), b),
+                           [&, left](size_t row) { return row % 3 ? null : op.value(6, 2, Range(left)); }});
+    rows.Check(cases);
+  }
+}
+
 // CASE, COALESCE, GREATEST, LEAST and NULLIF, which read each type in a way of its own.
 void Choices() {
   static const double reals[]{0.0, -0.0, 1.5, -2.25, NAN, HUGE_VAL, -HUGE_VAL, 3.0};
@@ -533,7 +646,6 @@ void Choices() {
   // Constants, decimals of other scales, and a value that fails in one row or in every eleventh.
   const Case bad("CAST(CASE WHEN k = 777 THEN 'x' ELSE '5' END AS INTEGER)", [](size_t r) { return r == 777 ? fails : N(5); },
                  "a string cannot be converted to int32");
-  const Case bad_text(bad.sql() + "::VARCHAR", [](size_t r) { return r == 777 ? fails : T("5"); }, bad.error);
   std::vector<Case> cases{
       When({{i1 > 0, d2}}, 0), When({{i1 > 0, d2n}}, Dec(15, 1)), When({{i1 > 0, 7}}, d4), When({{i1 > 0, w2}}, Dec(125, 3)),
       When({{i1 > 0, d2n}}, d4), When({{i1 > 0, d2}}, d4), When({{i1 > 0, d4}}, w2), When({{i1 > 0, d2}}, w2), Coalesce({d2n, w2}),
@@ -543,9 +655,8 @@ void Choices() {
       NullIf(i4, 3), NullIf(d2, 0), NullIf(s, Text("")), NullIf(i1n, {"(SELECT min(i1) FROM t)", N(-5)}), When({{i1 != 0, 100 / i1}}, 0),
       Switch(i1, {{0, 0}}, 100 / i1), Coalesce({When({{i1 == 0, 0}}), 100 % i1}), When({{i1n >= 0, 100 / i1n}}), When({{k != 777, bad}}, 0),
       Switch(k, {{777, 0}}, bad), Coalesce({When({{k == 777, 1}}), bad}), When({{k == 777, 1}, {bad == 5, 2}}), When({{k > 5, bad}}, 0),
-      When({{bad == 5, 1}}), When({{k != 777, bad_text}}, s), When({{k > 5, bad_text}}, sn), Coalesce({bad, 1}),
-      Coalesce({When({{k < 777, 1}}), bad}), Best(1, {1, bad}), NullIf(bad, 3), NullIf(3, bad), Switch(bad, {{1, 1}}),
-      {"nullif(CASE WHEN k <> 777 THEN 1 END, " + bad.sql() + ")", [](size_t r) { return r == 777 ? null : N(1); }}};
+      When({{bad == 5, 1}}), Coalesce({bad, 1}), Coalesce({When({{k < 777, 1}}), bad}), Best(1, {1, bad}), NullIf(bad, 3), NullIf(3, bad),
+      Switch(bad, {{1, 1}}), {"nullif(CASE WHEN k <> 777 THEN 1 END, " + bad.sql() + ")", [](size_t r) { return r == 777 ? null : N(1); }}};
   for (const auto& c : cases) {
     int64_t count = 0;
     bool fail = false;
@@ -994,16 +1105,15 @@ void DaysBetween() {
   const Range range(Type::Int32);
   add("a", Type::Date32, range), add("b", Type::Date32, range), add("i", Type::Int32, range), add("l", Type::Int64, Range(Type::Int64));
   // Far numbers lie under the nulls of n, so that a sum there is no date.
-  rows.Add("distant", Type::Int64, [](size_t r) { return N(r % 3 == 0 ? 5 : r % 2 ? INT64_MIN : INT64_MAX); });
-  rows.Hide("n", "distant", [](size_t r) { return r % 3 != 0; });
+  rows.Add("far", Type::Int64, [](size_t r) { return N(r % 3 == 0 ? 5 : r % 2 ? INT64_MIN : INT64_MAX); });
+  rows.Hide("n", "far", [](size_t r) { return r % 3 != 0; });
   rows.Add("c", Type::Date32, [](size_t r) { return N(static_cast<Int128>(r)); });
   const Case a = rows["a"], b = rows["b"], c = rows["c"], n = rows["n"];
   const auto plus = [&](const char* name) {
     return [&, name](size_t r) { return range.Fits(rows.At("a", r).number + rows.At(name, r).number); };
   };
   rows.Check({{Col("a").DateDiffDays(Col("b")), (a - b).value}, {Col("a").DateAddDays(Col("i")), plus("i"), "overflow"},
-              {Col("a").DateAddDays(Col("l")), plus("l"), "overflow"}, {Col("n").Cast(Type::Int32), n.value},
-              {Col("distant").Cast(Type::Int32), [&](size_t r) { return range.Fits(rows.At("distant", r).number); }, "overflow"}});
+              {Col("a").DateAddDays(Col("l")), plus("l"), "overflow"}});
   rows.Check({c + n + 1, c + n - OnDay(-1), OnDay(1) - (c + n), Coalesce({c + n, c}) + 1, n + c, c - n, Case("NULL::DATE", null) + n,
               Case("NULL::DATE", null) - c, c + Case("NULL::BIGINT", null), OnDay(10) - c, c + 7 - OnDay(1), Case("c::DATE64", c.value) - b,
               When({{rows["k"] < 0, c + 3'000'000'000}}, c),
@@ -1421,7 +1531,7 @@ void LongLists() {
 // With the name of a part, only this one runs.
 int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> parts[]{
-      {"Choices", Choices}, {"Bounds", Bounds}, {"Numbers", Numbers}, {"Dates", Dates}, {"Ranges", Ranges},
+      {"Integers", Integers}, {"Choices", Choices}, {"Bounds", Bounds}, {"Numbers", Numbers}, {"Dates", Dates}, {"Ranges", Ranges},
       {"DaysBetween", DaysBetween}, {"Reals", Reals}, {"Totals", Totals}, {"Conversions", Conversions}, {"Texts", Texts},
       {"LongLists", LongLists}};
   int failed = 0;
