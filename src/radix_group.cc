@@ -295,6 +295,20 @@ std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
   return std::nullopt;
 }
 
+bool RadixGroupState::TablesNeedLess(const BoundPlan& plan, const GroupState& groups, size_t contexts, std::pair<size_t, size_t> config,
+                                     uint64_t rows, size_t group_bytes, uint64_t headroom_bytes) {
+  const auto layout = RadixGroupLayout::Build(plan);
+  const auto [partitions, chunk_rows] = config;
+  const uint64_t chunks = contexts * partitions, text = layout.text_offsets.empty() ? 0 : groups.KeyTextBytes();
+  // The tables of the partitions grow by an eighth, see GroupState::ReserveMore. Each can have all texts that the groups share.
+  uint64_t bytes = chunks * chunk_rows * layout.row_stride + partitions * (32ULL << 10) + rows * group_bytes / 8 * 9 +
+      std::min<uint64_t>(rows, partitions * groups.strings.size()) * text;
+  // As many buffers again are in the queues or wait to be filled another time.
+  if (!layout.text_offsets.empty()) bytes += 2 * chunks * std::clamp<uint64_t>(chunk_rows * text, 4096, kChunkTextBytes);
+  // A table doubles when it is full.
+  return bytes > headroom_bytes / 4 * 3 && bytes >= 2 * rows * group_bytes;
+}
+
 RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
                                  std::pmr::memory_resource* targets_resource,
                                  std::shared_ptr<QueryBudget> budget,

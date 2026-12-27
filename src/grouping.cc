@@ -2554,6 +2554,15 @@ void GroupState::ReserveMore(size_t groups) {
   if (need * key_count_ > keys_.capacity()) Reserve(std::max(need, size() + size() / 8));
 }
 
+size_t GroupState::KeyTextBytes() const {
+  const auto count = std::min<size_t>(hashes_.size(), 16);
+  size_t bytes = 0;
+  for (size_t id = hashes_.size() - count; id < hashes_.size(); ++id)
+    for (size_t c = 0; c < key_count_; ++c)
+      if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += strings.Get(Key(id)[c]).size();
+  return count ? bytes / count : 0;
+}
+
 size_t GroupState::ReservedBytes() const {
   return keys_.capacity() * sizeof(int64_t) + valid_.capacity() + accumulators_.capacity() * sizeof(Accumulator) +
       decimal_sums_.capacity() * sizeof(DecimalSum);
