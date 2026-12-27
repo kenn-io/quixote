@@ -47,7 +47,7 @@ struct Directory {
   const std::filesystem::path path = MakeTestDirectory("quixote-join-rows");
 };
 
-// The keys, the number of the row, a text and a nested column, in batches of different sizes that share their buffers.
+// The keys, the number of the row, a text, a nested column and three narrow ones, in batches of different sizes that share their buffers.
 Table Keys(const std::vector<Row>& rows, const std::vector<Kind>& kinds, bool right, const std::string& row, size_t largest) {
   std::vector<std::vector<Cell>> cells(kinds.size() + 1);
   for (size_t i = 0; i < rows.size(); ++i) {
@@ -72,7 +72,9 @@ Table Keys(const std::vector<Row>& rows, const std::vector<Kind>& kinds, bool ri
     if (schema.fields[c].nullable) value = "CASE WHEN " + n + " IS NOT NULL THEN " + value + " END";
     sql += value + " AS " + (right ? "b" : "a") + std::to_string(c) + ", ";
   }
-  const auto casts = session.Sql(sql + row + ", CASE WHEN " + row + " % 5 <> 2 THEN 'r' || " + row + " END AS " + row + "_text, struct_pack(n := " + row + ", l := [" + row + ", NULL]) AS " + row + "_nested FROM numbers");
+  const auto casts = session.Sql(sql + row + ", CASE WHEN " + row + " % 5 <> 2 THEN 'r' || " + row + " END AS " + row + "_text, struct_pack(n := " + row + ", l := [" + row + ", NULL]) AS " + row +
+                               "_nested, " + row + " % 3 = 0 AS " + row + "_flag, CAST(CASE WHEN " + row + " % 7 <> 1 THEN " + row + " % 100 END AS TINYINT) AS " + row + "_tiny, CAST(CASE WHEN " +
+                               row + " % 11 <> 1 THEN " + row + " % 5000 END AS SMALLINT) AS " + row + "_small FROM numbers");
   std::vector<Expr> values;
   for (size_t c = 0; c < casts.schema().fields.size(); ++c) {
     const auto& name = casts.schema().fields[c].name;
@@ -347,19 +349,20 @@ void EveryTypeOfKey() {
     Joins joins(shape({kind}, true), {kind});
     joins.WithValues();
     joins.InMemory({JoinType::Full});
+    if (kind.cast == Type::LargeUtf8()) joins.OnDisk({JoinType::Full}, true);
   }
-  Joins pair(shape({number, number}, true), {number, number});
+  Joins pair(shape({narrow, number}, true), {narrow, number});
   pair.WithValues();
   pair.OnDisk(kAll, true);
   pair.OnDiskWithLessAndLess();
 }
 
-// Enough rows for several threads to join them on disk. Each of these needs 2 MiB of the limit.
+// Enough rows for four threads to join them on disk. Each of these needs 2 MiB of the limit.
 void ManyRowsOnDisk() {
   std::mt19937 random(7);
   Shape shape{"many rows", 1, {}, {}};
   const auto row = [](int64_t n, bool valid) { return valid ? Row{n, n / 3} : Row{}; };
-  for (int64_t j = 0; j < 70000; ++j) shape.right.push_back(row(j % 1009 ? j : 7, j % 509));
+  for (int64_t j = 0; j < 90000; ++j) shape.right.push_back(row(j % 1009 ? j : 7, j % 509));
   for (int i = 0; i < 20000; ++i) shape.left.push_back(row(random() % 90000, i % 211));
   const Kind text{"'key-' || #"};
   for (const auto& kinds : std::vector<std::vector<Kind>>{{{"#"}}, {text}, {{"CAST(# AS INTEGER)"}, text}}) {
