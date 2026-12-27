@@ -291,7 +291,9 @@ than the width of the type gives zero. In SQL a plain number is a `BIGINT`, so `
 Text casts to a number, and numbers cast to text. Text may have a sign, a
 decimal point, an exponent and space around it. For an integer, `cast()` accepts
 only a sign, digits and space around them, while a SQL `CAST` accepts and rounds the rest. For a
-decimal, both round the digits beyond its scale. A floating-point number
+decimal, both round the digits beyond its scale. For a floating-point number,
+`cast()` reads `0x10` as 16 and fails for a number beyond the range, such as `1e400`.
+A SQL `CAST` fails for `0x10` and gives infinity for `1e400`. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
