@@ -605,10 +605,9 @@ TableInputLease::TableInputLease(std::shared_ptr<MemoryLedger> ledger, Table inp
         if (owner.first) owners.push_back(owner);
       }
       if (column.children) for (const auto& c : column.children->columns) self(self, c);
-      if (column.entries) {
+      // Without the dictionary, which is smaller and belongs to many batches.
+      if (column.entries)
         if (const auto owner = column.entries->numbers.ForeignOwner(ledger_.get()); owner.first) owners.push_back(owner);
-        for (const auto& c : column.entries->dictionary->columns) self(self, c);
-      }
     };
     for (const auto& col : Columns(batch)) visit(visit, col);
     std::sort(owners.begin(), owners.end(), [](const auto& a, const auto& b) {

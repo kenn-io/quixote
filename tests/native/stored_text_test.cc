@@ -137,6 +137,9 @@ void SameAnswersAfterEachStatement(const std::string& file, RuntimeOptions optio
   REQUIRE(numbered(kFew) > stored);
   both("INSERT INTO {} VALUES (-1, 'new', '', NULL, 'alone', NULL, 'something', 5)");
   both("MERGE INTO {} USING (SELECT i, 'merged ' || i % 2 AS t FROM range(50, 60) t(i)) AS u ON {}.i = u.i WHEN MATCHED THEN UPDATE SET many = u.t");
+  // Of the rows that are left, there are more than texts in the one column, and fewer than in the other.
+  both("DELETE FROM {} WHERE i BETWEEN 100 AND 30000 OR i > 30300");
+  REQUIRE(numbered(kFew) && !numbered(kMany));
   // A copy of a table from memory has no numbers, and neither has a result.
   tables.Run("CREATE TABLE copy AS SELECT * FROM numbered");
   REQUIRE(!Numbered(tables.Stored("copy"), kFew));

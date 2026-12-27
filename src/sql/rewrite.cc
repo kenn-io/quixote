@@ -138,17 +138,24 @@ const detail::NestedColumns* DictionaryOf(const Batch& batch, size_t column) {
 }
 
 // The entries of rows that become one batch, if all batches with these rows share a dictionary, as neighbors from one file do.
+// But a few rows that are left must not keep a large dictionary alive.
 std::shared_ptr<const detail::TextEntries> JoinedEntries(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Batch> sources,
                                                          size_t column, const std::pmr::vector<detail::SortRow>& rows) {
   if (rows.empty() || !DictionaryOf(sources.front(), column)) return {};
   for (const auto& batch : sources) if (DictionaryOf(batch, column) != DictionaryOf(sources.front(), column)) return {};
-  std::pmr::vector<uint32_t> numbers(rows.get_allocator());
-  numbers.reserve(rows.size());
-  for (const auto& [batch, row] : rows) {
-    const auto& from = detail::Columns(sources[batch])[column];
-    numbers.push_back(from.entries->Number(from.offset + row));
-  }
   const auto& entries = *detail::Columns(sources.front())[column].entries;
+  if (rows.size() < entries.dictionary->length) return {};
+  std::pmr::vector<uint32_t> numbers(rows.size(), rows.get_allocator());
+  const auto gather = [&]<class Number>(Number) {
+    std::pmr::vector<const Number*> from(rows.get_allocator());
+    for (const auto& batch : sources) {
+      const auto& texts = detail::Columns(batch)[column];
+      from.push_back(reinterpret_cast<const Number*>(texts.entries->numbers.data()) + texts.offset);
+    }
+    for (size_t i = 0; i < numbers.size(); ++i) numbers[i] = from[rows[i].batch][rows[i].row];
+  };
+  if (entries.width == 1) gather(uint8_t{});
+  else gather(uint16_t{});
   return detail::TextEntries::Make(budget, numbers, entries.dictionary_rows, entries.dictionary);
 }
 
