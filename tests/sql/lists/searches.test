@@ -70,6 +70,24 @@ v int64  a boolean  b boolean  c boolean  d boolean  e boolean  f utf8  g utf8
 2        false      false      true       true       false      NULL    NULL
 NULL     NULL       false      true       NULL       false      NULL    NULL
 
+# An error in the number counts only where there are elements. DuckDB fails, and has no search for a DOUBLE.
+skipif duckdb
+query
+SELECT v, list_contains([]::BOOLEAN[], 1 // (v - v)) AS a, list_contains(CASE WHEN v > 9 THEN l END, 1 // (v - v)) AS b, (CASE WHEN v > 9 THEN m END)[1 // (v - v)] AS c,
+  d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[v]]]]]]]]]]]]]]]]]]]]]]]]]]]]]] AS e
+FROM (SELECT v, l, m, MAP {true: 0.0::DOUBLE, false: 1} AS d FROM marks) AS r WHERE v IS NOT NULL ORDER BY v
+----
+v int64  a boolean  b boolean  c utf8  e float64
+-2       false      NULL       NULL    NULL
+0        false      NULL       NULL    0.0
+1        false      NULL       NULL    1.0
+2        false      NULL       NULL    NULL
+
+statement error Invalid
+SELECT list_contains(l, 1 // (v - v)) AS a FROM marks
+----
+division
+
 # These have no common type in 38 digits. DuckDB rounds 1.5 to 2 and finds it at place 1, and cannot compare the others.
 skipif duckdb
 query

@@ -2060,12 +2060,6 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
     NarrowComparisonLiterals({LitNull(type), type}, {&value, 1});
     return find(value.expr);  // Integers of any width can be compared.
   }
-  // Beside a number, true is 1 and false is 0. No other number is in a list of them, although a cast makes it true.
-  if (type == Type::Boolean && IsNumeric(value.type)) {
-    const auto same = CastTo(st, value, type, pos, true);
-    const auto missing = list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
-    return IfElse(value.expr.IsNull().Or(CastTo(st, same, value.type, pos, true).expr.Equal(value.expr)), find(same.expr), missing);
-  }
   // As in DuckDB, 0.1 is a FLOAT among those.
   const bool as_float = type == Type::Float32 && !value.type.is_floating();
   if (as_float || (!numbers && !(time(value.type) && time(type)) && !(value.type.is_time() && type.is_time())))
@@ -2123,7 +2117,10 @@ static std::optional<Expr> LookUpConstantKey(const BoundVal& map, const BoundVal
 }
 
 // The item that a map has for a key.
-static BoundVal MapItem(PlannerState& st, const BoundVal& map, BoundVal key, Position pos) {
+static BoundVal MapItem(PlannerState& st, BoundVal map, BoundVal key, Position pos) {
+  // Beside a number, true is 1 and false is 0. As a BOOLEAN, the number 2 would be true.
+  if (map.type.key_field().type == Type::Boolean && IsNumeric(key.type) && !key.is_untyped_null)
+    map = CastTo(st, std::move(map), Type::Map(Type::Int8, map.type.item_field().type), pos, false);
   const auto &type = map.type.key_field().type, &item = map.type.item_field().type;
   if (!key.is_untyped_null) {
     // Keys that are written as numbers are BIGINT, which has all smaller integers.
@@ -2183,6 +2180,9 @@ static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, 
 
 // Whether a list contains a value.
 Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  // As in MapItem().
+  if (list.type.is_list() && list.type.value_field().type == Type::Boolean && IsNumeric(value.type) && !value.is_untyped_null)
+    list = CastTo(st, std::move(list), list.type.offset_width() == 8 ? Type::LargeList(Type::Int8) : Type::List(Type::Int8), pos, false);
   // IN does not know the answer if there is a NULL, but a list does not contain it.
   if (auto in = InConstants(st, value, list, true, pos)) return std::move(*in);
   const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
