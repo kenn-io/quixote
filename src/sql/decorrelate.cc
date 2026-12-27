@@ -2320,6 +2320,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   const std::string sig = AstSignature(ast);
   for (const auto& existing : group_env.aggs) {
     if (existing.signature == sig && AstStructurallyEqual(existing.ast, ast)) {
+      st.whole_parts &= existing.whole;
       if (existing.untyped_null && st.inferred_params && st.params.empty()) {
         ++st.param_refs_seen;
         if (expected_type) {
@@ -2344,10 +2345,13 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (!st.outer_scopes.empty()) refuse_outer(refuse_outer, in);
     Fail(in.pos, error);
   };
+  bool whole = false;  // The result comes from the first argument. The others count, weigh or sort.
   auto bind_arg = [&](const ExprAst& a, std::optional<Type> expected = std::nullopt) -> BoundVal {
     if (ContainsWindow(a)) Fail(a.pos, "aggregate function calls cannot contain window function calls");
     refuse_aggregates(a, "nested aggregate functions are not allowed");
-    return BindExpr(st, a, cols, &nested_guard, nullptr, expected);
+    auto value = BindExpr(st, a, cols, &nested_guard, nullptr, expected);
+    if (&a == ast.args.data()) whole = value.whole;
+    return value;
   };
 
   std::optional<Expr> filter_cond;
@@ -2363,6 +2367,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     auto [call, type] = BindHostAggregate(st, ast, std::move(filter_cond), bind_arg);
     const std::string physical = st.FreshCol("__agg");
     group_env.aggs.push_back({sig, ast, physical, call.Alias(physical), type, false, false, {}, true});
+    st.whole_parts = false;  // The host has declared the type.
     return {Col(physical), type, false, nullptr};
   }
 
@@ -2553,7 +2558,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   }
 
   std::string phys = st.FreshCol("__agg");
-  group_env.aggs.push_back({sig, ast, phys, raw_agg.Alias(phys), result_type, is_count, defer_type, untyped_params});
+  group_env.aggs.push_back({sig, ast, phys, raw_agg.Alias(phys), result_type, is_count, defer_type, untyped_params, false, whole});
+  st.whole_parts = whole;
   if (defer_type && expected_type) {
     RecordParamTypeIndices(st, untyped_params, *expected_type);
     return {LitNull(*expected_type), *expected_type, false, nullptr};
@@ -2916,7 +2922,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       }
     }
   }
-  windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type});
+  windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, st.whole_parts});
   return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
 }
 
@@ -3002,6 +3008,7 @@ WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::
 namespace {
 BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type, Position pos = {}) {
   RequireReadable(c, pos);
+  st.whole_parts &= c.whole;
   if (c.untyped_null && st.inferred_params && st.params.empty()) {
     ++st.param_refs_seen;
     if (expected_type) {
@@ -3015,6 +3022,7 @@ BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type>
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
+  st.whole_parts &= gk.whole;
   if (gk.untyped_null && st.inferred_params && st.params.empty()) {
     ++st.param_refs_seen;
     if (expected_type) {
@@ -3050,11 +3058,21 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   std::optional<Type> expected_type) {
   detail::CheckStack(ast.nesting);
   const uint64_t refs_before = st.param_refs_seen;
+  // What a value is made of says whether it is whole. A failed try leaves the parts that it has seen.
+  struct Parts {
+    PlannerState& st;
+    const bool others = std::exchange(st.whole_parts, true);
+    ~Parts() { st.whole_parts = st.whole_parts && others; }
+  } const parts{st};
   auto val = BindExprNode(st, ast, cols, group_env, windows, expected_type);
   if (st.inferred_params && st.params.empty() && st.param_refs_seen != refs_before) {
     val.has_param = true;
   }
-  return FoldConstantVal(st, std::move(val));
+  val = FoldConstantVal(st, std::move(val));
+  const bool declared = ast.kind == ExprKind::Cast || ast.kind == ExprKind::Decimal || ast.kind == ExprKind::Param ||
+                        (ast.kind == ExprKind::Number && ast.flag);  // `5.` is a DECIMAL.
+  val.whole = st.whole_parts = IsWhole(val.type, st.whole_parts && !declared);
+  return val;
 }
 
 Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const) {
@@ -3150,6 +3168,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true)) {
           if (sc->type.id() == TypeId::kStruct) {
             RequireReadable(*sc, ast.pos);
+            st.whole_parts &= sc->whole;
             const auto target_f = detail::FoldAscii(ast.text);
             for (const auto& f : sc->type.fields()) {
               if (detail::FoldAscii(f.name) == target_f) {
@@ -3445,6 +3464,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
+        const bool whole = l.whole && r.whole;
         // The rules below go by the types. So a quoted number gets the type of the other one first.
         if (IsQuotedStringLiteral(l) && IsNumeric(r.type)) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (IsQuotedStringLiteral(r) && IsNumeric(l.type)) r = CoerceTo(st, std::move(r), l.type, ast.pos);
@@ -3475,7 +3495,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           }
           return {l.expr.Divide(r.expr), Type::Float64, false, nullptr};
         }
-        if (op == "//" && (l.type.id() == TypeId::Decimal128 || r.type.id() == TypeId::Decimal128)) {
+        if (op == "//" && !whole && (l.type.id() == TypeId::Decimal128 || r.type.id() == TypeId::Decimal128)) {
           l = CoerceTo(st, std::move(l), Type::Float64, ast.pos);
           r = CoerceTo(st, std::move(r), Type::Float64, ast.pos);
           return {l.expr.IntDivide(r.expr), Type::Float64, false, nullptr};
@@ -3534,7 +3554,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         if (op == "/") return {lu.expr.Divide(ru.expr), lu.type == Type::Float32 ? Type::Float32 : Type::Float64, false, nullptr};
         if (op == "//") {
-          // Two whole numbers, as the types that are DECIMAL themselves were divided above.
+          // Two whole numbers. Other DECIMALs were divided above.
           if (lu.type.id() == TypeId::Decimal128)
             return {detail::ExprAccess::WholeQuotient(std::move(lu.expr), std::move(ru.expr)), lu.type, false, nullptr};
           return {lu.expr.IntDivide(ru.expr), lu.type, false, nullptr};
@@ -3746,6 +3766,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           then_pos.push_back(t_ast.pos);
         }
         auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows);
+        st.whole_parts = else_val.whole && std::ranges::all_of(then_vals, &BoundVal::whole);  // The others are only compared.
         (void)UnifyComparisonList(st, operand, when_vals, ast.pos);
 
         std::vector<std::pair<const BoundVal*, Position>> result_vals;
@@ -4008,6 +4029,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 2) Fail(ast.pos, "NULLIF requires 2 arguments");
         auto a = BindExpr(st, ast.args[0], cols, group_env, windows);
         auto b = BindExpr(st, ast.args[1], cols, group_env, windows);
+        st.whole_parts = a.whole;  // The other one is only compared.
         const bool all_untyped = a.is_untyped_null && b.is_untyped_null;
         const bool untyped = all_untyped && !expected_type;
         std::vector<size_t> untyped_params;
@@ -5124,7 +5146,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     sq_q = sq_q.Select({Col(inner.columns[0].physical).Alias(phys)});
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
-                           inner.columns[0].untyped_null, inner.columns[0].untyped_params});
+                           inner.columns[0].untyped_null, inner.columns[0].whole, inner.columns[0].untyped_params});
     ExprAst col_ast;
     col_ast.kind = ExprKind::Column;
     col_ast.pos = sq_ast.pos;
@@ -5186,7 +5208,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     std::vector<ColumnRef> combined_collect = CombinedScope(inner.columns, rel.columns);
     // Also mark outer columns as group keys so post-agg expressions referencing outer cols are accepted.
     for (const auto& oc : rel.columns) {
-      genv.keys.push_back({nullptr, oc.physical, oc.type});
+      genv.keys.push_back({nullptr, oc.physical, oc.type, false, {}, oc.whole});
     }
     genv.allow_bare_cols = true;
     (void)BindExpr(st, post_expr_ast, combined_collect, &genv);
@@ -5267,7 +5289,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
         count_fixups.push_back(Col(a.physical));
       }
       post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count,
-                           true, a.untyped_null, a.untyped_params});
+                           true, a.untyped_null, a.whole, a.untyped_params});
     }
     rel.query = rel.query.Select(std::move(count_fixups));
 
@@ -5292,7 +5314,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     out_proj.push_back(std::move(final_expr).Alias(phys));
     rel.query = rel.query.Select(std::move(out_proj));
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, val_bv.type, true, true,
-                           val_untyped, std::move(val_untyped_params)});
+                           val_untyped, val_bv.whole, std::move(val_untyped_params)});
 
     ExprAst col_ast;
     col_ast.kind = ExprKind::Column;
@@ -5348,7 +5370,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
 
   rel.query = rel.query.Join(checked, outer_key_names, inner_key_names, JoinType::Left);
   rel.columns.push_back({"", "", sq_phys, detail::FoldAscii(sq_phys), sq_phys, val_bv.type, true, true,
-                         val_untyped, std::move(val_untyped_params)});
+                         val_untyped, val_bv.whole, std::move(val_untyped_params)});
   RestoreRelationCols(rel);
 
   ExprAst col_ast;

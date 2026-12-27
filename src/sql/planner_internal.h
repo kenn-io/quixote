@@ -52,6 +52,7 @@ struct ColumnRef {
   bool nullable = true;
   bool hidden = false;           // hidden from SELECT * (e.g. synthetic dummy col or USING duplicate)
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
+  bool whole = false;            // see BoundVal::whole
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
   // The name the query wrote for an output that was renamed because an earlier one has it.
@@ -180,13 +181,24 @@ struct BoundVal {
   // (so constant folding must not substitute placeholder NULLs).
   bool has_param = false;
   std::shared_ptr<const Untyped> untyped_parts;
+  // No part of it is a DECIMAL that somebody declared or a number with a fraction. A whole number that needs more than 64
+  // bits is a DECIMAL(p, 0) too, and `//` has to tell them apart: that of a declared DECIMAL is a DOUBLE, as in DuckDB.
+  // For a list, a map or a struct it says the same of what is in it.
+  bool whole = false;
 };
+
+// Whether `//` takes a value of the type for a whole number, if it takes one. `whole` is as above.
+inline bool IsWhole(const Type& type, bool whole) {
+  if (type.is_nested()) return whole;
+  return type.id() == TypeId::Decimal128 ? whole && type.scale() == 0 : !type.is_floating();
+}
 
 struct CteEntry {
   std::string folded_name;
   Query query;
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+  std::vector<bool> whole;                // see ColumnRef::whole
   std::vector<std::vector<size_t>> untyped_param_lists;
 };
 
@@ -200,6 +212,7 @@ struct AggBinding {
   bool untyped_null = false;
   std::vector<size_t> untyped_params;
   bool host = false;       // a function of the host: a group without rows does not give NULL
+  bool whole = false;      // see BoundVal::whole
 };
 
 struct WindowBinding {
@@ -209,6 +222,7 @@ struct WindowBinding {
   Type result_type = Type::Int64;
   std::shared_ptr<WindowAst> spec;
   bool untyped_null = false;
+  bool whole = false;      // see BoundVal::whole
 };
 
 // A call of unnest in an expression. Until ApplyUnnestCalls() no relation has its column.
@@ -227,6 +241,7 @@ struct GroupEnv {
     Type type = Type::Int64;
     bool untyped_null = false;
     std::vector<size_t> untyped_params;
+    bool whole = false;  // see BoundVal::whole
   };
   std::vector<GroupKeyEntry> keys;
   std::vector<AggBinding> aggs;
@@ -386,6 +401,8 @@ struct PlannerState {
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
   // column/key/aggregate flowing from one) is bound during inference, or one that is unknown.
   uint64_t param_refs_seen = 0;
+  // BoundVal::whole for all the parts, so far, of the value that is being bound.
+  bool whole_parts = true;
   // Whether planning may end at a table that needs an unknown parameter, by UnboundTableParam.
   bool ends_at_unknown = false;
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
