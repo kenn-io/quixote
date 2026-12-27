@@ -2564,42 +2564,30 @@ def run_paired_comparison(
     bld_head = work_dir / "builds" / "head"
     trusted_eval = REPO_ROOT / "benchmarks" / "tpch" / "eval.py"
 
+    def failure(side: str, exc: Exception, default_phase: str) -> SmokeResult:
+        return _tag(
+            _failed_result(
+                base_sha=base_sha,
+                head_sha=head_sha,
+                scale=scale,
+                host=host,
+                threads=threads,
+                rounds=rounds,
+                pinned=bool(pinned_cpus),
+                side=side,
+                phase=exc.phase if isinstance(exc, BuildPhaseError) else default_phase,
+                detail=str(exc),
+            )
+        )
+
     for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_checkout_sha)):
         before_step()
         try:
             prepare_worktree_and_build(
                 repo_dir, wt, bld, sha, build_jobs=build_jobs, prune_worktrees=prune_worktrees
             )
-        except BuildPhaseError as exc:
-            return _tag(
-                _failed_result(
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    scale=scale,
-                    host=host,
-                    threads=threads,
-                    rounds=rounds,
-                    pinned=bool(pinned_cpus),
-                    side=side_name,
-                    phase=exc.phase,
-                    detail=str(exc),
-                )
-            )
         except Exception as exc:
-            return _tag(
-                _failed_result(
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    scale=scale,
-                    host=host,
-                    threads=threads,
-                    rounds=rounds,
-                    pinned=bool(pinned_cpus),
-                    side=side_name,
-                    phase="infra",
-                    detail=str(exc),
-                )
-            )
+            return failure(side_name, exc, "infra")
 
     small_reports: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
     before_step()
@@ -2662,36 +2650,8 @@ def run_paired_comparison(
                     eval_timeout=600.0,
                     queries=preheat_queries,
                 )
-            except BuildPhaseError as exc:
-                return _tag(
-                    _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=scale,
-                        host=host,
-                        threads=threads,
-                        rounds=rounds,
-                        pinned=bool(pinned_cpus),
-                        side="base",
-                        phase=exc.phase,
-                        detail=str(exc),
-                    )
-                )
             except Exception as exc:
-                return _tag(
-                    _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=scale,
-                        host=host,
-                        threads=threads,
-                        rounds=rounds,
-                        pinned=bool(pinned_cpus),
-                        side="base",
-                        phase="eval",
-                        detail=str(exc),
-                    )
-                )
+                return failure("base", exc, "eval")
         for idx in range(rounds):
             # Interleave AB, BA, ... to balance ordering and cancel linear drift.
             pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
@@ -2717,36 +2677,8 @@ def run_paired_comparison(
                         eval_timeout=1800.0,
                         no_warmup=not per_round_warmup,
                     )
-                except BuildPhaseError as exc:
-                    return _tag(
-                        _failed_result(
-                            base_sha=base_sha,
-                            head_sha=head_sha,
-                            scale=scale,
-                            host=host,
-                            threads=threads,
-                            rounds=rounds,
-                            pinned=bool(pinned_cpus),
-                            side=side_name,
-                            phase=exc.phase,
-                            detail=str(exc),
-                        )
-                    )
                 except Exception as exc:
-                    return _tag(
-                        _failed_result(
-                            base_sha=base_sha,
-                            head_sha=head_sha,
-                            scale=scale,
-                            host=host,
-                            threads=threads,
-                            rounds=rounds,
-                            pinned=bool(pinned_cpus),
-                            side=side_name,
-                            phase="eval",
-                            detail=str(exc),
-                        )
-                    )
+                    return failure(side_name, exc, "eval")
                 if other_avg is not None:
                     other_samples.append(other_avg)
                     if max_other_cpus is not None and other_avg > max_other_cpus:
@@ -2889,21 +2821,6 @@ def run_paired_comparison(
                         queries=normalized_cb_queries,
                         no_warmup=preheat or not per_round_warmup,
                     )
-                except BuildPhaseError as exc:
-                    cb_fail = _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=cb_dataset,
-                        host=host,
-                        threads=threads,
-                        rounds=cb_rounds,
-                        pinned=bool(pinned_cpus),
-                        side=side_name,
-                        phase=exc.phase,
-                        detail=str(exc),
-                        max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
-                    )
-                    return _tag(_combine_suite_results(tpch_result, cb_fail))
                 except Exception as exc:
                     cb_fail = _failed_result(
                         base_sha=base_sha,
@@ -2914,7 +2831,7 @@ def run_paired_comparison(
                         rounds=cb_rounds,
                         pinned=bool(pinned_cpus),
                         side=side_name,
-                        phase="eval",
+                        phase=exc.phase if isinstance(exc, BuildPhaseError) else "eval",
                         detail=str(exc),
                         max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
                     )

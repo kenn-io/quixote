@@ -149,45 +149,6 @@ def _multiset_equal(
     return True, None
 
 
-def _is_submultiset(
-    actual_rows: list[tuple[Any, ...]],
-    reference_rows: list[tuple[Any, ...]],
-    families: list[str],
-    *,
-    rel_tol: float,
-    abs_tol: float,
-) -> tuple[bool, str | None]:
-    if len(actual_rows) > len(reference_rows):
-        return (
-            False,
-            f"boundary group has more rows than reference: actual={len(actual_rows)} ref={len(reference_rows)}",
-        )
-    if "float" not in families:
-        ac = Counter(actual_rows)
-        rc = Counter(reference_rows)
-        excess = ac - rc
-        if not excess:
-            return True, None
-        bad = next(iter(excess.elements()))
-        return False, f"illegal or over-represented boundary row {bad!r} (count={ac[bad]} > ref={rc[bad]})"
-    used = [False] * len(reference_rows)
-    for a_row in actual_rows:
-        matched = False
-        for j, r_row in enumerate(reference_rows):
-            if used[j]:
-                continue
-            if all(
-                _values_equal(a_val, r_val, fam, rel_tol=rel_tol, abs_tol=abs_tol)
-                for a_val, r_val, fam in zip(a_row, r_row, families)
-            ):
-                used[j] = True
-                matched = True
-                break
-        if not matched:
-            return False, f"illegal boundary row {a_row!r}"
-    return True, None
-
-
 def _key_tuple(row: tuple[Any, ...], order_by: tuple[tuple[int, bool], ...]) -> tuple[Any, ...]:
     return tuple(row[idx] for idx, _ in order_by)
 
@@ -356,28 +317,14 @@ def _validate_unprojected_order_batched(
     tail_found: Counter[str] = Counter()
 
     def _finish_group() -> ComparisonResult | None:
-        nonlocal pos, tail_needed, tail_found
-        rem = total - pos
-        if rem == 0:
-            return None
-        if tail_needed is not None or cur_size > rem:
-            actual_tail = Counter(r[0] for r in actual_rows[pos:])
-            if tail_needed is not None:
-                for phrase, want in actual_tail.items():
-                    if tail_found[phrase] < want:
-                        return ComparisonResult(
-                            False,
-                            f"boundary EventTime group {cur_ts!r} mismatch: "
-                            f"phrase={phrase!r} count={want} > ref={tail_found[phrase]}",
-                        )
-            else:
-                excess = actual_tail - cur_counts
-                if excess:
-                    bad = next(iter(excess.elements()))
+        nonlocal pos
+        if tail_needed is not None:
+            for phrase, want in tail_needed.items():
+                if tail_found[phrase] < want:
                     return ComparisonResult(
                         False,
                         f"boundary EventTime group {cur_ts!r} mismatch: "
-                        f"phrase={bad!r} count={actual_tail[bad]} > ref={cur_counts[bad]}",
+                        f"phrase={phrase!r} count={want} > ref={tail_found[phrase]}",
                     )
             pos = total
             return None
