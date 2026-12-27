@@ -82,6 +82,11 @@ class File:
         """A query with this answer, in the form of rows_of()."""
         self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
+    def refused(self, kind, message, *statements, form="{}"):
+        """Statements that fail with a part of this message."""
+        for one in statements:
+            self.parts.append(f"statement error {kind}\n{form.replace('{}', one)}\n----\n{message}\n")
+
     def query(self, sql, names=None, rows=None):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
         ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
