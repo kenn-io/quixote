@@ -124,7 +124,7 @@ jobs:
           UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1"
           EOF
           uv run --no-sync python scripts/experiment.py ctest "tests/qualification/${{ matrix.recipe }}.toml" \
-            --part "${{ matrix.part }}" --paths build/qualification/paths.toml --output build/qualification/run
+            --part "${{ matrix.part }}" --discard-images --paths build/qualification/paths.toml --output build/qualification/run
       - name: Run the generated SQL tests
         if: strategy.job-index == 0
         timeout-minutes: 10

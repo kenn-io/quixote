@@ -196,8 +196,11 @@ def seconds(record):
     return round(record["finished"] - record["started"])
 
 
-def run_ctest(plan, output, lock_path, resume=False):
-    """Qualify one executable at a time; retire passing images after completion."""
+def run_ctest(plan, output, lock_path, resume=False, discard=False):
+    """Qualify one executable at a time; retire passing images after completion. With `discard` they are not archived at all, which takes
+    seconds for each, but then nobody can resume the suite."""
+    if discard and resume:
+        raise ValueError("a suite that discards its images cannot be resumed")
     for path, expected in plan.get("inputs", {}).items():
         if digest(path) != expected:
             raise ValueError(f"input hash differs: {path}")
@@ -254,6 +257,13 @@ def run_ctest(plan, output, lock_path, resume=False):
     chosen = assign_tests(targets, registration(receipt))
     if "part" in plan:
         chosen = part_of(chosen, plan["part"])
+
+    def headroom():
+        return check(Path(plan["paths"]["repo"]),
+                     max_build_bytes=MAX_BUILD_BYTES - reserve,
+                     min_free_bytes=MIN_FREE_BYTES + reserve,
+                     build_directory=Path(plan["paths"]["build_directory"]))
+
     if "objects" in config and not resume:
         # A program is one source file or a few, so to build one after the other keeps one processor busy. Objects are
         # small, and all of them have room. The programs are not, so these are still linked one at a time.
@@ -262,6 +272,7 @@ def run_ctest(plan, output, lock_path, resume=False):
         objects = [name for name in listed["stdout"].splitlines() if name.endswith(".o")]
         if listed.get("error") or listed["returncode"] != 0 or not objects:
             raise RuntimeError(f"the objects of the targets are not known; see {output / 'listed.json'}")
+        headroom()
         record = execute([*config["build"], *objects], directory, plan["environment"], config.get("build_timeout", 1200))
         write_json(output / "objects.json", record)
         if record.get("error") or record["returncode"] != 0:
@@ -306,10 +317,7 @@ def run_ctest(plan, output, lock_path, resume=False):
             print(f"{target}: verified completed tests", flush=True)
             continue
         group.mkdir(exist_ok=resume)
-        used, free = check(Path(plan["paths"]["repo"]),
-                           max_build_bytes=MAX_BUILD_BYTES - reserve,
-                           min_free_bytes=MIN_FREE_BYTES + reserve,
-                           build_directory=Path(plan["paths"]["build_directory"]))
+        used, free = headroom()
         write_json(group / "storage-before.json", dict(used=used, free=free, reserve=reserve))
         record = execute([*config["build"], target], directory, plan["environment"],
                          config.get("build_timeout", 1200))
@@ -334,12 +342,16 @@ def run_ctest(plan, output, lock_path, resume=False):
         write_json(group / "check.json", record)
         if record.get("error") or record["returncode"] != 0:
             raise RuntimeError(f"{target}: tests failed; see {group / 'check.json'}")
-        archive = (group / "image.tar.zst").resolve()
-        freeze(directory, sorted(images), archive)
-        write_json(group / "prune.json", prune(directory, sorted(images), archive, lock_path))
+        if discard:
+            for image in images:
+                (directory / image).unlink()
+        else:
+            archive = (group / "image.tar.zst").resolve()
+            freeze(directory, sorted(images), archive)
+            write_json(group / "prune.json", prune(directory, sorted(images), archive, lock_path))
         print(f"{target}: {len(tests)} tests passed in {seconds(record)} s, built in {built} s", flush=True)
     retired = {}
-    for target in sorted(chosen.keys() - retained):
+    for target in [] if discard else sorted(chosen.keys() - retained):
         archive = output / target / "image.tar.zst"
         manifest = json.loads(Path(str(archive) + ".manifest.json").read_text())
         if digest(archive) != manifest["archive_sha256"]:
@@ -348,7 +360,8 @@ def run_ctest(plan, output, lock_path, resume=False):
     # Preserve all images until the entire suite succeeds, including resumed targets.
     for target in retired:
         (output / target / "image.tar.zst").unlink()
-    write_json(output / "retired-images.json", retired)
+    if not discard:
+        write_json(output / "retired-images.json", retired)
     write_json(output / "complete.json", dict(targets=len(chosen), tests=sum(map(len, chosen.values()))))
 
 
@@ -854,6 +867,8 @@ def main():
         command.add_argument("--paths", type=Path, required=True)
         if action == "ctest":
             command.add_argument("--part", help="Run only this part of the targets, such as 2/3")
+            command.add_argument("--discard-images", action="store_true",
+                                 help="Delete the program of each target that passes, without an archive")
             command.add_argument("--resume", action="store_true",
                                  help="Resume after storage recovery; verify completed evidence")
         if action == "run":
@@ -949,7 +964,7 @@ def main():
                 elif args.action == "ctest":
                     if args.part:
                         plan["part"] = args.part
-                    run_ctest(plan, args.output, lock_path, args.resume)
+                    run_ctest(plan, args.output, lock_path, args.resume, args.discard_images)
                     result = None
                 else:
                     run_steps(plan, args.action, args.output)
