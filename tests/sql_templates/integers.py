@@ -4,7 +4,7 @@ import functools
 import math
 
 BITS = {"TINYINT": 8, "SMALLINT": 16, "INTEGER": 32, "BIGINT": 64, "UTINYINT": 8, "USMALLINT": 16, "UINTEGER": 32, "UBIGINT": 64}
-COPIES = 14  # The rows fill several of the blocks that the engine evaluates at once.
+ROWS = 600  # At least. The engine evaluates 256 at once, so they fill two of its blocks and a part of a third.
 # The result has the wider one of two types.
 PAIRS = [("TINYINT", "BIGINT"), ("BIGINT", "TINYINT"), ("UTINYINT", "BIGINT"), ("INTEGER", "BIGINT"), ("UINTEGER", "BIGINT"),
          ("TINYINT", "SMALLINT"), ("UTINYINT", "INTEGER"), ("SMALLINT", "UTINYINT"), ("USMALLINT", "UTINYINT"), ("UTINYINT", "UINTEGER")]
@@ -54,41 +54,60 @@ def numbers(file, kind):
     return [*sorted(known), *(file.random.randint(low, high) for _ in range(3)), None]
 
 
+def value(f, a, b):
+    return None if a is None or b is None else f(a, b)
+
+
+def repeat(file, name, columns, source, pairs):
+    """A table with the rows of `source` several times, and these rows."""
+    copies = ROWS // len(pairs) + 1
+    file.statement(f"CREATE TABLE {name} (i BIGINT, {', '.join(f'{column} {kind}' for column, kind in columns.items())})")
+    file.statement(f"INSERT INTO {name} SELECT r.i * {len(pairs)} + n, {', '.join(columns)} FROM range({copies}) AS r(i), {source}")
+    return [(copy * len(pairs) + n, a, b) for copy in range(copies) for n, (a, b) in enumerate(pairs)]
+
+
+def ask_all(file, table, expressions, rows):
+    """`expressions` has the function and the type of each. `rows` has i, a and b."""
+    names = ["i int64", *(f"x{k} {kind}" for k, (_, kind) in enumerate(expressions.values()))]
+    for where, keep in (("", 10), (" WHERE i % 10 < 7", 7)):
+        file.query("SELECT i, " + ", ".join(f"{e} AS x{k}" for k, e in enumerate(expressions)) + f" FROM {table}{where} ORDER BY i",
+                   names, [(i, *(value(f, a, b) for f, _ in expressions.values())) for i, a, b in rows if i % 10 < keep])
+
+
+def ask_one(file, table, expression, f, kind, works, rows):
+    """An operator that fails for some rows, which a filter or a NULL hides. The second filter drops so many that the others are picked one by one."""
+    good = [(i, a, b) for i, a, b in rows if None in (a, b) or f(a, b) is not None]
+    for some, keep in (("", 10), (" AND i % 10 < 7", 7)):
+        file.query(f"SELECT i, {expression} AS x FROM {table} WHERE {works}{some} ORDER BY i", ["i int64", f"x {kind}"], [(i, value(f, a, b)) for i, a, b in good if i % 10 < keep])
+    file.query(f"SELECT i, {expression} AS x FROM (SELECT * REPLACE (CASE WHEN {works} THEN a END AS a) FROM {table}) AS q ORDER BY i",
+               ["i int64", f"x {kind}"], [(i, value(f, a, b)) for i, a, b in rows])
+
+
 def ask(file, left, right, always, fails, kind):
-    """All pairs of numbers: many operators side by side, and each that can fail alone, over the rows where it does not."""
-    pairs = [(a, b) for a in numbers(file, left) for b in numbers(file, right)]
-    value = lambda f, a, b: None if None in (a, b) else f(a, b)  # noqa: E731
-    works = [[value(f, a, b) is not None for f in fails.values()] for a, b in pairs]
-    file.table("pairs", {"n": "BIGINT", "a": left, "b": right, **{f"works{k}": "BOOLEAN" for k in range(len(fails))}},
-               [(n, a, b, *w) for n, ((a, b), w) in enumerate(zip(pairs, works))])
-    file.statement(f"CREATE TABLE t AS SELECT r.i * {len(pairs)} + n AS i, pairs.* FROM range({COPIES}) AS r(i), pairs")
-    rows = [(copy * len(pairs) + n, a, b, works[n]) for copy in range(COPIES) for n, (a, b) in enumerate(pairs)]
-    file.query("SELECT i, " + ", ".join(f"{e} AS x{k}" for k, e in enumerate(always)) + " FROM t ORDER BY i",
-               ["i int64", *(f"x{k} {result(e, kind)}" for k, e in enumerate(always))], [(i, *(value(f, a, b) for f in always.values())) for i, a, b, _ in rows])
-    for k, (e, f) in enumerate(fails.items()):
-        # A filter that drops few rows, and one that drops so many that the others are picked one by one.
-        for some, keep in (("", 10), (" AND i % 10 < 7", 7)):
-            file.query(f"SELECT i, {e} AS x FROM t WHERE works{k}{some} ORDER BY i", ["i int64", f"x {arrow(kind)}"], [(i, f(a, b)) for i, a, b, w in rows if w[k] and i % 10 < keep])
+    """All pairs of numbers, with NULLs in both columns, in the first one, in none, and in none as declared."""
+    for form, (nulls, declared) in enumerate((("ab", ""), ("a", ""), ("", ""), ("", " NOT NULL"))):
+        pairs = [(a, b) for a in numbers(file, left) for b in numbers(file, right) if (a is not None or "a" in nulls) and (b is not None or "b" in nulls)]
+        columns = {"a": left + declared, "b": right + declared} | {f"works{k}": "BOOLEAN" for k in range(len(fails))}
+        file.table(f"pairs{form}", {"n": "BIGINT", **columns}, [(n, a, b, *(None in (a, b) or f(a, b) is not None for f in fails.values())) for n, (a, b) in enumerate(pairs)])
+        rows = repeat(file, f"t{form}", columns, f"pairs{form}", pairs)
+        ask_all(file, f"t{form}", {e: (f, result(e, kind)) for e, f in always.items()}, rows)
+        for k, (e, f) in enumerate(fails.items()):
+            ask_one(file, f"t{form}", e, f, arrow(kind), f"works{k}", rows)
 
 
 def one_type(kind, file):
     always, fails, alone, alone_fails = operators(kind)
     ask(file, kind, kind, always, fails, kind)
-    column = numbers(file, kind)
-    file.table("one", {"n": "BIGINT", "a": kind}, enumerate(column))
-    file.statement(f"CREATE TABLE s AS SELECT r.i * {len(column)} + n AS i, a FROM range(200) AS r(i), one")
-    rows = [(copy * len(column) + n, a) for copy in range(200) for n, a in enumerate(column)]
-    value = lambda f, a: None if a is None else f(a, 0)  # noqa: E731
-    alone["a::DOUBLE"] = lambda a, b: float(a)
     casts = {to: (lambda a, b, ends=limits(to): a if ends[0] <= a <= ends[1] else None) for to in BITS}
-    alone |= {f"TRY_CAST(a AS {to})": f for to, f in casts.items()}
-    kinds = {f"TRY_CAST(a AS {to})": arrow(to) for to in BITS} | {"a::DOUBLE": "float64", "sign(a)": "int8"}
-    file.query("SELECT i, " + ", ".join(f"{e} AS x{k}" for k, e in enumerate(alone)) + " FROM s ORDER BY i",
-               ["i int64", *(f"x{k} {kinds.get(e, arrow(kind))}" for k, e in enumerate(alone))], [(i, *(value(f, a) for f in alone.values())) for i, a in rows])
-    for e, f, to in [*((e, f, kind) for e, f in alone_fails.items()), *((f"a::{to}", f, to) for to, f in casts.items())]:
-        good = [a for a in column if value(f, a) is not None]
-        for some, keep in (("", 10), (" AND i % 10 < 7", 7)):
-            file.query(f"SELECT i, {e} AS x FROM s WHERE a BETWEEN {min(good)} AND {max(good)}{some} ORDER BY i", ["i int64", f"x {arrow(to)}"], [(i, f(a, 0)) for i, a in rows if a in good and i % 10 < keep])
+    expressions = {e: (f, "int8" if e == "sign(a)" else arrow(kind)) for e, f in alone.items()} | {"a::DOUBLE": (lambda a, b: float(a), "float64")}
+    expressions |= {f"TRY_CAST(a AS {to})": (f, arrow(to)) for to, f in casts.items()}
+    for form, (column, declared) in enumerate(((numbers(file, kind), ""), (numbers(file, kind)[:-1], ""), (numbers(file, kind)[:-1], " NOT NULL"))):
+        file.table(f"one{form}", {"n": "BIGINT", "a": kind}, enumerate(column))
+        rows = repeat(file, f"s{form}", {"a": kind + declared}, f"one{form}", [(a, 0) for a in column])
+        ask_all(file, f"s{form}", expressions, rows)
+        for e, f, to in [*((e, f, kind) for e, f in alone_fails.items()), *((f"a::{to}", f, to) for to, f in casts.items())]:
+            good = [a for a in column if value(f, a, 0) is not None]
+            ask_one(file, f"s{form}", e, f, arrow(to), f"(a BETWEEN {min(good)} AND {max(good)} OR a IS NULL)", rows)
 
 
 def two_types(left, right, file):
