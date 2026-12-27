@@ -54,20 +54,9 @@ def _duckdb_config(scratch: str, threads: int, memory_limit: str | None) -> dict
     return config
 
 
-def generate_dataset(
-    output_dir: Path,
-    scale: Decimal,
-    *,
-    threads: int = 4,
-    memory_limit: str | None = None,
-    force: bool = False,
-) -> dict:
+def write_tables_and_answers(output_dir: Path, scale: Decimal, config: dict[str, str], load_extension) -> dict:
+    """Write the tables and DuckDB's answers to Q01-Q22 as Parquet, and return what a manifest says about them."""
     import duckdb
-
-    output_dir = output_dir.resolve()
-    manifest_path = output_dir / "manifest.json"
-    if manifest_path.exists() and not force:
-        raise FileExistsError(f"{manifest_path} already exists; pass --force to regenerate")
 
     tables_dir = output_dir / "tables"
     golden_dir = output_dir / "golden"
@@ -78,73 +67,94 @@ def generate_dataset(
     table_info: dict[str, dict] = {}
     query_info: dict[str, dict] = {}
 
-    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-", dir=output_dir) as scratch:
-        config = _duckdb_config(scratch, threads, memory_limit)
-        with duckdb.connect(":memory:", config=config) as con:
-            con.install_extension("tpch")
-            con.load_extension("tpch")
-            con.execute("CALL dbgen(sf=?)", [float(scale)])
+    with duckdb.connect(":memory:", config=config) as con:
+        load_extension(con)
+        con.execute("CALL dbgen(sf=?)", [float(scale)])
 
-            for table in TPCH_TABLES:
-                out_file = tables_dir / f"{table}.parquet"
-                con.execute(
-                    f"COPY {table} TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {row_group_size})",
-                    [str(out_file)],
-                )
-                rows = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-                schema = [[r[0], r[1]] for r in con.execute(f"DESCRIBE {table}").fetchall()]
-                table_info[table] = {
-                    "file": f"tables/{table}.parquet",
-                    "rows": rows,
-                    "bytes": out_file.stat().st_size,
-                    "sha256": sha256_file(out_file),
-                    "schema": schema,
-                }
-
-            queries = dict(
-                con.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall()
+        for table in TPCH_TABLES:
+            out_file = tables_dir / f"{table}.parquet"
+            con.execute(
+                f"COPY {table} TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {row_group_size})",
+                [str(out_file)],
             )
-            duckdb_engine = con.execute("SELECT * FROM pragma_version()").fetchall()
+            rows = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            schema = [[r[0], r[1]] for r in con.execute(f"DESCRIBE {table}").fetchall()]
+            table_info[table] = {
+                "file": f"tables/{table}.parquet",
+                "rows": rows,
+                "bytes": out_file.stat().st_size,
+                "sha256": sha256_file(out_file),
+                "schema": schema,
+            }
 
-        # Execute every golden query directly over the written Parquet files so DuckDB
-        # sees the exact same inputs and Parquet encodings as Quixote.
-        with duckdb.connect(":memory:", config=config) as pq_con:
-            for table in TPCH_TABLES:
-                parquet_lit = _sql_string_literal((tables_dir / f"{table}.parquet").as_posix())
-                pq_con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({parquet_lit})")
+        queries = dict(
+            con.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall()
+        )
+        duckdb_engine = con.execute("SELECT * FROM pragma_version()").fetchall()
 
-            for qid in sorted(TPCH_SPECS):
-                sql = queries[qid]
-                golden_file = golden_dir / f"q{qid:02d}.parquet"
-                pq_con.execute(
-                    f"COPY ({sql.strip().rstrip(';')}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)",
-                    [str(golden_file)],
-                )
-                golden_lit = _sql_string_literal(golden_file.as_posix())
-                rel = pq_con.sql(f"SELECT * FROM read_parquet({golden_lit})")
-                rows = pq_con.execute(
-                    f"SELECT count(*) FROM read_parquet({golden_lit})"
-                ).fetchone()[0]
-                schema = [[col, str(t)] for col, t in zip(rel.columns, rel.types)]
-                query_info[f"Q{qid:02d}"] = {
-                    "query_id": qid,
-                    "file": f"golden/q{qid:02d}.parquet",
-                    "rows": rows,
-                    "bytes": golden_file.stat().st_size,
-                    "sha256": sha256_file(golden_file),
-                    "schema": schema,
-                }
+    # Execute every golden query directly over the written Parquet files so DuckDB
+    # sees the exact same inputs and Parquet encodings as Quixote.
+    with duckdb.connect(":memory:", config=config) as pq_con:
+        for table in TPCH_TABLES:
+            parquet_lit = _sql_string_literal((tables_dir / f"{table}.parquet").as_posix())
+            pq_con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({parquet_lit})")
 
-    manifest = {
+        for qid in sorted(TPCH_SPECS):
+            sql = queries[qid]
+            golden_file = golden_dir / f"q{qid:02d}.parquet"
+            pq_con.execute(
+                f"COPY ({sql.strip().rstrip(';')}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)",
+                [str(golden_file)],
+            )
+            golden_lit = _sql_string_literal(golden_file.as_posix())
+            rel = pq_con.sql(f"SELECT * FROM read_parquet({golden_lit})")
+            rows = pq_con.execute(
+                f"SELECT count(*) FROM read_parquet({golden_lit})"
+            ).fetchone()[0]
+            schema = [[col, str(t)] for col, t in zip(rel.columns, rel.types)]
+            query_info[f"Q{qid:02d}"] = {
+                "query_id": qid,
+                "file": f"golden/q{qid:02d}.parquet",
+                "rows": rows,
+                "bytes": golden_file.stat().st_size,
+                "sha256": sha256_file(golden_file),
+                "schema": schema,
+            }
+
+    return {
         "scale": str(scale),
         "row_group_size": row_group_size,
-        "threads": threads,
-        "duckdb_memory_limit": memory_limit,
         "duckdb_package": duckdb.__version__,
         "duckdb_engine": duckdb_engine,
         "tables": table_info,
         "queries": query_info,
     }
+
+
+def _install_extension(con) -> None:
+    con.install_extension("tpch")
+    con.load_extension("tpch")
+
+
+def generate_dataset(
+    output_dir: Path,
+    scale: Decimal,
+    *,
+    threads: int = 4,
+    memory_limit: str | None = None,
+    force: bool = False,
+) -> dict:
+    output_dir = output_dir.resolve()
+    manifest_path = output_dir / "manifest.json"
+    if manifest_path.exists() and not force:
+        raise FileExistsError(f"{manifest_path} already exists; pass --force to regenerate")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-", dir=output_dir) as scratch:
+        info = write_tables_and_answers(output_dir, scale, _duckdb_config(scratch, threads, memory_limit), _install_extension)
+    # The keys in the order that readers of the file know.
+    manifest = {"scale": info.pop("scale"), "row_group_size": info.pop("row_group_size"), "threads": threads,
+                "duckdb_memory_limit": memory_limit, **info}
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 

@@ -2042,6 +2042,56 @@ def _other_cpus(cpus: list[int], busy_before: float | None, own: float, wall: fl
     return max(0.0, busy_after - busy_before - own) / wall
 
 
+def _run_benchmark(cmd: list[str], name: str, worktree_dir: Path, out_path: Path, watched: list[int], timeout: float,
+                   validate) -> tuple[dict[str, Any], float | None]:
+    """Run a trusted benchmark script in the worktree. Returns its report and how many other CPUs were busy."""
+    started = time.monotonic()
+    busy_before = tpch_cpus.busy_cpu_seconds(watched)
+    machine_before = tpch_cpus.busy_cpu_seconds([])
+    own_before = tpch_cpus.children_cpu_seconds()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=worktree_dir,
+        env=_sandboxed_env({"VIRTUAL_ENV": str((worktree_dir / ".venv").resolve())}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        raise BuildPhaseError("eval_timeout", f"{name} timed out after {timeout:g}s") from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+
+    wall = max(time.monotonic() - started, 1e-6)
+    own = tpch_cpus.children_cpu_seconds() - own_before
+    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
+    machine_other_cpus = _other_cpus([], machine_before, own, wall)
+
+    report: dict[str, Any] | None = None
+    if out_path.exists():
+        try:
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            report = None
+
+    if proc.returncode != 0:
+        if report is not None:
+            detail = validate(report)
+            if detail:
+                raise RuntimeError(f"{detail} (exit {proc.returncode})")
+        tail = "\n".join((out or "").splitlines()[-40:])
+        raise RuntimeError(f"{name} exited with status {proc.returncode}\n{tail}".strip())
+
+    if report is None:
+        raise RuntimeError(f"{name} exited 0 without writing valid JSON to {out_path}")
+    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
+
+
 def _run_eval_once(
     worktree_dir: Path,
     build_dir: Path,
@@ -2061,7 +2111,6 @@ def _run_eval_once(
     no_warmup: bool = False,
 ) -> tuple[dict[str, Any], float | None]:
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
-    venv_dir = (worktree_dir / ".venv").resolve()
     cmd = [
         "uv",
         "run",
@@ -2100,51 +2149,8 @@ def _run_eval_once(
         cpu_str = ",".join(str(c) for c in pinned_cpus)
         cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
 
-    started = time.monotonic()
-    busy_before = tpch_cpus.busy_cpu_seconds(watched)
-    machine_before = tpch_cpus.busy_cpu_seconds([])
-    own_before = tpch_cpus.children_cpu_seconds()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=worktree_dir,
-        env=_sandboxed_env({"VIRTUAL_ENV": str(venv_dir)}),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, _ = proc.communicate(timeout=eval_timeout)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_group(proc)
-        raise BuildPhaseError("eval_timeout", f"eval.py timed out after {eval_timeout:g}s") from exc
-    except BaseException:
-        _terminate_process_group(proc)
-        raise
-
-    wall = max(time.monotonic() - started, 1e-6)
-    own = tpch_cpus.children_cpu_seconds() - own_before
-    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
-    machine_other_cpus = _other_cpus([], machine_before, own, wall)
-
-    report: dict[str, Any] | None = None
-    if out_path.exists():
-        try:
-            report = json.loads(out_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            report = None
-
-    if proc.returncode != 0:
-        if report is not None:
-            detail = _validate_eval_report(report, "eval", expected_queries=None)
-            if detail:
-                raise RuntimeError(f"{detail} (exit {proc.returncode})")
-        tail = "\n".join((out or "").splitlines()[-40:])
-        raise RuntimeError(f"eval.py exited with status {proc.returncode}\n{tail}".strip())
-
-    if report is None:
-        raise RuntimeError(f"eval.py exited 0 without writing valid JSON to {out_path}")
-    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
+    return _run_benchmark(cmd, "eval.py", worktree_dir, out_path, watched, eval_timeout,
+                          lambda report: _validate_eval_report(report, "eval", expected_queries=None))
 
 
 def _run_clickbench_once(
@@ -2166,7 +2172,6 @@ def _run_clickbench_once(
     no_warmup: bool = True,
 ) -> tuple[dict[str, Any], float | None]:
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
-    venv_dir = (worktree_dir / ".venv").resolve()
     cmd = [
         "uv",
         "run",
@@ -2201,52 +2206,9 @@ def _run_clickbench_once(
         cpu_str = ",".join(str(c) for c in pinned_cpus)
         cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
 
-    started = time.monotonic()
-    busy_before = tpch_cpus.busy_cpu_seconds(watched)
-    machine_before = tpch_cpus.busy_cpu_seconds([])
-    own_before = tpch_cpus.children_cpu_seconds()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=worktree_dir,
-        env=_sandboxed_env({"VIRTUAL_ENV": str(venv_dir)}),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, _ = proc.communicate(timeout=eval_timeout)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_group(proc)
-        raise BuildPhaseError("eval_timeout", f"bench_quixote.py timed out after {eval_timeout:g}s") from exc
-    except BaseException:
-        _terminate_process_group(proc)
-        raise
-    wall = max(time.monotonic() - started, 1e-6)
-    own = tpch_cpus.children_cpu_seconds() - own_before
-    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
-    machine_other_cpus = _other_cpus([], machine_before, own, wall)
-
-    report: dict[str, Any] | None = None
-    if out_path.exists():
-        try:
-            report = json.loads(out_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            report = None
-
-    if proc.returncode != 0:
-        if report is not None:
-            detail = _validate_eval_report(
-                report, "clickbench", expected_queries=None, check_simd=False, allow_spill=True
-            )
-            if detail:
-                raise RuntimeError(f"{detail} (exit {proc.returncode})")
-        tail = "\n".join((out or "").splitlines()[-40:])
-        raise RuntimeError(f"bench_quixote.py exited with status {proc.returncode}\n{tail}".strip())
-
-    if report is None:
-        raise RuntimeError(f"bench_quixote.py exited 0 without writing valid JSON to {out_path}")
-    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
+    return _run_benchmark(cmd, "bench_quixote.py", worktree_dir, out_path, watched, eval_timeout,
+                          lambda report: _validate_eval_report(report, "clickbench", expected_queries=None, check_simd=False,
+                                                               allow_spill=True))
 
 
 def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
