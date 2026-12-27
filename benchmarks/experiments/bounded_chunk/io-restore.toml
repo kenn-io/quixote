@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/parquet/scan.cc" = "7587fdda36ec4c75df5f218f13adcdee56fc0b63512189c23f822cac9077e75a"
-"$repo/benchmarks/experiments/bounded_chunk/io-placement.patch" = "3fd9e6f0c624be716ebe0e1677eca262168f71a0449fc01cf4ebb461dcd44b68"
-
-[[build]]
-name = "restore-first-range-placement"
-cwd = "$source"
-argv = ["git", "apply", "-R", "--unidiff-zero", "$repo/benchmarks/experiments/bounded_chunk/io-placement.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

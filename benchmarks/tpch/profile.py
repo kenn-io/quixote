@@ -224,7 +224,7 @@ def cpu_capture(args, query_id, out):
         library = Path(lib)
         link = str(library.resolve()) if library.is_file() else f"-l:{lib}"
         cmd = [os.environ.get("CC", "cc"), "-std=c11", "-O2", "-shared", "-fPIC", "-pthread",
-               str(ROOT / "benchmarks/experiments/allocation_cost/profiler_threads.c"), "-ldl", link, "-o", shim]
+               str(ROOT / "benchmarks/tpch/profiler_threads.c"), "-ldl", link, "-o", shim]
         if library.is_absolute():
             cmd.extend(["-I", str(library.parent.parent / "include"), f"-Wl,-rpath,{library.parent}"])
         if subprocess.run(cmd).returncode:

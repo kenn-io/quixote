@@ -1,7 +1,0 @@
-[[check]]
-name = "absolute-samples-required"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-sync", "pytest", "-q",
-  "tests/tools/test_experiment.py::test_report_retains_absolute_samples_in_block_order"]
-expect_nonzero = true
-stdout_contains = "KeyError: 'measurements'"

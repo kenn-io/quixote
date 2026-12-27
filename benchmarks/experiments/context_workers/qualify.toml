@@ -1,4 +1,0 @@
-[[check]]
-name = "context-worker-replay-contracts"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-sync", "pytest", "-q", "tests/tools/test_task_trace.py", "--basetemp=$work/context-worker-tests"]

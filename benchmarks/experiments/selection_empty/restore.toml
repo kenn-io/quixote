@@ -1,5 +1,0 @@
-[[build]]
-name = "restore-production-selector"
-cwd = "$source"
-argv = ["patch", "--batch", "--reverse", "-p1", "-i",
-  "$source/benchmarks/experiments/selection_empty/integration.patch"]

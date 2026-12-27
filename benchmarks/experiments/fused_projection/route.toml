@@ -1,5 +1,0 @@
-# Use only when the kernel integration patch is already applied.
-[[build]]
-name = "route-finite-projection"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "-p1", "-i", "$source/benchmarks/experiments/fused_projection/route.patch"]

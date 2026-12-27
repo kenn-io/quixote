@@ -1,7 +1,0 @@
-[inputs]
-"$source/src/query.cc"="$collection_query_sha256"
-[[build]]
-name="build-collection-core"
-cwd="$source"
-timeout=300
-argv=["$cmake","--build","$owning_build","--parallel","2","--target","quixote_core"]

@@ -1,8 +1,0 @@
-[inputs]
-"$source/src/parquet/column.cc" = "b506229a14d7aee70836704524622a831decde926dd49bed781a4764412b1721"
-
-[[build]]
-name = "readiness-fault"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$repo/benchmarks/experiments/payload_lookahead/readiness-fault.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

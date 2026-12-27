@@ -1,9 +1,0 @@
---- a/src/parquet/scan.cc
-+++ b/src/parquet/scan.cc
-@@ -155,5 +155,5 @@
-     context.request.file = plan_.file.get();
-     context.request.ranges = context.reads;
--    query.StartIO(index, context.request);
-+    query.StartIO(index, [&request = context.request] { request.Perform(); });
-     return {ScanStatus::Waiting, {}, 0};
-   }

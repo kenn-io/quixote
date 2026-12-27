@@ -1,5 +1,0 @@
-[[build]]
-name = "matched-callable-path"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-  "$repo/benchmarks/experiments/completion_io/opaque-match.patch"]

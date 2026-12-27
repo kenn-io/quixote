@@ -1372,10 +1372,6 @@ if(QUIXOTE_BUILD_BENCHMARKS)
   add_subdirectory(benchmarks)
 endif()
 
-if(DEFINED QUIXOTE_WRITER_PORT_SOURCE)
-  include(benchmarks/experiments/writer_compose/native-port.cmake)
-endif()
-
 if(QUIXOTE_DEVELOPER_MODE)
   quixote_guard_build_targets("${CMAKE_CURRENT_SOURCE_DIR}")
 endif()

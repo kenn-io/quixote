@@ -1,5 +1,0 @@
-diff --git a/CMakeLists.txt b/CMakeLists.txt
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -430,0 +431 @@
-+include(benchmarks/experiments/deferred_payload/tests.cmake)

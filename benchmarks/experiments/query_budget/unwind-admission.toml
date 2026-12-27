@@ -1,5 +1,0 @@
-[[build]]
-name = "original-admission-snapshot"
-cwd = "$source"
-argv = ["patch", "--batch", "--fuzz=0", "-R", "-p1", "-i",
-  "$repo/benchmarks/experiments/query_budget/admission.patch"]

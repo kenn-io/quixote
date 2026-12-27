@@ -1,4 +1,0 @@
-[[check]]
-name = "avx2-kernel-instructions"
-cwd = "$work"
-argv = ["objdump", "-d", "-C", "$native_build/quixote/CMakeFiles/quixote_core.dir/benchmarks/experiments/masked_projection/masked_projection_avx2.cc.o"]

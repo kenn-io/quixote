@@ -1,8 +1,0 @@
-[[build]]
-name = "rebuild-core-consumer"
-cwd = "$work"
-argv = ["$cmake", "--build", "$owning_consumer_core", "--clean-first", "--parallel", "2"]
-[[check]]
-name = "core-consumer"
-cwd = "$work"
-argv = ["$ctest", "--test-dir", "$owning_consumer_core", "--no-tests=error", "--output-on-failure"]

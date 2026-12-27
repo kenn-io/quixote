@@ -1,6 +1,0 @@
-[inputs]
-"$writer_current"="$writer_current_sha256"
-[[check]]
-name="parent-noise-append-assembly"
-cwd="$work"
-argv=["$pprof", "--disasm=parquet_write::Append", "$writer_current", "$work/writer-chunk-profile-100hz-linux/noise.prof"]

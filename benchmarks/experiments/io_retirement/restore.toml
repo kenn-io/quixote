@@ -1,8 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "fb64f3026d161f8647e88de4bf87d80f58b957779f66963933e214bc7cd7eea6"
-
-[[build]]
-name = "restore"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "$repo/benchmarks/experiments/io_retirement/retake-fault.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

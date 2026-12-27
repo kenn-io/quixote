@@ -1,6 +1,0 @@
-[[check]]
-name = "avx2-reduction-instructions"
-cwd = "$work"
-argv = ["objdump", "-d", "-C",
-  "$native_build/quixote/CMakeFiles/quixote_core.dir/benchmarks/experiments/masked_reduce/masked_reduce_avx2.cc.o"]
-stdout_contains = "vpaddq"

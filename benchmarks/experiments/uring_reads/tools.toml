@@ -1,5 +1,0 @@
-[[check]]
-name = "current-tooling-suite"
-cwd = "$repo"
-timeout = 180
-argv = ["$uv", "run", "--no-sync", "pytest", "-q", "tests/tools", "--tb=short"]

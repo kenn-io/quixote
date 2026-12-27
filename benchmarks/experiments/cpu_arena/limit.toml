@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/tbb/executor.cc" = "ec1d06df4c39b3ee673e96f0333c09db79a9a3410cfd50e73a9d726c37deb0d3"
-"$repo/benchmarks/experiments/cpu_arena/limit.patch" = "5a26bb25b162eaffdd216e5db954e783a679dcb9ad5ab021a197826f3e41a27b"
-
-[[build]]
-name = "use-cpu-arena-capacity"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/cpu_arena/limit.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

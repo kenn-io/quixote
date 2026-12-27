@@ -1,8 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "770ddbad84618cd8d16ea0947aeac1b705740f4aceb10c03b56f84536a5a0de5"
-
-[[build]]
-name = "remove-lookahead-for-observer-control"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "--unidiff-zero", "$repo/benchmarks/experiments/payload_lookahead/integration.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

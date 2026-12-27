@@ -1,8 +1,0 @@
-add_executable(reduction_empty_probe benchmarks/experiments/reduction_empty/probe.cc)
-target_include_directories(reduction_empty_probe PRIVATE . src tests/support)
-target_link_libraries(reduction_empty_probe PRIVATE Quixote::core)
-if(APPLE)
-  target_link_options(reduction_empty_probe PRIVATE -Wl,-S)
-else()
-  target_link_options(reduction_empty_probe PRIVATE -Wl,--strip-debug)
-endif()

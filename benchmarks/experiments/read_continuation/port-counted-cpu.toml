@@ -1,9 +1,0 @@
-[inputs]
-"$source/tests/native/parquet_test.cc" = "81278ac3a9fff02471590f0034374e02ddc257beb9c41847b3269c6cb2bc6e72"
-"$source/src/executor.h" = "d6ec619cadca1182c5eb15953dcbc16be860cfd30c20affca3a640964d9f4c3b"
-
-[[build]]
-name = "port-counted-cpu"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/read_continuation/port-counted-cpu.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

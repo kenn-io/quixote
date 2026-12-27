@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "35e92d09c94e92bb6085f0ef665b108e5ca9de650097d14abf1669bd442b3530"
-"$repo/benchmarks/experiments/deferred_io/ownership-mutant.patch" = "7aa31a56322b013d0d0aea774f7cb33c2072739f8a28953e8794664374b21ed7"
-
-[[build]]
-name = "remove-context-validation-for-test"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/deferred_io/ownership-mutant.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

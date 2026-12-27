@@ -1,5 +1,0 @@
-[[check]]
-name = "runtime-object"
-cwd = "$work"
-argv = ["xcrun", "llvm-objdump", "--disassemble", "--demangle", "--reloc",
-  "--no-show-raw-insn", "$native_build/quixote/CMakeFiles/quixote_core.dir/src/runtime.cc.o"]

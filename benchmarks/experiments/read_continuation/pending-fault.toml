@@ -1,8 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "8ae40466cea7d15a0df8e0316398025dbb9c1115c7341c0446dd262f4c76b985"
-
-[[build]]
-name = "omit-pending-read-guard"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/read_continuation/pending-read-fault.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

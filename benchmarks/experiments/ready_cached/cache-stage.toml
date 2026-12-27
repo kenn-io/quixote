@@ -1,5 +1,0 @@
-[[build]]
-name = "compose-cached-reads"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/ready_cached/cache.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

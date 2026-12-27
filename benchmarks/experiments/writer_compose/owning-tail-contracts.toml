@@ -1,8 +1,0 @@
-[[build]]
-name = "build-prepared-bound-and-ready-contracts"
-cwd = "$work"
-argv = ["$cmake", "--build", "$owning_tail_build", "--parallel", "2"]
-[[check]]
-name = "bound-failure-progress-cancellation-and-wake"
-cwd = "$work"
-argv = ["$ctest", "--test-dir", "$owning_tail_build", "--no-tests=error", "--output-on-failure"]

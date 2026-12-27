@@ -1,8 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -401,2 +401,5 @@
- endif()
- include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/context_projection/tests.cmake")
-+if(BUILD_TESTING)
-+  include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/resizable_output/slab-tests.cmake")
-+endif()

@@ -1,8 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -371,3 +371,5 @@
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/dispatch_rotation/tests.cmake")
-+
- if(QUIXOTE_DEVELOPER_MODE)
-   quixote_guard_build_targets("${CMAKE_CURRENT_SOURCE_DIR}")
- endif()

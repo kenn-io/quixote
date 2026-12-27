@@ -1,9 +1,0 @@
-[inputs]
-"$source/benchmarks/experiments/ready_queues/integration_test.cc" = "0ab5bd6c422c9136ef6f7b9382c87ff283d50481b32c52f067a5540e14e65748"
-"$repo/benchmarks/experiments/deferred_io/ready-test.patch" = "7633931437bbc214c84be4499ad7106878d267ce440d379b1560dd9cb03b30c5"
-
-[[build]]
-name = "yield-before-waiting-for-io"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/deferred_io/ready-test.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

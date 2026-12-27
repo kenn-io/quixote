@@ -1,6 +1,0 @@
-[[check]]
-name = "public-consumer-dependencies"
-cwd = "$work"
-stdout_contains = "libtbb"
-argv = ["ldd", "$installed_work/context-plain/context_consumer",
-  "$installed_work/context-tbb/context_consumer"]

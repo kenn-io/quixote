@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "9623498cd1cd4a74887e5b7b4730dd0763840ce760b8153921d7f6b42e178154"
-"$repo/benchmarks/experiments/completion_pump/local.patch" = "8b3beece9807856e2cc0ccdb4a013f81786e5c4ffe8f1d634ceadd93609a1031"
-
-[[build]]
-name = "defer-last-cpu-turn-to-retirement"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$repo/benchmarks/experiments/completion_pump/local.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

@@ -1,5 +1,0 @@
---- a/src/pipeline.cc
-+++ b/src/pipeline.cc
-@@ -81 +81 @@
--    return total.bytes();
-+    return 0;

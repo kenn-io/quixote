@@ -1,7 +1,0 @@
---- a/src/runtime.cc
-+++ b/src/runtime.cc
-@@ -56,3 +56,3 @@
-   void CheckExternal() const {
--    if (current_completion == this || cpu->IsWorker() || io->IsWorker()) {
-+    if (cpu->IsWorker() || io->IsWorker()) {
-       throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");

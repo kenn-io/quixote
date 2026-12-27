@@ -1,6 +1,0 @@
-[[check]]
-name = "must-separate-sole-read-gate"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-sync", "pytest", "-q", "tests/tools/test_task_trace.py::test_read_handoff_reports_simultaneous_and_first_blockers", "--tb=short", "--basetemp=$work/context-worker-tests"]
-expect_nonzero = true
-stdout_contains = "1 failed"

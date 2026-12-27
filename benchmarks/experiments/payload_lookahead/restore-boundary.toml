@@ -1,8 +1,0 @@
-[inputs]
-"$source/src/parquet/scan.cc" = "654d53ecc66115dec8d51398a5e795a3b7b7141a3b1276be077e476032aba594"
-
-[[build]]
-name = "restore-bounded-lookahead"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "--unidiff-zero", "$repo/benchmarks/experiments/payload_lookahead/boundary-fault.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/pipeline.cc" = "444a061766cc50fbb3d3fa2bae8687d840007b154fd94364113fe161421215c2"
-"$repo/benchmarks/experiments/parquet_reservations/under-bound.patch" = "f85b86631b12828639b05c6481f36604e5a20f6c673552d60a7e27d2a77357a0"
-
-[[build]]
-name = "restore-prepared-bound"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "--unidiff-zero", "$repo/benchmarks/experiments/parquet_reservations/under-bound.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

@@ -1,4 +1,0 @@
-[[check]]
-name = "exact-unmutated-image"
-cwd = "$work"
-argv = ["$cmake", "-E", "compare_files", "$work/ready-reservations-unmutated-control", "$native_build/query_probe"]

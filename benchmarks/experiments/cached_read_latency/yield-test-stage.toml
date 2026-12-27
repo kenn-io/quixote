@@ -1,5 +1,0 @@
-[[build]]
-name = "smaller-turn-contract"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-  "$repo/benchmarks/experiments/cached_read_latency/yield-regression.patch"]

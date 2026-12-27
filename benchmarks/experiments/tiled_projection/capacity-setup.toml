@@ -1,4 +1,0 @@
-[[build]]
-name = "preserve-original-window-image"
-cwd = "$work"
-argv = ["$cmake", "-E", "copy", "$native_build/tiled_projection_probe", "$work/tiled-window-control"]

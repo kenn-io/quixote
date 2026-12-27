@@ -1,7 +1,6 @@
 find_package(ArrowAcero CONFIG REQUIRED)
 find_package(ArrowCompute CONFIG REQUIRED)
 find_package(Parquet CONFIG REQUIRED)
-include(experiments/writer_compose/probe.cmake)
 add_executable(query_probe query_probe.cc query_cancellation.cc)
 if(APPLE)
   target_link_libraries(query_probe PRIVATE proc)

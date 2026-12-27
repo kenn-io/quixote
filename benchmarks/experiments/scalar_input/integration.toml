@@ -1,5 +1,0 @@
-# Apply after guards.toml and the preserved red qualification.
-[[build]]
-name = "apply-scalar-input-candidate"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "-p1", "-i", "$source/benchmarks/experiments/scalar_input/pipeline.patch"]

@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "770ddbad84618cd8d16ea0947aeac1b705740f4aceb10c03b56f84536a5a0de5"
-"$repo/benchmarks/experiments/reservation_wake/lost-wake.patch" = "f66c0aea11b7b853aa9d1559921c2e10087ad77d24738779851ded9d04e7ada9"
-
-[[build]]
-name = "red-0"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/reservation_wake/lost-wake.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

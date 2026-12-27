@@ -1,7 +1,0 @@
-[[check]]
-name = "native-loaded-libraries"
-cwd = "$work"
-argv = ["env", "$loader_key=$loader_value", "$native_build/query_probe",
-  "--engine=tbb", "--input=parquet", "--mode=sum", "--path=$fixture",
-  "--rows=4194304", "--null-every=0", "--iterations=1", "--cpu=5",
-  "--io=3", "--contexts=8", "--clients=1", "--query-mib=512"]

@@ -1,7 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -405,2 +405,4 @@
- set_source_files_properties(src/pipeline.cc PROPERTIES
-   INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src")
-+
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/masked_reduce/tests.cmake")

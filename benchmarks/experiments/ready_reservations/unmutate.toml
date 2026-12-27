@@ -1,5 +1,0 @@
-[[build]]
-name = "restore-bound"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "--unidiff-zero", "$mutation_patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

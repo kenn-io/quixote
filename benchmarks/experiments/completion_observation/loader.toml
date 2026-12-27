@@ -1,9 +1,0 @@
-[inputs]
-"$completion_candidate"="$completion_candidate_sha256"
-[environment]
-"$loader_key"="$loader_value"
-[[check]]
-name="loaded-candidate-libraries"
-cwd="$work"
-timeout=30
-argv=["$completion_candidate","plain","4096","1","1","0","zstd","$work","1"]

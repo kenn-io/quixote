@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "4afe0c149003316e091c05d180536875e47021362fb6c7e013e28fcf1b3d9739"
-"$repo/benchmarks/experiments/deferred_io/ownership-mutant.patch" = "7aa31a56322b013d0d0aea774f7cb33c2072739f8a28953e8794664374b21ed7"
-
-[[build]]
-name = "restore-context-validation"
-cwd = "$source"
-argv = ["git", "apply", "-R", "$repo/benchmarks/experiments/deferred_io/ownership-mutant.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

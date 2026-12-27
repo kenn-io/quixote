@@ -420,7 +420,6 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_non_engine_only([]) is False
     assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only(["CMakeLists.txt"]) is False
-    assert pr_smoke.is_non_engine_only(["benchmarks/experiments/writer_compose/native-port.cmake"]) is False
     assert pr_smoke.touches_tpch_harness(["benchmarks/tpch/queries.py"]) is True
     assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
 

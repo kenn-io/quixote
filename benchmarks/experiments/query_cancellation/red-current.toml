@@ -1,9 +1,0 @@
-[inputs]
-"$source/benchmarks/test_query_probe.py"="0cd988dc3d8971f399ada962155987f6f76c9544ff946fc060b091454be92349"
-[[check]]
-name="cancel-probe-red"
-cwd="$work"
-timeout=120
-argv=["$uv","run","--no-project","--python","$python","python","-I","$source/benchmarks/test_query_probe.py","$candidate_probe_build/owning_query_probe","$source/tests/consumer/numeric.parquet"]
-expect_nonzero=true
-stderr_contains="unknown argument: --cancel-after-us"

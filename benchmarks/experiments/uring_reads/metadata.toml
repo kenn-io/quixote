@@ -1,9 +1,0 @@
-[[check]]
-name = "native-platform"
-cwd = "$work"
-argv = ["uname", "-sm"]
-
-[[check]]
-name = "uv-version"
-cwd = "$work"
-argv = ["$uv", "--version"]

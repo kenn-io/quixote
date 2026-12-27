@@ -1,5 +1,0 @@
---- a/src/parquet/scan.cc
-+++ b/src/parquet/scan.cc
-@@ -256 +256 @@
--        if (context.current_size < column.input.range_end())
-+        if (false && context.current_size < column.input.range_end())

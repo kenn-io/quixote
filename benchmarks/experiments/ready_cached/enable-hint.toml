@@ -1,5 +1,0 @@
-[[build]]
-name = "restore-competing-query-hint"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "$repo/benchmarks/experiments/ready_cached/no-competitor.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

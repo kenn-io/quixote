@@ -1,7 +1,0 @@
-if(BUILD_TESTING AND TARGET quixote_tbb)
-  add_executable(cpu_arena_test benchmarks/experiments/cpu_arena/test.cc)
-  target_include_directories(cpu_arena_test PRIVATE src tests/support)
-  target_link_libraries(cpu_arena_test PRIVATE Quixote::core Quixote::tbb)
-  add_test(NAME cpu_arena COMMAND cpu_arena_test)
-  set_tests_properties(cpu_arena PROPERTIES LABELS experiments TIMEOUT 15)
-endif()

@@ -1,5 +1,0 @@
-[[build]]
-name = "adaptive-reader-contracts"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-  "$repo/benchmarks/experiments/adaptive_cached_read/tests.patch"]

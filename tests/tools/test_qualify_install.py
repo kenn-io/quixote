@@ -113,18 +113,6 @@ install(FILES sdk.h DESTINATION include COMPONENT Development)
     assert json.loads(receipt.read_text()) == record
 
 
-def test_context_recipe_stages_with_the_standard_python_suite(tmp_path, monkeypatch):
-    root = Path(__file__).resolve().parents[2]
-    monkeypatch.syspath_prepend(str(root / 'scripts'))
-    spec = importlib.util.spec_from_file_location('qualify_install', root / 'scripts/qualify_install.py')
-    qualifier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(qualifier)
-    recipe = root / 'benchmarks/experiments/context_projection/installed.toml'
-    argv = tomllib.loads(recipe.read_text())['check'][0]['argv']
-    extra = Path(argv[argv.index('--extra-python-test') + 1].replace('$source', str(root)))
-    qualifier.stage_python_tests(root / 'tests/python', tmp_path / 'checks', [extra])
-
-
 def test_extra_python_checks_run_without_changing_source(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(root / 'scripts'))

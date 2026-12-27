@@ -1,6 +1,0 @@
---- a/src/runtime.cc
-+++ b/src/runtime.cc
-@@ -170 +170,2 @@
--    std::shared_ptr<QueryState> query;
-+    // The accepted executor closure owns this query throughout completion.
-+    const std::shared_ptr<QueryState>& query;

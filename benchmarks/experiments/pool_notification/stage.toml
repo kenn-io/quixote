@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/thread_pool.cc" = "a7408ca320bd6a4b1be6af86b8da677d6fda1e0cddb64add357954c80f648dfb"
-"$repo/benchmarks/experiments/pool_notification/integration.patch" = "81e1b4675aab0550a4cb3063850539bbae6edcb6358440eb81ae62dbc6751623"
-
-[[build]]
-name = "stage-semaphore-notification"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$repo/benchmarks/experiments/pool_notification/integration.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

@@ -1,5 +1,0 @@
-# Use the host configuration's PATH for uv in nested CLI tests.
-[[check]]
-name = "tool-suite"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-project", "--python", "$python", "python", "-m", "pytest", "-q", "$repo/tests/tools", "--tb=short"]

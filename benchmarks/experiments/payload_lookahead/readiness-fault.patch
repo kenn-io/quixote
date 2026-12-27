@@ -1,5 +1,0 @@
---- a/src/parquet/column.cc
-+++ b/src/parquet/column.cc
-@@ -53,2 +52,0 @@
--  if (deferred_ && input.has_payload())
--    return PrepareValues(input, BatchSize(), false);

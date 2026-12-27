@@ -1,9 +1,0 @@
-[[build]]
-name = "allocation-contract"
-cwd = "$work"
-recipe = "$work/read-alignment-contract-linux/build/alignment-contract.json"
-
-[[check]]
-name = "allocation-layout"
-cwd = "$work"
-argv = ["$work/read-alignment-test", "$output/fixture", "allocation"]

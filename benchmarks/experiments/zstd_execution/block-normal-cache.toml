@@ -1,9 +1,0 @@
-[[build]]
-name="disable-task-tracing"
-cwd="$source"
-argv=["$cmake","-S","$source","-B","$owning_build","-DQUIXOTE_TASK_TRACE=OFF"]
-[[build]]
-name="restore-normal-native-archives"
-cwd="$source"
-timeout=900
-argv=["$cmake","--build","$owning_build","--parallel","2","--target","quixote_arrow","quixote_parquet","quixote_tbb"]

@@ -1,6 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -381 +381,3 @@
- target_sources(quixote_core PRIVATE benchmarks/experiments/context_collect/context_collect.cc)
-+
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/context_collect_masked/tests.cmake")

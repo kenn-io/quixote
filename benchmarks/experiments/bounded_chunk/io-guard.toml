@@ -1,9 +1,0 @@
-[inputs]
-"$source/benchmarks/experiments/bounded_chunk/test.cc" = "4e67d68b6e392a8f34e8f23447561e936c856383bae0f9ac4188e13302a13427"
-"$repo/benchmarks/experiments/bounded_chunk/io-guard.patch" = "086589d910a1c2eab00f56e3da9401a76337c3df27cd5cdcdb36d7bee033faaf"
-
-[[build]]
-name = "require-large-input-on-io-role"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$repo/benchmarks/experiments/bounded_chunk/io-guard.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

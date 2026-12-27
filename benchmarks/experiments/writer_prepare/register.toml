@@ -1,8 +1,0 @@
-[[build]]
-name = "stage-writer-preparation"
-cwd = "$work"
-argv = ["$cmake", "-E", "copy_directory", "$repo/benchmarks/experiments/writer_prepare", "$source/benchmarks/experiments/writer_prepare"]
-[[build]]
-name = "register-writer-preparation"
-cwd = "$source"
-argv = ["patch", "--batch", "--fuzz=0", "-p1", "-i", "$repo/benchmarks/experiments/writer_prepare/register.patch"]

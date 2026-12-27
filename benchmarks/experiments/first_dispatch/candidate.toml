@@ -1,5 +1,0 @@
-[[build]]
-name = "bounded-first-dispatch"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-  "$source/benchmarks/experiments/first_dispatch/runtime.patch"]

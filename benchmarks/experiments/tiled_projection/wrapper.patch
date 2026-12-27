@@ -1,5 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -35,0 +36,2 @@
-+
-+include("${CMAKE_CURRENT_SOURCE_DIR}/source/benchmarks/experiments/tiled_projection/tests.cmake")

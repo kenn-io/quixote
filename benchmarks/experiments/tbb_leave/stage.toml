@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/tbb/executor.cc" = "c1e03b0cfd798e57db1e871a7d0c6a26a30491c06b858257b25e3512831e052c"
-"$source/CMakeLists.txt" = "5125a8f9016030f863ec2512489276196194894ef622ed581ba397bb01ea8223"
-
-[[build]]
-name = "fast-arena-leave"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/tbb_leave/stage.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

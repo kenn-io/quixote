@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "544edff1d28cc5d3a4876f835d5ecadb7a880000a23a1be6dd2726d0c034dc3d"
-"$repo/benchmarks/experiments/deferred_io/runtime.patch" = "a6c5097155e8cd35d93185907d28f59f38f4fdc315b25fd222f6534cdefd33ac"
-
-[[build]]
-name = "stage-deferred-io"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/deferred_io/runtime.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

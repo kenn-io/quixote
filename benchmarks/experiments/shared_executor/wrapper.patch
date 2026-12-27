@@ -1,8 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -33,3 +33,5 @@
- else()
-   target_link_options(query_probe PRIVATE -Wl,--strip-debug)
- endif()
-+
-+include("${CMAKE_CURRENT_SOURCE_DIR}/source/benchmarks/experiments/shared_executor/tests.cmake")

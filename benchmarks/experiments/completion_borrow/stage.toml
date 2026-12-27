@@ -1,5 +1,0 @@
-[[build]]
-name = "borrow-query-during-completion"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$source/benchmarks/experiments/completion_borrow/runtime.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

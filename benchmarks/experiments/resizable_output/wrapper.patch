@@ -1,7 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -33,3 +33,4 @@
- else()
-   target_link_options(query_probe PRIVATE -Wl,--strip-debug)
- endif()
-+include(source/benchmarks/experiments/resizable_output/tests.cmake)

@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "35e92d09c94e92bb6085f0ef665b108e5ca9de650097d14abf1669bd442b3530"
-"$repo/benchmarks/experiments/deferred_io/runtime.patch" = "a6c5097155e8cd35d93185907d28f59f38f4fdc315b25fd222f6534cdefd33ac"
-
-[[build]]
-name = "restore-arena-parent"
-cwd = "$source"
-argv = ["git", "apply", "-R", "$repo/benchmarks/experiments/deferred_io/runtime.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }
