@@ -331,6 +331,30 @@ Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std
   return ranked;
 }
 
+Query FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys, const std::vector<std::string>& columns,
+                     std::vector<SortKey> order) {
+  std::vector<Expr> groups, out;
+  for (const auto& key : keys) {
+    groups.push_back(Col(key));
+    out.push_back(Col(key));
+  }
+  // First() takes the row that is first in the input if several are first in the order. So all columns have the same one.
+  // As one value, a row is compared once and not for each column, but it is put together for each pair. That was slower for
+  // two columns and one sort key, and up to four times faster for more.
+  if (order.empty() || columns.size() + order.size() <= 3) {
+    std::vector<Expr> first;
+    for (const auto& column : columns) first.push_back(Col(column).First(order).Alias(column));
+    return query.GroupBy(std::move(groups), std::move(first));
+  }
+  const std::string row = st.FreshCol("__first");
+  std::vector<std::pair<std::string, Expr>> fields;
+  for (const auto& column : columns) {
+    fields.emplace_back(column, Col(column));
+    out.push_back(Col(row).StructField(column).Alias(column));
+  }
+  return query.GroupBy(std::move(groups), {StructPack(std::move(fields)).First(std::move(order)).Alias(row)}).Select(std::move(out));
+}
+
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads) {
   const Domain domain = MakeDomain(st, outer, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);
