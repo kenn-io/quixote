@@ -502,11 +502,16 @@ template <class Read>
   // be enough groups for the range, already or by what the first rows show. For a small range they take half a MiB at
   // most and are fast with few groups too. With many contexts the counters come in blocks, as they are needed.
   const bool blocks = contexts > 16;
+  const bool started = !distinct_bits_.empty();
   const auto enough = [&] {
     constexpr uint64_t kSmallRange = uint64_t{1} << 18;
     const uint64_t range = uint64_t(high) - uint64_t(low);
     needed = range / (!aggregate_count_ ? 4096 : blocks ? 1024 : 512);
+    // Arrays that have started show their groups, so they get no trust in what is to come. A hash table takes less
+    // memory than wider counters for few groups.
+    if (started) needed *= aggregate_count_ ? 8 : 1;
     if (range < kSmallRange || needed < groups) return true;
+    if (started) return false;
     std::array<int64_t, kKeySample> sample;
     const auto first = std::span(sample).first(std::min(rows, kKeySample));
     read(first);
@@ -517,7 +522,7 @@ template <class Read>
     extend(refused_low_);
     extend(refused_high_);
   }
-  if (!distinct_bits_.empty()) {
+  if (started) {
     const uint64_t last = distinct_bits_.size() * 64 - 1;
     // Arrays at the end of all integers stay as they are.
     if (last > uint64_t(INT64_MAX) - uint64_t(distinct_base_)) return false;
@@ -545,11 +550,11 @@ template <class Read>
   // With fewer contexts each sees more repeats, often enough to
   // expand every block. Keep direct counters for those scans.
   const bool lists = blocks && words > kDenseBlockWords;
-  if (distinct_bits_.empty()) {
+  if (started) {
+    WidenDense(base, words, lists);
+  } else {
     distinct_base_ = base;
     StartDense(words, lists);
-  } else {
-    WidenDense(base, words, lists);
   }
   return true;
 }
@@ -1162,7 +1167,8 @@ void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_
 
 void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t words, DenseCarries& carries) {
   // A gap in a sparse domain needs neither counters nor a merge pass.
-  const auto bits = std::span(other.distinct_bits_).subspan(begin, words);
+  const auto from = begin - WordsBefore(other);
+  const auto bits = std::span(other.distinct_bits_).subspan(from, words);
   if (std::ranges::none_of(bits, [](uint64_t word) { return word != 0; })) return;
   const auto index = begin / kDenseBlockWords;
   const auto first = begin * 64;
@@ -1172,7 +1178,7 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
   if (dense_counts_.size() > 1 && target.size() != kBlockKeys) ExpandBlock(index);
   auto* out = target.data() + (dense_counts_.size() == 1 ? first : local);
   const auto& blocks = other.dense_counts_;
-  const auto& source = blocks[blocks.size() == 1 ? 0 : index];
+  const auto& source = blocks[blocks.size() == 1 ? 0 : from / kDenseBlockWords];
   if (blocks.size() > 1 && source.size() != kBlockKeys) {
     auto increment = [&](size_t i) {
       if (++out[i] == 0) carries.emplace_back(first + i, uint64_t{1} << 16);
@@ -1182,7 +1188,7 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
       if (key >= local && key < local + n) increment(key - local);
     return;
   }
-  const auto* in = source.data() + (blocks.size() == 1 ? first : local);
+  const auto* in = source.data() + (blocks.size() == 1 ? from * 64 : local);
   bool carried = false;
   for (size_t i = 0; i < n; ++i) {
     const auto addend = in[i];
@@ -1196,21 +1202,25 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
 }
 
 size_t GroupState::MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries) {
+  const auto before = WordsBefore(other);
+  const auto end = std::min(begin + count, before + other.distinct_bits_.size());
+  begin = std::max(begin, before);
+  if (begin >= end) return 0;
   if (!dense_counts_.empty()) {
-    for (size_t w = begin; w < begin + count;) {
-      const auto words = std::min(begin + count - w, kDenseBlockWords - w % kDenseBlockWords);
+    for (size_t w = begin; w < end;) {
+      const auto words = std::min(end - w, kDenseBlockWords - w % kDenseBlockWords);
       MergeCountBlock(other, w, words, carries);
       w += words;
     }
-    const auto end = (begin + count) * 64;
-    for (auto it = other.count_carries_.lower_bound(begin * 64);
-         it != other.count_carries_.end() && it->first < end; ++it)
-      carries.emplace_back(it->first, it->second);
+    for (auto it = other.count_carries_.lower_bound((begin - before) * 64);
+         it != other.count_carries_.end() && it->first < (end - before) * 64; ++it)
+      carries.emplace_back(it->first + before * 64, it->second);
   }
   size_t added = 0;
-  for (size_t w = begin; w < begin + count; ++w) {
-    added += std::popcount(other.distinct_bits_[w] & ~distinct_bits_[w]);
-    distinct_bits_[w] |= other.distinct_bits_[w];
+  for (size_t w = begin; w < end; ++w) {
+    const auto word = other.distinct_bits_[w - before];
+    added += std::popcount(word & ~distinct_bits_[w]);
+    distinct_bits_[w] |= word;
   }
   return added;
 }

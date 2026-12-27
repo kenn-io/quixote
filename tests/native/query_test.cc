@@ -2494,6 +2494,7 @@ void ParallelSpillPublishRetryPreservesSource() {
       [invoke = std::move(invoke), output, &consumer_mutex, &seen, &seen_count,
        &batches_seen, &pressure, &wide_pad, &tiny_pad](QueryState& state, size_t index) {
         const auto res = invoke(state, index);
+        if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
         if (index == 0) {
           while (true) {
             std::optional<Batch> taken;

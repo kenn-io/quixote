@@ -3562,8 +3562,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     lock.unlock();
     for (size_t i = 0; i < groups_.size(); ++i) {
       const auto& source = *groups_[i].state;
-      if (i == *merge_target_ || begin >= source.DistinctWords()) continue;
-      added += target.MergeDistinctRange(source, begin, std::min(count, source.DistinctWords() - begin), carries);
+      if (i != *merge_target_ && source.size()) added += target.MergeDistinctRange(source, begin, count, carries);
     }
     const auto rows = static_cast<uint32_t>(target.DistinctRows(begin, count));
     lock.lock();
@@ -4821,7 +4820,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         size_t extent = source.size();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         if (target.CoversDistinct(source)) {
-          extent = source.DistinctWords();
+          extent = extent ? target.DistinctWords() : 0;
           const auto words = std::min((remaining + 63) / 64, extent - merge_offset_);
           target.MergeDistinctWords(source, merge_offset_, words);
           merge_offset_ += words;
