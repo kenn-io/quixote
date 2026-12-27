@@ -1901,6 +1901,9 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   return converted;
 }
 
+// The list of the keys or of the values of a map, as the engine makes it.
+Type ListOfSide(const Field& side) { return Type::List(Field{"item", side.type, side.nullable, side.metadata}); }
+
 bool HasUntypedParam(const BoundVal& val) {
   return (val.literal_ast && val.literal_ast->kind == ExprKind::Param) || !val.untyped_params.empty();
 }
@@ -4657,13 +4660,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_KEYS requires a map", ErrorCode::Type);
-        return {m.expr.MapKeys(), Type::List(m.type.key_field().type), false, nullptr};
+        return {m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr};
       }();
       if (fn == "map_values") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_VALUES requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_VALUES requires a map", ErrorCode::Type);
-        return {m.expr.MapValues(), Type::List(m.type.item_field().type), false, nullptr};
+        return {m.expr.MapValues(), ListOfSide(m.type.item_field()), false, nullptr};
       }();
       if (fn == "map_extract" || fn == "element_at") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
