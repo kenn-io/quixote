@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <latch>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <vector>
 #if !defined(_WIN32)
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,7 +38,8 @@
 #define REAL(name, ...) static_cast<int>(syscall(SYS_##name, __VA_ARGS__))
 #endif
 namespace {
-int link_fails = 0, new_name_fails = 0, group_fails = 0, mode_fails = 0, interrupts = 0;
+std::function<void()> before_acl;  // Runs once.
+int acl_fails = 0, link_fails = 0, new_name_fails = 0, group_fails = 0, mode_fails = 0, interrupts = 0;
 bool Fails(int error) {
   if (interrupts > 0) return --interrupts, errno = EINTR, true;
   return error && (errno = error, true);
@@ -49,6 +52,11 @@ int fchmod(int file, mode_t mode) { return Fails(mode_fails) ? -1 : REAL(fchmod,
 #if defined(__APPLE__)
 int renamex_np(const char* from, const char* to, unsigned flags) { return Fails(new_name_fails) ? -1 : REAL(renamex_np, from, to, flags); }
 #else
+ssize_t fgetxattr(int file, const char* name, void* value, size_t size) {
+  if (before_acl) std::exchange(before_acl, {})();
+  if (acl_fails) return errno = acl_fails, -1;
+  return syscall(SYS_fgetxattr, file, name, value, size);
+}
 int renameat2(int a, const char* from, int b, const char* to, unsigned flags) { return Fails(new_name_fails) ? -1 : REAL(renameat2, a, from, b, to, flags); }
 #endif
 }
@@ -189,18 +197,48 @@ void Groups() {
   group_fails = 0;
 }
 
-// With an ACL, the bits of the group say what its entries may do at most. The group itself, or everybody in it, can have fewer rights.
-void AccessLists() {
-#if defined(__linux__)
+// If the permissions do not say everything about who may read the old file, only its owner may read the new one.
+void OnlyForTheOwner() {
   const Files files;
-  files.Write(1, false);
-  // The user may read and write, user 12345 may read, the group and all others may do nothing. The bits are 0640 then.
+  const auto check = [&](int64_t value) {
+    files.Write(value, true);
+    CHECK(files.Mode() == 0600 && files.Holds(value));
+    CHECK(::chmod(files.path.c_str(), 0640) == 0);
+  };
+  CHECK(::mkfifo(files.path.c_str(), 0644) == 0);
+  check(1);
+  if (::geteuid() != 0) {  // Nobody keeps that user from reading.
+    CHECK(::chmod(files.path.c_str(), 0240) == 0);
+    files.Write(2, true);
+    CHECK(files.Mode() == 0200 && ::chmod(files.path.c_str(), 0640) == 0);
+  }
+#if defined(__APPLE__)
+  for (const std::string rule : {"everyone deny execute", "everyone deny read"}) {
+    CHECK(std::system(("/bin/chmod +a '" + rule + "' " + files.path).c_str()) == 0);
+    check(3);
+  }
+#else
+  acl_fails = EIO;  // Nobody knows whether it has one.
+  check(3);
+  acl_fails = ENOTSUP;
+  files.Write(3, true);
+  CHECK(files.Mode() == 0640);
+  acl_fails = 0;
+  // The user may read and write, and user 12345 may read. The group and all others may do nothing, but the bits are 0640.
   struct Entry { uint16_t tag, rights; uint32_t id; };
   struct { uint32_t version = 2; Entry entries[5]{{1, 6, UINT32_MAX}, {2, 4, 12345}, {4, 0, UINT32_MAX}, {16, 4, UINT32_MAX}, {32, 0, UINT32_MAX}}; } acl;
   if (::setxattr(files.path.c_str(), "system.posix_acl_access", &acl, sizeof(acl), 0)) return;  // Not every file system has them.
   CHECK(files.Mode() == 0640);
-  files.Write(2, true);
-  CHECK(files.Mode() == 0600 && files.Holds(2));
+  // Another writer replaces the file at that moment. Its own has no ACL.
+  const auto other = files.path + "-other";
+  { std::ofstream out(other); }
+  before_acl = [&] { std::filesystem::rename(other, files.path); };
+  check(4);
+  CHECK(!before_acl && !::setxattr(files.path.c_str(), "system.posix_acl_access", &acl, sizeof(acl), 0));
+  check(5);
+  // The folder gives one to each new file.
+  CHECK(::setxattr(files.dir.c_str(), "system.posix_acl_default", &acl, sizeof(acl), 0) == 0);
+  check(6);
 #endif
 }
 
@@ -226,7 +264,7 @@ int main() {
 #if !defined(_WIN32)
   Permissions();
   Groups();
-  AccessLists();
+  OnlyForTheOwner();
   WithoutHardLinks();
 #endif
 }

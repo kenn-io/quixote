@@ -20,7 +20,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
-#if defined(__linux__)
+#if defined(__APPLE__)
+#include <sys/acl.h>
+#elif defined(__linux__)
 #include <sys/xattr.h>
 #endif
 #endif
@@ -146,11 +148,15 @@ int Retry(Call call) {
 bool IsUnsupported(int error) {
   return error == EPERM || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS || error == EINVAL;
 }
-// Whether the bits of the group are the most that its ACL allows to anybody, and not the rights of the group. On macOS, they
-// always are the rights of the group.
-bool HasMask([[maybe_unused]] const std::string& path) {
-#if defined(__linux__)
-  return Retry([&] { return static_cast<int>(::getxattr(path.c_str(), "system.posix_acl_access", nullptr, 0)); }) > 0;
+// Also true if nobody knows. The permissions alone do not say then who may read the file.
+bool HasAcl([[maybe_unused]] int file) {
+#if defined(__APPLE__)
+  const auto acl = ::acl_get_fd_np(file, ACL_TYPE_EXTENDED);
+  if (acl) ::acl_free(acl);
+  return acl || (errno != ENOENT && errno != ENOTSUP && errno != EOPNOTSUPP);
+#elif defined(__linux__)
+  return Retry([&] { return static_cast<int>(::fgetxattr(file, "system.posix_acl_access", nullptr, 0)); }) >= 0 ||
+         (errno != ENODATA && errno != ENOTSUP);
 #else
   return false;
 #endif
@@ -271,10 +277,20 @@ class LocalWriteFile final : public WriteFile {
     if (fd_ < 0) FileFailed(path_, error);
     if (replaces) KeepPermissions(old);
   }
-  void KeepPermissions(const struct stat& old) {
+  // Nobody may read the new file who could not read the old one. So only its owner may, unless the permissions of the old one say
+  // everything, and are those of the same file even if another writer replaces it meanwhile.
+  void KeepPermissions(struct stat old) {
+    bool plain = false;
+    if (S_ISREG(old.st_mode)) {  // It could have an effect to open a pipe or a device.
+      const int file = Retry([&] { return ::open(path_.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); });
+      if (file >= 0) {
+        plain = !Retry([&] { return ::fstat(file, &old); }) && S_ISREG(old.st_mode) && !HasAcl(file) && !HasAcl(fd_);
+        ::close(file);
+      }
+    }
+    auto mode = old.st_mode & (plain ? 0777 : 0700);
     struct stat now;
     if (Retry([&] { return ::fstat(fd_, &now); })) FileFailed(path_);
-    auto mode = old.st_mode & (HasMask(path_) ? 0700 : 0777);
     // If the file cannot stay with its group, another group gets no more than everybody has.
     if (now.st_gid != old.st_gid && Retry([&] { return ::fchown(fd_, static_cast<uid_t>(-1), old.st_gid); })) mode = (mode & 0707) | (mode & 07) << 3;
     // Where a file system has the same permissions for all files, there is nothing to change.
