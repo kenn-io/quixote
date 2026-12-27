@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -55,6 +56,21 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
                      Buffer::Import(ledger, valid, *valid), offset});
   }
   return MakeBatch(budget, schema, rows, views);
+}
+
+// The same rows in batches of at most `rows`, of which the first can be smaller.
+inline quixote::Table InBatchesOf(uint64_t rows, const quixote::Table& table, uint64_t first = UINT64_MAX) {
+  using namespace quixote::detail;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  std::vector<quixote::Batch> batches;
+  for (const auto& batch : table.batches())
+    for (uint64_t at = 0, count; at < batch.num_rows(); at += count) {
+      count = std::min({rows, batch.num_rows() - at, batches.empty() ? first : rows});
+      std::vector<Column> columns(Columns(batch).begin(), Columns(batch).end());
+      for (auto& column : columns) column.offset += at;
+      batches.push_back(MakeBatch(budget, batch.schema(), count, columns));
+    }
+  return quixote::Table::FromBatches(table.schema(), std::move(batches));
 }
 
 inline std::vector<Cell> Values(const quixote::Table& table, std::size_t column = 0) {
