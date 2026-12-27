@@ -141,6 +141,15 @@ void SidesOfAnnotatedMaps(const Type& type) {
       }
       CheckRows(session.Sql(sql, {{"t", session.FromTable(table)}}).Collect(), want, type.ToString() + ": " + sql);
     }
+  // A UNION with a NULL that has no type, on both sides.
+  std::vector<std::string> want;
+  const auto row = [&](size_t id) { return Show(Type::List(Type::Utf8), Side(values[1][id], 0)) + " | " + Show(Type::List(type), Side(values[1][id], 1)); };
+  for (const size_t id : {0, 1}) want.push_back(row(id));
+  want.insert(want.end(), 2, "NULL | NULL");
+  want.push_back(row(2));
+  const std::string sql = "SELECT k, v FROM (SELECT id, map_keys(m) AS k, map_values(m) AS v FROM t WHERE id < 2 UNION ALL SELECT 10, NULL, NULL) "
+                          "UNION ALL (SELECT NULL, NULL UNION ALL SELECT map_keys(m), map_values(m) FROM t WHERE id = 2)";
+  CheckRows(session.Sql(sql, {{"t", session.FromTable(table)}}).Collect(), want, type.ToString() + ": " + sql);
 }
 
 Table Run(const Session& session, const std::string& sql, const Table& t, std::optional<uint64_t> memory = {}) {

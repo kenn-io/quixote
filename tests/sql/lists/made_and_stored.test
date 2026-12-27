@@ -140,3 +140,16 @@ id int64  a list<item: int64>  b list<item: utf8>  c list<item: utf8>
 1         [1, 2]               ["a"]               ["none"]
 2         [7]                  NULL                ["none"]
 3         NULL                 NULL                ["none"]
+
+query
+SELECT * FROM (SELECT id, map_keys(m) AS a, map_values(m) AS b FROM maps UNION ALL SELECT 4, NULL, NULL) UNION ALL (SELECT 0, NULL, NULL UNION ALL SELECT id + 4, map_keys(m), map_values(m) FROM maps) ORDER BY id
+----
+id int64  a list<item: utf8>  b list<item: int64>
+0         NULL                NULL
+1         ["a", "b"]          [1, 2]
+2         ["c"]               [NULL]
+3         NULL                NULL
+4         NULL                NULL
+5         ["a", "b"]          [1, 2]
+6         ["c"]               [NULL]
+7         NULL                NULL
