@@ -138,9 +138,9 @@ void AReaderCountsUntilItsSecondBatch(const std::string& path, bool zstd) {
     const auto rests = [&](size_t other) { return self.scan->HasToRest(query, other); };
     const auto result = self.Next(query, index);
     if (begins && self.first) {
-      // A reader takes about 360 KB, and 50 KB more with a decoder that the free eighth does not cover. This is room for two and a
-      // quarter without a decoder, and not quite for two with one.
-      self.Fill(query, zstd ? 900'000 : 930'000);
+      // A reader takes about 363 KB, or 415 KB with a decoder, as far as the free eighth does not cover that. One that comes needs
+      // twice as much. With the second batch, the first one gives 62 KB back, and seven eighths are then 868 KB or 780 KB.
+      self.Fill(query, zstd ? 830'000 : 930'000);
       query.Wake();
     } else if (!begins && !went_on && index != self.first) {
       CHECK(result.status == ScanStatus::Waiting && rests(index));
