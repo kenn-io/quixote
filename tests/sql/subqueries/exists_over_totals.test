@@ -74,6 +74,62 @@ SELECT id FROM o WHERE EXISTS (SELECT p.b, (SELECT sum(p.b)) FROM p WHERE p.a = 
 ----
 must appear in the GROUP BY clause
 
+# The columns that an aggregate names itself decide where it belongs, not those of a subquery in it, or beside the IN of one.
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT sum(p.b + (SELECT max(n) FROM x))) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+2
+
+query
+SELECT id FROM o WHERE NOT EXISTS (SELECT (SELECT sum(p.b) FILTER (WHERE p.b IN (SELECT n FROM x))) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT count(*) FILTER (WHERE p.b IN (SELECT n FROM x))) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT sum((SELECT p.b)) FROM x) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+
+# It can stand in any place of the subquery.
+foreach place "(SELECT max(x.n) FROM x JOIN x y ON x.n > y.n + sum(p.b))" "(SELECT max(v) FROM (VALUES (sum(p.b))) t(v))" "(SELECT max(v) FROM unnest([sum(p.b)]) t(v))" "(WITH w AS (SELECT sum(p.b) AS v) SELECT v FROM w)" "(WITH x AS (SELECT sum(p.b) AS v) SELECT v FROM x)" "(SELECT 1 FROM x GROUP BY ROLLUP (x.n + sum(p.b)) LIMIT 1)" "(SELECT max(v) FROM (SELECT 1 AS v UNION ALL SELECT sum(p.b)) t)"
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT ${place} FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+2
+
+endloop
+
+# In WITH, a column of the row makes no total. Beside a total it is a mistake.
+query
+SELECT id FROM o WHERE EXISTS (SELECT (WITH x AS (SELECT p.b AS n) SELECT n FROM x) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+
+statement error NotImplemented
+SELECT id FROM o WHERE EXISTS (SELECT (WITH x AS (SELECT p.b AS n) SELECT n + (SELECT sum(p.b)) FROM x) FROM p WHERE p.a = o.id)
+----
+not clear to which query this aggregate belongs
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT max(l.v) FROM x, LATERAL (SELECT x.n + sum(p.b) AS v) l) FROM p WHERE p.a = o.id)
+----
+not clear to which query this aggregate belongs
+
 # Two levels down.
 query
 SELECT id FROM o WHERE EXISTS (SELECT (SELECT max(x.n) FROM x WHERE x.n > (SELECT min(p.b))) FROM p WHERE p.a = o.id) ORDER BY id

@@ -1007,21 +1007,18 @@ bool AddNames(PlannerState& st, const QueryAst& query, std::vector<ColumnRef>& o
 // The walk behind ReplaceOuterParts.
 class OuterParts {
  public:
-  OuterParts(PlannerState& st, const std::vector<ColumnRef>& outer, const ReplaceOuter& replace, const NoteUnclear& unclear)
-      : st_(st), outer_(outer), replace_(replace), unclear_(unclear) {}
+  // To `find_aggregates`, it replaces nothing. It then looks in every place that an expression can have, and an aggregate
+  // counts by the columns that it names itself, also if it has a subquery.
+  OuterParts(PlannerState& st, const std::vector<ColumnRef>& outer, const ReplaceOuter& replace, const NoteUnclear& unclear,
+             bool find_aggregates = false)
+      : st_(st), outer_(outer), replace_(replace), unclear_(unclear), find_aggregates_(find_aggregates) {}
 
   std::shared_ptr<QueryAst> Query(const std::shared_ptr<QueryAst>& query) {
     detail::CheckStack(query->nesting);
     OuterScope scope(st_, outer_, *query, true);
+    if (find_aggregates_) return Find(query, scope);
     const CteScope ctes = scope.PlanCtes(*query);
-    Select select{.query = query, .scope = scope};
-    auto out = MapQuery(*query, outer_, [&](const auto& part) { return Query(part); }, [&](ExprAst& e) {
-      // An item can use the aliases of those before it, and the other clauses, which come later, all of them.
-      const bool changed = Visit(e, select);
-      ++select.aliases;
-      return changed;
-    });
-    return out;
+    return Map(query, scope);
   }
 
  private:
@@ -1033,6 +1030,75 @@ class OuterParts {
     std::vector<ColumnRef> names = {};  // for a FROM that cannot be planned alone
     size_t aliases = 0;  // how many items have a name that the current expression can use
   };
+
+  std::shared_ptr<QueryAst> Map(const std::shared_ptr<QueryAst>& query, OuterScope& scope) {
+    Select select{.query = query, .scope = scope};
+    auto out = MapQuery(*query, outer_, [&](const auto& part) { return Query(part); }, [&](ExprAst& e) {
+      // An item can use the aliases of those before it, and the other clauses, which come later, all of them.
+      const bool changed = Visit(e, select);
+      ++select.aliases;
+      return changed;
+    });
+    return out;
+  }
+
+  // The places that Map leaves out, because nothing can be replaced there, and then the others.
+  std::shared_ptr<QueryAst> Find(const std::shared_ptr<QueryAst>& query, OuterScope& scope) {
+    for (const auto& cte : query->ctes)
+      if (cte.query) (void)Query(cte.query);
+    if (CanPlanCtes(*query, scope)) {
+      const CteScope ctes = scope.PlanCtes(*query);
+      return FindInBody(query, scope);
+    }
+    // One of them reads an outer query. Without it, its name could mean a table, so no FROM is planned below.
+    struct Unknown {
+      size_t& count;
+      ~Unknown() { --count; }
+    } const unknown{++unknown_tables_};
+    return FindInBody(query, scope);
+  }
+  bool CanPlanCtes(const QueryAst& query, OuterScope& scope) {
+    if (query.ctes.empty()) return true;
+    PlanAttempt attempt(st_);
+    bool can = false;
+    try {
+      const CteScope ctes = scope.PlanCtes(query);
+      attempt.Succeed();
+      can = true;
+    } catch (const EngineError&) {
+      attempt.Undo();
+    }
+    st_.statement.active.CheckHost();
+    return can;
+  }
+  std::shared_ptr<QueryAst> FindInBody(const std::shared_ptr<QueryAst>& query, OuterScope& scope) {
+    if (const auto* values = std::get_if<ValuesAst>(&query->body)) {
+      SelectAst cells;
+      cells.pos = values->pos;
+      for (const auto& row : values->rows)
+        for (const auto& cell : row) cells.items.push_back(Item(cell, {}));
+      return Query(std::make_shared<QueryAst>(SelectQuery(std::move(cells))));
+    }
+    if (const auto* sel = std::get_if<SelectAst>(&query->body)) {
+      Select select{.query = query, .scope = scope};
+      const auto look = [&](ExprAst ast) { (void)Visit(ast, select); };
+      if (sel->from) FindInTables(*sel->from, select, look);
+      for (const auto& set : sel->grouping_sets) std::ranges::for_each(set, look);
+      for (const auto& window : sel->windows) ForEachPart(window.spec, look);
+    }
+    return Map(query, scope);
+  }
+  template <class Look>
+  void FindInTables(const TableRefAst& ref, Select& select, const Look& look) {
+    detail::CheckStack(ref.nesting);
+    if (ref.kind == TableRefKind::Join) {
+      FindInTables(*ref.left, select, look);
+      FindInTables(*ref.right, select, look);
+      if (ref.on) look(*ref.on);
+    }
+    if (ref.kind == TableRefKind::TableFunc && !IsUnnest(ref)) std::ranges::for_each(ref.func_args, look);
+    if (ref.kind == TableRefKind::Subquery && ref.lateral) (void)FurtherIn(ref.subquery, select);
+  }
 
   bool Visit(ExprAst& ast, Select& select) {
     detail::CheckStack(ast.nesting);
@@ -1050,7 +1116,7 @@ class OuterParts {
 
   // The columns are needed here already. Further in, a common table expression can have the name of a table.
   std::shared_ptr<QueryAst> FurtherIn(const std::shared_ptr<QueryAst>& query, Select& select) {
-    if (!Columns(select)) return nullptr;
+    if (!Columns(select) && !find_aggregates_) return nullptr;
     around_.push_back(&select);
     PlanAttempt attempt(st_);
     std::shared_ptr<QueryAst> out;
@@ -1068,14 +1134,15 @@ class OuterParts {
   // Whether an expression reads the outer query only. An alias of the SELECT list goes first in some clauses. So a name
   // that could mean one is left to the planning of the subquery, which knows, and fails if it is the outer column.
   bool IsOuter(const ExprAst& ast, Select& select) {
-    if ((ast.kind == ExprKind::Column && around_.empty() && !NamesField(outer_, ast)) || ContainsSubquery(ast) || ContainsWindow(ast)) return false;
+    if ((ast.kind == ExprKind::Column && around_.empty() && !NamesField(outer_, ast)) || ContainsWindow(ast)) return false;
+    if (ContainsSubquery(ast) && !(find_aggregates_ && IsAggregateCall(ast))) return false;
     bool some = false, all = true;
     ForEachColumn(ast, [&](const ExprAst& c) {
       if (c.physical.empty() && ScopeHas(outer_, c)) some = true;
       else all = all && IsCurrentDateOrTimestamp(c);  // the time, unless a query further in has such a column
     });
     if (!some || !all) return false;
-    if (!Columns(select)) {
+    if (!Columns(select) || std::ranges::any_of(around_, [](const Select* s) { return !*s->columns; })) {
       if (unclear_) unclear_(ast);
       return false;
     }
@@ -1095,6 +1162,7 @@ class OuterParts {
   const std::vector<ColumnRef>* Columns(Select& select) {
     if (select.columns) return *select.columns;
     select.columns = nullptr;
+    if (unknown_tables_) return nullptr;
     auto& from = st_.FactsOf(select.query).from;
     if (!from) {
       PlanAttempt attempt(st_);
@@ -1115,6 +1183,8 @@ class OuterParts {
   const std::vector<ColumnRef>& outer_;
   const ReplaceOuter& replace_;
   const NoteUnclear& unclear_;
+  const bool find_aggregates_;
+  size_t unknown_tables_ = 0;  // how many of the queries around have a common table expression that cannot be planned here
   std::vector<const Select*> around_;  // the SELECTs around the one that is walked, up to the subquery itself
 };
 
@@ -1123,6 +1193,18 @@ class OuterParts {
 std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
                                             const ReplaceOuter& replace, const NoteUnclear& unclear) {
   return OuterParts(st, outer, replace, unclear).Query(sub);
+}
+
+void ForEachOuterAggregate(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
+                           const std::function<void(const ExprAst&, bool)>& f) {
+  const ReplaceOuter look = [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+    if (IsAggregateCall(part)) f(part, true);
+    return std::nullopt;
+  };
+  const NoteUnclear unclear = [&](const ExprAst& part) {
+    if (IsAggregateCall(part)) f(part, false);
+  };
+  (void)OuterParts(st, outer, look, unclear, true).Query(sub);
 }
 
 bool MapColumnsFurtherIn(ExprAst& ast, const ReplaceColumn& f) {

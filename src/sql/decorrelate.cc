@@ -5081,19 +5081,32 @@ bool IsTotal(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>
              const std::vector<ColumnRef>& outer) {
   auto scope = own;
   scope.insert(scope.end(), outer.begin(), outer.end());
+  // As in DuckDB, what IN or ANY compares with a subquery counts as a part of that subquery.
+  const auto names_own = [&](const auto& self, const ExprAst& e) -> bool {
+    detail::CheckStack(e.nesting);
+    if (e.kind == ExprKind::Column || e.subquery) return !e.subquery && ScopeHas(own, e);
+    bool names = false;
+    ForEachPart(e, [&](const ExprAst& part) { names = names || self(self, part); });
+    return names;
+  };
   bool found = false;
+  std::optional<Position> unclear;
   const auto look = [&](const ExprAst& e) {
     found = found || ContainsAggregate(e);
     ForEachSubquery(e, [&](const ExprAst& ast) {
       if (found) return;
-      (void)ReplaceOuterParts(st, ast.subquery, scope, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
-        if (IsAggregateCall(part)) ForEachColumn(part, [&](const ExprAst& c) { found = found || ScopeHas(own, c); });
-        return std::nullopt;
+      ForEachOuterAggregate(st, ast.subquery, scope, [&](const ExprAst& aggregate, bool certain) {
+        if (!names_own(names_own, aggregate)) return;
+        if (certain) found = true;
+        else unclear = aggregate.pos;
       });
     });
   };
   for (const auto& it : sel.items) look(it.expr);
   for (const auto& o : order_by) look(o.expr);
+  if (!found && unclear)
+    Fail(*unclear, "it is not clear to which query this aggregate belongs, because a subquery around it reads an outer query in WITH or FROM",
+         ErrorCode::NotImplemented);
   return found;
 }
 
