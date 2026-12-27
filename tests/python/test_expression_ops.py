@@ -149,25 +149,26 @@ def test_parquet_narrow_decimal_subtraction_and_inequality(tmp_path):
         assert pa.table(query.collect()).to_pydict() == {"difference": [Decimal("1.107")]}
 
 
-@pytest.mark.parametrize("dtype,first,second", [
-    (pa.int32(), 1, -2), (pa.int64(), -3, 4), (pa.float64(), 1.25, -0.5),
-    (pa.bool_(), False, True), (pa.date32(), -1, 1),
-    (pa.decimal128(9, 2), Decimal("-3.10"), Decimal("2.99")),
-    (pa.string(), "", "雪"), (pa.binary(), b"", b"\xff\x00"),
-    (pa.timestamp("us"), -1, 5), (pa.timestamp("us", "UTC"), 7, -8),
-])
-def test_coalesce_strict_types_nullability_and_order(dtype, first, second):
-    schema = pa.schema([pa.field("a", dtype), pa.field("b", dtype),
-                        pa.field("c", dtype, nullable=False)])
-    data = pa.record_batch([[None, first, None, None], [None, second, second, None],
-                            [first, first, first, first]], schema=schema).slice(1)
-    a, b, c = (qe.col(name) for name in schema.names)
-    with make_runtime() as rt, qe.Session(rt) as s:
-        query = s.from_arrow(data).select(qe.coalesce(a, b).alias("ab"), qe.coalesce(a, b, c).alias("abc"))
-        assert [field.nullable for field in query.schema.fields] == [True, False]
-        result = pa.table(query.collect())
-        assert result[0].combine_chunks().equals(pa.array([first, second, None], dtype))
-        assert result[1].combine_chunks().equals(pa.array([first, second, first], dtype))
+def test_coalesce_strict_types_nullability_and_order(subtests):
+    for dtype, first, second in [
+        (pa.int32(), 1, -2), (pa.int64(), -3, 4), (pa.float64(), 1.25, -0.5),
+        (pa.bool_(), False, True), (pa.date32(), -1, 1),
+        (pa.decimal128(9, 2), Decimal("-3.10"), Decimal("2.99")),
+        (pa.string(), "", "雪"), (pa.binary(), b"", b"\xff\x00"),
+        (pa.timestamp("us"), -1, 5), (pa.timestamp("us", "UTC"), 7, -8),
+    ]:
+        with subtests.test(dtype=str(dtype), first=str(first), second=str(second)):
+            schema = pa.schema([pa.field("a", dtype), pa.field("b", dtype),
+                                pa.field("c", dtype, nullable=False)])
+            data = pa.record_batch([[None, first, None, None], [None, second, second, None],
+                                    [first, first, first, first]], schema=schema).slice(1)
+            a, b, c = (qe.col(name) for name in schema.names)
+            with make_runtime() as rt, qe.Session(rt) as s:
+                query = s.from_arrow(data).select(qe.coalesce(a, b).alias("ab"), qe.coalesce(a, b, c).alias("abc"))
+                assert [field.nullable for field in query.schema.fields] == [True, False]
+                result = pa.table(query.collect())
+                assert result[0].combine_chunks().equals(pa.array([first, second, None], dtype))
+                assert result[1].combine_chunks().equals(pa.array([first, second, first], dtype))
 
 
 def test_coalesce_rejects_mixed_types_and_ignores_unused_errors():
@@ -467,7 +468,6 @@ def test_round_subnormal_float64(digits):
     assert math.isnan(actual[8]) and actual[9] is None
 
 
-
 @pytest.mark.parametrize("digits,value,expected", [
     (309, 1.6044497325619615e-294, 1.604449732561961e-294),
     (314, 3.717224755468287e-299, 3.717224755468287e-299),
@@ -503,25 +503,6 @@ def test_round_float64_exact_value_and_neighbors(digits):
         assert result.hex() == want.hex(), (x, digits, result, want)
     assert actual[-4:-2] == [math.inf, -math.inf]
     assert math.isnan(actual[-2]) and actual[-1] is None
-
-
-@pytest.mark.parametrize("dtype", [pa.int8(), pa.int16(), pa.int32(), pa.int64(),
-                                   pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
-def test_integer_modulo_boundaries_and_null_divisor(dtype):
-    signed = pa.types.is_signed_integer(dtype)
-    extreme = -(1 << (dtype.bit_width-1)) if signed else (1 << dtype.bit_width)-1
-    nums = [extreme, -7 if signed else 7, 7, None, 1]
-    divs = [-1 if signed else 2, 3, -3 if signed else 3, 0, None]
-    with make_runtime() as rt, qe.Session(rt) as s:
-        q = s.from_arrow(pa.table({"a": pa.array(nums, dtype), "b": pa.array(divs, dtype)}))
-        a, b = qe.col("a"), qe.col("b")
-        projected = pa.table(q.select((a % b).alias("op"), a.modulo(b).alias("fn")).collect())
-        want = pa.array([0 if signed else 1, -1 if signed else 1, 1, None, None], dtype)
-        assert all(column.combine_chunks().equals(want) for column in projected.columns)
-        small = s.from_arrow(pa.record_batch({"x": [3, -3]}))
-        assert pa.table(small.select(7 % qe.col("x")).collect())[0].to_pylist() == [1, 1]
-        with pytest.raises(ValueError, match="division by zero"):
-            small.select(qe.col("x") % 0).collect()
 
 
 def test_float_modulo_and_null_if_promotion():

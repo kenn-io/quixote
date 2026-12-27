@@ -1,0 +1,44 @@
+# A quoted literal takes the type of the others in its column, wherever it stands. DuckDB wants a cast in these.
+skipif duckdb
+query
+SELECT coalesce(NULL, '7', i) AS a, i + '1' AS b FROM (VALUES (1::INTEGER), (2), (NULL)) v(i) ORDER BY i
+----
+a int64  b int64
+7        2
+7        3
+7        NULL
+
+# DuckDB wants a cast.
+skipif duckdb
+query
+SELECT * FROM (VALUES ('1'), (2), (NULL)) v(x) ORDER BY x
+----
+x int64
+1
+2
+NULL
+
+# DuckDB wants a cast.
+skipif duckdb
+query
+SELECT * FROM (VALUES ('2024-02-02'), (DATE '2024-01-01')) v(x) ORDER BY x
+----
+x date32
+2024-01-01
+2024-02-02
+
+query
+SELECT * FROM (VALUES (1.5), ('2.25')) v(x) ORDER BY x
+----
+x decimal128(2, 1)
+1.5
+2.3
+
+# Beside a quotient of FLOAT it is a FLOAT, too.
+query
+SELECT f, f / '1' = '0.1' AS a, f = '0.1' AS b, f * '2' = '0.5' AS c FROM (SELECT x::FLOAT AS f FROM (VALUES (0.1), (0.25), (NULL)) v(x)) q ORDER BY f
+----
+f float32  a boolean  b boolean  c boolean
+0.1        true       true       false
+0.25       false      false      true
+NULL       NULL       NULL       NULL

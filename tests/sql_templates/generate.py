@@ -17,14 +17,25 @@ from pathlib import Path
 import random
 import sys
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
-from check_sql_tests import quote, rows_of  # noqa: E402
+from check_sql_tests import quote, rows_of, type_name, value_text  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "orders", "outer_joins"]
+TEMPLATES = ["functions", "times", "values", "integers", "set_operations", "orders", "outer_joins"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
+
+
+SQL_NAMES = {"int8": "TINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT", "uint8": "UTINYINT", "uint16": "USMALLINT", "uint32": "UINTEGER", "uint64": "UBIGINT",
+             "float32": "FLOAT", "float64": "DOUBLE", "boolean": "BOOLEAN", "utf8": "VARCHAR", "binary": "BLOB", "date32": "DATE", "timestamp(s)": "TIMESTAMP_S",
+             "timestamp(ms)": "TIMESTAMP_MS", "timestamp(us)": "TIMESTAMP", "timestamp(ns)": "TIMESTAMP_NS", "timestamp(us, UTC)": "TIMESTAMPTZ", "time64(us)": "TIME"}
+
+
+def sql_name(kind):
+    """The type of an Arrow column in a CREATE TABLE."""
+    return SQL_NAMES.get(type_name(kind)) or type_name(kind).replace("decimal128", "DECIMAL")
 
 
 def text(value):
@@ -51,6 +62,11 @@ def differ(names):
     return out
 
 
+def bigint(names):
+    """DuckDB takes a small number of a statement as an INTEGER, and Quixote as a BIGINT."""
+    return [(name, kind.replace("int32", "int64")) for name, kind in names]
+
+
 class File:
     def __init__(self, name, seed, duckdb, path):
         self.path = path
@@ -58,6 +74,8 @@ class File:
         self.random = random.Random(f"{name} {seed}")
         self.parts = [f"{MARK}{name}, seed {seed}.\n"]
         self.duckdb = duckdb and duckdb.connect(config={"threads": 1})
+        if self.duckdb:
+            self.duckdb.execute("SET TimeZone = 'UTC'")
 
     def statement(self, sql):
         self.parts.append(f"statement ok\n{sql}\n")
@@ -68,6 +86,18 @@ class File:
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
         self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
+
+    def arrow(self, name, table):
+        """A table with the rows of an Arrow table and their numbers, `nr`."""
+        def cell(value):
+            kind = value.type
+            if not value.is_valid or pa.types.is_boolean(kind) or pa.types.is_integer(kind):
+                return text(value.as_py())
+            if pa.types.is_binary(kind):
+                return f"X'{value.as_py().hex()}'"
+            return literal(value.as_py() if pa.types.is_string(kind) or pa.types.is_floating(kind) else value_text(value))
+        self.statement(f"CREATE TABLE {name} (nr BIGINT, {', '.join(f'{field.name} {sql_name(field.type)}' for field in table.schema)})")
+        self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({nr}, {', '.join(map(cell, row))})" for nr, row in enumerate(zip(*table.columns))))
 
     def parquet(self, name, table, files=1, **options):
         """A view of Parquet files with the rows of an Arrow table. The options are those of PyArrow's write_table."""
@@ -80,19 +110,42 @@ class File:
         """A query with this answer, in the form of rows_of()."""
         self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
-    def query(self, sql, names=None, rows=None):
-        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
+    def compare(self, source, expressions, rows=" WHERE nr % 3 <> 1"):
+        """The values of many expressions, over all rows of a source and over some of them, as DuckDB has them. An expression in a pair
+        has a type of its own there, because DuckDB has another one."""
+        for part in itertools.batched(expressions, 12):
+            pairs = [one if isinstance(one, tuple) else (one, None) for one in part]
+            for where in dict.fromkeys(("", rows)):
+                sql = f"SELECT nr, {', '.join(f'{one} AS x{k}' for k, (one, _) in enumerate(pairs))} FROM {source}{where} ORDER BY nr"
+                if not self.duckdb:
+                    self.query(sql)
+                    continue
+                names, found = rows_of(self.duckdb.sql(sql).to_arrow_table())
+                self.answer(sql, [names[0], *((name, own or kind) for (name, kind), (_, own) in zip(names[1:], pairs))], found)
+
+    def refused(self, kind, message, *statements, form="{}"):
+        """Statements that fail with a part of this message."""
+        for one in statements:
+            self.parts.append(f"statement error {kind}\n{form.replace('{}', one)}\n----\n{message}\n")
+
+    def table_of(self, sql, table):
+        """A query whose answer is an Arrow table."""
+        self.answer(sql, *rows_of(table))
+
+    def query(self, sql, names=None, rows=None, nosort=False):
+        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others, or a function that
+        makes them of those. With `nosort` the rows have an order without ORDER BY."""
         ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
         if rows is None and self.duckdb:
             theirs, rows = rows_of(self.duckdb.sql(sql).to_arrow_table())
-            names = names or differ(theirs)
+            names = differ(names(theirs) if callable(names) else theirs) if names is None or callable(names) else names
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
             rows = ["  ".join(map(text, row)) for row in rows]
         if rows is None:
             self.parts.append(f"query same\n{sql}\n")
         else:
-            self.parts.append("\n".join([f"query{'' if ordered else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
+            self.parts.append("\n".join([f"query{'' if ordered else ' nosort' if nosort else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
 
     def all(self, **dimensions):
         """Every combination of the values."""

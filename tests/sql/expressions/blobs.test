@@ -1,0 +1,41 @@
+# A text goes into a column of bytes as a cast writes it.
+statement ok
+CREATE TABLE dst (i BIGINT, x BLOB)
+
+statement count 3
+INSERT INTO dst VALUES (0, 'a\x41'), (1, NULL), (2, lower('B'))
+
+statement count 1
+UPDATE dst SET x = 'new' WHERE i = 1
+
+query
+SELECT i, x FROM dst ORDER BY i
+----
+i int64  x binary
+0        0x6141
+1        0x6e6577
+2        0x62
+
+query
+SELECT X'deadbeef' AS a, from_hex('00ff') AS b, X'' AS c
+----
+a binary    b binary  c binary
+0xdeadbeef  0x00ff    0x
+
+statement error Invalid
+SELECT X'abc'
+----
+even number
+
+# DuckDB takes no length at all.
+skipif duckdb
+query
+SELECT CAST(X'41' AS VARBINARY(4)) AS a
+----
+a binary
+0x41
+
+statement error Invalid
+SELECT CAST(X'41' AS BLOB(1, 2))
+----
+at most one length
