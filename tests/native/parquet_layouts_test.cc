@@ -328,7 +328,8 @@ void StreamOver(const PageColumn& texts, const PageLayout& layout, const std::st
   CHECK(next == rows);
 }
 
-// The page has 2 MiB of texts, all of them in 2,048 of its 32,768 rows. Nothing but the texts themselves tells where.
+// The page has 2 MiB of texts, all of them in 2,048 of its 32,768 rows. Nothing but the texts themselves tells where, also if
+// the footer says how long they are together.
 void LongTextsAtOneEndOfAPage(Coding coding, bool long_first) {
   constexpr size_t kRows = 32768;
   for (const bool nulls : {false, true}) {
@@ -336,7 +337,7 @@ void LongTextsAtOneEndOfAPage(Coding coding, bool long_first) {
     for (size_t i = 0; i < kRows; ++i)
       values.push_back(nulls && i % 5 == 2 ? std::nullopt : std::optional((long_first ? i : kRows - 1 - i) < 2048 ? Long(i) : Short(i)));
     for (const size_t threads : {1, 8})
-      StreamOver(Texts("s", values, coding, nulls), {.version_2 = nulls != (threads > 1)}, "SELECT i, s || s AS x FROM t", 7 << 20, threads,
+      StreamOver(Texts("s", values, coding, nulls), {.version_2 = nulls != (threads > 1), .text_sizes = threads == 1}, "SELECT i, s || s AS x FROM t", 7 << 20, threads,
                  [&](size_t i) { return values[i] ? *values[i] + *values[i] : "null"; });
   }
 }
@@ -360,7 +361,8 @@ void LongEntries(size_t threads) {
       {"struct_pack(a := s, b := i)", "", [](size_t i) { return Long(i); }},
   };
   for (const auto& [value, condition, expected] : stages)
-    StreamOver(column, {.group_rows = kGroup}, "SELECT i, " + value + " AS x FROM t" + condition, 3 << 20, threads, expected);
+    for (const bool text_sizes : {false, true})
+      StreamOver(column, {.group_rows = kGroup, .text_sizes = text_sizes}, "SELECT i, " + value + " AS x FROM t" + condition, 3 << 20, threads, expected);
 }
 
 // A page has 3.5 MiB of texts, and the last encoding is decoded as a whole. All of its rows would take 7 MiB more.
@@ -370,7 +372,7 @@ void LargePages(const Kind& kind) {
   for (const auto& [coding, limit] : {std::pair{Coding::Plain, 7}, {Coding::DeltaLength, 7}, {Coding::DeltaBytes, 11}}) {
     const auto column = OfKind(kind, Texts("s", values, coding, true));
     const std::vector columns{Integers("i", {}), column};
-    StreamOver(column, {.group_rows = kGroup, .arrow = SchemaOf(columns, kind)}, "SELECT i, CASE WHEN i >= 0 THEN s END AS x, s FROM t",
+    StreamOver(column, {.group_rows = kGroup, .text_sizes = kind.type != Type::Utf8, .arrow = SchemaOf(columns, kind)}, "SELECT i, CASE WHEN i >= 0 THEN s END AS x, s FROM t",
                static_cast<uint64_t>(limit) << 20, 1, [&](size_t i) { return values[i].value_or("null"); });
   }
 }
