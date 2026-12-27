@@ -5,7 +5,8 @@
     build/dev/sqltest build/generated-sql
     build/dev/sqltest --stress build/generated-sql
 
-The same seed gives the same files. A template is a function that writes one file. Its module has a table FILES with the names.
+The same seed gives the same files. A template is a function that writes one file. Its module has a table FILES with the names,
+and every module in this folder counts.
 The right answer of a query is one that the template computes, or that of DuckDB, or with `--no-duckdb` that of a plain run.
 """
 import argparse
@@ -23,7 +24,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "orders", "outer_joins", "outer_values", "list_search"]
+# Every module in this folder, so that a new one changes no line here. A helper that is no template has a name with an underscore in front.
+TEMPLATES = sorted(path.stem for path in HERE.glob("[!_]*.py") if path.stem != "generate")
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
