@@ -202,6 +202,34 @@ inline bool WideAggregate(const BoundExpr& e) {
          (e.op == Op::Avg && !e.left->type.is_floating() && !NarrowAverage(e));
 }
 
+// The total of a sum with `exact_sum`, in 128 bits, so neither the order of the rows nor a part of them can overflow. Only
+// the end result must fit. `sum` has the low 64 bits. A sum needs its count only to tell whether there was a value, so
+// `count` has the high bits, and that in its lowest one. No state is longer than for other aggregates.
+inline Int128 ExactTotal(const Accumulator& a) {
+  return static_cast<Int128>((static_cast<UInt128>(static_cast<uint64_t>(static_cast<int64_t>(a.count) >> 1)) << 64) | a.sum);
+}
+inline void AddExact(Accumulator& a, uint64_t low, uint64_t high) {
+  const auto sum = a.sum + low;
+  a.count = (a.count + ((high + (sum < low)) << 1)) | 1;
+  a.sum = sum;
+}
+inline void AddExact(Accumulator& a, int64_t value) { AddExact(a, static_cast<uint64_t>(value), static_cast<uint64_t>(value >> 63)); }
+inline void AddExact(Accumulator& a, Int128 total, bool any) {
+  if (any) AddExact(a, static_cast<uint64_t>(total), static_cast<uint64_t>(total >> 64));
+}
+inline void MergeExact(Accumulator& a, const Accumulator& b) {
+  if (b.count) AddExact(a, b.sum, static_cast<uint64_t>(static_cast<int64_t>(b.count) >> 1));
+}
+// An operand of such a sum. The bits of a UInt64 are not a negative number.
+inline void AddExactLane(Accumulator& a, int64_t lane, bool is_unsigned) {
+  AddExact(a, static_cast<uint64_t>(lane), is_unsigned ? 0 : static_cast<uint64_t>(lane >> 63));
+}
+inline bool FitsResult(const Accumulator& a, const Type& type) {
+  const auto high = static_cast<int64_t>(a.count) >> 1;
+  return high == (type == Type::UInt64 ? 0 : static_cast<int64_t>(a.sum) >> 63);
+}
+[[noreturn]] void ThrowSumOverflow();
+
 // Up to 2^32 signed or unsigned 32-bit values fit in a matching 64-bit
 // total. Above that count, sum indexes an exact 128-bit total in the arena.
 inline constexpr uint64_t kInlineAverageRows = uint64_t{1} << 32;

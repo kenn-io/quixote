@@ -970,6 +970,16 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   return bound;
 }
 
+// Whether 2^40 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
+static bool SumAlwaysFits(const BoundExpr& e, int depth = 0) {
+  if (e.type.integer_bits() && e.type.integer_bits() <= 16) return true;
+  if (depth < 4 && e.op == Op::Cast && e.left->type.integer_bits()) return SumAlwaysFits(*e.left, depth + 1);
+  if (depth < 4 && e.op == Op::IfElse) return SumAlwaysFits(*e.right, depth + 1) && SumAlwaysFits(*e.otherwise, depth + 1);
+  constexpr int64_t kMost = int64_t{1} << 23;
+  if (e.op == Op::Literal && e.type.integer_bits()) return e.value <= kMost && e.value >= (e.type.is_unsigned_integer() ? 0 : -kMost);
+  return false;
+}
+
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   CheckStack();
@@ -1046,6 +1056,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue || IsBitwiseAggregate(node.op)) result->type = binding.field.type = child.field.type;
       if (KeepsKey(node.op) && node.type.is_nested()) result->type = binding.field.type = node.type;  // reads keys
       result->left = child.expr;
+      result->exact_sum = node.op == Op::Sum && result->type.integer_bits() && !SumAlwaysFits(*child.expr);
       if (IsQuantile(node.op)) {
         result->value = node.value;
         result->decimal = node.decimal;
@@ -1642,8 +1653,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
           int scale = (node.op == Op::Round || node.op == Op::Trunc) ? std::clamp<int>(node.value, 0, type.scale()) : 0;
           result->type = Type::Decimal128(type.precision(), scale);
-        } else if (node.op == Op::Round && !type.is_floating())
-          throw EngineError(ErrorCode::Type, "round requires Float32, Float64 or Decimal128");
+        }
         break;
       }
       case Op::Sqrt: case Op::Power: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: case Op::Sign: {
@@ -1934,6 +1944,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->nullable |= other.field.nullable;
       arguments += ", " + other.field.name;
     }
+    // Whole numbers have no digits behind the point.
+    if (type.integer_bits() && (node.op == Op::Floor || node.op == Op::Ceil || ((node.op == Op::Round || node.op == Op::Trunc) && node.value >= 0)))
+      return {left.expr, {name + "(" + arguments + ")", type, left.field.nullable}};
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
@@ -2365,6 +2378,7 @@ bool OperatorCanFail(const BoundExpr& e) {
     case Op::Abs:
       return !e.type.is_floating() &&
              !(e.type.integer_bits() && PossibleRange(*e.left).first > IntegerRange(e.type).first);
+    case Op::Round: return !e.type.is_floating();  // of a whole number, to tens or more
     case Op::Cast: {
       const auto from = e.left->type;
       if (from.id() == TypeId::Decimal128) return !e.type.is_floating();
@@ -3295,14 +3309,13 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         if (IsDistinctAggregate(node.op) && value.field.type.is_nested())
           throw EngineError(ErrorCode::Type, "nested distinct values are unsupported");
         if (base.op == Op::Sum && value.field.type == Type::Boolean) {
-          field.type = Type::Decimal128(38, 0);
+          field.type = Type::Int64;
           field.nullable = true;
         } else {
           if (keys) base.left = ExprAccess::Node(ExprAccess::ColumnAt(fn.column));
           auto aggregate = Bind(base, keys ? projected : source, true);
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;
-          if (base.op == Op::Sum && field.type.integer_bits()) field.type = Type::Decimal128(38, 0);
           fn.aggregate = std::move(aggregate.expr);
         }
       }

@@ -325,11 +325,15 @@ def test_hydration_selections(tmp_path, codec, version, dictionary):
 def test_empty_null_overflow(tmp_path, values):
     path = tmp_path / "edge.parquet"
     pq.write_table(pa.table({"x": pa.array(values, type=pa.int64())}), path, compression="zstd", row_group_size=1)
-    expected = None if not values or values[0] is None else -(2**63)
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
         query = session.scan_parquet(str(path))
         assert pa.table(query.collect()).to_pydict() == {"x": values}
-        assert pa.table(query.select(qe.col("x").sum().alias("s")).collect()).to_pydict() == {"s": [expected]}
+        total = query.select(qe.col("x").sum().alias("s"))
+        if values and values[0]:
+            with pytest.raises(ValueError, match="does not fit into 64 bits"):
+                total.collect()
+        else:
+            assert pa.table(total.collect()).to_pydict() == {"s": [None]}
 
 
 def test_errors_and_budget(tmp_path):

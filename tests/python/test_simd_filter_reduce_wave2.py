@@ -72,7 +72,7 @@ def test_checked_boolean_arms_remain_eager(session):
 
 
 @pytest.mark.parametrize("values,expected", [
-    ([], None), ([None], None), ([None, 7], 0), ([2**63 - 1, 7, 2], -2**63 + 1),
+    ([], None), ([None], None), ([None, 7], 0), ([2**63 - 9, 7, 2], 2**63 - 7),
 ])
 def test_conditional_sum_counts_else_zero(session, values, expected):
     session.register("t", pa.table({

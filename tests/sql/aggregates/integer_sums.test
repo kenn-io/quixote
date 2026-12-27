@@ -1,0 +1,113 @@
+# A sum of integers is added up exactly. It is an error if the total does not fit into 64 bits, never a wrong number.
+statement ok
+CREATE TABLE t (i BIGINT, a INTEGER, b INTEGER, s VARCHAR, v BIGINT, u UBIGINT, c INTEGER)
+
+statement ok
+INSERT INTO t VALUES (0, 1, 1, 'x', 9223372036854775807, 18446744073709551615, 2147483647), (1, 1, 1, 'x', 5, 0, 2147483647),
+  (2, 1, 2, 'y', -9, NULL, 2147483647), (3, 1, 2, 'y', NULL, 0, NULL), (4, 2, 1, 'x', -9223372036854775807, 0, 2147483647),
+  (5, 3, 1, 'z', 1, 0, 2147483647)
+
+# The first two rows alone would be too much.
+# DuckDB returns HUGEINT.
+skipif duckdb
+query
+SELECT sum(v) AS v, sum(u) AS u, sum(c) AS c, sum(DISTINCT v) AS d, sum(v) FILTER (WHERE i < 3) AS f, avg(v) AS a FROM t
+----
+v int64  u uint64              c int64      d int64  f int64              a float64
+-3       18446744073709551615  10737418235  -3       9223372036854775803  -0.6
+
+# Neither does a part count: the pair (1, 1) is too large, but it is not in the answer.
+# DuckDB returns HUGEINT.
+skipif duckdb
+query
+SELECT a, b, sum(v) AS v FROM t GROUP BY GROUPING SETS ((a), (b)) ORDER BY a, b
+----
+a int32  b int32  v int64
+1        NULL     9223372036854775803
+2        NULL     -9223372036854775807
+3        NULL     1
+NULL     1        6
+NULL     2        -9
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+query
+SELECT i, sum(v) OVER (PARTITION BY a) AS part, sum(u) OVER () AS u, sum(c) OVER (ORDER BY i) AS c,
+  sum(v) OVER (ORDER BY i DESC ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS two FROM t WHERE i <> 1 ORDER BY i
+----
+i int64  part int64            u uint64              c int64     two int64
+0        9223372036854775798   18446744073709551615  2147483647  9223372036854775807
+2        9223372036854775798   18446744073709551615  4294967294  9223372036854775798
+3        9223372036854775798   18446744073709551615  4294967294  -9
+4        -9223372036854775807  18446744073709551615  6442450941  -9223372036854775807
+5        1                     18446744073709551615  8589934588  -9223372036854775806
+
+# The way out, which gives the same everywhere.
+query
+SELECT sum(CAST(v AS DECIMAL(38, 0))) AS v, sum(CAST(u AS DECIMAL(38, 0))) + 1 AS u FROM t WHERE i < 2
+----
+v decimal128(38, 0)  u decimal128(38, 0)
+9223372036854775812  18446744073709551616
+
+foreach total "sum(v)" "sum(DISTINCT v)" "sum(v) FILTER (WHERE a = 1)" "sum(-v)" "sum(u + CAST(i AS UBIGINT))" "sum(CASE WHEN a = 1 THEN v ELSE 0 END)" "sum(9223372036854775807 - c)"
+
+foreach groups "" "GROUP BY a" "GROUP BY s" "GROUP BY a, b" "GROUP BY ROLLUP (a, s)"
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+statement error Invalid
+SELECT ${total} FROM t WHERE i < 2 ${groups}
+----
+a sum of integers does not fit into 64 bits
+
+endloop
+
+endloop
+
+foreach window "" "PARTITION BY a" "ORDER BY i" "ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW" "ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+statement error Invalid
+SELECT sum(v) OVER (${window}) FROM t WHERE i < 2
+----
+a sum of integers does not fit into 64 bits
+
+endloop
+
+# Only the best groups are kept while the query runs. Among those left out can be one with a sum that does not fit.
+foreach order "s DESC" "s" "k" "n DESC, k DESC"
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+statement error Invalid
+SELECT range % 2000 AS k, sum(CASE WHEN range IN (17, 2017) THEN 9223372036854775807 ELSE 0 END) AS s, count(*) AS n
+FROM range(0, 5000) GROUP BY k ORDER BY ${order} LIMIT 1
+----
+a sum of integers does not fit into 64 bits
+
+endloop
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+query
+SELECT range % 2000 AS k, sum(CASE range WHEN 17 THEN 9223372036854775807 WHEN 2017 THEN 5 WHEN 4017 THEN -5 ELSE 0 END) AS s
+FROM range(0, 5000) GROUP BY k ORDER BY s DESC LIMIT 1
+----
+k int64  s int64
+17       9223372036854775807
+
+# A correlated subquery, and the sum of sums.
+# DuckDB returns HUGEINT.
+skipif duckdb
+statement error Invalid
+SELECT a, (SELECT sum(v) FROM t x WHERE x.a = t.a AND x.i < 2) FROM t
+----
+a sum of integers does not fit into 64 bits
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+statement error Invalid
+SELECT sum(v) FROM (SELECT i, sum(v) AS v FROM t WHERE i < 2 GROUP BY i) AS p
+----
+a sum of integers does not fit into 64 bits
