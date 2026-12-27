@@ -168,8 +168,9 @@ def spread(file):
                     sets.setdefault(g, []).append((y, x))
             name = f"right{number}_{form}"
             file.table(name, {"g": "INTEGER", **dict.fromkeys(STATISTICS, "DOUBLE")}, [(g, *(statistic(one, pairs) for one in STATISTICS)) for g, pairs in sets.items()])
+            # A group too many counts as well, although it has no right numbers.
             for select, found in ((f"SELECT -1 AS g, {calls} FROM t{number}{where}", 1), (f"SELECT g, {calls} FROM t{number}{where} GROUP BY g", len(sets) - 1)):
-                file.query(f"SELECT count(*) AS n, count(*) FILTER (WHERE {close}) AS same FROM ({select}) AS p JOIN {name} AS q ON p.g = q.g", ["n int64", "same int64"], [[found, found]])
+                file.query(f"SELECT count(*) AS n, count(*) FILTER (WHERE {close}) AS same FROM ({select}) AS p LEFT JOIN {name} AS q ON p.g = q.g", ["n int64", "same int64"], [[found, found]])
 
 
 # Groups 3 and 4 have no row, or one, with a value in most columns. `id` orders the rows, and `k` has ties and NULLs.
