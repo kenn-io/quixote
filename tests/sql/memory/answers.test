@@ -43,13 +43,21 @@ SELECT count(*) AS n, sum(v * (i % 7))::BIGINT AS h FROM (SELECT i, sum(k) OVER 
 n int64  h int64
 2000     25644501
 
-# Too many rows to keep only the best ones.
-answers with 84 KiB
+# For a LIMIT of up to 2,048 rows a sort keeps only the best ones, as long as they fit.
+answers with 150 KiB
 query
 SELECT count(*) AS n, sum(i)::BIGINT AS h, sum(length(t))::BIGINT AS t FROM (SELECT i, t FROM a ORDER BY t, i LIMIT 1500)
 ----
 n int64  h int64  t int64
 1500     1495264  65164
+
+# For a larger one it sorts all rows.
+answers with 96 KiB
+query
+SELECT count(*) AS n, sum(i)::BIGINT AS h, sum(length(t))::BIGINT AS t FROM (SELECT i, t FROM a UNION ALL SELECT i + 2000, t FROM b ORDER BY t, i LIMIT 2500)
+----
+n int64  h int64  t int64
+2500     3491250  90550
 
 answers with 48 KiB
 query
