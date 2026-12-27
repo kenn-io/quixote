@@ -46,10 +46,9 @@ def literal(value):
 
 
 def differ(names):
-    """Quixote gives the second column with a name another one, and DuckDB does not. The columns of VALUES are col1, col2 here and col0, col1 there."""
+    """Quixote gives the second column with a name another one, and DuckDB does not."""
     seen, out = collections.Counter(), []
     for name, kind in names:
-        name = re.sub(r"^col(\d+)$", lambda number: f"col{int(number[1]) + 1}", name)
         out.append(f"{name}{f'_{seen[name]}' if seen[name] else ''} {kind}")
         seen[name] += 1
     return out
@@ -89,14 +88,14 @@ class File:
         """A query with this answer, in the form of rows_of()."""
         self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
-    def query(self, sql, names=None, rows=None, whole="int32", ordered=False):
+    def query(self, sql, names=None, rows=None, whole="int32", nosort=False):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others. A number such as 1
-        is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own has `whole` = "int64". `ordered` queries
-        have their rows in order without an ORDER BY."""
+        is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own has `whole` = "int64". With `nosort`
+        the rows have an order without ORDER BY."""
         outside = sql
         while outside != (outside := re.sub(r"\([^()]*\)", "", outside)):
             pass
-        order = "" if "ORDER BY" in outside else " nosort" if ordered else " rowsort"
+        order = "" if "ORDER BY" in outside else " nosort" if nosort else " rowsort"
         if rows is None and self.duckdb:
             answer = self.duckdb.sql(sql)
             wide = [kind == "HUGEINT" for kind in answer.types]

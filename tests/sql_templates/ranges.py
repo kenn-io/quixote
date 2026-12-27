@@ -1,4 +1,5 @@
 """The table functions range and generate_series, whose rows come in order. tests/python/test_sql_range.py has parameters."""
+import datetime
 import functools
 
 SETUP = "CREATE TABLE t AS SELECT * FROM (VALUES (1), (2), (3), (9)) AS v(k)"
@@ -21,10 +22,10 @@ DATES = ["DATE '2024-02-27', DATE '2024-03-02', INTERVAL 1 DAY", "DATE '2024-03-
          "DATE '2024-01-01', DATE '2024-02-01', INTERVAL '-1 month'", "DATE '2024-01-01', NULL, INTERVAL 1 DAY", "NULL, DATE '2024-01-01', INTERVAL 1 DAY",
          "NULL, DATE '2024-01-01', '1 day'", "DATE '2024-01-01', DATE '2024-01-01', NULL",
          "DATE '2024-01-01', DATE '2024-01-01', coalesce(NULL, NULL)", "DATE '2024-01-01', NULL, INTERVAL 0 DAY",
-         "TIMESTAMPTZ '2024-01-31 10:00+02', TIMESTAMPTZ '2024-04-30 10:00+00', INTERVAL 1 MONTH", "CAST('2024-01-01' AS TIMESTAMP(0)), CAST('2024-01-02' AS TIMESTAMP(0)), INTERVAL 7 HOUR"]
-# Years before 1 and the last day that a timestamp can hold, as numbers.
-FAR = ["DATE '0001-03-01', DATE '0002-01-01 (BC)', INTERVAL '-1 month'", "TIMESTAMP '294246-12-10', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 MONTH",
-       "TIMESTAMP '294247-01-09', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 DAY", "TIMESTAMP '290308-03-01 (BC)', TIMESTAMP '290308-01-01 (BC)', INTERVAL '-1 month'"]
+         "TIMESTAMPTZ '2024-01-31 10:00+02', TIMESTAMPTZ '2024-04-30 10:00+00', INTERVAL 1 MONTH", "CAST('2024-01-01' AS TIMESTAMP(0)), CAST('2024-01-02' AS TIMESTAMP(0)), INTERVAL 7 HOUR",
+         # Years before 1 and the last day that a timestamp can hold.
+         "DATE '0001-03-01', DATE '0002-01-01 (BC)', INTERVAL '-1 month'", "TIMESTAMP '294246-12-10', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 MONTH",
+         "TIMESTAMP '294247-01-09', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 DAY", "TIMESTAMP '290308-03-01 (BC)', TIMESTAMP '290308-01-01 (BC)', INTERVAL '-1 month'"]
 
 QUERIES = [
     "SELECT count(*) AS c, min(n) AS a, max(n) AS b FROM generate_series(9223372036854475807, 9223372036854775807) n",
@@ -55,6 +56,21 @@ QUERIES = [
     "SELECT count(*) AS n FROM range(year(CURRENT_DATE), year(CURRENT_DATE) + 5)",
     # A column of that name in another table does not count.
     "SELECT count(*) AS n, min(d) > DATE '2021-01-01' AS b FROM (SELECT DATE '2020-01-01' AS current_date) t, range(CURRENT_DATE - 2, CURRENT_DATE, INTERVAL 1 DAY) r(d)"]
+
+# Over the rows of a table: in FROM, and below unnest, where no list is made.
+OF_COLUMNS = [
+    "SELECT * FROM t, range(t.n)", "SELECT * FROM t, range(t.n) r", "SELECT * FROM t, range(t.n) r(i)", "SELECT id, range FROM t, range(n) r", "SELECT id, r.range FROM t, range(n) r",
+    "SELECT id, i FROM t, LATERAL generate_series(id, id + n, 2) g(i)", "SELECT id, i FROM t CROSS JOIN main.range(20, id, step) r(i)", "SELECT id, i FROM t, range(id, 20, step) r(i)",
+    "SELECT id, i FROM t LEFT JOIN range(t.n) r(i) ON true", "SELECT id, i FROM t LEFT JOIN range(t.n) r(i) ON i > 1", "SELECT id, i FROM t JOIN range(t.n) r(i) ON i > 1",
+    "SELECT id, day FROM t, generate_series(d, d + n, INTERVAL 1 DAY) g(day)", "SELECT id, day::DATE AS x FROM t, generate_series(d, DATE '2024-05-31', INTERVAL 1 MONTH) g(day)",
+    "SELECT t.id, m, i FROM t JOIN u ON t.id = u.id, range(t.n * u.m) r(i)", "SELECT id, a, b FROM t, range(n) x(a), range(a + 1) y(b)", "SELECT id, i, o FROM t, range(t.n) WITH ORDINALITY r(i, o)",
+    "SELECT * FROM range(3) WITH ORDINALITY", "SELECT * FROM generate_series(9, 1, -3) WITH ORDINALITY AS g(v, place)", "SELECT id, i, o FROM t LEFT JOIN range(t.n) WITH ORDINALITY r(i, o) ON true",
+    "SELECT * FROM range((SELECT max(n) FROM t)) r(i)", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM range(t.n) r(i) WHERE i = 2)", "SELECT id FROM t WHERE 2 IN (SELECT * FROM generate_series(1, t.n))",
+    "SELECT id, (SELECT count(*) FROM range(t.n) a, generate_series(1, t.n) b WHERE a.range < b.generate_series) AS c FROM t",
+    "SELECT id, unnest(range(n)) AS a, unnest(l) AS b, unnest(generate_series(id, 0, -9)) AS c, name FROM t", "SELECT unnest(range(n)) AS a, name FROM t WHERE id % 3 = 1",
+    "SELECT unnest(range(n)) + id AS a, count(*) AS c FROM t GROUP BY a", "SELECT count(*) AS c FROM t, range(id * 5000)", "SELECT count(a) AS c, sum(a) AS s FROM (SELECT unnest(range(id, id * 1000, 200)) AS a FROM t)",
+    "SELECT unnest(range(9223372036854775800 + n, 9223372036854775807, 3)) AS a FROM t", "SELECT unnest(generate_series(n, -9223372036854775807, -9223372036854775807)) AS a FROM t",
+    "SELECT unnest(range(range)) AS a FROM range(5)", "SELECT id, unnest(CASE WHEN id > 9 THEN range(n) END) AS a FROM t", "SELECT id, unnest(range(n) || [7]) AS a FROM t"]
 
 MONTH = "DATE '2024-01-01', DATE '2024-02-01'"
 ERRORS = {
@@ -88,13 +104,15 @@ ERRORS = {
         "SELECT range FROM range(3) r, (SELECT 7 AS range) t", "SELECT 1 FROM range(3) r JOIN (SELECT 7 AS range, 1 AS k) t ON range = k"],
     ("Invalid", "'r' must appear in the GROUP BY clause"): ["SELECT r, count(*) FROM range(3) r GROUP BY range"],
     ("Invalid", "'range' must appear in the GROUP BY clause"): ["SELECT range, count(*) FROM range(3) r GROUP BY r"],
-    ("NotImplemented", "unknown table function"): ["SELECT * FROM ranges(3)"]}
+    ("NotImplemented", "unknown table function"): ["SELECT * FROM ranges(3)"],
+    # The planner gives range another name in FROM, with two of them in front.
+    ("NotImplemented", "unknown SQL function"): [f"SELECT {'_' * count}range(3)" for count in (1, 3, 4, 400_000)]}
 
 
-def series(arguments, column, file):
+def series(arguments, file):
     for function in ("range", "generate_series"):
         for one in arguments:
-            file.query(f"SELECT {column.format(function)} FROM {function}({one})", ordered=True)
+            file.query(f"SELECT * FROM {function}({one})", nosort=True)
 
 
 def queries(file):
@@ -106,11 +124,22 @@ def queries(file):
     file.query("SELECT max(k) AS m FROM range", whole="int64")
 
 
+def of_columns(file):
+    file.table("t", {"id": "BIGINT", "n": "INTEGER", "step": "BIGINT", "d": "DATE", "name": "VARCHAR", "l": "BIGINT[]"}, [
+        (i, None if i % 9 == 4 else i % 7 - 1, None if i % 11 == 3 else (-3, -1, 1, 2, 5)[i % 5], None if i % 8 == 5 else str(datetime.date(2024, 1, 31) + datetime.timedelta(days=3 * i)), f"name {i}",
+         None if i % 6 == 2 else [i] * (i % 4)) for i in range(40)])
+    file.table("u", {"id": "BIGINT", "m": "BIGINT"}, [(0, 2), (3, 1), (5, 3), (17, None)])
+    for query in OF_COLUMNS:
+        file.query(query)
+    # The rows of the table come in its order, and those of a series in theirs.
+    file.query("SELECT id, i FROM t, range(id, id + 3) r(i)", ["id int64", "i int64"], [(i, i + j) for i in range(40) for j in range(3)], nosort=True)
+    file.query("SELECT id, i FROM t, range(n) r(i) LIMIT 4", ["id int64", "i int64"], [(2, 0), (3, 0), (3, 1), (5, 0)], nosort=True)
+
+
 def refusals(file):
     file.statement(SETUP)
     for (kind, message), statements in ERRORS.items():
         file.refused(kind, message, *statements)
 
 
-FILES = {"numbers": functools.partial(series, SERIES, "*"), "dates": functools.partial(series, DATES, "*"),
-         "far_dates": functools.partial(series, FAR, "epoch_ms({}) AS ms"), "queries": queries, "refusals": refusals}
+FILES = {"numbers": functools.partial(series, SERIES), "dates": functools.partial(series, DATES), "queries": queries, "of_columns": of_columns, "refusals": refusals}

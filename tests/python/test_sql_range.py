@@ -15,6 +15,16 @@ def test_one_column_in_order_without_nulls():
     assert table.column(0).to_pylist() == list(range(0, 1500000, 3))
 
 
+def test_long_series_need_no_memory():
+    limit = 32 << 20
+    with make_runtime(cpu_threads=2, memory_limit=2 * limit) as runtime, qe.Session(runtime, query_memory_limit=limit) as session:
+        session.register("t", pa.table({"id": range(40)}))
+        # 80 million elements of 8 bytes, and many more that nobody reads.
+        for sql, answer in {"SELECT count(i) AS a, min(i) AS b, max(i) AS c FROM t, range(id, id + 2000000) r(i)": [{"a": 80_000_000, "b": 0, "c": 2_000_038}],
+                            "SELECT unnest(range(id, 1000000000000000)) AS i FROM t LIMIT 3": [{"i": 0}, {"i": 1}, {"i": 2}]}.items():
+            assert pa.table(session.sql(sql).collect()).to_pylist() == answer
+
+
 def test_parameters():
     dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc
