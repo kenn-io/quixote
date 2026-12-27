@@ -95,6 +95,42 @@ void TooManyStates() {
     CHECK(Values(engine.Select(MakeTable(texts), {s.RegexpLike("[ab]*a[ab]{14}c")}, limit)) == want);
 }
 
+// A replacement reads a text that the query has computed, and another computed text beside it can use the same memory again. A
+// text without a match is handed on as it is. All texts together take several blocks of 1 MiB, or fit into one.
+void ComputedTexts() {
+  Engine engine(2);
+  const auto change = [](std::string text, int (*to)(int)) { for (auto& c : text) c = static_cast<char>(to(c)); return text; };
+  for (const size_t length : {0, 1, 7, 8, 40, 256, 3000}) {
+    Texts texts, one, all, part;
+    for (size_t r = 0; r < (length > 256 ? 700 : 6000); ++r) {
+      const auto number = std::to_string(r), pad = std::string(length, 'X');
+      texts.push_back(r % 3 ? "HTTP://WWW.HOST-" + number + ".EXAMPLE/" + pad : r % 2 ? "" : "NO-MATCH-" + number + "-" + pad);
+      const auto lower = change(texts.back(), std::tolower), beside = "|" + texts.back();
+      one.push_back((r % 3 ? "host-" + number + ".example" : lower) + beside);
+      std::string dashes;
+      for (const char c : lower) dashes += c == 'x' ? "--" : std::string(1, c);
+      all.push_back(dashes + beside), part.push_back((r % 3 ? "host-" + number + ".example" : "") + beside);
+    }
+    const auto table = MakeTable(texts);
+    const auto lower = s.Lower(), beside = Lit("|").Concat(s.Lower().Upper());
+    const std::string host = R"(^https?://(?:www\.)?([^/]+)/.*$)";
+    for (const auto& condition : {std::optional<Expr>(), std::optional(s.ByteLength().Greater(Lit(int64_t{0})))}) {
+      const auto rows = [&](Texts want) {
+        if (condition) std::erase(want, "|");
+        return want;
+      };
+      const auto run = [&](const Expr& value) {
+        auto query = engine.session.FromTable(table);
+        if (condition) query = query.Filter(*condition);
+        return Strings(query.Select({value}).Collect());
+      };
+      CHECK(run(lower.RegexpReplace(host, R"(\1)").Concat(beside)) == rows(one));
+      CHECK(run(lower.RegexpReplace("x", "--", true).Concat(beside)) == rows(all));
+      CHECK(run(lower.RegexpExtract(host, 1).Concat(beside)) == rows(part));
+    }
+  }
+}
+
 // The first text is long enough for the table to pay. The columns after the pattern need most of the memory.
 void LeavesMemory() {
   const auto table = MakeTable(Draw(3000, "ab", [](size_t r) { return r ? 60 : 9000; }));
@@ -165,6 +201,7 @@ void LongResults() {
 int main() {
   RUN(NotUtf8());
   RUN(TooManyStates());
+  RUN(ComputedTexts());
   RUN(LeavesMemory());
   RUN(ManyThreads());
   RUN(Work());

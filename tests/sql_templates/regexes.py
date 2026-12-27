@@ -21,7 +21,9 @@ def table(file, name, texts):
 def ask(file, name, pattern, rewrite="-", group=0):
     pattern = pattern.replace("\n", r"\n").replace("${", "(?:$){")  # ${ is a loop in a test file.
     calls = {"m": f"regexp_matches(s, '{pattern}')::VARCHAR", "e": f"regexp_extract(s, '{pattern}', {group})",
-             "r": f"regexp_replace(s, '{pattern}', '{rewrite}')", "g": f"regexp_replace(s, '{pattern}', '{rewrite}', 'g')"}
+             "r": f"regexp_replace(s, '{pattern}', '{rewrite}')", "g": f"regexp_replace(s, '{pattern}', '{rewrite}', 'g')",
+             # Of a text that the query computes, beside another one.
+             "c": f"regexp_replace(s || 'b', '{pattern}', '{rewrite}', 'g') || replace(s, 'a', 'bb')"}
     # Now and then without some rows, so that the others are not beside each other.
     where = file.random.choice(["", "", " WHERE i % 5 <> 2", " WHERE i % 7 = 3"])
     file.query(f"SELECT count(*) FILTER (WHERE regexp_matches(s, '{pattern}')) AS n, "

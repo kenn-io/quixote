@@ -481,14 +481,15 @@ void TextKeys() {
     Engine engine(from_source, 2);
     const auto sql = "SELECT lower(a) AS k, nullif(b, '') AS b, count(*) AS n, max(i) AS last FROM t GROUP BY 1, 2";
     const auto got = engine.Sql(sql, {{"t", table}}).Collect({.memory_limit = 96 * M, .max_contexts = 2, .profile = true});
-    CHECK(got.num_rows() == want.size());
+    auto left = want;  // Each group comes once, and none is missing.
     for (const auto& batch : got.batches())
       for (uint64_t r = 0; r < batch.num_rows(); ++r) {
         const auto columns = detail::Columns(batch);
         const auto cell = [&](size_t c) { return Show(batch.schema().fields[c].type, columns[c], r); };
-        const auto& [n, last] = want.at({cell(0), cell(1) == "NULL" ? "" : cell(1)});
-        CHECK(cell(2) == std::to_string(n) && cell(3) == std::to_string(last));
+        const auto group = left.extract({cell(0), cell(1) == "NULL" ? "" : cell(1)});
+        CHECK(group && cell(2) == std::to_string(group.mapped().first) && cell(3) == std::to_string(group.mapped().second));
       }
+    CHECK(left.empty());
   }
 }
 

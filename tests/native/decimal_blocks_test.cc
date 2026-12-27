@@ -2,6 +2,8 @@
 // Arithmetic between DECIMAL columns over blocks of rows, and sums of products. The engine computes in 64 bits where all
 // numbers of a block fit, so there are columns of small and of large numbers, with and without nulls. The same program is
 // built a second time with QUIXOTE_ROWS_FROM_PARQUET, where decimals come in 4 or 8 bytes.
+#include <set>
+
 #include "block_rows.h"
 
 namespace blocks {
@@ -89,10 +91,13 @@ void Totals() {
   for (const auto& value : values)
     for (const auto& filter : filters) {
       std::vector<Value> totals(groups + 1);  // The last one is that of all.
+      std::set<int64_t> present;                // The groups that have a row, also if their total is null.
       bool fail = false;
       for (size_t r = 0; r < 1100; ++r) {
         const auto x = value.value(r);
-        if (!True(filter.value(r)) || !x.kind) continue;
+        if (!True(filter.value(r))) continue;
+        present.insert(static_cast<int64_t>(r % groups));
+        if (!x.kind) continue;
         fail |= x.kind == Value::Fails;
         for (const auto g : {r % groups, size_t{groups}})
           if (x.kind != Value::Fails && totals[g].kind != Value::Fails) totals[g] = totals[g].kind ? Add(totals[g], x, 1) : x;
@@ -111,7 +116,8 @@ void Totals() {
                 const auto columns = detail::Columns(batch);
                 const auto& type = batch.schema().fields[1].type;
                 const auto x = detail::CellAt(type, columns[1], r);
-                got.emplace(detail::CellAt(Type::Int64, columns[0], r).number, x.valid ? N(x.number, type.scale()) : null);
+                // No group comes twice.
+                CHECK(got.emplace(detail::CellAt(Type::Int64, columns[0], r).number, x.valid ? N(x.number, type.scale()) : null).second);
               }
           } catch (const EngineError& error) {
             if (std::string_view(error.what()).find("overflow") == std::string_view::npos) throw;
@@ -123,7 +129,9 @@ void Totals() {
             if (x.kind != want.kind || (x.kind && blocks::Compare(x, want)))
               throw std::runtime_error(sql + " is wrong in group " + std::to_string(g));
           }
-          if (!grouped && !failed) CHECK(got.size() == 1);
+          std::set<int64_t> found;
+          for (const auto& [g, _] : got) found.insert(g);
+          if (!failed && found != (grouped ? present : std::set<int64_t>{0})) throw std::runtime_error(sql + " has other groups");
         }
       }
     }
