@@ -125,6 +125,38 @@ void EveryCompression(Codec codec, const char* name) {
   }
 }
 
+// Runs that end before, on and after each whole block of a kernel, inside a batch and across several. A run that covers a whole
+// batch is a constant and no list of entries.
+void RunsOfEveryLength() {
+  std::vector<size_t> lengths;
+  for (size_t n = 1; n < 72; ++n) lengths.push_back(n);
+  lengths.insert(lengths.end(), {1023, 1024, 1025, 3000});
+  Random random(5);
+  std::vector<PageColumn> all;
+  std::vector<Cells> cells;
+  for (const auto& kind : Kinds()) {
+    std::vector<std::string> pool;
+    for (int i = 0; i < 9; ++i) pool.push_back(kind.any(random));
+    auto& column = all.emplace_back(PageColumn{kind.type, {}, CodingFor(kind.type, Coding::Dictionary)});
+    auto& expected = cells.emplace_back();
+    for (const auto length : lengths)
+      for (size_t i = 0; i < length; ++i) column.values.emplace_back(pool[length % pool.size()]), expected.push_back(kind.result(*column.values.back()));
+  }
+  const auto check = [&](const std::vector<PageColumn>& columns, const auto& want) {
+    Session session(MakeTestRuntime({.cpu_threads = 1}));
+    const auto table = ScanParquet(session, {InMemory(MakeFile(columns, {.runs = true}))}).Collect();
+    for (size_t c = 0; c < columns.size(); ++c) CHECK(CellsOf(table, c) == want(c));
+  };
+  check(all, [&](size_t c) { return cells[c]; });
+  std::vector<size_t> whole{1023, 1031, 2049};
+  for (size_t rows = 8; rows < 42; ++rows) whole.push_back(rows);
+  for (const auto rows : whole) {
+    auto same = all;
+    for (auto& column : same) column.values.assign(rows, column.values[0]);
+    check(same, [&](size_t c) { return Cells(rows, cells[c][0]); });
+  }
+}
+
 // Our writer has to keep every value as well. It chooses the encodings itself.
 void OurWriter() {
   const auto folder = MakeTestDirectory("quixote-encodings");
@@ -196,6 +228,7 @@ int main() {
   for (const auto coding : kCodings)
     for (const bool version_2 : {false, true}) RUN(EveryType(coding, version_2));
   for (const auto& [codec, name] : {std::pair{Codec::SNAPPY, "snappy"}, {Codec::GZIP, "gzip"}, {Codec::LZ4_RAW, "lz4"}, {Codec::ZSTD, "zstd"}}) RUN(EveryCompression(codec, name));
+  RUN(RunsOfEveryLength());
   RUN(OurWriter());
   RUN(SmallNumbersOfWideDecimals());
   RUN(NoValues());
