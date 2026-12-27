@@ -206,7 +206,8 @@ class Joins {
     const auto rows = Run(Without()[1], limit, type, false).first;
     Check(rows == Expected(partners_, shape_.right.size(), type, false), Name(type, false, limit) + (rows ? "" : ": too little memory"));
   }
-  // On disk the rows come in another order. Such a join takes much longer, most of all with several workers and a condition.
+  // On disk the rows come in another order. Such a join takes much longer, most of all with the condition and four workers. It
+  // only has several threads for itself if each has 2 MiB of the limit, so if there are 90,000 right rows.
   void OnDisk(const std::vector<JoinType>& types = {JoinType::Full}, bool both = false) const {
     for (const auto type : types)
       for (const bool condition : {false, true}) {
@@ -256,7 +257,7 @@ class Joins {
   }
   static const std::array<std::shared_ptr<Runtime>, 2>& With() {
     static const Directory directory;
-    static const std::array runtimes{MakeTestRuntime({1, 1, 1 << 30, directory.path}), MakeTestRuntime({4, 1, 1 << 30, directory.path})};
+    static const std::array runtimes{MakeTestRuntime({1, 1, 1 << 30, directory.path}), MakeTestRuntime({4, 4, 1 << 30, directory.path})};
     return runtimes;
   }
   static void Check(bool good, const std::string& what) { if (!good) throw std::runtime_error(what); }
