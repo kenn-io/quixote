@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Queries whose memory is enough for what they need, but not for all that they could take: the rows that a filter leaves and not the
 // whole column, one winner and not each that there was, a constant and not one for each row.
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -27,16 +28,21 @@ struct OneThread {
   }
 };
 
+// With more than 18 digits a value takes 128 bits in the engine, and here ten bytes with the highest first.
 PageColumn Decimals(const std::string& name, int precision, std::vector<std::optional<std::string>> values) {
-  auto type = PageType(name, Physical::INT64, true);
+  const bool wide = precision > 18;
+  auto type = PageType(name, wide ? Physical::FIXED_LEN_BYTE_ARRAY : Physical::INT64, true);
+  if (wide) type.__set_type_length(10);
+  for (auto& value : values)
+    if (wide && value) { std::ranges::reverse(*value); value->insert(0, 2, '\0'); }
   type.__set_converted_type(Converted::DECIMAL);
   type.__set_precision(precision);
   type.__set_scale(2);
   return {std::move(type), std::move(values)};
 }
 
-// The condition reads a page of 256 KiB. Both factors of all rows take 512 KiB more, and their levels and validity over 64 KiB. One
-// row has both.
+// The condition reads a page of 256 KiB. Both factors of all rows take 512 KiB more, 768 KiB if one is wide, and their levels and
+// validity over 64 KiB. One row has both.
 void ProductsOfTheRowsOfAFilter() {
   constexpr size_t kRows = 32768;
   std::vector<int64_t> ids;
@@ -46,7 +52,7 @@ void ProductsOfTheRowsOfAFilter() {
   small.type.__set_converted_type(Converted::DECIMAL);
   small.type.__set_precision(9);
   small.type.__set_scale(0);
-  const auto file = MakeFile({Integers("i", ids), small, Decimals("p", 15, one(225)), Decimals("r", 15, one(40)), Decimals("wide", 18, one(225))});
+  const auto file = MakeFile({Integers("i", ids), small, Decimals("p", 15, one(225)), Decimals("r", 15, one(40)), Decimals("wide", 22, one(225))});
   for (const uint64_t kib : {500, 560, 620, 680, 740, 800, 860, 1000, 1400})
     for (const std::string sum : {"p * r", "p * (1 - r)", "wide * r"})
       for (const std::string condition : {"i = 0", "d = 0", "d >= 0 AND d < 1"}) {
