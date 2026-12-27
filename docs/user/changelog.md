@@ -95,7 +95,9 @@ an error.
 In 0.5.1 or earlier releases:
 
 - A query with `IN`, `EXISTS` or a join over a Parquet file could stand still for ever. Rare, since 0.2.0 (#847).
-- An `INSERT` with about 10,000 rows of `VALUES` ended the process (#601).
+- An `INSERT` with about 10,000 rows of `VALUES` ended the process (#601). 200,000 rows with 5 columns in one statement work now.
+- A statement of about a kilobyte with deeply nested `IN` lists of tuples could plan without end and take all memory. Now it is an
+  error (#1089, #1098).
 - `count(DISTINCT x)` in groups, and joins, could crash or never end at the memory limit (#518, #525).
 - `SELECT DISTINCT` and counts over whole numbers could fail for want of memory although they have a spill directory, if a NULL
   or a far away number came late. With 8 threads and 24 to 48 MiB, 33 of 36 runs failed (#900).
