@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search", "pairs_of_types"]
+TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search", "pairs_of_types", "join_names"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
@@ -84,6 +84,11 @@ class File:
             self.parts.append(f"query same\n{sql}\n")
         else:
             self.parts.append("\n".join([f"query{'' if ordered else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
+
+    def refused(self, kind, message, *statements, form="{}"):
+        """Statements that all have to fail in this way, or the parts of them that stand in the {} of `form`."""
+        for one in statements:
+            self.parts.append(f"statement error {kind}\n{form.replace('{}', one)}\n----\n{message}\n")
 
     def all(self, **dimensions):
         """Every combination of the values."""
