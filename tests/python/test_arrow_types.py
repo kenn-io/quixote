@@ -85,6 +85,14 @@ def test_types_that_the_engine_does_not_have(session):
             session.from_arrow(pa.record_batch({"v": column}))
 
 
+def test_an_index_behind_the_last_value_of_a_dictionary(session):
+    for values in (pa.array([1.5, 2.5]), pa.array(["a", "b"]), pa.array(["a", "b"], pa.string_view())):
+        for index in (2, 127, -1):
+            column = pa.DictionaryArray.from_arrays(pa.array([0, index, 1], pa.int8()), values, safe=False)
+            with pytest.raises(ValueError, match="dictionary index out of range"):
+                session.from_arrow(pa.record_batch({"v": column}))
+
+
 def test_a_default_takes_the_type_of_the_column(session, subtests):
     for kind, values, default, stored in [
         (pa.string(), ["é", None, "x"], "none", "none"), (pa.large_string(), ["é", None, "x"], "none", "none"), (pa.large_binary(), [b"\xff", None, b"x"], b"\x00none", b"\x00none"),

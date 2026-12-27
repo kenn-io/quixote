@@ -5,6 +5,7 @@ import datetime as dt
 from decimal import Decimal as D, ROUND_HALF_UP, localcontext
 import itertools
 import math
+import struct
 
 import pyarrow as pa
 
@@ -57,6 +58,21 @@ def rounding(file):
     sql = f"SELECT nr, {', '.join(f'round(x, {many}) AS r{k}' for k, many in enumerate(digits))} FROM t"
     file.table_of(sql + " ORDER BY nr", whole)
     file.table_of(sql + " WHERE nr % 3 <> 1 ORDER BY nr", whole.take([nr for nr in range(len(x)) if nr % 3 != 1]))
+
+    # A FLOAT is rounded by its own digits, and then to the nearest FLOAT.
+    def nearest(value):
+        near, = struct.unpack("I", struct.pack("f", abs(value)))
+        some = [(struct.unpack("f", struct.pack("I", bits))[0], bits % 2) for bits in range(max(near - 1, 0), near + 2)]
+        return math.copysign(min(some, key=lambda one: (abs(D(one[0]) - abs(value)), one[1]))[0], value)
+
+    singles = [0.0, 0.125, 1.25, 2.5, 2.675, 0.15, 99.5, 16777215.0, 2.0**63, 3.342e38, 2.0**-149, 2.0**-127, *(struct.unpack("f", struct.pack("I", file.random.randrange(0x7F7F0000)))[0] for _ in range(300))]
+    singles = [signed for single in singles for near in struct.unpack("f", struct.pack("f", single)) for signed in (near, -near)] + [math.inf, -math.inf, math.nan, None]
+    digits = [-40, -38, -17, -1, 0, 1, 2, 9, 12, 13, 38, 45, 100]
+    with localcontext() as context:
+        context.prec = 300
+        rounded = {f"r{k}": pa.array([one if one is None or not math.isfinite(one) else nearest(D(one).quantize(D(1).scaleb(-many), ROUND_HALF_UP)) for one in singles], pa.float32()) for k, many in enumerate(digits)}
+    file.arrow("singles", table(x=(pa.float32(), singles)))
+    file.table_of(f"SELECT nr, {', '.join(f'round(x, {many}) AS r{k}' for k, many in enumerate(digits))} FROM singles ORDER BY nr", pa.table({"nr": pa.array(range(len(singles)), pa.int64()), **rounded}))
 
     some = ["-125.500", "-1.250", "-0.500", "0.000", "0.500", "1.250", "125.500", None]
     file.arrow("v", table(x=(pa.float64(), [one and float(one) for one in some]), d=(pa.decimal128(7, 3), [one and D(one) for one in some])))

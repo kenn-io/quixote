@@ -99,11 +99,17 @@ void AveragesInTheMemoryOfSums() {
   }
 }
 
-// The three best of 32,768 rows, whose order takes most of the memory: only the part of it that the rows need stays for the output.
-void OrderOfAFewRows() {
+// A limit of up to 2,048 rows keeps only the best ones so far. A larger one sorts all rows, and then only its part of the order stays, as the
+// output needs room, too.
+void OrderOfTheRowsOfALimit() {
   OneThread one;
   one.session.Execute("CREATE TABLE t AS SELECT i AS x FROM range(32768) AS r(i)");
   CHECK(one.Run(one.session.Sql("SELECT x FROM t ORDER BY x DESC LIMIT 3"), 480) == (std::vector<std::string>{"32767", "32766", "32765"}));
+  one.session.Execute("CREATE TABLE more AS SELECT i, i % 7 AS a, i % 5 AS b, i * 7919 % 6000 AS mixed, repeat('x', 40) || i AS s FROM range(6000) AS r(i)");
+  for (const std::string order : {"a, b, i", "mixed"}) {
+    const auto rows = one.Run(one.session.Sql("SELECT * FROM more ORDER BY " + order + " LIMIT 2100"), 256);
+    CHECK(rows.size() == 2100 && rows[0].starts_with("0|0|0|0|"));
+  }
 }
 
 // Wherever the memory ends while the table of the groups grows, the query gives all of it back.
@@ -122,6 +128,6 @@ int main() {
   RUN(OnlyTheLastWinnerStays());
   RUN(CastsOfConstants());
   RUN(AveragesInTheMemoryOfSums());
-  RUN(OrderOfAFewRows());
+  RUN(OrderOfTheRowsOfALimit());
   RUN(GroupsOfTextsWithTooLittleMemory());
 }

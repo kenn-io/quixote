@@ -64,9 +64,10 @@ def uses(name, file):
         for value in "xy":
             file.query(f"SELECT nr, {value} FROM more ORDER BY {value} {order}, nr LIMIT 7 OFFSET 2")
             file.query(f"SELECT {value} FROM more WHERE nr % 7 <> 2 ORDER BY {value} {order} LIMIT 40")
-    # For most of the rows a sort of all takes less than a heap.
-    for limit in (ROWS - 50, ROWS + 1):
-        file.query(f"SELECT nr, x FROM t ORDER BY x DESC, nr LIMIT {limit}")
+    # A limit of more than 2,048 rows sorts all of them, and has another way for keys with few values. Which of equal rows it takes does not show.
+    for limit in (2100, 3001, "2100 OFFSET 300"):
+        file.query(f"SELECT x, fifth, count(*) AS n FROM (SELECT x, nr % 5 AS fifth FROM more ORDER BY x DESC, fifth LIMIT {limit}) AS q GROUP BY x, fifth ORDER BY x, fifth")
+        file.query(f"SELECT count(*) AS n, min(nr) AS first, sum(nr)::BIGINT AS s FROM (SELECT nr FROM more ORDER BY y, nr LIMIT {limit}) AS q")
     calls = ["lag(y) OVER w", "lead(y, 2) OVER w", "first_value(y) OVER w", "last_value(y) OVER w", "min(y) OVER w", "max(y) OVER w", "count(y) OVER w", "row_number() OVER w"]
     file.query(f"SELECT nr, {', '.join(f'{call} AS w{k}' for k, call in enumerate(calls))} FROM t WINDOW w AS (PARTITION BY x ORDER BY nr) ORDER BY nr")
     file.query("SELECT nr, rank() OVER w AS r, dense_rank() OVER w AS d, count(*) OVER w AS n FROM t WINDOW w AS (PARTITION BY nr % 2 ORDER BY x) ORDER BY nr")

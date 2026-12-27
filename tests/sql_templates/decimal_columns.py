@@ -43,7 +43,7 @@ def products(name, nulls, file):
     file.parquet("t", table, store_decimal_as_integer=True, use_dictionary=False, row_group_size=1500, compression="none")
     file.parquet("coded", table, store_decimal_as_integer=True, row_group_size=700)
     conditions = {"": lambda i: True, " WHERE f >= 0 AND f < 7": lambda i: True, " WHERE f >= 1 AND f < 3": lambda i: 1 <= f[i] < 3, " WHERE f = 2": lambda i: f[i] == 2, " WHERE f < 0": lambda i: False,
-                  " WHERE i = 77": lambda i: i == 77, " WHERE i < 1000 AND f = 1": lambda i: i < 1000 and f[i] == 1, " WHERE i < 1000 AND i % 3 = 1": lambda i: i < 1000 and i % 3 == 1}
+                  " WHERE i = 77": lambda i: i == 77, " WHERE i < 1": lambda i: i < 1, " WHERE i < 1500 AND i > 1498": lambda i: i == 1499, " WHERE i < 1000 AND f = 1": lambda i: i < 1000 and f[i] == 1, " WHERE i < 1000 AND i % 3 = 1": lambda i: i < 1000 and i % 3 == 1}
     calls = ", ".join(f"sum({sql}) AS s{n}" for n, sql in enumerate(SUMS)) + ", sum(a) AS whole, avg(a) AS mean, count(a) AS n"
     kinds = [*(f"s{n} decimal128(38, {2 * scale})" for n in range(len(SUMS))), f"whole decimal128(38, {scale})", "mean float64", "n int64"]
 
@@ -73,6 +73,9 @@ def refused(file):
         file.query(f"SELECT sum(CASE WHEN a < 2 THEN {large} ELSE 0 END) AS s FROM t{digits}", ["s decimal128(38, 1)"], [[f"{12 * 10**35 - 1}.0"]])
         file.query(f"SELECT sum({large}) AS s FROM t{digits} WHERE f = 1", ["s decimal128(38, 1)"], [[f"{12 * 10**35 - 1}.0"]])
         file.refused("Invalid", "decimal arithmetic overflow", f"SELECT sum({large}) FROM t{digits}", f"SELECT f, sum({large}) FROM t{digits} GROUP BY f", f"SELECT sum({large}) FROM t{digits} WHERE f = 0")
+        # The difference alone is too large, although the product would be 0.
+        file.parquet(f"less{digits}", pa.table({"a": pa.array([Decimal(0)], pa.decimal128(digits, 0)), "b": pa.array([Decimal(-1)], pa.decimal128(digits, 1)), "f": [0]}), store_decimal_as_integer=True)
+        file.refused("Invalid", "decimal arithmetic overflow", *(f"SELECT sum(a * ({'9' * 37}.9 - b)) FROM less{digits}{where}" for where in ("", " WHERE f = 0", " GROUP BY f")))
 
 
 # Shorter and longer than the scale of a column, and one that DECIMAL(38,10) cannot hold.

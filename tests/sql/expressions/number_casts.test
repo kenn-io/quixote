@@ -57,3 +57,38 @@ SELECT CAST('9007199254740991.0' AS DOUBLE)::VARCHAR AS a, CAST('0.3000000000000
 ----
 a utf8              b utf8               c utf8                   d utf8
 9007199254740991.0  0.30000000000000004  1.7976931348623157e+308  2024-01-02
+
+# A FLOAT is the nearest one to all digits of a decimal. The first number is just in the middle between 1 and the next FLOAT and takes the even
+# one, the second is above it, by less than a DOUBLE can tell.
+query
+SELECT d, d::REAL AS single, d::VARCHAR::REAL AS from_text, d::DOUBLE::REAL AS twice, (-d)::REAL AS negative FROM (VALUES (1.0000000596046447753906250000000000000), (1.0000000596046447753906250000000000001), (1.0000000596046447753906249999999999999), (NULL)) v(d)
+ORDER BY d NULLS LAST
+----
+d decimal128(38, 37)                     single float32  from_text float32  twice float32  negative float32
+1.0000000596046447753906249999999999999  1.0             1.0                1.0            -1.0
+1.0000000596046447753906250000000000000  1.0             1.0                1.0            -1.0
+1.0000000596046447753906250000000000001  1.0000001       1.0000001          1.0            -1.0000001
+NULL                                     NULL            NULL               NULL           NULL
+
+query
+SELECT 9999999999999999999999999999999999999.9::REAL AS most, (-9999999999999999999999999999999999999.9)::REAL AS least, 0.00000000000000000000000000000000000001::REAL AS small
+----
+most float32  least float32  small float32
+1e+37         -1e+37         1e-38
+
+# And a decimal has the digits of the FLOAT itself, rounded to its scale. DuckDB multiplies as a DOUBLE.
+skipif duckdb
+query
+SELECT x, x::DECIMAL(38,30) AS wide, x::DECIMAL(9,2) AS narrow FROM (VALUES (1.25::REAL), (-19.75::REAL), (0.1::REAL), (0::REAL), (NULL::REAL)) v(x) ORDER BY x NULLS LAST
+----
+x float32  wide decimal128(38, 30)             narrow decimal128(9, 2)
+-19.75     -19.750000000000000000000000000000  -19.75
+0.0        0.000000000000000000000000000000    0.00
+0.1        0.100000001490116119384765625000    0.10
+1.25       1.250000000000000000000000000000    1.25
+NULL       NULL                                NULL
+
+statement error Invalid
+SELECT 1e300::DOUBLE::REAL
+----
+a value does not fit float32
