@@ -80,8 +80,12 @@ class File:
         else:
             self.parts.append("\n".join([f"query{'' if ordered else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
 
+    def all(self, **dimensions):
+        """Every combination of the values."""
+        return [dict(zip(dimensions, values)) for values in itertools.product(*dimensions.values())]
+
     def some(self, count, **dimensions):
-        """Combinations of values, and as many as asked for if there are more. Each value is in at least one of them."""
+        """So many combinations of the values, or all if there are no more. Each value is in at least one of them."""
         whole = list(itertools.product(*dimensions.values()))
         if len(whole) > count:
             most = max(map(len, dimensions.values()))
