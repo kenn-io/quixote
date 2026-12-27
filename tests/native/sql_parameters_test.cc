@@ -128,6 +128,22 @@ void LimitsStandForTheirNumbers(Session& session) {
   CHECK(fails(ErrorCode::Invalid, "\n\n   SELECT nothing FROM few LIMIT ?", {Value::Int64(1)}).starts_with("SQL error at line 3, column 11: "));
 }
 
+// A column without a name has that of its expression in the text, short or long, also if a limit has its number later.
+void ColumnsWithoutANameKeepTheirText(Session& session) {
+  const auto names = [](const Schema& schema) {
+    std::vector<std::string> out;
+    for (const auto& field : schema.fields) out.push_back(field.name);
+    return out;
+  };
+  const std::vector<std::string> want{"x + 1000 * x", "upper('some text that is longer than a short one')"};
+  const std::string statement = "SELECT " + want[0] + ", " + want[1] + " FROM (SELECT 1 AS x) LIMIT ?";
+  const auto query = session.Sql(statement, {Value::Int64(2)});
+  CHECK(names(query.schema()) == want && names(query.Collect().schema()) == want);
+  CHECK(names(session.Execute(statement, {Value::Int64(2)}).table->schema()) == want);
+  CHECK(names(session.Sql("SELECT * FROM (" + statement + ")", {Value::Int64(2)}).schema()) == want);
+  CHECK(names(session.Sql("SELECT 1+2 LIMIT ?", {Value::Int64(1)}).schema()) == std::vector<std::string>{"1+2"});
+}
+
 void MistakesAreErrors(Session& session) {
   const auto count = [&](std::string_view statement, std::vector<Value> values) {
     return Error(ErrorCode::Invalid, [&] { return session.Sql(statement, values); });
@@ -153,6 +169,7 @@ int main() {
     EachTypeComesBackAsItIs(session);
     ValuesStandForTheirParameters(session);
     LimitsStandForTheirNumbers(session);
+    ColumnsWithoutANameKeepTheirText(session);
     MistakesAreErrors(session);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

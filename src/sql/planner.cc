@@ -648,7 +648,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
-  if (!parsed) parsed = std::make_shared<const ParsedView>(v.sql, NamesOf(st.catalog.aggregates));
+  if (!parsed) parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates));
   if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
@@ -4767,7 +4767,7 @@ static HostAggregateNames HostAggregatesOf(const Session& session) {
 
 // The statement with a number in the place of each parameter after LIMIT, OFFSET and FETCH. Nothing if it has none of
 // these. Everything that looks at a limit then finds it as if it were written there.
-static std::optional<StatementAst> WithLimits(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
+static std::unique_ptr<const ParsedText> WithLimits(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
   if (stmt.limit_params.empty()) return {};
   LimitValues limits(stmt.param_count);
   for (const auto& [index, pos, clause] : stmt.limit_params) {
@@ -4783,10 +4783,8 @@ static std::optional<StatementAst> WithLimits(const Session& session, const Stat
     limits[place] = param.type.is_unsigned_integer() ? param.uint_val : static_cast<uint64_t>(param.int_val);
   }
   // As far down and right as it was, for the places in later errors.
-  const auto text = std::string(stmt.source_pos.line - 1, '\n') + std::string(stmt.source_pos.column - 1, ' ') + stmt.source_text;
-  auto limited = ParseStatement(text, HostAggregatesOf(session), &limits);
-  limited.limit_params.clear();
-  return limited;
+  auto text = std::string(stmt.source_pos.line - 1, '\n') + std::string(stmt.source_pos.column - 1, ' ') + stmt.source_text;
+  return std::make_unique<const ParsedText>(std::move(text), HostAggregatesOf(session), &limits);
 }
 
 namespace {
@@ -4837,7 +4835,7 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     std::optional<int64_t> statement_time_us) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
     const auto limited = WithLimits(session, stmt, params);
-    return PlanAs(statement, session, limited ? *limited : stmt, tables, params, resolver, statement_time_us);
+    return PlanAs(statement, session, limited ? limited->statement : stmt, tables, params, resolver, statement_time_us);
   });
 }
 
@@ -4916,7 +4914,7 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
     const auto cached = CachedResolver(resolver);
     const auto bound = BindValues(statement, session, parsed, tables, cached, params);
     const auto limited = WithLimits(session, parsed, bound);
-    return PlanAs(statement, session, limited ? *limited : parsed, tables, bound, cached, std::nullopt);
+    return PlanAs(statement, session, limited ? limited->statement : parsed, tables, bound, cached, std::nullopt);
   });
 }
 
@@ -5280,7 +5278,7 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
   if (!std::holds_alternative<ExplainAst>(stmt.body)) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
     const auto limited = WithLimits(session, stmt, params);
-    return PlanExplainedAs(statement, session, std::get<ExplainAst>((limited ? *limited : stmt).body), tables, params, resolver);
+    return PlanExplainedAs(statement, session, std::get<ExplainAst>((limited ? limited->statement : stmt).body), tables, params, resolver);
   });
 }
 
@@ -5655,7 +5653,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
   bool error_stands = false;
   return detail::WithCleanup([&] {
     const auto limited = WithLimits(session, stmt, params);
-    auto result = ExecuteAs(statement, session, limited ? *limited : stmt, tables, options, params, stopped, resolver,
+    auto result = ExecuteAs(statement, session, limited ? limited->statement : stmt, tables, options, params, stopped, resolver,
                             statement_time_us, error_stands);
     // One that writes has decided when it published.
     if (reads) statement.Finish();
@@ -5929,7 +5927,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
   // With bound values, validate with them; otherwise infer parameter types from their uses.
   if (!params.empty()) {
     const auto limited = WithLimits(session, stmt, params);
-    (void)RunInferencePass(statement, session, limited ? *limited : stmt, tables, params, Type::Int32, known_params, resolver);
+    (void)RunInferencePass(statement, session, limited ? limited->statement : stmt, tables, params, Type::Int32, known_params, resolver);
     return std::vector<std::optional<Type>>(stmt.param_count);
   }
 

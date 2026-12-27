@@ -1346,8 +1346,9 @@ class Parser {
       if (t.kind == TokKind::Param) {
         const auto pos = t.pos;
         const auto index = TakeParam();
+        if (limits_) return limits_->at(static_cast<size_t>(index) - 1);
         limit_params_.push_back({index, pos, clause});
-        return limits_ && static_cast<size_t>(index) <= limits_->size() ? (*limits_)[static_cast<size_t>(index) - 1] : std::nullopt;
+        return {};
       }
       if (t.kind != TokKind::Number || t.is_float || !t.folded.empty())
         Fail(t.pos, "expected nonnegative integer for LIMIT/OFFSET");

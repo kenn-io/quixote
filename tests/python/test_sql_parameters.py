@@ -82,6 +82,24 @@ def test_pages_of_rows(session):
             page(value, 0)
 
 
+@pytest.mark.parametrize("names", [["1+2"], ["k + 1000 * k", "abs(k) - 17", "upper('some text that is longer than a short one')"]], ids=len)
+def test_a_column_without_a_name_keeps_its_text(session, names):
+    """The statement is parsed again when the limit is known."""
+    statement = f"SELECT {', '.join(names)} FROM t LIMIT ?"
+    assert list(session.sql(statement, params=[2]).schema.names) == names
+    assert pa.table(session.execute(statement, params=[2])).column_names == names
+    assert pa.table(session.execute(f"DESCRIBE {statement}", params=[2]))["column_name"].to_pylist() == names
+    with qe.adbc.connect() as connection, connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE t AS SELECT 1 AS k")
+        for limit in (1, 0, None):
+            cursor.execute(statement, (limit,))
+            assert [column[0] for column in cursor.description] == names
+        cursor.adbc_statement.set_sql_query(statement)
+        cursor.adbc_statement.bind(pa.record_batch({"n": [1, 0]}))
+        handle, _ = cursor.adbc_statement.execute_query()
+        assert pa.RecordBatchReader._import_from_c(handle.address).schema.names == names
+
+
 def test_a_prepared_statement_takes_the_limit_of_each_run():
     with qe.adbc.connect() as connection, connection.cursor() as cursor:
         cursor.execute("CREATE TABLE numbers AS SELECT range AS x FROM range(10)")
