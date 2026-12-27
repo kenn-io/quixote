@@ -18,6 +18,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "decimal.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "utf8.h"
@@ -57,7 +58,14 @@ class Remote : public RandomAccessFile {
   const std::string name_;
 };
 
-// The rows as text. Columns are BIGINT, DOUBLE or VARCHAR.
+inline std::string Digits(detail::Int128 value) {
+  std::string out;
+  for (auto rest = value < 0 ? -static_cast<unsigned __int128>(value) : static_cast<unsigned __int128>(value); rest || out.empty(); rest /= 10)
+    out.insert(out.begin(), static_cast<char>('0' + static_cast<int>(rest % 10)));
+  return value < 0 ? "-" + out : out;
+}
+
+// The rows as text. Columns are BIGINT, DOUBLE, texts or their bytes, or decimals, of which this gives the digits.
 inline std::vector<std::string> Rows(const Table& table) {
   std::vector<std::string> rows;
   for (const auto& batch : table.batches()) {
@@ -71,8 +79,12 @@ inline std::vector<std::string> Rows(const Table& table) {
         row += c ? "|" : "";
         if (column.validity.size() && !(std::to_integer<unsigned>(column.validity.data()[at / 8]) >> (at % 8) & 1)) {
           row += "null";
-        } else if (type.is_text()) {
+        } else if (type.has_byte_offsets()) {
           row += *detail::StringAt(column, r);
+        } else if (type.id() == TypeId::Decimal128) {
+          detail::Int128 value;
+          std::memcpy(&value, column.values.data() + 16 * at, 16);
+          row += Digits(value);
         } else {
           CHECK(type == Type::Int64 || type == Type::Float64);
           int64_t bits;
