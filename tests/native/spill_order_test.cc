@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "chosen_order.h"
@@ -56,23 +57,25 @@ void CountsNeedRoomToo() {
   CHECK(std::filesystem::remove(path));
 }
 
-// A join on disk makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows
-// and to merge its runs with what is left.
-void ASortGoesOnBesideAJoin() {
+// A join makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows and to
+// merge its runs with what is left, and then it must not write the same rows again and again.
+void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& limits, const std::vector<uint64_t>& seeds) {
   const auto path = MakeTestDirectory("quixote-sort-join");
-  const std::string sql = "SELECT a.id, b.id AS other, a.p FROM t a JOIN t b ON a.m = b.m ORDER BY a.id, b.id";
-  Session main(Runtime::Make({1, 1, 64 << 20}), 32 << 20);
-  const auto table = main.Sql("SELECT i * 7919 % 2000 AS id, i * 31 % 667 AS m, repeat(chr(CAST(97 + i % 26 AS INTEGER)), 2000) || i AS p FROM range(2000) AS r(i)").Collect();
+  const std::string sql = "SELECT a.id, b.id AS other, a.p FROM t a JOIN t b ON a.m = b.m ORDER BY a.id, b.id", n = std::to_string(rows);
+  Session main(Runtime::Make({1, 1, 1 << 30}), 256 << 20);
+  const auto table = main.Sql("SELECT i * 7919 % " + n + " AS id, i * 31 % " + std::to_string(keys) +
+                              " AS m, repeat(chr(CAST(97 + i % 26 AS INTEGER)), 2000) || i AS p FROM range(" + n + ") AS r(i)").Collect();
   main.RegisterTable("t", table);
   detail::RowSums expected;
   for (auto stream = main.Sql(sql).Stream(); const auto batch = stream.Next();) expected.Add(*batch);
-  for (const uint64_t kib : {740, 820, 1010})
-    for (uint64_t seed = 1; seed <= 3; ++seed) {
+  for (const auto kib : limits)
+    for (const auto seed : seeds) {
+      const auto where = std::to_string(kib) + " KiB, seed " + std::to_string(seed) + ": ";
       auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, path});
       Session session(runtime, kib << 10);
       session.RegisterTable("t", table);
       order->Seed(seed);
-      detail::RowSums rows;
+      detail::RowSums got;
       try {
         auto stream = session.Sql(sql).Stream();
         for (;;) {
@@ -80,12 +83,14 @@ void ASortGoesOnBesideAJoin() {
           CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
           const auto batch = stream.Next();
           if (!batch) break;
-          rows.Add(*batch);
+          got.Add(*batch);
         }
       } catch (const EngineError& error) {
-        throw std::runtime_error(std::to_string(kib) + " KiB, seed " + std::to_string(seed) + ": " + error.what());
+        throw std::runtime_error(where + error.what());
       }
-      CHECK(rows.rows == expected.rows && rows.ordered == expected.ordered);
+      CHECK(got.rows == expected.rows && got.ordered == expected.ordered);
+      if (const auto written = runtime->stats().total_spilled_bytes; written > 6 * 2000 * got.rows)
+        throw std::runtime_error(where + std::to_string(written) + " bytes were written for " + std::to_string(got.rows) + " rows");
     }
   CHECK(std::filesystem::remove(path));
 }
@@ -94,7 +99,8 @@ void ASortGoesOnBesideAJoin() {
 int main() {
   try {
     CountsNeedRoomToo();
-    ASortGoesOnBesideAJoin();
+    ASortGoesOnBesideAJoin(2000, 667, {740, 820, 1010}, {1, 2, 3});
+    ASortGoesOnBesideAJoin(5000, 833, {1700}, {3});
     NothingIsHeld("SELECT k FROM t GROUP BY k", 256 << 10, 3000);
     NothingIsHeld("SELECT s, max(i), sum(k), count(*) FROM t GROUP BY s", 256 << 10, 3000);
     NothingIsHeld("SELECT k, count(DISTINCT i) FROM t GROUP BY k", 256 << 10, 3000);

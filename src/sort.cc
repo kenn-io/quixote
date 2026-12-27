@@ -259,7 +259,7 @@ struct ExternalSort {
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
-  size_t merge_from = 0;  // Not before there are so many runs, unless the input has ended. See MergeFewer().
+  size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
 };
@@ -1960,19 +1960,20 @@ class SortState {
   void ScheduleMerge() {
     auto& ext = *external_;
     // A single long string can exceed the normal frame target. Leave room for
-    // output and upstream work and reduce merge width for these runs.
+    // output and upstream work and reduce merge width for these runs. At the end of the input the steps below have given
+    // their memory back.
     const auto fan_in = std::clamp<size_t>(budget_->state()->limit / 2 / ext.largest_frame,
-                                            2, ExternalSort::max_fan_in);
+                                            2, input_finished_ ? ExternalSort::max_fan_in : ext.fan_in);
     const auto n = ext.runs.size();
-    if (!input_finished_ && (n < std::max(fan_in, ext.merge_from) || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
+    if (!input_finished_ && (n < fan_in || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
     ext.merge_count = std::min(n, fan_in);
     ext.final_merge = input_finished_ && n <= fan_in;
   }
 
   // A merge got no more memory while it held rows of `have` runs. A join below the sort can hold that now and give it back
-  // later. So begin again with half of these runs, and leave the others and the next ones alone for a while: a merge for
-  // each new run would write the rows of the older ones again each time. False if there are no fewer to merge, or if the
-  // next stage has already got some of the rows.
+  // later. So begin again with half of these runs. Until the input ends, all merges then take only so many, but still of
+  // one level, so the rows are not written more often than that takes. False if there are no fewer to merge, or if the next
+  // stage has already got some of the rows.
   bool MergeFewer(size_t have) {
     auto& ext = *external_;
     const auto count = std::max<size_t>(have / 2, 2);
@@ -1988,7 +1989,7 @@ class SortState {
     }
     ext.merge_count = count;
     ext.final_merge = false;
-    ext.merge_from = std::min<size_t>(2 * ext.runs.size(), 256);
+    ext.fan_in = count;
     ext.emitted = 0;
     ext.destination.reset();
     return true;
