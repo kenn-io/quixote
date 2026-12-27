@@ -72,6 +72,8 @@ void SizeAndDefault(Files& files) {
   const auto table = files.session.Sql("SELECT t0, row_number() OVER () AS id, [length(t0) / 7, NULL] AS list FROM t", {{"t", files.session.FromTable(Texts(20'000, 1, 12))}}).Collect();
   const auto one = files.Write("1", table, {.compression_level = 1}), nine = files.Write("9", table, {.compression_level = 9}), most = files.Write("22", table, {.compression_level = 22});
   CHECK(one.size() > nine.size() && nine.size() > most.size());
+  // With settings for pages of another size, Zstd does not even halve these texts.
+  CHECK(files.Write("plain", table, {.compression = Codec::Uncompressed}).size() > 2 * one.size());
   CHECK(files.Write("default", table) == one && one != nine);
   // COPY has the same levels.
   for (const std::string options : {"COMPRESSION_LEVEL 9", "COMPRESSION zstd, compression_level 9, OVERWRITE true"}) {

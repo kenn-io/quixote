@@ -223,18 +223,19 @@ void NoUpperLimit(Files& files) {
 
 void Pages(Files& files) {
   // A long value in one page takes nothing from the others.
-  const std::vector<std::optional<std::string>> values{"a", "b", Times(300, "c"), "d" + Times(200, "\u00e9"), {}, {}, "e", Times(257, "f"), "g", "h"};
+  const std::vector<std::optional<std::string>> values{"a", "b", Times(300, "c"), "d" + Times(200, "\u00e9"), {}, {}, "e", Times(257, "f"), "g", "h", {}, "i"};
   const auto pages = files.Write(values, Type::Utf8, {.page_rows = 2}).pages();
-  CHECK(pages.min_values == (std::vector<std::string>{"a", Times(256, "c"), "", "e", "g"}));
-  CHECK(pages.max_values == (std::vector<std::string>{"b", "d" + Times(126, "\u00e9") + "\u00ea", "", Times(255, "f") + "g", "h"}));
-  CHECK(pages.null_pages == (std::vector<bool>{false, false, true, false, false}) && pages.null_counts == (std::vector<int64_t>{0, 0, 2, 0, 0}));
+  CHECK(pages.min_values == (std::vector<std::string>{"a", Times(256, "c"), "", "e", "g", "i"}));
+  CHECK(pages.max_values == (std::vector<std::string>{"b", "d" + Times(126, "\u00e9") + "\u00ea", "", Times(255, "f") + "g", "h", "i"}));
+  CHECK(pages.null_pages == (std::vector<bool>{false, false, true, false, false, false}) && pages.null_counts == (std::vector<int64_t>{0, 0, 2, 0, 0, 1}));
+  CHECK(pages.boundary_order == Order::ASCENDING);  // The page of nulls does not count.
   const auto c = "repeat('c', 300)", f = "repeat('f', 257)";
   for (const auto& [condition, rows, left_out] : std::vector<std::tuple<std::string, std::vector<size_t>, uint64_t>>{
-           {"x = 'g'", {8}, 4}, {"x = "s + c, {2}, 4}, {"x = "s + f, {7}, 4}, {"x >= "s + f, {7, 8, 9}, 3}, {"x <= "s + c, {0, 1, 2}, 3}}) {
+           {"x = 'g'", {8}, 5}, {"x = "s + c, {2}, 5}, {"x = "s + f, {7}, 5}, {"x >= "s + f, {7, 8, 9, 11}, 3}, {"x <= "s + c, {0, 1, 2}, 4}}) {
     const auto found = files.Ask("SELECT x FROM t WHERE " + condition);
     std::vector<std::string> want;
     for (const auto row : rows) want.push_back("'" + *values[row] + "'");
-    CHECK(found.rows == want && found.pages == 5 && found.pages_left_out == left_out);
+    CHECK(found.rows == want && found.pages == 6 && found.pages_left_out == left_out);
   }
   // The order is that of the limits as they are stored. In the last case the values go up. But the first limit grows to "b", and the second
   // one stays below that.
@@ -244,14 +245,15 @@ void Pages(Files& files) {
     CHECK(files.Write(texts, Type::Utf8, {.page_rows = 1}).pages().boundary_order == order);
 }
 
-// With a sorted key, the limits tell a grouping which keys end inside of a row group. One that goes on in the next has to wait.
+// With a sorted key, the limits tell a grouping which keys end inside of a row group. One that goes on in the next has to wait. The
+// engine only looks at this if the sum in the condition is the only aggregate.
 void SortedKeys(Files& files) {
   for (const std::string type : {"INTEGER", "BIGINT"}) {
     const auto rows = files.session.Sql("SELECT (k - 60)::" + type + " AS k, ((row_number() OVER (ORDER BY k, j) - 1) * 7919 % 101 - 50)::DECIMAL(12, 0) AS v"
                                         " FROM range(120) AS a(k), range(5) AS b(j) WHERE j <= k % 5 ORDER BY k, j").Collect();
     CHECK(rows.num_rows() == 360);
     files.Write(files.session.FromTable(rows), {.row_group_rows = 16, .page_rows = 4});
-    for (const std::string sql : {"SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k HAVING sum(v) > 20", "SELECT t.k, t.v FROM t JOIN (SELECT i * 7 - 5 AS id FROM range(30) AS r(i)) AS b ON t.k = b.id"})
+    for (const std::string sql : {"SELECT k, sum(v) AS s FROM t GROUP BY k HAVING sum(v) > 20", "SELECT t.k, t.v FROM t JOIN (SELECT i * 7 - 5 AS id FROM range(30) AS r(i)) AS b ON t.k = b.id"})
       for (const size_t threads : {1, 4}) {
         const auto ask = [&](const Query& t) {
           auto all = RowsOf(files.session.Sql(sql, {{"t", t}}).Collect({.max_contexts = threads}));
