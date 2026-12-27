@@ -79,7 +79,8 @@ uv run --no-sync python tests/sql_templates/generate.py build/generated-sql
 build/dev/sqltest --stress build/generated-sql
 ```
 
-A test here is an example that a person reads. A template is for combinations.
+A test here is an example that a person reads. A template is for combinations. It can also write Parquet files that its tests read, with
+any layout that PyArrow can write. `sqltest` reads them if it is built with Parquet.
 
 ## What a file can say
 
