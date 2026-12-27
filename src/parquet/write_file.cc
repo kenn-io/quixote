@@ -133,6 +133,25 @@ class LocalWriteFile final : public WriteFile {
   std::function<bool()> cancel_check_;
 };
 #else
+template <class Call>
+int Retry(Call call) {
+  int result;
+  do result = call();
+  while (result < 0 && errno == EINTR);
+  return result;
+}
+bool IsUnsupported(int error) {
+  return error == EPERM || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS || error == EINVAL;
+}
+// Fails if there is a file with the new name. Not every file system can do this.
+bool RenameToNew(const std::string& from, const std::string& to) {
+#if defined(__APPLE__)
+  return ::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
+#else
+  return ::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0;
+#endif
+}
+
 class LocalWriteFile final : public WriteFile {
  public:
   LocalWriteFile(std::string path, bool overwrite, std::function<bool()> cancel_check)
@@ -199,18 +218,14 @@ class LocalWriteFile final : public WriteFile {
       if (::rename(temporary_.c_str(), path_.c_str())) FileFailed(path_);
     } else if (::link(temporary_.c_str(), path_.c_str()) == 0) {
       if (::unlink(temporary_.c_str())) FileFailed(temporary_);
-    } else if (errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS) {
-      // Not every file system has hard links. This takes the name if nobody has it, and then only an empty file of our own is replaced.
-      const int taken = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-      if (taken < 0) FileFailed(path_);
-      ::close(taken);
-      if (::rename(temporary_.c_str(), path_.c_str())) {
-        const int error = errno;
-        ::unlink(path_.c_str());
-        FileFailed(path_, error);
-      }
     } else {
-      FileFailed(path_);
+      // Not every file system has hard links.
+      if (!IsUnsupported(errno)) FileFailed(path_);
+      if (!RenameToNew(temporary_, path_)) {
+        if (!IsUnsupported(errno)) FileFailed(path_);
+        throw FileError(std::errc::operation_not_supported,
+                        "this file system cannot name a file without the risk of replacing another one; only a write with overwrite=True works here", path_);
+      }
     }
     temporary_.clear();
   }
@@ -227,7 +242,9 @@ class LocalWriteFile final : public WriteFile {
     // Only its owner could read a file of mkstemp(). A new file gets the usual permissions of the user, and one that replaces
     // another keeps those of the old one.
     struct stat old;
-    const bool replaces = overwrite_ && ::stat(path_.c_str(), &old) == 0;
+    const bool replaces = overwrite_ && Retry([&] { return ::stat(path_.c_str(), &old); }) == 0;
+    // A link that leads nowhere is replaced as well.
+    if (overwrite_ && !replaces && errno != ENOENT && errno != ELOOP) FileFailed(path_);
     static std::atomic<uint64_t> counter{};
     do {
       auto number = (counter.fetch_add(1, std::memory_order_relaxed) << 32 ^ static_cast<uint64_t>(::getpid())) * 0x9e3779b97f4a7c15 >> 16;
@@ -236,8 +253,16 @@ class LocalWriteFile final : public WriteFile {
       fd_ = ::open(temporary_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, replaces ? 0600 : 0666);
     } while (fd_ < 0 && errno == EEXIST);
     if (fd_ < 0) { const int error = errno; temporary_.clear(); FileFailed(path_, error); }
-    // Some file systems have no permissions to change.
-    if (replaces) (void)::fchmod(fd_, old.st_mode & 0777);
+    if (replaces) KeepPermissions(old);
+  }
+  void KeepPermissions(const struct stat& old) {
+    struct stat now;
+    if (Retry([&] { return ::fstat(fd_, &now); })) FileFailed(path_);
+    auto mode = old.st_mode & 0777;
+    // If the file cannot stay with its group, another group gets no more than everybody has.
+    if (now.st_gid != old.st_gid && Retry([&] { return ::fchown(fd_, static_cast<uid_t>(-1), old.st_gid); })) mode = (mode & 0707) | (mode & 07) << 3;
+    // Where a file system has the same permissions for all files, there is nothing to change.
+    if ((now.st_mode & 0777) != mode && Retry([&] { return ::fchmod(fd_, mode); })) FileFailed(path_);
   }
   std::string path_, temporary_;
   bool overwrite_, finished_ = false;
