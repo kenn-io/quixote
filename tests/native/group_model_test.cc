@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "batch.h"
+#include "batches_source.h"
 #include "check.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -130,7 +131,7 @@ struct Value {
 };
 bool Bit(const Buffer& bits, uint64_t index) { return std::to_integer<unsigned>(bits.data()[index / 8]) >> (index % 8) & 1; }
 
-// Of a float these are the bits of the number that stands for its group: there is one NaN and one zero.
+// Of a float these are its bits.
 Value Read(const Column& column, const Type& type, uint64_t row) {
   const auto index = column.offset + row;
   if (column.validity.size() && !Bit(column.validity, index)) return {};
@@ -139,11 +140,7 @@ Value Read(const Column& column, const Type& type, uint64_t row) {
   const size_t width = column.value_width ? column.value_width : ValueBitWidth(type) / 8;
   Int128 value = 0;
   std::memcpy(&value, column.values.data() + index * width, width);
-  if (type.is_floating()) {
-    const auto number = width == 4 ? std::bit_cast<float>(static_cast<uint32_t>(value)) : std::bit_cast<double>(static_cast<uint64_t>(value));
-    if (std::isnan(number)) return {false, width == 4 ? 0x7fc00000 : 0x7ff8000000000000};
-    return {false, number == 0 ? 0 : value};
-  }
+  if (type.is_floating()) return {false, value};
   const auto rest = 128 - 8 * width;  // Moved out and back in, with its sign.
   return {false, type.is_unsigned_integer() ? value : static_cast<Int128>(static_cast<UInt128>(value) << rest) >> rest};
 }
@@ -157,12 +154,22 @@ std::string Show(const Value& value) {
   return {digits.rbegin(), digits.rend()};
 }
 
+// There is one NaN and one zero, and an answer has these.
+Value WithoutSign(Value value, const Type& type) {
+  if (value.null || !type.is_floating()) return value;
+  const bool single = type == Type::Float32;
+  const auto number = single ? std::bit_cast<float>(static_cast<uint32_t>(value.number)) : std::bit_cast<double>(static_cast<uint64_t>(value.number));
+  if (std::isnan(number)) value.number = single ? 0x7fc00000 : 0x7ff8000000000000;
+  if (number == 0) value.number = 0;
+  return value;
+}
+
 struct Rows {
   explicit Rows(const Table& rows) : table(rows), columns(rows.schema().fields.size()) {
     for (const auto& batch : table.batches())
       for (size_t c = 0; c < columns.size(); ++c)
         for (uint64_t row = 0; row < batch.num_rows(); ++row)
-          columns[c].push_back(Read(Columns(batch)[c], table.schema().fields[c].type, row));
+          columns[c].push_back(WithoutSign(Read(Columns(batch)[c], table.schema().fields[c].type, row), table.schema().fields[c].type));
   }
   size_t Find(std::string_view name) const {
     const auto& fields = table.schema().fields;
@@ -233,6 +240,18 @@ Value Answer(const Rows& in, const std::string& aggregate, const std::vector<uin
   }
   if (type.is_unsigned_integer()) return {false, static_cast<uint64_t>(sum)};
   return {false, type.id() == TypeId::Decimal128 ? sum : static_cast<int64_t>(sum)};
+}
+
+// Of a key or an aggregate.
+Type AnswerType(const Schema& in, const std::string& name) {
+  if (name.starts_with("count(")) return Type::Int64;
+  if (name.starts_with("avg(")) return Type::Float64;
+  auto column = name.substr(name.find('(') + 1);  // All of a key.
+  if (column.starts_with("DISTINCT ")) column = column.substr(9);
+  const auto type = std::ranges::find(in.fields, column.substr(0, column.find_first_of(" )")), &Field::name)->type;
+  if (!name.starts_with("sum(")) return type;
+  if (type.id() == TypeId::Decimal128) return Type::Decimal128(38, type.scale());
+  return type.is_floating() ? Type::Float64 : type.is_unsigned_integer() ? Type::UInt64 : Type::Int64;
 }
 
 struct Groups {
@@ -348,7 +367,9 @@ class Checker {
     // Without keys the rows of the one group have different values in this column.
     if (!keys) std::erase(question.aggregates, "any_value(c)");
     std::string by, select;
-    for (size_t k = 0; k < keys; ++k) by += (k ? ", k" : "k") + std::to_string(k);
+    std::vector<std::string> columns;
+    for (size_t k = 0; k < keys; ++k) by += (k ? ", k" : "k") + std::to_string(k), columns.push_back("k" + std::to_string(k));
+    columns.insert(columns.end(), question.aggregates.begin(), question.aggregates.end());
     select = by;
     for (const auto& aggregate : question.aggregates) select += (select.empty() ? "" : ", ") + aggregate;
     auto sql = "SELECT " + select + " FROM t" + (filtered ? " WHERE i % 5 <> 3" : "") + (keys ? " GROUP BY " + by : "");
@@ -380,7 +401,7 @@ class Checker {
       }
       if (stays) expected.push_back(std::move(row));
     }
-    Compare(sql, std::move(expected), groups.size(), all);
+    Compare(sql, columns, std::move(expected), groups.size(), all);
   }
 
   // How many different rows of keys there are for the first ones.
@@ -396,10 +417,13 @@ class Checker {
     std::vector<std::string> expected;
     for (const auto& [key, count] : counts) expected.push_back(key + std::to_string(count) + " | ");
     std::string keys, inner;
+    std::vector<std::string> columns;
     for (size_t k = 0; k < in_.keys(); ++k) (k < first ? keys : inner) += "k" + std::to_string(k) + ", ";
+    for (size_t k = 0; k < first; ++k) columns.push_back("k" + std::to_string(k));
+    columns.push_back("count(*)");
     inner.resize(inner.size() - 2);
     Compare("SELECT " + keys + "count(*) AS n FROM (SELECT DISTINCT " + keys + inner + " FROM t) x GROUP BY " + keys.substr(0, keys.size() - 2),
-            std::move(expected), Of(false, in_.keys()).all.size(), all);
+            columns, std::move(expected), Of(false, in_.keys()).all.size(), all);
   }
 
   size_t keys() const { return in_.keys(); }
@@ -415,18 +439,19 @@ class Checker {
     return a == b ? compares.ends_with('=') : compares == "<>" || compares[0] == (a < b ? '<' : '>');
   }
 
-  void Compare(const std::string& sql, std::vector<std::string> expected, size_t groups, const std::vector<Limits>& all) {
+  void Compare(const std::string& sql, const std::vector<std::string>& columns, std::vector<std::string> expected, size_t groups, const std::vector<Limits>& all) {
     std::ranges::sort(expected);
     for (const auto& limits : all) {
+      if (limits.file && file_.empty()) continue;  // Without Parquet.
       if (!limits.disk) {
-        if (!Run(sql, expected, limits)) Fail(sql, limits, "the memory is not enough");
+        if (!Run(sql, columns, expected, limits)) Fail(sql, limits, "the memory is not enough");
         continue;
       }
       // Until it needs the disk. Then with far too little, which only may not leave anything.
       bool spilled = false;
       auto less = limits;
       while (!spilled) {
-        const auto bytes = Run(sql, expected, less);
+        const auto bytes = Run(sql, columns, expected, less);
         if (!bytes && less.memory == limits.memory) Fail(sql, less, "the memory is not enough");
         if (!bytes) break;
         spilled = *bytes > 0;
@@ -435,7 +460,7 @@ class Checker {
       if (!spilled && groups > 400 && !limits.file) Fail(sql, less, "nothing went to disk");  // To read a file can already take too much.
       if (spilled) Stop(sql, {limits.threads, less.memory, true});
       less.memory = 16 << 10;
-      Run(sql, expected, less);
+      Run(sql, columns, expected, less);
     }
   }
 
@@ -444,7 +469,7 @@ class Checker {
   void Stop(const std::string& sql, const Limits& limits) {
     const auto runtime = MakeTestRuntime({limits.threads, 2, uint64_t{2} << 30, disk_});
     Session session(runtime, limits.memory), other(runtime, kMuch);
-    session.RegisterTable("t", in_.table);
+    Register(session, limits);
     {
       auto stream = session.Sql(sql).Stream();
       try {
@@ -454,23 +479,32 @@ class Checker {
     NothingIsLeft(sql, limits, runtime->stats());
   }
 
+  // Of a table each thread takes at least 32,768 rows. The same batches from a source are for all threads.
+  void Register(Session& session, const Limits& limits) const {
+#ifdef QUIXOTE_TEST_PARQUET
+    if (limits.file) return RegisterParquet(session, "t", file_);
+#endif
+    if (limits.threads == 1 || in_.table.num_rows() >= limits.threads * 32768) session.RegisterTable("t", in_.table);
+    else session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(in_.table)));
+  }
+
   void NothingIsLeft(const std::string& sql, const Limits& limits, const MemoryStats& stats) const {
     if (stats.active_reserved_bytes || stats.working_live_bytes || stats.spilled_bytes || (std::filesystem::exists(disk_) && !std::filesystem::is_empty(disk_)))
       Fail(sql, limits, "something is left");
   }
 
   // How many bytes went to disk, or nothing if the memory was not enough.
-  std::optional<uint64_t> Run(const std::string& sql, const std::vector<std::string>& expected, const Limits& limits) {
+  std::optional<uint64_t> Run(const std::string& sql, const std::vector<std::string>& columns, const std::vector<std::string>& expected, const Limits& limits) {
     PartitionedGroupingActivationGroups() = limits.partitions;
     const auto runtime = MakeTestRuntime({limits.threads, 2, uint64_t{2} << 30, limits.disk ? disk_ : std::filesystem::path()});
     Session session(runtime, limits.memory);
-#ifdef QUIXOTE_TEST_PARQUET
-    if (limits.file) RegisterParquet(session, "t", file_);
-#endif
-    if (!limits.file || file_.empty()) session.RegisterTable("t", in_.table);
+    Register(session, limits);
     const auto query = session.Sql(sql);
     bool enough = true;
     try {
+      const auto input = session.Sql("SELECT * FROM t").schema();
+      for (size_t c = 0; c < columns.size(); ++c)
+        if (query.schema().fields.at(c).type != AnswerType(input, columns[c])) Fail(sql, limits, columns[c] + " has another type");
       auto stream = query.Stream();
       std::vector<std::string> got;
       while (const auto batch = stream.Next()) {
