@@ -331,8 +331,12 @@ Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std
   return ranked;
 }
 
-Query FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys, const std::vector<std::string>& columns,
-                     std::vector<SortKey> order) {
+std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& columns, const std::vector<SortKey>& order) {
+  // An aggregate takes fewer orders than a window.
+  const auto& input = query.schema().fields;
+  const auto nested = [&](const SortKey& key) { return std::ranges::find(input, key.name, &Field::name)->type.is_nested(); };
+  if (order.size() > 32 || std::ranges::any_of(order, nested)) return {};
   std::vector<Expr> groups, out;
   for (const auto& key : keys) {
     groups.push_back(Col(key));
@@ -352,7 +356,7 @@ Query FirstForDomain(PlannerState& st, const Query& query, const std::vector<std
     fields.emplace_back(column, Col(column));
     out.push_back(Col(row).StructField(column).Alias(column));
   }
-  return query.GroupBy(std::move(groups), {StructPack(std::move(fields)).First(std::move(order)).Alias(row)}).Select(std::move(out));
+  return query.GroupBy(std::move(groups), {StructPack(std::move(fields)).First(order).Alias(row)}).Select(std::move(out));
 }
 
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads) {

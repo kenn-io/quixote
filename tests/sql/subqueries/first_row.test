@@ -65,6 +65,27 @@ id int32  s utf8   ts int32
 2         text 99  99
 5         text 99  99
 
+# An order by a list or a struct, and one with more keys than an aggregate takes.
+query
+SELECT t.id, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.l DESC LIMIT 1) AS list, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.r DESC LIMIT 1) AS struct FROM t ORDER BY t.id
+----
+id int32  list int32  struct int32
+1         99          99
+2         398         398
+3         NULL        NULL
+4         NULL        NULL
+5         99          99
+
+query
+SELECT t.id, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.ts // 1000, u.ts // 1001, u.ts // 1002, u.ts // 1003, u.ts // 1004, u.ts // 1005, u.ts // 1006, u.ts // 1007, u.ts // 1008, u.ts // 1009, u.ts // 1010, u.ts // 1011, u.ts // 1012, u.ts // 1013, u.ts // 1014, u.ts // 1015, u.ts // 1016, u.ts // 1017, u.ts // 1018, u.ts // 1019, u.ts // 1020, u.ts // 1021, u.ts // 1022, u.ts // 1023, u.ts // 1024, u.ts // 1025, u.ts // 1026, u.ts // 1027, u.ts // 1028, u.ts // 1029, u.ts // 1030, u.ts // 1031, u.ts DESC LIMIT 1) AS ts FROM t ORDER BY t.id
+----
+id int32  ts int32
+1         99
+2         398
+3         NULL
+4         NULL
+5         99
+
 # Columns of the outer row, computed ones and a constant.
 query
 SELECT t.id, l.* FROM t, LATERAL (SELECT u.ts + t.ts AS total, t.id * 10 AS ten, 'x' AS x, u.ts FROM u WHERE u.ts < t.ts ORDER BY total DESC LIMIT 1) l ORDER BY t.id

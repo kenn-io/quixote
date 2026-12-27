@@ -4173,13 +4173,14 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     if (sel.distinct) q = q.Distinct();
     // Measured, one thread: with 20 rows for each domain row a window takes half the time, with 200 rows twice the time.
     constexpr double kManyRows = 100;
+    std::optional<Query> first;
     if (limit == 1 && !offset && !out_cols.empty() && EstimateCardinality(q) >= kManyRows * EstimateCardinality(rows->domain.rel.query)) {
       std::vector<std::string> columns;
       for (const auto& c : out_cols) columns.push_back(c.physical);
-      q = FirstForDomain(st, q, rows->keys, columns, sort_keys);
-    } else if (limit || offset) {
-      q = LimitForDomain(st, q, rows->keys, sort_keys, limit, offset);
+      first = FirstForDomain(st, q, rows->keys, columns, sort_keys);
     }
+    if (first) q = std::move(*first);
+    else if (limit || offset) q = LimitForDomain(st, q, rows->keys, sort_keys, limit, offset);
     rows->single = rows->single || (limit && *limit <= 1);
     if (rows->ordered && !rows->single && !sort_keys.empty()) q = q.Sort(std::move(sort_keys));
     std::vector<Expr> proj;
