@@ -43,7 +43,7 @@ def literal(value):
 def differ(names):
     """Quixote gives the second column with a name another one, and DuckDB does not."""
     seen, out = collections.Counter(), []
-    for name, kind in (column.split(" ", 1) for column in names):
+    for name, kind in names:
         out.append(f"{name}{f'_{seen[name]}' if seen[name] else ''} {kind}")
         seen[name] += 1
     return out
