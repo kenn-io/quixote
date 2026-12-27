@@ -89,9 +89,12 @@ fit the query budget together with its result, or the query raises
 
 The sum of two Int32 columns is an Int32, so a query that adds 1 to 2,147,483,647 there
 fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Type.int64) + qe.col("b")`,
-or `CAST(a AS BIGINT) + b` in SQL. There is no error for a row that a filter or the
-branches of a `CASE` leave out. But in a query with joins, a condition is tested as soon
-as the tables that it reads are joined, also on rows that a later join leaves out.
+or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
+it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
+
+There is no error for a row that a filter or the branches of a `CASE` leave out. But in a
+query with joins, a condition is tested as soon as the tables that it reads are joined. So
+the error can come from a row that a later join would have dropped. A larger type avoids it.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
