@@ -190,17 +190,22 @@ bool Narrow(std::string_view bytes, QuantilePosition& position, std::pmr::vector
   for (size_t i = 0; i < rows;) {
     check.Now();
     const size_t end = i + std::min({rows - i, values.size() - next, size_t{4096}});
-    for (; i < end; ++i) {
-      const T x = read(i);
+    const auto take = [&](size_t row) {
+      const T x = read(row);
       const auto k = key(x);
-      const size_t after = !low || low_key < k, before = !high || k < high_key;
+      const size_t left = low && k <= low_key, right = high && k >= high_key;
       below += k < low_key;
-      through_low += !after;
+      through_low += left;
       above += k > high_key;
       // Advance only for an interior value, without branching on which side it falls.
       values[next] = x;
-      next += after & before;
+      next += !(left | right);
+    };
+    for (; i + 1 < end; i += 2) {
+      take(i);
+      take(i + 1);
     }
+    if (i < end) take(i++);
     if (next == values.size()) return false;
   }
   if (low && std::min(position.lower, position.upper) < below) return false;
