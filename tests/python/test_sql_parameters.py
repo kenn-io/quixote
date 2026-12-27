@@ -25,17 +25,21 @@ def rows(result):
     (True, pa.bool_()), (-(2**63), pa.int64()), (2**63 - 1, pa.int64()), (2**63, pa.uint64()), (2**64 - 1, pa.uint64()), (0.1, pa.float64()),
     ("it's ? $1", pa.string()), (b"a\0b", pa.binary()), (date(1969, 12, 31), pa.date32()), (datetime(2024, 1, 2, 3, 4, 5, 6), pa.timestamp("us")),
     (datetime(1960, 1, 1, tzinfo=timezone.utc), pa.timestamp("us", "UTC")), (time(23, 59, 59, 999999), pa.time64("us")),
-    (Decimal("-1.50"), pa.decimal128(3, 2)), (qe.lit_int8(-8), pa.int8()), (qe.lit_null(qe.Type.date32), pa.date32()),
+    (Decimal("-1.50"), pa.decimal128(3, 2)),
 ], ids=repr)
 def test_a_value_has_the_type_of_its_literal(session, value, kind):
     result = pa.table(session.sql("SELECT ? AS x", params=[value]).collect())
     assert result.schema.field("x").type == kind
-    if isinstance(value, qe.Expr):
-        return
     assert result["x"].to_pylist() == [value]
     if kind != pa.uint64():  # which lit() does not give
         literal = session.sql("SELECT 1 AS one").select(qe.lit(value).alias("x"))
         assert pa.table(literal.collect()).schema.field("x").type == kind
+
+
+def test_a_literal_keeps_its_type(session):
+    result = pa.table(session.sql("SELECT ? AS x, ? AS y", params=[qe.lit_int8(-8), qe.lit_null(qe.Type.date32)]).collect())
+    assert result.schema.types == [pa.int8(), pa.date32()]
+    assert result.to_pylist() == [{"x": -8, "y": None}]
 
 
 def test_values_take_the_places_of_the_parameters(session):
