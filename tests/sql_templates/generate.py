@@ -63,11 +63,13 @@ class File:
         self.duckdb = duckdb and duckdb.connect(config={"threads": 1})
         if self.duckdb:
             self.duckdb.execute("SET TimeZone = 'UTC'")  # The files are the same on every machine.
+        self.whole = "int32"  # For the queries that do not say it, see there.
 
-    def statement(self, sql):
+    def statement(self, sql, duckdb=None):
+        """`duckdb` is the same statement in its words, if it needs others."""
         self.parts.append(f"statement ok\n{sql}\n")
         if self.duckdb:
-            self.duckdb.execute(sql)
+            self.duckdb.execute(duckdb or sql)
 
     def error(self, sql, message):
         self.parts.append(f"statement error Invalid\n{sql}\n----\n{message}\n")
@@ -76,6 +78,11 @@ class File:
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
         self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
+
+    def key(self, table, *columns):
+        """Declares a primary key, with which the planner can do more. The rows have to be there: a change of the table takes the key away."""
+        sql = f"ALTER TABLE {table} ADD PRIMARY KEY ({', '.join(columns)})"
+        self.statement(sql + " NOT ENFORCED", duckdb=sql)
 
     def parquet(self, name, table, files=1, **options):
         """A view of Parquet files with the rows of an Arrow table. The options are those of PyArrow's write_table."""
@@ -88,19 +95,20 @@ class File:
         """A query with this answer, in the form of rows_of()."""
         self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
-    def query(self, sql, names=None, rows=None, whole="int32"):
+    def query(self, sql, names=None, rows=None, whole=None, duckdb=None):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others. A number such as 1
-        is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own has `whole` = "int64"."""
-        outside = sql
+        is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own has `whole` = "int64". `duckdb` is the
+        same query in its words, if it needs others."""
+        outside = re.sub(r"'[^']*'", "''", sql)
         while outside != (outside := re.sub(r"\([^()]*\)", "", outside)):
             pass
         ordered = "ORDER BY" in outside
         if rows is None and self.duckdb:
-            answer = self.duckdb.sql(sql)
+            answer = self.duckdb.sql(duckdb or sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
             # DuckDB adds up whole numbers in 128 bits.
-            names = names or differ((name, "int64" if sums else whole if kind == "int32" else kind) for (name, kind), sums in zip(theirs, wide))
+            names = names or differ((name, "int64" if sums else re.sub(r"\bint32\b", whole or self.whole, kind)) for (name, kind), sums in zip(theirs, wide))
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
             rows = ["  ".join(map(text, row)) for row in rows]

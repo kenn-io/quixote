@@ -7,7 +7,9 @@ TABLES = {
     "a": ({"k": "BIGINT", "x": "BIGINT", "s": "VARCHAR"}, [(1, 1, "1"), (2, 0, "2"), (2, 5, "x"), (3, None, None), (4, 3, "4"), (None, 2, "5"), (7, 0, "6")]),
     "b": ({"k": "BIGINT", "y": "BIGINT", "t": "VARCHAR", "d": "DATE"},
           [(1, 0, "p", "2024-01-01"), (2, 1, "2", None), (3, None, "q", "2024-05-01"), (3, 4, None, "2023-01-01"), (5, 2, "5", "2024-02-02"), (None, 3, "6", None), (8, 0, "z", "2020-01-01")]),
-    "c": ({"k": "BIGINT", "z": "BIGINT"}, [(1, 2), (3, 0), (3, 7), (5, None), (9, 1), (None, 4)])}
+    "c": ({"k": "BIGINT", "z": "BIGINT"}, [(1, 2), (3, 0), (3, 7), (5, None), (9, 1), (None, 4)]),
+    "small": ({"k": "INTEGER", "x": "BIGINT"}, [(1, 1), (2, 0), (3, 5), (None, 2), (-4, 3)]),
+    "p": ({"id": "BIGINT", "x": "BIGINT"}, [(1, 5), (2, 0), (3, None), (4, 2), (5, 7)])}
 OF_A = ["a.x > 1", "a.x IS NULL", "a.k IN (1, 3, 7)", "coalesce(a.x, 9) > 4"]
 OF_B = ["b.y > 0", "b.y IS NULL", "b.k IS NULL", "b.y IS NOT NULL", "NOT (b.y IS NULL)", "b.y NOT IN (1, 2)", "coalesce(b.y, 0) = 0",
         "CASE WHEN b.y > 0 THEN false ELSE true END", "b.y IS DISTINCT FROM 1", "(b.y > 0) IS NULL", "(b.y > 0) IS NOT TRUE",
@@ -32,13 +34,49 @@ JOINS = {
                       "a {} JOIN (b JOIN c ON b.k = c.k) ON a.k = b.k", "a {} JOIN b ON a.k = b.k LEFT JOIN c ON c.k = b.k",
                       "a {} JOIN b ON a.k = b.k FULL JOIN c ON c.k = b.k", "a {} JOIN (b LEFT JOIN c ON c.k = b.k) ON a.k = b.k"], TWO + OF_C),
     "using_twice": (["a {} JOIN b USING (k) LEFT JOIN c USING (k)", "a {} JOIN b USING (k) RIGHT JOIN c USING (k)"], OF_KEY + OF_BOTH)}
+OTHERS = [
+    # Types that differ, so the merged column is not the one of either side. DuckDB gives it the type of the side that keeps its rows.
+    *(f"SELECT k::BIGINT AS k, x, y FROM {tables} USING (k) WHERE {c}" for tables in ("small a LEFT JOIN b", "b RIGHT JOIN small a", "b FULL JOIN small a")
+      for c in ("k = 2", "k IS NULL", "k < 2.5 AND x > 0", "k > 0 AND b.y IS NULL")),
+    # Groups on a declared key, which can move below the join.
+    *(f"SELECT p.id, count(*) AS n, count(z) AS m, max(z) AS z FROM p LEFT JOIN (SELECT k, z FROM c UNION ALL SELECT k, y FROM b) m ON p.id = m.k WHERE {c} GROUP BY p.id"
+      for c in ("x > 1", "x > 1 AND z > 0", "z IS NULL", "x > z")),
+    *(f"SELECT k, (SELECT count(*) FROM a LEFT JOIN b ON a.k = b.k WHERE {c}) AS n FROM c" for c in ("b.k = c.k", "a.x > c.z", "a.k = c.k AND b.y IS NULL", "b.k = c.k AND a.x > 0")),
+    *(f"SELECT a.k, b.y, l.v FROM a LEFT JOIN b ON a.k = b.k, LATERAL (SELECT max(z) AS v FROM c WHERE c.k = a.k) l WHERE {c}" for c in ("a.x > 1", "b.y > 0", "l.v > 1 AND b.y IS NULL"))]
 
 
-def write(tables, conditions, file):
+def tables(file):
     for name, (columns, rows) in TABLES.items():
         file.table(name, columns, rows)
-    for one in file.all(tables=tables, kind=["LEFT", "RIGHT", "FULL"], condition=conditions):
+    file.key("p", "id")
+
+
+def semi_and_anti(file):
+    tables(file)
+    constant = ["false", "NULL", "true"]
+    for kind in ("SEMI", "ANTI"):
+        for one in file.all(on=["ON a.k = b.k AND b.y > 0", "USING (k)"], condition=[*OF_A, *constant, "a.x > 0 AND false"]):
+            file.query(f"SELECT * FROM a {kind} JOIN b {one['on']} WHERE {one['condition']}")
+        # DuckDB has no RIGHT SEMI JOIN. It is a SEMI JOIN with its tables the other way round.
+        for condition in [*OF_B, *constant, "b.y > 0 AND NULL"]:
+            file.query(f"SELECT * FROM a RIGHT {kind} JOIN b ON a.k = b.k AND a.x > 0 WHERE {condition}", duckdb=f"SELECT * FROM b {kind} JOIN a ON a.k = b.k AND a.x > 0 WHERE {condition}")
+        # A column that an earlier USING merged is not one of this join.
+        for one in file.all(outer=["INNER", "LEFT", "RIGHT", "FULL"], condition=["k = 1", "k = 2", "k IS NULL", "x = 1", "k > 1 AND b.y > 0", *constant]):
+            file.query(f"SELECT * FROM a {one['outer']} JOIN b USING (k) {kind} JOIN (SELECT z AS x, k AS w FROM c) q USING (x) WHERE {one['condition']}")
+        for condition in ("k = 1", "k = 4 AND b.y IS NULL", "b.y > 0"):
+            file.query(f"SELECT * FROM a {kind} JOIN (SELECT z AS x FROM c) q USING (x) LEFT JOIN b USING (k) WHERE {condition}")
+
+
+def others(file):
+    tables(file)
+    for query in OTHERS:
+        file.query(query)
+
+
+def write(sources, conditions, file):
+    tables(file)
+    for one in file.all(tables=sources, kind=["LEFT", "RIGHT", "FULL"], condition=conditions):
         file.query(f"SELECT * FROM {one['tables'].format(one['kind'])} WHERE {one['condition']}")
 
 
-FILES = {name: functools.partial(write, *arguments) for name, arguments in JOINS.items()}
+FILES = {"semi_and_anti": semi_and_anti, "others": others, **{name: functools.partial(write, *arguments) for name, arguments in JOINS.items()}}
