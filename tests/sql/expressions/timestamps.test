@@ -1,17 +1,17 @@
-# 1970-01-02 03:04:05.678 in each unit. DuckDB gives the parts as BIGINT, and cuts off to microseconds.
+# 1970-01-02 03:04:05.678 in each unit. DuckDB cuts off to microseconds.
 skipif duckdb
 query
-SELECT u, day(t) AS d, hour(t) AS h, minute(t) AS m, second(t) AS s, date_trunc('hour', t) AS hour FROM (SELECT 'ms' AS u, TIMESTAMP_MS '1970-01-02 03:04:05.678' AS t) q
+SELECT u, day(t)::BIGINT AS d, hour(t)::BIGINT AS h, minute(t)::BIGINT AS m, second(t)::BIGINT AS s, date_trunc('hour', t) AS hour FROM (SELECT 'ms' AS u, TIMESTAMP_MS '1970-01-02 03:04:05.678' AS t) q
 ----
-u utf8  d int32  h int32  m int32  s int32  hour timestamp(ms)
+u utf8  d int64  h int64  m int64  s int64  hour timestamp(ms)
 ms      2        3        4        5        1970-01-02 03:00:00
 
 # DuckDB as above.
 skipif duckdb
 query
-SELECT day(s) AS d, hour(s) AS h, second(s) AS s, date_trunc('hour', s) AS x, day(ns) AS dn, hour(ns) AS hn, second(ns) AS sn, date_trunc('hour', ns) AS xn FROM (SELECT TIMESTAMP_S '1970-01-02 03:04:05' AS s, TIMESTAMP_NS '1970-01-02 03:04:05.678' AS ns) q
+SELECT day(s)::BIGINT AS d, hour(s)::BIGINT AS h, second(s)::BIGINT AS s, date_trunc('hour', s) AS x, day(ns)::BIGINT AS dn, hour(ns)::BIGINT AS hn, second(ns)::BIGINT AS sn, date_trunc('hour', ns) AS xn FROM (SELECT TIMESTAMP_S '1970-01-02 03:04:05' AS s, TIMESTAMP_NS '1970-01-02 03:04:05.678' AS ns) q
 ----
-d int32  h int32  s int32  x timestamp(s)       dn int32  hn int32  sn int32  xn timestamp(ns)
+d int64  h int64  s int64  x timestamp(s)       dn int64  hn int64  sn int64  xn timestamp(ns)
 2        3        5        1970-01-02 03:00:00  2         3         5         1970-01-02 03:00:00
 
 # Two units are compared at the finer one.

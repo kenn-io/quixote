@@ -439,6 +439,17 @@ def test_casts_round_as_in_sql_or_truncate():
             qe.col("f").cast(whole, "truncate")
 
 
+def test_round_near_the_smallest_numbers(subtests):
+    # How such digits are written and read is up to the C++ library of each platform. The generated tests run on Linux only.
+    for digits, value, expected in [(309, 1.6044497325619615e-294, 1.604449732561961e-294), (314, 3.717224755468287e-299, 3.717224755468287e-299),
+                                    (323, 4.3052648789141413e-308, 4.305264878914141e-308)]:
+        with subtests.test(digits=digits), make_runtime() as rt, qe.Session(rt) as session:
+            unit, halfway, less = float(f"1e-{digits}"), float(f"8e-{digits + 1}"), max(float(f"1e-{digits + 1}"), math.ulp(0.0))
+            numbers = pa.array([value, -value, halfway, -halfway, less, -less, 1.0, 1e308, math.inf, -math.inf, None])
+            rounded = pa.table(session.from_arrow(pa.table({"x": numbers})).select(qe.col("x").round(digits)).collect())[0].to_pylist()
+            assert str(rounded) == str([expected, -expected, unit, -unit, 0.0, -0.0, 1.0, 1e308, math.inf, -math.inf, None])
+
+
 def test_float_modulo_and_null_if_promotion():
     with make_runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(pa.table({"a": pa.array([-5.5, float("nan"), -0., 4.], pa.float32()),
