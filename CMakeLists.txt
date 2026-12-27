@@ -421,7 +421,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_write_publish PROPERTIES LABELS parquet TIMEOUT 10)
     # These make their files page by page.
     foreach(name changed_files many_files strings layouts filters encodings levels extremes text_lengths unread_pages
-        row_filters fixed_bytes types utf8 damaged_dictionary)
+        row_filters fixed_bytes types utf8 damaged_dictionary long_texts)
       add_executable(parquet_${name}_test tests/native/parquet_${name}_test.cc)
       target_include_directories(parquet_${name}_test PRIVATE src tests/support third_party/zstd/lib)
       target_link_libraries(parquet_${name}_test PRIVATE Quixote::parquet)
