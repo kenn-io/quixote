@@ -371,8 +371,8 @@ void GroupsGetOtherNumbers() {
   std::map<std::string, Int128> expected;
   // As a pipeline does: the arrays first, and the lookup if they do not take the batch.
   const auto add = [&](const std::vector<Cell>& keys, bool nulls) {
-    const std::vector<Cell> ones(keys.size(), 1);
-    auto input = Input(memory, {Texts{"a"}, Texts{"a"}}, {}, {ones, ones, keys, ones, ones});
+    const std::vector<Cell> none(keys.size()), ones(keys.size(), 1);
+    auto input = Input(memory, {Texts{"a"}, Texts{"a"}}, {}, {none, none, keys, ones, ones});
     if (!nulls) input[2].validity = {};
     for (const auto& key : keys) ++expected[key ? std::to_string(*key) : "NULL"];
     if (groups.AccumulateDense(input, 0, keys.size(), {}, 64 << 20, 1)) return true;
