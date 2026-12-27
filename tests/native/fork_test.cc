@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // A child process whose parent was forked while another thread ran the first statement of the process. That thread is not there
 // in the child, so whatever the engine keeps for the whole process must not wait for it.
-#include <semaphore.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <iostream>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -22,18 +23,19 @@ namespace {
 // A fork is far slower with a sanitizer. Most of what is made once for a process takes more allocations than that.
 constexpr int kStep = detail::kFrameScale > 1 ? 20 : 1;
 
-// Plans and runs on this thread alone, so that it makes all allocations.
+// Plans and runs on this thread alone, so that it makes all allocations. With so much memory for each thread, a grouping also asks for
+// the sizes of the caches.
 void RunStatement() {
-  auto [runtime, order] = ChosenOrder::Make({1, 1, 64 << 20});
-  Session session(runtime, 32 << 20);
-  auto stream = session.Sql("SELECT s, max(DATE '2020-01-31' + INTERVAL '1 month') AS d, count(*) AS n FROM (VALUES ('a', 1), ('b', 2)) AS v(s, i) "
-                            "WHERE i < 3 GROUP BY s").Stream();
+  auto [runtime, order] = ChosenOrder::Make({1, 1, 128 << 20});
+  Session session(runtime, 64 << 20);
+  auto stream = session.Sql("SELECT s, max(DATE '2020-01-31' + INTERVAL '1 month 2 days') AS d, count(*) AS n FROM (VALUES ('a', 1), ('b', 2)) AS v(s, i) "
+                            "WHERE i < 3e0 GROUP BY s").Stream();
   if (order->TakeAll(stream) != 2) throw std::runtime_error("not two rows");
 }
 
 struct Place {
-  int left;       // How many allocations come before it.
-  sem_t reached;  // Or the statement has ended.
+  int left = 0;           // How many allocations come before it.
+  std::latch reached{1};  // Or the statement has ended.
 };
 
 enum Outcome { kGood, kEnded, kStuck };
@@ -42,19 +44,18 @@ enum Outcome { kGood, kEnded, kStuck };
 Outcome ForkAtAllocation(int number) {
   static Place place;
   place.left = number;
-  sem_init(&place.reached, 0, 0);
   std::atomic<bool> ended{false};
   std::thread([&] {
     CallBeforeNew([](void*) {
       if (place.left--) return false;
-      sem_post(&place.reached);
+      place.reached.count_down();
       for (;;) pause();
     }, nullptr);
     RunStatement();
     ended = true;
-    sem_post(&place.reached);
+    place.reached.count_down();
   }).detach();
-  while (sem_wait(&place.reached)) {}
+  place.reached.wait();
   if (ended) return kEnded;
   const auto child = fork();
   if (child == 0) {
