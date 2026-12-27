@@ -265,7 +265,9 @@ void PagesOfLongValues(Files& files) {
            // Empty texts and lists have no bytes of their own, but each has a length or its levels.
            {"string_split(repeat(',', 799), ',')", "len(x) = 800 AND x[800] = ''", {1, 2}},
            {"CAST([" + Times(3999, "[], ") + "[]] AS BIGINT[][])", "len(x) = 4000 AND len(x[4000]) = 0", {1, 2}}}) {
-    const auto limits = files.Write(files.session.Sql("SELECT i, " + value + " AS x FROM range(20) AS r(i) ORDER BY i"), {});
+    // The writer gets the rows in two batches, and the first has only one.
+    const auto rows = [&](const std::string& range) { return "SELECT i, " + value + " AS x FROM range(" + range + ") AS r(i)"; };
+    const auto limits = files.Write(files.session.Sql(rows("1") + " UNION ALL " + rows("1, 20")), {});
     std::vector<size_t> pages;
     for (size_t column = 0; column < want.size(); ++column) pages.push_back(limits.CountPages(column));
     CHECK(pages == want && limits.footer.row_groups.size() == 1);
