@@ -114,7 +114,7 @@ const std::vector<Question> kQuestions{
     {{"sum(d)"}, ">"},
     {{"count(*)", "sum(v)", "avg(y)"}},
     {{"count(*)", "sum(v)", "min(v)", "max(v)", "sum(d)", "min(t)", "max(t)", "any_value(c)"}},
-    {{"avg(v)", "sum(f)", "avg(f)", "min(f)", "max(f)", "sum(u)", "avg(u)", "first(i ORDER BY v)", "last(i ORDER BY v)", "sum(w)"}},
+    {{"avg(v)", "sum(f)", "avg(f)", "min(f)", "max(f)", "sum(n)", "avg(u)", "first(i ORDER BY v)", "last(i ORDER BY v)", "sum(w)"}},
     {{"count(DISTINCT x)"}},
     {{"count(*)", "count(DISTINCT x)", "sum(DISTINCT x)", "avg(DISTINCT x)", "avg(v)", "avg(u)", "avg(d)", "avg(f)"}},
     {{"count(DISTINCT t)", "count(DISTINCT y)", "sum(DISTINCT v)", "avg(DISTINCT v)", "sum(DISTINCT d)", "sum(DISTINCT f)", "count(DISTINCT w)", "count(*)", "sum(v)", "sum(f)"}}};
@@ -315,7 +315,8 @@ Table MakeRows(const Shape& shape) {
       " SELECT * EXCLUDE (r), CASE WHEN i % 13 <> 5 THEN r - 1000 END AS v, i // 2 % CASE WHEN i % 4 < 2 THEN 5 ELSE 60013 END AS x, CAST(i // 3 % 3001 AS INTEGER) AS y,"
       " " + shape.d + " AS d, " + shape.w + " AS w,"
       " CAST(CASE WHEN i % 8 <> 1 THEN r / 8.0 END AS DOUBLE) AS f, CAST(r AS DOUBLE) / 7 AS o,"
-      " CAST(18446744073709551615 - r % 50 AS UBIGINT) AS u, CASE WHEN i % 11 <> 5 THEN repeat('v', r % 40) || i // 2 END AS t,"
+      // The sum of `n` over all 20,000 rows just fits into its type.
+      " CAST(18446744073709551615 - r % 50 AS UBIGINT) AS u, CAST(922337203685477 - r % 50 AS UBIGINT) AS n, CASE WHEN i % 11 <> 5 THEN repeat('v', r % 40) || i // 2 END AS t,"
       " 'kind ' || CAST(k0 AS VARCHAR) AS c FROM c ORDER BY i").Collect();
   // In batches that begin inside of their columns, and have different sizes. Half of the shapes have texts with 64-bit offsets.
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);

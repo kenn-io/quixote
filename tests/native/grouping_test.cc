@@ -115,8 +115,9 @@ void NullEmptyOverflowAndBinding() {
   Session session(runtime);
   auto input = session.FromTable(Table::FromBatches(schema,
       {FixtureBatch(schema, {{{}, {}, 0, 0}, {{}, {}, std::numeric_limits<int64_t>::max(), 1}})}));
-  auto query = input.GroupBy({Col("k")}, {Col("v").Sum(), Col("v").Count(), CountRows()});
-  CHECK(SortedRows(query.Collect()) == (Rows{{{}, {}, 0, 2}, {0, std::numeric_limits<int64_t>::min(), 2, 2}}));
+  const auto most = std::numeric_limits<int64_t>::max();
+  auto query = input.GroupBy({Col("k")}, {Col("v").Subtract(Lit(int64_t{1})).Sum(), Col("v").Count(), CountRows()});
+  CHECK(SortedRows(query.Collect()) == (Rows{{{}, {}, 0, 2}, {0, most - 1, 2, 2}}));
   auto empty = session.FromTable(Table::FromBatches(schema, {})).GroupBy({Col("k")}, {CountRows()});
   CHECK(empty.Collect().num_rows() == 0);
   CHECK(empty.Stream().schema().fields.size() == 2);
@@ -125,6 +126,7 @@ void NullEmptyOverflowAndBinding() {
     try { operation(); } catch (const EngineError& e) { CHECK(e.code() == code); failed = true; }
     CHECK(failed);
   };
+  rejected([&] { input.GroupBy({Col("k")}, {Col("v").Sum()}).Collect(); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({}, {}); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({}, {Col("v")}); }, ErrorCode::Invalid);
   rejected([&] { input.GroupBy({}, {CountRows(), Col("v")}); }, ErrorCode::Invalid);
@@ -3072,15 +3074,15 @@ void MixedNumericPartials() {
       const auto& total = target.Decimal(id, 2);
       if (key == 1) {
         CHECK(acc[0].count == (uint64_t{1} << 32) + 2);
-        CHECK(acc[1].count == 2 && int64_t(acc[1].sum) == 2LL * INT32_MIN);
+        CHECK(ExactTotal(acc[1]) == 2LL * INT32_MIN);
         CHECK(acc[2].count == 2 && total.low == UInt128(2LL * INT32_MIN) && total.high == ~UInt128{0});
       } else if (key == 2) {
         CHECK(acc[0].count == 2);
-        CHECK(acc[1].count == 1 && acc[1].sum == (uint64_t{1} << 32));
+        CHECK(ExactTotal(acc[1]) == int64_t{1} << 32);
         CHECK(acc[2].count == 0 && total.low == 0 && total.high == 0);
       } else {
         CHECK(key == 3 && acc[0].count == 2);
-        CHECK(acc[1].count == 2 && acc[1].sum == 2ULL * INT32_MAX);
+        CHECK(ExactTotal(acc[1]) == 2LL * INT32_MAX);
         CHECK(acc[2].count == 2 && total.low == 2ULL * INT32_MAX && total.high == 1);
       }
     }
@@ -3513,9 +3515,9 @@ void StagedSumsAreExact() {
   // 256 of the largest unsigned values take 40 bits.
   CHECK((sum(Col("v").Cast(Type::UInt32).Avg(), std::vector<Cell>(256, UINT32_MAX), 1) ==
          TextRows{{"I:1", FloatCell(4294967295.0)}}));
-  // An unsigned sum wraps, and an unsigned average does not.
+  // Two rows whose sum does not fit stay apart, and the third one brings the total back.
+  CHECK((sum(Col("v").Sum(), {INT64_MAX, 5, -9}, 2) == TextRows{{"I:1", "I:9223372036854775803"}}));
   const auto twice = Col("v").Cast(Type::UInt64).Add(Col("v").Cast(Type::UInt64));
-  CHECK((sum(twice.Sum(), {INT64_MAX, INT64_MAX, 1}, 1) == TextRows{{"I:1", "I:-2"}}));
   CHECK((sum(twice.Avg(), {INT64_MAX, INT64_MAX}, 1) == TextRows{{"I:1", FloatCell(18446744073709551616.0)}}));
   // The average of a wide integer adds in 64 bits while that fits.
   CHECK((sum(Col("v").Avg(), {INT64_MAX, INT64_MAX, INT64_MAX}, 3) == TextRows{{"I:1", FloatCell(9223372036854775808.0)}}));

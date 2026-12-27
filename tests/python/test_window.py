@@ -143,19 +143,19 @@ def test_large_frame_crosses_batches_and_batches_remain_readable(ordered):
     with duckdb.connect(config={"threads": 1}) as db:
         frame = "order by k" if ordered else ""
         expected = db.sql(f"""select lag(id,32770,-1) over(order by id) prev,
-          sum(id+1) over w s, avg(id) over w a from t window w as ({frame}) order by id""").to_arrow_table()
+          cast(sum(id+1) over w as bigint) s, avg(id) over w a from t window w as ({frame}) order by id""").to_arrow_table()
     assert actual.column_names == expected.column_names
     assert all(actual[name].equals(expected[name]) for name in actual.column_names)
 
 
 def test_wide_integer_sums_and_null_frames():
-    t = pa.table({"id": [0, 1, 2, 3], "v": [None, 2**62, 2**62, None]})
+    t = pa.table({"id": [0, 1, 2, 3], "v": [None, 2**62, 2**62 - 1, None]})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(t).window(qe.col("v").sum().alias("s"),
             qe.col("v").avg().alias("a"), qe.col("v").count().alias("c"), order_by="id")
         actual = pa.table(q.select("s", "a", "c").collect())
     with duckdb.connect(config={"threads": 1}) as db:
-        expected = db.sql("""select sum(v) over w s, avg(v) over w a, count(v) over w c
+        expected = db.sql("""select cast(sum(v) over w as bigint) s, avg(v) over w a, count(v) over w c
           from t window w as (order by id) order by id""").to_arrow_table()
     assert actual.column_names == expected.column_names
     assert all(actual[name].equals(expected[name]) for name in actual.column_names)
@@ -167,7 +167,7 @@ def test_boolean_sum_and_rounded_decimal_default():
         actual = pa.table(session.from_arrow(t).window(qe.col("flag").sum().alias("yes"),
             qe.col("d").lag(default=Decimal("-1.235")).alias("prev")).select("yes", "prev").collect())
     with duckdb.connect(config={"threads": 1}) as db:
-        expected = db.sql("select sum(flag) over() yes, lag(d,1,-1.235) over() prev from t").to_arrow_table()
+        expected = db.sql("select cast(sum(flag) over() as bigint) yes, lag(d,1,-1.235) over() prev from t").to_arrow_table()
     assert actual.to_pydict() == expected.to_pydict()
 
 
@@ -355,7 +355,7 @@ def test_many_partitions_and_multi_batch_partition_stream():
     with duckdb.connect(config={"threads": 1}) as db:
         expected = db.sql("""
             SELECT row_number() OVER w AS rn, rank() OVER w AS rk, dense_rank() OVER w AS dr,
-                   count(*) OVER w AS cr, sum(v) OVER w AS sv, avg(v) OVER w AS av,
+                   count(*) OVER w AS cr, CAST(sum(v) OVER w AS BIGINT) AS sv, avg(v) OVER w AS av,
                    count(v) OVER w AS cv, min(v) OVER w AS minv, max(v) OVER w AS maxv,
                    min(s) OVER w AS mins, max(s) OVER w AS maxs,
                    lag(v, 5000, -999) OVER w AS lagv, lead(v, 5000, -888) OVER w AS leadv,

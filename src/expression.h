@@ -460,6 +460,8 @@ struct BoundExpr {
   // of a map, or what goes into each field of a struct. These read a part of the value
   // (CastPart) and no column, so they are not among the fields.
   std::vector<TreePtr<const BoundExpr>> part_casts;
+  // Of a sum of integers: the operand is so wide that 64 bits may not hold every total, so it is kept in 128. See AddExact.
+  bool exact_sum = false;
 };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {

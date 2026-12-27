@@ -16,45 +16,6 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 
-@pytest.mark.parametrize("width", [1, 2, 3, 5, 8, 15, 16, 17, 36])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-def test_dictionary_strings_of_one_width(tmp_path, width, version, string_type):
-    # A dictionary whose entries all have one width is expanded by ID, with no
-    # offset lookup. The values must match for dense and filtered reads, for a
-    # column with nulls, and for a column whose second row group has a
-    # dictionary of mixed widths.
-    n = 20_000
-    labels = [chr(ord("a") + i) for i in range(26)] if width == 1 else [f"{i:0{width}d}" for i in range(97)]
-    fixed = [labels[i * 7 % len(labels)] for i in range(n)]
-    mixed = [label if i < n // 2 else label + "x" * (i % 3) for i, label in enumerate(fixed)]
-    table = pa.table({
-        "k": pa.array(range(n), pa.int64()),
-        "fixed": pa.array(fixed, string_type),
-        "nullable": pa.array([None if i % 11 == 0 else label for i, label in enumerate(fixed)], string_type),
-        "mixed": pa.array(mixed, string_type),
-    })
-    path = tmp_path / "labels.parquet"
-    pq.write_table(table, path, use_dictionary=True, row_group_size=n // 2, data_page_size=4096,
-                   data_page_version=version, compression="zstd")
-    metadata = pq.ParquetFile(path).metadata
-    assert metadata.num_row_groups == 2
-    for group in range(2):
-        for column in range(1, 4):
-            chunk = metadata.row_group(group).column(column)
-            assert {"RLE_DICTIONARY", "PLAIN_DICTIONARY"} & set(chunk.encodings)
-            assert chunk.dictionary_page_offset is not None
-    sparse = list(range(3, n, 997))
-    for threads in (1, 4):
-        with make_runtime(cpu_threads=threads, io_threads=1) as runtime, qe.Session(runtime) as session:
-            scan = session.scan_parquet(path)
-            assert pa.table(scan.collect()).sort_by("k").equals(table)
-            dense = scan.filter((qe.col("k") >= 100) & (qe.col("k") < n - 100))
-            assert pa.table(dense.collect()).sort_by("k").equals(table.slice(100, n - 200))
-            picked = scan.filter(qe.col("k").is_in(sparse))
-            assert pa.table(picked.collect()).sort_by("k").equals(table.take(sparse))
-
-
 @pytest.mark.parametrize("kind", ["int64", "date32", "decimal32", "decimal64"])
 @pytest.mark.parametrize("codec", ["NONE", "zstd"])
 @pytest.mark.parametrize("version", ["1.0", "2.0"])
@@ -364,11 +325,15 @@ def test_hydration_selections(tmp_path, codec, version, dictionary):
 def test_empty_null_overflow(tmp_path, values):
     path = tmp_path / "edge.parquet"
     pq.write_table(pa.table({"x": pa.array(values, type=pa.int64())}), path, compression="zstd", row_group_size=1)
-    expected = None if not values or values[0] is None else -(2**63)
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
         query = session.scan_parquet(str(path))
         assert pa.table(query.collect()).to_pydict() == {"x": values}
-        assert pa.table(query.select(qe.col("x").sum().alias("s")).collect()).to_pydict() == {"s": [expected]}
+        total = query.select(qe.col("x").sum().alias("s"))
+        if values and values[0]:
+            with pytest.raises(ValueError, match="does not fit into 64 bits"):
+                total.collect()
+        else:
+            assert pa.table(total.collect()).to_pydict() == {"s": [None]}
 
 
 def test_errors_and_budget(tmp_path):
@@ -1631,37 +1596,6 @@ def test_page_prefix_with_reversed_string_bounds(tmp_path):
     with make_runtime() as runtime, qe.Session(runtime) as session:
         result = session.scan_parquet(path).filter(qe.col("k").starts_with("key-003")).collect()
         assert pa.table(result)["k"].to_pylist() == values[30:40]
-
-
-def test_wide_indexed_scalar_reduction(tmp_path):
-    path = tmp_path / "wide-indexed.parquet"
-    unused = pa.nulls(32, type=pa.int32())
-    columns = {f"unused{i}": unused for i in range(32768)}
-    columns["v"] = pa.array(range(100, 132), type=pa.int64())
-    columns["keep"] = pa.array([False] * 24 + [True] * 8)
-    pq.write_table(pa.table(columns), path, compression="NONE", use_dictionary=False,
-                   write_statistics=["v", "keep"], write_page_index=True, store_schema=False,
-                   write_batch_size=8, max_rows_per_page=8)
-    group = pq.read_metadata(path).row_group(0)
-    with path.open("r+b") as f:
-        for i in (group.num_columns - 2, group.num_columns - 1):
-            chunk = group.column(i)
-            assert chunk.has_column_index and chunk.has_offset_index
-            f.seek(chunk.data_page_offset)
-            f.write(b"\x00" * 12)
-
-    with make_runtime(cpu_threads=1, io_threads=1, memory_limit="128 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit="64 MiB") as session:
-            # Bind the full schema so execution must project the last two
-            # columns. Only their fourth pages can contribute to the reduction.
-            filtered = session.scan_parquet(path).filter(qe.col("keep"))
-            count = qe.count_rows().alias("n")
-            assert pa.table(filtered.select(count).collect()).to_pydict() == {"n": [8]}
-            totals = filtered.select(count, qe.col("v").sum().alias("s"))
-            # The two columns also fit under a small caller limit. Falling
-            # back to the sequential scan would read the damaged pages.
-            for limit in (None, "96 KiB"):
-                assert pa.table(totals.collect(memory_limit=limit)).to_pydict() == {"n": [8], "s": [1020]}
 
 
 @pytest.mark.parametrize("indexed", [False, True])

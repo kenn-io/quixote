@@ -431,8 +431,9 @@ is special about some of them.
   PostgreSQL, `-3 ^ 2` is 9, `2 ^ 3 ^ 2` is 64, the operators `&`, `|`, `<<` and
   `>>` have one precedence below `+`, so `1 | 2 & 3` is 3, and `~1 + 1` is
   `~(1 + 1)`.
-- `sum` of signed integers returns `BIGINT` and that of unsigned ones `UBIGINT`, not a
-  decimal. With `OVER`, both return `DECIMAL(38, 0)`.
+- `sum` of signed integers returns `BIGINT` and that of unsigned ones `UBIGINT`, also with
+  `OVER`. DuckDB returns `HUGEINT`. A total that does not fit is an error. To get it, add up
+  decimals: `sum(CAST(x AS DECIMAL(38, 0)))`.
 - `CAST` and `::` round as in DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
   ties away from zero. `cast()` in Python and `Cast()` in C++ do the same.
