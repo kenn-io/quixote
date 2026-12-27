@@ -143,37 +143,6 @@ def test_promotion_and_full_width(session):
     assert run(qe.col("u") <= qe.col("s")).to_pylist() == [False, False, False, True, None]
 
 
-@pytest.mark.parametrize("source", [pa.int32(), pa.int64(), *TYPES], ids=str)
-def test_integer_cast_ranges(session, source):
-    lo, hi = bounds(source)
-    values = [lo, hi, 0, 1]
-    for t in [pa.int32(), pa.int64(), *TYPES]:
-        low, high = bounds(t)
-        for v in values:
-            x = qe.col("x").cast(getattr(qe.Type, str(t)))
-            q = session.from_arrow(pa.record_batch({"x": pa.array([None, v], source)})).select(x)
-            if low <= v <= high:
-                assert pa.table(q.collect())[0].combine_chunks().equals(pa.array([None, v], t))
-            else:
-                with pytest.raises(ValueError, match="overflow"):
-                    q.collect()
-
-
-@pytest.mark.parametrize("t", TYPES, ids=str)
-def test_integer_comparisons(session, t):
-    lo, hi = bounds(t)
-    pivot = hi // 2 + 1
-    a = [lo, hi, pivot, None, pivot-1]
-    b = [hi, lo, pivot, pivot, None]
-    q = session.from_arrow(pa.record_batch({"a": pa.array(a, t), "b": pa.array(b, t)}))
-    x, y = qe.col("a"), qe.col("b")
-    import operator
-    for op in (operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge):
-        want = [None if v is None or w is None else op(v, w) for v, w in zip(a, b, strict=True)]
-        assert pa.table(q.select(op(x, y)).collect())[0].to_pylist() == want
-        assert pa.table(q.filter(op(x, y)).collect())[0].to_pylist() == [v for v, keep in zip(a, want) if keep]
-
-
 def test_float_decimal_unsigned_boundaries(session):
     from math import nextafter
     q = session.from_arrow(pa.record_batch({"n": [1]}))

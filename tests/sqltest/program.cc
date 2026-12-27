@@ -115,6 +115,7 @@ struct Command {
       for (const auto& entry : fs::recursive_directory_iterator(word))
         if (entry.is_regular_file() && entry.path().filename() != "README.md") files.insert(entry.path());
       for (const auto& file : files) {
+        if (file.extension() == ".parquet") continue;  // A test beside it reads it.
         if (file.extension() != ".test") throw Usage(file.generic_string() + " would never run: the name of a test ends in .test");
         targets.push_back({file.generic_string()});
       }

@@ -35,7 +35,7 @@ y int64  m int64  d int64  h int64  i int64  s int64  w int64  k int64  e float6
 2024     5        6        7        8        9        1        19       1714953600.0
 NULL     NULL     NULL     NULL     NULL     NULL     NULL     NULL     NULL
 
-# A product of them does not leave the type.
+# They mix with other numbers as any BIGINT does.
 query
 SELECT hour(clock) * 3600000000 + second(clock) AS m, extract(day FROM d) + 1::SMALLINT AS n FROM t WHERE d IS NOT NULL
 ----
