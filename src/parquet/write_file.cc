@@ -20,6 +20,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#if defined(__linux__)
+#include <sys/xattr.h>
+#endif
 #endif
 
 namespace quixote::detail::parquet_write {
@@ -143,6 +146,15 @@ int Retry(Call call) {
 bool IsUnsupported(int error) {
   return error == EPERM || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS || error == EINVAL;
 }
+// Whether the bits of the group are the most that its ACL allows to anybody, and not the rights of the group. On macOS, they
+// always are the rights of the group.
+bool HasMask([[maybe_unused]] const std::string& path) {
+#if defined(__linux__)
+  return Retry([&] { return static_cast<int>(::getxattr(path.c_str(), "system.posix_acl_access", nullptr, 0)); }) > 0;
+#else
+  return false;
+#endif
+}
 // Fails if there is a file with the new name. Not every file system can do this.
 bool RenameToNew(const std::string& from, const std::string& to) {
 #if defined(__APPLE__)
@@ -246,19 +258,23 @@ class LocalWriteFile final : public WriteFile {
     // A link that leads nowhere is replaced as well.
     if (overwrite_ && !replaces && errno != ENOENT && errno != ELOOP) FileFailed(path_);
     static std::atomic<uint64_t> counter{};
+    int error = 0;
     do {
       auto number = (counter.fetch_add(1, std::memory_order_relaxed) << 32 ^ static_cast<uint64_t>(::getpid())) * 0x9e3779b97f4a7c15 >> 16;
-      temporary_ = path_ + ".quixote-";
-      for (int i = 0; i < 6; ++i, number /= 36) temporary_ += "0123456789abcdefghijklmnopqrstuvwxyz"[number % 36];
-      fd_ = ::open(temporary_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, replaces ? 0600 : 0666);
-    } while (fd_ < 0 && errno == EEXIST);
-    if (fd_ < 0) { const int error = errno; temporary_.clear(); FileFailed(path_, error); }
+      auto name = path_ + ".quixote-";
+      for (int i = 0; i < 6; ++i, number /= 36) name += "0123456789abcdefghijklmnopqrstuvwxyz"[number % 36];
+      fd_ = ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, replaces ? 0600 : 0666);
+      error = errno;
+      // Only now is it ours, and may be deleted.
+      if (fd_ >= 0) temporary_ = std::move(name);
+    } while (fd_ < 0 && error == EEXIST);
+    if (fd_ < 0) FileFailed(path_, error);
     if (replaces) KeepPermissions(old);
   }
   void KeepPermissions(const struct stat& old) {
     struct stat now;
     if (Retry([&] { return ::fstat(fd_, &now); })) FileFailed(path_);
-    auto mode = old.st_mode & 0777;
+    auto mode = old.st_mode & (HasMask(path_) ? 0700 : 0777);
     // If the file cannot stay with its group, another group gets no more than everybody has.
     if (now.st_gid != old.st_gid && Retry([&] { return ::fchown(fd_, static_cast<uid_t>(-1), old.st_gid); })) mode = (mode & 0707) | (mode & 07) << 3;
     // Where a file system has the same permissions for all files, there is nothing to change.

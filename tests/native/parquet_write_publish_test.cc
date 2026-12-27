@@ -26,6 +26,7 @@
 #include <dlfcn.h>
 #else
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #endif
 
 // These stand in for those of the system, so that a test can let them fail. A number is that of the error, or 0.
@@ -188,6 +189,21 @@ void Groups() {
   group_fails = 0;
 }
 
+// With an ACL, the bits of the group say what its entries may do at most. The group itself, or everybody in it, can have fewer rights.
+void AccessLists() {
+#if defined(__linux__)
+  const Files files;
+  files.Write(1, false);
+  // The user may read and write, user 12345 may read, the group and all others may do nothing. The bits are 0640 then.
+  struct Entry { uint16_t tag, rights; uint32_t id; };
+  struct { uint32_t version = 2; Entry entries[5]{{1, 6, UINT32_MAX}, {2, 4, 12345}, {4, 0, UINT32_MAX}, {16, 4, UINT32_MAX}, {32, 0, UINT32_MAX}}; } acl;
+  if (::setxattr(files.path.c_str(), "system.posix_acl_access", &acl, sizeof(acl), 0)) return;  // Not every file system has them.
+  CHECK(files.Mode() == 0640);
+  files.Write(2, true);
+  CHECK(files.Mode() == 0600 && files.Holds(2));
+#endif
+}
+
 void WithoutHardLinks() {
   const Files files;
   link_fails = EPERM;
@@ -210,6 +226,7 @@ int main() {
 #if !defined(_WIN32)
   Permissions();
   Groups();
+  AccessLists();
   WithoutHardLinks();
 #endif
 }

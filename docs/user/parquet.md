@@ -67,8 +67,8 @@ one, so larger pages allow dictionaries with more values. With little memory lef
 writer does without one. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`. The new file then has
 the permissions of the old one and its group, but it belongs to you. If you cannot give it
-that group, your own may do no more with it than everybody. A link is replaced and not
-followed.
+that group, your own may do no more with it than everybody. If the old file has an ACL,
+only you can read the new one. A link is replaced and not followed.
 
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
 `WriteParquet(query, path, write_options, execution_options)`.
