@@ -86,6 +86,23 @@ def _eval_report(
     }
 
 
+def _small_report(run_us: float = 50.0) -> dict[str, Any]:
+    return {threads: {query: {"plan": 20.0, "run": run_us} for query in ("SELECT 1", "join")} for threads in ("1", "8")}
+
+
+@pytest.fixture(autouse=True)
+def small_runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The sides that ran the small queries, one after the other. Their times are equal."""
+    runs: list[str] = []
+
+    def run(wt: Path, **kwargs: Any) -> dict[str, Any]:
+        runs.append(wt.name)
+        return _small_report()
+
+    monkeypatch.setattr(pr_smoke, "_run_small_queries", run)
+    return runs
+
+
 class _PrHeads:
     """For a client whose pull requests stay open and get no new commit during a run."""
 
@@ -1420,14 +1437,16 @@ def test_a_total_that_moved_is_judged_by_the_mean_over_builds(
     assert "aaaaaaaa: TPC-H (total 4.0% slower) moved; pair of builds 2 of 4\n" in capsys.readouterr().out
 
 
-def test_a_comparison_can_end_before_each_of_its_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_comparison_can_end_before_each_of_its_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, small_runs: list[str]
+) -> None:
     # Head is 4% slower in its first build, so this takes all builds and rounds that there are.
     bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q00": 1040.0 if (side, shift) == ("head", 0) else 1000.0})
     steps, last = [0], [math.inf]
 
     def before_step() -> None:
-        # Everything that takes time has come after a call of its own.
-        assert len(bench.builds) + len(bench.runs) == steps[0]
+        # Everything that takes time has come after a call of its own. All rounds of the small queries are one step.
+        assert len(bench.builds) + len(bench.runs) + bool(small_runs) == steps[0]
         if steps[0] == last[0]:
             raise pr_smoke.HeadMovedError("outdated")
         steps[0] += 1
@@ -1436,13 +1455,14 @@ def test_a_comparison_can_end_before_each_of_its_steps(tmp_path: Path, monkeypat
         steps[0] = 0
         bench.builds.clear()
         bench.runs.clear()
+        small_runs.clear()
         return bench.compare(
             rounds=2, preheat_queries="0", clickbench_data_dir=bench.dirs["clickbench"], clickbench_rounds=2,
             clickbench_queries="0", before_step=before_step,
         )
 
     assert compare().status == "no_regression" and bench.builds == ALL_BUILDS
-    assert steps[0] == len(bench.builds) + len(bench.runs)
+    assert steps[0] == len(bench.builds) + len(bench.runs) + 1
     for last[0] in range(steps[0]):
         with pytest.raises(pr_smoke.HeadMovedError):
             compare()
@@ -1578,6 +1598,51 @@ def test_total_verdict_needs_more_than_the_scatter_of_the_rounds(
     assert pr_smoke._total_verdict(base, head, 3.0) == verdict
     opposite = {"slower": "faster", "faster": "slower", None: None}[verdict]
     assert pr_smoke._total_verdict(head, base, 3.0) == opposite
+
+
+def test_small_queries_have_a_verdict_of_their_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, small_runs: list[str]
+) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0})
+    headline = "### TPC-H smoke (SF 100, 16t): "
+    result = bench.compare()
+    assert small_runs[:6] == ["base", "head", "head", "base", "base", "head"] and len(small_runs) == 2 * pr_smoke.SMALL_QUERY_ROUNDS
+    comment = pr_smoke.render_comment(result)
+    assert result.status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
+    assert "- **Small queries:** plan no change, run no change\n" in comment
+
+    def compare(head_us: float) -> tuple[str, str]:
+        calls: list[str] = []
+
+        def run(wt: Path, **kwargs: Any) -> dict[str, Any]:
+            calls.append(wt.name)
+            # The machine gets faster in the eighth round, between its two sides. And one process on head is slow.
+            speed = 1.4 if len(calls) <= 15 else 1.0
+            return _small_report((50.0 if wt.name == "base" else head_us) * speed * (9.0 if len(calls) == 6 else 1.0))
+
+        monkeypatch.setattr(pr_smoke, "_run_small_queries", run)
+        result = bench.compare()
+        return result.status, pr_smoke.render_comment(result)
+
+    beyond, within = (50.0 * (1.0 + factor * pr_smoke.SMALL_QUERY_LIMIT_PCT / 100.0) for factor in (1.2, 0.8))
+    status, comment = compare(beyond)
+    assert status == "slower" and f"{headline}small queries slower (total no change)\n" in comment
+    assert "% slower\n\n<details><summary>2 queries over 1,000 rows, in µs</summary>\n" in comment
+    assert "| join | 8 | 20.0 | no change | 50.0 | 3.6% slower |\n" in comment
+    status, comment = compare(within)
+    assert status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
+    status, comment = compare(25.0)
+    assert status == "faster" and f"{headline}small queries faster (total no change)\n" in comment
+
+    def hangs(wt: Path, **kwargs: Any) -> dict[str, Any]:
+        if wt.name == "base":
+            return _small_report()
+        raise pr_smoke.BuildPhaseError("eval_timeout", "small_queries.py did not end within a minute")
+
+    monkeypatch.setattr(pr_smoke, "_run_small_queries", hangs)
+    result = bench.compare()
+    assert result.status == "failed" and pr_smoke._is_pr_attributable_failure(result)
+    assert "- **Detail:** `small queries: small_queries.py did not end within a minute`" in pr_smoke.render_comment(result)
 
 
 def test_comment_gives_the_change_that_the_verdict_is_about() -> None:
