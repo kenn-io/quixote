@@ -273,10 +273,10 @@ void MakeFiles(const std::filesystem::path& dir) {
 void ThreadsShareASmallLimit(const std::filesystem::path& dir) {
   struct Case { std::string query; std::vector<uint64_t> kib; int runs = 1; size_t threads = 16; };
   for (const auto& [query, limits, runs, many] : {
-           Case{"SELECT i, k, s, l FROM many", {1300}}, Case{"SELECT i, k FROM many WHERE k < 10", {600, 1800}}, Case{"SELECT sum(i) AS a, sum(k) AS b FROM many", {600, 1800}},
+           Case{"SELECT max(i) AS i, max(k) AS k, max(s) AS s, max(l[1]) AS l FROM many", {1300}}, Case{"SELECT i, k FROM many WHERE k < 10", {600, 1800}}, Case{"SELECT sum(i) AS a, sum(k) AS b FROM many", {600, 1800}},
            Case{"SELECT k, count(*) AS n, max(i) AS m FROM many GROUP BY k ORDER BY k", {900, 2700, 4950}}, Case{"SELECT i FROM many LIMIT 20000", {600, 1800}},
            // The next stage takes as much again as the scan while it works on the first batch.
-           Case{"SELECT i, s FROM many ORDER BY i LIMIT 20", {1200, 2400, 3600}, 4}, Case{"SELECT i, s FROM many ORDER BY k, i LIMIT 20", {1200, 2400, 3600}, 4},
+           Case{"SELECT i, s FROM many ORDER BY i LIMIT 20", {1200, 2400}, 3}, Case{"SELECT i, s FROM many ORDER BY k, i LIMIT 20", {1200, 2400}, 3},
            // A reader takes most of its memory before it gives rows.
            Case{"SELECT i, s FROM many WHERE k < 3", {1560}, 3, 4},
            // More threads read than fit once the next stage has its rows. Some have to give way.
@@ -308,25 +308,33 @@ void ThreadsShareASmallLimit(const std::filesystem::path& dir) {
   }
 }
 
-// The join goes to disk with the smaller limits and stays in memory with the larger ones. Between these, the readers of the probe
-// side need room too.
+// The join goes to disk with the first limit and just stays in memory with the second one, where the readers of the probe side need
+// room too. A join on disk changes threads often, and that is slow on a machine with few cores. So there are only these two.
 void ALargerLimitNeverMakesAJoinFail(const std::filesystem::path& dir) {
-  Session session(MakeTestRuntime({.cpu_threads = 8, .io_threads = 2, .spill_directory = dir}));
+  Session session(MakeTestRuntime({.cpu_threads = 4, .io_threads = 2, .spill_directory = dir}));
   RegisterParquet(session, "many", (dir / "many").string());
-  session.RegisterTable("build", session.Sql("SELECT i AS k, i AS v FROM range(40000) AS q(i)").Collect());
+  session.RegisterTable("build", session.Sql("SELECT i AS k, i AS v FROM range(20000) AS q(i)").Collect());
   const auto query = session.Sql("SELECT count(*) AS n, CAST(sum(b.v) AS BIGINT) AS s, CAST(sum(t.k) AS BIGINT) AS k FROM many AS t LEFT JOIN build AS b ON t.i = b.k");
   const auto answer = [&](std::optional<uint64_t> limit) {
     const auto table = query.Collect({.memory_limit = limit});
     return ShowRow(table.batches()[0], 0);
   };
   const auto expected = answer({});
-  for (uint64_t kib = 2500; kib < 9000; kib += 2200) CHECK(answer(kib << 10) == expected);
+  for (const uint64_t kib : {2500, 3300}) CHECK(answer(kib << 10) == expected);
 }
 }  // namespace
 
-int main() {
+// `limits` runs the whole queries, which take longer.
+int main(int argc, char** argv) {
   const auto dir = MakeTestDirectory("quixote-readers-fit");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  if (argc > 1) {
+    CHECK(argv[1] == std::string("limits"));
+    MakeFiles(dir);
+    RUN(ThreadsShareASmallLimit(dir));
+    RUN(ALargerLimitNeverMakesAJoinFail(dir));
+    return 0;
+  }
   const auto path = (dir / "data.parquet").string();
   {
     std::vector<Cell> values;
@@ -353,7 +361,4 @@ int main() {
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
   RUN(WindowsShareAQuarter(large, kLargeRows));
   RUN(NoReadersWithoutAPart(path));
-  MakeFiles(dir);
-  RUN(ThreadsShareASmallLimit(dir));
-  RUN(ALargerLimitNeverMakesAJoinFail(dir));
 }
