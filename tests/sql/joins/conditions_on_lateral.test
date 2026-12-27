@@ -158,11 +158,19 @@ id int32  a int32  b int32
 2         2        2
 2         2        2
 
-# A condition that fails for a row that the subquery drops.
+# In a UNION with a DECIMAL column, // keeps the fraction also for the whole numbers of the other part: 3 // 2 is 1.5. By
+# itself, a whole number that comes from more than 64 bits gives 1.
 query
-SELECT t.id, l.a FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a AND u.a > 2) l WHERE 6 // (l.a - 2) > 2 ORDER BY t.id, l.a
+SELECT t.id, l.part, CAST(l.x AS INTEGER) AS x FROM t, LATERAL (SELECT 'decimal' AS part, d.x FROM (SELECT a, CAST(a AS DECIMAL(22, 0)) AS x FROM u) d WHERE d.a < t.a UNION ALL
+  SELECT 'whole', w.x FROM (SELECT a, a + 10000000000000000000 - 10000000000000000000 AS x FROM u) w WHERE w.a < t.a) l WHERE l.x // 2 = 1.5 ORDER BY t.id, l.part
+----
+id int32  part utf8  x int32
+2         decimal    3
+2         whole      3
+
+# A condition that fails for a group that the subquery drops.
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a FROM u WHERE u.a < t.a GROUP BY u.a HAVING count(*) > 1) l WHERE 6 // (l.a - 2) > 2 ORDER BY t.id, l.a
 ----
 id int32  a int32
-2         3
-2         4
 2         4

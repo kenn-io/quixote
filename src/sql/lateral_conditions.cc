@@ -77,7 +77,8 @@ std::optional<std::vector<Output>> OutputsOf(PlannerState& st, const std::shared
     for (size_t i = 0; i < left->size(); ++i) {
       auto& l = (*left)[i];
       const auto& r = (*right)[i];
-      const bool both = !l.inside.empty() && !r.inside.empty() && l.column.type == r.column.type &&
+      // `//` keeps the fraction for a declared DECIMAL, and not for a whole number that needs one.
+      const bool both = !l.inside.empty() && !r.inside.empty() && l.column.type == r.column.type && l.column.whole == r.column.whole &&
                         (op->kind == SetOpKind::UnionAll || EqualValuesAreTheSame(l.column.type));
       if (both) l.inside.insert(l.inside.end(), r.inside.begin(), r.inside.end());
       else l.inside.clear();
@@ -106,6 +107,7 @@ std::optional<std::vector<Output>> OutputsOf(PlannerState& st, const std::shared
     if (const auto* column = ColumnOf(*from, item.expr)) {
       output.column.type = column->type;
       output.column.nullable = column->nullable;
+      output.column.whole = column->whole;
       // Below GROUP BY, a plain column has one value for each group, so it does not matter whether rows or groups are tested.
       if ((!grouped && !sel->distinct) || EqualValuesAreTheSame(column->type))
         if (auto name = NameOf(*from, *column)) output.inside.push_back(std::move(*name));
