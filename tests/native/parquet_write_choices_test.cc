@@ -17,6 +17,7 @@
 #include "array_fixture.h"
 #include "nested.h"
 #include "parquet_compare.h"
+#include "parquet_pages.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "temporal.h"
@@ -193,16 +194,22 @@ class Files {
     }
     throw std::runtime_error("no error for " + table.schema().fields[0].type.ToString());
   }
-  // Writes the rows, and then those of a statement over that file, which are the same as over the rows.
-  void Copy(const Table& table, const ParquetWriteOptions& first, const std::string& sql, ParquetWriteOptions second, uint64_t limit = 1 << 30) {
-    WriteParquet(session_.FromTable(table), other_, [&] { auto options = first; options.overwrite = true; return options; }());
-    const auto want = session_.Sql(sql, {{"t", session_.FromTable(table)}}).Collect();
-    second.overwrite = true;
+  // A file of ours, or of another writer.
+  Query Stored(const Table& table, ParquetWriteOptions options) {
+    options.overwrite = true;
+    WriteParquet(session_.FromTable(table), other_, options);
+    return ScanParquet(session_, other_);
+  }
+  Query Stored(const std::shared_ptr<const test::Bytes>& file) { return ScanParquet(session_, {test::InMemory(file)}); }
+  // Writes what a statement gives over a file with these rows. It is the same as over the rows.
+  void Copy(const Table& rows, const Query& file, const std::string& sql, ParquetWriteOptions options, uint64_t limit = 1 << 30) {
+    const auto want = session_.Sql(sql, {{"t", session_.FromTable(rows)}}).Collect();
+    options.overwrite = true;
     for (const size_t threads : {1, 2}) {
-      WriteParquet(session_.Sql(sql, {{"t", ScanParquet(session_, other_)}}), path_, second, {.memory_limit = limit, .max_contexts = threads});
+      WriteParquet(session_.Sql(sql, {{"t", file}}), path_, options, {.memory_limit = limit, .max_contexts = threads});
       const Footer footer(path_);
       CheckSame(want, ScanParquet(session_, path_).Collect(), footer);
-      for (size_t group = 0; group + 1 < footer.data.row_groups.size(); ++group) CHECK(footer.data.row_groups[group].num_rows == second.row_group_rows);
+      for (size_t group = 0; group + 1 < footer.data.row_groups.size(); ++group) CHECK(footer.data.row_groups[group].num_rows == options.row_group_rows);
     }
   }
   // The rows that COPY writes, of those with this condition.
@@ -418,16 +425,22 @@ void Decimals(Files& files) {
   }
 }
 
-// The scan hands on decimals in 4, 8 or 16 bytes, also where a filter leaves some of the rows. An addition makes them wide.
+// The scan hands on decimals in 4, 8 or 16 bytes, also where a filter leaves some of the rows. An addition makes them wide. Our own
+// files never have a dictionary of decimals, but those of other writers do.
 void ScannedDecimals(Files& files) {
   for (const int precision : {9, 18, 19})
-    for (const bool dictionary : {false, true}) {
+    for (const auto coding : {test::Coding::Plain, test::Coding::Dictionary, test::Coding::EndsEarly}) {
       const auto type = "DECIMAL(" + std::to_string(precision) + ", 2)";
-      const std::string number = dictionary ? "i % 41 - 20" : precision == 18 ? "(516 - i) * 10000000000" : "516 - i";
+      // Few values, of which the first row group with 18 digits needs 4 bytes and the second one 8.
+      const std::string few = precision == 9 ? "i % 41 - 20" : "CASE WHEN i % 41 = 1 AND i > 519 THEN 99999999999 ELSE i % 41 - 20 END";
+      const std::string number = coding != test::Coding::Plain ? few : precision == 18 ? "(516 - i) * 10000000000" : "516 - i";
       const auto rows = files.Make(1033, {}, "i AS key, (CASE WHEN i % 7 <> 0 AND i NOT BETWEEN 257 AND 513 THEN (" + number + ") / 100 END)::" + type + " AS x");
-      for (const auto codec : {kPlain, Codec::Zstd})
+      std::vector<Query> stored{files.Stored(rows, {.row_group_rows = 519, .page_rows = 257})};
+      for (const bool integers : {false, true})
+        stored.push_back(files.Stored(test::MakeFile(test::PagesOf(rows, {.coding = coding, .decimals_as_integers = integers, .required = {"key"}}), {.group_rows = 519, .page_rows = 257, .version_2 = integers})));
+      for (const auto& file : stored)
         for (const std::string select : {"x FROM t WHERE x < 0", "x FROM t WHERE key < 516", "x + 0.01 AS x FROM t WHERE key < 516", "x, key FROM t WHERE key % 5 = 1"})
-          files.Copy(rows, {.compression = codec, .row_group_rows = 519, .page_rows = 257}, "SELECT " + select, {.compression = codec, .row_group_rows = 263, .page_rows = 67});
+          files.Copy(rows, file, "SELECT " + select, {.row_group_rows = 263, .page_rows = 67});
     }
 }
 
@@ -712,8 +725,9 @@ void SmallBudgets(Files& files) {
     }
   // The same from a file. The scan needs some of the memory, too.
   const ParquetWriteOptions options{.compression = kPlain, .row_group_rows = 32'768, .page_rows = 8192};
-  files.Copy(files.Make(65'539, {}, "((i - 32769) / 100)::DECIMAL(9, 2) AS x"), options, "SELECT x FROM t", options, 384 * K);
-  files.Copy(files.Make(2000, {}, "repeat('abcdef', 500 + i % 7) AS x"), {.compression = Codec::Gzip}, "SELECT x FROM t", {.compression = Codec::Gzip}, 64 << 20);
+  const auto decimals = files.Make(65'539, {}, "((i - 32769) / 100)::DECIMAL(9, 2) AS x"), long_texts = files.Make(2000, {}, "repeat('abcdef', 500 + i % 7) AS x");
+  files.Copy(decimals, files.Stored(decimals, options), "SELECT x FROM t", options, 384 * K);
+  files.Copy(long_texts, files.Stored(long_texts, {.compression = Codec::Gzip}), "SELECT x FROM t", {.compression = Codec::Gzip}, 64 << 20);
   // Row groups with long texts come after others with short ones, and before.
   // Each has its own random bytes, so that no dictionary and no codec makes the pages smaller.
   const auto texts = [&](const std::vector<std::pair<size_t, size_t>>& sizes) {
