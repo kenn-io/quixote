@@ -19,32 +19,6 @@ def set_codec(path, column, codec):
     path.write_bytes(data[:end] + footer.replace(field + b"\x0e", field + bytes([2 * codec])))
 
 
-# Field numbers in the Parquet format's Statistics.
-OLD_MAX, OLD_MIN, NULL_COUNT, MAX, MIN, MAX_EXACT, MIN_EXACT = 1, 2, 3, 5, 6, 7, 8
-
-
-def edit_statistics(path, column, change, column_orders=True):
-    """Call change(statistics, row group) for each chunk of a top-level column.
-
-    The statistics are a dictionary from field number to value, where a string is
-    bytes. Without column_orders the file does not say how its bounds are ordered,
-    like files from before that field existed.
-    """
-    data = path.read_bytes()
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = _read_struct(io.BytesIO(data[end:-8]))
-    for index, group in enumerate(footer[4][1][1]):
-        for chunk in group[1][1][1]:
-            meta = chunk[3][1]
-            if meta[3][1][1] == [column.encode()]:
-                statistics = {number: value for number, (_, value) in meta[12][1].items()}
-                change(statistics, index)
-                meta[12] = (12, {number: _field(value) for number, value in sorted(statistics.items())})
-    if not column_orders:
-        del footer[7]
-    _replace(path, data[:end], footer)
-
-
 def keep_only_old_annotations(path):
     """Take away what a reader from before the logical types does not know."""
     data = path.read_bytes()
