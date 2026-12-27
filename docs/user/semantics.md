@@ -109,6 +109,8 @@ Do not rely on it for anything else, even where it works:
 - what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
   or if nobody reads the column
 - a row or a group that only `HAVING` or `LIMIT` leaves out
+- an aggregate above a join on a declared primary key: a number that does not fit there can
+  be an error also for a row that the join drops
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
 type. If `s` is a number only where `g = 0`, then
