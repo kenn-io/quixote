@@ -318,6 +318,9 @@ checks every string that a query takes from the file, and raises an error that
 names the column and the file. Damaged text that a query uses only in a filter,
 or only for `octet_length`, may raise no error. Binary columns can hold any bytes.
 
+Some writers add a checksum to each page. Quixote does not look at it, so damage inside a
+page can give wrong values without an error.
+
 A decimal column of up to 18 digits must hold values that fit in 64 bits. If a query
 reads one that does not, it raises an error that names the column and the file.
 
