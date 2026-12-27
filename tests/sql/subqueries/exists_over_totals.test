@@ -1,0 +1,94 @@
+# A SELECT with an aggregate and no GROUP BY always has one row, so EXISTS over it is true. That holds also if the
+# aggregate stands only in a subquery of the SELECT list or of ORDER BY.
+
+statement ok
+CREATE TABLE o (id INTEGER)
+
+statement count 2
+INSERT INTO o VALUES (1), (2)
+
+# Only the first row of o has rows here.
+statement ok
+CREATE TABLE p (a INTEGER, b INTEGER)
+
+statement count 2
+INSERT INTO p VALUES (1, 5), (1, 6)
+
+statement ok
+CREATE TABLE x (n INTEGER)
+
+statement count 2
+INSERT INTO x VALUES (5), (20)
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+2
+
+query
+SELECT id FROM o WHERE NOT EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+
+query
+SELECT id, EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id) AS e FROM o ORDER BY id
+----
+id int32  e boolean
+1         true
+2         true
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT 1 + (SELECT count(*) FROM x WHERE x.n > max(p.b)) FROM p WHERE p.a = o.id ORDER BY 1) ORDER BY id
+----
+id int32
+1
+2
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM p WHERE p.a = o.id ORDER BY (SELECT sum(p.b))) ORDER BY id
+----
+id int32
+1
+2
+
+# An aggregate that reads both queries belongs to the inner one, too. No subquery can have it yet. DuckDB can.
+skipif duckdb
+statement error NotImplemented
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT max(p.b + o.id)) FROM p WHERE p.a = o.id)
+----
+belongs to the outer query, which is not supported
+
+# Two levels down.
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT max(x.n) FROM x WHERE x.n > (SELECT min(p.b))) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+2
+
+# These aggregates belong to the subquery itself, or stand beside a GROUP BY. So the rows of p count.
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT sum(x.n) FROM x) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT sum(x.n + p.b) FROM x) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id GROUP BY p.b) ORDER BY id
+----
+id int32
+1
+
+query
+SELECT id FROM o WHERE NOT EXISTS (SELECT (SELECT max(x.n) FROM x WHERE x.n > p.b) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+2

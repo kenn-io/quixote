@@ -2928,14 +2928,6 @@ void ShareAggregateInput(Relation& inner, const Relation& outer) {
   inner.query = input.joined.Select(std::move(columns));
 }
 
-// Calls `f` for each expression that has a subquery, down to these and not inside them.
-template <class F>
-void ForEachSubquery(const ExprAst& ast, const F& f) {
-  detail::CheckStack(ast.nesting);
-  if (ast.subquery) f(ast);
-  ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
-}
-
 // With `into_subqueries`, the subqueries can read aggregates and computed group keys of this SELECT.
 // Whether a clause that is planned after FROM and WHERE has a subquery.
 bool HasSubqueryAfterWhere(const SelectAst& sel, const std::vector<OrderAst>& order_by) {

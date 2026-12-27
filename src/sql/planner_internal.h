@@ -857,6 +857,14 @@ inline ExprAst& OwnFilter(ExprAst& ast) {
   return *ast.filter;
 }
 
+// Calls `f` for each expression that has a subquery, down to these and not inside them.
+template <class F>
+void ForEachSubquery(const ExprAst& ast, const F& f) {
+  detail::CheckStack(ast.nesting);
+  if (ast.subquery) f(ast);
+  ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
+}
+
 // Whether an expression, or one that ForEachPart finds in it, is what `is` looks for.
 template <class Is>
 bool AnyPart(const ExprAst& ast, const Is& is) {

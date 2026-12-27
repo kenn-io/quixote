@@ -5074,6 +5074,25 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
          (!sel.having || own_rows(*sel.having));
 }
 
+// Whether a subquery in the SELECT list or ORDER BY has an aggregate that belongs to this query, with the tables `own`. It
+// can read `outer` too. Without GROUP BY this query is a total then, as with an aggregate that stands there itself.
+bool AggregatesFurtherIn(PlannerState& st, const OuterReads& reads, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer) {
+  auto scope = own;
+  scope.insert(scope.end(), outer.begin(), outer.end());
+  bool found = false;
+  const auto look = [&](const ExprAst& e) {
+    ForEachSubquery(e, [&](const ExprAst& ast) {
+      (void)ReplaceOuterParts(st, ast.subquery, scope, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+        if (IsAggregateCall(part)) ForEachColumn(part, [&](const ExprAst& c) { found = found || ScopeHas(own, c); });
+        return std::nullopt;
+      });
+    });
+  };
+  for (const auto& it : reads.sel.items) look(it.expr);
+  for (const auto& o : reads.order_by) look(o.expr);
+  return found;
+}
+
 // While a subquery in ON is planned: the columns of `rel` that are not in that join have no name.
 class OnlyNames {
  public:
@@ -5126,7 +5145,9 @@ class JoinableSubquery {
     if (reads.columns.empty()) return;
     // Also those that EXISTS does not evaluate: with an aggregate of its own the subquery always has a row.
     ForEachClause(reads.sel, reads.order_by, [&](const ExprAst& e) { RefuseOuterAggregates(st, e, *from); });
-    if (!reads.further_in && JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
+    // EXISTS would join without a look at the SELECT list. A total has a row for each outer row, with a match or not.
+    if (!reads.further_in && JoinsByEquality(query(), reads.sel, *from, rel.columns, use) &&
+        (use != SubqueryUse::Existence || !AggregatesFurtherIn(st, reads, *from, rel.columns))) {
       columns_ = *from;
       return;
     }
