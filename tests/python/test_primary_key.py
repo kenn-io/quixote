@@ -372,6 +372,11 @@ def test_a_key_of_a_file_that_is_written_again(runtime, tmp_path):
         # Its type does not matter, nor the case of its name.
         pq.write_table(pa.table({"city": rows["city"], "ID": pa.array(rows["id"], pa.float64())}), path)
         assert pa.table(session.sql(sql).collect()).to_pydict() == {"city": [10, 10, 20], "ID": [1, 2, 3], "n": [2, 2, 1]}
+        # A type that cannot be read only matters to a query that needs the column.
+        pq.write_table(pa.table({"city": rows["city"], "id": pa.array(rows["id"], pa.decimal256(50, 0))}), path)
+        assert pa.table(session.sql("SELECT city, count(*) AS n FROM customer GROUP BY city ORDER BY 1").collect()).to_pydict() == {"city": [10, 20], "n": [2, 1]}
+        with pytest.raises(NotImplementedError, match="'id'"):
+            session.sql("SELECT id FROM customer")
         # Without the column, the key means nothing. That is an error, as when it is declared.
         pq.write_table(pa.table({"city": rows["city"], "item": rows["id"], "since": rows["since"]}), path)
         with pytest.raises(ValueError, match="primary key column not found in customer: id. The file has changed .* register it again"):
