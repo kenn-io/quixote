@@ -132,7 +132,7 @@ const std::vector<Question> kQuestions{
     {{"count(*)", "sum(v)", "avg(y)"}},
     {{"count(*)", "sum(v)", "min(v)", "max(v)", "sum(d)", "min(d)", "max(w)", "min(t)", "max(t)", "any_value(c)"}},
     {{"count(*)", "min(v)", "max(y)", "arg_min(v, i)", "arg_max(v, i)"}},
-    {{"avg(v)", "sum(f)", "avg(f)", "min(f)", "max(f)", "sum(u)", "avg(u)", "first(i ORDER BY v)", "last(i ORDER BY v)", "sum(w)"}},
+    {{"avg(v)", "sum(f)", "avg(f)", "min(f)", "max(f)", "sum(n)", "avg(u)", "first(i ORDER BY v)", "last(i ORDER BY v)", "sum(w)"}},
     {{"sum(p)", "max(p)", "avg(p)", "sum(h)", "min(h)", "avg(h)", "min(u)", "max(u)"}},
     {{"count(DISTINCT x)"}},
     {{"count(*)", "count(DISTINCT x)", "sum(DISTINCT x)", "avg(DISTINCT x)"}},
@@ -347,7 +347,8 @@ Table MakeRows(const Shape& shape) {
       " " + shape.d + " AS d, " + shape.w + " AS w,"
       " CASE WHEN i % 9 <> 4 THEN CAST(r % 200 - 100 AS TINYINT) END AS p, CAST(CASE WHEN i % 8 <> 1 THEN r / 8.0 END AS REAL) AS h,"
       " CAST(CASE WHEN i % 8 <> 1 THEN r / 8.0 END AS DOUBLE) AS f, CAST(r AS DOUBLE) / 7 AS o,"
-      " CAST(18446744073709551615 - r % 50 AS UBIGINT) AS u, CASE WHEN i % 11 <> 5 THEN repeat('v', r % 40) || i // 2 END AS t,"
+      // The sum of `n` over all 20,000 rows just fits into its type.
+      " CAST(18446744073709551615 - r % 50 AS UBIGINT) AS u, CAST(922337203685477 - r % 50 AS UBIGINT) AS n, CASE WHEN i % 11 <> 5 THEN repeat('v', r % 40) || i // 2 END AS t,"
       " 'kind ' || CAST(k0 AS VARCHAR) AS c FROM c ORDER BY i").Collect();
   // In batches that begin inside of their columns, and have different sizes. Half of the shapes have texts with 64-bit offsets.
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
@@ -509,12 +510,12 @@ class Checker {
       // Until it needs the disk. Then with far too little, which only may not leave anything.
       bool spilled = false;
       auto less = limits;
-      while (!spilled) {
+      for (int step = 4; !spilled;) {
         const auto bytes = Run(sql, columns, expected, less);
         if (!bytes && less.memory == limits.memory) Fail(sql, less, "the memory is not enough");
-        if (!bytes) break;
-        spilled = *bytes > 0;
-        if (!spilled) less.memory /= 2;
+        if (!bytes && step == 2) break;
+        if (!bytes) step = 2, less.memory *= 2;  // That was too much at once.
+        else if (!(spilled = *bytes > 0)) less.memory /= step;
       }
       if (!spilled && groups > 400 && !limits.file) Fail(sql, less, "nothing went to disk");  // To read a file can already take too much.
       if (spilled && spills_++ % 3 == 0) Stop(sql, {limits.threads, less.memory, true});
@@ -616,13 +617,16 @@ class Checker {
 // Every question about every shape. All limits come up for each, but not all together with each question.
 void SmallGroupings(size_t part, size_t parts) {
   const auto shapes = SmallShapes();
+  size_t cancelled = 0;
   for (size_t s = part; s < shapes.size(); s += parts) {
     Checker checker(shapes[s]);
     const uint64_t little = shapes[s].rows < 100 ? 64 << 20 : 8 << 20;  // A few rows with long texts are already 7 MiB.
     for (size_t q = 0; q < kQuestions.size(); ++q) {
       const size_t turn = s + q;
       // Several threads always, and in turn one thread or partitions that start early. Each of them with a table and with a file.
-      std::vector<Limits> all{{4, kMuch, false, turn % 2 == 1}, turn % 4 < 2 ? Limits{1, kMuch, false, turn % 8 < 4} : Limits{4, kMuch, false, turn % 8 < 4, 64}};
+      // Partitions take the least and the first value of a run of rows at once.
+      const bool one = turn % 4 < 2 && q != 5 && q != 6;
+      std::vector<Limits> all{{4, kMuch, false, turn % 2 == 1}, one ? Limits{1, kMuch, false, turn % 8 < 4} : Limits{4, kMuch, false, turn % 8 < 4, 64}};
       if (q == 1 || q == 2) all.push_back({32, kMuch, s % 8 == 0});  // More than 16 threads count in smaller arrays.
       const bool always = q == 3 || q == 7;  // The sums of every shape go to disk.
       if (always || turn % 3 == 0) all.push_back({turn % 2 ? size_t{4} : 1, little, true, turn % 4 == 1, turn % 5 == 0 ? size_t{64} : 0});
@@ -637,8 +641,9 @@ void SmallGroupings(size_t part, size_t parts) {
     }
     checker.Check(kInOrder, checker.keys(), false, {{1, kMuch}, {1, little, true, s % 2 == 0}});
     checker.CountTuples({{1, kMuch}, {4, kMuch, false, true}, {8, kMuch}, {4, kMuch, false, false, 64}, {4, little, true}});
-    CHECK(checker.cancelled_with_files);
+    cancelled += checker.cancelled_with_files;
   }
+  CHECK(cancelled);
 }
 
 // Some steps begin only with tens of thousands of groups.

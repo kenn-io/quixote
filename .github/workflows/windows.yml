@@ -81,6 +81,12 @@ jobs:
           for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
           # The restored cache carries earlier runs' counts; report this run's.
           prefix/ccache/ccache --zero-stats
+      - name: Put temporary files on the disk of the checkout
+        # The usual folder is on the system disk. Now and then tests that write files stand still there for up to 20
+        # seconds, which is their limit.
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          for name in TEMP TMP; do echo "$name=$RUNNER_TEMP\\tests" >> "$GITHUB_ENV"; done
       - name: Build and run native tests
         run: |
           clang-cl --version

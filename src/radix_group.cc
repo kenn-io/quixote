@@ -160,7 +160,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
         layout.aggs.push_back(wide ? AggSlot{AggKind::SumDecimal128, sizeof(Int128), true} : AggSlot{AggKind::SumDecimal64, 8});
         layout.checked_sums = true;
       } else {
-        layout.aggs.push_back({AggKind::SumInt, SlotBytes(in_type, kSummedBits)});
+        layout.aggs.push_back({AggKind::SumInt, agg->exact_sum ? uint8_t{8} : SlotBytes(in_type, kSummedBits)});
+        if (agg->exact_sum) {
+          layout.aggs.back().exact = in_type == Type::UInt64 ? 2 : 1;
+          layout.checked_sums = true;
+        }
       }
     } else if (agg->op == Op::Avg) {
       if (NarrowAverage(*agg)) {
@@ -650,15 +654,18 @@ bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const 
     if (commit) std::memcpy(row + offset, &sum, sizeof(T));
     return true;
   };
-  // Check every decimal sum before changing any. Integer sums wrap, and 256
-  // values of an integer average have at most 32 bits each.
+  // Check every sum that can overflow before changing any. The 256 values of
+  // other integer sums and averages have at most 32 bits each.
   for (const bool commit : {false, true}) {
     if (!commit && !layout_.checked_sums) continue;
     for (const auto& agg : layout_.aggs) {
       switch (agg.kind) {
         case RadixGroupLayout::AggKind::SumInt:
         case RadixGroupLayout::AggKind::AvgInt:
-          if (commit) {
+          if (!commit) {
+            if (agg.exact == 1 && !add.template operator()<int64_t>(agg.offset, false)) return false;
+            if (agg.exact == 2 && !add.template operator()<uint64_t>(agg.offset, false)) return false;
+          } else {
             const uint64_t sum = static_cast<uint64_t>(FetchLane(row + agg.offset, agg.bytes)) + static_cast<uint64_t>(FetchLane(src + agg.offset, agg.bytes));
             StoreLane(row + agg.offset, static_cast<int64_t>(sum), agg.bytes);
           }
@@ -795,16 +802,24 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
       }
       continue;
     }
-    bool overflow = false;
-    for (size_t i = 0; i < runs; ++i) {
-      if (!IsValid(v, row_at(starts[i]))) continue;
-      int64_t sum = 0;
-      if (!layout_.checked_sums) for (size_t r = starts[i]; r < starts[i + 1]; ++r) sum = static_cast<int64_t>(static_cast<uint64_t>(sum) + static_cast<uint64_t>(lanes[r]));
-      else for (size_t r = starts[i]; r < starts[i + 1]; ++r) overflow |= __builtin_add_overflow(sum, lanes[r], &sum);
-      SetValidBit(staged + i * stride, K + a);
-      StoreLane(to + i * stride, sum, slot.bytes);
-    }
-    if (overflow && (slot.kind == AggKind::SumDecimal64 || slot.kind == AggKind::AvgDecimal64)) return 0;
+    // The sum of a run that leaves the type is no error, as other rows can bring it back. Then all rows are staged one by one.
+    const auto add_up = [&]<class T, bool checked>() {
+      bool overflow = false;
+      for (size_t i = 0; i < runs; ++i) {
+        if (!IsValid(v, row_at(starts[i]))) continue;
+        T sum = 0;
+        for (size_t r = starts[i]; r < starts[i + 1]; ++r) {
+          if constexpr (checked) overflow |= __builtin_add_overflow(sum, static_cast<T>(lanes[r]), &sum);
+          else sum += static_cast<T>(lanes[r]);
+        }
+        SetValidBit(staged + i * stride, K + a);
+        StoreLane(to + i * stride, static_cast<int64_t>(sum), slot.bytes);
+      }
+      return !overflow;
+    };
+    const bool fits = !layout_.checked_sums ? add_up.template operator()<uint64_t, false>()
+        : slot.exact == 2 ? add_up.template operator()<uint64_t, true>() : add_up.template operator()<int64_t, true>();
+    if (!fits) return 0;
   }
   return runs;
 } catch (const EngineError& error) {
@@ -1435,6 +1450,13 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         });
         break;
       case RadixGroupLayout::AggKind::SumInt:
+        if (as.exact) {
+          each_row(a, false, [&, offset = as.offset, is_unsigned = as.exact == 2](size_t r) {
+            const std::byte* src = rows + r * stride;
+            if (GetValidBit(src, bit_idx)) AddExactLane(accs[static_cast<size_t>(gids[r]) * A + a], LoadSlot<int64_t>(src + offset), is_unsigned);
+          });
+          break;
+        }
         WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
           each_row(a, false, [&](size_t r) {
             const std::byte* src = rows + r * stride;

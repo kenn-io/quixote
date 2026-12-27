@@ -2086,6 +2086,8 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
     return FoldConstantVal(st, std::move(same)).expr;
   };
   if (const auto same = equal_in(type); kind(same) == detail::Op::Literal) return find(same);
+  // A DATE64 from Arrow can have a time of day, which the cast of a constant does not give.
+  if (type == Type::Date64() || value.type == Type::Date64()) return detail::ExprAccess::FindValue(op, in, value.expr);
   // A decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
   if (type.id() == TypeId::Decimal128 && kind(equal_in(Type::Decimal128(38, type.scale()))) == detail::Op::Literal)
     return detail::ExprAccess::FindValue(op, in, value.expr);

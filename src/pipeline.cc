@@ -2276,8 +2276,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         right.values.data() + (right.offset + begin) * 8,
         count, predicate.right->value, predicate.op == Op::Less);
     fused.rows = matched = result.count;
-    local.accumulators[0].sum += result.sum;
-    local.accumulators[0].count += result.count;
+    AddExact(local.accumulators[0], result.sum, result.count != 0);
     return true;
   }
   struct Work {
@@ -4875,6 +4874,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                           local.scratch.aggregate_storage);
             continue;
           }
+          if (expr.exact_sum) {
+            MergeExact(merged[c], local.accumulators[c]);
+            continue;
+          }
           merged[c].sum += local.accumulators[c].sum;
           if (plan_->values[c]->type.id() == TypeId::Decimal128) {
             if (local.accumulators[c].count > UINT64_MAX - merged[c].count)
@@ -6218,7 +6221,9 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
 std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto end) {
   if (input.keys.empty() || next == end) return {};
   // A dropped row must not hide an error. A sum of wide decimals can pass 38
-  // digits, which 2^64 values of at most 18 digits cannot.
+  // digits, which 2^64 values of at most 18 digits cannot. A sum of integers can
+  // leave 64 bits, too. But nobody asks for the total of a group that is left out,
+  // and to read all rows for it would make these queries many times slower.
   const auto can_skip = [](const BoundPlan& group) {
     return std::ranges::all_of(group.keys, [](const auto& key) {
       return !key->type.is_nested() && GroupChoice::CanSkip(*key);

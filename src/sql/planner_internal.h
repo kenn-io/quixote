@@ -235,13 +235,13 @@ struct OuterContext {
 
 struct PlannedSelect;
 
-// The SQL of a view with its syntax tree, which points into this text. A short string holds its
-// characters itself, so this must stay where it is.
-struct ParsedView {
-  ParsedView(std::string text, HostAggregateNames host_aggregates)
-      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates))) {}
-  ParsedView(const ParsedView&) = delete;
-  ParsedView& operator=(const ParsedView&) = delete;
+// SQL with its syntax tree, which points into this text. A short string holds its characters itself,
+// so this must stay where it is.
+struct ParsedText {
+  ParsedText(std::string text, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
+      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates), limits)) {}
+  ParsedText(const ParsedText&) = delete;
+  ParsedText& operator=(const ParsedText&) = delete;
   const std::string sql;
   const StatementAst statement;
 };
@@ -336,7 +336,7 @@ struct PlannerState {
   }
   // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
-  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedText>> parsed_views;
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
   // What a subquery has failed to read of the queries around it, set before the error says so. Whoever goes on after such

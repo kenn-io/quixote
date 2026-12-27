@@ -143,6 +143,7 @@ std::string Rows(int rows, int groups) {
     CASE WHEN g % 13 <> 6 THEN CAST(repeat('9', 30) || 1000 + g AS DECIMAL(38, 0)) END AS m, CASE WHEN g % 14 <> 7 THEN CAST(g - 9 AS SMALLINT) END AS b,
     DATE '1969-12-28' + CAST(g AS INTEGER) AS a, CASE WHEN g % 15 <> 8 THEN CAST(DATE '1969-12-28' + CAST(g AS INTEGER) AS TIMESTAMP) END AS t, CAST(z AS DOUBLE) AS f, CAST(z AS REAL) AS r,
     CASE WHEN i % 13 > 0 AND g % 40 <> 3 THEN i * 31 % 2003 - 1000 END AS v, i % 4 AS x, CASE WHEN g % 30 > 0 THEN 'v' || i * 7 % 997 END AS e,
+    CASE WHEN i <= g AND g < 2000 AND g % 9 <> 1 AND g % 11 NOT IN (3, 4) THEN CAST(g AS UBIGINT) + CAST('9223372036854775800' AS UBIGINT) END AS h,
     CASE WHEN g % 60 > 0 THEN CAST(repeat('9', 33) || '.5' AS DECIMAL(38, 1)) - i END AS w FROM b)";
 }
 
@@ -168,7 +169,7 @@ void CheckFirstPages(Groups& groups, const std::vector<Page>& pages) {
     for (const auto& [by, direction] : std::vector<std::pair<std::string, std::string>>{
              {"sum(v)", "DESC NULLS LAST"}, {"sum(v)", "NULLS FIRST"}, {"min(v)", ""}, {"max(v)", "DESC NULLS FIRST"}, {"avg(v)", "DESC NULLS LAST"},
              {"avg(f)", "DESC NULLS FIRST"}, {"min(f)", ""}, {"max(f)", "DESC NULLS LAST"}, {"count(*)", "DESC"}, {"count(v)", ""}, {"count(DISTINCT x)", "DESC"},
-             {"max(e)", "DESC NULLS FIRST"}, {"min(e)", ""}, {"sum(w)", "DESC NULLS LAST"}, {"max(u)", "DESC NULLS LAST"}, {"sum(u)", "DESC NULLS LAST"}, {"sum(v) + count(*)", "DESC"}})
+             {"max(e)", "DESC NULLS FIRST"}, {"min(e)", ""}, {"sum(w)", "DESC NULLS LAST"}, {"max(u)", "DESC NULLS LAST"}, {"sum(h)", "DESC NULLS LAST"}, {"sum(v) + count(*)", "DESC"}})
       groups.FirstPages(keys, by, direction, having[turn++ % having.size()], pages, kRuns);
   for (const auto& key : kKeys)
     for (const std::string direction : {"NULLS FIRST", "DESC NULLS LAST"}) groups.FirstPages(key, key, direction, "", pages, kRuns);
