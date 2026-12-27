@@ -41,18 +41,18 @@ def session():
         yield session
 
 
-@pytest.mark.parametrize("sql", AGGREGATES)
 @pytest.mark.parametrize("rows", INPUTS)
-def test_one_group_of_all_rows(session, rows, sql):
+def test_one_group_of_all_rows(session, rows):
     query, source = INPUTS[rows](session.sql("FROM t"))
-    values = [value.alias(f"c{n}") for n, value in enumerate(AGGREGATES[sql])]
-    want = pa.table(session.sql(f"SELECT {sql} FROM {source}").collect())
-    assert want.num_rows == 1
-    for grouped in (query.group_by().agg(*values), query.group_by([], values), query.select(*values)):
-        got = pa.table(grouped.collect())
-        got.validate(full=True)
-        assert got.schema.types == want.schema.types
-        assert [list(row.values()) for row in got.to_pylist()] == [list(row.values()) for row in want.to_pylist()]
+    for sql, aggregates in AGGREGATES.items():
+        values = [value.alias(f"c{n}") for n, value in enumerate(aggregates)]
+        want = pa.table(session.sql(f"SELECT {sql} FROM {source}").collect())
+        assert want.num_rows == 1
+        for grouped in (query.group_by().agg(*values), query.group_by([], values), query.select(*values)):
+            got = pa.table(grouped.collect())
+            got.validate(full=True)
+            assert got.schema.types == want.schema.types
+            assert [list(row.values()) for row in got.to_pylist()] == [list(row.values()) for row in want.to_pylist()], sql
 
 
 def test_values_in_order(session):

@@ -417,6 +417,37 @@ void GroupingLimitTests() {
   }, ErrorCode::Invalid, "too many grouping keys");
 }
 
+void StarExpansionLimitTests() {
+  // Star expansion happens at plan time: each `*` yields one output item per visible column, and
+  // stars multiply when nested views are expanded, so a small statement over wide inputs can build an
+  // enormous SELECT list before binding. The planner caps the columns star expansion yields across a
+  // statement; lower sql_max_expanded_columns on this (the planning) thread to reach the cap with tiny
+  // inputs. Each s.Sql() plans afresh, so the count starts over for each statement.
+  auto rt = MakeTestRuntime({1, 1, 8 << 20});
+  Session s(rt, 2 << 20);
+  struct CapGuard {
+    size_t saved = sql::sql_max_expanded_columns;
+    explicit CapGuard(size_t v) { sql::sql_max_expanded_columns = v; }
+    ~CapGuard() { sql::sql_max_expanded_columns = saved; }
+  } cap(8);
+
+  // Under the cap: a few stars over a few columns plan and run.
+  auto ok = s.Sql("SELECT *, * FROM (SELECT 1 AS a, 2 AS b, 3 AS c)").Collect();  // 2 x 3 = 6 columns
+  CHECK(ok.num_rows() == 1);
+  CHECK(ok.schema().fields.size() == 6);
+
+  // Over the cap: more stars multiply the columns past it, and the statement is rejected while
+  // expanding, not after allocating the whole list.
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT *, *, * FROM (SELECT 1 AS a, 2 AS b, 3 AS c)");  // 3 x 3 = 9 > 8
+  }, ErrorCode::ResourceLimit, "columns");
+
+  // A single star over an input wider than the cap is caught too.
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT * FROM (SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d, 5 AS e, 6 AS f, 7 AS g, 8 AS h, 9 AS i)");
+  }, ErrorCode::ResourceLimit, "columns");
+}
+
 void ExpressionsAndTypedNullTests() {
   auto rt = MakeTestRuntime({1, 1, 8 << 20});
   Session s(rt, 2 << 20);
@@ -3490,6 +3521,7 @@ int main() {
   RUN(ExtractAndDateTruncTests());
   RUN(ParserAndDepthTests());
   RUN(GroupingLimitTests());
+  RUN(StarExpansionLimitTests());
   RUN(ExpressionsAndTypedNullTests());
   RUN(MapLiteralTests());
   RUN(DecorrelationEdgeCaseTests());

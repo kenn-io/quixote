@@ -3020,7 +3020,6 @@ void SetNesting(TableRefAst& table) {
   parts.Add(table.right);
   parts.Add(table.on);
   parts.Add(table.subquery);
-  parts.Add(table.values_rows);
   parts.Add(table.func_args);
   parts.Add(table.at);
   SetFrom(table, parts);
