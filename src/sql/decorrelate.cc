@@ -762,38 +762,6 @@ SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inn
   return out;
 }
 
-// Check if an expression references only columns in `allowed_cols` (either by physical name or resolution).
-bool ReferencesOnly(const ExprAst& ast, const std::vector<ColumnRef>& allowed_cols,
-                    const std::vector<ColumnRef>& forbidden_cols) {
-  if (ast.kind == ExprKind::Column) {
-    if (!ast.physical.empty()) {
-      for (const auto& c : allowed_cols) if (c.physical == ast.physical) return true;
-      for (const auto& c : forbidden_cols) if (c.physical == ast.physical) return false;
-      return true;
-    }
-    if (ResolveColumn(allowed_cols, ast.qualifier, ast.text, ast.pos, true)) return true;
-    if (ResolveColumn(forbidden_cols, ast.qualifier, ast.text, ast.pos, true)) return false;
-    return true;
-  }
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
-      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
-    return false;
-  }
-  for (const auto& a : ast.args) {
-    if (!ReferencesOnly(a, allowed_cols, forbidden_cols)) return false;
-  }
-  if (ast.filter && !ReferencesOnly(*ast.filter, allowed_cols, forbidden_cols)) return false;
-  if (ast.window) {
-    for (const auto& p : ast.window->partition_by) {
-      if (!ReferencesOnly(p, allowed_cols, forbidden_cols)) return false;
-    }
-    for (const auto& o : ast.window->order_by) {
-      if (!ReferencesOnly(o.expr, allowed_cols, forbidden_cols)) return false;
-    }
-  }
-  return true;
-}
-
 bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols,
                    const std::vector<ColumnRef>& shadowed_cols) {
   if (ast.kind == ExprKind::Column) {
@@ -2474,10 +2442,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     raw_agg = detail::ExprAccess::OrderedAggregate(op, std::move(v.expr), std::move(order),
                                                    first ? fn : std::move(separator),
                                                    first ? fn == "any_value" : ast.flag, filter_cond, fn == "last");
-    Schema sc;
-    sc.fields.reserve(cols.size());
-    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-    result_type = detail::BindSelect(detail::BindInput(sc), {raw_agg}).schema.fields.front().type;
+    result_type = InferExprType(cols, raw_agg);
   } else if (extreme || IsPairName(fn)) {
     const bool pair = !extreme;
     if (arguments != 2)
@@ -2496,10 +2461,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
       result_type = a.type;
       raw_agg = detail::ExprAccess::ArgExtreme(std::move(a.expr), std::move(b.expr), IsArgMaxName(fn), filter_cond, bind_order());
     }
-    Schema sc;
-    sc.fields.reserve(cols.size());
-    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-    (void)detail::BindSelect(detail::BindInput(sc), {raw_agg});  // Reports arguments of the wrong type.
+    (void)InferExprType(cols, raw_agg);  // Reports arguments of the wrong type.
     if (fn == "regr_count") {
       // The other statistics need totals of the pairs. This one is a count of the rows with a pair.
       is_count = true;
@@ -3406,14 +3368,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {dt.expr.DateAddInterval(unit, Lit(cnt)), out_type, false, nullptr, {}, dt.has_param};
       }();
-      // Check folded constant DATE/TIMESTAMP +/- INTERVAL even if nested
-      if (op == "+" || op == "-") {
-        std::chrono::sys_days cdate;
-        if (TryExtractConstDate(st, cols, ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
-        ConstTimestamp cts;
-        if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
-      }
-
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {

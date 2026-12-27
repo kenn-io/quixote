@@ -1240,13 +1240,7 @@ class Parser {
       if (AtSym(")")) Fail(p, "GROUPING SETS requires at least one grouping set");
       std::vector<std::vector<ExprAst>> out;
       do {
-        if ((AtKw("rollup") || AtKw("cube")) && AtSym("(", 1)) {
-          auto child = ParseGroupingElement(has_sets);
-          if (out.size() + child.size() > kMaxGroupingSets) {
-            Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
-          }
-          for (auto& s : child) out.push_back(std::move(s));
-        } else if (AtKw("grouping") && AtKw("sets", 1) && AtSym("(", 2)) {
+        if (((AtKw("rollup") || AtKw("cube")) && AtSym("(", 1)) || (AtKw("grouping") && AtKw("sets", 1) && AtSym("(", 2))) {
           auto child = ParseGroupingElement(has_sets);
           if (out.size() + child.size() > kMaxGroupingSets) {
             Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
@@ -1716,18 +1710,7 @@ class Parser {
       for (size_t i = 0; i < lhs.args.size(); ++i) {
         terms.push_back(ExpandTupleEquality(std::move(lhs.args[i]), std::move(rhs.args[i]), p));
       }
-      auto build = [&](auto& self, size_t lo, size_t hi) -> ExprAst {
-        if (lo + 1 == hi) return std::move(terms[lo]);
-        const size_t mid = lo + (hi - lo) / 2;
-        ExprAst both;
-        both.kind = ExprKind::Binary;
-        both.pos = p;
-        both.text = "and";
-        SetArgs(both, self(self, lo, mid), self(self, mid, hi));
-        FinalizeExpr(both);
-        return both;
-      };
-      return build(build, 0, terms.size());
+      return CombineTerms("and", std::move(terms));
     }
     ExprAst eq;
     eq.kind = ExprKind::Binary;
@@ -2615,7 +2598,7 @@ class Parser {
       return e;
     }
     // X'0A1B' (no space before the quote) is a byte string: from_hex('0A1B').
-    if ((AtKw("x") || AtKw("X")) && Peek(1).kind == TokKind::String && Peek(0).end == Peek(1).begin) {
+    if (AtKw("x") && Peek(1).kind == TokKind::String && Peek(0).end == Peek(1).begin) {
       Advance();
       ExprAst text;
       text.kind = ExprKind::String;

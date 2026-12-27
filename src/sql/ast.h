@@ -43,8 +43,6 @@ void SetNesting(ExprAst& expr);
 void SetNesting(TableRefAst& table);
 void SetNesting(QueryAst& query);
 
-struct ExprAst;
-struct QueryAst;
 struct WindowAst;
 struct Relation;
 struct OnScope;

@@ -887,10 +887,6 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
 // Join Tree Planning (Inner/Comma Reordering + Common-OR-Key Extraction + Outer Boundaries)
 // ============================================================================
 
-struct LeafEntry {
-  Relation rel;
-};
-
 // True when `ref` is a single table or an inner/comma join. Its inner-join region is
 // planned together; outer-join subtrees inside it become leaves until OpenOuterJoins
 // finds that WHERE makes one of them an inner join.
@@ -3816,14 +3812,11 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         rel.query = rel.query.Select(std::move(pproj));
         rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, bv.type, true, true});
       }
-      if (!phys.empty()) {
-        ExprAst col;
-        col.kind = ExprKind::Column;
-        col.pos = ast.pos;
-        col.text = phys;
-        col.physical = phys;
-        ast = std::move(col);
-      }
+      ExprAst col;
+      col.kind = ExprKind::Column;
+      col.pos = ast.pos;
+      col.text = col.physical = phys;
+      ast = std::move(col);
       return;
     }
     for (auto& a : ast.args) self(self, a, in_probe);
@@ -5284,8 +5277,6 @@ detail::SessionCatalog::Existing PutMode(bool or_replace, bool if_not_exists) {
   return or_replace ? Existing::Replace : if_not_exists ? Existing::Skip : Existing::Fail;
 }
 
-// Drops the visible object named by a DDL target. Session-registered queries are
-// temporary tables, so they are checked before stored temporary objects.
 // The schema a statement on an existing object names: "temp", the main schema, or
 // "" for whichever of the two holds the name. Unknown catalogs and schemas fail.
 std::string VisibleSchema(const detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
@@ -5302,6 +5293,8 @@ std::string VisibleSchema(const detail::SessionCatalog& cat, const std::string& 
   return temp_only ? "temp" : main_only ? cat.database->default_schema() : "";
 }
 
+// Drops the visible object named by a DDL target. Session-registered queries are
+// temporary tables, so they are checked before stored temporary objects.
 bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
                 const std::string& name, CatalogObjectKind kind, Position pos,
                 const std::function<bool()>& cancelled = {}) {
