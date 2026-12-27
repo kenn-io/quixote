@@ -38,15 +38,17 @@ from benchmarks.tpch.suite import host_environment, run_engine, runner_environme
 
 IN_PROJECT, ALONE = ["uv", "run", "--no-sync", "python"], ["uv", "run", "--no-project"]
 # How to run each engine, and whether its makers chose other types for db-benchmark.
+DEVELOPMENT = REPO_ROOT / "build" / "duckdb-dev" / "bin" / "python"
 ENGINES = {
     "quixote": (IN_PROJECT, False),
     "duckdb": (ALONE, True),
+    "duckdb-dev": ([str(DEVELOPMENT)], True),
     "datafusion": (ALONE, True),
     "polars": (ALONE, True),
     "chdb": (ALONE, True),
     "clickhouse": (IN_PROJECT, True),
 }
-NAMES = {"quixote": "Quixote", "duckdb": "DuckDB", "datafusion": "DataFusion", "polars": "Polars",
+NAMES = {"quixote": "Quixote", "duckdb": "DuckDB", "duckdb-dev": "DuckDB, development build", "datafusion": "DataFusion", "polars": "Polars",
          "chdb": "chDB", "clickhouse": "ClickHouse local"}
 
 
@@ -66,7 +68,7 @@ def check(data_dir: Path, answers: Path, engine: str, threads: int) -> str:
 def run_one(args: argparse.Namespace, data: str, engine: str, types: str, threads: int, out: Path, answers: Path | None) -> str | None:
     """Runs one engine on one data set. Returns why there is no result, or None."""
     how, _ = ENGINES[engine]
-    command = [*how, f"benchmarks/dbops/bench_{engine}.py", "--data-dir", str(args.data_dir / data), "--threads", str(threads),
+    command = [*how, f"benchmarks/dbops/bench_{engine.removesuffix('-dev')}.py", "--data-dir", str(args.data_dir / data), "--threads", str(threads),
                "--runs", str(args.runs), "--types", types, "--out", str(out.with_suffix(".tmp"))]
     if answers:
         command += ["--answers", str(answers)]
@@ -96,7 +98,8 @@ def report_tables(out_dir: Path) -> str:
     found: dict[tuple[str, int], dict[tuple[str, str], list[dict]]] = defaultdict(lambda: defaultdict(list))
     for path in sorted(out_dir.glob("round-*/*/*.json")):
         result = json.loads(path.read_text())
-        found[result["dataset"], result["threads"]][path.name.split("-")[0], result["types"]].append(result)
+        engine = path.name.removesuffix(f"-{result['types']}-{result['threads']}t.json")
+        found[result["dataset"], result["threads"]][engine, result["types"]].append(result)
     places = {name: place for place, name in enumerate(ALL_DATA_SETS)}
     lines = []
     for (data, threads), rows in sorted(found.items(), key=lambda item: (places[item[0][0]], -item[0][1])):
@@ -112,7 +115,8 @@ def report_tables(out_dir: Path) -> str:
             total = None if None in cells else sum(cell for cell in cells if cell is not None)
             loading = statistics.median(sum(result["load_ms"].values()) for result in results)
             shown = ["failed" if cell is None else f"{cell:,.0f}" for cell in (*cells, total)]
-            lines.append(f"| {NAMES[engine]}{', own types' * (types == OWN)} | {len(results)} | " + " | ".join(shown) + f" | {loading:,.0f} |")
+            version = "/".join(sorted({result["version"] for result in results}))
+            lines.append(f"| {NAMES[engine]} {version}{', own types' * (types == OWN)} | {len(results)} | " + " | ".join(shown) + f" | {loading:,.0f} |")
         lines.append("")
     return "\n".join(lines)
 
@@ -123,7 +127,8 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, help="The folder of generate.py")
     parser.add_argument("--rows", default="1e7", help="Sizes, comma-separated: 1e7,1e8")
     parser.add_argument("--sets", help="Only these data sets, comma-separated")
-    parser.add_argument("--engines", default=",".join(ENGINES))
+    parser.add_argument("--engines", default=",".join(name for name in ENGINES if name != "duckdb-dev"),
+                        help="Add duckdb-dev for a development build of DuckDB in build/duckdb-dev")
     parser.add_argument("--types", choices=("both", PLAIN, OWN), default="both")
     parser.add_argument("--threads", default="8", help="Comma-separated")
     parser.add_argument("--rounds", type=int, default=3)
@@ -143,6 +148,8 @@ def main() -> None:
     if unknown := set(engines) - set(ENGINES):
         parser.error(f"unknown engines: {', '.join(sorted(unknown))}")
     chosen = args.sets.split(",") if args.sets else [data.name for rows in args.rows.split(",") for data in data_sets(int(float(rows)))]
+    if "duckdb-dev" in engines and not DEVELOPMENT.exists():
+        parser.error("no build/duckdb-dev; benchmarks/README.md says how to make it")
     if missing := [data for data in chosen if not (args.data_dir / data / "manifest.json").exists()]:
         parser.error(f"no data for {', '.join(missing)}; run generate.py first")
     args.pin = args.pin and shutil.which("numactl") is not None

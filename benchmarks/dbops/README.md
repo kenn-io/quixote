@@ -49,7 +49,8 @@ uv run --no-sync python benchmarks/dbops/suite.py --data-dir /dev/shm/dbops --ro
 
 The tables are then in `build/dbops-results/tables.md`. The folder with the data should be in memory
 too, because the answers go there while they are checked. ClickHouse needs its own client;
-[Query measurements](../README.md) says how to get it.
+[Query measurements](../README.md) says how to get it, and how to make `build/duckdb-dev` for a
+development build of DuckDB. Add `duckdb-dev` to `--engines` for a row with that one.
 
 One engine and one data set, with the check:
 
