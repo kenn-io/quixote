@@ -349,6 +349,7 @@ print("RUNTIME_AND_VALIDATION_OK")
                                   "--require-hashes", work / "requirements.txt"])
     run("interop-install", ["uv", "pip", "install", "--python", interop / "bin/python", "--no-deps", wheel])
     shutil.copytree(ROOT / "tests/fixtures", work / "fixtures")
+    shutil.copytree(ROOT / "tests/sql_templates", work / "sql_templates")  # Some tests run the queries of a template.
     shutil.copytree(ROOT / "examples", work / "examples")
     run("installed-python", [*python_command(interop / "bin/python"), "-I", "-m", "pytest", test_dir, "-q"], cwd=work,
         extra_env={"QUIXOTE_TEST_EXTENSION_DIR": str(sdk_build), "QUIXOTE_TEST_PARQUET": "1"})

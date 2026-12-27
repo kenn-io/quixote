@@ -1,0 +1,78 @@
+# SEMI and ANTI keep the rows of one side that have a match, or have none. NULL matches nothing.
+
+statement ok
+CREATE TABLE l AS SELECT * FROM (VALUES (1, 10), (2, 20), (NULL, 30), (1, 40)) AS v(k, lv)
+
+statement ok
+CREATE TABLE r AS SELECT * FROM (VALUES (1, 5), (NULL, 15), (3, 25), (1, 35), (2, 45)) AS v(k, rv)
+
+foreach condition "ON l.k = r.k" "USING (k)"
+
+query
+SELECT * FROM l SEMI JOIN r ${condition} ORDER BY lv
+----
+k int64  lv int64
+1        10
+2        20
+1        40
+
+query
+SELECT * FROM l ANTI JOIN r ${condition} ORDER BY lv
+----
+k int64  lv int64
+NULL     30
+
+# DuckDB has no RIGHT SEMI JOIN and no RIGHT ANTI JOIN.
+skipif duckdb
+query
+SELECT * FROM l RIGHT SEMI JOIN r ${condition} ORDER BY rv
+----
+k int64  rv int64
+1        5
+1        35
+2        45
+
+# DuckDB has no RIGHT SEMI JOIN and no RIGHT ANTI JOIN.
+skipif duckdb
+query
+SELECT * FROM l RIGHT ANTI JOIN r ${condition} ORDER BY rv
+----
+k int64  rv int64
+NULL     15
+3        25
+
+endloop
+
+# DuckDB has no RIGHT SEMI JOIN and no RIGHT ANTI JOIN.
+skipif duckdb
+query
+SELECT * FROM l RIGHT SEMI JOIN r ON l.k = r.k AND l.lv > r.rv ORDER BY rv
+----
+k int64  rv int64
+1        5
+1        35
+
+# DuckDB has no RIGHT SEMI JOIN and no RIGHT ANTI JOIN.
+skipif duckdb
+query
+SELECT * FROM l RIGHT ANTI JOIN r ON l.k = r.k AND l.lv > r.rv ORDER BY rv
+----
+k int64  rv int64
+NULL     15
+3        25
+2        45
+
+# The other side is not there behind the join.
+foreach kind SEMI ANTI
+
+statement error Invalid
+SELECT l.lv FROM l RIGHT ${kind} JOIN r ON l.k = r.k
+----
+unknown
+
+statement error Invalid
+SELECT r.rv FROM l ${kind} JOIN r ON l.k = r.k
+----
+unknown
+
+endloop

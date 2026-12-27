@@ -33,6 +33,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "runtime.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
@@ -696,33 +697,33 @@ int main() {
       CHECK(!PageHeap::Make(Manual(64 * MiB)));
       return 0;
     }
-    CloseEndsTheThread();  // First, while no thread of another test can disturb the count.
-    FreedNeighboursServeALargerRequest();
-    SmallRequestsStayWithTheirThread();
-    KeepsNoMoreThanItsCap();
-    ClosedHeapKeepsNothingThatIsFreedMeanwhile();
-    MakingRoomWaitsForOtherThreads();
-    ReleasedPagesLeaveTheProcess();
+    RUN(CloseEndsTheThread());  // First, while no thread of another test can disturb the count.
+    RUN(FreedNeighboursServeALargerRequest());
+    RUN(SmallRequestsStayWithTheirThread());
+    RUN(KeepsNoMoreThanItsCap());
+    RUN(ClosedHeapKeepsNothingThatIsFreedMeanwhile());
+    RUN(MakingRoomWaitsForOtherThreads());
+    RUN(ReleasedPagesLeaveTheProcess());
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
-    AddressesForgetThatTheyAskedForLargePages();
-    TouchedMemoryIsSeen();
+    RUN(AddressesForgetThatTheyAskedForLargePages());
+    RUN(TouchedMemoryIsSeen());
 #endif
-    IdleMemoryGoesBack();
-    IdleThreadGivesMemoryBack();
-    SanitizerSeesFreedAndForeignBytes();
-    ConcurrentBlocksDoNotOverlap();
-    KeptMemoryMakesRoomForAQuery();
-    KeptPiecesMakeRoomForNewPages();
-    KeptMemoryMakesRoomForResults();
-    FreedMemoryStaysWithinTheLimit();
-    ConcurrentRequestsStayWithinTheLimit();
-    ConcurrentQueriesGetTheirWholeBudgets();
-    RuntimesKeepTheirOwnMemory();
-    SpillsAndFailsAsWithoutKeptMemory();
+    RUN(IdleMemoryGoesBack());
+    RUN(IdleThreadGivesMemoryBack());
+    RUN(SanitizerSeesFreedAndForeignBytes());
+    RUN(ConcurrentBlocksDoNotOverlap());
+    RUN(KeptMemoryMakesRoomForAQuery());
+    RUN(KeptPiecesMakeRoomForNewPages());
+    RUN(KeptMemoryMakesRoomForResults());
+    RUN(FreedMemoryStaysWithinTheLimit());
+    RUN(ConcurrentRequestsStayWithinTheLimit());
+    RUN(ConcurrentQueriesGetTheirWholeBudgets());
+    RUN(RuntimesKeepTheirOwnMemory());
+    RUN(SpillsAndFailsAsWithoutKeptMemory());
 #ifndef _WIN32
-    ForkedChildCanFreeResults();
-    ForkedChildTakesNoLock();
-    RunsWithoutAddressSpace();
+    RUN(ForkedChildCanFreeResults());
+    RUN(ForkedChildTakesNoLock());
+    RUN(RunsWithoutAddressSpace());
 #endif
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

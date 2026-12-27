@@ -14,6 +14,7 @@
 #include <string>
 
 #include "check.h"
+#include "run_test.h"
 #include "decimal.h"
 #include "kernels.h"
 #include "kernels_output.h"
@@ -471,17 +472,17 @@ void KeptResultsGiveWayToTheNextBatch() {
 
 int main() {
   try {
-    SameRowsAndErrors();
-    OtherRowsAreComputedAnew();
-    BorrowedTextStays();
-    ArmsForAnyNumberOfRows();
-    EqualPartsAreFound();
-    CheapPartsAreNotKept();
-    KeepsNoMoreThanAllowed();
-    NeedsNoMoreMemory();
-    TheListOfPartsIsCounted();
-    KeptResultsGiveWayToOutputs();
-    KeptResultsGiveWayToTheNextBatch();
+    RUN(SameRowsAndErrors());
+    RUN(OtherRowsAreComputedAnew());
+    RUN(BorrowedTextStays());
+    RUN(ArmsForAnyNumberOfRows());
+    RUN(EqualPartsAreFound());
+    RUN(CheapPartsAreNotKept());
+    RUN(KeepsNoMoreThanAllowed());
+    RUN(NeedsNoMoreMemory());
+    RUN(TheListOfPartsIsCounted());
+    RUN(KeptResultsGiveWayToOutputs());
+    RUN(KeptResultsGiveWayToTheNextBatch());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

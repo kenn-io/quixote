@@ -189,7 +189,7 @@ class DateFunctionBinder {
     Arguments(1, "a timestamp or time");
     auto v = Argument(0, Type::TimestampUs());
     if (!v.type.is_time()) v = Temporal(0, std::move(v));
-    if (v.type.is_date()) Fail(ast_.args[0].pos, fn_ + " requires a TIMESTAMP or TIME", ErrorCode::Type);
+    if (v.type.is_date()) v = CoerceTo(st_, std::move(v), Type::Timestamp(TimeUnit::Milli), ast_.args[0].pos);
     return Value(detail::ExprAccess::PartsOfMinute(std::move(v.expr), parts), Type::Int64);
   }
 

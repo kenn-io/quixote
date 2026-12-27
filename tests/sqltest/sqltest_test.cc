@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -26,7 +27,8 @@ namespace {
 namespace fs = std::filesystem;
 using Words = std::vector<std::string>;
 
-const fs::path kFolder = fs::temp_directory_path() / "quixote sqltest";  // With a space.
+// With a space. Another run on the same machine has another one.
+const fs::path kFolder = fs::temp_directory_path() / ("quixote sqltest " + std::to_string(std::random_device{}()));
 
 struct Outcome {
   int code;
@@ -113,6 +115,18 @@ void TestOrder() {
   Fails("query rowsort\nSELECT 1 AS i ORDER BY i\n----\ni int64\n1\n", 1, "Leave `rowsort` out");
 }
 
+// Without an answer in the file, all runs have to agree with a plain one.
+void TestSame() {
+  const std::string table = "statement ok\nCREATE TABLE t AS SELECT i, i * 7919 % 1009 AS k, 'text ' || i AS s FROM range(3000) AS r(i)\n\n";
+  Passes(table + "query same\nSELECT k, max(s) AS s, count(*) AS n FROM t GROUP BY k\n\nquery same\nSELECT i, sum(k) OVER (ORDER BY i) AS s FROM t ORDER BY i\n");
+  Fails("query same\nSELECT 1 AS x\n----\nx int64\n1\n", 3, "`query same` has no answer in the file");
+  Fails("query same\nSELECT nothing\n", 1, "this failed in a plain run");
+  Fails("query same\nCREATE TABLE t (x BIGINT)\n", 1, "this has no rows. Use `statement`");
+  Fails("statement ok\nCREATE TABL t (x BIGINT)\n\nquery same\nSELECT 1 AS x\n", 1, "this failed");
+  // The time is later in the second run.
+  Fails("query same\nSELECT now() AS x\n", 1, "the rows differ from those of a plain run");
+}
+
 void TestStatements() {
   Passes("statement ok\nCREATE TABLE t (x BIGINT)\n\nstatement count 2\nINSERT INTO t VALUES (1), (2)\n\nstatement count 0\nDELETE FROM t WHERE x > 5\n\n"
          "statement error Invalid\nSELECT CAST('a' AS INTEGER)\n----\ncannot be converted to int32\n");
@@ -181,6 +195,8 @@ void TestLoops() {
   Fails(query, 2, "no loop sets ${x}");
   Fails("foreach y 1 2\n\n" + query + "endloop\n", 4, "no loop sets ${x}");
   Fails("foreach x 1 2\n\n" + query + "endloop\n\n" + query, 12, "no loop sets ${x}");
+  Passes("query\nSELECT '${folder}/x' LIKE '%quixote sqltest%/x' AS x\n----\nx boolean\ntrue\n");
+  Fails("foreach folder 1 2\n\nquery\nSELECT ${folder} AS x\n----\nx int64\n1\n\nendloop\n", 1, "${folder} is the folder of the run");
   Fails("foreach x 1 2\n\nforeach x 3 4\n\n" + query + "endloop\n\nendloop\n", 3, "an outer loop has the name x");
 }
 
@@ -276,7 +292,7 @@ i int64  name utf8
 6        six
 )");
   const auto outcome = Call({"--threads", "2", path});
-  const std::string expected = path + ": 1 5\n\n" + path + R"(:5  the rows differ
+  const std::string expected = path + ": 1 5\n\n" + path + R"(:5  the rows differ (with --threads 2)
     SELECT i, name
     FROM t
     ORDER BY i
@@ -296,7 +312,7 @@ i int64  name utf8
 )";
   Expect(outcome.code == 1 && outcome.out == expected, "this picture:\n" + expected, outcome);
   const auto stress = Call({"--stress", path});
-  Expect(Contains(stress.out, path + ":5  the rows differ (with --stress)\n") && Contains(stress.out, "    again: sqltest --stress " + path + ":5\n"), "a failure that says how it ran", stress);
+  Expect(Contains(stress.out, path + ":5  the rows differ (with --stress --threads 2)\n") && Contains(stress.out, "    again: sqltest --stress --threads 2 " + path + ":5\n"), "a failure that says how it ran", stress);
   const auto terminal = Call({path}, true);
   Expect(Contains(terminal.out, "\x1b[31m- 4        for   <- expected\x1b[0m"), "colors at a terminal", terminal);
 
@@ -421,6 +437,7 @@ void TestArguments() {
   const auto good = Write("folder/a/one.test", "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n"), folder = (kFolder / "folder").generic_string();
   Write("folder/two.test", "statement ok\nCREATE TABLE t (x BIGINT)\n");
   Write("folder/README.md", "Not a test.\n");
+  Write("folder/two.t.0.parquet", "Data of a test.\n");
   fs::create_directories(kFolder / "empty");
   for (const Words& words : {Words{folder}, {"-j", "1", folder}, {"-j", "8", folder}}) {
     const auto outcome = Call(words);
@@ -435,6 +452,9 @@ void TestArguments() {
   refuses({"-j", "0", good}, "-j needs a number");
   refuses({"-j", "many", good}, "-j needs a number");
   refuses({"--threads"}, "--threads needs a number");
+  refuses({"--memory", "0", good}, "--memory needs a number");
+  refuses({"--little-memory", "--memory", "8", good}, "--little-memory has its own limits");
+  refuses({"--complete", "--stress", good}, "--complete takes the answers of an ordinary run");
   refuses({good + "x"}, "no such file");
   refuses({good, (kFolder / "nothing.test").generic_string()}, "no such file");
   refuses({(kFolder / "empty").generic_string()}, "no tests in ");
@@ -479,6 +499,18 @@ void TestPage() {
 }
 
 #ifndef _WIN32
+// The folder of a run, where the path of temporary files has an apostrophe.
+void TestFolder() {
+  const auto root = kFolder / "it's";
+  fs::create_directories(root);
+  const char* const set = std::getenv("TMPDIR");
+  const std::string before = set ? set : "";
+  setenv("TMPDIR", root.c_str(), 1);
+  Passes("query\nSELECT '${folder}/x' LIKE '%/it''s/quixote sqltest%/x' AS x\n----\nx boolean\ntrue\n");
+  if (set) setenv("TMPDIR", before.c_str(), 1);
+  else unsetenv("TMPDIR");
+}
+
 // Runs `body` in a process of its own and reads what it writes. `end` gets each new piece and can end the process.
 template <class Body, class End>
 std::string InProcess(const Body& body, const End& end, int signal) {
@@ -489,6 +521,8 @@ std::string InProcess(const Body& body, const End& end, int signal) {
   if (!child) {
     dup2(pipes[1], STDOUT_FILENO), dup2(pipes[1], STDERR_FILENO);
     close(pipes[0]), close(pipes[1]);
+    // Whoever runs the tests in the background ignores the interrupt.
+    std::signal(SIGINT, SIG_DFL);
     alarm(40);  // Ends the process if `end` never does. Then this test fails, and nothing is left behind.
     sqltest::NameRunningAtTheEnd();
     body();
@@ -542,19 +576,45 @@ void TestStress() {
   Expect(outcome.code == 0 && rows == 1 && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
   rows = usual;
 }
+
+// A query with little memory is right, or says that it needs more. Everything else is a failure.
+void TestLittleMemory() {
+  // The sort has to write to disk with 256 KiB, and it cannot run with 1 KiB.
+  const std::string sorts = "query\nSELECT max(i) AS m, count(*) AS n FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n2999     3000\n";
+  const auto sort = Write("sort.test", sorts);
+  for (const std::string stress : {"", "--stress"}) {
+    Words arguments{"--memory", "256", sort};
+    if (!stress.empty()) arguments.insert(arguments.begin(), stress);
+    const auto written = Call(arguments);
+    Expect(written.code == 0 && Contains(written.out, stress.empty() ? "1 query wrote to disk and 0 needed more memory" : "2 queries wrote to disk and 0 needed more memory"), "a sort that writes to disk", written);
+  }
+  const auto none = Call({"--memory", "1", sort});
+  Expect(none.code == 0 && Contains(none.out, "0 queries wrote to disk and 1 needed more memory"), "a sort without memory", none);
+
+  const auto wrong = Call({"--little-memory", Write("wrong.test", "statement ok\nCREATE TABLE t AS SELECT i FROM range(20000) AS r(i)\n\nquery\nSELECT 1 AS x\n----\nx int64\n2\n")});
+  Expect(wrong.code == 1 && Contains(wrong.out, "the rows differ (with --memory 256)") && Contains(wrong.out, "again: sqltest --memory 256 "), "a wrong answer with little memory", wrong);
+  // The table is made without a limit. The query that has to fail does so, or needs more memory.
+  const auto errors = Call({"--little-memory", Write("errors.test", "statement ok\nCREATE TABLE t AS SELECT i, i::VARCHAR || 'x' AS s FROM range(20000) AS r(i)\n\nstatement error Invalid\nSELECT s::INTEGER FROM t\n----\n"
+                                                                    "cannot be converted to int32\n\nstatement error Type\nSELECT 1 + nothing\n----\nx\n")});
+  Expect(errors.code == 1 && Contains(errors.out, "1 failed") && Contains(errors.out, "expected an error of the kind Type, got Invalid"), "another error is one", errors);
+}
 }  // namespace
 
 int main() {
-  fs::remove_all(kFolder);
 #ifndef _WIN32
   TestLastWords();  // Before there are other threads, which a new process would not have.
 #endif
   TestStress();
+  TestLittleMemory();
   TestAnswers();
   TestOrder();
+  TestSame();
   TestStatements();
   TestMistakes();
   TestLoops();
+#ifndef _WIN32
+  TestFolder();
+#endif
   TestValues();
   TestPicture();
   TestOneLine();

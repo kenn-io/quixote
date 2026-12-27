@@ -8,6 +8,7 @@
 #include "nested_key.h"
 #include "simd_filter.h"
 #include <algorithm>
+#include <cmath>
 #include <ranges>
 
 namespace quixote::detail {
@@ -207,8 +208,11 @@ static bool ConvertExactly(Int128& value, const Type& from, const Type& to) {
     value = whole;
     return static_cast<double>(whole) == number && FitsInteger(whole, to);
   }
-  // A decimal from Arrow can have more digits than its type, on either side.
-  const auto widest = [](const Type& type) { return type.id() == TypeId::Decimal128 ? Type::Decimal128(38, type.scale()) : type; };
+  // What comes from Arrow, on either side, can be a decimal with more digits than its type, or a DATE64 with a time of day.
+  const auto widest = [](const Type& type) {
+    if (type == Type::Date64()) return Type::Timestamp(TimeUnit::Milli);
+    return type.id() == TypeId::Decimal128 ? Type::Decimal128(38, type.scale()) : type;
+  };
   const auto source = widest(from), target = widest(to);
   Int128 converted = 0, back = 0;
   if (!ConvertNumeric(value, source, target, converted, true) || !ConvertNumeric(converted, target, source, back, true)) return false;
@@ -216,6 +220,51 @@ static bool ConvertExactly(Int128& value, const Type& from, const Type& to) {
   value = converted;
   return same;
 }
+
+double EqualsSeveralFrom(const Type& type) {
+  return type.id() == TypeId::Decimal128 ? 1e15 / static_cast<double>(DecimalPower(type.scale())) : 1e15;
+}
+
+bool IsInRange(double number, const Type& type) {
+  if (type.id() == TypeId::Decimal128) return std::abs(number) <= 0x1p128 / static_cast<double>(DecimalPower(type.scale()));
+  const auto least = IntegerMinimum(type), most = least + (Int128{1} << type.integer_bits()) - 1;
+  return number >= static_cast<double>(least) && number <= static_cast<double>(most);
+}
+
+static bool EqualsAsDouble(Int128 value, const Type& type, double number) {
+  if (type == Type::UInt64) return static_cast<double>(static_cast<uint64_t>(value)) == number;  // Its lanes are signed.
+  if (type.integer_bits()) return static_cast<double>(static_cast<int64_t>(value)) == number;
+  Int128 converted = 0;
+  ConvertNumeric(value, type, Type::Float64, converted);
+  return !FloatCompare(FloatValue(converted, Type::Float64), number);
+}
+
+// What the values of a list, or the keys of a map, are compared with.
+class Needle {
+ public:
+  Needle(const CellValue& cell, const Type& from, const Type& to, bool converts) : cell_(cell), type_(to) {
+    if (!converts) return;
+    if (from == Type::Float64 && !to.is_floating())
+      if (const double number = FloatValue(cell.number, from); !(std::abs(number) < EqualsSeveralFrom(to))) {
+        number_ = number;
+        possible_ = IsInRange(number, to);
+        return;
+      }
+    possible_ = ConvertExactly(cell_.number, from, to);
+  }
+  bool possible() const { return possible_; }
+  bool Is(const CellValue& value, StopCheck* stop) const {
+    if (!number_) return CellsEqual(type_, value, cell_, stop);
+    if (stop) stop->Add(64);
+    return value.valid && EqualsAsDouble(value.number, type_, *number_);
+  }
+
+ private:
+  CellValue cell_;
+  const Type& type_;
+  bool possible_ = true;
+  std::optional<double> number_;
+};
 
 // Cells that are rows of columns, as after a filter, a join or a sort, can be copied together. Returns
 // nothing if any of them was computed.
@@ -411,7 +460,7 @@ void EvaluateParts(KernelScratch& scratch, const BoundExpr& expr, const Vector* 
 Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, const Vector& value,
                   uint64_t count, Selection selection) {
   const auto& from = expr.left->type;
-  const bool lists = from.has_list_offsets(), try_cast = (expr.value & 2) != 0;
+  const bool lists = from.has_list_offsets(), try_cast = (expr.value & kCastTries) != 0;
   auto& nested = NestedOf(scratch, slot);
   const auto each_row = [&](auto&& visit) {
     for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {
@@ -806,6 +855,21 @@ void FindPlaces(const Type& type, const Column& column, uint64_t start, const Ve
       return static_cast<size_t>(last - first) == text.size() && (text.empty() || !std::memcmp(bytes + first, text.data(), text.size()));
     });
   }
+  if (wanted_type == Type::Float64 && !type.is_floating()) {
+    return VisitTypedValues(type, values, [&, limit = EqualsSeveralFrom(type)](const auto& read) {
+      using Value = decltype(read(0));
+      struct Wanted { Value value; double number; bool several; };
+      find([&](uint64_t row) -> std::optional<Wanted> {
+        auto value = ReadLane(wanted, row);
+        const double number = FloatValue(value, wanted_type);
+        if (!(std::abs(number) < limit)) return IsInRange(number, type) ? std::optional(Wanted{{}, number, true}) : std::nullopt;
+        if (!ConvertExactly(value, wanted_type, type)) return {};
+        return Wanted{static_cast<Value>(value), number, false};
+      }, [&](uint64_t place, const Wanted& value) {
+        return value.several ? EqualsAsDouble(read(place), type, value.number) : read(place) == value.value;
+      });
+    });
+  }
   VisitTypedValues(type, values, [&](const auto& read) {
     using Value = decltype(read(0));
     const auto lane = [&](uint64_t row) {
@@ -1068,12 +1132,11 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       } else if (expr.op == Op::MapGet) {
         failed = expr.right && error(b);
         if (expr.right && !failed && IsValid(b, row)) {
-          auto needle = CellAt(expr.right->type, b, row);
+          const Needle needle(CellAt(expr.right->type, b, row), expr.right->type, *item, converts);
           const auto& pair = type.fields().front().type;
-          const bool possible = !converts || ConvertExactly(needle.number, expr.right->type, *item);
-          for (uint64_t i = 0, n = possible ? ListSize(v) : 0; i < n; ++i) {
+          for (uint64_t i = 0, n = needle.possible() ? ListSize(v) : 0; i < n; ++i) {
             auto entry = ChildAt(type, v, i);
-            if (CellsEqual(*item, ChildAt(pair, entry.nested, 0), needle, &stop)) {
+            if (needle.Is(ChildAt(pair, entry.nested, 0), &stop)) {
               value = ChildAt(pair, entry.nested, 1);
               break;
             }
@@ -1098,10 +1161,9 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         if (!n || (expr.right && IsValid(b,row) && !failed)) {
           value.valid = true;
           if (n) {
-            auto needle = CellAt(expr.right->type,b,row);
-            const bool possible = !converts || ConvertExactly(needle.number, expr.right->type, *item);
-            for (uint64_t i = 0; possible && i < n; ++i) {
-              if (CellsEqual(*item, ChildAt(type, v, i), needle, &stop)) { value.number = 1; break; }
+            const Needle needle(CellAt(expr.right->type, b, row), expr.right->type, *item, converts);
+            for (uint64_t i = 0; needle.possible() && i < n; ++i) {
+              if (needle.Is(ChildAt(type, v, i), &stop)) { value.number = 1; break; }
             }
           }
         }

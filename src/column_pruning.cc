@@ -28,7 +28,7 @@ bool IsNonThrowingAggregate(const BoundExpr& expr) {
   if (expr.op == Op::CountRows) return true;
   if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue ||
       StoresBytes(expr.op) || expr.op == Op::KeepNumber || IsBitwiseAggregate(expr.op))
-    return expr.left && IsNonThrowingScanExpr(*expr.left);
+    return expr.left && IsNonThrowingScanExpr(*expr.left, Overflow::MayHide);
   return false;
 }
 
@@ -175,7 +175,7 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       CollectRefs(stage.predicates, in);
       for (size_t i = 0; i < stage.values.size(); ++i) {
         // Reading keys fails only if the values are too many for one batch, which matters only if they are read.
-        if (!kept[i] && stage.values[i]->op != Op::DecodeKey && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
+        if (!kept[i] && stage.values[i]->op != Op::DecodeKey && !IsNonThrowingScanExpr(*stage.values[i], Overflow::MayHide)) kept[i] = 1;
         if (kept[i]) VisitColumnRefs(*stage.values[i], [&](size_t c) { in[c] = 1; });
       }
       break;

@@ -38,6 +38,36 @@ To use a source for one statement only, pass `tables={"name": source}`, or any o
 mapping, to `sql()` or `execute()`. From an Arrow table or stream, the statement then takes
 only the columns that it needs.
 
+## Pass values to a statement
+
+Write `?` where a value belongs, and give the values in `params`:
+
+```python
+qe.sql("SELECT * FROM orders WHERE region = ? AND amount > ?", params=("east", 50))
+qe.execute("INSERT INTO orders VALUES ($1, $2)", params=("west", 75))
+```
+
+Do not put values into the text yourself. A value in `params` is never read as SQL, so quotes
+in it do no harm.
+
+- Each `?` takes the next value. `$1`, `$2` and so on take a value by its number, as often as
+  you like. One statement can use `?` or `$1`, not both. The number of values has to fit.
+- A value has a type, like a column, and nothing converts it as a quoted literal: for a
+  `DATE` column pass a `datetime.date`, or write `CAST(? AS DATE)`.
+- Python values get the types that `qe.lit()` gives them. An integer above the range of
+  `BIGINT` is a `UBIGINT`. For another type, pass a literal, such as `qe.lit_float32(1.5)`.
+- `None` is a NULL of the type that the statement expects, and an `INTEGER` if it does not
+  say, as in `SELECT ?`.
+- Values can stand where an expression can, in `read_parquet(?)`, and after `LIMIT`, `OFFSET`
+  and `FETCH FIRST`. There a value is a whole number from 0 on, and a NULL means no limit. Values
+  cannot stand for the name of a table or a column. A script of several statements and a view
+  cannot have any.
+
+In C++, pass a `Value` for each parameter:
+`session.Sql("SELECT * FROM orders WHERE amount > ?", {Value::Int64(50)})`. `Execute` takes them
+too. The tables of the call and the options come after them. For
+[ADBC](adbc.md), use the parameters of its cursor.
+
 ## Query Polars and Arrow variables directly
 
 By default, `sql()` and `execute()` (both top-level `qe.*` helpers and explicit
@@ -76,7 +106,7 @@ Run `examples/sql_parquet.py` to query two files with a glob pattern:
 Only `read_parquet` also takes:
 
 - a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
-- a bound string parameter in an ADBC prepared statement: `FROM read_parquet(?)`
+- a string parameter: `FROM read_parquet(?)`
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
@@ -216,7 +246,7 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
   Positions count from 1, as in strings, and can be computed: `l[i]`, `l[i:]`. Where there is
   no element, as in `l[0]`, `l[i]` is NULL and a slice is empty.
-- `x IN l` is true if the list has the value, as `list_contains(l, x)` and `array_has(l, x)`
+- `x IN l` is true if the list has a value equal to `x`, as `list_contains(l, x)` and `array_has(l, x)`
   are, and `list_position(l, x)` says where: from 1, or NULL if it is not there.
 - `x = ANY(l)` and `x < ALL(l)` compare with the elements as with the rows of a subquery, so
   the result is NULL if a NULL among them could change it. Without elements `ANY` is false and
@@ -332,6 +362,10 @@ breaks it can return wrong results. Declare a key only when no two rows share
 its values and none of them is null, and not while another thread is writing
 to the same table.
 
+If you write a registered file again, the key stays with the columns that have
+its names, wherever they are in the new file. If one of them is gone, queries
+fail until you register the file again.
+
 The planner uses the key in `GROUP BY`. When the keys of a `GROUP BY` include a
 table's primary key, the other columns of that table cannot split a group, so
 Quixote compares the key alone and keeps one value of each other column per
@@ -345,8 +379,8 @@ customer, Quixote groups the rows first and looks the table up once for each
 group. The aggregates must not read the looked-up table, and the query must
 not filter it; a filtered table is joined before the grouping as written.
 Rows whose lookup finds nothing are grouped too, and then dropped. If one of
-them fails, for example with a modulo by zero, a failed cast or a decimal
-overflow, the query reports that error. A `WHERE` clause on one table of a
+them fails, for example with a modulo by zero, a failed cast or an overflow,
+the query reports that error. A `WHERE` clause on one table of a
 join has always behaved this way.
 
 A subquery that compares a row with the other rows of its group uses the key
@@ -411,7 +445,11 @@ is special about some of them.
   integers are not supported.
 - `/` returns a floating-point result. `//` performs truncating integer division
   on integers (raising on zero or signed-minimum overflow) and floating-point
-  division with a zero check on floats and decimals, matching DuckDB.
+  division with a zero check on floats and decimals, matching DuckDB. `//` and `%`
+  of a `UBIGINT` and a signed number, such as `id // 10`, return a `DECIMAL(20, 0)`.
+- `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
+  gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
+  `floor` and `ceil`, and a wider type for `round` of an unsigned integer.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
@@ -425,11 +463,14 @@ is special about some of them.
   PostgreSQL, `-3 ^ 2` is 9, `2 ^ 3 ^ 2` is 64, the operators `&`, `|`, `<<` and
   `>>` have one precedence below `+`, so `1 | 2 & 3` is 3, and `~1 + 1` is
   `~(1 + 1)`.
-- `sum` of signed integers returns `BIGINT` and that of unsigned ones `UBIGINT`, not a
-  decimal. With `OVER`, both return `DECIMAL(38, 0)`.
+- `sum` of signed integers returns `BIGINT` and that of unsigned ones `UBIGINT`, also with
+  `OVER`. DuckDB returns `HUGEINT`. A total that does not fit is an error. To get it, add up
+  decimals: `sum(CAST(x AS DECIMAL(38, 0)))`. `sum` of a `BOOLEAN` counts the rows where it is true.
 - `CAST` and `::` round as in DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
-  ties away from zero. Python and C++ `cast()` still truncate toward zero.
+  ties away from zero. `cast()` in Python and `Cast()` in C++ do the same.
+- `INT8` is an error, because it means one byte in some systems and eight in DuckDB and
+  PostgreSQL. Use `TINYINT` for one byte and `BIGINT` for eight.
 - A cast from `DOUBLE` or `REAL` to a decimal gives the decimal nearest to the
   exact value of the number, up to all 38 digits. This differs from DuckDB:
   `0.75::DOUBLE::DECIMAL(38, 26)` is exactly 0.75 here and 0.75000000000000007868514304
@@ -482,7 +523,8 @@ is special about some of them.
   and a value that does not fit it is an error. Casting a `TIMESTAMP` to
   `DATE` or `TIME` always floors to the target unit (including nanosecond values
   within 500 ns of a boundary, where DuckDB rounds through microsecond
-  timestamps). Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
+  timestamps). So does a cast to `DATE64`, which gives whole days.
+  Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
   Comparing a `DATE` or `TIMESTAMP` column with a `VARCHAR` column requires an
   explicit `CAST` (quoted string literals still coerce directly).
 - `current_date` (`today()`, `current_date()`) returns the UTC `DATE` and
@@ -499,7 +541,8 @@ is special about some of them.
   `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
   names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
-  `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
+  `TIMESTAMP`). Calendar parts and truncation are computed in UTC. A `DATE` is midnight, so its
+  `hour`, `minute` and `second` are 0.
 - `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
   and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
   `millisecond` is 12345.

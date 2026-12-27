@@ -10,6 +10,7 @@
 #include "query.h"
 #include "pipeline.h"
 #include "runtime.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
 #include <algorithm>
@@ -1250,39 +1251,39 @@ int main() {
   auto runtime = MakeTestRuntime({4, 2, 512 << 20});
   Session session(runtime, 256 << 20);
   TempDir dir;
-  OrderedEqualsSource(session, dir);
-  ReduceAcrossFiles(session, dir);
-  ReductionSlices(session, dir);
-  GranuleBoundaries(session, dir);
-  GroupedSums(session, dir);
-  BatchesLargerThanMaxRows(session, dir);
-  EmptyFilesInList(session, dir);
-  MultiFileTypeMismatch(session, dir);
-  AllColumnsRequireTheSameColumnSet(session, dir);
-  MissingColumnAndFile(session, dir);
-  PathsAreLiteral(session, dir);
-  CountRowsWithoutColumns(session, dir);
-  DecimalSlices();
-  DecimalsBeyond64Bits();
-  GroupedSlices(session, dir);
-  DenseGroupReaders(session, dir);
-  DenseSelection(session, dir);
-  FilterAndProject(session, dir);
-  PushdownMatchesQuixote(session, dir);
-  StringFilters(session, dir);
-  PartialPushdown(session, dir);
-  AdaptivePushdownMixesGranules(session, dir);
-  ProfileAdaptivePushdown(session, dir);
-  DenseDecimalGroups(session, dir);
-  RuntimeJoinFilters(session, dir);
-  DeferredJoin(session, dir);
-  DeferredBatchBoundaries();
-  Repeatable(session, dir);
-  CancelDuringPull(dir);
-  SmallBudgetFailsCleanly(dir);
-  RetainedBatchDoesNotBlock(dir);
-  FilteredEmptyBatchesReleasePreviousViews(dir);
-  FetchPositionsDirectAndMultiFile(session, dir);
-  LateMaterializedTopK(session, dir);
+  RUN(OrderedEqualsSource(session, dir));
+  RUN(ReduceAcrossFiles(session, dir));
+  RUN(ReductionSlices(session, dir));
+  RUN(GranuleBoundaries(session, dir));
+  RUN(GroupedSums(session, dir));
+  RUN(BatchesLargerThanMaxRows(session, dir));
+  RUN(EmptyFilesInList(session, dir));
+  RUN(MultiFileTypeMismatch(session, dir));
+  RUN(AllColumnsRequireTheSameColumnSet(session, dir));
+  RUN(MissingColumnAndFile(session, dir));
+  RUN(PathsAreLiteral(session, dir));
+  RUN(CountRowsWithoutColumns(session, dir));
+  RUN(DecimalSlices());
+  RUN(DecimalsBeyond64Bits());
+  RUN(GroupedSlices(session, dir));
+  RUN(DenseGroupReaders(session, dir));
+  RUN(DenseSelection(session, dir));
+  RUN(FilterAndProject(session, dir));
+  RUN(PushdownMatchesQuixote(session, dir));
+  RUN(StringFilters(session, dir));
+  RUN(PartialPushdown(session, dir));
+  RUN(AdaptivePushdownMixesGranules(session, dir));
+  RUN(ProfileAdaptivePushdown(session, dir));
+  RUN(DenseDecimalGroups(session, dir));
+  RUN(RuntimeJoinFilters(session, dir));
+  RUN(DeferredJoin(session, dir));
+  RUN(DeferredBatchBoundaries());
+  RUN(Repeatable(session, dir));
+  RUN(CancelDuringPull(dir));
+  RUN(SmallBudgetFailsCleanly(dir));
+  RUN(RetainedBatchDoesNotBlock(dir));
+  RUN(FilteredEmptyBatchesReleasePreviousViews(dir));
+  RUN(FetchPositionsDirectAndMultiFile(session, dir));
+  RUN(LateMaterializedTopK(session, dir));
   std::cout << "vortex scan tests passed\n";
 }

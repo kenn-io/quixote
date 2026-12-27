@@ -7,6 +7,7 @@
 #include "sql/join_order.h"
 #include "expression.h"
 #include "kernels_ext.h"
+#include "nested.h"
 #include "quantile.h"
 #include "query.h"
 #include "regex_engine.h"
@@ -1654,7 +1655,7 @@ std::pair<Type, Expr> CastField(const detail::ExprNode& node, const Type& from, 
 Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
   detail::CheckStack();
   if (HasNoType(untyped)) return RewriteUntypedNullExpr(expr, type);
-  const auto cast = [&](const Expr& value) { return detail::ExprAccess::RoundingCast(value, type, try_cast); };
+  const auto cast = [&](const Expr& value) { return detail::ExprAccess::SqlCast(value, type, try_cast); };
   if (!untyped) return cast(expr);
   const auto& node = detail::ExprAccess::Get(expr);
   const auto same = [&](const Expr& value) { return CastUntyped(value, from, untyped, type, try_cast); };
@@ -1665,7 +1666,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       // Nobody wrote this one, since that would have given all parts a type. It gave the parts with a type their common
       // one with other values: 1 beside 2.5 is '1.0'. So these keep it until then.
       const auto known = ResolveUntyped(node.type, untyped, type);
-      const auto value = CastUntyped(detail::ExprAccess::Make(*node.left), node.type, untyped, known, (node.value & 2) != 0);
+      const auto value = CastUntyped(detail::ExprAccess::Make(*node.left), node.type, untyped, known, (node.value & detail::kCastTries) != 0);
       return known == type ? value : cast(value);
     }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
@@ -1700,7 +1701,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       typed.type = known;
       typed.left = side(node.left);
       // Some NULLIF compare in the type of the second value, which stays.
-      if (node.op == detail::Op::NullIf && node.value) typed.value |= detail::ExprAccess::kOnlyNulls;
+      if (node.op == detail::Op::NullIf && node.value) typed.value |= detail::kCastOnlyNulls;
       else typed.right = side(node.right);
       const auto value = detail::ExprAccess::Make(std::move(typed));
       return known == type ? value : cast(value);
@@ -2069,15 +2070,27 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   if (own == type || (numbers && common == type)) return find(CoerceTo(st, std::move(value), type, pos).expr);
   value = FoldConstantVal(st, std::move(value));
   const auto kind = [](const Expr& e) { return detail::ExprAccess::Get(e).op; };
-  auto same = CastTo(st, value, type, pos, true);  // Also an error if there is no such cast.
+  (void)CastTo(st, value, type, pos, true);  // An error if there is no such cast.
   if (kind(value.expr) == detail::Op::TypedNull) return unknown();
-  // Each row decides whether the value has an equal of the other type. For a constant that is known now.
-  if (kind(value.expr) != detail::Op::Literal) return detail::ExprAccess::FindValue(op, in, value.expr);
-  same.expr = IfElse(CastTo(st, same, value.type, pos, true).expr.Equal(value.expr), same.expr, LitNull(type));
-  same = FoldConstantVal(st, std::move(same));
-  if (kind(same.expr) == detail::Op::Literal) return find(same.expr);
+  // Each row decides whether the value has an equal of the other type. For a constant that is known now, but if several
+  // numbers can be equal to it, all have to be compared.
+  const auto several = [&] {
+    if (value.type != Type::Float64 || type.is_floating()) return false;
+    const auto number = std::bit_cast<double>(detail::ExprAccess::Get(value.expr).value);
+    return std::abs(number) >= detail::EqualsSeveralFrom(type) && detail::IsInRange(number, type);
+  };
+  if (kind(value.expr) != detail::Op::Literal || several()) return detail::ExprAccess::FindValue(op, in, value.expr);
+  const auto equal_in = [&](const Type& to) {
+    auto same = CastTo(st, value, to, pos, true);
+    same.expr = IfElse(CastTo(st, same, value.type, pos, true).expr.Equal(value.expr), same.expr, LitNull(to));
+    return FoldConstantVal(st, std::move(same)).expr;
+  };
+  if (const auto same = equal_in(type); kind(same) == detail::Op::Literal) return find(same);
+  // A DATE64 from Arrow can have a time of day, which the cast of a constant does not give.
+  if (type == Type::Date64() || value.type == Type::Date64()) return detail::ExprAccess::FindValue(op, in, value.expr);
   // A decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
-  if (type.id() == TypeId::Decimal128) return detail::ExprAccess::FindValue(op, in, value.expr);
+  if (type.id() == TypeId::Decimal128 && kind(equal_in(Type::Decimal128(38, type.scale()))) == detail::Op::Literal)
+    return detail::ExprAccess::FindValue(op, in, value.expr);
   return list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
 }
 
@@ -2140,10 +2153,10 @@ static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, 
   const bool numbers = IsNumeric(value.type) && IsNumeric(type) && (type != Type::Float32 || value.type.is_floating());
   const bool comparable = value.type == type || numbers || (value.type.is_text() && type.is_text()) || (value.type.is_binary() && type.is_binary());
   if (node.op != detail::Op::ListPack || node.fields.empty() || type.is_nested() || !comparable) return {};
-  // FindIn() looks for the exact value of a DOUBLE, but IN makes the constants a DOUBLE. For up to 15 digits it is the same,
-  // but not for a FLOAT, which has fewer: 0.3 as a FLOAT is in [0.3].
-  const bool exact = contains && value.type.is_floating() && !type.is_floating();
-  if (exact && value.type == Type::Float32 && type.id() == TypeId::Decimal128) return {};
+  // Both compare a DOUBLE as DOUBLE. But FindIn() looks for the exact value of a FLOAT, and IN makes the constants a DOUBLE.
+  // For whole numbers of up to 15 digits it is the same, but 0.3 as a FLOAT is in [0.3].
+  const bool exact = contains && value.type == Type::Float32 && !type.is_floating();
+  if (exact && type.id() == TypeId::Decimal128) return {};
   constexpr detail::Int128 kDigits = 1'000'000'000'000'000;
   std::vector<BoundVal> items;
   bool fit = value.type.integer_bits() && type.integer_bits();
@@ -3521,10 +3534,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         if (op == "/") return {lu.expr.Divide(ru.expr), lu.type == Type::Float32 ? Type::Float32 : Type::Float64, false, nullptr};
         if (op == "//") {
-          if (lu.type.id() == TypeId::Decimal128) {
-            lu = CoerceTo(st, std::move(lu), Type::Float64, ast.pos);
-            ru = CoerceTo(st, std::move(ru), Type::Float64, ast.pos);
-          }
+          // Two whole numbers, as the types that are DECIMAL themselves were divided above.
+          if (lu.type.id() == TypeId::Decimal128)
+            return {detail::ExprAccess::WholeQuotient(std::move(lu.expr), std::move(ru.expr)), lu.type, false, nullptr};
           return {lu.expr.IntDivide(ru.expr), lu.type, false, nullptr};
         }
         return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
@@ -4092,7 +4104,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             Fail(ast.args[1].pos, "ROUND digits out of range");
           digits = static_cast<int32_t>(d64);
         }
-        if (v.type.integer_bits()) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
         const Type out_t = (v.type.id() == TypeId::Decimal128)
                                ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
                                : v.type;
@@ -4180,12 +4191,15 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, def_t);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), def_t, ast.pos);
         if (v.literal_ast && v.literal_ast->kind == ExprKind::String) v = CoerceTo(st, std::move(v), def_t, ast.pos);
+        // A DATE is midnight. Every DATE fits a TIMESTAMP in milliseconds, and a Date64 keeps its time of day.
+        if (def_t == Type::TimestampUs() && v.type.is_date())
+          v = CoerceTo(st, std::move(v), Type::Timestamp(TimeUnit::Milli), ast.pos);
         if (fn == "year") return {v.expr.Year(), Type::Int64, false, nullptr};
-        if (fn == "month") return {v.expr.Month(), Type::Int32, false, nullptr};
-        if (fn == "day") return {v.expr.Day(), Type::Int32, false, nullptr};
-        if (fn == "hour") return {v.expr.Hour(), Type::Int32, false, nullptr};
-        if (fn == "minute") return {v.expr.Minute(), Type::Int32, false, nullptr};
-        return {v.expr.Second(), Type::Int32, false, nullptr};
+        if (fn == "month") return {v.expr.Month(), Type::Int64, false, nullptr};
+        if (fn == "day") return {v.expr.Day(), Type::Int64, false, nullptr};
+        if (fn == "hour") return {v.expr.Hour(), Type::Int64, false, nullptr};
+        if (fn == "minute") return {v.expr.Minute(), Type::Int64, false, nullptr};
+        return {v.expr.Second(), Type::Int64, false, nullptr};
       }();
       if (fn == "dow" || fn == "dayofweek" || fn == "weekday" || fn == "isodow" ||
           fn == "doy" || fn == "dayofyear" || fn == "week" || fn == "weekofyear" ||
@@ -4237,6 +4251,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), null_t, ast.pos);
         if (v.literal_ast && v.literal_ast->kind == ExprKind::String)
           v = CoerceTo(st, std::move(v), Type::TimestampUs(), ast.pos);
+        if (null_t == Type::TimestampUs() && v.type.is_date()) {  // See hour() above.
+          const auto date = v.type;
+          v = CoerceTo(st, std::move(v), Type::Timestamp(TimeUnit::Milli), ast.pos);
+          v = {v.expr.DateTrunc(unit), v.type, false, nullptr};
+          return CoerceTo(st, std::move(v), date, ast.pos);
+        }
         return {v.expr.DateTrunc(unit), v.type, false, nullptr};
       }();
       if (fn == "date_add_days") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -5405,7 +5425,7 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   std::vector<ColumnRef> combined_scope;
   if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
   const bool flip = !st.inferred_params &&
-                    (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                    (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
                     EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
   rel.query = flip
       ? inner.query.Join(rel.query, inner_key_names, outer_key_names, FlipJoinType(jtype), residual)
@@ -5605,7 +5625,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
     auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, bound_res.pos);
-    non_throwing = IsNonThrowingBound(combined_scope, rb.expr);
+    non_throwing = IsNonThrowingBound(combined_scope, rb.expr, detail::Overflow::MayHide);
     residual = std::move(rb.expr);
   }
 
@@ -5754,7 +5774,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
       residual = std::move(rb.expr);
     }
     const bool flip = !st.inferred_params &&
-                      (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                      (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
                       EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
     rel.query = flip
         ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, JoinType::RightSemi, residual)
@@ -5883,7 +5903,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     std::vector<ColumnRef> combined_scope;
     if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
     const bool flip = !st.inferred_params &&
-                      (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                      (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
                       EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
     const JoinType type = negated ? JoinType::LeftAnti : JoinType::LeftSemi;
     rel.query = flip
@@ -6032,7 +6052,7 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
 
   // Correlated EXISTS / NOT EXISTS with non-equality residual: single-pass outer row-id
   // Left/Right join collapsed by row_id so multiple marks scale linearly in plan size.
-  const bool non_throwing = IsNonThrowingBound(combined_scope, *residual);
+  const bool non_throwing = IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide);
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__exh");
   const std::string cnt_p = st.FreshCol("__exc");
@@ -6261,7 +6281,7 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
   auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                      Type::Boolean, bound_res.pos);
   const Expr residual = std::move(rb.expr);
-  const bool non_throwing = IsNonThrowingBound(combined_scope, residual);
+  const bool non_throwing = IsNonThrowingBound(combined_scope, residual, detail::Overflow::MayHide);
 
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__inh");
@@ -6603,7 +6623,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
   auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                      Type::Boolean, bound_res.pos);
   const Expr residual = std::move(rb.expr);
-  const bool non_throwing = IsNonThrowingBound(combined_scope, residual);
+  const bool non_throwing = IsNonThrowingBound(combined_scope, residual, detail::Overflow::MayHide);
 
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__qtag");
@@ -6783,8 +6803,8 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
   auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), pos);
   // Reject pushdown if UnifyPair wrapped the probe in a potentially throwing cast
   // (e.g. timestamp[s] -> timestamp[ns] or integer -> decimal narrowing) that would
-  // now execute on rows the downstream join discards.
-  if (!IsNonThrowingScalarBound(rel.columns, pu.expr)) {
+  // now execute on rows the downstream join discards. An integer overflow fails there, as in any condition on one table.
+  if (!IsNonThrowingScalarBound(rel.columns, pu.expr, detail::Overflow::MayHide)) {
     return false;
   }
   const Query before = rel.query;

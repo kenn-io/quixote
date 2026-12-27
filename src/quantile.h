@@ -58,18 +58,19 @@ class CancelCheck {
  public:
   explicit CancelCheck(const QueryState* query) : query_(query) {}
   void operator()() {
-    if (++steps_ % 4096 == 0 && query_) Check();
+    if (++steps_ % 4096 == 0) Now();
   }
+  void Now() const;  // Once per block instead of calling operator() for each row.
  private:
-  void Check() const;
   const QueryState* query_;
   uint32_t steps_ = 0;
 };
 
 // Evaluates a quantile of the collected values in each row. fields[0] has their type.
-// The caller has sized `out` for the result and cleared its validity.
+// The caller has sized `out` for the result and cleared its validity. Tests use a
+// smaller sample to exercise selection on a small group.
 void EvaluateQuantile(const BoundExpr& quantile, const Vector& collected, uint64_t count, Selection selection,
-                      KernelScratch::Slot& out, const QueryState* query);
+                      KernelScratch::Slot& out, const QueryState* query, size_t sample_rows = 4096);
 
 // The place of a quantile among `count` sorted values: `lower`, or that part of the
 // way to `upper`. A discrete quantile has the same place for both.

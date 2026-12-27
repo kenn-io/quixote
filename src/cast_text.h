@@ -13,7 +13,7 @@ namespace quixote::detail {
 
 // Rounds halves away from zero, as a SQL CAST does.
 bool ParseSqlInteger(std::string_view text, const Type& target, __int128& out);
-// `round` is for SQL; Expr::Cast drops the digits beyond the scale.
+// Without `round` it drops the digits beyond the scale.
 bool ParseSqlDecimal(std::string_view text, const Type& target, bool round, __int128& out);
 // true, t, yes, y and 1, and their opposites, in any case and with nothing around them.
 bool ParseSqlBoolean(std::string_view text, bool& out);

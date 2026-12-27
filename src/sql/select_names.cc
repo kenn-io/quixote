@@ -189,9 +189,9 @@ void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& ite
   AliasRewriter{items, input, [&](const ExprAst& name) { return IsGroupKey(name, input, group_keys); }}.Rewrite(having);
 }
 
-ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input) {
+std::optional<ExprAst> ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input) {
+  if (!MentionsAlias(*sel.where, sel.items)) return {};
   ExprAst where = *sel.where;
-  if (!MentionsAlias(where, sel.items)) return where;
   auto items = sel.items;
   ResolveItemAliases(items, input);
   ResolveAliases(where, items, input);

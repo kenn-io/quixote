@@ -199,7 +199,7 @@ class EndlessSource final : public BatchSource {
 void ItStopsEarly() {
   auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
   Session session(runtime, 32ULL << 20);
-  const auto batch = Lists(session, 100, 100).batches()[0];
+  const auto batch = FirstBatch(Lists(session, 100, 100));
   for (const size_t contexts : {1, 8}) {
     const ExecutionOptions options{.max_contexts = contexts};
     // A limit above it.

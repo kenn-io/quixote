@@ -20,14 +20,12 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 #include "batch.h"
 #include "executor.h"
 #include "quixote/error.h"
 #include "task_trace.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 
@@ -100,19 +98,17 @@ struct RuntimeState : MemoryObserver {
     }
   };
 
-  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> waiting_threads)
+  RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor, std::unique_ptr<Executor> io_executor,
+               std::unique_ptr<Executor> waiting_threads)
       : options(options), ledger(std::make_shared<MemoryLedger>()),
-        cpu(std::move(cpu_executor)), io(MakeThreadPool(options.io_threads)), waiting(std::move(waiting_threads)),
+        cpu(std::move(cpu_executor)), io(std::move(io_executor)), waiting(std::move(waiting_threads)),
         metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes() + waiting->metadata_bytes()) {
     (void)QueryCancelled();  // before it is needed
   }
 
+  // Asked about twenty times for each query, so it must not call the system.
   bool IsForkedChild() const noexcept {
-#ifndef _WIN32
-    return getpid() != owner_pid;
-#else
-    return false;
-#endif
+    return owner_fork_epoch != CurrentForkEpoch();
   }
 
   bool OnWorker() const noexcept {
@@ -220,6 +216,10 @@ struct RuntimeState : MemoryObserver {
 
   // Whether the query gets a wake after `generation` within the time to look, while nobody else could use this thread.
   bool WakeComes(const QueryState& query, uint64_t generation) const {
+    // When the result of the only context is complete, just the caller can go on. It ends the query itself if the context
+    // does not run any more, and else it has to sleep once more. If there are others, one can still wake the rest. Who
+    // had stopped looking would then need a new task, for nothing.
+    if (query.context_count_ == 1 && query.complete_ && query.complete_->load(std::memory_order_acquire)) return false;
     const auto time = std::chrono::nanoseconds(LookTime().load(std::memory_order_relaxed));
     if (time <= time.zero()) return false;
     // Whoever looks goes for the next batch at once. If many do, they are in each other's way.
@@ -1140,9 +1140,7 @@ struct RuntimeState : MemoryObserver {
   // Its lock comes before `mutex`. `closed` here and in the sessions changes under both, or, when the last owner
   // is gone, under `mutex` alone. No statement can be there then, because it needs its session.
   ActiveStatements statements;
-#ifndef _WIN32
-  pid_t owner_pid = getpid();
-#endif
+  const uint64_t owner_fork_epoch = CurrentForkEpoch();
   std::shared_ptr<MemoryLedger> ledger;
   // `io` is for work that ends: files and spilling. `waiting` is for code of the host.
   std::unique_ptr<Executor> cpu, io, waiting;
@@ -1489,7 +1487,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
-    std::size_t usual_contexts) {
+    std::size_t usual_contexts, const std::atomic<bool>* complete) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1500,6 +1498,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
   query->SetExtra(usual_contexts);
+  query->SetComplete(complete);
   {
     if (runtime->IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
@@ -1623,11 +1622,13 @@ Runtime::~Runtime() {
   else detail::RuntimeState::CloseElsewhere(state_);
 }
 std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
-    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)()) {
+    std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)(),
+    std::unique_ptr<Executor> (*make_io)(std::size_t)) {
   if (options.cpu_threads == 0 || options.io_threads == 0 || options.memory_limit == 0) {
     throw EngineError(ErrorCode::Invalid, "runtime capacities must be positive");
   }
-  auto state = std::make_shared<RuntimeState>(options, make_cpu(options.cpu_threads), make_waiting());
+  auto cpu = make_cpu(options.cpu_threads);  // First, because a test can make the other one of it.
+  auto state = std::make_shared<RuntimeState>(options, std::move(cpu), make_io(options.io_threads), make_waiting());
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
@@ -1742,6 +1743,13 @@ TableVersion::TableVersion(Value value) : value_(std::move(value)) {
   if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
     throw EngineError(ErrorCode::Type, "the version of a table is a BIGINT, a VARCHAR or a TIMESTAMP that is not NULL, not " +
                                            (value_.is_null() ? "NULL" : value_.type().ToString()));
+  if (id != TypeId::Timestamp || value_.type().unit() == TimeUnit::Micro) return;
+  const auto unit = value_.type().unit();
+  int64_t micros = 0, back = 0;
+  if (!detail::ConvertTicks(value_.as_int64(), unit, TimeUnit::Micro, micros) ||
+      !detail::ConvertTicks(micros, TimeUnit::Micro, unit, back) || back != value_.as_int64())
+    throw EngineError(ErrorCode::Type, "the time of a version has microseconds, which cannot hold " + value_.ToString());
+  value_ = Value::Temporal(Type::Timestamp(TimeUnit::Micro, std::string(value_.type().timezone())), micros);
 }
 
 TableVersion::Kind TableVersion::kind() const noexcept {

@@ -64,9 +64,9 @@ ActiveStatement::~ActiveStatement() {
 }
 
 void ActiveStatement::Leave() noexcept {
+  if (!listed_) return;  // Only this thread changes it.
   if (RuntimeAccess::IsForkedChild(context_.session())) return;  // see the constructor
   std::lock_guard lock(all_.mutex_);
-  if (!listed_) return;
   (previous_ ? previous_->next_ : all_.first_) = next_;
   if (next_) next_->previous_ = previous_;
   listed_ = false;

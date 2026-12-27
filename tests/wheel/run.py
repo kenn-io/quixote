@@ -73,13 +73,15 @@ def main():
         run("cmake", "--build", build, "--target", "_quixote_test", "sqltest", "-j4")
         shutil.copytree(ROOT / "tests/python", "tests/python")
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
+        shutil.copytree(ROOT / "tests/sql_templates", "tests/sql_templates")  # Some tests run the queries of a template.
         os.environ["QUIXOTE_TEST_EXTENSION_DIR"] = str(build)
         os.environ["QUIXOTE_TEST_PARQUET"] = "1"
         abi = f"cp{sys.version_info[0]}{sys.version_info[1]}"
         tests = (["tests/python"] if abi == manifest["FULL_SUITE_ABI"] else
                  [f"tests/python/{name}.py" for name in manifest["BINDING_TESTS"]])
         run(*python, "-m", "pytest", *tests, "-q", "--junitxml=checks.xml")
-        run(*python, ROOT / "scripts/check_sql_tests.py", "quixote", build / ("sqltest.exe" if sys.platform == "win32" else "sqltest"), ROOT / "tests/sql")
+        for engine in ("quixote", "quixote-parquet"):
+            run(*python, ROOT / "scripts/check_sql_tests.py", engine, build / ("sqltest.exe" if sys.platform == "win32" else "sqltest"), ROOT / "tests/sql")
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
         run(*python, ROOT / "examples/sql.py")

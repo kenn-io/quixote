@@ -27,10 +27,6 @@ struct Condition {
 };
 using Conditions = std::vector<Condition>;
 
-bool CanSkip(const std::vector<ExprPtr>& exprs) {
-  return std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
-}
-
 ExprPtr Both(Op op, ExprPtr left, ExprPtr right) {
   auto expr = std::make_shared<BoundExpr>(BoundExpr{op, Type::Boolean, left->nullable || right->nullable});
   expr->left = std::move(left);
@@ -165,6 +161,8 @@ void AddConjuncts(const ExprPtr& expr, Conditions& out) {
 
 class Pusher {
  public:
+  // `overflows` tells that a value below a condition can overflow.
+  explicit Pusher(bool overflows) : overflows_(overflows) {}
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
 
   // The same for a part that several readers share, after all of them. A row has to stay if one of them needs it.
@@ -175,6 +173,13 @@ class Pusher {
   }
 
  private:
+  // Whether nobody misses an error if these are not computed for some rows. The exact question takes longer.
+  bool CanSkip(const std::vector<ExprPtr>& exprs) const {
+    return std::ranges::all_of(exprs, [&](const auto& e) {
+      return IsNonThrowingScanExpr(*e, Overflow::MayHide) || (overflows_ && !CanFailOnAnyRow(*e, Overflow::MayHide));
+    });
+  }
+
   // The rows of a shared part that its readers want so far, or null if one of them wants all.
   struct Wanted { ExprPtr expr; uint64_t cost; };
 
@@ -198,35 +203,47 @@ class Pusher {
   }
 
   // Every row that a condition drops may be left out of this part. Nothing in the part that such a row could
-  // make fail may be skipped, so that a query fails with and without the copies.
+  // make fail may be skipped, so that a query fails with and without the copies. Except for a sum of integers:
+  // if one is too large in a group that is dropped anyway, no error comes, as nobody needs it.
   JoinChild Place(const JoinChild& part, Conditions conditions, bool below_join) {
     CheckStack();
     std::vector<std::shared_ptr<const BoundPlan>> stages;
+    // What each stage tests besides its own conditions, before it computes a value that can overflow. This is not about
+    // time: such a value is no error in a row that a later step drops.
+    std::vector<std::vector<ExprPtr>> first;
     for (auto stage = part.plan; stage; stage = stage->upstream) {
       Conditions below;
+      first.emplace_back();
       // One that runs further down runs before the conditions here.
       if (CanSkip(stage->predicates)) {
         if (!conditions.empty() && LetsThrough(*stage))
           for (const auto& condition : conditions) if (auto moved = Below(*stage, condition)) below.push_back(std::move(*moved));
+        if (Computes(*stage) && LetsThrough(*stage) && std::ranges::any_of(stage->values, [](const auto& e) { return MayOverflow(*e); }))
+          for (const auto& condition : conditions)
+            if (auto expr = AheadOfValues(*stage, condition); expr &&
+                std::ranges::none_of(stage->predicates, [&](const auto& e) { return BoundExprEqual(e, expr); }))
+              first.back().push_back(std::move(expr));
         if (Computes(*stage)) for (const auto& predicate : stage->predicates) AddConjuncts(predicate, below);
       }
       // Those that do not come along are only tested later. It takes time to adapt each one to the stages below.
       constexpr size_t kMostConditions = 16;
-      if (below.size() > kMostConditions) below.erase(below.begin() + kMostConditions, below.end());
+      if (!overflows_ && below.size() > kMostConditions) below.erase(below.begin() + kMostConditions, below.end());
       conditions = std::move(below);
       stages.push_back(stage);
     }
     JoinChild out{PlaceInInput(part.input, conditions), nullptr};
-    auto predicates = stages.back()->predicates;
-    if (Computes(*stages.back()))
-      std::ranges::copy(ChooseCopies(*part.input, predicates, conditions, below_join), std::back_inserter(predicates));
+    if (Computes(*stages.back())) {
+      auto own = stages.back()->predicates;
+      own.insert(own.end(), first.back().begin(), first.back().end());
+      std::ranges::copy(ChooseCopies(*part.input, own, conditions, below_join), std::back_inserter(first.back()));
+    }
     out.plan = part.plan;
-    if (predicates.size() == stages.back()->predicates.size()) return out;
+    if (std::ranges::all_of(first, [](const auto& more) { return more.empty(); })) return out;
     out.plan = nullptr;
-    for (const auto& stage : std::views::reverse(stages)) {
-      auto copy = std::make_shared<BoundPlan>(*stage);
+    for (size_t i = stages.size(); i-- > 0;) {
+      auto copy = std::make_shared<BoundPlan>(*stages[i]);
       if (out.plan) copy->upstream = out.plan;
-      else copy->predicates = std::move(predicates);
+      std::ranges::move(first[i], std::back_inserter(copy->predicates));
       out.plan = std::move(copy);
     }
     return out;
@@ -238,15 +255,16 @@ class Pusher {
   }
 
   // Whether the stage gives the same for the rows that stay if others are missing, and cannot fail for these.
-  static bool LetsThrough(const BoundPlan& stage) {
+  bool LetsThrough(const BoundPlan& stage) const {
     if (stage.ExtendsRows() || stage.single_row || stage.row_limit) return false;
     if (!stage.order.empty()) return true;
     if (!stage.aggregate) return CanSkip(stage.values);
     return !stage.keys.empty() && !GroupingCanFail(stage) && std::ranges::none_of(stage.values, SumCanOverflow);
   }
 
-  // Whether a sum fails if it gets too large. Whole numbers wrap instead, and doubles become infinite. For a decimal
-  // it takes a trillion rows of the largest values, unless its type has more digits than that leaves.
+  // Whether the groups must all be there because a sum of decimals could fail. If all values fit their type, that takes a
+  // trillion rows of the largest ones, unless the type has more digits than that leaves. Doubles become infinite instead.
+  // A sum of integers can fail too, see Place().
   static bool SumCanOverflow(const std::shared_ptr<const BoundExpr>& value) {
     const auto op = BaseAggregateOp(value->op);
     return op == Op::Sum && value->type.id() == TypeId::Decimal128 &&
@@ -272,6 +290,24 @@ class Pusher {
     });
     if (!expr) return {};
     return Condition{std::move(*expr), groups ? WorkForRow(columns) : condition.saves};
+  }
+
+  // The same for the stage itself, which can test it before it computes its values. In place of a column it then has a
+  // constant, such as the number that each branch of a UNION ALL gives its rows, or computes a number once more. If that
+  // number overflows, the stage fails on the row anyway. The condition itself must not fail: another one above can drop
+  // the row.
+  static ExprPtr AheadOfValues(const BoundPlan& stage, const Condition& condition) {
+    bool simple = !stage.aggregate && stage.distinct == BoundPlan::Distinct::None && !CanFailOnAnyRow(*condition.expr);
+    if (simple) VisitColumnRefs(*condition.expr, [&](size_t c) {
+      const auto& value = *stage.values.at(c);
+      simple = simple && (value.op == Op::Column || value.op == Op::Literal || value.type.integer_bits() || value.type == Type::Boolean);
+    });
+    if (simple) {
+      ExprCopies copies;
+      return ReplaceColumns(condition.expr, stage.values, false, copies);
+    }
+    const auto below = Below(stage, condition);
+    return below && !CanFailOnAnyRow(*below->expr) ? below->expr : nullptr;
   }
 
   TreePtr<Input> PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
@@ -383,6 +419,7 @@ class Pusher {
 
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
   std::unordered_map<const SharedResult*, Wanted> wanted_;
+  const bool overflows_;
   bool recursion_ = false;  // Its rounds can read any shared part, and nobody looks into them here.
 };
 
@@ -415,6 +452,19 @@ bool GroupsBelowCondition(const JoinChild& part, bool tested) {
     return GroupsBelowCondition(both->left, tested) || GroupsBelowCondition(both->right, tested);
   return false;
 }
+
+// The same for a value that can overflow.
+bool OverflowsBelowCondition(const JoinChild& part, bool tested) {
+  CheckStack();
+  if (!part.input->join && !part.input->set_op && !tested && !part.plan->upstream) return false;
+  for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
+    if (tested && std::ranges::any_of(stage->values, [](const auto& e) { return MayOverflow(*e); })) return true;
+    tested = tested || !stage->predicates.empty();
+  }
+  if (const auto* join = part.input->join.get()) return OverflowsBelowCondition(join->left, tested) || OverflowsBelowCondition(join->right, tested);
+  if (const auto* both = part.input->set_op.get()) return OverflowsBelowCondition(both->left, tested) || OverflowsBelowCondition(both->right, tested);
+  return false;
+}
 }  // namespace
 
 std::atomic<uint64_t>& RowsWorthFiltering() {
@@ -424,9 +474,11 @@ std::atomic<uint64_t>& RowsWorthFiltering() {
 
 void PushFiltersBelowGroupings(JoinChild& root, std::vector<SharedProducer>& producers) {
   // The readers of a shared part can have conditions on it.
-  if (!GroupsBelowCondition(root, false) &&
+  const bool overflows = OverflowsBelowCondition(root, false) ||
+      std::ranges::any_of(producers, [](const auto& p) { return OverflowsBelowCondition({p.input, p.plan}, true); });
+  if (!overflows && !GroupsBelowCondition(root, false) &&
       std::ranges::none_of(producers, [](const auto& p) { return GroupsBelowCondition({p.input, p.plan}, true); })) return;
-  Pusher pusher;
+  Pusher pusher(overflows);
   root = pusher.Run(root);
   // A part comes before those that read it.
   for (auto& producer : std::views::reverse(producers)) {

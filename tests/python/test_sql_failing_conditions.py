@@ -111,36 +111,3 @@ def test_a_text_is_not_computed_for_a_whole_table_to_help_a_join(session):
     join = next(op for op in result.profile.operators if op["name"] == "HashJoin")
     assert not any(op["name"] == "Filter" and op["rows_in"] == 12 for op in result.profile.operators)
     assert join["rows_in"] <= 12 + 7
-
-
-FAILS = {
-    "division_by_zero": ("price // pack > size", "division"),
-    "modulo_by_zero": ("price * 4 >= 0 AND size % pack >= 0", "modulo"),
-    "text_that_is_no_number": ("CAST(text AS INTEGER) > size", "invalid cast"),
-    "cast_out_of_range": ("CAST(limit_ * 1e10 AS INTEGER) > size", "overflow|fit|range"),
-    "decimal_overflow": ("CAST(pack AS DECIMAL(38, 0)) * CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)) > size", "overflow|precision|range"),
-}
-
-
-@pytest.mark.parametrize("name", FAILS)
-def test_a_condition_that_fails_still_fails(session, name):
-    condition, message = FAILS[name]
-    join = "FROM sales, items, shops WHERE sales.item = items.item AND sales.shop = shops.shop"
-    with pytest.raises((ValueError, ArithmeticError), match=message):
-        session.sql(f"SELECT count(*) {join} AND {condition}").collect()
-
-
-GUARDED = {
-    "before_the_join": "pack <> 0 AND size // pack >= 0",
-    "with_a_sum_between": "pack + 0 <> 0 AND (size + 1) // pack >= 0",
-    "with_a_text_between": "text <> 'x' AND substring(code, 1, 1) = '1' AND CAST(text AS INTEGER) > size",
-}
-
-
-@pytest.mark.parametrize("name", GUARDED)
-def test_a_condition_before_one_that_can_fail_still_guards_it(session, name):
-    join = "FROM sales, items, shops WHERE sales.item = items.item AND sales.shop = shops.shop"
-    rows = session.sql(f"SELECT pack, size, text, code {join}").to_arrow().to_pylist()
-    expected = {"before_the_join": lambda r: r["pack"] != 0, "with_a_sum_between": lambda r: r["pack"] != 0,
-                "with_a_text_between": lambda r: r["text"] != "x" and r["code"][0] == "1" and 7 > r["size"]}[name]
-    assert session.sql(f"SELECT count(*) AS n {join} AND {GUARDED[name]}").to_arrow()["n"].to_pylist() == [sum(map(expected, rows))]

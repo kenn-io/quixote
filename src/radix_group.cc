@@ -160,7 +160,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
         layout.aggs.push_back(wide ? AggSlot{AggKind::SumDecimal128, sizeof(Int128), true} : AggSlot{AggKind::SumDecimal64, 8});
         layout.checked_sums = true;
       } else {
-        layout.aggs.push_back({AggKind::SumInt, SlotBytes(in_type, kSummedBits)});
+        layout.aggs.push_back({AggKind::SumInt, agg->exact_sum ? uint8_t{8} : SlotBytes(in_type, kSummedBits)});
+        if (agg->exact_sum) {
+          layout.aggs.back().exact = in_type == Type::UInt64 ? 2 : 1;
+          layout.checked_sums = true;
+        }
       }
     } else if (agg->op == Op::Avg) {
       if (NarrowAverage(*agg)) {
@@ -229,14 +233,14 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   return groups;
 }
 
-void GroupCensus::Add(GroupContext& context, uint64_t rows) {
+void GroupCensus::Add(GroupContext& context) {
   const auto& state = *context.state;
   // All contexts write the shared bits, so each collects its own first.
   std::array<uint64_t, kWords> own{};
   for (size_t id = std::min(context.counted, state.size()); id < state.size(); ++id) {
     const auto hash = state.RadixKeyHash(id);
-    if (hash % kSampled) continue;
-    const auto bit = hash / kSampled % kBits;
+    if (hash % sampled_) continue;
+    const auto bit = hash / sampled_ % kBits;
     own[bit / 64] |= uint64_t{1} << bit % 64;
   }
   if (context.counted < state.size())
@@ -244,23 +248,35 @@ void GroupCensus::Add(GroupContext& context, uint64_t rows) {
       if (own[w] & ~bits_[w].load(std::memory_order_relaxed)) bits_[w].fetch_or(own[w], std::memory_order_relaxed);
   context.counted = state.size();
   read_rows_.fetch_add(std::exchange(context.read_rows, 0), std::memory_order_relaxed);
-  rows_.fetch_add(rows, std::memory_order_release);
+  rows_.fetch_add(std::exchange(context.kept_rows, 0), std::memory_order_release);
 }
 
-bool GroupCensus::ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const {
+bool GroupCensus::ManyGroups(uint64_t input_rows, size_t contexts) const {
   const auto rows = double(rows_.load(std::memory_order_acquire));
-  if (rows <= double(limit)) return false;
+  if (rows <= double(usual_)) return false;
   const auto read = double(read_rows_.load(std::memory_order_relaxed));
-  if (double(input_rows) * std::min(1.0, rows / read) < double(kFewestContextRows * contexts)) return false;
+  const double context_rows = double(input_rows) * std::min(1.0, rows / read) / double(contexts);
+  if (context_rows < double(kFewestContextRows)) return false;
+  const double limit = std::clamp(context_rows / kFewestMeets, double(usual_), double(limit_));
   size_t set = 0;
   for (const auto& word : bits_) set += std::popcount(word.load(std::memory_order_relaxed));
   // If hashes set bits at random, G of them leave exp(-G / kBits) free.
-  const double groups = -double(kSampled * kBits) * std::log1p(-double(set) / kBits);
-  return groups > double(limit + limit / 32);
+  const double groups = -double(sampled_ * kBits) * std::log1p(-double(set) / kBits);
+  // Three times the usual error of a sample of so many groups, and at least 3 percent.
+  return groups > limit * (1 + std::max(1.0 / 32, 3 / std::sqrt(limit / double(sampled_))));
 }
 
 bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {
   return contexts >= 2 && !has_prefix && !has_sum_filter && RadixGroupLayout::Supports(plan);
+}
+
+size_t RadixGroupState::TableLimit(const BoundPlan& plan, size_t contexts, size_t cache_bytes, uint64_t memory_limit) {
+  // A hash, about three slots, and for each key a value and whether it is there. A text is somewhere else.
+  size_t bytes = sizeof(GroupHash) + 3 * sizeof(uint32_t);
+  for (const auto& key : plan.keys) bytes += sizeof(int64_t) + 1 + (InternedGroupKey(key->type) ? 32 : 0);
+  for (const auto& value : plan.values) bytes += sizeof(Accumulator) + (WideAggregate(*value) ? sizeof(DecimalSum) : 0);
+  const uint64_t fits = std::min<uint64_t>(cache_bytes, std::min(kMostTableBytes, memory_limit / 8) / contexts) / bytes;
+  return std::max(UsualLimit(contexts), static_cast<size_t>(fits));
 }
 
 std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
@@ -277,6 +293,21 @@ std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
     }
   }
   return std::nullopt;
+}
+
+bool RadixGroupState::TablesNeedLess(const BoundPlan& plan, const GroupState& table, size_t contexts, std::pair<size_t, size_t> config,
+                                     uint64_t groups, size_t group_bytes, uint64_t headroom_bytes) {
+  const uint64_t texts = table.strings.size();
+  if (!texts || texts > table.size() / 16) return false;
+  const auto layout = RadixGroupLayout::Build(plan);
+  const auto [partitions, chunk_rows] = config;
+  const uint64_t chunks = contexts * partitions, text = table.KeyTextBytes();
+  // The tables of the partitions grow by an eighth, see GroupState::ReserveMore. Each can have all texts. As many buffers
+  // again as the contexts fill are in the queues, or wait to be filled another time.
+  const uint64_t bytes = chunks * chunk_rows * layout.row_stride + partitions * (32ULL << 10) + groups * group_bytes / 8 * 9 +
+      partitions * texts * text + 2 * chunks * std::clamp<uint64_t>(chunk_rows * text, 4096, kChunkTextBytes);
+  // A table doubles when it is full.
+  return bytes > headroom_bytes / 4 * 3 && bytes >= 2 * (groups * group_bytes + contexts * texts * text);
 }
 
 RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
@@ -638,15 +669,18 @@ bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const 
     if (commit) std::memcpy(row + offset, &sum, sizeof(T));
     return true;
   };
-  // Check every decimal sum before changing any. Integer sums wrap, and 256
-  // values of an integer average have at most 32 bits each.
+  // Check every sum that can overflow before changing any. The 256 values of
+  // other integer sums and averages have at most 32 bits each.
   for (const bool commit : {false, true}) {
     if (!commit && !layout_.checked_sums) continue;
     for (const auto& agg : layout_.aggs) {
       switch (agg.kind) {
         case RadixGroupLayout::AggKind::SumInt:
         case RadixGroupLayout::AggKind::AvgInt:
-          if (commit) {
+          if (!commit) {
+            if (agg.exact == 1 && !add.template operator()<int64_t>(agg.offset, false)) return false;
+            if (agg.exact == 2 && !add.template operator()<uint64_t>(agg.offset, false)) return false;
+          } else {
             const uint64_t sum = static_cast<uint64_t>(FetchLane(row + agg.offset, agg.bytes)) + static_cast<uint64_t>(FetchLane(src + agg.offset, agg.bytes));
             StoreLane(row + agg.offset, static_cast<int64_t>(sum), agg.bytes);
           }
@@ -783,16 +817,24 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
       }
       continue;
     }
-    bool overflow = false;
-    for (size_t i = 0; i < runs; ++i) {
-      if (!IsValid(v, row_at(starts[i]))) continue;
-      int64_t sum = 0;
-      if (!layout_.checked_sums) for (size_t r = starts[i]; r < starts[i + 1]; ++r) sum = static_cast<int64_t>(static_cast<uint64_t>(sum) + static_cast<uint64_t>(lanes[r]));
-      else for (size_t r = starts[i]; r < starts[i + 1]; ++r) overflow |= __builtin_add_overflow(sum, lanes[r], &sum);
-      SetValidBit(staged + i * stride, K + a);
-      StoreLane(to + i * stride, sum, slot.bytes);
-    }
-    if (overflow && (slot.kind == AggKind::SumDecimal64 || slot.kind == AggKind::AvgDecimal64)) return 0;
+    // The sum of a run that leaves the type is no error, as other rows can bring it back. Then all rows are staged one by one.
+    const auto add_up = [&]<class T, bool checked>() {
+      bool overflow = false;
+      for (size_t i = 0; i < runs; ++i) {
+        if (!IsValid(v, row_at(starts[i]))) continue;
+        T sum = 0;
+        for (size_t r = starts[i]; r < starts[i + 1]; ++r) {
+          if constexpr (checked) overflow |= __builtin_add_overflow(sum, static_cast<T>(lanes[r]), &sum);
+          else sum += static_cast<T>(lanes[r]);
+        }
+        SetValidBit(staged + i * stride, K + a);
+        StoreLane(to + i * stride, static_cast<int64_t>(sum), slot.bytes);
+      }
+      return !overflow;
+    };
+    const bool fits = !layout_.checked_sums ? add_up.template operator()<uint64_t, false>()
+        : slot.exact == 2 ? add_up.template operator()<uint64_t, true>() : add_up.template operator()<int64_t, true>();
+    if (!fits) return 0;
   }
   return runs;
 } catch (const EngineError& error) {
@@ -1423,6 +1465,13 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         });
         break;
       case RadixGroupLayout::AggKind::SumInt:
+        if (as.exact) {
+          each_row(a, false, [&, offset = as.offset, is_unsigned = as.exact == 2](size_t r) {
+            const std::byte* src = rows + r * stride;
+            if (GetValidBit(src, bit_idx)) AddExactLane(accs[static_cast<size_t>(gids[r]) * A + a], LoadSlot<int64_t>(src + offset), is_unsigned);
+          });
+          break;
+        }
         WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
           each_row(a, false, [&](size_t r) {
             const std::byte* src = rows + r * stride;

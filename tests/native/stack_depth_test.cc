@@ -28,6 +28,8 @@
 #include "win32.h"
 #else
 #include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 using namespace quixote;
@@ -107,11 +109,18 @@ const std::vector<Form>& Forms() {
       {"derived tables", [](size_t n) { return "SELECT k FROM " + Repeat("(SELECT k FROM ", n) + "t" + Repeat(") q", n); }, 20},
       {"union all", [](size_t n) { return Join(n + 1, " UNION ALL ", [](size_t) { return "SELECT k FROM t"; }); }, 100, 450},
       {"left join", [](size_t n) { return "SELECT count(*) FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }); }, 40, 200},
+      // The planner takes the condition of the first through every join. That of the second turns all of them into inner joins.
+      {"filtered left join", [](size_t n) { return "SELECT count(*) FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }) + " WHERE a.k > 1"; }, 40, 200},
+      {"opened left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1) + " ON a" + std::to_string(i) + ".k = a" + std::to_string(i + 1) + ".k"; }) + " WHERE a" + std::to_string(n) + ".k > 1"; }, 40, 200},
+      {"right-deep left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN (t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return ") ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k AND a" + std::to_string(n - i) + ".k < 3"; }) + " WHERE a0.k > 1"; }, 15, 200},
       {"joins of joins", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return " ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k"; }); }, 12, 200},
       {"concat arguments", [](size_t n) { return "SELECT concat(" + Join(n + 1, ", ", [](size_t) { return "'a'"; }) + ")"; }, 5000},
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
       {"cube", [](size_t n) { return "SELECT count(*) FROM t GROUP BY CUBE(" + Join(n, ", ", [](size_t i) { return "k + " + std::to_string(i); }) + ")"; }, 10, 10},
       {"tables that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT coalesce(k, 1) AS k FROM c" + std::to_string(i) + ")"; }) + " SELECT k FROM c" + std::to_string(n); }, 2000},
+      // Deep parts of a step that changes in each round and of one that does not.
+      {"step", [](size_t n) { return "WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM " + Repeat("(SELECT k FROM ", n) + "r" + Repeat(") s WHERE k < 3", n) + ") SELECT max(k) FROM r"; }, 10},
+      {"kept part of a step", [](size_t n) { return "WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT r.k + 1 FROM r JOIN (SELECT a.k FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " JOIN t " + x + " ON a.k = " + x + ".k"; }) + ") j ON j.k = r.k WHERE r.k < 3) SELECT max(k) FROM r"; }, 40, 100},
       {"recursions that read one another", [](size_t n) { return "WITH RECURSIVE c0(k) AS (SELECT 1 UNION SELECT k + 1 FROM c0 WHERE k < 3)" + Join(n, "", [](size_t i) { const auto x = "c" + std::to_string(i + 1); return ", " + x + "(k) AS (SELECT k FROM c" + std::to_string(i) + " UNION SELECT k + 1 FROM " + x + " WHERE k < 3)"; }) + " SELECT k FROM c" + std::to_string(n); }, 15, 100},
       {"recursions in each other's last part", [](size_t n) { return "SELECT k FROM (" + Join(n, "", [](size_t i) { const auto x = "r" + std::to_string(i); return "WITH RECURSIVE " + x + "(k) AS (SELECT 1 UNION SELECT k + 1 FROM " + x + " WHERE k < 3 AND k < ("; }) + "SELECT 4" + Join(n, "", [&](size_t i) { return ")) SELECT max(k) + 1 AS k FROM r" + std::to_string(n - 1 - i); }) + ") q"; }, 5, 30},
       {"limits that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT k FROM c" + std::to_string(i) + " LIMIT 9)"; }) + " SELECT k FROM c" + std::to_string(n); }, 300, 300},
@@ -367,6 +376,30 @@ void SessionTest() {
   RunMixed("session", run);
 }
 
+// What the parser counts as depth does not depend on the stack, so this has a large one.
+void CountedDepthTest() {
+  Session session(Runtime::Make({.cpu_threads = 1}));
+  const auto run = [&](const std::string& sql) -> std::string {
+    try { (void)session.Sql(sql).Collect(); } catch (const EngineError& e) { return e.what(); }
+    return {};
+  };
+  // Parentheses do not hide a chain, and a long OR is no depth at all.
+  CHECK(IsDepthError(run("SELECT " + Repeat("NOT ", 129) + "TRUE")) && IsDepthError(run("SELECT 1" + Repeat(" + 1", 1001))));
+  std::string sums = "1", ors = "FALSE", distinct = "TRUE", cases = "1";
+  for (int i = 0; i < 5; ++i) {
+    sums = "(" + sums + Repeat(" + 1", 300) + ")";
+    ors = "(" + ors + Repeat(" OR FALSE", 300) + ")";
+  }
+  CHECK(IsDepthError(run("SELECT " + sums)));
+  // Forms that are written twice when they are planned. Planning them again at each level would never end here.
+  for (int i = 0; i < 24; ++i) {
+    distinct = "(" + distinct + " IS DISTINCT FROM FALSE)";
+    cases = "CASE " + cases + " WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 3 END";
+  }
+  CHECK(run("SELECT CAST(CASE WHEN NOT " + ors + " AND (" + ors + " OR TRUE) AND " + distinct + " AND " + cases +
+            " = 1 THEN '1' ELSE 'wrong' END AS INTEGER)").empty());
+}
+
 // The conditions of WHERE go down through a chain of LATERAL by a second recursion, on top of the first. A small stack
 // ends the first one before the second can overflow, so this takes a larger one. The second one comes closest to its
 // end in the longest chain that the first one gets through, which is found by halving.
@@ -588,15 +621,44 @@ void StackLeftTest() {
   CHECK(thrown);
   CHECK(detail::DepthLimit(10) == 10 && detail::DepthLimit(1'000'000) < 1'000);
 }
+
+// Threads have stacks of different sizes, and a new one can lie where another one was. None may use the limit of the
+// other. So many levels need twice the small stack.
+void StackOfEachThreadTest() {
+  const auto is_low = [] { return detail::StackIsLow(2 * kSmallStack / detail::kStackPerLevel); };
+  CHECK(!is_low());
+  OnSmallStack([&] {
+    CHECK(is_low());
+    OnSmallStack([&] { CHECK(!is_low()); }, 4 * kSmallStack);
+    CHECK(is_low());
+  });
+  OnSmallStack([&] { CHECK(!is_low()); }, 4 * kSmallStack);
+  OnSmallStack([&] { CHECK(is_low()); });
+  CHECK(!is_low());
+#ifndef _WIN32
+  // A forked child goes on with the stack of the thread that made it, whether that has asked before or not.
+  for (const bool asked : {false, true}) {
+    OnSmallStack([&] {
+      if (asked) CHECK(is_low());
+      const auto child = fork();
+      if (!child) _exit(is_low() && !detail::StackIsLow() ? 0 : 1);
+      int status = 0;
+      CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    });
+  }
+#endif
+}
 }  // namespace
 
 int main() {
   detail::RowsWorthFiltering() = 1;  // Else the pass leaves small tables alone.
   OnSmallStack(StackLeftTest);
+  OnSmallStack(StackOfEachThreadTest, 4 * kSmallStack);
   OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
   OnSmallStack(SessionTest);
+  OnSmallStack(CountedDepthTest, 16 * kSmallStack);
   OnSmallStack(LateralChainTest, kSanitized ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
   OnSmallStack(NestedExpressionTest);

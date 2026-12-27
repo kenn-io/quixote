@@ -5,6 +5,7 @@ import gc
 import struct
 import weakref
 
+import polars
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -100,14 +101,53 @@ def test_one_table_twice_with_one_column_and_with_all():
     assert runtime.stats()["working_live_bytes"] == 0
 
 
+@pytest.mark.parametrize("column", [pa.chunked_array([[1, 2], [], [3]]), pa.chunked_array([["a"], [None, "long enough for its own bytes"]]),
+                                    pa.chunked_array([pa.StructArray.from_arrays([pa.array([1, 2, 3])], ["a"])])], ids=["numbers", "texts", "structs"])
+def test_a_chunked_array_runs_any_number_of_times(column):
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(column)
+        want = pa.table(query.collect())
+        assert want.num_rows == 3 and pa.table(query.collect()).equals(want)
+        both = session.sql("SELECT count(*) AS n FROM a, a AS b", tables={"a": column})
+        assert [pa.table(both.collect())["n"].to_pylist() for _ in range(2)] == [[9], [9]]
+
+
+def test_a_table_runs_any_number_of_times():
+    table = _wide()
+    frame = polars.from_arrow(table.select(["id", "text"]))
+    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
+        for source in (table, frame):
+            query = session.from_arrow(source).select("id", "text")
+            want = pa.table(query.collect())
+            assert want.num_rows == table.num_rows
+            for _ in range(2):
+                assert pa.table(query.collect()).equals(want)
+            assert pa.table(query.filter(qe.col("id") > 9).select("id").collect()).num_rows < want.num_rows
+            # Several at once, one of them with its rows not read to the end.
+            with query.stream(memory_limit="8 MiB") as unread, query.stream(memory_limit="8 MiB") as stream:
+                next(iter(unread))
+                assert pa.Table.from_batches([batch.to_arrow() for batch in stream]).equals(want)
+        statement = session.sql("SELECT sum(id) AS s FROM t", tables={"t": table})
+        assert pa.table(statement.collect()).equals(pa.table(statement.collect()))
+        # The query keeps the rows that the frame had, also if it changes.
+        query = session.from_polars(frame).select("id")
+        want = pa.table(query.collect())
+        frame[0, "id"] = -1
+        assert pa.table(query.collect()).equals(want)
+        nothing = session.from_arrow(pa.table({"a": pa.array([], pa.int64())}))
+        assert [pa.table(nothing.collect()).num_rows for _ in range(2)] == [0, 0]
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
 def test_a_reader_runs_once_and_the_table_is_let_go():
     table = _wide()
     alive = weakref.ref(table)
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
         once = session.from_arrow(table.to_reader()).select("id")
         assert pa.table(once.collect()).num_rows == table.num_rows
-        with pytest.raises(ValueError, match="stream input has already been executed"):
-            once.collect()
+        for _ in range(2):
+            with pytest.raises(ValueError, match="stream input has already been executed"):
+                once.collect()
         result = session.from_arrow(table).select("id").limit(5).collect()
         never = session.from_arrow(table).select("text")
         del table, once

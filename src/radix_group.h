@@ -2,7 +2,9 @@
 #pragma once
 #include "grouping.h"
 #include "swiss_table.h"
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -47,6 +49,7 @@ struct RadixGroupLayout {
     uint8_t bytes;
     bool input_wide128 = false;
     size_t offset = 0;
+    uint8_t exact = 0;  // Of SumInt: 1 for a checked sum of signed values, 2 for one of unsigned values.
   };
   struct StrRef {
     uint32_t offset;
@@ -92,30 +95,35 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 // of 40,000 devices every minute, its first rows look as if no key ever repeats. The
 // contexts together have read many times as many rows, and find the same keys.
 //
-// Of one in kSampled hashes, each group sets a bit. The share of bits that no group has
-// set tells how many groups there are, to about 1 percent near kActivateGroups.
+// Of a sample of the hashes, each group sets a bit. The share of bits that no group has
+// set tells how many groups there are, to about 1 percent near the limit.
 class GroupCensus {
  public:
   // Fewer rows for each context do not repay the partitions, which take memory and
   // time to set up.
   static constexpr uint64_t kFewestContextRows = 81920;
 
-  explicit GroupCensus(std::pmr::memory_resource* resource) : bits_(kWords, resource) {}
+  // `limit` is how many groups a context may hold if it meets each at least
+  // kFewestMeets times, else `usual`. See RadixGroupState::TableLimit.
+  static constexpr uint64_t kFewestMeets = 4;
+  GroupCensus(std::pmr::memory_resource* resource, size_t usual, size_t limit)
+      : usual_(usual), limit_(limit), sampled_(std::max<size_t>(8, std::bit_ceil(limit / kBits))), bits_(kWords, resource) {}
 
-  // Adds the groups that the context has started since its last call. It grouped
-  // `rows` rows since then, and read context.read_rows before the filter.
-  void Add(GroupContext& context, uint64_t rows);
-  // Whether the contexts have met more than `limit` groups, by more than the count can
-  // be wrong, and `contexts` contexts will group enough of the `input_rows` rows if the
-  // filter goes on as it began. It does not guess from the first rows how many groups
-  // will come: that depends on their order.
-  bool ManyGroups(size_t limit, uint64_t input_rows, size_t contexts) const;
+  // Adds the groups that the context has started since its last call, and the rows that
+  // it read and kept since then, also those of batches between that nobody added.
+  void Add(GroupContext& context);
+  // Whether the contexts have met more groups than each of them may hold, by more than
+  // the count is usually wrong, and `contexts` contexts will group enough of the
+  // `input_rows` rows if the filter goes on as it began. It does not guess from the first
+  // rows how many groups will come: that depends on their order.
+  bool ManyGroups(uint64_t input_rows, size_t contexts) const;
   // Whether the rows are so many that the count will hardly change the answer. It
   // costs each batch a few microseconds, so it ends then.
-  bool Done(size_t limit) const { return rows_.load(std::memory_order_relaxed) >= 8 * uint64_t{limit}; }
+  bool Done() const { return rows_.load(std::memory_order_relaxed) >= 8 * uint64_t{limit_}; }
 
  private:
-  static constexpr size_t kSampled = 8, kWords = 256, kBits = 64 * kWords;
+  static constexpr size_t kWords = 256, kBits = 64 * kWords;
+  size_t usual_, limit_, sampled_;
   std::pmr::vector<std::atomic<uint64_t>> bits_;
   std::atomic<uint64_t> rows_{0}, read_rows_{0};
 };
@@ -202,8 +210,30 @@ class RadixGroupState {
   RadixGroupState& operator=(const RadixGroupState&) = delete;
 
   static bool Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter);
+  // How many groups a context may hold in a table of its own before the partitions
+  // start, if nobody knows how often groups repeat. The more contexts, the fewer,
+  // because a group would be in the table of each.
+  static size_t UsualLimit(size_t contexts) {
+    return std::clamp<size_t>(kActivateGroups * 8 / contexts, kTightActivateGroups, kActivateGroups);
+  }
+  // The same if each context meets its groups often, and has `cache_bytes` of the last
+  // cache. While the table fits there, it is faster to add a row to it than to hand the
+  // row over. But each context has most groups, where the partitions have them once. So
+  // the tables of all contexts may take kMostTableBytes, or an eighth of the query's
+  // memory if that is less. Never fewer than UsualLimit.
+  static constexpr uint64_t kMostTableBytes = 128 << 20;
+  static size_t TableLimit(const BoundPlan& plan, size_t contexts, size_t cache_bytes, uint64_t memory_limit);
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
+  // Whether partitions of this form may not fit into the memory that is free, and need more for `groups` groups than the
+  // contexts' own tables do. This can be only where many groups share a few long texts, as in `table`, which one context has.
+  //
+  // A context keeps its table until it has handed over all its groups, so for a time they are in memory twice. And each
+  // context has buffers for each partition. They repeat the text of every row, which a table stores once. If the groups
+  // have texts of their own, each context can get a copy of them once they come back. Nobody knows that before, so
+  // then the partitions are the safe choice.
+  static bool TablesNeedLess(const BoundPlan& plan, const GroupState& table, size_t contexts, std::pair<size_t, size_t> config,
+                             uint64_t groups, size_t group_bytes, uint64_t headroom_bytes);
 
   // Leaves rows in the queues; see above. Call it before any worker scatters
   // rows. Rows with text drain as usual: their text is in memory twice while a

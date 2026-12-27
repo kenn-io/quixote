@@ -1,6 +1,4 @@
-"""A group and a scalar aggregate can read the same filtered join."""
-from decimal import Decimal
-
+"""A group and a scalar aggregate can read the same filtered join. More answers are in tests/sql_templates/declared_keys.py."""
 import pyarrow as pa
 import pytest
 
@@ -44,32 +42,3 @@ def test_share_nested_lookups_with_different_aggregate_inputs(session):
     result = query.collect(profile=True)
     assert pa.table(result).num_rows == 0
     assert sum(op["name"] == "TableScan" for op in result.profile.operators) == 3
-
-
-def test_scalar_aggregate_still_checks_overflow(session):
-    amounts = pa.array([Decimal("9" * 38), Decimal(1), Decimal(2)], pa.decimal128(38, 0))
-    session.register("fees", pa.table({"dept": [1, 1, 2], "amount": amounts}))
-    query = session.sql("""
-        SELECT dept FROM fees JOIN departments ON dept = id WHERE region = 'a'
-        GROUP BY dept HAVING count(*) > (
-            SELECT sum(amount)
-            FROM fees JOIN departments ON dept = id WHERE region = 'a')
-    """)
-    with pytest.raises(ValueError, match="overflow"):
-        query.collect()
-
-
-@pytest.mark.parametrize("inner", [
-    "SELECT max(price) FROM items JOIN departments ON dept = id WHERE region = 'b'",
-    "SELECT max(price) FROM items JOIN departments ON alt = id WHERE region = 'a'",
-    "SELECT max(price) FROM items JOIN departments ON dept = id WHERE region = 'a' AND price > 20",
-    "SELECT max(price) FROM items JOIN other ON dept = id WHERE region = 'a'",
-    "SELECT max(price) FROM items JOIN departments ON dept = id WHERE region = 'a' AND alt = id AND dept = 1",
-])
-def test_separate_filters_keys_and_sources(session, inner):
-    session.register("other", pa.table({"id": [1, 2, 3], "region": ["b", "b", "a"]}), primary_key=["id"])
-    query = session.sql(f"""
-        SELECT dept FROM items JOIN departments ON dept = id
-        WHERE region = 'a' GROUP BY dept HAVING sum(price) > ({inner})
-    """)
-    assert pa.table(query.collect()).num_rows == 0

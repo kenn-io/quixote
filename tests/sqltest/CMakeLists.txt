@@ -1,6 +1,10 @@
 add_library(sqltest_parts STATIC cells.cc format.cc program.cc run.cc running.cc show.cc)
 target_include_directories(sqltest_parts PUBLIC . "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests/support")
 target_link_libraries(sqltest_parts PUBLIC Quixote::interchange)
+if(QUIXOTE_BUILD_PARQUET)
+  target_link_libraries(sqltest_parts PRIVATE Quixote::parquet)
+  target_compile_definitions(sqltest_parts PRIVATE QUIXOTE_SQLTEST_PARQUET=1)
+endif()
 add_executable(sqltest main.cc)
 target_link_libraries(sqltest PRIVATE sqltest_parts)
 set_target_properties(sqltest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
@@ -10,7 +14,7 @@ target_compile_definitions(sqltest_test PRIVATE QUIXOTE_SQL_TESTS="${PROJECT_SOU
 add_test(NAME sqltest COMMAND sqltest_test)
 set_tests_properties(sqltest PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
 
-# Each file of tests/sql is two tests, sql/NAME and sql_stress/NAME. A new file needs nothing here.
+# Each file of tests/sql is three tests, sql/NAME, sql_stress/NAME and sql_memory/NAME. A new file needs nothing here.
 set(sql_tests "${PROJECT_SOURCE_DIR}/tests/sql")
 file(GLOB_RECURSE sql_files RELATIVE "${sql_tests}" CONFIGURE_DEPENDS "${sql_tests}/*")
 list(REMOVE_ITEM sql_files README.md)
@@ -21,5 +25,11 @@ foreach(file IN LISTS sql_files)
   string(REGEX REPLACE "\\.test$" "" name "${file}")
   add_test(NAME "sql/${name}" COMMAND sqltest "tests/sql/${file}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
   add_test(NAME "sql_stress/${name}" COMMAND sqltest --stress "tests/sql/${file}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
-  set_tests_properties("sql/${name}" "sql_stress/${name}" PROPERTIES LABELS sql TIMEOUT 60 PROCESSORS 2)
+  add_test(NAME "sql_memory/${name}" COMMAND sqltest --little-memory "tests/sql/${file}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  set_tests_properties("sql/${name}" "sql_stress/${name}" "sql_memory/${name}" PROPERTIES LABELS sql TIMEOUT 60 PROCESSORS 2)
+  if(NOT WIN32)
+    # Then the program still says which test hangs.
+    set_tests_properties("sql/${name}" "sql_stress/${name}" "sql_memory/${name}" PROPERTIES
+      TIMEOUT_SIGNAL_NAME SIGTERM TIMEOUT_SIGNAL_GRACE_PERIOD 5)
+  endif()
 endforeach()

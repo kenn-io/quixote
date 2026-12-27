@@ -45,6 +45,22 @@ def physical_cores(node: int) -> list[int]:
     return cores
 
 
+def equal_cores(cpus: list[int], at_least: int) -> list[int]:
+    """The largest group of `cpus` with the same top speed, as some processors have fast and slow cores.
+
+    All of them if that group has fewer than `at_least`, or if the platform does not say.
+    """
+    groups: dict[str, list[int]] = {}
+    for cpu in cpus:
+        try:
+            speed = (SYSFS / "cpu" / f"cpu{cpu}" / "cpufreq" / "cpuinfo_max_freq").read_text()
+        except OSError:
+            return cpus
+        groups.setdefault(speed, []).append(cpu)
+    largest = max(groups.values(), key=len, default=[])
+    return largest if len(largest) >= at_least else cpus
+
+
 def with_siblings(cpus: list[int]) -> list[int]:
     """`cpus` plus every hardware thread that shares a physical core with one of them."""
     found = set(cpus)

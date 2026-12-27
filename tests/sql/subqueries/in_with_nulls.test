@@ -1,0 +1,16 @@
+# IN and EXISTS as columns, where both sides have a NULL. The high 32 bits of the hashes of the first three keys are equal.
+
+statement ok
+CREATE TABLE p AS SELECT * FROM (VALUES (0, 614540362697595703), (1, 1229080725395191406), (2, 0), (3, NULL)) AS t(id, k)
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (0), (614540362697595703), (614540362697595703), (NULL)) AS t(k)
+
+query
+SELECT id, k IN (SELECT k FROM b) AS hit, EXISTS (SELECT 1 FROM b WHERE b.k = p.k) AS found FROM p ORDER BY id
+----
+id int64  hit boolean  found boolean
+0         true         true
+1         NULL         false
+2         true         true
+3         NULL         false

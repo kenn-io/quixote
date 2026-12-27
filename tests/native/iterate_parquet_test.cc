@@ -184,6 +184,27 @@ void TestKeptScanAfterAnEmptySeed(const Files& files, std::size_t workers) {
   CheckIdle(*runtime);
 }
 
+// A round can ask for a kept part of another file while its own scan still waits for a read. A context has one read at a time.
+void TestKeptScanDuringAnotherScan(const Files& files, std::size_t workers) {
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto scan = [&](const std::string& name, const std::string& sql, uint32_t row_group_rows) {
+    const auto path = (files.dir / name).string();
+    WriteParquet(session.Sql(sql), path, {.row_group_rows = row_group_rows, .page_rows = row_group_rows, .overwrite = true});
+    return ScanParquet(session, path);
+  };
+  const auto steps = scan("steps.parquet", "SELECT n AS a, n + 1 AS b FROM generate_series(0, 23) s(n)", 7);
+  const auto closed = scan("closed.parquet", "SELECT n * 5 + 1 AS id FROM generate_series(1, 30) s(n)", 1);
+  for (int run = 0; run < 50; ++run) {
+    const auto query = QueryAccess::Iterate(session.Sql("SELECT 0::BIGINT AS n"), [&](const Query& working) {
+      return session.Sql("SELECT b FROM w JOIN steps ON a = n WHERE b NOT IN (SELECT id - 1 FROM closed)",
+                         {{"w", working}, {"steps", steps}, {"closed", closed}});
+    }, false);
+    CHECK(Column(query) == std::vector<Cell>({0, 1, 2, 3, 4}));
+  }
+  CheckIdle(*runtime);
+}
+
 // A branch of a union and the build side of a join read the recursion while other parts of the query scan the file.
 void TestKeptScanInPartOfAQuery(const Files& files, std::size_t workers) {
   auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
@@ -241,6 +262,7 @@ int main() {
       TestRoundsSpill(files, workers);
       TestGroupedFileIsKept(files, workers);
       TestKeptScanAfterAnEmptySeed(files, workers);
+      TestKeptScanDuringAnotherScan(files, workers);
       TestKeptScanInPartOfAQuery(files, workers);
       TestNarrowDecimals(files, workers);
       TestErrorInARound(files, workers);

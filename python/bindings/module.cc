@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "expression.h"
 #include "file_error.h"
 #include "path_text.h"
 #include "profile.h"
@@ -7,6 +8,7 @@
 #include "quixote/sql.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
+#include "sql/types.h"
 #ifdef QUIXOTE_WITH_PARQUET
 #include "quixote/parquet.h"
 #include "parquet/file.h"
@@ -141,6 +143,12 @@ Expr Literal(nb::handle input) {
   auto datetime = nb::module_::import_("datetime");
   auto date = datetime.attr("date");
   if (nb::isinstance(input, datetime.attr("datetime"))) return LitTimestamp(TimestampLiteral(input));
+  if (nb::isinstance(input, datetime.attr("time"))) {
+    if (!input.attr("tzinfo").is_none()) throw nb::type_error("time literals require a naive time");
+    const auto seconds = nb::cast<int64_t>(input.attr("hour")) * 3600 + nb::cast<int64_t>(input.attr("minute")) * 60 +
+                         nb::cast<int64_t>(input.attr("second"));
+    return LitTicks(seconds * 1000000 + nb::cast<int64_t>(input.attr("microsecond")), Type::Time(TimeUnit::Micro));
+  }
   if (nb::isinstance(input, date)) {
     // Python ordinals start at 0001-01-01; Date32 starts at 1970-01-01.
     const auto days = nb::cast<int64_t>(date.attr("toordinal")(input)) - 719163;
@@ -163,7 +171,7 @@ Expr Literal(nb::handle input) {
       throw EngineError(ErrorCode::Invalid, "decimal literal exceeds supported precision or scale");
     return LitDecimal(nb::cast<std::string>(decimal.attr("__format__")(input, "f")));
   }
-  throw nb::type_error("literal must be int, float, str, bytes, bool, date, datetime or Decimal");
+  throw nb::type_error("literal must be int, float, str, bytes, bool, date, datetime, time or Decimal");
 }
 // A value that has to be of one type. Without this, nanobind raises a RuntimeError with the text "std::bad_cast".
 template <typename T>
@@ -355,6 +363,11 @@ template <class Start> auto Run(Start start) {
   }
   return Wait(*operation.value, [&] { return operation.value->Finish(); });
 }
+Rounding RoundingOf(const std::string& name) {
+  if (name == "nearest") return Rounding::Nearest;
+  if (name == "truncate") return Rounding::Truncate;
+  throw nb::value_error("rounding must be \"nearest\" or \"truncate\"");
+}
 Table Materialize(const Query& query) {
   return Run([&] { return detail::QueryAccess::StartCollect(query); });
 }
@@ -397,6 +410,35 @@ std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
     out.insert_or_assign(nb::cast<std::string>(key), SqlSource(session, value));
   }
   return out;
+}
+// The values for the parameters of a statement. None is a NULL without a type.
+sql::ParamValues Params(nb::handle values) {
+  sql::ParamValues params;
+  if (values.is_none()) return params;
+  if (!PySequence_Check(values.ptr()) || PyUnicode_Check(values.ptr()) || PyBytes_Check(values.ptr()))
+    throw nb::type_error("params must be a list or tuple with a value for each parameter, such as params=(10,)");
+  for (nb::handle value : nb::iter(values)) {
+    if (value.is_none()) {
+      params.push_back(std::nullopt);
+      continue;
+    }
+    if (PyLong_Check(value.ptr()) && !PyBool_Check(value.ptr())) {
+      int overflow = 0;
+      (void)PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
+      if (overflow > 0) {  // It can still be a UBIGINT.
+        const auto number = PyLong_AsUnsignedLongLong(value.ptr());
+        if (PyErr_Occurred()) throw nb::python_error();
+        params.push_back(Value::UInt64(static_cast<uint64_t>(number)));
+        continue;
+      }
+    }
+    const auto literal = Expression(value);
+    const auto op = detail::ExprAccess::Get(literal).op;
+    if (op != detail::Op::Literal && op != detail::Op::TypedNull)
+      throw nb::type_error("a parameter must be a value or a literal such as qe.lit_int8(1), not another expression");
+    params.push_back(sql::ValueOf(literal));
+  }
+  return params;
 }
 struct CallerScope {
   nb::object locals;
@@ -791,7 +833,7 @@ void Bind(nb::module_& module) {
       return "Session(query_memory_limit=" + std::to_string(self.value->query_memory_limit()) + ")";
     })
     .def("from_arrow", FromArrow, "input"_a,
-         "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nArray inputs can execute repeatedly; imported streams admit one execution.\nQuixote Result/Batch inputs reuse their immutable owners.")
+         "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nA table or an array can execute repeatedly, a stream or a reader once.\nQuixote Result/Batch inputs reuse their immutable owners.")
     .def("from_polars", FromPolars, "df"_a,
          "Import a Polars DataFrame or Series via the Arrow PyCapsule interface without requiring Polars.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
@@ -850,11 +892,12 @@ void Bind(nb::module_& module) {
       for (const auto& entry : entries) names.append(nb::str(entry.name.c_str(), entry.name.size()));
       return names;
     }, "Names of registered tables and views.")
-    .def("sql", [](PySession& self, std::string_view statement, nb::handle tables, bool python_tables) {
+    .def("sql", [](PySession& self, std::string_view statement, nb::handle values, nb::handle tables, bool python_tables) {
       if (python_tables && !tables.is_none()) {
         throw nb::value_error("python_tables=True cannot be combined with explicit tables=");
       }
       auto extra = SqlTables(self, tables);
+      const auto params = Params(values);
       CallerScope scope;
       sql::TableResolver resolver;
       if (python_tables) {
@@ -868,20 +911,22 @@ void Bind(nb::module_& module) {
         }
       }
       WithoutGil unlock;
-      return std::make_unique<PyQuery>(sql::PlanText(*self.value, statement, extra, resolver), self.value);
-    }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "python_tables"_a = false,
+      return std::make_unique<PyQuery>(sql::PlanText(*self.value, statement, extra, resolver, params), self.value);
+    }, "statement"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(), "python_tables"_a = false,
        "Plan one read-only SQL statement as a lazy Query. Planning can read metadata, such as the\n"
        "footers of Parquet files, so a missing file raises here. Rows are read when the Query runs.\n"
+       "params has a value for each ? of the statement, or for $1, $2 and so on.\n"
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
-    .def("execute", [](PySession& self, std::string_view script, nb::handle tables, nb::handle memory,
+    .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
                        nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();
       if (python_tables && !tables.is_none()) {
         throw nb::value_error("python_tables=True cannot be combined with explicit tables=");
       }
       auto extra = SqlTables(self, tables);
+      const auto params = Params(values);
       const auto options = Options(memory, contexts, profile);
       CallerScope scope;
       sql::TableResolver resolver;
@@ -898,14 +943,15 @@ void Bind(nb::module_& module) {
       auto result = [&] {
         Starting starting;
         WithoutGil unlock;
-        return sql::ExecuteScript(*self.value, script, extra, options, resolver);
+        return sql::ExecuteScript(*self.value, script, extra, options, resolver, params);
       }();
       if (!result.table) return nb::none();
       return nb::cast(std::move(*result.table));
-    }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "memory_limit"_a = nb::none(),
+    }, "statement"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(), "memory_limit"_a = nb::none(),
        "max_contexts"_a = nb::none(), "profile"_a = false, "python_tables"_a = false,
        "Run one or more semicolon-separated SQL statements, including CREATE/DROP VIEW,\n"
        "CREATE TABLE AS, DROP TABLE and COPY. Each statement commits on its own.\n"
+       "params has a value for each ? of a single statement, or for $1, $2 and so on.\n"
        "Pass python_tables=True (when tables is omitted) to resolve missing unqualified names\n"
        "from the caller's Python scope (except inside CREATE VIEW).\n"
        "Returns the last statement's Result, or None if that statement is not a query. A query that\n"
@@ -926,8 +972,14 @@ void Bind(nb::module_& module) {
     .def("__mod__", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, nb::is_operator())
     .def("__rmod__", [](const Expr& self, nb::handle other) { return Expression(other).Modulo(self); }, nb::is_operator())
     .def("__neg__", &Expr::Negate, nb::is_operator())
-    .def("cast", &Expr::Cast, "type"_a)
-    .def("try_cast", &Expr::TryCast, "type"_a)
+    .def("cast", [](const Expr& self, Type type, const std::string& rounding) { return self.Cast(std::move(type), RoundingOf(rounding)); },
+         "type"_a, nb::kw_only(), "rounding"_a = "nearest",
+         "Convert to another type. A number with more digits than the type keeps is rounded as in a SQL CAST:\n"
+         "2.7 becomes 3 as an int64, unlike in NumPy, pandas and Polars, which drop the digits. A half goes to the\n"
+         "even integer from a floating-point number, and away from zero otherwise.\n"
+         "rounding=\"truncate\" drops the digits, so that 2.7 becomes 2.")
+    .def("try_cast", [](const Expr& self, Type type, const std::string& rounding) { return self.TryCast(std::move(type), RoundingOf(rounding)); },
+         "type"_a, nb::kw_only(), "rounding"_a = "nearest", "The same as cast(), but gives null in place of an error.")
     .def("abs", &Expr::Abs)
     .def("floor", &Expr::Floor)
     .def("ceil", &Expr::Ceil)
@@ -1542,7 +1594,7 @@ void Bind(nb::module_& module) {
   nb::class_<Table>(module, "Result", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
     .def_prop_ro("profile", &Table::profile)
     .def_prop_ro("num_rows", &Table::num_rows)
-    .def_prop_ro("schema", &Table::schema, nb::rv_policy::copy)
+    .def_prop_ro("schema", [](const Table& self) { return self.schema(); })
     .def("iter_batches", [](const Table& self) {
       const auto batches = self.batches();
       return nb::make_iterator<nb::rv_policy::copy>(nb::type<Table>(), "_BatchIterator",
@@ -1561,7 +1613,7 @@ void Bind(nb::module_& module) {
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
   nb::class_<Batch>(module, "Batch", "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
     .def_prop_ro("num_rows", &Batch::num_rows)
-    .def_prop_ro("schema", &Batch::schema, nb::rv_policy::copy)
+    .def_prop_ro("schema", [](const Batch& self) { return self.schema(); })
     .def("to_arrow", [](nb::handle self) {
       return ImportOptional("pyarrow", "to_arrow").attr("record_batch")(self);
     }, "Return a PyArrow RecordBatch (zero-copy via Arrow C Data). Requires pyarrow.\nRetained buffers count toward runtime held_bytes until released.")
