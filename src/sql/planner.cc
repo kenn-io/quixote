@@ -2574,10 +2574,20 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
       .Sort({{rank}}).Select(std::move(output));
 }
 
-// Whether nothing in the arguments of an aggregate can fail for a row.
-bool ReadsWhatCannotFail(const std::shared_ptr<const detail::BoundExpr>& aggregate) {
-  const auto safe = [](const auto& part) { return !part || !detail::CanFailOnAnyRow(*part); };
-  return safe(aggregate->left) && safe(aggregate->right) && safe(aggregate->otherwise) && std::ranges::all_of(aggregate->fields, safe);
+// Whether something in the arguments of an aggregate can fail for a row. Not asked of the plan of the grouping, where an
+// aggregate such as count(DISTINCT x) has several steps.
+bool ArgumentsCanFail(const std::vector<ColumnRef>& columns, const AggBinding& aggregate) {
+  Schema schema;
+  for (const auto& c : columns) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto input = detail::BindInput(schema);
+  const auto can_fail = [&](const auto& part) {
+    if (!part) return false;
+    const auto plan = detail::BindSelect(input, {detail::ExprAccess::Share(part)});
+    return std::ranges::any_of(plan.values, [](const auto& value) { return detail::CanFailOnAnyRow(*value); });
+  };
+  const auto& call = *detail::ExprAccess::Get(aggregate.agg_expr).left;  // beneath Alias
+  return can_fail(call.left) || can_fail(call.right) || can_fail(call.otherwise) ||
+         std::ranges::any_of(call.fields, [&](const auto& field) { return can_fail(field.second); });
 }
 
 // Groups below the joins that only look up what describes a group, and joins
@@ -2677,6 +2687,7 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
   // Group the rows that are left by the columns still needed from them.
   const std::vector<std::string> keys(needed.begin(), needed.end());
   if (!grouped) {
+    if (std::ranges::any_of(genv.aggs, [&](const auto& aggregate) { return ArgumentsCanFail(rel.columns, aggregate); })) return std::nullopt;
     const Relation& rows = lookups.back().join.fact;
     const auto determined = DeterminedColumns(rows, keys);
     std::vector<Expr> compared, values;
@@ -2686,7 +2697,6 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
     }
     for (const auto& aggregate : genv.aggs) values.push_back(aggregate.agg_expr);
     grouped = rows.query.GroupBy(std::move(compared), std::move(values));
-    if (!std::ranges::all_of(detail::QueryAccess::Data(*grouped).plan->values, ReadsWhatCannotFail)) return std::nullopt;
   }
   std::vector<std::string> columns = keys;
   for (const auto& aggregate : genv.aggs) columns.push_back(aggregate.physical);

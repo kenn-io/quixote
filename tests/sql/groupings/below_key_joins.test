@@ -40,6 +40,15 @@ SELECT d.name, sum(CAST(f.s AS INTEGER))::BIGINT AS n FROM f JOIN d ON f.a = d.i
 name utf8  n int64
 y          13
 
+# These aggregates take several steps.
+query
+SELECT d.id, count(DISTINCT CAST(f.s AS INTEGER)) AS c, median(f.u + f.u) AS m, list(10 // f.z ORDER BY f.s) AS l, first(f.s ORDER BY CAST(f.s AS INTEGER) DESC) AS o
+FROM f JOIN d ON f.a = d.id GROUP BY d.id ORDER BY d.id
+----
+id int32  c int64  m float64  l list<item: int64>  o utf8
+0         1        2.0        [10]                 5
+1         2        5.0        [10, 10]             7
+
 # Values that cannot fail.
 query
 SELECT d.id, count(*) AS n, sum(f.u)::BIGINT AS u, max(f.s) AS s, sum(f.u * 0.5::DOUBLE) AS h FROM f JOIN d ON f.a = d.id GROUP BY d.id ORDER BY d.id
