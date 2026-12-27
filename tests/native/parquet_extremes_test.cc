@@ -37,10 +37,14 @@ void SetFiles(Session& session, const std::string& name, const std::vector<File>
 }
 Session MakeSession(size_t threads = 4) { return Session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2})); }
 
-// Scans answer these from the footer, but not for BOOLEAN or for numbers with a point, whose bounds leave out NaN.
-bool Answered(const Kind& kind) { return kind.read != Type::Boolean && !kind.read.is_floating(); }
+// Scans answer these from the footer, but not for BOOLEAN, for numbers with a point, whose bounds leave out NaN, or for INT96,
+// whose bounds can be any.
+bool Answered(const Kind& kind) { return kind.read != Type::Boolean && !kind.read.is_floating() && kind.type.type != Physical::INT96; }
+// Whether two values of a result are equal. Zeros and NaN can have different bits.
 bool Same(const Kind& kind, const std::optional<std::string>& a, const std::optional<std::string>& b) {
-  return a == b || (a && b && kind.read.is_floating() && !Less(kind, *a, *b) && !Less(kind, *b, *a));
+  if (a == b || !a || !b || !kind.read.is_floating()) return a == b;
+  const auto number = [&](const std::string& bytes) { return kind.read == Type::Float32 ? static_cast<double>(pages::As<float>(bytes)) : pages::As<double>(bytes); };
+  return number(*a) == number(*b) || (std::isnan(number(*a)) && std::isnan(number(*b)));
 }
 
 // Every type, with statistics for all columns, for every second one, and for none; and as our writer makes a file, which cuts long
@@ -250,6 +254,10 @@ void LongTextsThatOurWriterCuts() {
   SetFiles(session, "t", {file});
   const auto asked = Ask(session, "SELECT min(s) AS a, max(s) AS b, count(*) AS n FROM t");
   CHECK(Rows(asked.table) == Lines{std::string(3000, 'm') + "a|o|4"} && asked.pages > 0 && asked.groups_skipped == 1);
+  // The largest text is in the second row group, inside the range of a filter. So this one is read, and the third one is not.
+  SetFiles(session, "t", {Own(session, "SELECT * FROM (VALUES (0, 'a'), (1, 'b'), (2, repeat('x', 3000) || 'a'), (3, repeat('x', 3000) || 'z'), (4, 'n'), (5, 'o')) AS q(id, s)", {.row_group_rows = 2, .page_rows = 2})});
+  const auto range = Ask(session, "SELECT max(s) AS a, min(s) AS b, count(*) AS n FROM t WHERE id >= 1");
+  CHECK(Rows(range.table) == Lines{std::string(3000, 'x') + "z|b|5"} && range.groups_skipped == 1);
 }
 
 // The texts of the statistics take 100 KB in the first group. The second group, without any, still has to find room for its pages.
@@ -288,6 +296,114 @@ void StatisticsLeaveTheMemoryToThePages() {
   CHECK(answer("first", enough + (1 << 15)) == expected);
 }
 
+// --- Under a filter. A row group answers from the footer if the statistics prove the filter for all of its rows and name what the
+// query asks for. So the scan reads only the row groups at the ends of a range. ---
+
+constexpr size_t kFiltered = 240, kTwenty = 20;
+Table FilteredRows() {
+  // `holes` has NULLs in the third row group, and nothing else in the sixth one.
+  return Make("SELECT i AS id, make_timestamp(2024, 1, 1, i // 60, i % 60, 0) AS ts, CAST(i * 7919 % 1801 - 900 AS DECIMAL(12, 2)) AS price, 'é' || lpad(CAST(i * 7919 % 99991 AS VARCHAR), 5, '0') AS text, "
+              "CASE WHEN i // 20 = 5 OR (i // 20 = 2 AND i % 7 = 0) THEN NULL ELSE CAST(i * 37 % 1000 AS INTEGER) END AS holes, i * 7919 % 1000 / 1000.0 AS ratio FROM range(240) AS q(i) ORDER BY i");
+}
+// Row group 0 is ruled out, 1 and 10 are cut, 2 to 9 lie inside, and 11 is ruled out.
+const std::string kRange = "id >= 28 AND id < 204";
+
+void UnderAFilter() {
+  const auto rows = FilteredRows();
+  auto session = MakeSession();
+  session.RegisterTable("memory", rows);
+  const auto known = PagesOf(rows, {.statistics = true});
+  const auto plain = MakeFile(known, {.group_rows = kTwenty, .exact = true}), bare = MakeFile(PagesOf(rows), {.group_rows = kTwenty});
+  SetFiles(session, "plain", {plain});
+  SetFiles(session, "indexed", {MakeFile(known, {.group_rows = kTwenty, .page_rows = 5, .exact = true, .index = true})});
+  SetFiles(session, "bare", {bare});
+  SetFiles(session, "mixed", {plain, bare});
+  session.Execute("CREATE TABLE memory_twice AS SELECT * FROM memory UNION ALL SELECT * FROM memory");
+  session.Execute("CREATE TABLE keys AS SELECT 3 * i AS k FROM range(80) AS q(i)");
+  const auto groups_read = [](const Asked& asked) { return kFiltered / kTwenty - asked.groups_skipped; };
+  // Besides `id`, so many columns are read in the two row groups at the ends.
+  for (const auto& [values, columns] : {std::pair{"count(*) AS a", 0}, {"max(ts) AS a", 1}, {"min(id) AS a, max(id) AS b, count(*) AS c", 0},
+                                        {"count(holes) AS a, count(*) AS b", 0},  // There the column has no NULL, so nobody has to read it for its count.
+                                        {"min(price) AS a, max(price) AS b, min(text) AS c, max(text) AS d, min(holes) AS e, count(holes) AS f", 3}}) {
+    const auto sql = std::string("SELECT ") + values + " FROM {} WHERE " + kRange;
+    const auto asked = Ask(session, With(sql, "plain"));
+    CHECK(Exact(asked.table) == Exact(session.Sql(With(sql, "memory")).Collect()) && asked.pages == static_cast<uint64_t>(2 * (1 + columns)) && groups_read(asked) == 2);
+    CHECK(asked.rows_in == kFiltered);  // A profile counts the rows all the same.
+  }
+  for (const auto& [condition, groups] : {std::pair{"id >= 28 AND ts < TIMESTAMP '2024-01-01 03:22:00'", 2}, {"id >= 28 OR id < 2", 2}, {"NOT (id BETWEEN 4 AND 28)", 2},
+                                          // A NULL does not pass a filter, so the row groups with one are read.
+                                          {"holes >= 0", 1}, {"holes >= 0 AND id >= 28", 2}, {"holes IS NOT NULL", 1},
+                                          // The statistics prove nothing about these.
+                                          {"id % 2 = 0", 12}, {"id >= 28 AND ratio > 0.5", 11}, {"NOT false", 0}, {"1 < 2", 0}, {"1 > 2", 0}})
+    for (const std::string values : {"count(*) AS n", "count(*) AS n, min(price) AS a, max(text) AS b, count(holes) AS c"}) {
+      const auto sql = "SELECT " + values + " FROM {} WHERE " + condition;
+      const auto expected = Exact(session.Sql(With(sql, "memory")).Collect());
+      for (const std::string file : {"plain", "indexed", "bare"}) {
+        const auto asked = Ask(session, With(sql, file));
+        CHECK(Exact(asked.table) == expected);
+        if (groups && groups_read(asked) != (file == "bare" ? 12u : static_cast<size_t>(groups))) {
+          std::fprintf(stderr, "%s: %zu row groups\n", With(sql, file).c_str(), groups_read(asked));
+          CHECK(false);
+        }
+      }
+    }
+  for (const std::string& query : {
+           "SELECT CAST(sum(id) AS BIGINT) AS a, count(*) AS b FROM {} WHERE " + kRange, "SELECT max(ratio) AS a, count(*) AS b FROM {} WHERE " + kRange, "SELECT max(price + 1) AS a FROM {} WHERE " + kRange,
+           "SELECT count(DISTINCT holes) AS a, max(id) AS b FROM {} WHERE " + kRange, "SELECT max(id) FILTER (WHERE holes > 500) AS a, count(*) AS b FROM {} WHERE " + kRange,
+           "SELECT holes % 3 AS k, count(*) AS n, max(id) AS a FROM {} WHERE " + kRange + " GROUP BY 1 ORDER BY 1 NULLS LAST", "SELECT count(*) AS n, max(id) AS a FROM (SELECT * FROM {} WHERE " + kRange + " LIMIT 10000) AS q",
+           "SELECT count(*) AS n, max(ts) AS a FROM {} JOIN keys ON id = k WHERE " + kRange, "SELECT count(*) AS n, max(ts) AS a FROM {} WHERE id IN (SELECT k FROM keys) AND " + kRange,
+           "SELECT count(*) AS n, max(ts) AS a FROM {} WHERE " + kRange + " HAVING count(*) > 200", "SELECT id FROM {} WHERE ts = (SELECT max(ts) FROM {} WHERE " + kRange + ") ORDER BY id",
+           "SELECT count(*) AS n, min(text) AS a, max(ts) AS b, count(holes) AS c FROM {} WHERE " + kRange, std::string("SELECT count(*) AS n, max(id) AS a, count(holes) AS b FROM {} WHERE id > 100000"),
+           std::string("SELECT count(*) AS n, max(id) AS a FROM {} WHERE id >= 28 AND id < 24")})
+    for (const auto& [file, memory] : {std::pair{"plain", "memory"}, {"indexed", "memory"}, {"mixed", "memory_twice"}})
+      for (const size_t threads : {1, 4}) CHECK(Exact(session.Sql(With(query, file)).Collect({.max_contexts = threads})) == Exact(session.Sql(With(query, memory)).Collect()));
+}
+
+// `id >= 2` cuts through the first of three row groups and holds in the others.
+void StatisticsThatSayTooLittle() {
+  auto session = MakeSession();
+  const Values texts{"b", "y", "a", "c", std::nullopt, "q", "d", "x", "e", std::nullopt, "w", "f"};
+  const auto columns = [&](bool id, bool n, bool s) {
+    std::vector out{Integers("id", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}), Integers("n", {5, 1, 9, 4, 7, 3, 8, 2, 6, 0, 11, 10}), Texts("s", texts, Coding::Plain, true)};
+    out[0].statistics = id, out[1].statistics = n, out[2].statistics = s;
+    return out;
+  };
+  using Change = std::function<void(format::Statistics&)>;
+  using Read = std::vector<std::pair<std::string, size_t>>;
+  const auto check = [&](const std::vector<PageColumn>& made, size_t column, const Change& change, const Read& read) {
+    SetFiles(session, "t", {WithFooter(*MakeFile(made, {.group_rows = 4, .exact = true}), [&](format::FileMetaData& footer) {
+      for (auto& group : footer.row_groups) if (change) change(group.columns[column].meta_data.statistics);
+    })});
+    for (const auto& [value, groups] : read) {
+      const auto asked = Ask(session, "SELECT " + value + " AS a FROM t WHERE id >= 2");
+      const auto expected = value == "count(*)" ? "10" : value == "count(s)" ? "8" : value == "max(s)" ? "x" : "11";
+      if (Rows(asked.table) == Lines{expected} && 3 - asked.groups_skipped == groups) continue;
+      std::fprintf(stderr, "%s: %s from %zu row groups\n", value.c_str(), Rows(asked.table)[0].c_str(), 3 - static_cast<size_t>(asked.groups_skipped));
+      CHECK(false);
+    }
+  };
+  check(columns(true, true, true), 0, {}, {{"count(*)", 1}, {"max(s)", 1}, {"count(s)", 1}, {"max(n)", 1}});
+  check(columns(true, false, false), 0, {}, {{"count(*)", 1}, {"max(s)", 3}, {"count(s)", 3}, {"max(n)", 3}});
+  check(columns(true, true, false), 0, {}, {{"count(*)", 1}, {"max(s)", 3}, {"max(n)", 1}});
+  check(columns(false, true, true), 0, {}, {{"count(*)", 3}, {"max(s)", 3}, {"max(n)", 3}});
+  // Without the number of NULLs, or with one that cannot be, nobody knows how many texts there are.
+  const Change unknown = [](format::Statistics& statistics) { statistics.__isset.null_count = false; };
+  const Change many = [](format::Statistics& statistics) { statistics.__set_null_count(5); }, negative = [](format::Statistics& statistics) { statistics.__set_null_count(-1); };
+  check(columns(true, true, true), 2, unknown, {{"count(*)", 1}, {"max(s)", 1}, {"count(s)", 3}});
+  for (const auto& change : {many, negative}) check(columns(true, true, true), 2, change, {{"count(*)", 1}, {"count(s)", 3}});
+  // A row whose `id` is NULL would not pass the filter.
+  auto nullable = columns(true, true, true);
+  nullable[0].type.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
+  for (const auto& change : {unknown, many}) check(nullable, 0, change, {{"count(*)", 3}, {"max(s)", 3}});
+  // A writer may cut a long text, and then the largest value is only a limit.
+  for (const bool marked : {false, true})
+    check(columns(true, true, true), 2, [&](format::Statistics& statistics) {
+      statistics.__set_max_value("zz");
+      if (marked) statistics.__set_is_max_value_exact(false);
+      else statistics.__isset.is_max_value_exact = false;
+    }, {{"count(*)", 1}, {"max(s)", 3}, {"count(s)", 1}});
+}
+
 void NoRows() {
   auto session = MakeSession();
   SetFiles(session, "t", {MakeFile(Simple(0, true), kSimple)});
@@ -305,5 +421,7 @@ int main() {
   RUN(TextsNeedMarksAndCounts());
   RUN(LongTextsThatOurWriterCuts());
   RUN(StatisticsLeaveTheMemoryToThePages());
+  RUN(UnderAFilter());
+  RUN(StatisticsThatSayTooLittle());
   RUN(NoRows());
 }

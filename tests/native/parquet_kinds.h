@@ -68,31 +68,68 @@ inline Kind Date() {
   return {"DATE", type, Type::Date32, [](Random& random) { return Raw(static_cast<int32_t>(random() % 40000) - 20000); },
           [](const std::string& stored) { return "(DATE '1970-01-01' + (" + std::to_string(Number(stored)) + "))"; }};
 }
-inline Kind Timestamp(TimeUnit unit) {
-  const int64_t second = unit == TimeUnit::Milli ? 1000 : unit == TimeUnit::Micro ? 1000000 : 1000000000;
-  const std::string name = unit == TimeUnit::Milli ? "TIMESTAMP_MS" : unit == TimeUnit::Micro ? "TIMESTAMP" : "TIMESTAMP_NS";
-  auto type = PageType(name, Physical::INT64);
-  format::TimestampType stamp;
-  stamp.__set_isAdjustedToUTC(false);
-  if (unit == TimeUnit::Milli) stamp.unit.__set_MILLIS({});
-  else if (unit == TimeUnit::Micro) stamp.unit.__set_MICROS({});
-  else stamp.unit.__set_NANOS({});
-  type.logicalType.__set_TIMESTAMP(stamp);
+inline int64_t TicksOf(TimeUnit unit) { return unit == TimeUnit::Milli ? 1000 : unit == TimeUnit::Micro ? 1000000 : 1000000000; }  // In a second.
+template <class Annotation>
+Annotation Unit(TimeUnit unit, bool utc) {
+  Annotation out;
+  out.__set_isAdjustedToUTC(utc);
+  if (unit == TimeUnit::Milli) out.unit.__set_MILLIS({});
+  else if (unit == TimeUnit::Micro) out.unit.__set_MICROS({});
+  else out.unit.__set_NANOS({});
+  return out;
+}
+// The digits behind the point of a time, as many as its unit has.
+inline std::string Fraction(int64_t ticks, int64_t second) { return "." + std::to_string(second + ticks % second).substr(1); }
+inline std::string Clock(int64_t ticks, int64_t second) {
+  const auto seconds = ticks / second;
+  char text[40];
+  std::snprintf(text, sizeof(text), "%02d:%02d:%02d", static_cast<int>(seconds / 3600), static_cast<int>(seconds / 60 % 60), static_cast<int>(seconds % 60));
+  return text + Fraction(ticks, second);
+}
+inline std::string Moment(int64_t ticks, int64_t second) {  // Since 1970.
+  const auto day = 86400 * second, days = ticks / day - (ticks % day < 0);
+  const std::chrono::year_month_day date{std::chrono::sys_days(std::chrono::days(days))};
+  char text[40];
+  std::snprintf(text, sizeof(text), "%04d-%02u-%02u ", static_cast<int>(date.year()), static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()));
+  return text + Clock(ticks - days * day, second);
+}
+inline Kind Timestamp(TimeUnit unit, bool utc = false) {
+  const auto second = TicksOf(unit);
+  const std::string sql = utc ? "TIMESTAMPTZ" : unit == TimeUnit::Milli ? "TIMESTAMP_MS" : unit == TimeUnit::Micro ? "TIMESTAMP" : "TIMESTAMP_NS";
+  auto type = PageType(utc ? "UTC, " + std::to_string(second) : sql, Physical::INT64);
+  type.logicalType.__set_TIMESTAMP(Unit<format::TimestampType>(unit, utc));
   type.__isset.logicalType = true;
-  return {name, type, Type::Timestamp(unit), [second](Random& random) { return Raw((static_cast<int64_t>(random() % 4000000000) - 2000000000) * second + static_cast<int64_t>(random() % 1000) * (second / 1000)); },
-          [=](const std::string& stored) {
-            const auto value = Number(stored);
-            const auto seconds = value / second - (value % second < 0);
-            const std::chrono::sys_seconds at{std::chrono::seconds(seconds)};
-            const auto day = std::chrono::floor<std::chrono::days>(at);
-            const std::chrono::year_month_day date(day);
-            const std::chrono::hh_mm_ss time(at - day);
-            char text[64];
-            std::snprintf(text, sizeof(text), "%04d-%02u-%02u %02d:%02d:%02d.%03d", static_cast<int>(date.year()), static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()),
-                          static_cast<int>(time.hours().count()), static_cast<int>(time.minutes().count()), static_cast<int>(time.seconds().count()),
-                          static_cast<int>((value - seconds * second) / (second / 1000)));
-            return Cast(text, name);
-          }};
+  // All of them are whole milliseconds.
+  return {type.name, type, Type::Timestamp(unit, utc ? "UTC" : ""), [second](Random& random) { return Raw((static_cast<int64_t>(random() % 4000000000000) - 2000000000000) * (second / 1000)); },
+          [=](const std::string& stored) { return Cast(Moment(Number(stored) / (second / 1000), 1000) + (utc ? "+00" : ""), sql); }};
+}
+inline Kind Time(TimeUnit unit) {
+  const auto second = TicksOf(unit);
+  auto type = PageType("TIME, " + std::to_string(second), unit == TimeUnit::Milli ? Physical::INT32 : Physical::INT64);
+  type.logicalType.__set_TIME(Unit<format::TimeType>(unit, true));
+  type.__isset.logicalType = true;
+  const auto raw = [milli = unit == TimeUnit::Milli](int64_t ticks) { return milli ? Raw(static_cast<int32_t>(ticks)) : Raw(ticks); };
+  return {type.name, type, Type::Time(unit), [=](Random& random) { return raw(random() % 4 ? static_cast<int64_t>(random() % static_cast<uint64_t>(86400 * second)) : random() % 2 ? 86400 * second - 1 : 0); },
+          [=](const std::string& stored) { return (unit == TimeUnit::Nano ? "TIME_NS '" : "TIME '") + Clock(Number(stored), second) + "'"; }};
+}
+// A FLOAT of two bytes, which a scan reads as one of four.
+inline Kind HalfFloat() {
+  auto type = PageType("FLOAT16", Physical::FIXED_LEN_BYTE_ARRAY);
+  type.__set_type_length(2);
+  type.logicalType.__set_FLOAT16({});
+  type.__isset.logicalType = true;
+  return {type.name, type, Type::Float32, [](Random& random) { return Raw(static_cast<uint16_t>(random())); },
+          [](const std::string& stored) { return Floating<float>("FLOAT", Type::Float32).literal(Raw(pages::Half(stored))); }, [](const std::string& stored) { return Raw(pages::Half(stored)); }};
+}
+// Timestamps as Impala, Hive and Spark wrote them, which a scan reads as microseconds.
+inline Kind Int96() {
+  const auto micros = [](const std::string& stored) {
+    const auto nanos = pages::Nanoseconds(stored);
+    return static_cast<int64_t>(nanos / 1000 - (nanos % 1000 < 0));
+  };
+  return {"INT96", PageType("INT96", Physical::INT96), Type::TimestampUs(),
+          [](Random& random) { return Raw(static_cast<int64_t>(random() % 86400000000000)) + Raw(static_cast<int32_t>(2440588 - 30000 + random() % 60000)); },
+          [=](const std::string& stored) { return Cast(Moment(micros(stored), 1000000), "TIMESTAMP"); }, [=](const std::string& stored) { return Raw(micros(stored)); }};
 }
 inline detail::Int128 Signed(const std::string& stored, bool high_first) {
   auto wide = stored;
@@ -173,7 +210,8 @@ inline const std::vector<Kind>& Kinds() {
                           Integer<uint8_t, int32_t>("UTINYINT", Type::UInt8, Converted::UINT_8), Integer<uint16_t, int32_t>("USMALLINT", Type::UInt16, Converted::UINT_16),
                           Integer<uint32_t, int32_t>("UINTEGER", Type::UInt32, Converted::UINT_32), Integer<uint64_t, int64_t>("UBIGINT", Type::UInt64, Converted::UINT_64),
                           Floating<float>("FLOAT", Type::Float32), Floating<double>("DOUBLE", Type::Float64), Date(), Timestamp(TimeUnit::Milli), Timestamp(TimeUnit::Micro),
-                          Timestamp(TimeUnit::Nano), Text(true), Text(false), Uuid(), Decimal(9, true), Decimal(18, true)};
+                          Timestamp(TimeUnit::Nano), Timestamp(TimeUnit::Milli, true), Timestamp(TimeUnit::Micro, true), Timestamp(TimeUnit::Nano, true),
+                          Time(TimeUnit::Milli), Time(TimeUnit::Micro), Time(TimeUnit::Nano), HalfFloat(), Int96(), Text(true), Text(false), Uuid(), Decimal(9, true), Decimal(18, true)};
     for (const size_t bytes : {1, 3, 16, 300}) out.push_back(FixedBytes(bytes));
     // Each of these needs another number of bytes, from 1 to 16.
     for (const int precision : {2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38}) out.push_back(Decimal(precision, false));
