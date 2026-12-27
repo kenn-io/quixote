@@ -50,7 +50,10 @@ Int128 Power(int digits) {
 std::vector<std::optional<Int128>> Decimals(int precision, size_t rows, bool few, bool nulls) {
   const Int128 most = Power(precision) - 1;
   std::mt19937_64 random(static_cast<uint64_t>(precision));
-  const auto any = [&] { return static_cast<Int128>((static_cast<unsigned __int128>(random()) << 64 | random()) % (2 * static_cast<unsigned __int128>(most) + 1)) - most; };
+  const auto any = [&] {
+    const auto size = static_cast<Int128>((static_cast<unsigned __int128>(random()) << 64 | random()) % (static_cast<unsigned __int128>(most) + 1));
+    return random() % 2 ? size : -size;
+  };
   std::vector<Int128> pool{0, 1, -1, most, -most};
   for (const int bits : {7, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47, 48, 55, 56, 63, 64, 126})
     for (const Int128 sign : {1, -1})
