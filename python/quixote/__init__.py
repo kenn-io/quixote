@@ -198,7 +198,10 @@ if hasattr(os, "register_at_fork"):
 
 
 def from_arrow(input: object) -> Query:
-    """Import an Arrow PyCapsule array/stream producer on the default Session."""
+    """Import an Arrow PyCapsule array/stream producer on the default Session.
+
+    A query over a table, a frame or a batch can run any number of times, and one over a stream or a reader once.
+    """
     return default_session().from_arrow(input)
 
 

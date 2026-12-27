@@ -18,6 +18,14 @@ void TableWriter::Insert(const Batch&) {
   throw EngineError(ErrorCode::NotImplemented, "the writer of the table does not override TableWriter::Insert()");
 }
 
+void TableWriter::Update(const Batch&) {
+  throw EngineError(ErrorCode::NotImplemented, "the writer of the table does not override TableWriter::Update()");
+}
+
+void TableWriter::Delete(const Batch&) {
+  throw EngineError(ErrorCode::NotImplemented, "the writer of the table does not override TableWriter::Delete()");
+}
+
 namespace {
 // Says that a catalog does not override a function. HostWrite knows the name of the table as it was written.
 struct NotOverridden : EngineError {
@@ -60,7 +68,7 @@ bool HostWrite::Stage(const std::function<bool(const BindContext& context)>& sta
   } catch (const NotOverridden&) {
     supported = false;
   }
-  if (!supported) Fail(pos_, "cannot " + verb_ + " " + shown_ + ": its catalog does not support this", ErrorCode::NotImplemented);
+  if (!supported) Unsupported();
   return staged;
 }
 
@@ -72,12 +80,13 @@ bool HostWrite::Drop() {
   return Stage([&](const BindContext& context) { return transaction_->DropTable(context, Name()); });
 }
 
-void HostWrite::Resolve() {
+void HostWrite::Resolve(WriteKind kind) {
   if (target_) return;
   Stage([&](const BindContext& context) {
-    target_ = transaction_->ResolveWriteTarget(context, Name(), WriteKind::Insert);
+    target_ = transaction_->ResolveWriteTarget(context, Name(), kind);
     return target_.has_value();
   });
+  kind_ = kind;
   if (!target_) Fail(pos_, staged_ ? "the catalog does not find the table that it has just created: " + shown_ : "table does not exist: " + shown_);
   if (!target_->open) Fail(pos_, "the host has returned a target without a function to open it for " + shown_);
   const auto count = target_->schema.fields.size();
@@ -85,6 +94,19 @@ void HostWrite::Resolve() {
     if (column >= count)
       Fail(pos_, "columns_with_default of " + shown_ + " has the number " + std::to_string(column) + ", but the table has " +
                      std::to_string(count) + (count == 1 ? " column" : " columns"));
+  if (kind == WriteKind::Insert) return;
+  if (!target_->rows) Unsupported();
+  if (!detail::QueryAccess::BelongsTo(statement_.session(), *target_->rows))
+    Fail(pos_, "the rows of " + shown_ + " do not belong to this session");
+  const Schema rows = target_->rows->schema();
+  const auto same = [](const Field& a, const Field& b) { return a.name == b.name && a.type == b.type; };
+  if (rows.fields.size() < count || !std::equal(target_->schema.fields.begin(), target_->schema.fields.end(), rows.fields.begin(), same))
+    Fail(pos_, "the rows of " + shown_ + " have to begin with the columns of its schema");
+  if (rows.fields.size() == count) Fail(pos_, "the rows of " + shown_ + " have no column that says which row it is");
+}
+
+void HostWrite::Unsupported() const {
+  Fail(pos_, "cannot " + verb_ + " " + shown_ + ": its catalog does not support this", ErrorCode::NotImplemented);
 }
 
 HostWrite::~HostWrite() {
@@ -105,8 +127,8 @@ std::vector<size_t> HostWrite::Filled(const std::vector<std::optional<size_t>>& 
   return filled;
 }
 
-int64_t HostWrite::Insert(const Query& rows, const Schema& schema, std::vector<size_t> columns, ExecutionOptions options,
-                          const std::function<bool()>& cancelled, bool& error_stands) {
+int64_t HostWrite::Write(const Query& rows, const Schema& schema, std::vector<size_t> columns, ExecutionOptions options,
+                         const std::function<bool()>& cancelled, bool& error_stands) {
   using namespace detail;
   const auto check_cancelled = [&] { if (cancelled()) ThrowCancelled(); };
   check_cancelled();
@@ -127,6 +149,9 @@ int64_t HostWrite::Insert(const Query& rows, const Schema& schema, std::vector<s
   });
   if (!writer_) throw EngineError(ErrorCode::Invalid, "the host has returned no writer for " + shown_);
 
+  const auto give = kind_ == WriteKind::Insert   ? &TableWriter::Insert
+                    : kind_ == WriteKind::Update ? &TableWriter::Update
+                                                 : &TableWriter::Delete;
   uint64_t count = 0;
   std::exception_ptr refused;  // what the host has thrown
   try {
@@ -140,7 +165,7 @@ int64_t HostWrite::Insert(const Query& rows, const Schema& schema, std::vector<s
       const Batch checked = WithSchema(budget, *batch, schema);
       try {
         (void)statement_.AskHost([&](const BindContext&) {
-          RuntimeAccess::GiveRows(statement_.session(), [&] { writer_->Insert(checked); });
+          RuntimeAccess::GiveRows(statement_.session(), [&] { ((*writer_).*give)(checked); });
           return true;
         });
       } catch (...) {

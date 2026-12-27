@@ -63,7 +63,8 @@ def test_integer_kernels(session, t):
     assert run(x.cast(qe.Type.boolean).cast(getattr(qe, str(t)))).equals(
         pa.array([1, int(bool(lo)), None], t))
     for floating in (qe.lit_float32(3.75), qe.lit(3.75)):
-        assert run(floating.cast(getattr(qe, str(t)))).equals(pa.array([3] * 3, t))
+        assert run(floating.cast(getattr(qe, str(t)))).equals(pa.array([4] * 3, t))
+        assert run(floating.cast(getattr(qe, str(t)), rounding="truncate")).equals(pa.array([3] * 3, t))
     for bad in (str(lo-1), str(hi+1), "1x"):
         with pytest.raises(ValueError):
             run(qe.lit(bad).cast(getattr(qe, str(t))))
