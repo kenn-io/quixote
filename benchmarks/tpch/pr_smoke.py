@@ -91,6 +91,11 @@ DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
 DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT = "16GiB"
 DEFAULT_CLICKBENCH_MAX_SPILL_BYTES = "64GiB"
 EXPECTED_CLICKBENCH_QUERIES = 43
+# Rounds of benchmarks/small_queries.py, one process for each side, and with how many threads. This takes about 20 seconds.
+# Four builds of one source, with their code at other addresses, differed by less than 1%.
+SMALL_QUERY_ROUNDS = 30
+SMALL_QUERY_THREADS = (1, 8)
+SMALL_QUERY_LIMIT_PCT = 2.0
 
 _DOCS_ONLY_FILES = frozenset({"LICENSE", "NOTICE", ".gitignore", ".gitattributes"})
 _DOCS_ONLY_PREFIXES = ("docs/", ".github/")
@@ -802,6 +807,37 @@ class QueryComparison:
 
 
 @dataclass(frozen=True)
+class SmallQuery:
+    """A query of benchmarks/small_queries.py: median microseconds of base, and the change of head."""
+
+    query: str
+    threads: int
+    plan_us: float
+    plan_pct: float
+    run_us: float
+    run_pct: float
+
+
+@dataclass(frozen=True)
+class SmallQueries:
+    queries: list[SmallQuery]
+    # The geometric means of the changes.
+    plan_pct: float
+    run_pct: float
+    # How many CPUs others kept busy meanwhile, if that was more than the limit. Then there is no verdict.
+    noise_cpus: float | None = None
+
+    @property
+    def status(self) -> str | None:
+        """Head is "slower" or "faster" if one of the two moved by more than the limit."""
+        if self.noise_cpus is not None:
+            return None
+        if max(self.plan_pct, self.run_pct) > SMALL_QUERY_LIMIT_PCT:
+            return "slower"
+        return "faster" if min(self.plan_pct, self.run_pct) < -SMALL_QUERY_LIMIT_PCT else None
+
+
+@dataclass(frozen=True)
 class SmokeResult:
     status: str  # "no_regression" | "slower" | "faster" | "inconclusive" | "busy" | "failed"
     base_sha: str
@@ -844,6 +880,7 @@ class SmokeResult:
     max_spilled_bytes: int = 0
     harness_modified_note: bool = False
     clickbench: SmokeResult | None = None
+    small_queries: SmallQueries | None = None
 
 
 def _failed_result(
@@ -1169,6 +1206,43 @@ def _combine_suite_results(tpch: SmokeResult, clickbench: SmokeResult) -> SmokeR
     return replace(tpch, status=status, max_other_cpus=max_other, clickbench=clickbench)
 
 
+def compare_small_queries(base: list[dict[str, Any]], head: list[dict[str, Any]]) -> SmallQueries:
+    """Compare the reports of benchmarks/small_queries.py, one for each round.
+
+    Head is compared with base within each round. A processor can get 40% faster in the middle of these rounds, as soon as
+    it has been busy for some time, and then the median over all rounds of one side can be a slow round, and that of the
+    other a fast one.
+    """
+
+    def compare(threads: str, query: str, part: str) -> tuple[float, float]:
+        rounds = [(b[threads][query][part], h[threads][query][part]) for b, h in zip(base, head, strict=True)]
+        return statistics.median(before for before, _ in rounds), statistics.median(after / before for before, after in rounds)
+
+    def percent(ratio: float) -> float:
+        return round((ratio - 1.0) * 100.0, 2)
+
+    queries, plan, run = [], [], []
+    for threads in base[0]:
+        for query in base[0][threads]:
+            plan_us, plan_ratio = compare(threads, query, "plan")
+            run_us, run_ratio = compare(threads, query, "run")
+            queries.append(SmallQuery(query, int(threads), plan_us, percent(plan_ratio), run_us, percent(run_ratio)))
+            plan.append(plan_ratio)
+            run.append(run_ratio)
+    return SmallQueries(queries, percent(statistics.geometric_mean(plan)), percent(statistics.geometric_mean(run)))
+
+
+def _with_small_queries(result: SmokeResult, small: SmallQueries | None) -> SmokeResult:
+    if small is None:
+        return result
+    status = result.status
+    if small.status == "slower" and status in ("no_regression", "faster"):
+        status = "slower"
+    elif small.status == "faster" and status == "no_regression":
+        status = "faster"
+    return replace(result, status=status, small_queries=small)
+
+
 def scrub_text(text: str, *, redact_paths: list[Path] | None = None) -> str:
     """Redact local filesystem paths and neutralize GitHub @mentions before posting."""
     cleaned = text
@@ -1216,6 +1290,7 @@ def _fmt_headline(result: SmokeResult) -> str:
     measured = [(name, s, s.total_delta_pct) for name, s in suites if s.total_delta_pct is not None]
     flagged_slower = sum(len(s.regressed_queries) for _, s, _ in measured)
     flagged_faster = sum(len(s.improved_queries) for _, s, _ in measured)
+    small = result.small_queries.status if result.small_queries is not None else None
     # Only a suite's own total counts here. In a combined result the TPC-H `status` is the
     # verdict of both suites, so it says nothing about the TPC-H total.
     if any(s.total_status == "slower" for _, s, _ in measured):
@@ -1226,10 +1301,14 @@ def _fmt_headline(result: SmokeResult) -> str:
         verdict = "faster"
     elif flagged_faster:
         verdict = f"{flagged_faster} quer{'y' if flagged_faster == 1 else 'ies'} faster"
-    elif result.status == "faster":
+    elif result.status == "faster" and small != "faster":
         verdict = "faster"
     else:
         verdict = "no regression"
+    if small == "slower":
+        verdict = f"{verdict}, small queries slower" if verdict.endswith("slower") else "small queries slower"
+    elif small == "faster" and verdict == "no regression":
+        verdict = "small queries faster"
     if cb is None:
         totals = [f"total {_fmt_change(pct)}" for _, _, pct in measured]
     else:
@@ -1249,6 +1328,25 @@ def _fmt_noise(result: SmokeResult) -> list[str]:
     busy = [s.machine_other_cpus for _, s in suites if s.machine_other_cpus is not None]
     machine = f"; other work kept {statistics.mean(busy):.1f} CPUs of the whole machine busy" if busy else ""
     return [f"- **Noise:** rounds of the base lie up to {' and '.join(parts)} apart{machine}"]
+
+
+def _render_small_queries(small: SmallQueries | None) -> list[str]:
+    if small is None:
+        return []
+    noise = f" (no verdict: other work kept {small.noise_cpus:.1f} CPUs busy)" if small.noise_cpus is not None else ""
+    lines = [
+        f"- **Small queries:** plan {_fmt_change(small.plan_pct)}, run {_fmt_change(small.run_pct)}{noise}",
+        "",
+        f"<details><summary>{len({q.query for q in small.queries})} queries over 1,000 rows, in µs</summary>",
+        "",
+        "| Query | Threads | Plan, base | Head | Run, base | Head |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for q in small.queries:
+        lines.append(
+            f"| {q.query} | {q.threads} | {q.plan_us:.1f} | {_fmt_change(q.plan_pct)} | {q.run_us:.1f} | {_fmt_change(q.run_pct)} |"
+        )
+    return [*lines, "", "</details>", ""]
 
 
 def _fmt_mib(num_bytes: int) -> str:
@@ -1432,6 +1530,7 @@ def render_comment(
             lines.append("- **Detail:** deferred because other processes kept the pinned cores busy.")
             return "\n".join(lines) + "\n"
         lines.extend(_fmt_noise(result))
+        lines.extend(_render_small_queries(result.small_queries))
         lines.extend(
             _render_suite_metrics(
                 result, mover_pct=mover_pct, mover_ms=mover_ms, redact_paths=redact_paths, is_clickbench=False
@@ -1462,6 +1561,7 @@ def render_comment(
     if cb.harness_modified_note:
         lines.append("- **Note:** this PR modifies `benchmarks/clickbench/`; both revisions ran with the baseline runner's queries.")
     lines.extend(_fmt_noise(result))
+    lines.extend(_render_small_queries(result.small_queries))
 
     tpch_section = replace(result, status="no_regression" if result.status == "failed" and result.base_total_ms is not None else result.status)
     lines.extend([
@@ -2149,6 +2249,20 @@ def _run_clickbench_once(
     return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
 
 
+def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
+    """Run benchmarks/small_queries.py once with the build in `worktree_dir`."""
+    script = REPO_ROOT / "benchmarks" / "small_queries.py"
+    cmd = ["uv", "run", "--no-project", "--active", "python", str(script), "--threads", *map(str, SMALL_QUERY_THREADS)]
+    if cpus:
+        cmd = ["numactl", f"--physcpubind={','.join(map(str, cpus))}", f"--membind={numa_node}", *cmd]
+    env = _sandboxed_env({"VIRTUAL_ENV": str((worktree_dir / ".venv").resolve())})
+    try:
+        out = _run_checked(cmd, cwd=worktree_dir, env=env, timeout=60).stdout
+    except TimeoutError as exc:
+        raise BuildPhaseError("eval_timeout", "small_queries.py did not end within a minute") from exc
+    return json.loads(out.splitlines()[-1])
+
+
 def default_host_label() -> str:
     return f"{sys.platform}-{platform.machine()}"
 
@@ -2404,8 +2518,10 @@ def run_paired_comparison(
     head_checkout_sha = eval_head_sha or head_sha
     merged_sha = head_checkout_sha if head_checkout_sha != head_sha else None
 
+    small_queries: SmallQueries | None = None
+
     def _tag(res: SmokeResult) -> SmokeResult:
-        return replace(res, merged_sha=merged_sha, base_label=base_label)
+        return _with_small_queries(replace(res, merged_sha=merged_sha, base_label=base_label), small_queries)
 
     pinned_cpus: list[int] = []
     if pin == "physical":
@@ -2484,6 +2600,42 @@ def run_paired_comparison(
                     detail=str(exc),
                 )
             )
+
+    small_reports: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
+    before_step()
+    # On fast and slow cores in turns, such a query takes one time or the other.
+    small_cpus = tpch_cpus.equal_cores(pinned_cpus, max(SMALL_QUERY_THREADS))
+    small_watched = tpch_cpus.monitored_cpus(small_cpus)
+    # Around all processes, because each of them is too short to count what others do.
+    small_started = time.monotonic()
+    small_busy = tpch_cpus.busy_cpu_seconds(small_watched)
+    small_own = tpch_cpus.children_cpu_seconds()
+    for idx in range(SMALL_QUERY_ROUNDS):
+        for side_name, wt in (("base", wt_base), ("head", wt_head))[:: -1 if idx % 2 else 1]:
+            try:
+                report = _run_small_queries(wt, cpus=small_cpus, numa_node=numa_node)
+            except Exception as exc:
+                return _tag(
+                    _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase=exc.phase if isinstance(exc, BuildPhaseError) else "eval",
+                        detail=f"small queries: {exc}",
+                    )
+                )
+            small_reports[side_name].append(report)
+    small_queries = compare_small_queries(small_reports["base"], small_reports["head"])
+    small_other = _other_cpus(
+        small_watched, small_busy, tpch_cpus.children_cpu_seconds() - small_own, max(time.monotonic() - small_started, 1e-6)
+    )
+    if max_other_cpus is not None and small_other is not None and small_other > max_other_cpus:
+        small_queries = replace(small_queries, noise_cpus=round(small_other, 2))
 
     base_reports: list[dict[str, Any]] = []
     head_reports: list[dict[str, Any]] = []
