@@ -753,14 +753,38 @@ static void ReplacedDataReleasesOutsideLocks(struct AdbcConnection* conn) {
   CHECK(reentered);
 }
 
-static void ReleaseOrder(struct AdbcDatabase* db, struct AdbcConnection* conn) {
-  struct AdbcStatement stmt = {0};
-  OK(driver.StatementNew(conn, &stmt, &ok_error));
+/* A connection can be released before its statements, and then the database. The driver manager forgets the driver at the
+   first release of a connection, whatever that returns, and frees something else at a second one. */
+static void ReleaseOrder(struct AdbcDatabase* open_db) {
+  struct AdbcDatabase db = {0};
+  struct AdbcConnection conn = {0};
+  struct AdbcStatement reading = {0}, idle = {0};
+  struct ArrowArrayStream stream = {0};
+  struct ArrowArray batch = {0};
   struct AdbcError error = ADBC_ERROR_INIT;
-  CHECK(driver.ConnectionRelease(conn, &error) == ADBC_STATUS_INVALID_STATE);
+  OK(driver.DatabaseNew(&db, &ok_error));
+  OK(driver.DatabaseInit(&db, &ok_error));
+  OK(driver.ConnectionNew(&conn, &ok_error));
+  OK(driver.ConnectionInit(&conn, &db, &ok_error));
+  OK(driver.StatementNew(&conn, &idle, &ok_error));
+  OK(driver.StatementNew(&conn, &reading, &ok_error));
+  OK(driver.StatementSetSqlQuery(&reading, "SELECT range AS x FROM range(1000000)", &ok_error));
+  OK(driver.StatementExecuteQuery(&reading, &stream, NULL, &ok_error));
+  CHECK(stream.get_next(&stream, &batch) == 0 && batch.release);
+  batch.release(&batch);
+  CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_INVALID_STATE);
   error.release(&error);
-  OK(driver.StatementRelease(&stmt, &ok_error));
-  CHECK(driver.DatabaseRelease(db, &error) == ADBC_STATUS_INVALID_STATE);
+  OK(driver.ConnectionRelease(&conn, &ok_error));
+  CHECK(!conn.private_data);
+  OK(driver.StatementSetSqlQuery(&idle, "SELECT 1", &ok_error));
+  CHECK(driver.StatementExecuteQuery(&idle, NULL, NULL, &error) != ADBC_STATUS_OK && strstr(error.message, "closed"));
+  error.release(&error);
+  OK(driver.DatabaseRelease(&db, &ok_error));
+  OK(driver.StatementRelease(&idle, &ok_error));
+  OK(driver.StatementRelease(&reading, &ok_error));
+  stream.release(&stream);
+  /* That has not touched another database. */
+  CHECK(driver.DatabaseRelease(open_db, &error) == ADBC_STATUS_INVALID_STATE);
   error.release(&error);
 }
 
@@ -1262,7 +1286,7 @@ int main(void) {
   ReplacedDataReleasesOutsideLocks(&conn);
   InvalidUnalignedAndExtensionParams(&conn);
   SharedDatabaseCatalog(&db);
-  ReleaseOrder(&db, &conn);
+  ReleaseOrder(&db);
 
   OK(driver.ConnectionRelease(&conn, &ok_error));
   OK(driver.DatabaseRelease(&db, &ok_error));
