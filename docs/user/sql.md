@@ -697,7 +697,9 @@ specification under `QUALIFY`.
 ### Grouping and aggregates
 
 - `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list
-  that references an input column outside subqueries. Unlike DuckDB, an
+  that references an input column, also from inside a subquery. If you list the
+  keys yourself, give a subquery by its position or alias, as in `GROUP BY 1`. A
+  repeated subquery does not count as the same key. Unlike DuckDB, an
   expression that combines a grouped key with an aggregate (such as
   `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
   selected.
