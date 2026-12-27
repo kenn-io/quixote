@@ -111,8 +111,9 @@ def value_text(value, nested=False):
 
 
 def rows_of(table):
+    """The name and the type of each column, and the rows."""
     columns = [[value_text(value) for value in column] for column in table.columns]
-    names = [f"{quote(field.name, False)} {quote(type_name(field.type), False)}" for field in table.schema]
+    names = [(quote(field.name, False), quote(type_name(field.type), False)) for field in table.schema]
     return names, [list(row) for row in zip(*columns)]
 
 
@@ -137,12 +138,13 @@ class DuckDB:
         return ""
 
     def same_names(self, ours, theirs):
-        """It has no types with 64-bit offsets. And a number such as 1 is an INTEGER."""
-        def words(name):
-            return re.findall(r"\w+|\W", re.sub(r"\blarge_(utf8|binary|list)\b", r"\1", name))
-        return len(ours) == len(theirs) and all(
-            len(words(a)) == len(words(b)) and all(x == y or (x, y) == ("int64", "int32") for x, y in zip(words(a), words(b)))
-            for a, b in zip(ours, theirs))
+        """It has no types with 64-bit offsets. And a number such as 1 is an INTEGER. The names of columns and fields have to be the same."""
+        def words(kind):
+            return re.findall(r"\w+(?:: )?|\W", re.sub(r"\blarge_(utf8|binary|list)\b(?!: )", r"\1", kind))
+        def same(ours, name, kind):
+            a, b = words(ours.removeprefix(name + " ")), words(kind)
+            return ours.startswith(name + " ") and len(a) == len(b) and all(x == y or (x, y) == ("int64", "int32") for x, y in zip(a, b))
+        return len(ours) == len(theirs) and all(same(a, *b) for a, b in zip(ours, theirs))
 
 
 class Quixote:
@@ -175,7 +177,7 @@ class Quixote:
         return "" if isinstance(error, kind) and test["error"] in str(error) else f"another error: {error!r}"
 
     def same_names(self, ours, theirs):
-        return ours == theirs
+        return ours == [" ".join(column) for column in theirs]
 
 
 class QuixoteFiles(Quixote):
@@ -206,6 +208,7 @@ class QuixoteFiles(Quixote):
                     self.files += 1
                     path = f"{self.folder.name}/{self.files}.parquet"
                     pq.write_table(table, path, **self.form)
+                    path = path.replace("'", "''")
                     self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {quoted} AS SELECT * FROM read_parquet('{path}')")
         return self.copies
 
@@ -222,6 +225,8 @@ class QuixoteFiles(Quixote):
 
 def difference(engine, test):
     """What the engine does otherwise, or nothing."""
+    if "same" in test:
+        return "`query same` is for generated tests, which only the test program runs. Give this query an answer"
     try:
         if "answer" in test:
             names, rows = rows_of(engine.query(test["sql"]))
@@ -237,7 +242,7 @@ def difference(engine, test):
         return "" if count is None or test.get("count", count) == count else f"{engine.name} changes {count} rows and not {test['count']}"
     expected_names, *expected = test["answer"] or [[]]
     if not engine.same_names(expected_names, names):
-        return f"other names or types\n    file:   {'  '.join(expected_names)}\n    engine: {'  '.join(names)}"
+        return f"other names or types\n    file:   {'  '.join(expected_names)}\n    engine: {'  '.join(map(' '.join, names))}"
     if test["rowsort"]:
         expected, rows = sorted(expected), sorted(rows)
     if expected == rows:

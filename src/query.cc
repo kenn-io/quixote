@@ -324,7 +324,7 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   };
   if (data.input->table) {
     const auto rows = MostRows(*data.plan, *data.input->table);
-    return rows ? enough(*rows, kRowsPerContext) : contexts;
+    return rows ? enough(*rows, RowsPerContext()) : contexts;
   }
   if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();
@@ -648,7 +648,7 @@ Query Query::Sort(std::vector<SortKey> keys) const {
     return detail::BindSort(plan, keys);
   }));
 }
-const Schema& Query::schema() const noexcept { return data_->plan->schema; }
+const Schema& Query::schema() const& noexcept { return data_->plan->schema; }
 
 namespace {
 // Writes a plan as text. A part with several readers stands in the text once for each of them. If parts
@@ -806,7 +806,7 @@ ResultStream::ResultStream(std::unique_ptr<detail::StreamData> data) : data_(std
 ResultStream::~ResultStream() = default;
 ResultStream::ResultStream(ResultStream&&) noexcept = default;
 ResultStream& ResultStream::operator=(ResultStream&&) noexcept = default;
-const Schema& ResultStream::schema() const {
+const Schema& ResultStream::schema() const& {
   if (!data_) throw EngineError(ErrorCode::Invalid, "stream was moved");
   return data_->schema;
 }

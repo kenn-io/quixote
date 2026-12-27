@@ -30,7 +30,7 @@ def test_the_same_answers(tmp_path):
         {"sql": "CREATE TABLE t AS SELECT * FROM (VALUES (1::BIGINT, 'a'), (2, NULL)) AS v(i, s)", "count": 2},
         query("SELECT i, s FROM t ORDER BY i DESC", ("i int64", "s utf8"), ("2", "NULL"), ("1", "a")),
         query("SELECT i FROM t", ("i int64",), ("2",), ("1",), rowsort=True),
-        query("SELECT 7 AS x, [7] AS y", ("x int64", "y list<item: int64>"), ("7", "[7]")),
+        query("SELECT 7 AS x, [7] AS y, {'int64': 7} AS \"int64 z\"", ("x int64", "y list<item: int64>", "int64 z struct<int64: int64>"), ("7", "[7]", "{int64: 7}")),
         query("SELECT 1 / 4 AS x, 1e300 AS y, 0.1::FLOAT AS z", ("x float64", "y float64", "z float32"), ("0.25", "1e+300", "0.1")),
         {"sql": "SELECT CAST('a' AS INTEGER)", "kind": "Invalid", "error": "our own words"},
         query("SELECT 1::INTEGER AS x", ("x int32",), ("2",), duckdb_differs="A reason."))
@@ -44,6 +44,9 @@ def test_the_same_answers(tmp_path):
     (query("SELECT 1::BIGINT AS x", ("x int32",), ("1",)), "other names or types"),
     (query("SELECT 1 AS x", ("x int16",), ("1",)), "other names or types"),
     (query("SELECT 1 AS y", ("x int64",), ("1",)), "other names or types"),
+    (query("SELECT 1 AS int32", ("int64 int64",), ("1",)), "other names or types"),
+    (query("SELECT {'int32': 1} AS x", ("x struct<int64: int64>",), ("{int64: 1}",)), "other names or types"),
+    (query("SELECT {'utf8': 1} AS x", ("x struct<large_utf8: int64>",), ("{large_utf8: 1}",)), "other names or types"),
     (query("SELECT 1 AS x", ("x int64",), ("1",), ("1",)), "1 rows, and 2 in the file"),
     (query("SELECT nothing", ("x int64",), ("1",)), "DuckDB fails"),
     (query("SELECT 1 AS x", ("x int64",), ("1",), duckdb_differs="A reason."), "leave out `skipif duckdb`"),
@@ -67,10 +70,19 @@ def test_values_at_the_limits_and_odd_names(tmp_path, engine):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_tables_can_come_from_parquet_files(tmp_path):
+def test_a_query_without_an_answer_is_not_for_this_folder(tmp_path):
+    result = compare(tmp_path, {"sql": "SELECT 1 AS x", "same": True, "rowsort": True, "answer": []})
+    assert result.returncode == 1 and "Give this query an answer" in result.stdout
+
+
+def test_tables_can_come_from_parquet_files(tmp_path, monkeypatch):
     pytest.importorskip("quixote")
     if not os.getenv("QUIXOTE_TEST_PARQUET"):
         pytest.skip("requires Parquet")
+    folder = tmp_path / "it's a folder"
+    folder.mkdir()
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(folder))
     tests = [
         {"sql": "CREATE TABLE t AS SELECT * FROM (VALUES (1, 12.50::DECIMAL(12, 2)), (2, NULL)) AS v(i, d)", "count": 2},
         {"sql": "CREATE VIEW w AS SELECT d FROM t"}, {"sql": "CREATE TEMP TABLE w AS SELECT 5 AS x"},

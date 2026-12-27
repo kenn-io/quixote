@@ -464,7 +464,9 @@ is special about some of them.
   decimal. With `OVER`, both return `DECIMAL(38, 0)`.
 - `CAST` and `::` round as in DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
-  ties away from zero. Python and C++ `cast()` still truncate toward zero.
+  ties away from zero. `cast()` in Python and `Cast()` in C++ do the same.
+- `INT8` is an error, because it means one byte in some systems and eight in DuckDB and
+  PostgreSQL. Use `TINYINT` for one byte and `BIGINT` for eight.
 - A cast from `DOUBLE` or `REAL` to a decimal gives the decimal nearest to the
   exact value of the number, up to all 38 digits. This differs from DuckDB:
   `0.75::DOUBLE::DECIMAL(38, 26)` is exactly 0.75 here and 0.75000000000000007868514304
@@ -517,7 +519,8 @@ is special about some of them.
   and a value that does not fit it is an error. Casting a `TIMESTAMP` to
   `DATE` or `TIME` always floors to the target unit (including nanosecond values
   within 500 ns of a boundary, where DuckDB rounds through microsecond
-  timestamps). Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
+  timestamps). So does a cast to `DATE64`, which gives whole days.
+  Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
   Comparing a `DATE` or `TIMESTAMP` column with a `VARCHAR` column requires an
   explicit `CAST` (quoted string literals still coerce directly).
 - `current_date` (`today()`, `current_date()`) returns the UTC `DATE` and
