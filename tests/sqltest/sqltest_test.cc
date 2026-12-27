@@ -195,6 +195,8 @@ void TestLoops() {
   Fails(query, 2, "no loop sets ${x}");
   Fails("foreach y 1 2\n\n" + query + "endloop\n", 4, "no loop sets ${x}");
   Fails("foreach x 1 2\n\n" + query + "endloop\n\n" + query, 12, "no loop sets ${x}");
+  Passes("query\nSELECT '${folder}/x' LIKE '%quixote sqltest%/x' AS x\n----\nx boolean\ntrue\n");
+  Fails("foreach folder 1 2\n\nquery\nSELECT ${folder} AS x\n----\nx int64\n1\n\nendloop\n", 1, "${folder} is the folder of the run");
   Fails("foreach x 1 2\n\nforeach x 3 4\n\n" + query + "endloop\n\nendloop\n", 3, "an outer loop has the name x");
 }
 

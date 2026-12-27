@@ -76,9 +76,10 @@ class File:
         if self.duckdb:
             self.duckdb.execute("SET TimeZone = 'UTC'")  # The files are the same on every machine.
 
-    def statement(self, sql):
-        self.parts.append(f"statement ok\n{sql}\n")
-        if self.duckdb:
+    def statement(self, sql, count=None, theirs=True):
+        """A statement that works, and changes `count` rows. Without `theirs` DuckDB does not run it, which is for a template that knows all answers."""
+        self.parts.append(f"statement {'ok' if count is None else f'count {count}'}\n{sql}\n")
+        if self.duckdb and theirs:
             self.duckdb.execute(sql)
 
     def table(self, name, columns, rows):

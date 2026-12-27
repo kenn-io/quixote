@@ -89,6 +89,8 @@ Some templates write Parquet files that their tests read, so `sqltest` has to be
 itself: statistics, pages and row groups. The check script with `quixote-parquet` is for the other thing: it reads the tables of every
 test in many small batches.
 
+A statement such as `COPY` can write to `${folder}`, an empty folder that each run of a file has for itself.
+
 ## What a file can say
 
 Each file starts with an empty database. A line that begins with `#` is a comment.
