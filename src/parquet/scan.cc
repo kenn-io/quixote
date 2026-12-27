@@ -640,9 +640,9 @@ struct Context {
   ReadAheadPolicy blocking_io;
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
-  // In which round of State::fitting_ its part began, and what has happened since. See State::Measure().
-  uint32_t round = 0;
-  bool gave_rows = false, measured = false;
+  // In which round of State::fitting_ its part began, in which one it has been measured, and whether its part has given rows.
+  uint32_t round = 0, measured = 0;
+  bool gave_rows = false;
   bool counted = false;  // In State::readers_.
 #if defined(__APPLE__)
   bool initial_prepare = true, range_read = false, has_body = false;
@@ -688,9 +688,11 @@ class State final : public ScanState {
   Part NextPart(bool larger) const;
   // Takes exactly this part. False if another reader has done so.
   bool Claim(Context&, const Part&);
+  // Only the first so many contexts read at once, 0 before one has looked. What has been measured counts for one round.
+  struct Fitting { uint32_t contexts = 0, round = 0; };
   // Whether this context may begin that part.
   bool HasRoom(std::size_t index, Context&, const Range&);
-  void NoteUsed() noexcept;
+  void BeginRound(Fitting& now, uint32_t contexts);
   void Measure(QueryState&, Context&);
   uint64_t Needs(const Range&) const;
   void CheckUnopened(const Context&);
@@ -809,12 +811,9 @@ class State final : public ScanState {
   // One for each thread, but no more than there are parts to read. Any other one has nothing to do.
   std::pmr::vector<Context> contexts_;
   const size_t threads_;  // The memory is shared among all of them, also if they do not read.
-  // Only the first so many contexts read at once, see HasRoom(). 0 before one has looked. With each change a new round begins.
-  struct Fitting { uint32_t contexts = 0, round = 0; };
   std::atomic<Fitting> fitting_{};
   std::atomic<uint64_t> largest_{0};     // What a part needs at most so far, by the estimate.
-  std::atomic<uint32_t> measured_{0};    // The parts of this round that have been measured, see Measure().
-  std::atomic<uint64_t> most_used_{0};   // The most memory that the query had in use in this round.
+  std::atomic<uint32_t> measured_{0};    // The contexts that have been at work in this round, see Measure().
   std::atomic<uint32_t> readers_{0};     // Those that read files of the application. Only for WindowBytes().
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
@@ -2101,15 +2100,19 @@ bool State::HasRoom(std::size_t index, Context& context, const Range& range) {
       if (larger) fits = static_cast<uint32_t>(std::clamp<uint64_t>(room / (2 * needs), 1, fits));
       else fits -= (fits + 3) / 4;
     }
-    if (fitting_.compare_exchange_strong(now, {fits, now.round + 1}, std::memory_order_seq_cst)) {
-      now = {fits, now.round + 1};
-      measured_.store(0, std::memory_order_relaxed);
-      most_used_.store(0, std::memory_order_relaxed);
-    }
+    BeginRound(now, fits);
     for (auto largest = largest_.load(std::memory_order_relaxed); largest < needs && !largest_.compare_exchange_weak(largest, needs, std::memory_order_seq_cst);) {}
   }
   context.round = now.round;
   return index < now.contexts;
+}
+
+// Sets `now` to what is there afterwards.
+void State::BeginRound(Fitting& now, uint32_t contexts) {
+  if (!fitting_.compare_exchange_strong(now, {contexts, now.round + 1}, std::memory_order_seq_cst)) return;
+  now = {contexts, now.round + 1};
+  measured_.store(0, std::memory_order_relaxed);
+  budget_->state()->most_used.store(0, std::memory_order_relaxed);
 }
 
 uint64_t State::Needs(const Range& range) const {
@@ -2118,25 +2121,23 @@ uint64_t State::Needs(const Range& range) const {
   return kReader + plan_.ReaderBytes(plan_.metadata.groups[range.group], selected_, range.end - range.begin);
 }
 
-void State::NoteUsed() noexcept {
-  const auto used = budget_->state()->Used();
-  for (auto most = most_used_.load(std::memory_order_relaxed); most < used && !most_used_.compare_exchange_weak(most, used, std::memory_order_relaxed);) {}
-}
-
-// Once as many parts as contexts may read have given their first rows, and the next stage has worked on these, all of them have
-// been at work. What the query held at most in that time grows no faster than their number.
+// When a context comes back after the first rows of its part, the next stage has worked on these. So the context has held all that
+// one needs. What the query held at most, shared among those that have come back, is then enough for each, and rather too much
+// while others are still at their first rows.
 void State::Measure(QueryState& query, Context& context) {
-  context.measured = true;
+  context.measured = context.round;
   auto now = fitting_.load(std::memory_order_seq_cst);
   if (now.contexts >= contexts_.size() || context.round != now.round) return;
-  NoteUsed();
-  if (measured_.fetch_add(1, std::memory_order_acq_rel) + 1 < now.contexts) return;
-  measured_.store(0, std::memory_order_relaxed);
-  const auto most = std::max<uint64_t>(most_used_.exchange(0, std::memory_order_relaxed), 1);
-  const auto fits = static_cast<uint32_t>(std::min(double(contexts_.size()), now.contexts * (0.75 * double(budget_->state()->limit)) / double(most)));
+  const auto readers = measured_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  const auto& state = *budget_->state();
+  const auto most = std::max({state.most_used.load(std::memory_order_relaxed), state.Used(), uint64_t{1}});
+  const auto fits = static_cast<uint32_t>(std::min(double(contexts_.size()), readers * (0.75 * double(state.limit)) / double(most)));
   // Each change wakes all that wait, so a small one is not worth it.
-  if (fits < now.contexts + (now.contexts + 3) / 4) return;
-  if (fitting_.compare_exchange_strong(now, {fits, now.round + 1}, std::memory_order_seq_cst)) query.Wake();
+  if (fits >= now.contexts + (now.contexts + 3) / 4) {
+    if (fitting_.compare_exchange_strong(now, {fits, now.round}, std::memory_order_seq_cst)) query.Wake();
+  } else if (readers >= now.contexts) {
+    BeginRound(now, now.contexts);  // The next parts may take less.
+  }
 }
 
 // Lets each column of a context read just the pages of `selection`, as far as the index names them.
@@ -2581,7 +2582,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (IsReading(index)) return {ScanStatus::Waiting, {}, 0};
   const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
   // It comes back after its first rows, or no row of its part has passed.
-  if (auto& context = contexts_[index]; context.active && !context.measured && (context.gave_rows || new_range)) Measure(query, context);
+  if (auto& context = contexts_[index]; context.active && context.measured != context.round && (context.gave_rows || new_range)) Measure(query, context);
   auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
   // result has been read, so it is good if the file still has its old content.
@@ -2591,8 +2592,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     return result;
   }
   auto& context = contexts_[index];
-  if (result.status == ScanStatus::Ready && !std::exchange(context.gave_rows, true) &&
-      fitting_.load(std::memory_order_relaxed).contexts < contexts_.size()) NoteUsed();
+  if (result.status == ScanStatus::Ready) context.gave_rows = true;
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged(context.file->path());
   if (result.status != ScanStatus::Finished) CheckUnopened(context);
   if (plan_.hidden && work.count_hidden) result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
@@ -2832,7 +2832,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
             &dictionary_tests_[slot].plan, dictionary_tests_[slot].simple ? group.rows : group.rows / 16);
     }
     context.active = true;
-    context.gave_rows = context.measured = false;
+    context.gave_rows = false;
     context.skips_index = SkipsIndex(context);
     const bool indexed = group.indexed && !context.skips_index;
     const bool use_bounds = !nested_selected_ && indexed &&

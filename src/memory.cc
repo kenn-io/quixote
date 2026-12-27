@@ -405,6 +405,7 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     ReleaseWorking(bytes);
     throw EngineError(ErrorCode::Invalid, "query budget is closed");
   }
+  RecordPeak(most_used, usage);
   auto told = ReadAnnounced();
   if (told.own < usage) {
     Announce();
