@@ -752,7 +752,7 @@ void Refused(Files& files) {
     for (const std::string sign : {"", "-"}) {
       const auto limit = "1" + std::string(static_cast<size_t>(precision), '0');
       for (const std::string& value : precision < 18 ? std::vector{limit, std::string("79228162514264337593543950336")} : std::vector{limit})
-        refuse("'" + sign + value + "'::DECIMAL(38, 0)", Type::Decimal128(precision, 2), ErrorCode::Invalid, "decimal value exceeds its precision");
+        refuse("CASE WHEN i = 1 THEN '" + sign + value + "' ELSE '123' END::DECIMAL(38, 0)", Type::Decimal128(precision, 2), ErrorCode::Invalid, "decimal value exceeds its precision");
     }
   // Whatever lies under a null does not count.
   const auto wrong = As(files.Make(3, {}, "CASE WHEN i = 1 THEN '79228162514264337593543950336' ELSE '123' END::DECIMAL(38, 0)"), Type::Decimal128(9, 2));
