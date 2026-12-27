@@ -2115,22 +2115,19 @@ void OffsetsOfLongLimits() {
   }
 }
 
-// The projection makes its own columns, which count towards the memory limit, and hands on its rows in order. So the memory
-// runs short in the middle of a batch, and equal rows end up in different files.
+// The projection makes a text of its own, which counts towards the memory limit, and hands on its rows in order. So the memory
+// runs short in the middle of a batch, and equal rows end up in different files. A value made from numbers alone would be
+// computed only after the sort.
 void EqualRowsKeepTheirOrderInDifferentFiles() {
   constexpr int64_t kRows = 40'000;
   const auto folder = MakeTestDirectory("quixote-sort-equal-rows");
   {
     const auto runtime = MakeTestRuntime({1, 1, 64 << 20, folder});
     Session session(runtime, 32 << 20);
-    const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
-    std::vector<Cell> keys, ids;
-    for (int64_t row = 0; row < kRows; ++row) {
-      keys.push_back(row / 3000);
-      ids.push_back(row);
-    }
-    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, ids})}))
-        .Select({Col("k").Add(Lit(int64_t{0})).Alias("k"), Col("id").Add(Lit(int64_t{0})).Alias("id")}).Limit(1'000'000);
+    std::vector<Cell> keys;
+    for (int64_t row = 0; row < kRows; ++row) keys.push_back(row / 3000);
+    session.RegisterTable("t", session.Sql("SELECT i // 3000 AS k, i AS id, 'a text of 16 byt' AS s FROM range(" + std::to_string(kRows) + ") r(i)").Collect());
+    const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t");
     for (const uint64_t limit : {600, 2000, 5000}) {
       const auto expected = StableOrder(keys, true, true, limit);
       const auto spilled = runtime->stats().total_spilled_bytes;

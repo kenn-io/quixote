@@ -6490,10 +6490,8 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
 
 // Computes a select list after the ORDER BY with a LIMIT that is above it, and so for the rows that are left. An error in
 // another row is not reported. The sort then carries the columns that the list reads, which costs next to nothing as long as
-// they stay where they are. `plans` go from the consumer to the source.
-void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& source) {
-  if (plans.size() < 3) return;
-  const size_t at = plans.size() - 3;
+// they stay where they are. `plans` go from the consumer to the source, and `at` is the place of the LIMIT.
+void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& source, size_t at) {
   const auto limit = plans[at], sort = plans[at + 1], select = plans[at + 2];
   const auto plain = [](const BoundPlan& plan) {
     return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && !plan.emit_row_position && plan.distinct == BoundPlan::Distinct::None;
@@ -6501,6 +6499,8 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
   if (!limit->row_limit || !plain(*limit) || !limit->order.empty() || !limit->predicates.empty() || !IsPassThroughValues(*limit, sort->schema) ||
       sort->order.empty() || sort->row_limit || !plain(*sort) || !sort->predicates.empty() || !IsPassThroughValues(*sort, select->schema) ||
       !plain(*select) || !select->order.empty() || select->row_limit) return;
+  const bool first = at + 3 == plans.size();
+  const auto& input = (first ? source.schema : plans[at + 3]->schema).fields;
   std::vector<bool> moves(select->values.size());
   for (size_t v = 0; v < moves.size(); ++v) {
     const auto& value = *select->values[v];
@@ -6508,8 +6508,8 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
         std::ranges::any_of(sort->order, [&](const auto& key) { return key.column == v; })) continue;
     // A text or a list can be far larger than what is computed from it. And a scan gets the columns of many winners later,
     // from many places of the file.
-    bool wide = source.scan && *limit->row_limit + limit->row_offset > kLateTopKMaxRows;
-    VisitColumnRefs(value, [&](size_t c) { wide = wide || source.schema.fields[c].type.has_byte_offsets() || source.schema.fields[c].type.is_nested(); });
+    bool wide = first && source.scan && *limit->row_limit + limit->row_offset > kLateTopKMaxRows;
+    VisitColumnRefs(value, [&](size_t c) { wide = wide || input[c].type.has_byte_offsets() || input[c].type.is_nested(); });
     moves[v] = !wide || CanFailOnAnyRow(value);
   }
   if (std::ranges::none_of(moves, std::identity{})) return;
@@ -6522,20 +6522,20 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
     below.values.push_back(std::move(value));
     return below.values.size() - 1;
   };
-  std::vector<std::shared_ptr<const BoundExpr>> list(moves.size()), inputs(source.schema.fields.size());
+  std::vector<std::shared_ptr<const BoundExpr>> list(moves.size()), inputs(input.size());
   std::vector<size_t> kept(moves.size());
   for (size_t v = 0; v < moves.size(); ++v) {
     if (moves[v]) continue;
     const auto& value = select->values[v];
     kept[v] = add(select->schema.fields[v], value);
     list[v] = column(select->schema.fields[v], kept[v]);
-    if (value->op == Op::Column && !inputs[value->column]) inputs[value->column] = column(source.schema.fields[value->column], kept[v]);
+    if (value->op == Op::Column && !inputs[value->column]) inputs[value->column] = column(input[value->column], kept[v]);
   }
   for (size_t v = 0; v < moves.size(); ++v) {
     if (!moves[v]) continue;
     VisitColumnRefs(*select->values[v], [&](size_t c) {
       if (inputs[c]) return;
-      const auto& field = source.schema.fields[c];
+      const auto& field = input[c];
       // No user can write such a name.
       inputs[c] = column(field, add({std::string("\0read", 5) + std::to_string(c), field.type, field.nullable, {}}, column(field, c)));
     });
@@ -6567,8 +6567,9 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
     auto top = std::make_shared<BoundPlan>(BoundPlan{limit->schema});
     top->values = std::move(list);
     plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), top);
+    ++at;
   }
-  for (size_t p = plans.size() - 3; p-- > 0;) {
+  for (size_t p = at; p-- > 0;) {
     auto above = std::make_shared<BoundPlan>(*plans[p]);
     above->upstream = plans[p + 1];
     plans[p] = above;
@@ -6590,7 +6591,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   LimitBeforeSelect(plans, input->schema);
-  TopKBeforeSelect(plans, *input);
+  for (size_t at = 0; at + 2 < plans.size(); ++at) TopKBeforeSelect(plans, *input, at);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it. An

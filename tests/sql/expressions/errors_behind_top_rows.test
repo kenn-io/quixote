@@ -21,6 +21,24 @@ true          10
 
 endloop
 
+# The same above a grouping, a window and another LIMIT. DuckDB computes these for every row that gets there.
+skipif duckdb
+query
+SELECT g, 10 // g AS q, n FROM (SELECT i % 5 AS g, count(*) + i % 5 AS n FROM t GROUP BY i % 5) AS s ORDER BY n DESC LIMIT 2
+----
+g int64  q int64  n int64
+4        2        604
+3        3        603
+
+# DuckDB computes this for every row, too.
+skipif duckdb
+query
+SELECT i, 10 // (r - 3000) AS q FROM (SELECT i, row_number() OVER (ORDER BY i) AS r FROM t LIMIT 5000) AS s ORDER BY i LIMIT 2
+----
+i int64  q int64
+0        0
+1        0
+
 # As the key it is needed for every row.
 statement error Invalid
 SELECT x + 1 AS y FROM t ORDER BY y LIMIT 2
