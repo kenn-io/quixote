@@ -25,6 +25,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -142,6 +143,25 @@ void MoreReadOnceMeasured(const std::string& path) {
   CHECK(grew && reader.rows == kGroups * kGroupRows && reader.batches[2] + reader.batches[3] > 0);
 }
 
+// The first part is small, and all may read. The second one is larger, so only two may, and what the first one took says nothing
+// about that. When the second one has given rows, a third one gets its turn.
+void OldPartsDoNotCount(const std::string& path) {
+  size_t came_back = 0;
+  Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
+    const auto& batches = self.batches;
+    if (self.Rests(query, index)) return InvokeResult::Waiting;
+    // In this order: both begin, the first one comes back, the second one comes back.
+    const size_t next = !batches[0] ? 0 : !batches[1] ? 1 : came_back;
+    if (came_back < 2 && index != next) return InvokeResult::Ready;
+    const bool back = batches[index] && came_back < 2;
+    const auto status = self.Next(query, index);
+    if (back && ++came_back == 1) CHECK(self.Rests(query, 2) && self.Rests(query, 3));
+    else if (back) CHECK(!self.Rests(query, 2));
+    return Go(self, status);
+  }, 4, kLimit / 2 * 3);
+  CHECK(came_back == 2 && reader.rows == kGroups * kGroupRows);
+}
+
 // A file of the application.
 struct InMemory : RandomAccessFile {
   explicit InMemory(const std::string& path) {
@@ -238,13 +258,15 @@ void NoReadersWithoutAPart(const std::string& path) {
 
 // --- Whole queries. ---
 
-// 16 row groups each, and `grows` has texts that get a hundred times longer half way.
+// 16 row groups each. `grows` has texts that get a hundred times longer half way. `waves` has 48 smaller ones: 8 with long texts, 16
+// with short ones, and so on.
 void MakeFiles(const std::filesystem::path& dir) {
   Session session(MakeTestRuntime({4, 1, 256 << 20}), 256 << 20);
   const std::string rows = " FROM range(131072) AS q(i)";
   for (const auto& [name, codec] : {std::pair{"many", ParquetCompression::Zstd}, {"plain", ParquetCompression::Uncompressed}})
     WriteParquet(session.Sql("SELECT i, i * 7919 % 1000 AS k, 'text ' || i * 13 % 5000 AS s, [i, i + 1] AS l" + rows), (dir / name).string(), {.compression = codec, .row_group_rows = 8192});
-  WriteParquet(session.Sql("SELECT i, CASE WHEN i < 65536 THEN 'x' ELSE repeat('y', 300) || i END AS s" + rows), (dir / "grows").string(), {.row_group_rows = 8192});
+  for (const auto& [name, is_long, group] : {std::tuple{"grows", "i >= 65536", 8192u}, {"waves", "i // 16384 % 3 = 0", 2048u}})
+    WriteParquet(session.Sql(std::string("SELECT i, CASE WHEN ") + is_long + " THEN repeat('y', 300) || i ELSE 'x' END AS s" + rows), (dir / name).string(), {.row_group_rows = group, .page_rows = group});
 }
 
 // Many threads need no more than about twice as much as one, and no limit above that fails.
@@ -260,11 +282,13 @@ void ThreadsShareASmallLimit(const std::filesystem::path& dir) {
            // More threads read than fit once the next stage has its rows. Some have to give way.
            Case{"SELECT i, s FROM plain ORDER BY k, i LIMIT 20", {830}, 3},
            // What the first parts take says nothing about the last ones.
-           Case{"SELECT max(octet_length(s)) AS s, count(*) AS n FROM grows", {6000, 20000}, 3}}) {
+           Case{"SELECT max(octet_length(s)) AS s, count(*) AS n FROM grows", {6000, 20000}, 3},
+           // More threads read the short texts, and the next long ones are too many for so many threads.
+           Case{"SELECT max(octet_length(s)) AS s, count(*) AS n FROM waves", {2500, 4000}, 3}}) {
     std::optional<RowSums> expected;
     for (const size_t threads : {size_t{1}, many}) {
       Session session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2}));
-      for (const std::string name : {"many", "plain", "grows"}) RegisterParquet(session, name, (dir / name).string());
+      for (const std::string name : {"many", "plain", "grows", "waves"}) RegisterParquet(session, name, (dir / name).string());
       const auto check = [&](std::optional<uint64_t> limit) {
         RowSums got;
         try {
@@ -321,6 +345,7 @@ int main() {
                uneven, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows});
   RUN(RoomComesBack(path));
   RUN(RoomComesBack(uneven));
+  RUN(OldPartsDoNotCount(uneven));
   // Numbers that need all of their 64 bits. So each row group has about a twelfth of the memory in that test.
   constexpr uint64_t kLargeRows = 4 * 250'000;
   const auto large = (dir / "large.parquet").string();
