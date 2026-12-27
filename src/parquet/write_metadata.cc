@@ -108,6 +108,9 @@ void AppendDictionaryHeader(ByteBuffer& bytes, int32_t entries, int32_t raw, int
   header.write(&protocol);
 }
 
+void PageTooLarge() {
+  throw EngineError(ErrorCode::ResourceLimit, "a Parquet page would have more than 2 GiB; use a smaller page_rows");
+}
 void AppendPageHeader(ByteBuffer& bytes, int32_t rows, int32_t nulls, int32_t levels,
                       int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding encoding,
                       int32_t repetitions, int32_t row_count) {
@@ -119,7 +122,7 @@ void AppendPageHeader(ByteBuffer& bytes, int32_t rows, int32_t nulls, int32_t le
   format::PageHeader header;
   header.__set_type(format::PageType::DATA_PAGE_V2);
   if (raw_values > INT32_MAX - levels || encoded_values > INT32_MAX - levels)
-    throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
+    PageTooLarge();
   header.__set_uncompressed_page_size(levels + raw_values);
   header.__set_compressed_page_size(levels + encoded_values);
   header.__set_data_page_header_v2(data);

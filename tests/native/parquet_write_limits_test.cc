@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "array_fixture.h"
@@ -38,6 +39,10 @@ struct Limits {
   }
   const format::ColumnChunk& chunk(size_t group = 0, size_t column = 0) const { return footer.row_groups.at(group).columns.at(column); }
   const format::Statistics& group(size_t group = 0, size_t column = 0) const { return chunk(group, column).meta_data.statistics; }
+  // How many pages a column has.
+  size_t CountPages(size_t column) const {
+    return Read<format::OffsetIndex>(static_cast<size_t>(chunk(0, column).offset_index_offset)).page_locations.size();
+  }
   format::ColumnIndex pages() const { return Read<format::ColumnIndex>(static_cast<size_t>(chunk().column_index_offset)); }
 
   template <class T>
@@ -245,6 +250,21 @@ void Pages(Files& files) {
     CHECK(files.Write(texts, Type::Utf8, {.page_rows = 1}).pages().boundary_order == order);
 }
 
+// A page has 16 MiB of texts or list values at most, if the rows are about equally long. In the file, all 20 rows of 1 MiB would fit
+// on one page. A short column beside them keeps its single page, also inside of the same struct.
+void PagesOfLongValues(Files& files) {
+  for (const auto& [value, right, want] : std::vector<std::tuple<std::string, std::string, std::vector<size_t>>>{
+           {"repeat('a', 1048576) || i", "x = repeat('a', 1048576) || i", {1, 2}},
+           {"struct_pack(n := i, long := repeat('b', 1048576) || i)", "x.n = i AND x.long = repeat('b', 1048576) || i", {1, 1, 2}},
+           {"range(i, i + 131073)", "len(x) = 131073 AND x[1] = i AND x[131073] = i + 131072", {1, 2}}}) {
+    const auto limits = files.Write(files.session.Sql("SELECT i, " + value + " AS x FROM range(20) AS r(i) ORDER BY i"), {});
+    std::vector<size_t> pages;
+    for (size_t column = 0; column < want.size(); ++column) pages.push_back(limits.CountPages(column));
+    CHECK(pages == want && limits.footer.row_groups.size() == 1);
+    CHECK(files.Ask("SELECT count(*) AS n FROM t WHERE " + right).rows == std::vector<std::string>{"20"});
+  }
+}
+
 // With a sorted key, the limits tell a grouping which keys end inside of a row group. One that goes on in the next has to wait. The
 // engine only looks at this if the sum in the condition is the only aggregate.
 void SortedKeys(Files& files) {
@@ -275,6 +295,7 @@ int main() {
     RUN(LongValues(files));
     RUN(NoUpperLimit(files));
     RUN(Pages(files));
+    RUN(PagesOfLongValues(files));
     RUN(SortedKeys(files));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

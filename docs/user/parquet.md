@@ -62,7 +62,8 @@ Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
-per group as per page. A dictionary takes at most as much space as two pages without
+per group as per page. Columns with long texts, blobs or lists get fewer rows per page, so
+that a page has about 16 MiB at most. A dictionary takes at most as much space as two pages without
 one, so larger pages allow dictionaries with more values. With little memory left, the
 writer does without one. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.

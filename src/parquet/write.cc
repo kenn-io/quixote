@@ -259,6 +259,30 @@ void Shred(const Field& field, const Column& column, uint64_t row, std::span<con
   } else Shred(next, values, pos, path.subspan(1), def, rep_depth, rep, emit);
 }
 
+// The bytes of the values that a leaf has in these rows.
+uint64_t LeafBytes(const Slice& slice, const ParquetLeaf& leaf) {
+  const auto* column = &Columns(slice.batch)[leaf.root];
+  const auto* type = &slice.batch.schema().fields[leaf.root].type;
+  auto begin = column->offset + slice.begin, end = begin + slice.count;
+  for (const auto child : leaf.children) {
+    if (type->has_list_offsets()) begin = StringOffset(*column, begin), end = StringOffset(*column, end);
+    type = &type->fields()[child].type;
+    column = &column->children->columns[child];
+    begin += column->offset, end += column->offset;
+  }
+  if (leaf.type.has_byte_offsets()) return StringOffset(*column, end) - StringOffset(*column, begin);
+  return (end - begin) * std::max<uint64_t>(ValueBitWidth(leaf.type) / 8, 1);
+}
+// How many rows a page gets. Long texts and lists have fewer: whoever writes or reads a page has all of it in memory, and
+// it can never be larger than 2 GiB.
+uint32_t PageRows(std::span<const Slice> slices, uint64_t rows, const ParquetLeaf& leaf, uint32_t most) {
+  constexpr uint64_t kBytes = 16 << 20;
+  if (leaf.children.empty() && !leaf.type.has_byte_offsets()) return most;
+  uint64_t bytes = 0;
+  for (const auto& slice : slices) bytes += LeafBytes(slice, leaf);
+  return bytes ? static_cast<uint32_t>(std::clamp<uint64_t>(rows * kBytes / bytes, 1, most)) : most;
+}
+
 // The lowest `bits` bits of every `space` bits.
 constexpr uint64_t Blocks(unsigned bits, unsigned space) {
   uint64_t mask = 0;
@@ -356,6 +380,7 @@ class ColumnEncoder {
     byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
+    page_rows_ = 0;
     use_deltas_.reset();
     numbers_.clear();
     next_number_ = plain_bytes_ = 0;
@@ -365,7 +390,9 @@ class ColumnEncoder {
     clear_ = copied_ = grows_ = false;
     prepared_ = false;
   }
-  bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const EncodingOptions& options) {
+  bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, EncodingOptions options) {
+    if (!page_rows_) page_rows_ = PageRows(slices, rows, leaf, options.page_rows);
+    options.page_rows = page_rows_;
     source_index_ = leaf.root;
     compressor_.zstd_level = options.zstd_level;
     if (!prepared_) {
@@ -1150,7 +1177,7 @@ class ColumnEncoder {
       levels = runs_;
     }
     if (levels.size() > INT32_MAX || values.size() > size_t(INT32_MAX) - levels.size())
-      throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
+      PageTooLarge();
     const auto raw_values = values.size();
     bool compressed = false;
     if (compression != ParquetCompression::Uncompressed && !values.empty()) {
@@ -1187,7 +1214,7 @@ class ColumnEncoder {
     part.Append(values);
     auto& page = pages.back();
     if (part.size() - before > INT32_MAX)
-      throw EngineError(ErrorCode::ResourceLimit, "Parquet indexed page exceeds format limit");
+      PageTooLarge();
     page.start = bounds.size();
     page.lower_size = lower_.size();
     page.upper_size = upper_.size();
@@ -1223,6 +1250,7 @@ class ColumnEncoder {
   bool grows_ = false;        // Whether later pages have more of them, as far as is known.
   bool prepared_ = false;
   uint64_t column_rows_ = 0, slice_offset_ = 0;
+  uint32_t page_rows_ = 0;  // Of this column in this row group, once it is known.
   std::size_t slice_index_ = 0;
   std::optional<bool> use_deltas_;
   std::optional<size_t> tried_size_;  // Of the page in raw_ after compression, if TryDeltas has compared it.
