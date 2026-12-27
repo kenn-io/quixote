@@ -1,0 +1,97 @@
+# VALUES. tests/sql_templates/values.py compares more of them with DuckDB.
+
+# Quoted values take the type of the others.
+query nosort
+VALUES ('1'), (2), (NULL)
+----
+col1 int64
+1
+2
+NULL
+
+query nosort
+VALUES ('2024-01-02'), (DATE '2024-02-03')
+----
+col1 date32
+2024-01-02
+2024-02-03
+
+# Only a row that is read can fail.
+query nosort
+SELECT * FROM (VALUES (1, 4), (2, CAST('x' AS INTEGER)), (3, 5)) v(n, i) LIMIT 1
+----
+n int64  i int64
+1        4
+
+statement error Invalid
+SELECT * FROM (VALUES (1, 4), (2, CAST('x' AS INTEGER)), (3, 5)) v(n, i)
+----
+a string cannot be converted to int32
+
+query nosort
+SELECT * FROM (VALUES ([1], 1), ([1 // 0], 2), ([3], 3)) v(l, n) LIMIT 1
+----
+l list<item: int64>  n int64
+[1]                  1
+
+statement error Invalid
+SELECT * FROM (VALUES ([1], 1), ([1 // 0], 2), ([3], 3)) v(l, n)
+----
+division
+
+# The same for what the query computes from the rows.
+query nosort
+SELECT n, CAST(s AS INTEGER) AS i FROM (VALUES (1, '4'), (2, 'x'), (3, '5')) v(n, s) LIMIT 1
+----
+n int64  i int32
+1        4
+
+statement error Invalid
+SELECT n, CAST(s AS INTEGER) AS i FROM (VALUES (1, '4'), (2, 'x'), (3, '5')) v(n, s)
+----
+a string cannot be converted to int32
+
+# An error names the place of the value.
+statement error Type
+VALUES (1),
+(2),
+(true)
+----
+line 3, column 2: incompatible SQL types: int64 and boolean
+
+statement error Invalid
+VALUES (1, 2), (3, 4),
+(5, 'x')
+----
+line 2, column 5: 'x' cannot be converted
+
+# INSERT gives the values the types of the table.
+statement ok
+CREATE TABLE t (a TINYINT, b DECIMAL(6,2), c DATE, d VARCHAR, e DOUBLE, f INTEGER[])
+
+statement count 2
+INSERT INTO t VALUES (1, 2.345, '2024-01-02', 5, 1, NULL), ('2', '7', DATE '2024-02-03', 'x', '2.5', NULL)
+
+statement count 3
+INSERT INTO t (d, a) VALUES ('only', 3), (NULL, 1 + 3), (1.5, NULL)
+
+# One value that does not fit, and no row is added.
+statement error Invalid
+INSERT INTO t (a) VALUES (1), (300), (2)
+----
+INSERT into t: cast overflow: a value does not fit int8
+
+statement error Invalid
+INSERT INTO t (a) VALUES (1), ('x'), (2)
+----
+a string cannot be converted to int8
+
+query nosort
+SELECT * FROM t
+----
+a int8  b decimal128(6, 2)  c date32    d utf8  e float64  f list<item: int32>
+1       2.35                2024-01-02  5       1.0        NULL
+2       7.00                2024-02-03  x       2.5        NULL
+3       NULL                NULL        only    NULL       NULL
+4       NULL                NULL        NULL    NULL       NULL
+NULL    NULL                NULL        1.5     NULL       NULL
