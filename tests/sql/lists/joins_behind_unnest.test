@@ -1,5 +1,5 @@
-# A LEFT JOIN behind `t, unnest(...)` and one more table behind it. WHERE needs a row of the LEFT JOIN, so it is planned as a
-# JOIN, and its tables are joined in any order. The names of the first table count again after it.
+# Joins behind `t, unnest(...)`, and one more table behind them. The names of t mean nothing in the joins, and count again
+# after them. A condition on t, or one that a LEFT JOIN without a match does not meet, must not change that.
 statement ok
 CREATE TABLE posts (id INTEGER, author VARCHAR, tags VARCHAR[])
 
@@ -78,3 +78,49 @@ author utf8  tag utf8
 ann          a
 ann          b
 bob          b
+
+query
+SELECT p.id, u.tag, t.area FROM posts p, unnest(p.tags) u(tag) JOIN topics t ON t.tag = u.tag, areas a WHERE p.id = 2 AND a.area = 10 ORDER BY 2
+----
+id int32  tag utf8  area int32
+2         b         20
+2         c         NULL
+
+# USING puts a column of its own before those of its two tables, but not before those of the first one.
+query
+SELECT * EXCLUDE (tags) FROM posts p, unnest(p.tags) u(tag) JOIN (SELECT tag, area AS place FROM topics) t USING (tag), (SELECT area FROM areas) a WHERE p.id = 1 AND a.area = 10 ORDER BY tag
+----
+id int32  author utf8  tag utf8  place int32  area int32
+1         ann          a         10           10
+1         ann          b         20           10
+
+query
+SELECT tag, count(*) AS n, max(p.id) AS last FROM posts p, unnest(p.tags) u(tag) LEFT JOIN topics t USING (tag), areas a WHERE tag <> 'c' AND a.area = 10 GROUP BY tag ORDER BY tag
+----
+tag utf8  n int64  last int32
+a         1        1
+b         2        2
+d         1        4
+
+query
+SELECT p.author, u.tag FROM posts p, unnest(p.tags) u(tag) SEMI JOIN topics t ON t.tag = u.tag, areas a WHERE p.id < 3 AND a.area = 10 ORDER BY 1, 2
+----
+author utf8  tag utf8
+ann          a
+ann          b
+bob          b
+bob          c
+
+query
+SELECT p.author, u.tag FROM posts p, unnest(p.tags) u(tag) ANTI JOIN topics t ON t.tag = u.tag, areas a WHERE p.id > 1 AND a.area = p.id * 5 ORDER BY 1, 2
+----
+author utf8  tag utf8
+dee          d
+
+query
+SELECT * EXCLUDE (tags) FROM posts p, unnest(p.tags) u(tag) JOIN (SELECT tag, area AS place FROM topics) t USING (tag) LEFT JOIN (SELECT area AS spot, author AS owner FROM areas) a ON a.spot = t.place, (SELECT area AS other FROM areas) b WHERE a.spot = b.other ORDER BY id, tag
+----
+id int32  author utf8  tag utf8  place int32  spot int32  owner utf8  other int32
+1         ann          a         10           10          xi          10
+1         ann          b         20           20          yan         20
+2         bob          b         20           20          yan         20
