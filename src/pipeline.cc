@@ -2506,7 +2506,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (count && texts_ && plan_->aggregate) count = RowsInShare(index, *current_, position_, count);
     const bool whole = !position_ && count == current_->num_rows();
     if (unbound_ && (!whole || KeepsRows())) {
-      current_ = ImportBatch(budget_, resource_.get(), *current_, false);
+      // A stage that makes texts looks at the length of those that it reads, for each step.
+      const auto needed = texts_ ? std::span<const Needed>() : std::span<const Needed>(needed_columns_);
+      current_ = ImportBatch(budget_, resource_.get(), *current_, false, needed, locals_.size());
       unbound_ = false;
     }
     Work work{*current_, position_, count, place_, {}, unbound_};

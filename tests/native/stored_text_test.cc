@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "pipeline.h"
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
@@ -50,6 +51,7 @@ const std::vector<std::string> kQueries{
     "SELECT few, count(*) AS n FROM {} WHERE few > 'key 3' GROUP BY few",
     "SELECT many, count(*) AS n FROM {} WHERE few = 'key 4' AND empty = '' GROUP BY many",
     "SELECT upper(few) AS k, few, count(*) AS n FROM {} GROUP BY ALL",
+    "SELECT few, max(upper(empty) || v) AS a, min('x' || alone) AS b FROM {} GROUP BY few",
     "SELECT few, last(i ORDER BY v) AS a, string_agg(empty, ',' ORDER BY i) AS b FROM {} WHERE i % 40 = 1 GROUP BY few",
     "SELECT few, sum(v) AS a FROM {} GROUP BY few ORDER BY a DESC, few LIMIT 3",
     "SELECT a.few, count(*) AS n FROM {} a JOIN {} b ON a.i = b.v GROUP BY a.few",
@@ -197,6 +199,9 @@ int main() {
     Memory(file);
     for (const size_t threads : {1, 8}) SameAnswersAfterEachStatement(file, {threads, 2, uint64_t{1} << 30}, 256 << 20);
     SameAnswersAfterEachStatement(file, {4, 2, uint64_t{1} << 30, folder.path}, 64 << 20);
+    // Steps that take only a part of a batch.
+    ReadAheadSettings().step_rows = 100;
+    for (const size_t threads : {1, 8}) SameAnswersAfterEachStatement(file, {threads, 2, uint64_t{1} << 30}, 256 << 20);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
