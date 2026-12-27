@@ -88,12 +88,12 @@ SELECT (SELECT max(s.city) FROM shops AS s WHERE s.shop = (SELECT min(visits.sho
 city utf8  visits int64
 Oslo       5
 
-# Here visits is the table of the subquery.
+# Here visits is the table of the subquery. So there is no key, and one group also without rows.
 query
-SELECT (SELECT max(visits.city) FROM shops AS visits WHERE EXISTS (SELECT 1 FROM shops AS s WHERE s.shop = visits.shop)) AS city, count(*) AS visits FROM visits GROUP BY ALL ORDER BY city
+SELECT (SELECT max(visits.city) FROM shops AS visits WHERE EXISTS (SELECT 1 FROM shops AS s WHERE s.shop = visits.shop)) AS city, count(*) AS visits FROM visits WHERE id > 9 GROUP BY ALL
 ----
 city utf8  visits int64
-Rome       5
+Rome       0
 
 query
 SELECT (SELECT max(visits.shop)) + row_number() OVER () AS n FROM visits GROUP BY ALL
