@@ -3,6 +3,7 @@
 [ctest]
 directory = "$native_build"
 build = ["$cmake", "--build", "$native_build", "--parallel", "4", "--target"]
+objects = ["ninja", "-C", "$native_build", "-t", "inputs"]
 reserve_bytes = 1073741824
 build_timeout = 1200
 timeout = 300
