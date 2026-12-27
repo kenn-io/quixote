@@ -101,6 +101,17 @@ def test_one_table_twice_with_one_column_and_with_all():
     assert runtime.stats()["working_live_bytes"] == 0
 
 
+@pytest.mark.parametrize("column", [pa.chunked_array([[1, 2], [], [3]]), pa.chunked_array([["a"], [None, "long enough for its own bytes"]]),
+                                    pa.chunked_array([pa.StructArray.from_arrays([pa.array([1, 2, 3])], ["a"])])], ids=["numbers", "texts", "structs"])
+def test_a_chunked_array_runs_any_number_of_times(column):
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(column)
+        want = pa.table(query.collect())
+        assert want.num_rows == 3 and pa.table(query.collect()).equals(want)
+        both = session.sql("SELECT count(*) AS n FROM a, a AS b", tables={"a": column})
+        assert [pa.table(both.collect())["n"].to_pylist() for _ in range(2)] == [[9], [9]]
+
+
 def test_a_table_runs_any_number_of_times():
     table = _wide()
     frame = polars.from_arrow(table.select(["id", "text"]))

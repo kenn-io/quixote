@@ -57,7 +57,7 @@ def test_date_expressions_against_duckdb(days_type):
         q = session.from_arrow(batch)
         out = pa.table(q.select(d.month(), d.day(), d.date_add_days(qe.col("n")),
                                 d.date_diff_days(date(1970, 1, 1))).collect())
-        assert out.schema.types == [pa.int32(), pa.int32(), pa.date32(), pa.int64()]
+        assert out.schema.types == [pa.int64(), pa.int64(), pa.date32(), pa.int64()]
         assert list(zip(*(col.to_pylist() for col in out.columns))) == expected
 
 

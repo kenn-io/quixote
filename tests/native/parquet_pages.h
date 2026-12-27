@@ -80,15 +80,16 @@ inline PageColumn Integers(const std::string& name, const std::vector<int64_t>& 
 // The encoding, or PLAIN if the format does not have it for the type or the scan does not read it.
 inline Coding CodingFor(const format::SchemaElement& type, Coding coding) {
   using Physical = format::Type;
-  const bool text = type.type == Physical::BYTE_ARRAY, flag = type.type == Physical::BOOLEAN, decimal = type.__isset.converted_type && type.converted_type == format::ConvertedType::DECIMAL;
+  const bool text = type.type == Physical::BYTE_ARRAY, flag = type.type == Physical::BOOLEAN;
+  const bool number = (type.__isset.converted_type && type.converted_type == format::ConvertedType::DECIMAL) || type.logicalType.__isset.FLOAT16;
   bool possible = true;
   switch (coding) {
     case Coding::Plain: break;
     case Coding::Dictionary: case Coding::EndsEarly: possible = !flag; break;
     case Coding::DeltaLength: possible = text; break;
-    case Coding::DeltaBytes: possible = text || (type.type == Physical::FIXED_LEN_BYTE_ARRAY && !decimal); break;
+    case Coding::DeltaBytes: possible = text || (type.type == Physical::FIXED_LEN_BYTE_ARRAY && !number); break;
     case Coding::Deltas: case Coding::WideDeltas: possible = type.type == Physical::INT32 || type.type == Physical::INT64; break;
-    case Coding::Split: possible = !flag && !text; break;
+    case Coding::Split: possible = !flag && !text && type.type != Physical::INT96; break;
     case Coding::Runs: possible = flag; break;
   }
   return possible ? coding : Coding::Plain;
@@ -215,7 +216,21 @@ inline std::string Encode(const std::vector<std::string>& values, Coding coding,
   return (coding == Coding::DeltaBytes ? Deltas(prefixes) : "") + Deltas(lengths) + rest;
 }
 
+// The number that two bytes stand for: a sign, five bits of an exponent and ten of a fraction.
+inline float Half(const std::string& bytes) {
+  const auto bits = As<uint16_t>(bytes);
+  const int exponent = bits >> 10 & 31, fraction = bits & 1023;
+  // Infinity, or a NaN, which keeps its bits.
+  if (exponent == 31) return std::bit_cast<float>(static_cast<uint32_t>(bits >> 15) << 31 | 0x7f800000u | static_cast<uint32_t>(fraction) << 13);
+  const float size = exponent ? std::ldexp(static_cast<float>(1024 + fraction), exponent - 25) : std::ldexp(static_cast<float>(fraction), -24);
+  return std::copysign(size, bits >> 15 ? -1.0f : 1.0f);
+}
+// The nanoseconds since 1970 of an INT96: those of its day, and then the number of the day.
+inline detail::Int128 Nanoseconds(const std::string& bytes) {
+  return (detail::Int128{As<int32_t>(bytes.substr(8))} - 2440588) * 86400 * 1000000000 + As<int64_t>(bytes.substr(0, 8));
+}
 inline bool IsNan(const format::SchemaElement& type, const std::string& value) {
+  if (type.logicalType.__isset.FLOAT16) return std::isnan(Half(value));
   return type.type == format::Type::DOUBLE ? std::isnan(As<double>(value)) : type.type == format::Type::FLOAT && std::isnan(As<float>(value));
 }
 inline bool Before(const format::SchemaElement& type, const std::string& a, const std::string& b) {
@@ -223,10 +238,13 @@ inline bool Before(const format::SchemaElement& type, const std::string& a, cons
   switch (type.type) {
     case format::Type::INT32: return unsigned_number ? As<uint32_t>(a) < As<uint32_t>(b) : As<int32_t>(a) < As<int32_t>(b);
     case format::Type::INT64: return unsigned_number ? As<uint64_t>(a) < As<uint64_t>(b) : As<int64_t>(a) < As<int64_t>(b);
+    case format::Type::INT96: return Nanoseconds(a) < Nanoseconds(b);
     case format::Type::FLOAT: return As<float>(a) < As<float>(b);
     case format::Type::DOUBLE: return As<double>(a) < As<double>(b);
-    // A decimal is a number with the high byte first, whose first bit is the sign.
-    case format::Type::FIXED_LEN_BYTE_ARRAY: return type.__isset.converted_type && a[0] != b[0] ? static_cast<int8_t>(a[0]) < static_cast<int8_t>(b[0]) : a < b;
+    case format::Type::FIXED_LEN_BYTE_ARRAY:
+      if (type.logicalType.__isset.FLOAT16) return Half(a) < Half(b);
+      // A decimal is a number with the high byte first, whose first bit is the sign.
+      return type.__isset.converted_type && a[0] != b[0] ? static_cast<int8_t>(a[0]) < static_cast<int8_t>(b[0]) : a < b;
     default: return a < b;
   }
 }
@@ -404,6 +422,8 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
       if (!least || Before(column.type, *value, *least)) least = &*value;
       if (!greatest || Before(column.type, *greatest, *value)) greatest = &*value;
     }
+    // Writers did not agree on the order of INT96, so its bounds can be any.
+    if (least && column.type.type == format::Type::INT96) greatest = least;
     if (least) out.__set_min_value(*least), out.__set_max_value(*greatest);
     return out;
   };

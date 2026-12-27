@@ -306,7 +306,7 @@ bool IsInstanceOf(nb::handle input, const char* module, const char* name) {
 // change in place, so that is a copy of it, which shares the columns. pandas would make a PyArrow table for each stream, and
 // so does this, once. It can share the numbers with the frame.
 nb::object InMemory(nb::handle input) {
-  if (IsInstanceOf(input, "pyarrow", "Table")) return nb::borrow(input);
+  if (IsInstanceOf(input, "pyarrow", "Table") || IsInstanceOf(input, "pyarrow", "ChunkedArray")) return nb::borrow(input);
   if (IsInstanceOf(input, "polars", "DataFrame") || IsInstanceOf(input, "polars", "Series")) return input.attr("clone")();
   if (IsInstanceOf(input, "pandas", "DataFrame")) return nb::module_::import_("pyarrow").attr("Table").attr("from_pandas")(input);
   return {};
