@@ -318,12 +318,14 @@ void Shortcuts() {
         query({Dollars(a * (Dec(12 * Power10(35), 2) - y))});  // The constant fits, and most products do not.
         for (const auto& condition : {in < 0, i == 2, In(in, {-1, 4}) || y > Dec(3, 2)}) {
           query({Dollars(When({{condition, x * (1 - y)}}, 0)), Dollars(x * (1 - y))});
+          query({Dollars(x * (1 - y)), Dollars(When({{condition, x * (1 - y)}}, 1))});
           query({Dollars(y), Dollars(When({{condition, y}}, 0))});
           query({Where(Dollars(x * y), condition), Dollars(x * y), Where(Count(z), condition), Where(Least(z), condition)});
         }
       }
       for (const auto& x : {i, in, m})
         query({Sum(x + 3), Sum(x), Average(x), Sum(x - 1), Count(x), Least(x + 1), Most(x), Sum(When({{x > 0, x}}, 0)), Count(When({{x > 0, 1}})), Rows_()});
+      query({Least(i), Most(m), Least(in), Most(i), Least(m)});  // The least and the greatest number of one column take one loop, these do not.
       for (const auto& x : {f, fn}) query({Dollars(x), Average(x), Dollars(When({{i < 0, x}}, 0)), Dollars(When({{i < 0, 0}}, x)), Where(Most(x), in > 1), Where(Average(x), in > 9)});
       return all;
     });
