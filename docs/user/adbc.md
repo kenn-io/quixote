@@ -72,7 +72,7 @@ This gives each query 16 MiB, a quarter. Read resolved values with
 
 | Option | Unit | Default |
 | --- | --- | --- |
-| `quixote.cpu_threads` | threads | The CPU cores that the process may use |
+| `quixote.cpu_threads` | threads | The hardware threads that the process may use, often two for each core |
 | `quixote.io_threads` | threads | `min(cpu_threads, 8)` |
 | `quixote.memory_limit` | bytes | 80% of the memory of the machine or the container, however much of it is free |
 | `quixote.query_memory_limit` | bytes | A quarter of `quixote.memory_limit` |
@@ -127,7 +127,8 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
   opens a new one every time.
 - Connections to one database share its tables and views. Temporary objects
   belong to one connection. In Python, `connection.adbc_clone()` opens a second
-  connection to the same database.
+  connection to the same database. The driver manager warns there that it cannot disable
+  autocommit, which does no harm.
 - Quixote runs in autocommit mode only. Each statement takes effect when it
   finishes.
 - Bulk ingest (`adbc_ingest`) supports `create`, `append`, `replace`, and
