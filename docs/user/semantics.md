@@ -96,25 +96,25 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-There is no error for a row that a filter or the branches of a `CASE` leave out, as long as only
-plain nested selects lie between them and the value. In these forms there can be one. A larger
-type avoids it for a sum that does not fit, `TRY_CAST` for a cast, and `a // nullif(b, 0)` for a
-division by zero:
+A value that fails is an error only if a row needs it. Within one `SELECT` this always holds:
 
-- A filter above a subquery with a `UNION`, `DISTINCT`, `GROUP BY` or `ORDER BY` can come too
-  late for what the subquery computes, such as a cast or a division. Put the filter inside of
-  the subquery. If `s` is a number only where `g = 0`, then
-  `SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
-  `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works. An integer that does not fit after
-  `+`, `-` or `*` is rarely an error there. It can be one with `DISTINCT`, or if a key of the
-  grouping or the filter reads a text that the subquery computes, such as `upper(s)`.
-- A join, or an `IN` or `EXISTS` with a subquery, can come too late for all that a subquery
-  computes, also for a plain one. In a plain subquery, an integer that does not fit after `+`,
-  `-` or `*` is no error, unless a condition reads it. On the side of an outer join that can be
-  missing, one inside of another expression can be an error too, such as `a + b > 0` or
-  `coalesce(a + b, 0)`. A condition is tested as soon as the tables that it reads are joined,
-  so it can fail on a row that a later join would drop.
-- A `CASE` around a column that a subquery computes can come too late.
+- The select list, `GROUP BY` and `ORDER BY` compute nothing for a row that a join or `WHERE` drops.
+- The conditions in `WHERE` on the same table can stand in any order.
+- A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
+  window or a subquery in it.
+
+Do not rely on it for anything else, even where it works:
+
+- a condition beside one that reads another table or has a subquery
+- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
+  or if nobody reads the column
+- a row or a group that only `HAVING` or `LIMIT` leaves out
+
+Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
+type. If `s` is a number only where `g = 0`, then
+`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
+`SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works. In Python and C++, call `filter`
+before the step that computes the value.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
@@ -868,7 +868,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | Import has no `Runtime` or `Session` | Check `quixote.__file__` in the interpreter you run. Use an isolated environment with `quixote-engine`; the unrelated `quixote` distribution shares the import name. |
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
-| "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Import it again, or `register()` it to keep the rows. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
+| "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
