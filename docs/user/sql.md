@@ -450,6 +450,14 @@ is special about some of them.
   on integers (raising on zero or signed-minimum overflow) and floating-point
   division with a zero check on floats and decimals, matching DuckDB. `//` and `%`
   of a `UBIGINT` and a signed number, such as `id // 10`, return a `DECIMAL(20, 0)`.
+- A whole number that needs more than 64 bits is a `DECIMAL` without a scale, where
+  DuckDB has a `HUGEINT`. `//` divides it as a whole number too:
+  `18446744073709551616 // 10` is 1844674407370955161. A column of a table cannot
+  tell such numbers from other decimals, so `//` returns a `DOUBLE` for it, as for
+  such a number in a struct or map with a `DECIMAL` beside it. A sum that is divided
+  has up to 38 digits and no room for a fraction: where it meets one, as in
+  `coalesce(sum(u - b) // 7, 2.5)`, the query fails. A cast helps, as in
+  `(sum(u - b) // 7)::DOUBLE`.
 - `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
   gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
   `floor` and `ceil`, and a wider type for `round` of an unsigned integer.

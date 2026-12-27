@@ -497,7 +497,8 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
       }
     }
     // A column of only bare NULLs takes its type from the other arm of a set operation.
-    out_cols.push_back({"", "", name, name, phys, t, true, false, pure_null_col, std::move(col_untyped_params)});
+    const bool whole = !given && std::ranges::all_of(bound_rows, [&](const auto& row) { return row[c].whole; });
+    out_cols.push_back({"", "", name, name, phys, t, true, false, pure_null_col, whole, std::move(col_untyped_params)});
   }
 
   // Rows of literals that follow each other become one table. Every other row is a branch of a union, and the
@@ -650,7 +651,10 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   const auto names = NamesOfReference(v.column_aliases, col_aliases);
   std::vector<ColumnRef> cols;
   Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, &names);
-  for (size_t i = 0; i < cols.size() && i < inner.columns.size(); ++i) cols[i].untyped_null = inner.columns[i].untyped_null;
+  for (size_t i = 0; i < cols.size() && i < inner.columns.size(); ++i) {
+    cols[i].untyped_null = inner.columns[i].untyped_null;
+    cols[i].whole = inner.columns[i].whole;
+  }
   return {std::move(q), std::move(cols)};
 }
 
@@ -801,6 +805,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           Query q = RenameToFresh(st, cte.query, disp_qual, cols, &names);
           for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) {
             cols[i].untyped_null = cte.untyped_nulls[i];
+            cols[i].whole = cte.whole[i];
             if (i < cte.untyped_param_lists.size()) cols[i].untyped_params = cte.untyped_param_lists[i];
           }
           return {std::move(q), std::move(cols)};
@@ -1391,7 +1396,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
       }
       out_proj.push_back(Coalesce({std::move(l_cast), std::move(r_cast)}).Alias(merged_p));
       out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false,
-                          merged_untyped, std::move(merged_params)});
+                          merged_untyped, IsWhole(lc.type, lc.whole) && IsWhole(rc.type, rc.whole), std::move(merged_params)});
       out_cols.back().second_name = lc.second_name && rc.second_name;  // The first names stay visible.
       for (const ColumnRef* side : {&lc, &rc}) {
         auto& behind = out_cols.back().merged_from;
@@ -1883,6 +1888,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       Query q = RenameToFresh(st, sub.query, ref.alias, cols, aliases);
       for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) {
         cols[i].untyped_null = sub.columns[i].untyped_null;
+        cols[i].whole = sub.columns[i].whole;
         cols[i].untyped_params = sub.columns[i].untyped_params;
         // Clauses after a parenthesized query still see the names it wrote.
         if (const auto& c = sub.columns[i]; ref.parenthesized && !c.written_name.empty()) {
@@ -2244,7 +2250,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       for (const auto& frame : frames)
         for (const auto& [binding, whole] : frame)
           rel.columns.push_back({"", "", binding->physical, detail::FoldAscii(binding->physical), binding->physical,
-                                 binding->result_type, true, true});
+                                 binding->result_type, true, true, false, binding->whole});
     }
     if (added_temp) {
       std::vector<Expr> clean;
@@ -3283,7 +3289,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       } else {
         gb_keys.push_back(std::move(kb.expr).Alias(kphys));
       }
-      genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params});
+      genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params, kb.whole});
       // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
       std::string q, n = kphys;
       if (const auto* orig = GroupKeyColumn(rel, resolved_group_by[i])) {
@@ -3291,7 +3297,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         n = orig->name;
       }
       post_cols.push_back({q, detail::FoldAscii(q), n, detail::FoldAscii(n), kphys, kb.type, true, false,
-                           key_untyped, std::move(key_untyped_params)});
+                           key_untyped, kb.whole, std::move(key_untyped_params)});
     }
 
     ApplyUnnestCalls(rel, std::move(unnest_calls), rows);
@@ -3458,7 +3464,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     for (const auto& a : genv.aggs) {
       gb_aggs.push_back(a.agg_expr);
       post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count,
-                           true, a.untyped_null, a.untyped_params});
+                           true, a.untyped_null, a.whole, a.untyped_params});
     }
     const bool calls_host = std::ranges::any_of(genv.aggs, &AggBinding::host);
     if (rows && resolved_group_by.empty()) RefuseCorrelated(genv);
@@ -3810,7 +3816,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         for (const auto& c : rel.columns) pproj.push_back(Col(c.physical));
         pproj.push_back(std::move(bv.expr).Alias(phys));
         rel.query = rel.query.Select(std::move(pproj));
-        rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, bv.type, true, true});
+        rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, bv.type, true, true, false, bv.whole});
       }
       if (!phys.empty()) {
         ExprAst col;
@@ -3883,6 +3889,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     std::string physical;
     Expr expr;
     Type type;
+    bool whole;
   };
   std::vector<QualifyComputed> qualify_computed;
   if (qualify_ast) {
@@ -3908,7 +3915,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
             phys = detail::ExprAccess::Get(bv.expr).name;
           } else {
             phys = st.FreshCol("__qwin");
-            qualify_computed.push_back({phys, std::move(bv.expr), bv.type});
+            qualify_computed.push_back({phys, std::move(bv.expr), bv.type, bv.whole});
           }
           ExprAst col;
           col.kind = ExprKind::Column;
@@ -3941,7 +3948,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     proj_names.insert(phys);
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
-                        untyped_items[i], std::move(untyped_param_lists[i]),
+                        untyped_items[i], bound_items[i].whole, std::move(untyped_param_lists[i]),
                         phys == raw_names[i] ? std::string() : raw_names[i]});
   }
 
@@ -4057,7 +4064,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     for (const auto& c : rel.columns) qproj.push_back(Col(c.physical));
     for (auto& qc : qualify_computed) {
       qproj.push_back(std::move(qc.expr).Alias(qc.physical));
-      rel.columns.push_back({"", "", qc.physical, detail::FoldAscii(qc.physical), qc.physical, qc.type, true, true});
+      rel.columns.push_back({"", "", qc.physical, detail::FoldAscii(qc.physical), qc.physical, qc.type, true, true, false, qc.whole});
     }
     rel.query = rel.query.Select(std::move(qproj));
   }
@@ -4121,41 +4128,19 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
 
 Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows = nullptr) {
-  // Few subqueries read an aggregate or a computed key of the SELECT around them, or a query further out, and looking for
-  // that takes time. So a SELECT is planned again if one of its subqueries has failed because of that.
   // With grouping sets, a computed key is null where it is left out, although its columns can be there. A subquery that
   // computes it from them would not fail. So its value is always handed in.
   const bool sets = !sel.grouping_sets.empty();
   const auto keys = rows ? rows->keys : std::vector<std::string>();
   const bool single = rows && rows->single;
-  struct Innermost {
-    PlannerState& st;
-    const SelectAst* before;
-    ~Innermost() { st.can_plan_again = before; }
-  } const innermost{st, std::exchange(st.can_plan_again, &sel)};
-  const size_t plans = st.cached_uncorr_in.size();
-  for (;;) {
-    std::exception_ptr error;
-    try {
-      return PlanSelectOnce(st, sel, order_by, limit, offset, aggregate_parent, rows,
-                            sets || st.reads.aggregates.contains({sel.pos.line, sel.pos.column}));
-    } catch (const EngineError&) {
-      error = std::current_exception();
-    }
-    // Not in the handler, as in WithCleanup.
-    if (st.reads.plan_again != &sel) std::rethrow_exception(std::move(error));
-    st.reads.plan_again = nullptr;
-    st.ForgetPlans(plans);
-    // It can turn out now that something reads an outer query.
-    for (auto& [query, facts] : st.subquery_facts) {
-      if (facts.reads_outer == false) facts.reads_outer.reset();
-      if (facts.parts_read_outer == false) facts.parts_read_outer.reset();
-    }
+  return PlanWithSubqueries(st, sel, [&] {
     if (rows) {
       rows->keys = keys;
       rows->single = single;
     }
-  }
+    return PlanSelectOnce(st, sel, order_by, limit, offset, aggregate_parent, rows,
+                          sets || st.reads.aggregates.contains({sel.pos.line, sel.pos.column}));
+  });
 }
 
 // Lines up the inputs of UNION BY NAME: the left columns in order, then those only the
@@ -4176,6 +4161,7 @@ void PairColumnsByName(Relation& left, Relation& right, Position pos) {
     c.folded_name = other.folded_name;
     c.type = other.type;
     c.untyped_null = true;
+    c.whole = other.whole;
     return c;
   };
   std::vector<ColumnRef> paired;
@@ -4306,7 +4292,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     lproj.push_back((lc.untyped_null ? LitNull(target) : SqlCast(Col(lc.physical), lc.type, target, op.pos)).Alias(name));
     rproj.push_back((rc.untyped_null ? LitNull(target) : SqlCast(Col(rc.physical), rc.type, target, op.pos)).Alias(name));
     out_cols.push_back({"", "", name, detail::FoldAscii(name), name, target, true, false,
-                        lc.untyped_null && rc.untyped_null, std::move(out_untyped_params), lc.written_name});
+                        lc.untyped_null && rc.untyped_null, IsWhole(lc.type, lc.whole) && IsWhole(rc.type, rc.whole),
+                        std::move(out_untyped_params), lc.written_name});
   }
   // A UNION that reads another one removes its duplicates too. So a chain of them does that once, at its end, and
   // not again after each part. The casts of each part stay, as they can make values equal. But a side that is converted
@@ -4388,9 +4375,10 @@ std::vector<std::string> CteColumnNames(const CteAst& cte, const Relation& rel) 
 }
 
 CteEntry MakeCteEntry(const CteAst& cte, const Relation& rel) {
-  CteEntry entry{detail::FoldAscii(cte.name), rel.query, CteColumnNames(cte, rel), {}, {}};
+  CteEntry entry{detail::FoldAscii(cte.name), rel.query, CteColumnNames(cte, rel), {}, {}, {}};
   for (const auto& c : rel.columns) {
     entry.untyped_nulls.push_back(c.untyped_null);
+    entry.whole.push_back(c.whole);
     entry.untyped_param_lists.push_back(c.untyped_params);
   }
   return entry;
@@ -4534,22 +4522,42 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     if (rows.columns[i].untyped_null) nulls.push_back(i);
   if (!nulls.empty() && !st.inferred_params) {
     for (const auto i : nulls) rows.columns[i].untyped_null = false;  // the rounds can put values there
+    std::vector<bool> whole;  // ColumnRef::whole for what `plan` has found
     const auto plan = [&](const std::vector<Type>& given) {
       for (size_t i = 0; i < nulls.size(); ++i) rows.columns[nulls[i]].type = given[i];
       std::vector<Type> found;
+      whole.clear();
       (void)detail::QueryAccess::Iterate(seed(), [&](const Query& working) {
         const auto planned = plan_last(working);
         RequireSameColumnCount(first, planned, op->pos);
-        for (const auto i : nulls) found.push_back(planned.columns[i].type);
+        for (const auto i : nulls) {
+          found.push_back(planned.columns[i].type);
+          whole.push_back(IsWhole(planned.columns[i].type, planned.columns[i].whole));
+        }
         return working;
       }, false);
       return found;
+    };
+    // A NULL fits to whole numbers. A column stays whole until the last part gives it something else. That can change the
+    // type of a division, and so of another column.
+    const auto infer = [&] {
+      for (const auto i : nulls) rows.columns[i].whole = true;
+      for (;;) {
+        auto types = TypesOfNulls(st, nulls.size(), plan);
+        const auto depends = [](const Type& type) { return type.id() == TypeId::Decimal128 || type.is_nested(); };
+        if (!types || std::ranges::none_of(*types, depends)) return types;
+        (void)plan(*types);
+        bool changed = false;
+        for (size_t i = 0; i < nulls.size(); ++i)
+          if (depends((*types)[i]) && !whole[i]) changed |= std::exchange(rows.columns[nulls[i]].whole, false);
+        if (!changed) return types;
+      }
     };
     std::optional<std::vector<Type>> types;
     std::optional<EngineError> error;
     std::exception_ptr as_thrown;
     try {
-      types = TypesOfNulls(st, nulls.size(), plan);
+      types = infer();
     } catch (const EngineError& e) {
       error = e;
       as_thrown = std::current_exception();

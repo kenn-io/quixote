@@ -11,6 +11,7 @@ struct QuantileFlags {
   static constexpr int64_t kDescending = 1;  // Count from the largest value.
   static constexpr int64_t kDistinct = 2;    // Take each value once.
   static constexpr int64_t kMedian = 4;      // Take the lower middle value of a type that has no midpoint.
+  static constexpr int64_t kWhole = 8;       // The decimals are whole numbers, and a point between two is Float64 as for integers.
 };
 // The shortest decimal that names a number from 0 to 1: 0.1 means a tenth.
 struct ExactFraction {
@@ -20,8 +21,8 @@ struct ExactFraction {
 };
 inline bool IsQuantile(Op op) { return op == Op::QuantileCont || op == Op::QuantileDisc; }
 
-// The type of a point between two values, or null if the type has none.
-std::optional<Type> InterpolatedType(const Type& input);
+// The type of a point between two values, or null if the type has none. The flags are those of the quantile.
+std::optional<Type> InterpolatedType(const Type& input, int64_t flags);
 
 // Calls visit with a value of the C++ type that a collected number of this type is stored as.
 template <class Visit>

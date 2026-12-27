@@ -923,7 +923,11 @@ class SortState {
     const auto rows = keys_ ? keys_->size() : order_.rows.size();
     emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), rows);
     const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
-    const std::size_t chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
+    auto& chunk_rows = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
+    // The next stage needs memory too. A window keeps such a batch and makes results that can be as large.
+    if (const auto bytes = EstimateEmitChunkBytes(chunk_rows), most = budget_->state()->limit / 8; bytes > most)
+      chunk_rows = std::max<std::size_t>(1, static_cast<std::size_t>(double(chunk_rows) * double(most) / double(bytes)));
+    const std::size_t chunk = chunk_rows;
     if (contexts_ <= 1 || remaining <= chunk || (external_ && external_->final_merge)) {
       emit_mode_.store(EmitMode::Serial, std::memory_order_release);
       return EmitMode::Serial;

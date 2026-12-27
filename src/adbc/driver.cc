@@ -206,7 +206,11 @@ struct DatabaseState {
 struct ConnectionState {
   DatabaseState* database = nullptr;
   std::unique_ptr<Session> session;
-  std::atomic<int64_t> statements{0};
+  // The connection, until it is released, and its open statements. The last one deletes this.
+  std::atomic<int64_t> users{1};
+  void Leave() noexcept {
+    if (users.fetch_sub(1) == 1) delete this;
+  }
   std::mutex mutex;  // serializes statement work and metadata on this connection
   uint64_t query_memory_limit = 0;  // also caps data buffered by BindStream
   // Advanced by ConnectionCancel; operations and streams started earlier observe the change.
@@ -1523,16 +1527,16 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
 AdbcStatusCode QxConnectionRelease(AdbcConnection* connection, AdbcError* error) {
   return Guard(error, [&] {
     auto* conn = Get<ConnectionState>(connection ? connection->private_data : nullptr, "connection");
-    if (conn->statements.load() > 0) Fail(ADBC_STATUS_INVALID_STATE, "connection still has open statements");
+    // The ADBC driver manager forgets the driver after this call, whatever it returns, and takes private_data for its own
+    // in the next one. So open statements cannot stop a release. They keep the closed session until they are released too.
     if (conn->session) {
       ++*conn->cancel_epoch;
       conn->session->Cancel();
       conn->session->Close();
-      conn->session.reset();
       conn->database->connections.fetch_sub(1);
     }
-    delete conn;
     connection->private_data = nullptr;
+    conn->Leave();
   });
 }
 
@@ -1650,7 +1654,7 @@ AdbcStatusCode QxStatementNew(AdbcConnection* connection, AdbcStatement* stateme
     auto st = std::make_unique<StatementState>();
     st->connection = conn;
     statement->private_data = st.release();
-    conn->statements.fetch_add(1);
+    conn->users.fetch_add(1);
   });
 }
 
@@ -1662,9 +1666,10 @@ AdbcStatusCode QxStatementRelease(AdbcStatement* statement, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
     st->InvalidateActive();
-    st->connection->statements.fetch_sub(1);
+    auto* conn = st->connection;
     delete st;
     statement->private_data = nullptr;
+    conn->Leave();
   });
 }
 

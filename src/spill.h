@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <exception>
 #include <filesystem>
 
 #include "batch.h"
@@ -54,6 +55,7 @@ class SpillFile {
   struct ProfileSlot* profile_;
   uint64_t size_ = 0;
   uint64_t rows_ = 0;
+  std::exception_ptr failure_;  // Why SpillWriter::Write() has lost the file.
   bool optional_ = false;  // While TryWrite writes.
   bool no_room_ = false;   // Whether the last append failed because the disk or the limit is reached.
 };
@@ -62,7 +64,8 @@ class SpillFile {
 // Each frame normalizes slices and checksums the row count, lengths and data.
 class SpillWriter {
  public:
-  // A failure loses the whole file.
+  // A failure loses the whole file. Each later call fails with the same error, because the threads of a query share files,
+  // and any of them can be the first to say why it ends.
   static void Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget);
   // For rows that can stay in memory. A failure loses only this batch. False if there is no more room, on the
   // disk or within half of `max_spill_bytes`.

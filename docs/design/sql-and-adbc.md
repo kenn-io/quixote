@@ -610,9 +610,12 @@ correlated subquery is not checked for the rows they remove.
   - `AdbcDatabase` owns `Runtime` + thread-safe `DatabaseCatalog` + live
     connection counter. `DatabaseRelease` fails with `ADBC_STATUS_INVALID_STATE`
     if live connections remain.
-  - `AdbcConnection` owns `Session` + temp catalog + live statement counter.
-    `ConnectionRelease` fails with `ADBC_STATUS_INVALID_STATE` if live
-    statements remain; otherwise cancels and closes `Session`.
+  - `AdbcConnection` owns `Session` + temp catalog. `ConnectionRelease` cancels
+    and closes `Session`, also if live statements remain, and never refuses:
+    the driver manager forgets the driver after that call, whatever it returns,
+    and a second release would free our object as one of its own. The statements
+    share the connection's state until the last one is released, and calls that
+    need the session fail with "closed".
   - `AdbcStatement` owns a per-execution token (`execution_id` + cancel hook
     published before execution starts so queued admission is cancellable too!).
     Per ADBC spec:

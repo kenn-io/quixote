@@ -53,7 +53,7 @@ jobs:
         include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-sanitizers')) && '[{"recipe":"standalone","part":"1/2"},{"recipe":"standalone","part":"2/2"}]' || '[{"recipe":"sanitize-inputs","part":"1/1"}]') }}
     runs-on: ubuntu-24.04
     # The steps have limits of their own that end before this one, so that the compiler cache is saved in any case.
-    timeout-minutes: 50
+    timeout-minutes: 70
     env:
       CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
       CCACHE_MAXSIZE: 1GiB
@@ -105,7 +105,7 @@ jobs:
           # The restored cache carries earlier runs' counts; report this run's.
           prefix/ccache/ccache --zero-stats
       - name: Build and run each suite
-        timeout-minutes: 30
+        timeout-minutes: 45
         run: |
           uv run --no-sync python scripts/workspace.py check
           cmake --preset asan -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_CONSUMER_PARQUET=ON

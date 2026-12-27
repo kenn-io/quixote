@@ -80,6 +80,27 @@ struct Answers {
   std::vector<Lines> expected;
 };
 
+using File = std::shared_ptr<const Bytes>;
+// An answer, and what the scans of its query read.
+struct Asked {
+  Table table;
+  uint64_t pages = 0, pages_skipped = 0, groups_skipped = 0, rows_in = 0, rows_out = 0;
+};
+inline Asked Ask(const Session& session, const std::string& sql, size_t threads = 4) {
+  Asked out{session.Sql(sql).Collect({.max_contexts = threads, .profile = true})};
+  const auto profile = *out.table.profile();
+  for (const auto& op : profile.operators)
+    if (op.name == "ParquetScan")
+      out.pages += op.pages_total, out.pages_skipped += op.pages_pruned, out.groups_skipped += op.row_groups_pruned, out.rows_in += op.rows_in, out.rows_out += op.rows_out;
+  return out;
+}
+inline void SetFiles(Session& session, const std::string& name, const std::vector<File>& files) {
+  std::vector<ParquetFile> scanned;
+  for (const auto& file : files) scanned.push_back(InMemory(file, name));
+  session.RegisterQuery(name, ScanParquet(session, std::move(scanned)));
+}
+inline Session MakeSession(size_t threads = 4) { return Session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2})); }
+
 inline Table Make(const std::string& sql) {
   Session session(MakeTestRuntime({.cpu_threads = 1}));
   return session.Sql(sql).Collect();
