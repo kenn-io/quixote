@@ -877,9 +877,9 @@ class ColumnEncoder {
     auto at_the_end = entries + now * (scale - 1) * fresh;
     if (entries > 1.3 * fresh * now) at_the_end = std::min(at_the_end, entries / (1 - fresh));
     // If the values come at random, there are so many different ones, within 5%. And then this share of the last ones is
-    // new, give or take what a sample of them allows.
+    // new, give or take what a sample of them allows. It falls with each row, so this is the share in the middle of them.
     const auto random = entries + entries * entries * entries / (2 * now * std::max(now - entries, 1.0));
-    const auto share = 1 - entries / random;
+    const auto share = std::exp((tail / 2.0 - now) / random);
     const bool at_random = random < at_the_end && fresh <= share + 0.01 + 4 * std::sqrt(share * (1 - share) / tail);
     if (at_random) at_the_end = random;
     // These are estimates, so it has to be clearly too much.

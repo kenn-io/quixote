@@ -17,6 +17,7 @@
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "show_row.h"
 #include "spill.h"
 #include "test_platform.h"
 #include "utf8.h"
@@ -32,36 +33,6 @@ struct Directory {
   const std::filesystem::path path = MakeTestDirectory("quixote-spill-values");
 };
 
-bool Bit(const Buffer& bits, uint64_t index) { return std::to_integer<unsigned>(bits.data()[index / 8]) >> (index % 8) & 1; }
-
-// One value as text.
-std::string Show(const Column& column, const Type& type, uint64_t row) {
-  const auto index = column.offset + row;
-  if (column.validity.size() && !Bit(column.validity, index)) return "NULL";
-  if (type.has_byte_offsets()) return "'" + std::string(*StringAt(column, row)) + "'";
-  if (type.id() == TypeId::Struct || type.has_list_offsets()) {
-    const bool list = type.has_list_offsets();
-    std::string text = list ? "[" : "{";
-    const auto add = [&](size_t child, uint64_t at) {
-      text += (text.size() > 1 ? ", " : "") + Show(column.children->columns[child], type.fields()[child].type, at);
-    };
-    if (list) for (auto at = StringOffset(column, index); at < StringOffset(column, index + 1); ++at) add(0, at);
-    else for (size_t child = 0; child < type.fields().size(); ++child) add(child, index);
-    return text + (list ? "]" : "}");
-  }
-  if (type == Type::Boolean) return Bit(column.values, index) ? "true" : "false";
-  const size_t width = column.value_width ? column.value_width : ValueBitWidth(type) / 8;
-  int64_t value = 0;  // The test has no larger ones.
-  std::memcpy(&value, column.values.data() + index * width, std::min<size_t>(width, 8));
-  return std::to_string(value);
-}
-
-std::string ShowRow(const Batch& batch, uint64_t row) {
-  std::string text;
-  for (size_t c = 0; c < batch.schema().fields.size(); ++c)
-    text += (c ? " | " : "") + Show(Columns(batch)[c], batch.schema().fields[c].type, row);
-  return text;
-}
 std::vector<std::string> ShowRows(const Table& table) {
   std::vector<std::string> rows;
   for (const auto& batch : table.batches())
