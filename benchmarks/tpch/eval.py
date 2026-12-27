@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 import quixote as qe
 from benchmarks import file_reads, first_run as first_runs, prepare_vortex
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION
+from benchmarks.failures import say_failures
 from benchmarks.tpch import harness
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.cpus import Turns
@@ -298,11 +299,12 @@ def _execute_query(
     profile: bool = False,
     query_name: str = "",
     opened: tuple[qe.Runtime, qe.Session] | None = None,
+    first_run: bool = False,
 ) -> tuple[pa.Table, QuerySample]:
     with _session(opened, cpu_threads=cpu_threads, io_threads=io_threads, memory_limit=memory_limit,
                   query_memory_limit=query_memory_limit, spill_dir=spill_dir, max_spill_bytes=max_spill_bytes) as (runtime, session):
         audited, resolve_query = _make_audited_context(session, allowed_paths)
-        with file_reads.marks(query_name):
+        with (first_runs.timed if first_run else file_reads.marks)(query_name):
             t0 = time.perf_counter()
             c0 = time.process_time()
             handle = builder(audited, tables_dir)
@@ -347,7 +349,7 @@ def _execute_sql_query(
         register_ms = 0.0
         if not opened:
             register()
-        with file_reads.marks(query_name):
+        with (first_runs.timed if first_run else file_reads.marks)(query_name):
             if first_run:
                 register_ms = register()
             t0 = time.perf_counter()
@@ -466,6 +468,7 @@ def run_eval(
                 profile=profile,
                 query_name=qname,
                 opened=opened,
+                first_run=first_run,
             )
 
         def _compare(actual: pa.Table):
@@ -698,11 +701,12 @@ def main() -> None:
     _print_report(report)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report, indent=2) + "\n")
+        # A suite reads it also if this process ends with an error, so it is there as a whole or not at all.
+        tmp = args.json_out.with_suffix(args.json_out.suffix + ".tmp")
+        tmp.write_text(json.dumps(report, indent=2) + "\n")
+        tmp.replace(args.json_out)
     s = report["summary"]
-    for q in report["queries"]:
-        if q["status"] != "pass":
-            print(f"{q['error']}\nQuery {q['query']} failed.", file=sys.stderr)
+    say_failures(report["queries"])
     unsafe = s["simd_ok"] is False
     if unsafe:
         print(f"SIMD audit: {s['simd_status']}", file=sys.stderr)

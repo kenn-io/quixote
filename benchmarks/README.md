@@ -11,8 +11,13 @@ thread count. `engines.py` lists the configurations of the other engines, with
 their settings, what each keeps in memory between queries and a link to its
 documentation. A suite gives Quixote the memory limits and I/O threads of a program that
 sets none. Unless `--engines` says otherwise, the suites run one
-configuration per engine. A chart shows one configuration of an engine and names its
-settings. If a directory holds more, choose with `--exclude-engine`.
+configuration per engine. To look at a sweep, draw it by thread count. The chart shows one
+configuration of an engine and names its settings. If a directory holds more, choose with
+`--engines`:
+
+```sh
+uv run --no-sync python scripts/publish_benchmarks.py local build/tpch-results/sf10
+```
 
 `--condition` is required, because it says what a time means:
 
@@ -28,9 +33,10 @@ every report. A directory holds one condition. The chart code refuses a report w
 and a chart that would mix the two. `suite.json` also records what each engine read from the
 disk.
 
-If an engine cannot run a query, `suite.json` records the query and the error, and
-the suite goes on with the next engine. It ends with an error, and running it again
-tries only what is missing. A result that the suite would measure differently today is
+If an engine cannot run a query, it goes on with the next one, and `suite.json` records the
+error and names each query that failed. Such a run is not a result and has no total. The times of
+its other queries are in the `*.failed.json` that `suite.json` names. Then the suite goes on with the
+next engine. It ends with an error, and running it again tries only what is missing. A result that the suite would measure differently today is
 set aside as `*.failed.json`, at every thread count. So is a result during which other
 programs kept more than `--max-background-cpus` of the socket busy over any 20 seconds.
 Only `--lock` makes a suite record that for every query.
@@ -68,17 +74,17 @@ DuckDB, DataFusion and Quixote. Polars and chDB map files into memory, and
 
 Polars has no client of its own. For ClickHouse, `clickhouse-local` is the
 client. chDB puts the same engine into a Python library, in a build of its own. The
-two differ more than we expected: with ClickHouse 26.11.1 in both, chDB 4.5.1 took 52 s
-and `clickhouse-local` 31 s on TPC-H SF 100 at 64 threads. So we measure both. The
-suites expect the client at `build/clients/clickhouse`:
+two can differ: with ClickHouse 26.11.1 in both, chDB 4.5.1 took 52 s and `clickhouse-local`
+31 s on TPC-H SF 100 at 64 threads. chDB 4.6.0 contains ClickHouse 26.12.1 and takes 32 s. So
+we measure both. The suites expect the client at `build/clients/clickhouse`:
 
 ```sh
 mkdir -p build/clients && cd build/clients
-release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.2.9-stable
-curl -fLO $release/clickhouse-common-static-26.12.2.9-amd64.tgz
-curl -fL $release/clickhouse-common-static-26.12.2.9-amd64.tgz.sha512 | sha512sum -c
-tar xzf clickhouse-common-static-26.12.2.9-amd64.tgz --strip-components=3 \
-  clickhouse-common-static-26.12.2.9/usr/bin/clickhouse
+release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.7.8-stable
+curl -fLO $release/clickhouse-common-static-26.12.7.8-amd64.tgz
+curl -fL $release/clickhouse-common-static-26.12.7.8-amd64.tgz.sha512 | sha512sum -c
+tar xzf clickhouse-common-static-26.12.7.8-amd64.tgz --strip-components=3 \
+  clickhouse-common-static-26.12.7.8/usr/bin/clickhouse
 ```
 
 Temporary files of all engines go to `build/tmp`, because `/tmp` is in memory on many
@@ -99,6 +105,10 @@ uv run --no-sync python benchmarks/tpch/suite.py \
 The suite takes the lock before it starts an engine. The engine gives it back
 after the first query that ends 20 seconds or more into its turn, and takes it
 again for the next one. Only CPU use during the turns counts as noise.
+
+The bot that comments on pull requests, `benchmarks/tpch/pr_smoke.py`, takes the same file
+with `--machine-lock`. It holds it for a whole comparison, with its builds. A warm session
+that goes on after that has to read its files into memory again.
 
 `quixote-sql` registers Parquet paths and reads their footers for every query.
 `quixote-sql-open` registers opened scans, which keep their footers in memory
@@ -207,6 +217,22 @@ not trust the result. It needs:
 other programs during the run. An entry with `set_aside` gives the reason why a result does
 not count. The entry of a `suite.json` also says what went wrong in that suite. A result that is
 not on the list is refused.
+
+If an engine cannot run a query, look for the reason first. Then add an entry to
+`published.toml`, and the page shows the failure in place of a time:
+
+```toml
+[[failure]]
+data = "clickbench"
+machine = "ryzen-ai-9-hx-370"
+engine = "quixote-sql-open@0.5.1"  # Without a version, the commit of main.
+query = "Q32"
+error = "query working memory limit exceeded"  # As the suite recorded it, or a part of it.
+note = "What a reader should know about it."
+```
+
+`collect` refuses a failure without an entry, an entry that nothing matches, and an engine that
+fails in some rounds only. A failure needs as many rounds as a time.
 
 `write` fills in the markers and draws the charts, in light and dark. The
 documentation build runs `publish_benchmarks.py check`, which fails if a page or a

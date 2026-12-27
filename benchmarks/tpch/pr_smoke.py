@@ -8,7 +8,8 @@ Two subcommands:
   compare  Build and run paired interleaved TPC-H measurements for base vs head.
   poll     Poll GitHub for settled trusted PRs (same-repo PRs from users with
            live write, maintain, or admin permission by default), run compare,
-           and post a fresh PR comment for each benchmarked commit.
+           and post a fresh PR comment for each benchmarked commit. PRs with
+           the label `smoke-first` go before the others.
 
 Run via `uv run benchmarks/tpch/pr_smoke.py ...`. Inline script metadata keeps
 the poller isolated from the project environment while child worktrees use `uv`
@@ -18,10 +19,12 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
+from functools import partial
+import http.client
 import json
 import math
 import os
@@ -47,6 +50,7 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.tpch import cpus as tpch_cpus
 
 COMMENT_MARKER = "<!-- quixote-tpch-smoke -->"
+FIRST_LABEL = "smoke-first"
 OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 DEFAULT_THREADS = 16
@@ -58,8 +62,12 @@ DEFAULT_QUERY_MEMORY_LIMIT = "8 GiB"
 
 DEFAULT_SETTLE_SECONDS = 300
 DEFAULT_COOLDOWN_SECONDS = 1800
+# After a noisy run a PR waits this long at most before its next one.
+MAX_COOLDOWN_SECONDS = 7200
 DEFAULT_PRUNE_CLOSED_SECONDS = 7 * 86400
-DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS = 3
+# Longer than one run with its wait for the machine. The bot asks again before each run, so this only ends the request
+# of a bot that died.
+GO_FIRST_SECONDS = 7200
 DEFAULT_MAX_INFRA_FAILURES = 3
 
 DEFAULT_TOTAL_REGRESSION_PCT = 3.0
@@ -69,16 +77,25 @@ DEFAULT_MOVER_PCT = 5.0
 DEFAULT_MOVER_MS = 50.0
 DEFAULT_MAX_OTHER_CPUS = 0.5
 DEFAULT_PREHEAT_RUNS = 3
-# More rounds for a suite whose totals differ, before a verdict on them.
-DEFAULT_EXTRA_ROUNDS = 5
-DEFAULT_CONFIRM_ROUNDS = 3
-DEFAULT_MAX_CONFIRM_QUERIES = 6
+# Rounds with each further pair of builds. The builds differ by more than the rounds do, so more of them help less.
+DEFAULT_CONFIRM_ROUNDS = 2
+# Two builds of one and the same source differ by up to 3% in time, only because their code lies at other addresses.
+# So one pair of builds cannot tell a loss of that size from chance. These many bytes, in front of the code of every
+# file linked after this one, make further builds of the same source. They spread the code over a page of 4096 bytes,
+# because a loop can be slower where a page ends inside it. The file is the first one in which the linker keeps them.
+BUILD_SHIFTS = (1088, 2240, 3392)
+SHIFTED_SOURCE = "src/interchange/array.cc"
 EXPECTED_TPCH_QUERIES = 22
 DEFAULT_CLICKBENCH_ROUNDS = 3
 DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
 DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT = "16GiB"
 DEFAULT_CLICKBENCH_MAX_SPILL_BYTES = "64GiB"
 EXPECTED_CLICKBENCH_QUERIES = 43
+# Rounds of benchmarks/small_queries.py, one process for each side, and with how many threads. This takes about 20 seconds.
+# Four builds of one source, with their code at other addresses, differed by less than 1%.
+SMALL_QUERY_ROUNDS = 30
+SMALL_QUERY_THREADS = (1, 8)
+SMALL_QUERY_LIMIT_PCT = 2.0
 
 _DOCS_ONLY_FILES = frozenset({"LICENSE", "NOTICE", ".gitignore", ".gitattributes"})
 _DOCS_ONLY_PREFIXES = ("docs/", ".github/")
@@ -141,7 +158,7 @@ class GitHubAPIError(RuntimeError):
 
 
 class HeadMovedError(RuntimeError):
-    """Raised when a PR's fetched head commit no longer matches the polled SHA."""
+    """Raised when a PR's head commit, or the branch that it targets, is no longer the one that was polled, or it is closed."""
 
 
 class MergeConflictError(RuntimeError):
@@ -173,15 +190,19 @@ class PullRequest:
     base_repo: str | None = None
     head_repo_owner: str | None = None
     head_repo_owner_type: str | None = None
+    goes_first: bool = False
 
 
 class GitHubAPI(Protocol):
     def get_token(self, repo: str) -> str: ...
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]: ...
     def list_pr_files(self, repo: str, number: int) -> list[str]: ...
     def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
     def get_collaborator_permission(self, repo: str, username: str) -> str | None: ...
     def create_comment(self, repo: str, number: int, body: str) -> int: ...
+    def get_comment(self, repo: str, comment_id: int) -> str: ...
+    def update_comment(self, repo: str, comment_id: int, body: str) -> None: ...
 
 
 def _extract_rate_limit_reset(status: int, headers: dict[str, str], now: float) -> float | None:
@@ -341,9 +362,16 @@ class GitHubClient:
                     base_repo=str(base_repo) if base_repo else None,
                     head_repo_owner=str(head_repo_owner) if head_repo_owner else None,
                     head_repo_owner_type=str(head_repo_owner_type) if head_repo_owner_type else None,
+                    goes_first=any(label.get("name") == FIRST_LABEL for label in raw.get("labels") or []),
                 )
             )
         return result
+
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str, bool]:
+        """The head commit of a PR, the branch that it targets, and whether it is open."""
+        owner, repo_name = _split_repo(repo)
+        raw, _ = self._raw_request("GET", f"{self.api_base}/repos/{owner}/{repo_name}/pulls/{number}", bearer=self.get_token(repo))
+        return str(raw["head"]["sha"]), str(raw["base"]["ref"]), raw["state"] == "open"
 
     def list_pr_files(self, repo: str, number: int) -> list[str]:
         owner, repo_name = _split_repo(repo)
@@ -406,6 +434,24 @@ class GitHubClient:
         )
         return int(created["id"])
 
+    def get_comment(self, repo: str, comment_id: int) -> str:
+        owner, repo_name = _split_repo(repo)
+        comment, _ = self._raw_request(
+            "GET",
+            f"{self.api_base}/repos/{owner}/{repo_name}/issues/comments/{comment_id}",
+            bearer=self.get_token(repo),
+        )
+        return str(comment["body"])
+
+    def update_comment(self, repo: str, comment_id: int, body: str) -> None:
+        owner, repo_name = _split_repo(repo)
+        self._raw_request(
+            "PATCH",
+            f"{self.api_base}/repos/{owner}/{repo_name}/issues/comments/{comment_id}",
+            bearer=self.get_token(repo),
+            body={"body": body},
+        )
+
 
 def _split_repo(repo: str) -> tuple[str, str]:
     parts = repo.strip().strip("/").split("/")
@@ -437,6 +483,9 @@ def is_non_engine_only(filenames: list[str]) -> bool:
     for name in filenames:
         normalized = name.removeprefix("./")
         if normalized.startswith(_NON_ENGINE_PREFIXES):
+            continue
+        # Scripts and programs of their own. Not so below experiments/, from where the engine's build can include a file.
+        if normalized.rpartition("/")[0] == "benchmarks":
             continue
         if normalized.lower().endswith(".md"):
             continue
@@ -521,6 +570,9 @@ class PRRecord:
     pending_comment_base_ref: str | None = None
     pending_comment_file: str | None = None
     last_publish_attempt_at: float | None = None
+    # Since when the PR has had commits without a result. A push does not change it, so the PR keeps its place.
+    waiting_since: float | None = None
+    outdated_comment_id: int | None = None  # The comment that already says that newer commits exist.
 
 
 @dataclass
@@ -557,6 +609,8 @@ class PollerState:
                 last_publish_attempt_at=(
                     None if v.get("last_publish_attempt_at") is None else float(v["last_publish_attempt_at"])
                 ),
+                waiting_since=None if v.get("waiting_since") is None else float(v["waiting_since"]),
+                outdated_comment_id=None if v.get("outdated_comment_id") is None else int(v["outdated_comment_id"]),
             )
             for k, v in (raw.get("prs") or {}).items()
         }
@@ -643,6 +697,12 @@ def evaluate_pr_trust(
     return True, "trusted"
 
 
+def _pause_seconds(record: PRRecord, cooldown_seconds: float) -> float:
+    """How long a head waits after a run: twice as long after each noisy one, up to a limit."""
+    doublings = min(max(0, record.inconclusive_attempts - 1), 16)  # Far past the limit, and still a number.
+    return max(cooldown_seconds, min(cooldown_seconds * 2.0**doublings, MAX_COOLDOWN_SECONDS))
+
+
 def evaluate_pr_eligibility(
     pr: PullRequest,
     record: PRRecord | None,
@@ -675,6 +735,10 @@ def evaluate_pr_eligibility(
     elif record.last_seen_sha != pr.head_sha or record.last_seen_base_ref != pr.base_ref:
         # New commit or retarget resets per-SHA cooldown and retry counters;
         # settle_seconds still debounces rapid pushes.
+        had_result = (record.last_seen_sha, record.last_seen_base_ref) in (
+            (record.last_benchmarked_sha, record.last_benchmarked_base_ref),
+            (record.last_skipped_sha, record.last_skipped_base_ref),
+        )
         rec = PRRecord(
             last_seen_sha=pr.head_sha,
             sha_first_seen_at=now,
@@ -690,6 +754,8 @@ def evaluate_pr_eligibility(
             comment_id=record.comment_id,
             inconclusive_attempts=0,
             infra_failures=0,
+            waiting_since=now if had_result else record.waiting_since or record.sha_first_seen_at,
+            outdated_comment_id=record.outdated_comment_id,
         )
     else:
         rec = PRRecord(**asdict(record))
@@ -721,7 +787,7 @@ def evaluate_pr_eligibility(
         return False, "settling", rec
 
     last_activity = max((t for t in (rec.last_run_at, rec.last_attempt_at) if t is not None), default=None)
-    if last_activity is not None and now - last_activity < cooldown_seconds:
+    if last_activity is not None and now - last_activity < _pause_seconds(rec, cooldown_seconds):
         return False, "cooldown", rec
     return True, "eligible", rec
 
@@ -738,6 +804,37 @@ class QueryComparison:
     slower_rounds: int = 0
     faster_rounds: int = 0
     total_rounds: int = 1
+
+
+@dataclass(frozen=True)
+class SmallQuery:
+    """A query of benchmarks/small_queries.py: median microseconds of base, and the change of head."""
+
+    query: str
+    threads: int
+    plan_us: float
+    plan_pct: float
+    run_us: float
+    run_pct: float
+
+
+@dataclass(frozen=True)
+class SmallQueries:
+    queries: list[SmallQuery]
+    # The geometric means of the changes.
+    plan_pct: float
+    run_pct: float
+    # How many CPUs others kept busy meanwhile, if that was more than the limit. Then there is no verdict.
+    noise_cpus: float | None = None
+
+    @property
+    def status(self) -> str | None:
+        """Head is "slower" or "faster" if one of the two moved by more than the limit."""
+        if self.noise_cpus is not None:
+            return None
+        if max(self.plan_pct, self.run_pct) > SMALL_QUERY_LIMIT_PCT:
+            return "slower"
+        return "faster" if min(self.plan_pct, self.run_pct) < -SMALL_QUERY_LIMIT_PCT else None
 
 
 @dataclass(frozen=True)
@@ -770,7 +867,10 @@ class SmokeResult:
     regressed_queries: list[str] = field(default_factory=list)
     improved_queries: list[str] = field(default_factory=list)
     unconfirmed_queries: list[str] = field(default_factory=list)
-    confirm_rounds: int = 0
+    # How many builds of base and of head the verdict rests on, and the mean total of each if the whole suite ran again.
+    builds: int = 1
+    base_build_totals_ms: list[float] = field(default_factory=list)
+    head_build_totals_ms: list[float] = field(default_factory=list)
     failure_side: str | None = None
     failure_phase: str | None = None  # "build" | "eval" | "env" | "timeout" | "infra"
     failure_detail: str | None = None
@@ -780,6 +880,7 @@ class SmokeResult:
     max_spilled_bytes: int = 0
     harness_modified_note: bool = False
     clickbench: SmokeResult | None = None
+    small_queries: SmallQueries | None = None
 
 
 def _failed_result(
@@ -890,19 +991,6 @@ def _total_verdict(base_totals: list[float], head_totals: list[float], total_reg
     if abs(statistics.mean(head_totals) - statistics.mean(base_totals)) <= _T_CRITICAL.get(2 * rounds - 2, 2.845) * error:
         return None
     return "slower" if change_pct > 0 else "faster"
-
-
-def _round_numbers(
-    rounds: int, extra_rounds: int, base_reports: list[dict[str, Any]], head_reports: list[dict[str, Any]], total_regression_pct: float
-) -> Iterator[int]:
-    """Count the rounds of a suite, and `extra_rounds` more if the totals of the first ones differ.
-
-    The reports are those that the caller has collected so far.
-    """
-    yield from range(rounds)
-    totals = ([_round_total_ms(r) for r in reports] for reports in (base_reports, head_reports))
-    if abs(_total_change_pct(*totals)) >= total_regression_pct:
-        yield from range(rounds, rounds + extra_rounds)
 
 
 def compare_round_reports(
@@ -1118,6 +1206,43 @@ def _combine_suite_results(tpch: SmokeResult, clickbench: SmokeResult) -> SmokeR
     return replace(tpch, status=status, max_other_cpus=max_other, clickbench=clickbench)
 
 
+def compare_small_queries(base: list[dict[str, Any]], head: list[dict[str, Any]]) -> SmallQueries:
+    """Compare the reports of benchmarks/small_queries.py, one for each round.
+
+    Head is compared with base within each round. A processor can get 40% faster in the middle of these rounds, as soon as
+    it has been busy for some time, and then the median over all rounds of one side can be a slow round, and that of the
+    other a fast one.
+    """
+
+    def compare(threads: str, query: str, part: str) -> tuple[float, float]:
+        rounds = [(b[threads][query][part], h[threads][query][part]) for b, h in zip(base, head, strict=True)]
+        return statistics.median(before for before, _ in rounds), statistics.median(after / before for before, after in rounds)
+
+    def percent(ratio: float) -> float:
+        return round((ratio - 1.0) * 100.0, 2)
+
+    queries, plan, run = [], [], []
+    for threads in base[0]:
+        for query in base[0][threads]:
+            plan_us, plan_ratio = compare(threads, query, "plan")
+            run_us, run_ratio = compare(threads, query, "run")
+            queries.append(SmallQuery(query, int(threads), plan_us, percent(plan_ratio), run_us, percent(run_ratio)))
+            plan.append(plan_ratio)
+            run.append(run_ratio)
+    return SmallQueries(queries, percent(statistics.geometric_mean(plan)), percent(statistics.geometric_mean(run)))
+
+
+def _with_small_queries(result: SmokeResult, small: SmallQueries | None) -> SmokeResult:
+    if small is None:
+        return result
+    status = result.status
+    if small.status == "slower" and status in ("no_regression", "faster"):
+        status = "slower"
+    elif small.status == "faster" and status == "no_regression":
+        status = "faster"
+    return replace(result, status=status, small_queries=small)
+
+
 def scrub_text(text: str, *, redact_paths: list[Path] | None = None) -> str:
     """Redact local filesystem paths and neutralize GitHub @mentions before posting."""
     cleaned = text
@@ -1165,6 +1290,7 @@ def _fmt_headline(result: SmokeResult) -> str:
     measured = [(name, s, s.total_delta_pct) for name, s in suites if s.total_delta_pct is not None]
     flagged_slower = sum(len(s.regressed_queries) for _, s, _ in measured)
     flagged_faster = sum(len(s.improved_queries) for _, s, _ in measured)
+    small = result.small_queries.status if result.small_queries is not None else None
     # Only a suite's own total counts here. In a combined result the TPC-H `status` is the
     # verdict of both suites, so it says nothing about the TPC-H total.
     if any(s.total_status == "slower" for _, s, _ in measured):
@@ -1175,10 +1301,14 @@ def _fmt_headline(result: SmokeResult) -> str:
         verdict = "faster"
     elif flagged_faster:
         verdict = f"{flagged_faster} quer{'y' if flagged_faster == 1 else 'ies'} faster"
-    elif result.status == "faster":
+    elif result.status == "faster" and small != "faster":
         verdict = "faster"
     else:
         verdict = "no regression"
+    if small == "slower":
+        verdict = f"{verdict}, small queries slower" if verdict.endswith("slower") else "small queries slower"
+    elif small == "faster" and verdict == "no regression":
+        verdict = "small queries faster"
     if cb is None:
         totals = [f"total {_fmt_change(pct)}" for _, _, pct in measured]
     else:
@@ -1198,6 +1328,25 @@ def _fmt_noise(result: SmokeResult) -> list[str]:
     busy = [s.machine_other_cpus for _, s in suites if s.machine_other_cpus is not None]
     machine = f"; other work kept {statistics.mean(busy):.1f} CPUs of the whole machine busy" if busy else ""
     return [f"- **Noise:** rounds of the base lie up to {' and '.join(parts)} apart{machine}"]
+
+
+def _render_small_queries(small: SmallQueries | None) -> list[str]:
+    if small is None:
+        return []
+    noise = f" (no verdict: other work kept {small.noise_cpus:.1f} CPUs busy)" if small.noise_cpus is not None else ""
+    lines = [
+        f"- **Small queries:** plan {_fmt_change(small.plan_pct)}, run {_fmt_change(small.run_pct)}{noise}",
+        "",
+        f"<details><summary>{len({q.query for q in small.queries})} queries over 1,000 rows, in µs</summary>",
+        "",
+        "| Query | Threads | Plan, base | Head | Run, base | Head |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for q in small.queries:
+        lines.append(
+            f"| {q.query} | {q.threads} | {q.plan_us:.1f} | {_fmt_change(q.plan_pct)} | {q.run_us:.1f} | {_fmt_change(q.run_pct)} |"
+        )
+    return [*lines, "", "</details>", ""]
 
 
 def _fmt_mib(num_bytes: int) -> str:
@@ -1254,13 +1403,23 @@ def _render_suite_metrics(
         change = _fmt_change(suite.total_delta_pct)
         if change != "no change":
             change = f"{_fmt_abs_ms(suite.total_delta_ms)} / {change}"
+        mean_of = f"{suite.builds} builds each" if suite.base_build_totals_ms else "the rounds"
         lines.append(
-            f"- **Total, mean of the rounds:** {_fmt_sec(suite.base_total_ms)} -> {_fmt_sec(suite.head_total_ms)} (**{change}**)"
+            f"- **Total, mean of {mean_of}:** {_fmt_sec(suite.base_total_ms)} -> {_fmt_sec(suite.head_total_ms)} (**{change}**)"
         )
-    if suite.base_round_totals_ms and suite.head_round_totals_ms:
-        base_r = ", ".join(_fmt_sec(x) for x in suite.base_round_totals_ms)
-        head_r = ", ".join(_fmt_sec(x) for x in suite.head_round_totals_ms)
-        lines.append(f"- **Round totals:** base `[{base_r}]` vs head `[{head_r}]`")
+    for name, base_ms, head_ms in (
+        ("Build totals", suite.base_build_totals_ms, suite.head_build_totals_ms),
+        ("Round totals of the first builds" if suite.builds > 1 else "Round totals", suite.base_round_totals_ms, suite.head_round_totals_ms),
+    ):
+        if base_ms and head_ms:
+            base_r, head_r = (", ".join(_fmt_sec(x) for x in side) for side in (base_ms, head_ms))
+            lines.append(f"- **{name}:** base `[{base_r}]` vs head `[{head_r}]`")
+    if suite.builds > 1:
+        lines.append(
+            f"- **Builds:** the first pair of builds differed by more than a limit. So base and head were each built "
+            f"{suite.builds} times with their code at other addresses, which alone can change times by up to 3%. "
+            f"The verdict is about the mean over these builds."
+        )
     if suite.base_peak_bytes is not None and suite.head_peak_bytes is not None:
         mem_pct = (
             ((suite.head_peak_bytes - suite.base_peak_bytes) / suite.base_peak_bytes * 100.0)
@@ -1279,13 +1438,13 @@ def _render_suite_metrics(
             f"- **Checks:** {suite.passed_count}/{suite.total_count} golden answers pass, "
             f"SIMD audit {'pass' if suite.simd_ok else 'fail'}, {suite.max_spilled_bytes} spill"
         )
-    suffix = f" (confirmed on {suite.confirm_rounds}-round retest)" if suite.confirm_rounds > 0 else ""
+    suffix = f" (mean of {suite.builds} builds each)" if suite.builds > 1 else ""
     if suite.regressed_queries:
         lines.append(f"- **Queries flagged slower:** {', '.join(suite.regressed_queries)}{suffix}")
     if suite.unconfirmed_queries:
         lines.append(
-            f"- **Retest cleared:** {', '.join(suite.unconfirmed_queries)} "
-            f"(did not reproduce on {suite.confirm_rounds}-round retest)"
+            f"- **Cleared by more builds:** {', '.join(suite.unconfirmed_queries)} "
+            f"(within the limits in the mean of {suite.builds} builds each)"
         )
     if suite.improved_queries:
         lines.append(f"- **Queries flagged faster:** {', '.join(suite.improved_queries)}{suffix}")
@@ -1371,6 +1530,7 @@ def render_comment(
             lines.append("- **Detail:** deferred because other processes kept the pinned cores busy.")
             return "\n".join(lines) + "\n"
         lines.extend(_fmt_noise(result))
+        lines.extend(_render_small_queries(result.small_queries))
         lines.extend(
             _render_suite_metrics(
                 result, mover_pct=mover_pct, mover_ms=mover_ms, redact_paths=redact_paths, is_clickbench=False
@@ -1401,6 +1561,7 @@ def render_comment(
     if cb.harness_modified_note:
         lines.append("- **Note:** this PR modifies `benchmarks/clickbench/`; both revisions ran with the baseline runner's queries.")
     lines.extend(_fmt_noise(result))
+    lines.extend(_render_small_queries(result.small_queries))
 
     tpch_section = replace(result, status="no_regression" if result.status == "failed" and result.base_total_ms is not None else result.status)
     lines.extend([
@@ -1680,9 +1841,10 @@ def _tool_version_line(executable: str) -> str:
     return first[0].strip() if first else "unknown"
 
 
-def _build_stamp(sha: str) -> str:
+def _build_stamp(sha: str, shift: int = 0) -> str:
     payload = {
         "sha": sha,
+        "shift": shift,
         "opt_flags": OPT_FLAGS,
         "compiler": _tool_version_line("c++"),
         "cmake": _tool_version_line("cmake"),
@@ -1756,13 +1918,17 @@ def prepare_worktree_and_build(
     build_dir: Path,
     sha: str,
     *,
+    shift: int = 0,
     build_jobs: int | None = None,
     build_timeout: float = 1800.0,
     prune_worktrees: bool = False,
 ) -> None:
-    """Checkout `sha` in a worktree and build Quixote with -O2 -g0 -DNDEBUG using uv."""
+    """Checkout `sha` in a worktree and build Quixote with -O2 -g0 -DNDEBUG using uv.
+
+    `shift` moves the code by that many bytes; see BUILD_SHIFTS.
+    """
     stamp_file = build_dir / ".built-stamp.json"
-    expected_stamp = _build_stamp(sha)
+    expected_stamp = _build_stamp(sha, shift)
     worktree_dir.parent.mkdir(parents=True, exist_ok=True)
     build_dir.parent.mkdir(parents=True, exist_ok=True)
     git_env = _isolated_git_env()
@@ -1792,6 +1958,13 @@ def prepare_worktree_and_build(
             return
         _run_checked(_git_cmd("checkout", "--force", "--detach", sha), cwd=worktree_dir, env=git_env)
         _run_checked(_git_cmd("clean", "-fdx", "-e", ".venv", "-e", "build"), cwd=worktree_dir, env=git_env)
+
+    if shift:
+        source = worktree_dir / SHIFTED_SOURCE
+        if not source.is_file():
+            raise BuildPhaseError("infra", f"there is no {SHIFTED_SOURCE} to shift the code with")
+        with source.open("a", encoding="utf-8") as text:
+            text.write(f'\nasm(".text\\n.skip {shift}, 0x90\\n");\n')
 
     # Clear previous build directory so stale CMake cache entries and orphaned
     # object files cannot affect builds or simd_audit.py.
@@ -2076,152 +2249,214 @@ def _run_clickbench_once(
     return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
 
 
+def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
+    """Run benchmarks/small_queries.py once with the build in `worktree_dir`."""
+    script = REPO_ROOT / "benchmarks" / "small_queries.py"
+    cmd = ["uv", "run", "--no-project", "--active", "python", str(script), "--threads", *map(str, SMALL_QUERY_THREADS)]
+    if cpus:
+        cmd = ["numactl", f"--physcpubind={','.join(map(str, cpus))}", f"--membind={numa_node}", *cmd]
+    env = _sandboxed_env({"VIRTUAL_ENV": str((worktree_dir / ".venv").resolve())})
+    try:
+        out = _run_checked(cmd, cwd=worktree_dir, env=env, timeout=60).stdout
+    except TimeoutError as exc:
+        raise BuildPhaseError("eval_timeout", "small_queries.py did not end within a minute") from exc
+    return json.loads(out.splitlines()[-1])
+
+
 def default_host_label() -> str:
     return f"{sys.platform}-{platform.machine()}"
 
 
-def _queries_to_retest(result: SmokeResult, max_confirm_queries: int) -> list[str]:
-    """The flagged queries of a suite, slower and faster ones, unless its total is slower or they are too many."""
-    flagged = [*result.regressed_queries, *result.improved_queries]
-    if result.status not in ("slower", "faster") or result.total_status == "slower" or len(flagged) > max_confirm_queries:
-        return []
-    return flagged
+@dataclass(frozen=True)
+class _Suite:
+    """What the first pair of builds showed in one suite, and how to run it again."""
+
+    name: str
+    result: SmokeResult
+    run_once: Any  # (side, name of the report, queries as CSV or None) -> (report, CPUs that others kept busy)
+    expected_queries: int | None
+    check_simd: bool
+    allow_spill: bool
 
 
-def _confirm_flagged_queries(
-    result: SmokeResult,
+def _judge_by_more_builds(
+    suites: list[_Suite],
     *,
-    confirm_rounds: int,
-    max_confirm_queries: int,
-    run_once_fn: Any,
+    build: Any,
+    before_step: Callable[[], None] = lambda: None,
+    rounds: int,
+    preheat: bool,
     max_other_cpus: float | None,
+    total_regression_pct: float,
     query_regression_pct: float,
     query_regression_ms: float,
-    total_regression_pct: float,
-    check_simd: bool = True,
-    allow_spill: bool = False,
-) -> SmokeResult:
-    """Retest single queries that were flagged slower or faster before they decide the verdict."""
-    flagged = _queries_to_retest(result, max_confirm_queries)
-    queries_csv = _query_names_to_csv(flagged)
-    if confirm_rounds <= 0 or not flagged or not queries_csv:
-        return result
+) -> list[SmokeResult]:
+    """Build base and head again with shifted code, and judge the suites that moved by the mean over all builds.
 
-    confirm_base: list[dict[str, Any]] = []
-    confirm_head: list[dict[str, Any]] = []
-    confirm_other: list[float] = []
-    expected = len(flagged)
-    for idx in range(confirm_rounds):
-        pair = ("base", "head") if idx % 2 == 0 else ("head", "base")
-        for side_name in pair:
+    `build(side, shift)` replaces the build of one side. A suite whose total moved runs again as a whole, and
+    otherwise only its flagged queries do. With `preheat`, base first runs them once untimed. A failure or a noisy
+    round ends this, and stands in the last result.
+    """
+    results = [suite.result for suite in suites]
+    # Here the limit alone counts, and not the scatter of the rounds. A comment with "3% slower" and no verdict on it
+    # would leave the question to its reader.
+    total_moved = [abs(result.total_delta_pct or 0.0) >= total_regression_pct for result in results]
+    moved = [i for i, result in enumerate(results) if total_moved[i] or result.status in ("slower", "faster")]
+    builds: dict[int, dict[str, list[list[dict[str, Any]]]]] = {i: {"base": [], "head": []} for i in moved}
+    other: dict[int, list[float]] = {i: [x for x in (results[i].max_other_cpus,) if x is not None] for i in moved}
+
+    def failed(i: int, side: str, phase: str, detail: str, *, simd_ok: bool = True) -> list[SmokeResult]:
+        first = suites[i].result
+        failure = _failed_result(
+            base_sha=first.base_sha,
+            head_sha=first.head_sha,
+            scale=first.scale,
+            host=first.host,
+            threads=first.threads,
+            rounds=first.rounds,
+            pinned=first.pinned,
+            side=side,
+            phase=phase,
+            detail=detail,
+            max_other_cpus=round(max(other[i]), 2) if other[i] else None,
+            simd_ok=simd_ok,
+        )
+        return [*results[:i], failure]
+
+    for number, shift in enumerate(BUILD_SHIFTS if moved else (), start=2):
+        # This can take half an hour, and all other pull requests wait for it.
+        what = " and ".join(f"{suites[i].name} (total {_fmt_change(suites[i].result.total_delta_pct or 0.0)})" for i in moved)
+        print(f"{suites[0].result.head_sha[:8]}: {what} moved; pair of builds {number} of {1 + len(BUILD_SHIFTS)}", flush=True)
+        for side in ("base", "head"):
+            before_step()
             try:
-                report, other_avg = run_once_fn(side_name, idx, queries_csv)
-            except BuildPhaseError as exc:
-                all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
-                return _failed_result(
-                    base_sha=result.base_sha,
-                    head_sha=result.head_sha,
-                    scale=result.scale,
-                    host=result.host,
-                    threads=result.threads,
-                    rounds=result.rounds,
-                    pinned=result.pinned,
-                    side=side_name,
-                    phase=exc.phase,
-                    detail=str(exc),
-                    max_other_cpus=round(max(all_other), 2) if all_other else None,
-                )
+                build(side, shift)
             except Exception as exc:
-                all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
-                return _failed_result(
-                    base_sha=result.base_sha,
-                    head_sha=result.head_sha,
-                    scale=result.scale,
-                    host=result.host,
-                    threads=result.threads,
-                    rounds=result.rounds,
-                    pinned=result.pinned,
-                    side=side_name,
-                    phase="eval",
-                    detail=str(exc),
-                    max_other_cpus=round(max(all_other), 2) if all_other else None,
-                )
-            if other_avg is not None:
-                confirm_other.append(other_avg)
-                if max_other_cpus is not None and other_avg > max_other_cpus:
-                    all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
-                    return SmokeResult(
-                        status="inconclusive",
-                        base_sha=result.base_sha,
-                        head_sha=result.head_sha,
-                        scale=result.scale,
-                        host=result.host,
-                        threads=result.threads,
-                        rounds=result.rounds,
-                        pinned=result.pinned,
-                        max_other_cpus=round(max(all_other), 2) if all_other else None,
+                # The same source has built before, so this is not the pull request's fault.
+                return failed(moved[0], side, "infra", str(exc))
+        for i in moved:
+            suite = suites[i]
+            flagged = [*suite.result.regressed_queries, *suite.result.improved_queries]
+            queries = None if total_moved[i] else _query_names_to_csv(flagged)
+            expected = suite.expected_queries if queries is None else len(flagged)
+            for reports in builds[i].values():
+                reports.append([])
+            for idx in range(-1 if preheat else 0, rounds):
+                for side in ("base",) if idx < 0 else ("base", "head") if idx % 2 == 0 else ("head", "base"):
+                    before_step()
+                    try:
+                        report, busy = suite.run_once(side, f"shift{shift}-r{idx}-{side}", queries)
+                    except BuildPhaseError as exc:
+                        return failed(i, side, exc.phase, str(exc))
+                    except Exception as exc:
+                        return failed(i, side, "eval", str(exc))
+                    if idx < 0:
+                        continue
+                    if busy is not None:
+                        other[i].append(busy)
+                        if max_other_cpus is not None and busy > max_other_cpus:
+                            first = suite.result
+                            return [
+                                *results[:i],
+                                SmokeResult(
+                                    status="inconclusive",
+                                    base_sha=first.base_sha,
+                                    head_sha=first.head_sha,
+                                    scale=first.scale,
+                                    host=first.host,
+                                    threads=first.threads,
+                                    rounds=first.rounds,
+                                    pinned=first.pinned,
+                                    max_other_cpus=round(max(other[i]), 2),
+                                ),
+                            ]
+                    err = _validate_eval_report(
+                        report,
+                        side,
+                        expected_queries=expected,
+                        check_simd=suite.check_simd,
+                        allow_spill=suite.allow_spill,
                     )
-            err = _validate_eval_report(
-                report,
-                side_name,
-                expected_queries=expected,
-                check_simd=check_simd,
-                allow_spill=allow_spill,
-            )
-            if err is not None:
-                all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
-                return _failed_result(
-                    base_sha=result.base_sha,
-                    head_sha=result.head_sha,
-                    scale=result.scale,
-                    host=result.host,
-                    threads=result.threads,
-                    rounds=result.rounds,
-                    pinned=result.pinned,
-                    side=side_name,
-                    phase="eval",
-                    detail=err,
-                    max_other_cpus=round(max(all_other), 2) if all_other else None,
-                    simd_ok=True if not check_simd else bool((report.get("summary") or {}).get("simd_ok")),
-                )
-            if side_name == "base":
-                confirm_base.append(report)
-            else:
-                confirm_head.append(report)
+                    if err is not None:
+                        simd_ok = not suite.check_simd or bool((report.get("summary") or {}).get("simd_ok"))
+                        return failed(i, side, "eval", err, simd_ok=simd_ok)
+                    builds[i][side][-1].append(report)
 
-    confirm_cmp = compare_round_reports(
-        confirm_base,
-        confirm_head,
-        base_sha=result.base_sha,
-        head_sha=result.head_sha,
-        host=result.host,
-        threads=result.threads,
-        pinned=result.pinned,
-        other_cpus_samples=confirm_other if max_other_cpus is not None else None,
-        expected_queries=expected,
-        total_regression_pct=total_regression_pct,
-        query_regression_pct=query_regression_pct,
-        query_regression_ms=query_regression_ms,
-        max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
-        already_validated=True,
-        check_simd=check_simd,
-        allow_spill=allow_spill,
-    )
-    if confirm_cmp.status in ("failed", "inconclusive"):
-        return confirm_cmp
+    for i in moved:
+        results[i] = _mean_over_builds(
+            results[i],
+            builds[i]["base"],
+            builds[i]["head"],
+            total_regression_pct=total_regression_pct,
+            query_regression_pct=query_regression_pct,
+            query_regression_ms=query_regression_ms,
+        )
+        if other[i]:
+            results[i] = replace(results[i], max_other_cpus=round(max(other[i]), 2))
+    return results
 
-    slower = [q for q in result.regressed_queries if q in confirm_cmp.regressed_queries]
-    faster = [q for q in result.improved_queries if q in confirm_cmp.improved_queries]
-    all_other = [x for x in (result.max_other_cpus, confirm_cmp.max_other_cpus) if x is not None]
-    merged_max_other = round(max(all_other), 2) if all_other else None
+
+def _mean_over_builds(
+    result: SmokeResult,
+    base_builds: list[list[dict[str, Any]]],
+    head_builds: list[list[dict[str, Any]]],
+    *,
+    total_regression_pct: float,
+    query_regression_pct: float,
+    query_regression_ms: float,
+) -> SmokeResult:
+    """The verdict of `result`, which has the first build of each side, together with the reports of the other builds."""
+
+    def mean_ms(first_ms: float, builds: list[list[dict[str, Any]]], query: str) -> float:
+        medians = (
+            statistics.median(float(q["median_ms"]) for report in reports for q in report["queries"] if q["query"] == query)
+            for reports in builds
+        )
+        return round(statistics.mean([first_ms, *medians]), 3)
+
+    ran_again = {str(q["query"]) for q in base_builds[0][0]["queries"]}
+    queries: list[QueryComparison] = []
+    slower: list[str] = []
+    faster: list[str] = []
+    for q in result.queries:
+        if q.query in ran_again:
+            base_ms, head_ms = mean_ms(q.base_ms, base_builds, q.query), mean_ms(q.head_ms, head_builds, q.query)
+            delta_ms = round(head_ms - base_ms, 3)
+            delta_pct = round(delta_ms / base_ms * 100.0, 2) if base_ms > 0 else 0.0
+            q = replace(q, base_ms=base_ms, head_ms=head_ms, delta_ms=delta_ms, delta_pct=delta_pct)
+            if abs(delta_pct) > query_regression_pct and abs(delta_ms) > query_regression_ms:
+                (slower if delta_ms > 0 else faster).append(q.query)
+        queries.append(q)
+
+    totals: dict[str, Any] = {}
+    if len(ran_again) == len(result.queries):
+        assert result.base_total_ms is not None and result.head_total_ms is not None
+        base_totals, head_totals = (
+            [first, *(round(statistics.mean(_round_total_ms(r) for r in reports), 3) for reports in builds)]
+            for first, builds in ((result.base_total_ms, base_builds), (result.head_total_ms, head_builds))
+        )
+        change_pct = _total_change_pct(base_totals, head_totals)
+        base_total, head_total = statistics.mean(base_totals), statistics.mean(head_totals)
+        totals = {
+            "base_total_ms": round(base_total, 3),
+            "head_total_ms": round(head_total, 3),
+            "total_delta_ms": round(head_total - base_total, 3),
+            "total_delta_pct": round(change_pct, 2),
+            "total_status": None if abs(change_pct) < total_regression_pct else "slower" if change_pct > 0 else "faster",
+            "base_build_totals_ms": base_totals,
+            "head_build_totals_ms": head_totals,
+        }
+    total_status = totals.get("total_status")
+    flagged = [*result.regressed_queries, *result.improved_queries]
     return replace(
         result,
-        status="slower" if slower else "faster" if faster or result.total_status == "faster" else "no_regression",
+        status="slower" if total_status == "slower" or slower else "faster" if total_status or faster else "no_regression",
+        queries=queries,
         regressed_queries=slower,
         improved_queries=faster,
         unconfirmed_queries=[q for q in flagged if q not in slower and q not in faster],
-        confirm_rounds=confirm_rounds,
-        max_other_cpus=merged_max_other,
+        builds=1 + len(base_builds),
+        **totals,
     )
 
 
@@ -2254,9 +2489,7 @@ def run_paired_comparison(
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     per_round_warmup: bool = False,
-    extra_rounds: int = DEFAULT_EXTRA_ROUNDS,
     confirm_rounds: int = DEFAULT_CONFIRM_ROUNDS,
-    max_confirm_queries: int = DEFAULT_MAX_CONFIRM_QUERIES,
     clickbench_data_dir: Path | None = None,
     clickbench_rounds: int | None = None,
     clickbench_queries: str | None = None,
@@ -2264,8 +2497,12 @@ def run_paired_comparison(
     clickbench_query_memory_limit: str = DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT,
     clickbench_max_spill_bytes: str = DEFAULT_CLICKBENCH_MAX_SPILL_BYTES,
     clickbench_expected_queries: int | None = None,
+    before_step: Callable[[], None] = lambda: None,
 ) -> SmokeResult:
-    """Build base and head in worktrees and run interleaved TPC-H (and optional ClickBench) rounds."""
+    """Build base and head in worktrees and run interleaved TPC-H (and optional ClickBench) rounds.
+
+    `before_step` runs before each build and each round, outside of what is timed. What it raises ends the comparison.
+    """
     host = host_label or default_host_label()
     manifest_path = data_dir / "manifest.json"
     if not manifest_path.exists():
@@ -2281,8 +2518,10 @@ def run_paired_comparison(
     head_checkout_sha = eval_head_sha or head_sha
     merged_sha = head_checkout_sha if head_checkout_sha != head_sha else None
 
+    small_queries: SmallQueries | None = None
+
     def _tag(res: SmokeResult) -> SmokeResult:
-        return replace(res, merged_sha=merged_sha, base_label=base_label)
+        return _with_small_queries(replace(res, merged_sha=merged_sha, base_label=base_label), small_queries)
 
     pinned_cpus: list[int] = []
     if pin == "physical":
@@ -2326,6 +2565,7 @@ def run_paired_comparison(
     trusted_eval = REPO_ROOT / "benchmarks" / "tpch" / "eval.py"
 
     for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_checkout_sha)):
+        before_step()
         try:
             prepare_worktree_and_build(
                 repo_dir, wt, bld, sha, build_jobs=build_jobs, prune_worktrees=prune_worktrees
@@ -2361,6 +2601,42 @@ def run_paired_comparison(
                 )
             )
 
+    small_reports: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
+    before_step()
+    # On fast and slow cores in turns, such a query takes one time or the other.
+    small_cpus = tpch_cpus.equal_cores(pinned_cpus, max(SMALL_QUERY_THREADS))
+    small_watched = tpch_cpus.monitored_cpus(small_cpus)
+    # Around all processes, because each of them is too short to count what others do.
+    small_started = time.monotonic()
+    small_busy = tpch_cpus.busy_cpu_seconds(small_watched)
+    small_own = tpch_cpus.children_cpu_seconds()
+    for idx in range(SMALL_QUERY_ROUNDS):
+        for side_name, wt in (("base", wt_base), ("head", wt_head))[:: -1 if idx % 2 else 1]:
+            try:
+                report = _run_small_queries(wt, cpus=small_cpus, numa_node=numa_node)
+            except Exception as exc:
+                return _tag(
+                    _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase=exc.phase if isinstance(exc, BuildPhaseError) else "eval",
+                        detail=f"small queries: {exc}",
+                    )
+                )
+            small_reports[side_name].append(report)
+    small_queries = compare_small_queries(small_reports["base"], small_reports["head"])
+    small_other = _other_cpus(
+        small_watched, small_busy, tpch_cpus.children_cpu_seconds() - small_own, max(time.monotonic() - small_started, 1e-6)
+    )
+    if max_other_cpus is not None and small_other is not None and small_other > max_other_cpus:
+        small_queries = replace(small_queries, noise_cpus=round(small_other, 2))
+
     base_reports: list[dict[str, Any]] = []
     head_reports: list[dict[str, Any]] = []
     other_samples: list[float] = []
@@ -2368,6 +2644,7 @@ def run_paired_comparison(
         tmp_path = Path(tmp)
         if preheat_queries:
             # Run a short untimed pass on base to settle Turbo Boost / CPU thermals before Round 0.
+            before_step()
             try:
                 _run_eval_once(
                     wt_base,
@@ -2415,12 +2692,13 @@ def run_paired_comparison(
                         detail=str(exc),
                     )
                 )
-        for idx in _round_numbers(rounds, extra_rounds, base_reports, head_reports, total_regression_pct):
+        for idx in range(rounds):
             # Interleave AB, BA, ... to balance ordering and cancel linear drift.
             pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
             if idx % 2 == 1:
                 pair = (pair[1], pair[0])
             for side_name, wt, bld in pair:
+                before_step()
                 out_json = tmp_path / f"r{idx}-{side_name}.json"
                 try:
                     report, other_avg = _run_eval_once(
@@ -2525,45 +2803,53 @@ def run_paired_comparison(
         max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
         already_validated=True,
     )
-    if confirm_rounds > 0 and _queries_to_retest(tpch_result, max_confirm_queries):
-        with tempfile.TemporaryDirectory(prefix="quixote-smoke-confirm-") as confirm_tmp:
-            confirm_tmp_path = Path(confirm_tmp)
 
-            def _run_tpch_confirm(side_name: str, idx: int, queries_csv: str) -> tuple[dict[str, Any], float | None]:
-                wt = wt_base if side_name == "base" else wt_head
-                bld = bld_base if side_name == "base" else bld_head
-                return _run_eval_once(
-                    wt,
-                    bld,
-                    data_dir,
-                    confirm_tmp_path / f"confirm-r{idx}-{side_name}.json",
-                    trusted_eval_script=trusted_eval,
-                    threads=threads,
-                    io_threads=io_threads,
-                    runs_per_round=runs_per_round,
-                    memory_limit=memory_limit,
-                    query_memory_limit=query_memory_limit,
-                    pinned_cpus=pinned_cpus,
-                    numa_node=numa_node,
-                    eval_timeout=1800.0,
-                    queries=queries_csv,
-                    no_warmup=not per_round_warmup,
-                )
-
-            tpch_result = _confirm_flagged_queries(
-                tpch_result,
-                confirm_rounds=confirm_rounds,
-                max_confirm_queries=max_confirm_queries,
-                run_once_fn=_run_tpch_confirm,
-                max_other_cpus=max_other_cpus,
-                query_regression_pct=query_regression_pct,
-                query_regression_ms=query_regression_ms,
-                total_regression_pct=total_regression_pct,
-                check_simd=True,
-                allow_spill=False,
+    def judge(suites: list[_Suite]) -> list[SmokeResult]:
+        def build(side_name: str, shift: int) -> None:
+            wt, bld, sha = (wt_base, bld_base, base_sha) if side_name == "base" else (wt_head, bld_head, head_checkout_sha)
+            prepare_worktree_and_build(
+                repo_dir, wt, bld, sha, shift=shift, build_jobs=build_jobs, prune_worktrees=prune_worktrees
             )
-    if clickbench_data_dir is None or tpch_result.status in ("failed", "busy", "inconclusive"):
+
+        if confirm_rounds <= 0:
+            return [suite.result for suite in suites]
+        return _judge_by_more_builds(
+            suites,
+            build=build,
+            before_step=before_step,
+            rounds=confirm_rounds,
+            preheat=bool(preheat_queries),
+            max_other_cpus=max_other_cpus,
+            total_regression_pct=total_regression_pct,
+            query_regression_pct=query_regression_pct,
+            query_regression_ms=query_regression_ms,
+        )
+
+    def run_tpch_again(side_name: str, name: str, queries_csv: str | None) -> tuple[dict[str, Any], float | None]:
+        with tempfile.TemporaryDirectory(prefix="quixote-smoke-") as tmp:
+            return _run_eval_once(
+                wt_base if side_name == "base" else wt_head,
+                bld_base if side_name == "base" else bld_head,
+                data_dir,
+                Path(tmp) / f"{name}.json",
+                trusted_eval_script=trusted_eval,
+                threads=threads,
+                io_threads=io_threads,
+                runs_per_round=runs_per_round,
+                memory_limit=memory_limit,
+                query_memory_limit=query_memory_limit,
+                pinned_cpus=pinned_cpus,
+                numa_node=numa_node,
+                eval_timeout=1800.0,
+                queries=queries_csv,
+                no_warmup=not per_round_warmup,
+            )
+
+    tpch_suite = _Suite("TPC-H", tpch_result, run_tpch_again, expected_queries, check_simd=True, allow_spill=False)
+    if tpch_result.status in ("failed", "busy", "inconclusive"):
         return _tag(tpch_result)
+    if clickbench_data_dir is None:
+        return _tag(judge([tpch_suite])[0])
 
     cb_rounds = DEFAULT_CLICKBENCH_ROUNDS if clickbench_rounds is None else max(1, clickbench_rounds)
     normalized_cb_queries, parsed_cb_count = _normalize_clickbench_queries(clickbench_queries)
@@ -2574,11 +2860,16 @@ def run_paired_comparison(
     cb_other_samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-") as cb_tmp:
         cb_tmp_path = Path(cb_tmp)
-        for idx in _round_numbers(cb_rounds, extra_rounds, cb_base_reports, cb_head_reports, total_regression_pct):
+        # An untimed pass of base comes first; see --preheat-queries.
+        for idx in range(-1 if preheat_queries else 0, cb_rounds):
+            preheat = idx < 0
             pair = (("base", wt_base), ("head", wt_head))
-            if idx % 2 == 1:
+            if preheat:
+                pair = pair[:1]
+            elif idx % 2 == 1:
                 pair = (pair[1], pair[0])
             for side_name, wt in pair:
+                before_step()
                 out_json = cb_tmp_path / f"cb-r{idx}-{side_name}.json"
                 try:
                     report, other_avg = _run_clickbench_once(
@@ -2588,7 +2879,7 @@ def run_paired_comparison(
                         trusted_clickbench_script=trusted_cb,
                         threads=threads,
                         io_threads=io_threads,
-                        runs_per_round=runs_per_round,
+                        runs_per_round=1 if preheat else runs_per_round,
                         memory_limit=clickbench_memory_limit,
                         query_memory_limit=clickbench_query_memory_limit,
                         max_spill_bytes=clickbench_max_spill_bytes,
@@ -2596,7 +2887,7 @@ def run_paired_comparison(
                         numa_node=numa_node,
                         eval_timeout=1800.0,
                         queries=normalized_cb_queries,
-                        no_warmup=not per_round_warmup,
+                        no_warmup=preheat or not per_round_warmup,
                     )
                 except BuildPhaseError as exc:
                     cb_fail = _failed_result(
@@ -2628,6 +2919,8 @@ def run_paired_comparison(
                         max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
                     )
                     return _tag(_combine_suite_results(tpch_result, cb_fail))
+                if preheat:
+                    continue
                 if other_avg is not None:
                     cb_other_samples.append(other_avg)
                     if max_other_cpus is not None and other_avg > max_other_cpus:
@@ -2688,43 +2981,33 @@ def run_paired_comparison(
         check_simd=False,
         allow_spill=True,
     )
-    if confirm_rounds > 0 and _queries_to_retest(cb_result, max_confirm_queries):
-        with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-confirm-") as cb_confirm_tmp:
-            cb_confirm_path = Path(cb_confirm_tmp)
+    if cb_result.status in ("failed", "inconclusive"):
+        return _tag(_combine_suite_results(tpch_result, cb_result))
 
-            def _run_cb_confirm(side_name: str, idx: int, queries_csv: str) -> tuple[dict[str, Any], float | None]:
-                wt = wt_base if side_name == "base" else wt_head
-                return _run_clickbench_once(
-                    wt,
-                    clickbench_data_dir,
-                    cb_confirm_path / f"cb-confirm-r{idx}-{side_name}.json",
-                    trusted_clickbench_script=trusted_cb,
-                    threads=threads,
-                    io_threads=io_threads,
-                    runs_per_round=runs_per_round,
-                    memory_limit=clickbench_memory_limit,
-                    query_memory_limit=clickbench_query_memory_limit,
-                    max_spill_bytes=clickbench_max_spill_bytes,
-                    pinned_cpus=pinned_cpus,
-                    numa_node=numa_node,
-                    eval_timeout=1800.0,
-                    queries=queries_csv,
-                    no_warmup=not per_round_warmup,
-                )
-
-            cb_result = _confirm_flagged_queries(
-                cb_result,
-                confirm_rounds=confirm_rounds,
-                max_confirm_queries=max_confirm_queries,
-                run_once_fn=_run_cb_confirm,
-                max_other_cpus=max_other_cpus,
-                query_regression_pct=query_regression_pct,
-                query_regression_ms=query_regression_ms,
-                total_regression_pct=total_regression_pct,
-                check_simd=False,
-                allow_spill=True,
+    def run_clickbench_again(side_name: str, name: str, queries_csv: str | None) -> tuple[dict[str, Any], float | None]:
+        with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-") as tmp:
+            return _run_clickbench_once(
+                wt_base if side_name == "base" else wt_head,
+                clickbench_data_dir,
+                Path(tmp) / f"{name}.json",
+                trusted_clickbench_script=trusted_cb,
+                threads=threads,
+                io_threads=io_threads,
+                runs_per_round=runs_per_round,
+                memory_limit=clickbench_memory_limit,
+                query_memory_limit=clickbench_query_memory_limit,
+                max_spill_bytes=clickbench_max_spill_bytes,
+                pinned_cpus=pinned_cpus,
+                numa_node=numa_node,
+                eval_timeout=1800.0,
+                queries=normalized_cb_queries if queries_csv is None else queries_csv,
+                no_warmup=not per_round_warmup,
             )
-    return _tag(_combine_suite_results(tpch_result, cb_result))
+
+    tpch_result, *rest = judge([tpch_suite, _Suite("ClickBench", cb_result, run_clickbench_again, cb_expected, check_simd=False, allow_spill=True)])
+    if not rest:  # The TPC-H runs of a further build failed or were noisy.
+        return _tag(tpch_result)
+    return _tag(_combine_suite_results(tpch_result, rest[0]))
 
 
 def _is_pr_attributable_failure(result: SmokeResult) -> bool:
@@ -2733,6 +3016,30 @@ def _is_pr_attributable_failure(result: SmokeResult) -> bool:
         and result.failure_side == "head"
         and result.failure_phase in ("build", "eval", "eval_timeout")
     )
+
+
+def _mark_comment_outdated(client: GitHubAPI, repo: str, rec: PRRecord) -> None:
+    """Say in the last result that newer commits exist. Otherwise it looks as if nothing measures them."""
+    if rec.comment_id is None or rec.outdated_comment_id == rec.comment_id:
+        return
+    note = (
+        f"> **There are newer commits,** which this result for `{(rec.last_benchmarked_sha or '')[:8]}` does not cover. "
+        "A newer result comes as a new comment."
+    )
+    try:
+        head, separator, rest = client.get_comment(repo, rec.comment_id).partition("\n\n")
+        client.update_comment(repo, rec.comment_id, f"{head}\n\n{note}{separator}{rest}")
+    except (GitHubAPIError, OSError, http.client.HTTPException) as exc:  # The measurements matter more.
+        print(f"comment {rec.comment_id}: could not mark it as outdated ({exc!r})", flush=True)
+        if not isinstance(exc, GitHubAPIError) or exc.status != 404:
+            return  # The next tick tries again, unless somebody deleted the comment.
+    rec.outdated_comment_id = rec.comment_id
+
+
+def _ask_to_go_first(path: Path | None, until: float) -> None:
+    """Tell other benchmarks on the machine to leave it to the waiting PRs until the Unix time `until`."""
+    if path is not None:
+        path.write_text(f"{int(until)}\n", encoding="ascii")
 
 
 def poll_once(
@@ -2756,7 +3063,6 @@ def poll_once(
     allow_collaborator_forks: bool = False,
     max_runs: int = 1,
     max_other_cpus: float | None = DEFAULT_MAX_OTHER_CPUS,
-    max_inconclusive_attempts: int = DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS,
     max_infra_failures: int = DEFAULT_MAX_INFRA_FAILURES,
     dry_run: bool = False,
     build_jobs: int | None = None,
@@ -2775,6 +3081,7 @@ def poll_once(
     clickbench_memory_limit: str = DEFAULT_CLICKBENCH_MEMORY_LIMIT,
     clickbench_query_memory_limit: str = DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT,
     clickbench_max_spill_bytes: str = DEFAULT_CLICKBENCH_MAX_SPILL_BYTES,
+    go_first_file: Path | None = None,
     now_fn: Any = time.time,
     compare_fn: Any = run_paired_comparison,
     fetch_fn: Any = fetch_pr_commits,
@@ -2784,6 +3091,8 @@ def poll_once(
     state = PollerState.load(state_path)
     now = float(now_fn())
     if state.rate_limit_until is not None and now < state.rate_limit_until:
+        if not dry_run:
+            _ask_to_go_first(go_first_file, 0)
         print(f"rate limited until {int(state.rate_limit_until)}; skipping tick", flush=True)
         return []
 
@@ -2891,10 +3200,12 @@ def poll_once(
         print(f"PR #{pr.number} ({pr.head_sha[:8]}): {reason}", flush=True)
         if ok and updated is not None:
             eligible.append((pr, updated))
+        if updated is not None and reason not in ("already_benchmarked", "docs_only") and not dry_run:
+            _mark_comment_outdated(client, repo, updated)
 
     state.save(state_path)
 
-    def _eligible_sort_key(pair: tuple[PullRequest, PRRecord]) -> tuple[int, int, float, int]:
+    def _eligible_sort_key(pair: tuple[PullRequest, PRRecord]) -> tuple[int, int, int, int, float, int]:
         pr, rec = pair
         has_pending = bool(
             rec.pending_comment_file
@@ -2902,11 +3213,16 @@ def poll_once(
             and rec.pending_comment_base_ref == pr.base_ref
             and Path(rec.pending_comment_file).is_file()
         )
-        # Flush pending comments first, then PRs targeting main ahead of stacked feature-branch PRs.
+        # Flush pending comments first, and then take the PRs that someone put first with a label. A head that never ran
+        # goes before one that a noisy host sent back, which would else take its place again and again. Then PRs
+        # targeting main go ahead of stacked feature-branch PRs. Among these, the PR goes first that has waited longest
+        # for a result, whatever was pushed to it meanwhile.
         return (
             0 if has_pending else 1,
+            0 if pr.goes_first else 1,
+            0 if rec.last_attempt_at is None else 1,
             0 if pr.base_ref == "main" else 1,
-            rec.sha_first_seen_at,
+            (rec.waiting_since or rec.sha_first_seen_at) if rec.last_attempt_at is None else rec.last_attempt_at,
             pr.number,
         )
 
@@ -2915,6 +3231,7 @@ def poll_once(
     outcomes: list[dict[str, Any]] = []
     repo_dir = work_dir / "repo"
     runs_completed = 0
+    taken = 0
     redact_paths = [work_dir, data_dir, repo_dir, REPO_ROOT]
     if clickbench_data_dir is not None:
         redact_paths.append(clickbench_data_dir)
@@ -2922,6 +3239,9 @@ def poll_once(
     for pr, rec in eligible:
         if runs_completed >= max_runs:
             break
+        if not dry_run:
+            _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS)
+        taken += 1
         key = str(pr.number)
         prev_last_attempt_at = rec.last_attempt_at
         try:
@@ -2974,11 +3294,6 @@ def poll_once(
                 runs_completed += 1
                 continue
 
-            # Persist attempt timestamp before building so crashes do not spin immediately.
-            rec.last_attempt_at = float(now_fn())
-            state.prs[key] = rec
-            state.save(state_path)
-
             token = client.get_token(repo)
             ensure_clone_fn(repo_dir, repo, token)
             base_sha, eval_head_sha = fetch_fn(
@@ -2991,6 +3306,32 @@ def poll_once(
             rec.last_conflict_sha = None
             rec.last_conflict_base_ref = None
             rec.last_conflict_base_sha = None
+            print(f"PR #{pr.number} ({pr.head_sha[:8]}): benchmarking against {pr.base_ref} ({base_sha[:8]})", flush=True)
+
+            def stop_if_outdated(pr: PullRequest = pr, *, finished: bool = False) -> None:
+                # The next PR should not wait for a result that nobody needs. Without an answer the run goes on.
+                try:
+                    head_sha, base_ref, is_open = client.get_pr_head(repo, pr.number)
+                except (GitHubAPIError, OSError, http.client.HTTPException):
+                    return
+                if (head_sha, base_ref) != (pr.head_sha, pr.base_ref):
+                    raise HeadMovedError(f"{pr.head_sha[:8]} is outdated, now {head_sha[:8]} into {base_ref}")
+                if not is_open and not finished:
+                    raise HeadMovedError(f"closed during the run of {pr.head_sha[:8]}")
+
+            begun = False
+
+            def before_step(rec: PRRecord = rec, key: str = key) -> None:
+                nonlocal begun
+                if not begun:
+                    # Persist the attempt before the first build, so crashes do not spin immediately. A run that is
+                    # stopped earlier only waited for the machine, and that is no attempt.
+                    begun = True
+                    rec.last_attempt_at = float(now_fn())
+                    state.prs[key] = rec
+                    state.save(state_path)
+                stop_if_outdated()
+
             result = compare_fn(
                 repo_dir,
                 work_dir,
@@ -3024,7 +3365,10 @@ def poll_once(
                 clickbench_memory_limit=clickbench_memory_limit,
                 clickbench_query_memory_limit=clickbench_query_memory_limit,
                 clickbench_max_spill_bytes=clickbench_max_spill_bytes,
+                before_step=before_step,
             )
+            # The push can come in the last round. If the PR was closed then, its finished result still counts.
+            stop_if_outdated(finished=True)
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
             if (
@@ -3049,6 +3393,7 @@ def poll_once(
                 state.save(state_path)
                 print(f"PR #{pr.number} ({pr.head_sha[:8]}): deferred (host busy)", flush=True)
                 outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_busy"})
+                taken -= 1  # It can run in the next tick.
                 break
 
             # Count every completed comparison toward max_runs before publication so
@@ -3077,18 +3422,18 @@ def poll_once(
                 continue
 
             if result.status == "inconclusive":
+                # A noisy run says nothing about the change. So the head stays in the queue until one gets through.
                 rec.inconclusive_attempts += 1
                 rec.last_run_at = finished_at
-                if rec.inconclusive_attempts < max_inconclusive_attempts:
-                    state.prs[key] = rec
-                    state.save(state_path)
-                    print(
-                        f"PR #{pr.number} ({pr.head_sha[:8]}): noisy host "
-                        f"({rec.inconclusive_attempts}/{max_inconclusive_attempts}), retrying after cooldown",
-                        flush=True,
-                    )
-                    outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_noisy"})
-                    continue
+                state.prs[key] = rec
+                state.save(state_path)
+                print(
+                    f"PR #{pr.number} ({pr.head_sha[:8]}): noisy host in attempt {rec.inconclusive_attempts}, "
+                    f"next one in {_pause_seconds(rec, cooldown_seconds) / 60:.0f} minutes at the earliest",
+                    flush=True,
+                )
+                outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_noisy"})
+                continue
 
             # Persist completion time and rendered comment before publishing so a
             # transient posting failure retries publication instead of re-benchmarking.
@@ -3136,7 +3481,7 @@ def poll_once(
             rec.last_attempt_at = prev_last_attempt_at
             state.prs[key] = rec
             state.save(state_path)
-            print(f"PR #{pr.number}: {exc}; deferring to next tick", flush=True)
+            print(f"PR #{pr.number}: {exc}; going on with the next one", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "head_moved"})
         except GitHubAPIError as exc:
             if exc.rate_limit_reset is not None:
@@ -3167,6 +3512,10 @@ def poll_once(
             print(f"PR #{pr.number}: error ({exc}); continuing", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "error", "error": str(exc)})
 
+    if not dry_run:
+        # While GitHub does not answer, no PR can run.
+        still_waits = taken < len(eligible) and state.rate_limit_until is None
+        _ask_to_go_first(go_first_file, float(now_fn()) + GO_FIRST_SECONDS if still_waits else 0)
     return outcomes
 
 
@@ -3197,6 +3546,12 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--numa-node", type=int, default=0)
     parser.add_argument("--max-other-cpus", type=float, default=DEFAULT_MAX_OTHER_CPUS)
     parser.add_argument(
+        "--machine-lock",
+        type=Path,
+        default=None,
+        help="Hold this lock file for each comparison, builds included. Give the same file to the `--lock` of all suites on the machine.",
+    )
+    parser.add_argument(
         "--no-noise-limit",
         action="store_true",
         help="Run without /proc/stat background CPU checks (marks comments as unmonitored)",
@@ -3210,7 +3565,10 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--preheat-queries",
         default=None,
-        help="Optional comma-separated query numbers to run untimed on base before Round 0 to settle CPU thermals (e.g. 8,9,21)",
+        help="Optional comma-separated query numbers to run untimed on base before Round 0 to settle CPU thermals (e.g. 8,9,21). "
+        "Base then also runs untimed before the rounds of ClickBench, and before those of each further pair of builds: if the "
+        "files of both suites do not fit into memory together, the first run of a suite reads them again, and base would pay for it. "
+        "Name all queries then, as the first round of TPC-H is warmed up only with these.",
     )
     parser.add_argument("--preheat-runs", type=int, default=DEFAULT_PREHEAT_RUNS)
     parser.add_argument(
@@ -3222,7 +3580,7 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
         "--confirm-rounds",
         type=int,
         default=DEFAULT_CONFIRM_ROUNDS,
-        help="Extra interleaved confirmation rounds for single queries flagged slower or faster (0 disables)",
+        help="Rounds with each further pair of builds, after a total or a query moved by more than its limit (0 disables)",
     )
     parser.add_argument(
         "--clickbench-data-dir",
@@ -3244,6 +3602,15 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--clickbench-memory-limit", default=DEFAULT_CLICKBENCH_MEMORY_LIMIT)
     parser.add_argument("--clickbench-query-memory-limit", default=DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT)
     parser.add_argument("--clickbench-max-spill-bytes", default=DEFAULT_CLICKBENCH_MAX_SPILL_BYTES)
+
+
+def _compare_alone(machine_lock: Path | None, *args: Any, **kwargs: Any) -> SmokeResult:
+    """Run a comparison while no other benchmark that takes `machine_lock` runs."""
+    if machine_lock is None:
+        return run_paired_comparison(*args, **kwargs)
+    with machine_lock.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return run_paired_comparison(*args, **kwargs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3274,6 +3641,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_poll.add_argument("--max-runs", type=int, default=1, help="Max PRs benchmarked per tick")
     p_poll.add_argument("--dry-run", action="store_true", help="Evaluate PRs without building or commenting")
+    p_poll.add_argument(
+        "--go-first-file",
+        type=Path,
+        default=None,
+        help="While PRs wait, write the Unix time into this file until which other benchmarks on the machine should let them go first",
+    )
     p_poll.add_argument("--github-api-base", default="https://api.github.com")
     p_poll.add_argument("--github-app-id", default=None)
     p_poll.add_argument("--github-app-key", default=None)
@@ -3319,7 +3692,8 @@ def main(argv: list[str] | None = None) -> int:
                 ).stdout.strip()
                 data_dir = args.data_dir.resolve()
                 cb_data_dir = args.clickbench_data_dir.resolve() if args.clickbench_data_dir else None
-                result = run_paired_comparison(
+                result = _compare_alone(
+                    args.machine_lock,
                     repo_dir,
                     work_dir,
                     data_dir,
@@ -3371,6 +3745,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work_dir,
                 data_dir=args.data_dir.resolve(),
                 state_path=state_path,
+                compare_fn=partial(_compare_alone, args.machine_lock),
                 threads=args.threads,
                 io_threads=args.io_threads,
                 rounds=args.rounds,
@@ -3386,6 +3761,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_runs=args.max_runs,
                 max_other_cpus=None if args.no_noise_limit else args.max_other_cpus,
                 dry_run=args.dry_run,
+                go_first_file=args.go_first_file,
                 build_jobs=args.build_jobs,
                 host_label=args.host_label,
                 total_regression_pct=args.total_regression_pct,
@@ -3403,6 +3779,11 @@ def main(argv: list[str] | None = None) -> int:
                 clickbench_query_memory_limit=args.clickbench_query_memory_limit,
                 clickbench_max_spill_bytes=args.clickbench_max_spill_bytes,
             )
+    except BaseException:
+        if args.command == "poll" and not args.dry_run:
+            # No PR can run now. The next tick asks again if one waits.
+            _ask_to_go_first(args.go_first_file, 0)
+        raise
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
     return 0

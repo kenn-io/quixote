@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "chdb==4.5.1",
-#   "chdb-core==26.11.1",
+#   "chdb==4.6.0",
+#   "chdb-core==26.12.0",
 #   "duckdb==2.0.1",
 #   "pyarrow==26.0.0",
 # ]

@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import prepare_vortex
+from benchmarks import kept_queries, prepare_vortex
 from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
@@ -57,6 +57,7 @@ from benchmarks.tpch.suite import (
     forget_outdated,
     has_parts,
     host_environment,
+    keep_failed,
     run_engine,
     runner_environment,
     set_aside,
@@ -88,8 +89,6 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
         common.extend(["--runs", str(args.runs), "--out", _shown(out)])
         if args.queries:
             common.extend(["--queries", args.queries])
-    if args.allow_failures:
-        common.append("--allow-failures")
     env: dict[str, str] = {}
     if engine in QUIXOTE_ENGINES:
         cmd = [
@@ -178,7 +177,6 @@ def is_complete_report(
     expected_rows: int,
     expected_settings: dict | None,
     manifest_runs: list[dict],
-    allow_failures: bool,
     condition: str,
 ) -> bool:
     try:
@@ -201,6 +199,7 @@ def is_complete_report(
         or report.get("rows") != expected_rows
         or summary.get("total") != len(expected_queries)
         or [q.get("query") for q in queries if isinstance(q, dict)] != expected_queries
+        or summary.get("failed") != 0
         or not isinstance(report.get("total_median_ms"), (int, float))
         or not report.get("version")
     ):
@@ -211,7 +210,7 @@ def is_complete_report(
             return False
         if {"warmup": True, **actual_settings} != {"warmup": True, **expected_settings}:
             return False
-    if not ran_as_configured(engine, report) or (not allow_failures and summary.get("failed") != 0):
+    if not ran_as_configured(engine, report):
         return False
     if condition == FIRST_RUN and not has_parts(report):
         return False
@@ -298,7 +297,6 @@ def main() -> None:
     parser.add_argument("--memory-limit", default="default", help="Quixote runtime memory limit, such as '64 GiB'")
     parser.add_argument("--query-memory-limit", default="default", help="Quixote per-query budget")
     parser.add_argument("--max-spill-bytes", default="none", help="Quixote's limit for temporary files, such as '64 GiB'")
-    parser.add_argument("--allow-failures", action="store_true")
     has_numactl = sys.platform == "linux" and shutil.which("numactl") is not None
     parser.add_argument("--pin", choices=("physical", "none"), default="physical" if has_numactl else "none")
     parser.add_argument("--numa-node", type=int, default=0)
@@ -328,8 +326,8 @@ def main() -> None:
     if args.condition == FIRST_RUN:
         if "quixote-sql-vortex" in engines:
             parser.error("no first run for quixote-sql-vortex")
-        if args.check_clients or args.allow_failures:
-            parser.error("--check-clients and --allow-failures need a warm session")
+        if args.check_clients:
+            parser.error("--check-clients needs a warm session")
     thread_counts = sorted({int(t) for t in args.threads.split(",") if t.strip()}, reverse=True)
     qids = harness.parse_queries(args.queries)
     selected_qids = qids if qids is not None else sorted(CLICKBENCH_SPECS)
@@ -401,7 +399,6 @@ def main() -> None:
             expected_settings=({**quixote_settings, "open_scans": engine == "quixote-sql-open"}
                                if engine in QUIXOTE_ENGINES else None),
             manifest_runs=manifest["runs"] if runs is None else runs,
-            allow_failures=args.allow_failures,
             condition=args.condition,
         )
 
@@ -431,7 +428,9 @@ def main() -> None:
             if args.max_background_cpus is not None and not args.lock:
                 wait_until_quiet(mon_cpus, args.max_background_cpus, args.settle_timeout)
 
-            env = {**runner_environment(), **extra_env}
+            kept = kept_queries.of_run(out, engine, args.lock, {**expected_config, "environment": host_environment(), "command": cmd}) if args.condition == WARM_SESSION else None
+            resumed = bool(kept_queries.KeptQueries(kept).records)
+            env = {**runner_environment(), **extra_env, **({kept_queries.VARIABLE: str(kept)} if kept else {})}
             env.pop("VIRTUAL_ENV", None)
             busy_before = busy_cpu_seconds(mon_cpus)
             child_before, read_before = children_cpu_seconds(), disk_bytes_read()
@@ -444,6 +443,8 @@ def main() -> None:
                     completed = run_engine(cmd, {**env, **turn_env}, args.run_timeout, lock_fd)
                 except subprocess.CalledProcessError as exc:
                     completed, error = False, exc.stderr
+            if kept:
+                kept.unlink(missing_ok=True)  # Only a suite that was stopped leaves it.
             elapsed = time.monotonic() - t0
             busy_after = busy_cpu_seconds(mon_cpus)
             child_after = children_cpu_seconds()
@@ -460,7 +461,9 @@ def main() -> None:
                 "started_utc": started_utc,
                 "elapsed_s": round(elapsed, 2),
                 "other_busy_cpus": other_cpu,
-                "disk_read_bytes": disk_bytes_read(read_before),
+                # Nobody knows what a run read that was stopped before.
+                "disk_read_bytes": None if resumed else disk_bytes_read(read_before),
+                **({"resumed": True} if resumed else {}),
                 "watched": "socket",
                 "pinned_cpus": pinned,
                 "host_env": host_environment(),
@@ -486,8 +489,7 @@ def main() -> None:
                     set_aside(out)
             if "status" not in entry:
                 entry.update({"status": "failed", "error": error} if error else {"status": "timeout"})
-                if tmp_out.exists():
-                    tmp_out.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
+                entry.update(keep_failed(tmp_out, out))
             manifest["runs"] = [
                 r for r in manifest["runs"] if (r["engine"], r["threads"]) != (engine, threads)
             ] + [entry]

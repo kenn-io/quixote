@@ -71,7 +71,7 @@ class Machine:
 MACHINES = {
     ("AMD EPYC 7763 64-Core Processor", 256): Machine("epyc-7763", "AMD EPYC 7763", (64, 32, 16, 8), ("tpch-100", "clickbench"), 0.5),
     ("AMD Ryzen AI 9 HX 370 w/ Radeon 890M", 24): Machine(
-        "ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12, 8), ("tpch-100", "clickbench", "tpch-10", "tpch-1"), 0.5),
+        "ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12,), ("tpch-100", "clickbench", "tpch-10", "tpch-1"), 0.5),
     ("arm", 18): Machine("m5max", "Apple M5 Max", (18,), ("tpch-100", "clickbench", "tpch-10", "tpch-1"), 2.5),
 }
 

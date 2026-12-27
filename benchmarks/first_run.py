@@ -13,7 +13,9 @@ queries take their turn before one runs again. The suites use this with --condit
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 import ctypes
 import json
 import mmap
@@ -33,6 +35,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks import file_reads
 from benchmarks.conditions import FIRST_RUN
+from benchmarks.failures import in_seconds, say_failures, total_ms
 from benchmarks.tpch.cpus import Turns, stop_children_too
 
 
@@ -54,9 +57,24 @@ def times(register_ms: float, query_ms: float) -> dict:
             "register_ms": [round(register_ms, 3)], "query_ms": [round(query_ms, 3)]}
 
 
+@contextmanager
+def timed(query: str) -> Iterator[None]:
+    """Enclose what the clock of a first run sees. Fails if that loads Python modules.
+
+    chDB loads pandas with its first result. Where Python could not store compiled modules, that took a
+    second for every query, and looked like a slow engine.
+    """
+    before = set(sys.modules)
+    with file_reads.marks(query):
+        yield
+    if loaded := Counter(name.partition(".")[0] for name in sys.modules.keys() - before):
+        raise RuntimeError(f"{query}: the clock saw Python load {loaded.total()} modules, most of them from "
+                           f"{loaded.most_common(1)[0][0]}. The runner has to import it before.")
+
+
 def measure(query: str, register: Callable[[], None], execute: Callable[[], Any]) -> tuple[Any, dict]:
     """Register the tables and run the query, both timed."""
-    with file_reads.marks(query):
+    with timed(query):
         start = time.perf_counter()
         register()
         registered = time.perf_counter()
@@ -99,7 +117,10 @@ def merge(reports: list[dict], runs: int) -> dict:
                 raise ValueError(f"processes of one first run differ in {field}: {reports[0].get(field)!r} and {report.get(field)!r}")
     queries = []
     for name, records in by_query.items():
-        if len(records) != runs or any(r["status"] != "pass" for r in records):
+        if failed := [r for r in records if r["status"] != "pass"]:
+            queries.append({"query": name, "status": "fail", "error": failed[0]["error"]})
+            continue
+        if len(records) != runs:
             raise ValueError(f"{name} needs {runs} processes with a correct answer")
         samples = [s for r in records for s in r["samples_ms"]]
         turns = [r["turn"] for r in records if r.get("turn")]
@@ -114,8 +135,9 @@ def merge(reports: list[dict], runs: int) -> dict:
         })
     in_order = [{"query": r["queries"][0]["query"], **r["queries"][0]["turn"]} for r in reports if r["queries"][0].get("turn")]
     return {**reports[0], "runs": runs, "queries": queries, **({"turns": in_order} if in_order else {}),
-            "total_median_ms": round(sum(q["median_ms"] for q in queries), 3),
-            "summary": {**reports[0]["summary"], "passed": len(queries), "failed": 0, "total": len(queries)}}
+            "total_median_ms": total_ms(queries),
+            "summary": {**reports[0]["summary"], "passed": sum(q["status"] == "pass" for q in queries),
+                        "failed": sum(q["status"] != "pass" for q in queries), "total": len(queries)}}
 
 
 def disk_bytes_read(since: int | None = 0) -> int | None:
@@ -156,26 +178,29 @@ def main() -> None:
                 read_missing(files)
                 before = disk_bytes_read()
                 command = [*args.command, "--first-run", "--runs", "1", "--queries", str(step[1]), "--out", str(out)]
-                done = subprocess.run(command, env=environment, stdout=subprocess.PIPE, text=True)
+                done = subprocess.run(command, env=environment, capture_output=True, text=True)
                 disk = disk_bytes_read(before)
-            if done.returncode or not out.exists():
-                print(done.stdout[-2000:], file=sys.stderr)
+            report = json.loads(out.read_text()) if out.exists() else {}
+            # A query that failed is in the report, and the others go on.
+            if not report or done.returncode and all(q["status"] == "pass" for q in report["queries"]):
+                print(done.stdout[-2000:], done.stderr, file=sys.stderr)
                 sys.exit(f"The first run of query {step[1]} failed.")
-            report = json.loads(out.read_text())
             if report.get("condition") != FIRST_RUN or len(report["queries"]) != 1:
                 sys.exit(f"{args.command} did not report the first run of one query")
             report["queries"][0].update(disk_read_bytes=disk, **({"turn": turn} if turn else {}))
             reports.append(report)
     merged = merge(reports, args.runs)
     for query in merged["queries"]:
-        print(f"{query['query']}: median={query['median_ms']:9.1f} ms, of it {statistics.median(query['register_ms']):.1f} ms "
-              f"to register  rows={query['rows']}", flush=True)
+        print(f"{query['query']}: " + (f"median={query['median_ms']:9.1f} ms, of it {statistics.median(query['register_ms']):.1f} ms to register  rows={query['rows']}"
+                                       if query["status"] == "pass" else f"FAIL ({query['error']})"), flush=True)
     print(f"{merged.get('engine', 'quixote')} first run {merged['threads']}t: {len(merged['queries'])} queries, "
-          f"total={merged['total_median_ms'] / 1000:.2f} s", flush=True)
+          f"total={in_seconds(merged['total_median_ms'])}", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.out.with_suffix(args.out.suffix + ".tmp")
     temporary.write_text(json.dumps(merged, indent=2) + "\n")
     temporary.replace(args.out)
+    if say_failures(merged["queries"]):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
