@@ -293,8 +293,9 @@ constexpr size_t kLetters = 1024, kGroup = 4096;
 std::string Long(size_t i) { return std::string(kLetters, static_cast<char>('a' + i % 26)); }
 std::string Short(size_t i) { return "w" + std::to_string(i % 90); }
 
-// Runs a query over i and s, whose rows have to be `expected(i)` for each i where that is not nothing, in this order. The
-// file is read into the memory of the query, as one on a disk is.
+// Runs a query over i and s, whose rows have to be `expected(i)` for each i where that is not nothing, in this order. A third
+// column of the result, if there is one, has to be s as it is. The file is read into the memory of the query, as one on a disk
+// is.
 using Expected = std::function<std::optional<std::string>(size_t)>;
 void StreamOver(const PageColumn& texts, const PageLayout& layout, const std::string& sql, uint64_t limit, size_t threads, const Expected& expected) {
   const size_t rows = texts.values.size();
@@ -319,8 +320,9 @@ void StreamOver(const PageColumn& texts, const PageLayout& layout, const std::st
       std::memcpy(&i, detail::Columns(*batch)[0].values.data() + 8 * (detail::Columns(*batch)[0].offset + r), 8);
       if (number) std::memcpy(&value, column.values.data() + 8 * (column.offset + r), 8);
       const auto got = number ? std::to_string(value) : std::string(detail::StringAt(text, r).value_or("null"));
-      if (next < rows && static_cast<size_t>(i) == next && got == *expected(next)) continue;
-      std::fprintf(stderr, "  row %lld is \"%.60s\", and row %zu was expected\n", static_cast<long long>(i), got.c_str(), next);
+      const auto third = [&] { return detail::Columns(*batch).size() < 3 || detail::StringAt(detail::Columns(*batch)[2], r).value_or("null") == texts.values[next].value_or("null"); };
+      if (next < rows && static_cast<size_t>(i) == next && got == *expected(next) && third()) continue;
+      std::fprintf(stderr, "  row %lld is \"%.60s\", or its third column is wrong, and row %zu was expected\n", static_cast<long long>(i), got.c_str(), next);
       CHECK(false);
     }
   }

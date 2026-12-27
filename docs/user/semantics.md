@@ -93,10 +93,12 @@ or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
 There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
-Two forms can fail all the same, and a larger type avoids it in both:
+Three forms can fail all the same, and a larger type avoids it in each of them:
 
 - A condition is tested as soon as the tables that it reads are joined. So it can fail on a
   row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
+- A subquery that sorts, has a `UNION ALL` or gives `a + b > 0` can compute this for all its
+  rows, also for those that a join outside of it drops.
 - A `CASE` around a column that a subquery computes can come too late.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
@@ -284,22 +286,22 @@ to Timestamp yields midnight UTC in the destination unit, and casting Timestamp
 to Time32 or Time64 extracts the UTC time of day. All of these casts check the
 destination range. A cast to Date64 gives whole days too, as Arrow requires: from
 a Timestamp or an Int64 it floors to the start of the UTC day. A Date64 column
-from outside keeps the milliseconds that it has.
+from outside keeps the milliseconds that it has, and so does a cast of it to Date64.
 Casting Date32, Date64, Timestamp, Time32, or Time64 to Utf8
 or LargeUtf8 formats ISO text (UTC with a `+00` suffix for zoned timestamps,
 trailing fractional zeros omitted, and `(BC)` for years before 1 CE). Casting
 Utf8 or LargeUtf8 back parses ISO dates, timestamps, and times; naive
 timestamps ignore any written UTC offset, while zoned timestamps apply it.
 
-For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
-`d.month()` (1 to 12) and `d.day()` (1 to 31) return Int32.
+For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year,
+`d.month()` 1 to 12 and `d.day()` 1 to 31.
 `d.day_of_week()` (0 for Sunday to 6 for Saturday), `d.iso_day_of_week()` (1 for
 Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
-1 to 53), and `d.quarter()` (1 to 4) return Int64. `d.epoch()` returns seconds
+1 to 53), and `d.quarter()` (1 to 4) are the others. `hour()`, `minute()` and `second()` take a Timestamp,
+Time32 or Time64 column. All of them return Int64. `d.epoch()` returns seconds
 since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
 (seconds since midnight).
-`hour()`, `minute()` and `second()` take a Timestamp, Time32 or Time64 column and
-return Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
+Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
 on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An

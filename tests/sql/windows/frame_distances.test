@@ -1,0 +1,135 @@
+# RANGE frames whose ends lie at the edge of what a type can hold, and what a frame forgets.
+
+# Both 30 and 31 March go back to 28 February, so the later row reaches back further: from 07:00 the rows at 12:00 and 18:00 are in reach again.
+query
+SELECT moment, sum(v) OVER (ORDER BY moment RANGE INTERVAL 1 MONTH PRECEDING)::BIGINT AS s, min(v) OVER (ORDER BY moment RANGE INTERVAL 1 MONTH PRECEDING)::BIGINT AS lo
+FROM (VALUES (TIMESTAMP '2023-02-28 00:00:00', 1), (TIMESTAMP '2023-02-28 06:00:00', 2), (TIMESTAMP '2023-02-28 12:00:00', 4), (TIMESTAMP '2023-02-28 18:00:00', 8),
+  (TIMESTAMP '2023-03-30 20:00:00', 16), (TIMESTAMP '2023-03-31 07:00:00', 32)) AS t(moment, v) ORDER BY moment
+----
+moment timestamp(us)  s int64  lo int64
+2023-02-28 00:00:00   1        1
+2023-02-28 06:00:00   3        1
+2023-02-28 12:00:00   7        1
+2023-02-28 18:00:00   15       1
+2023-03-30 20:00:00   16       16
+2023-03-31 07:00:00   60       4
+
+# The first nanosecond that a timestamp can hold has no month before it. DuckDB says that the date is out of range.
+skipif duckdb
+query
+SELECT moment, count(*) OVER (ORDER BY moment RANGE INTERVAL 1 MONTH PRECEDING) AS a, count(*) OVER (ORDER BY moment RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL 1 MONTH FOLLOWING) AS b
+FROM (VALUES (TIMESTAMP_NS '1677-09-22 00:00:00'), (TIMESTAMP_NS '1970-01-01 00:00:00')) AS t(moment) ORDER BY moment
+----
+moment timestamp(ns)  a int64  b int64
+1677-09-22 00:00:00   1        1
+1970-01-01 00:00:00   1        2
+
+# A distance that leaves the type of the key reaches the end of the partition, as in PostgreSQL. DuckDB says that it overflows.
+skipif duckdb
+query
+SELECT u, count(*) OVER (ORDER BY u RANGE 3 PRECEDING) AS a, count(*) OVER (ORDER BY i RANGE BETWEEN 9 PRECEDING AND 9223372036854775807 FOLLOWING) AS b
+FROM (VALUES (0::UTINYINT, '-9223372036854775808'::BIGINT), (2::UTINYINT, 0::BIGINT), (255::UTINYINT, 9223372036854775807::BIGINT)) AS t(u, i) ORDER BY u
+----
+u uint8  a int64  b int64
+0        1        1
+2        2        2
+255      1        1
+
+# Distances above 2**63, between unsigned keys and of a date. DuckDB cannot add them.
+skipif duckdb
+query
+SELECT u, count(*) OVER (ORDER BY u RANGE 18446744073709551611::UBIGINT PRECEDING) AS a,
+  count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 18446744073709551615::UBIGINT FOLLOWING) AS b
+FROM (VALUES (0::UBIGINT, DATE '2024-01-01'), (5::UBIGINT, DATE '2024-01-02'), (18446744073709551615::UBIGINT, DATE '2024-01-10')) AS t(u, d) ORDER BY u
+----
+u uint64              a int64  b int64
+0                     1        3
+5                     2        2
+18446744073709551615  2        1
+
+# These keys lie further apart than 128 bits can say. DuckDB says that the distance is out of range.
+skipif duckdb
+query
+SELECT m, count(*) OVER (ORDER BY m RANGE 2 PRECEDING) AS a, count(*) OVER (ORDER BY m RANGE 1.98 PRECEDING) AS b, count(*) OVER (ORDER BY m RANGE 1.97 PRECEDING) AS c,
+  count(*) OVER (ORDER BY m DESC RANGE 1.98 PRECEDING) AS d, count(*) OVER (ORDER BY m RANGE BETWEEN 1.98 FOLLOWING AND 5 FOLLOWING) AS e
+FROM (VALUES ('-0.99'::DECIMAL(38, 38)), ('-0.5'::DECIMAL(38, 38)), ('0.99'::DECIMAL(38, 38))) AS t(m) ORDER BY m
+----
+m decimal128(38, 38)                       a int64  b int64  c int64  d int64  e int64
+-0.99000000000000000000000000000000000000  1        1        1        3        1
+-0.50000000000000000000000000000000000000  2        2        2        2        0
+0.99000000000000000000000000000000000000   3        3        2        1        0
+
+# 23:45 does not lie near 00:30.
+query
+SELECT moment, count(*) OVER (ORDER BY moment RANGE BETWEEN INTERVAL 45 MINUTE PRECEDING AND INTERVAL 45 MINUTE FOLLOWING) AS n
+FROM (VALUES (TIME '00:30:00'), (TIME '01:00:00'), (TIME '23:45:00')) AS t(moment) ORDER BY moment
+----
+moment time64(us)  n int64
+00:30:00           2
+01:00:00           2
+23:45:00           1
+
+# A running total that took away what leaves the frame would keep the NaN and the infinity, lose the small numbers and end at 0.
+query
+SELECT id, sum(x) OVER w AS s, avg(x) OVER w AS a, var_pop(y) OVER w AS v
+FROM (VALUES (0, 'nan'::DOUBLE, 'nan'::DOUBLE), (1, 1.0, 1.0), (2, 1e300, 1.0), (3, 1.0, 1.0), (4, 'inf'::DOUBLE, 'inf'::DOUBLE), (5, 1.0, 1.0), (6, 1.0, 1.0), (7, 1.0, 1.0)) AS t(id, x, y)
+WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id
+----
+id int64  s float64  a float64  v float64
+0         nan        nan        0.0
+1         nan        nan        nan
+2         1e+300     5e+299     0.0
+3         1e+300     5e+299     0.0
+4         inf        inf        nan
+5         inf        inf        nan
+6         2.0        1.0        0.0
+7         2.0        1.0        0.0
+
+# The first two rows together need more than 38 digits, and more than 128 bits. No frame has both alone. DuckDB says that the sum overflows.
+skipif duckdb
+query
+SELECT id, sum(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s
+FROM (VALUES (3, '-99000000000000000000000000000000000000'::DECIMAL(38, 0)), (1, 99000000000000000000000000000000000000::DECIMAL(38, 0)),
+  (2, 99000000000000000000000000000000000000::DECIMAL(38, 0))) AS t(id, d) ORDER BY id
+----
+id int64  s decimal128(38, 0)
+1         99000000000000000000000000000000000000
+2         0
+3         -99000000000000000000000000000000000000
+
+# The parts of a list stay in its row.
+query
+SELECT id, first_value(v) OVER w AS f, last_value(v IGNORE NULLS) OVER w AS l, count(v) OVER w AS n
+FROM (VALUES (1, [1, NULL]::BIGINT[]), (2, NULL::BIGINT[]), (3, []::BIGINT[])) AS t(id, v) WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id
+----
+id int64  f list<item: int64>  l list<item: int64>  n int64
+1         [1, NULL]            [1, NULL]            1
+2         [1, NULL]            [1, NULL]            1
+3         NULL                 []                   1
+
+# The window over j sorts the rows by j. That does not reach the peers of the second function over k.
+query
+SELECT id, row_number() OVER (ORDER BY k) AS a, rank() OVER (ORDER BY j) AS b, lag(id) OVER (ORDER BY k) AS c
+FROM (VALUES (0, 1, 2), (1, 1, 1), (2, 1, 2), (3, 1, 1), (4, 2, 2), (5, 2, 1), (6, 2, 2), (7, 2, 1)) AS t(id, k, j) ORDER BY id
+----
+id int64  a int64  b int64  c int64
+0         1        5        NULL
+1         2        1        0
+2         3        5        1
+3         4        1        2
+4         5        5        3
+5         6        1        4
+6         7        5        5
+7         8        1        6
+
+# Twelve times so many years are more months than 64 bits hold. DuckDB says that the number of months is out of range.
+skipif duckdb
+query
+SELECT d, count(*) OVER (ORDER BY d RANGE INTERVAL 4611686018427387904 YEAR PRECEDING) AS a,
+  count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND INTERVAL 4611686018427387904 YEAR FOLLOWING) AS b
+FROM (VALUES (DATE '2024-01-01'), (DATE '1969-12-31'), (DATE '2024-01-02')) AS t(d) ORDER BY d
+----
+d date32    a int64  b int64
+1969-12-31  1        3
+2024-01-01  2        2
+2024-01-02  3        1
