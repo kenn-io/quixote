@@ -110,8 +110,10 @@ division by zero:
   grouping or the filter reads a text that the subquery computes, such as `upper(s)`.
 - A join, or an `IN` or `EXISTS` with a subquery, can come too late for all that a subquery
   computes, also for a plain one. In a plain subquery, an integer that does not fit after `+`,
-  `-` or `*` is no error, unless a condition reads it. A condition is tested as soon as the
-  tables that it reads are joined, so it can fail on a row that a later join would drop.
+  `-` or `*` is no error, unless a condition reads it. On the side of an outer join that can be
+  missing, one inside of another expression can be an error too, such as `a + b > 0` or
+  `coalesce(a + b, 0)`. A condition is tested as soon as the tables that it reads are joined,
+  so it can fail on a row that a later join would drop.
 - A `CASE` around a column that a subquery computes can come too late.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
