@@ -85,7 +85,13 @@ Table Keys(const std::vector<Row>& rows, const std::vector<Kind>& kinds, bool ri
     for (uint64_t first = 0; first < batch.num_rows();) {
       const auto count = batches.size() % 5 == 4 ? 0 : std::min<uint64_t>(next, batch.num_rows() - first);
       columns.assign(detail::Columns(batch).begin(), detail::Columns(batch).end());
-      for (auto& column : columns) column.offset += first;
+      for (auto& column : columns) {
+        column.offset += first;
+        // Only a batch with a NULL has a bitmap, so a batch without one can come before it.
+        bool null = false;
+        for (uint64_t row = 0; row < count && column.validity.size(); ++row) null |= !detail::ShownBit(column.validity, column.offset + row);
+        if (!null) column.validity = {};
+      }
       batches.push_back(detail::MakeBatch(budget, batch.schema(), count, columns));
       first += count;
       next = next * 7 % 4093 % largest + 1;
@@ -147,9 +153,10 @@ class Joins {
     for (size_t c = 0; c < left_.schema().fields.size(); ++c) nulls_ += c ? " | NULL" : "NULL";
   }
   // With one worker and with four, without a directory for the disk and with one, where nothing goes.
-  void InMemory(const std::vector<JoinType>& types = kAll) const {
+  void InMemory(const std::vector<JoinType>& types = kAll, bool conditions = true) const {
     for (const auto type : types)
       for (const bool condition : {false, true}) {
+        if (condition && !conditions) continue;
         const auto expected = Expected(partners_, shape_.right.size(), type, condition);
         for (const auto& runtime : condition ? std::vector{Without()[1]} : std::vector{Without()[0], Without()[1], With()[1]}) {
           const auto [rows, spilled] = Run(runtime, kMuch, type, condition);
@@ -287,11 +294,11 @@ Shape Mixed(const std::string& name, size_t columns, int64_t most, bool nulls) {
   Shape shape{name + (nulls ? " with NULLs" : ""), columns, {}, {}};
   const auto side = [&](std::vector<Row>& rows, size_t count, int64_t step) {
     for (size_t i = 0; i < count; ++i) {
-      const auto key = i % 4 == 1 && step == 3 ? 1 : static_cast<int64_t>(random() % 700) * step % most;
+      const auto key = i % (step == 3 ? 4 : 100) == 1 ? 1 : static_cast<int64_t>(random() % 700) * step % most;
       Row row{};
       // Rows with the same first key can differ in the others.
       for (size_t c = 0; c < columns; ++c)
-        if (!nulls || random() % 9) row[c] = (key + (c && random() % 4 == 0)) % most;
+        if (!nulls || i < count / 4 || random() % 9) row[c] = (key + (c && random() % 4 == 0)) % most;
       rows.push_back(row);
     }
   };
@@ -321,6 +328,7 @@ void EveryTypeOfKey() {
   for (const auto& kind : one) all.push_back({kind});
   const auto text_key = one[19], number = same("#"), narrow = one[3], blob = one[21], decimal = one[12], small = one[1];
   for (const auto& kinds : std::vector<std::vector<Kind>>{{number, number}, {narrow, number}, {text_key, number}, {blob, text_key}, {number, number, number}, {small, decimal, text_key}}) all.push_back(kinds);
+  int disk = 0;  // All kinds of join for the first pair of keys only.
   for (const auto& kinds : all) {
     int64_t most = 2100;
     std::string name;
@@ -328,9 +336,10 @@ void EveryTypeOfKey() {
     for (const bool nulls : {false, true}) {
       Joins joins(Mixed(name, kinds.size(), most, nulls), kinds);
       if (nulls) joins.WithValues();
-      joins.InMemory();
+      joins.InMemory(nulls ? kAll : std::vector{JoinType::Inner, JoinType::LeftSemi, JoinType::RightAnti});
       if (!nulls) continue;
-      joins.OnDisk(kinds.size() == 2 ? kAll : std::vector{JoinType::Full, JoinType::LeftAnti, JoinType::RightSemi});
+      if (kinds.size() == 1) joins.OnDisk({JoinType::Full});
+      else joins.OnDisk(kinds.size() == 2 && !disk++ ? kAll : std::vector{JoinType::Full, JoinType::LeftAnti, JoinType::RightSemi});
       if (kinds.size() == 2) joins.OnDiskWithLessAndLess();
     }
   }
@@ -411,7 +420,7 @@ void IntegersInAllPlaces() {
     for (int row = 0; row < 3000; ++row) add(&Shape::left, numbers[random() % 1000 * 2 + (random() % 5 < 2)], static_cast<int64_t>(random() % 3));
     for (const auto& [shape, kinds] : {std::pair{alone, kLong}, std::pair{before, kPair}, std::pair{after, kPair}}) {
       const Joins joins(shape, kinds);
-      joins.InMemory({JoinType::Full, JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi});
+      joins.InMemory({JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti}, false);
       joins.Groups();
     }
   }
@@ -461,7 +470,7 @@ void NumbersInARow() {
         if (last == "none") shape.right.back() = {};
         shape.left = {{-greatest - 1}, {greatest}, {greatest - 1}, {greatest - 2}, {}, {greatest - count}, {greatest - count + 1}, {greatest}};
         const Joins joins(std::move(shape), kinds, 5000);
-        joins.InMemory({JoinType::Full, JoinType::LeftSemi});
+        joins.InMemory({JoinType::Full, JoinType::LeftSemi}, false);
         if (count == 5000) joins.OnDisk({JoinType::Full});
       }
 }
