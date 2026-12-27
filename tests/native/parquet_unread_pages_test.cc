@@ -106,6 +106,10 @@ void BoundsOf(const Kind& kind, bool indexed) {
       {name + " BETWEEN " + lit(low) + " AND " + lit(middle), [&](const auto& v) { return v && within(*v, low, middle); }, [&](const auto& a, const auto& b) { return !less(b, low) && !less(middle, a); }},
       {name + " IS NULL", [](const auto& v) { return !v; }, [](const auto&, const auto&) { return false; }, true},
       {name + " IS NOT NULL", [](const auto& v) { return v.has_value(); }, [](const auto&, const auto&) { return true; }}};
+  // The bounds of INT96 can be any, because writers did not agree on its order. So a scan does not look at the index of the column
+  // either, and only the number of NULLs in a row group counts.
+  if (kind.type.type == Physical::INT96)
+    for (auto& condition : conditions) condition.uses_bounds = condition.text.find(" NULL") != std::string::npos;
   if (kind.read == Type::Boolean) {
     conditions.push_back({name, [](const auto& v) { return v && (*v)[0]; }, [](const auto&, const auto& b) { return b[0] == 1; }});
     conditions.push_back({"NOT " + name, [](const auto& v) { return v && !(*v)[0]; }, [](const auto& a, const auto&) { return a[0] == 0; }});
@@ -131,7 +135,7 @@ void BoundsOf(const Kind& kind, bool indexed) {
       if (!may(page.group * kGroup, kGroup)) return true;
       if (!indexed) return false;
       const auto from = kept.begin() + static_cast<std::ptrdiff_t>(page.first_row);
-      return page.column == 0 ? !may(page.first_row, page.rows) : std::find(from, from + static_cast<std::ptrdiff_t>(page.rows), true) == from + static_cast<std::ptrdiff_t>(page.rows);
+      return page.column == 0 ? kind.type.type != Physical::INT96 && !may(page.first_row, page.rows) : std::find(from, from + static_cast<std::ptrdiff_t>(page.rows), true) == from + static_cast<std::ptrdiff_t>(page.rows);
     };
     const auto sql = "SELECT id, s FROM t WHERE " + text;
     size_t destroyed = 0;
@@ -379,16 +383,22 @@ void BoundsOfAnotherSize() {
   }
 }
 
+// A small number in two bytes.
+uint16_t HalfOf(double value) {
+  if (std::isnan(value)) return 0x7e00;
+  int exponent = -14;
+  const double part = value == 0 ? 0.5 : std::frexp(std::abs(value), &exponent);
+  return static_cast<uint16_t>(std::signbit(value) << 15 | (exponent + 14) << 10 | static_cast<int>((part * 2 - 1) * 1024));
+}
 // Bounds leave out NaN, which is greater than any other number and equal to itself.
 void NanIsInNoBounds() {
   for (const auto& kind : Kinds()) {
     if (!kind.read.is_floating()) continue;
-    const bool narrow = kind.read == Type::Float32;
     PageColumn x{kind.type, {}, Coding::Plain, 0, true};
     x.type.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
     const double nan = std::numeric_limits<double>::quiet_NaN();
     for (const std::optional<double> value : std::initializer_list<std::optional<double>>{-3., -1., 2., nan, 0., -0., nan, nan, {}, {}})
-      x.values.push_back(!value ? std::nullopt : std::optional(narrow ? Raw(static_cast<float>(*value)) : Raw(*value)));
+      x.values.push_back(!value ? std::nullopt : std::optional(kind.type.type == Physical::DOUBLE ? Raw(*value) : kind.type.type == Physical::FLOAT ? Raw(static_cast<float>(*value)) : Raw(HalfOf(*value))));
     // The rows that meet a condition, and the row groups that their bounds rule out.
     for (const auto& [condition, rows, skipped] : {std::tuple{"= 0", Lines{"4", "5"}, 3}, {"<> 0", {"0", "1", "2", "3", "6", "7"}, 1}, {"< 0", {"0", "1"}, 3}, {"<= 0", {"0", "1", "4", "5"}, 2},
                                                    {"> CAST('inf' AS DOUBLE)", {"3", "6", "7"}, 1}, {">= 2", {"2", "3", "6", "7"}, 1}, {"= CAST('NaN' AS DOUBLE)", {"3", "6", "7"}, 1},
