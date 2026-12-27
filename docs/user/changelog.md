@@ -8,8 +8,6 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
-## Unreleased
-
 ## 0.6.0
 
 <small>2026-12-28</small>
@@ -286,11 +284,11 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 ### Faster
 
 <!-- To measure again on the release commit. -->
-On an AMD Ryzen AI 9 HX 370 with 12 threads, in a warm session, we ran 0.5.1 and `e032c076d`, a few days before this
-release, in three rounds. The 43 queries of ClickBench take 18.44 instead of 26.32 s together, and the 22 of TPC-H at scale
-factor 100 take 29.07 instead of 30.55 s. The ClickBench queries with many groups take 9 to 52 % less time. Four queries of
-ClickBench are slower, by 1.4 to 6.6 %, and five of TPC-H, by at most 2.1 %. This compares two versions of Quixote. We have
-[withdrawn](benchmarks.md) the times for DuckDB that came with 0.5.0 and 0.5.1 (#404).
+On a server with 64 cores, a warm session of TPC-H at scale factor 100 is faster with ordinary Parquet files, and takes less than
+half the time with files that use the newer encodings (delta and byte stream split). The gain with ordinary files is smaller with
+fewer threads, and only a few percent with 8. ClickBench takes about a third to two thirds less time. The
+[benchmarks page](benchmarks.md) has every query, and other engines beside Quixote. The times for DuckDB that came with 0.5.0 and
+0.5.1 were too high, and we have withdrawn them (#404).
 
 Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
 of six rounds, these were:

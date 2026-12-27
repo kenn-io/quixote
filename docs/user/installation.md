@@ -15,8 +15,8 @@ unrelated web framework uses the same import name.
 
 Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
-The wheel has no Python dependencies. Add
-`pyarrow` to run the examples, which pass PyArrow batches and tables.
+The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
+pass PyArrow batches and tables.
 
 === "uv"
 
@@ -68,7 +68,9 @@ dbc install quixote
 ```
 
 Any ADBC driver manager can then load `quixote` without Python. See
-[ADBC](adbc.md) for examples. The Python wheel also includes the driver.
+[ADBC](adbc.md) for examples. The registry can offer a new release later than
+PyPI. `SELECT version()` tells which one you have. The Python wheel also
+includes the driver.
 
 ## C++20 SDK
 

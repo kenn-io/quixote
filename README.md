@@ -67,10 +67,9 @@ The open question is how far that process can go. The
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 show what is left. Current priorities are closing the remaining gap
 between the SQL planner and hand-written TPC-H plans
-([#119](https://github.com/kenn-io/quixote/issues/119),
-[#148](https://github.com/kenn-io/quixote/issues/148)) and improving scaling
-above 32 cores ([#120](https://github.com/kenn-io/quixote/issues/120),
-[#121](https://github.com/kenn-io/quixote/issues/121)).
+([#119](https://github.com/kenn-io/quixote/issues/119)), faster `GROUP BY` over
+several keys and strings ([#148](https://github.com/kenn-io/quixote/issues/148)),
+and scaling above 32 cores ([#151](https://github.com/kenn-io/quixote/issues/151)).
 
 ## Benchmarks
 
