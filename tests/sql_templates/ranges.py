@@ -68,7 +68,8 @@ OF_COLUMNS = [
     "SELECT * FROM range((SELECT max(n) FROM t)) r(i)", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM range(t.n) r(i) WHERE i = 2)", "SELECT id FROM t WHERE 2 IN (SELECT * FROM generate_series(1, t.n))",
     "SELECT id, (SELECT count(*) FROM range(t.n) a, generate_series(1, t.n) b WHERE a.range < b.generate_series) AS c FROM t",
     "SELECT id, unnest(range(n)) AS a, unnest(l) AS b, unnest(generate_series(id, 0, -9)) AS c, name FROM t", "SELECT unnest(range(n)) AS a, name FROM t WHERE id % 3 = 1",
-    "SELECT unnest(range(n)) + id AS a, count(*) AS c FROM t GROUP BY a", "SELECT count(*) AS c FROM t, range(id * 5000)", "SELECT count(a) AS c, sum(a) AS s FROM (SELECT unnest(range(id, id * 1000, 200)) AS a FROM t)",
+    "SELECT unnest(range(n)) + id AS a, count(*) AS c FROM t GROUP BY a", "SELECT count(*) AS c FROM t, range(id * 5000)", "SELECT count(i) AS c, sum(i) AS s, max(i) AS m FROM t, range(id, id + 30000) r(i)",
+    "SELECT count(a) AS c, sum(a) AS s FROM (SELECT unnest(range(id, id * 1000, 200)) AS a FROM t)",
     "SELECT unnest(range(9223372036854775800 + n, 9223372036854775807, 3)) AS a FROM t", "SELECT unnest(generate_series(n, -9223372036854775807, -9223372036854775807)) AS a FROM t",
     "SELECT unnest(range(range)) AS a FROM range(5)", "SELECT id, unnest(CASE WHEN id > 9 THEN range(n) END) AS a FROM t", "SELECT id, unnest(range(n) || [7]) AS a FROM t"]
 

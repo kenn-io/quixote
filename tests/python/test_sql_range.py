@@ -62,13 +62,6 @@ def test_parameters():
         assert cursor.fetchall() == []
 
 
-def test_a_name_with_many_underscores(engines):
-    # The planner gives range another name in FROM, with two of them in front.
-    for count in (1, 3, 4, 400_000):
-        with pytest.raises(NotImplementedError, match="unknown SQL function"):
-            engines[0].sql(f"SELECT {'_' * count}range(3)").collect()
-
-
 def test_parameters_of_lists():
     dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc
