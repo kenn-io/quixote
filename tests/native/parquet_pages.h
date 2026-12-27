@@ -4,6 +4,7 @@
 // pages, a dictionary that ends early, and numbers as byte arrays of any width.
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -30,6 +31,8 @@ struct PageColumn {
   format::SchemaElement type;  // With its name. It allows nulls if it is OPTIONAL.
   std::vector<std::optional<std::string>> values;  // The bytes of each, and for a byte array without its length.
   Coding coding = Coding::Plain;
+  size_t page_rows = 0;  // Instead of those of the layout, so that pages of two columns end at different rows.
+  bool statistics = false;  // Whether the footer has the least and the greatest value of each row group.
 };
 struct PageLayout {
   size_t group_rows = SIZE_MAX, page_rows = SIZE_MAX;
@@ -102,8 +105,14 @@ inline std::string Deltas(const std::vector<int64_t>& values) {
   return out;
 }
 
-inline std::string Encode(const std::vector<std::string>& values, Coding coding, bool byte_array) {
+inline std::string Encode(const std::vector<std::string>& values, Coding coding, format::Type::type type) {
+  const bool byte_array = type == format::Type::BYTE_ARRAY;
   std::string out;
+  if (type == format::Type::BOOLEAN) {
+    std::vector<uint64_t> bits;
+    for (const auto& value : values) bits.push_back(static_cast<uint64_t>(value[0]));
+    return Bits(bits, 1, 8);
+  }
   if (coding == Coding::Plain) {
     for (const auto& value : values) {
       if (byte_array) Little32(out, value.size());
@@ -125,6 +134,29 @@ inline std::string Encode(const std::vector<std::string>& values, Coding coding,
   return (coding == Coding::DeltaBytes ? Deltas(prefixes) : "") + Deltas(lengths) + rest;
 }
 
+template <class T>
+T As(const std::string& bytes) {
+  T out;
+  CHECK(bytes.size() == sizeof(out));
+  std::memcpy(&out, bytes.data(), sizeof(out));
+  return out;
+}
+inline bool IsNan(const format::SchemaElement& type, const std::string& value) {
+  return type.type == format::Type::DOUBLE ? std::isnan(As<double>(value)) : type.type == format::Type::FLOAT && std::isnan(As<float>(value));
+}
+inline bool Before(const format::SchemaElement& type, const std::string& a, const std::string& b) {
+  const bool unsigned_number = type.__isset.converted_type && type.converted_type >= format::ConvertedType::UINT_8 && type.converted_type <= format::ConvertedType::UINT_64;
+  switch (type.type) {
+    case format::Type::INT32: return unsigned_number ? As<uint32_t>(a) < As<uint32_t>(b) : As<int32_t>(a) < As<int32_t>(b);
+    case format::Type::INT64: return unsigned_number ? As<uint64_t>(a) < As<uint64_t>(b) : As<int64_t>(a) < As<int64_t>(b);
+    case format::Type::FLOAT: return As<float>(a) < As<float>(b);
+    case format::Type::DOUBLE: return As<double>(a) < As<double>(b);
+    // A number with the high byte first, whose first bit is the sign.
+    case format::Type::FIXED_LEN_BYTE_ARRAY: return a[0] != b[0] ? static_cast<int8_t>(a[0]) < static_cast<int8_t>(b[0]) : a < b;
+    default: return a < b;
+  }
+}
+
 template <class Struct>
 std::string Thrift(const Struct& value) {
   using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
@@ -142,7 +174,7 @@ inline format::PageHeader Header(format::PageType::type type, size_t bytes) {
 }
 }  // namespace pages
 
-// `columns` have the same number of rows. The footer has no statistics.
+// `columns` have the same number of rows.
 inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& columns, const PageLayout& layout = {}) {
   using namespace pages;
   std::string file = "PAR1";
@@ -166,10 +198,11 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
     group.__set_num_rows(static_cast<int64_t>(end - begin));
     const size_t start = file.size();
     std::vector<format::ColumnChunk> chunks;
-    for (const auto& [type, values, coding] : columns) {
-      const bool nullable = type.repetition_type == format::FieldRepetitionType::OPTIONAL, byte_array = type.type == format::Type::BYTE_ARRAY;
+    for (const auto& column : columns) {
+      const auto& [type, values, coding, page_rows, statistics] = column;
+      const bool nullable = type.repetition_type == format::FieldRepetitionType::OPTIONAL;
       const bool coded = coding == Coding::Dictionary || coding == Coding::EndsEarly;
-      const size_t chunk_start = file.size(), step = std::min(layout.page_rows, end - begin), pages = (end - begin + step - 1) / step;
+      const size_t chunk_start = file.size(), step = std::min(page_rows ? page_rows : layout.page_rows, end - begin), pages = (end - begin + step - 1) / step;
       const size_t coded_end = coding == Coding::EndsEarly ? begin + (pages + 1) / 2 * step : coded ? end : begin;
       format::ColumnMetaData meta;
       std::map<std::string, uint64_t> entries;
@@ -179,7 +212,7 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
         for (size_t i = begin; i < std::min(end, coded_end); ++i)
           if (values[i] && entries.emplace(*values[i], texts.size()).second) texts.push_back(*values[i]);
         width = std::max(1u, static_cast<unsigned>(std::bit_width(texts.size() - !texts.empty())));
-        const auto body = Encode(texts, Coding::Plain, byte_array);
+        const auto body = Encode(texts, Coding::Plain, type.type);
         auto header = Header(format::PageType::DICTIONARY_PAGE, body.size());
         format::DictionaryPageHeader page;
         page.__set_num_values(static_cast<int32_t>(texts.size()));
@@ -202,7 +235,7 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
         }
         const auto encoding = row < coded_end ? format::Encoding::RLE_DICTIONARY : coding == Coding::DeltaLength ? format::Encoding::DELTA_LENGTH_BYTE_ARRAY
                             : coding == Coding::DeltaBytes ? format::Encoding::DELTA_BYTE_ARRAY : format::Encoding::PLAIN;
-        const auto body = row < coded_end ? static_cast<char>(width) + Packed(numbers, width) : Encode(texts, coded ? Coding::Plain : coding, byte_array);
+        const auto body = row < coded_end ? static_cast<char>(width) + Packed(numbers, width) : Encode(texts, coded ? Coding::Plain : coding, type.type);
         const auto present = nullable ? Packed(levels, 1) : "";
         if (layout.version_2) {
           auto header = Header(format::PageType::DATA_PAGE_V2, present.size() + body.size());
@@ -236,6 +269,18 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
       meta.__set_num_values(static_cast<int64_t>(end - begin));
       meta.__set_total_uncompressed_size(static_cast<int64_t>(file.size() - chunk_start));
       meta.__set_total_compressed_size(static_cast<int64_t>(file.size() - chunk_start));
+      if (statistics) {
+        const std::string *least = nullptr, *greatest = nullptr;
+        for (size_t i = begin; i < end; ++i) {
+          if (!values[i] || IsNan(type, *values[i])) continue;
+          if (!least || Before(type, *values[i], *least)) least = &*values[i];
+          if (!greatest || Before(type, *greatest, *values[i])) greatest = &*values[i];
+        }
+        format::Statistics known;
+        known.__set_null_count(std::count(values.begin() + static_cast<std::ptrdiff_t>(begin), values.begin() + static_cast<std::ptrdiff_t>(end), std::nullopt));
+        if (least) known.__set_min_value(*least), known.__set_max_value(*greatest);
+        meta.__set_statistics(known);
+      }
       format::ColumnChunk chunk;
       chunk.__set_file_offset(0);
       chunk.__set_meta_data(meta);
@@ -246,6 +291,9 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
     groups.push_back(group);
   }
   footer.__set_row_groups(groups);
+  format::ColumnOrder order;
+  order.__set_TYPE_ORDER({});
+  footer.__set_column_orders(std::vector(columns.size(), order));
   if (layout.arrow) {
     format::KeyValue arrow;
     arrow.__set_key("ARROW:schema");
@@ -258,5 +306,80 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
   file += "PAR1";
   const auto* bytes = reinterpret_cast<const std::byte*>(file.data());
   return std::make_shared<Bytes>(bytes, bytes + file.size());
+}
+
+// The columns of a table as pages. Decimals are byte arrays of the fewest bytes, or integers if up to 18 digits allow that.
+struct PagesOptions {
+  Coding coding = Coding::Plain;  // Of texts and numbers, but only a text has the last two.
+  bool decimals_as_integers = false, statistics = false;
+  std::vector<std::string> required = {};  // The others allow nulls, whether they have any or not.
+};
+inline std::vector<PageColumn> PagesOf(const Table& table, const PagesOptions& options = {}) {
+  std::vector<PageColumn> out;
+  for (size_t c = 0; c < table.schema().fields.size(); ++c) {
+    const auto& [name, type, nullable, metadata] = table.schema().fields[c];
+    using Physical = format::Type;
+    using Converted = format::ConvertedType;
+    const std::pair<Type, std::pair<Physical::type, std::optional<Converted::type>>> kinds[] = {
+        {Type::Boolean, {Physical::BOOLEAN, {}}}, {Type::Int8, {Physical::INT32, Converted::INT_8}}, {Type::Int16, {Physical::INT32, Converted::INT_16}},
+        {Type::Int32, {Physical::INT32, {}}}, {Type::Int64, {Physical::INT64, {}}}, {Type::UInt16, {Physical::INT32, Converted::UINT_16}},
+        {Type::UInt64, {Physical::INT64, Converted::UINT_64}}, {Type::Float32, {Physical::FLOAT, {}}}, {Type::Float64, {Physical::DOUBLE, {}}},
+        {Type::Date32, {Physical::INT32, Converted::DATE}}, {Type::Utf8, {Physical::BYTE_ARRAY, Converted::UTF8}}, {Type::LargeUtf8(), {Physical::BYTE_ARRAY, Converted::UTF8}}};
+    const auto known = std::ranges::find(kinds, type, [](const auto& kind) { return kind.first; });
+    const bool decimal = type.id() == TypeId::Decimal128, timestamp = type.id() == TypeId::Timestamp;
+    CHECK(known != std::end(kinds) || decimal || timestamp);
+    const auto physical = known != std::end(kinds) ? known->second.first : timestamp ? Physical::INT64
+                        : !options.decimals_as_integers || type.precision() > 18 ? Physical::FIXED_LEN_BYTE_ARRAY : type.precision() > 9 ? Physical::INT64 : Physical::INT32;
+    PageColumn column{PageType(name, physical, std::ranges::find(options.required, name) == options.required.end()), {}, options.coding, 0, options.statistics};
+    if (type == Type::Boolean || ((options.coding == Coding::DeltaLength || options.coding == Coding::DeltaBytes) && !type.is_text())) column.coding = Coding::Plain;
+    if (known != std::end(kinds) && known->second.second) column.type.__set_converted_type(*known->second.second);
+    if (timestamp) {
+      CHECK(type == Type::TimestampUs());
+      format::TimestampType micros;
+      micros.__set_isAdjustedToUTC(false);
+      micros.unit.__set_MICROS({});
+      column.type.logicalType.__set_TIMESTAMP(micros);
+      column.type.__isset.logicalType = true;
+    }
+    size_t bytes = physical == Physical::INT32 || physical == Physical::FLOAT ? 4 : 8;
+    if (decimal) {
+      column.type.__set_converted_type(Converted::DECIMAL);
+      column.type.__set_precision(type.precision());
+      column.type.__set_scale(type.scale());
+      if (physical == Physical::FIXED_LEN_BYTE_ARRAY) {
+        detail::Int128 most = 1;
+        for (int i = 0; i < type.precision(); ++i) most *= 10;
+        for (bytes = 1; bytes < 16 && (detail::Int128{1} << (8 * bytes - 1)) < most;) ++bytes;
+        column.type.__set_type_length(static_cast<int32_t>(bytes));
+      }
+    }
+    for (const auto& batch : table.batches()) {
+      const auto& from = detail::Columns(batch)[c];
+      const auto bit = [](const detail::Buffer& bits, uint64_t at) { return std::to_integer<unsigned>(bits.data()[at / 8]) >> (at % 8) & 1; };
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto at = from.offset + r;
+        auto& to = column.values.emplace_back();
+        if (from.validity.size() && !bit(from.validity, at)) continue;
+        if (type.is_text()) {
+          to = std::string(*detail::StringAt(from, r));
+          continue;
+        }
+        if (type == Type::Boolean) {
+          to = std::string(1, static_cast<char>(bit(from.values, at)));
+          continue;
+        }
+        // Little-endian and with the sign, as wide as any type here.
+        const auto width = detail::ValueBitWidth(type) / 8;
+        const auto* value = reinterpret_cast<const char*>(from.values.data()) + width * at;
+        const bool negative = !type.is_unsigned_integer() && !type.is_floating() && value[width - 1] < 0;
+        std::string wide(value, width);
+        wide.resize(16, negative ? '\xff' : '\0');
+        to = wide.substr(0, bytes);
+        if (physical == Physical::FIXED_LEN_BYTE_ARRAY) std::ranges::reverse(*to);
+      }
+    }
+    out.push_back(std::move(column));
+  }
+  return out;
 }
 }  // namespace quixote::test
