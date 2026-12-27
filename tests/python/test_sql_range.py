@@ -223,6 +223,36 @@ def test_parameters():
         assert cursor.fetchall() == []
 
 
+def test_a_name_with_many_underscores(engines):
+    # The planner gives range another name in FROM, with two of them in front.
+    for count in (1, 3, 4, 400_000):
+        with pytest.raises(NotImplementedError, match="unknown SQL function"):
+            engines[0].sql(f"SELECT {'_' * count}range(3)").collect()
+
+
+def test_parameters_of_lists():
+    dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc
+
+    with quixote.adbc.connect() as connection, connection.cursor() as cursor:
+        assert cursor.adbc_prepare("SELECT len(range(?, ? + 1, ?)) AS x").types == [pa.int64()] * 3
+        cursor.execute("SELECT len(generate_series(?, ? + 1, ?)) AS x", (1, 6, 3))
+        assert cursor.fetchall() == [(3,)]
+        dates = "SELECT len(range(?, ?, INTERVAL 1 DAY)) AS x"
+        assert cursor.adbc_prepare(dates).types == [pa.timestamp("us")] * 2
+        cursor.execute(dates, (datetime.datetime(2024, 2, 28), datetime.datetime(2024, 3, 1)))
+        assert cursor.fetchall() == [(2,)]
+        by_text = "SELECT len(generate_series(DATE '2024-01-31', DATE '2024-04-30', ?)) AS x"
+        assert cursor.adbc_prepare(by_text).types == [pa.string()]
+        for step, count in (("1 month", 4), ("-1 day", 0), ("0 days", 0), (None, None)):
+            cursor.execute(by_text, (step,))
+            assert cursor.fetchall() == [(count,)], step
+        cursor.execute("SELECT len(range(?)) AS x", (None,))
+        assert cursor.fetchall() == [(None,)]
+        with pytest.raises(dbapi.Error, match="at most 2147483647"):
+            cursor.execute("SELECT len(range(?)) AS x", (2**40,)).fetchall()
+
+
 @pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
 @pytest.mark.parametrize("series, types", [
     ("generate_series(DATE '2024-01-31', DATE '2024-04-30', ?)", [pa.string()]),
