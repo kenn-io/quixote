@@ -82,6 +82,17 @@ def test_grouped_stream_growth_budget_and_teardown():
     assert result.to_pydict() == {"k": list(range(98305)), "s": [1] * 98305}
 
 
+def test_sum_of_a_boolean_counts_where_it_is_true():
+    data = pa.table({"k": [1, 1, 2, 2, 1], "b": [True, False, None, None, True]})
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(data)
+        b = qe.col("b").sum().alias("s")
+        assert pa.table(q.select(b).collect()) == pa.table({"s": pa.array([2], pa.int64())})
+        assert pa.table(q.group_by("k").agg(b).sort("k").collect()) == pa.table({"k": [1, 2], "s": pa.array([2, None], pa.int64())})
+        with pytest.raises(TypeError, match="numeric input"):
+            q.select(qe.col("b").avg())
+
+
 @pytest.fixture
 def spill_path(tmp_path):
     return tmp_path.resolve()
