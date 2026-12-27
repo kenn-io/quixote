@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "outer_joins"]
+TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
@@ -70,8 +70,11 @@ class File:
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
         ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
         if rows is None and self.duckdb:
-            theirs, rows = rows_of(self.duckdb.sql(sql).to_arrow_table())
-            names = names or differ(theirs)
+            answer = self.duckdb.sql(sql)
+            wide = [kind == "HUGEINT" for kind in answer.types]
+            theirs, rows = rows_of(answer.to_arrow_table())
+            # DuckDB adds up whole numbers in 128 bits.
+            names = names or differ((name, "int64" if sums else kind) for (name, kind), sums in zip(theirs, wide))
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
             rows = ["  ".join(map(text, row)) for row in rows]
