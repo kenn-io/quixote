@@ -259,6 +259,7 @@ struct ExternalSort {
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
+  size_t merge_from = 0;  // Not before there are so many runs, unless the input has ended. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
 };
@@ -1963,9 +1964,34 @@ class SortState {
     const auto fan_in = std::clamp<size_t>(budget_->state()->limit / 2 / ext.largest_frame,
                                             2, ExternalSort::max_fan_in);
     const auto n = ext.runs.size();
-    if (!input_finished_ && (n < fan_in || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
+    if (!input_finished_ && (n < std::max(fan_in, ext.merge_from) || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
     ext.merge_count = std::min(n, fan_in);
     ext.final_merge = input_finished_ && n <= fan_in;
+  }
+
+  // A merge got no more memory while it held rows of `have` runs. A join below the sort can hold that now and give it back
+  // later. So begin again with half of these runs, and leave the others and the next ones alone for a while: a merge for
+  // each new run would write the rows of the older ones again each time. False if there are no fewer to merge, or if the
+  // next stage has already got some of the rows.
+  bool MergeFewer(size_t have) {
+    auto& ext = *external_;
+    const auto count = std::max<size_t>(have / 2, 2);
+    if ((ext.emitted && ext.final_merge) || have < 2 || count >= ext.merge_count) return false;
+    const auto others = ext.runs.size() - count;
+    for (size_t i = ext.runs.size() - ext.merge_count; i < ext.runs.size(); ++i) {
+      auto& run = ext.runs[i];
+      run.row = 0;
+      if (i >= others && !ext.emitted) continue;  // This is still its first head.
+      run.head.reset();
+      run.reader = {};
+      run.eof = false;
+    }
+    ext.merge_count = count;
+    ext.final_merge = false;
+    ext.merge_from = std::min<size_t>(2 * ext.runs.size(), 256);
+    ext.emitted = 0;
+    ext.destination.reset();
+    return true;
   }
 
   InvokeResult MergeStep(QueryState& query) {
@@ -1979,11 +2005,17 @@ class SortState {
         std::lock_guard lock(output_->mutex);
         if (output_->batch) return output_->BlockProducer();
       }
-      for (auto& run : runs) {
+      for (size_t i = runs.size(); i--;) {  // The newest first: if there are fewer to merge, it is those.
+        auto& run = runs[i];
         if (run.head && run.row == run.head->num_rows()) run.head.reset();
         if (!run.head && !run.eof) {
-          query.StartIO(0, [this, &run] {
-            run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
+          query.StartIO(0, [this, &run, have = ext.emitted ? runs.size() : runs.size() - 1 - i] {
+            try {
+              run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
+            } catch (const EngineError& error) {
+              if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(have)) throw;
+              return;
+            }
             run.eof = !run.head;
             run.row = 0;
           });
@@ -2032,7 +2064,14 @@ class SortState {
           rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
         std::optional<Batch> batch;
         const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
-        if (!rows.empty()) batch.emplace(Materialize(rows, mode));
+        try {
+          if (!rows.empty()) batch.emplace(Materialize(rows, mode));
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(runs.size())) throw;
+          order_.rows.clear();
+          batches_.clear();
+          return InvokeResult::Ready;
+        }
         ext.emitted += order_.rows.size();
         order_.rows.clear();
         batches_.clear();

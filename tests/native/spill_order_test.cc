@@ -10,6 +10,7 @@
 #include "chosen_order.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "show_row.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -54,11 +55,46 @@ void CountsNeedRoomToo() {
   CHECK(in_memory && on_disk);
   CHECK(std::filesystem::remove(path));
 }
+
+// A join on disk makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows
+// and to merge its runs with what is left.
+void ASortGoesOnBesideAJoin() {
+  const auto path = MakeTestDirectory("quixote-sort-join");
+  const std::string sql = "SELECT a.id, b.id AS other, a.p FROM t a JOIN t b ON a.m = b.m ORDER BY a.id, b.id";
+  Session main(Runtime::Make({1, 1, 64 << 20}), 32 << 20);
+  const auto table = main.Sql("SELECT i * 7919 % 2000 AS id, i * 31 % 667 AS m, repeat(chr(CAST(97 + i % 26 AS INTEGER)), 2000) || i AS p FROM range(2000) AS r(i)").Collect();
+  main.RegisterTable("t", table);
+  detail::RowSums expected;
+  for (auto stream = main.Sql(sql).Stream(); const auto batch = stream.Next();) expected.Add(*batch);
+  for (const uint64_t kib : {740, 820, 1010})
+    for (uint64_t seed = 1; seed <= 3; ++seed) {
+      auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, path});
+      Session session(runtime, kib << 10);
+      session.RegisterTable("t", table);
+      order->Seed(seed);
+      detail::RowSums rows;
+      try {
+        auto stream = session.Sql(sql).Stream();
+        for (;;) {
+          order->RunAll();
+          CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+          const auto batch = stream.Next();
+          if (!batch) break;
+          rows.Add(*batch);
+        }
+      } catch (const EngineError& error) {
+        throw std::runtime_error(std::to_string(kib) + " KiB, seed " + std::to_string(seed) + ": " + error.what());
+      }
+      CHECK(rows.rows == expected.rows && rows.ordered == expected.ordered);
+    }
+  CHECK(std::filesystem::remove(path));
+}
 }  // namespace
 
 int main() {
   try {
     CountsNeedRoomToo();
+    ASortGoesOnBesideAJoin();
     NothingIsHeld("SELECT k FROM t GROUP BY k", 256 << 10, 3000);
     NothingIsHeld("SELECT s, max(i), sum(k), count(*) FROM t GROUP BY s", 256 << 10, 3000);
     NothingIsHeld("SELECT k, count(DISTINCT i) FROM t GROUP BY k", 256 << 10, 3000);
