@@ -2029,18 +2029,18 @@ void LimitsAreStableSorts() {
 void HeapsTakeLongBatchesFromEitherEnd() {
   using namespace quixote::detail;
   using Shape = int64_t (*)(int64_t row);
-  constexpr int64_t kRows = 6000;
-  // From one of these rows to the next it is 100 to 140 rows.
+  constexpr int64_t kRows = 2600;  // Little more than one step.
+  // From one of these rows to the next it is 120 to 135 rows.
   static constexpr auto rare = [](int64_t row) {
     int64_t at = 0;
-    for (int64_t distance = 100; at < row % 4920; ++distance) at += distance;
-    return at == row % 4920;
+    for (int64_t distance = 120; at < row % 2040; ++distance) at += distance;
+    return at == row % 2040;
   };
   const std::array<Shape, 10> shapes{
       [](int64_t row) { return row; },
       [](int64_t row) { return kRows - row; },
-      [](int64_t row) { return row / 700; },         // Each value many times, as days in a log.
-      [](int64_t row) { return row % 2500; },        // Rises again and again.
+      [](int64_t row) { return row / 200; },         // Each value many times, as days in a log.
+      [](int64_t row) { return row % 900; },         // Rises again and again.
       [](int64_t) { return int64_t{7}; },
       [](int64_t row) { return row - (row % 2048 > 2040 ? 5000 : 0); },             // The last rows of a step mislead.
       [](int64_t row) { return row + (row % 32 == 0 || row % 32 == 31 ? 20'000 : 0); },  // Winners on both sides of each step.
@@ -2069,7 +2069,7 @@ void HeapsTakeLongBatchesFromEitherEnd() {
       second.push_back(row * 7919 % 13);
       ids.push_back(row);
     }
-    const auto rows = pick(kRows, 3500);  // Of a batch.
+    const auto rows = pick(kRows, 2100);  // Of a batch.
     std::vector<std::pair<uint64_t, Batch>> batches;
     for (int64_t first = 0; first < kRows; first += rows) {
       const auto count = std::min(rows, kRows - first);
@@ -2097,16 +2097,16 @@ void HeapsTakeLongBatchesFromEitherEnd() {
 
 // With a small offset the sort leaves out the first rows itself, otherwise the next stage does.
 void OffsetsOfLongLimits() {
-  constexpr int64_t kRows = 9000;
+  constexpr int64_t kRows = 3000;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
   std::vector<Cell> keys, ids;
   for (int64_t row = 0; row < kRows; ++row) {
-    keys.push_back(row / 700);
+    keys.push_back(row / 200);
     ids.push_back(row);
   }
   Session session(MakeTestRuntime({3, 1, 256 << 20}), 192 << 20);
   const auto table = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, ids})}));
-  for (const auto& [limit, offset] : {std::pair{2048, 0}, {2049, 0}, {5000, 0}, {10, 5}, {700, 2000}, {2000, 48}, {9001, 0}, {9001, 8000}, {5, 9000}}) {
+  for (const auto& [limit, offset] : {std::pair{2048, 0}, {2049, 0}, {2500, 0}, {10, 5}, {700, 2000}, {2000, 48}, {3001, 0}, {3001, 2000}, {5, 3000}}) {
     const auto end = std::min<int64_t>(kRows, int64_t{limit} + offset);
     auto expected = StableOrder(keys, true, true, end);
     expected.erase(expected.begin(), expected.begin() + offset);

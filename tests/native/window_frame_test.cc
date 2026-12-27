@@ -218,24 +218,27 @@ void FramesAcrossPartitionRanges() {
       high.push_back(most);
     }
     const auto v = Col("v");
-    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
-        .Window({"p"}, {{"o"}},
-                {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
-                 v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first")},
-                {WindowFrame::Unit::Rows, start, end, exclude ? WindowFrame::Exclude::CurrentRow : WindowFrame::Exclude::None})
-        .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
-                 Col("d"), Col("first")})
-        .Collect({.profile = true});
-    CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
-    CHECK(Values(result, 2) == count);
-    CHECK(Values(result, 3) == sum);
-    CHECK(Values(result, 4) == sum);
-    CHECK(Values(result, 5) == low);
-    CHECK(Values(result, 6) == high);
-    CHECK(Values(result, 7) == distinct);
-    CHECK(Values(result, 8) == first);
-    // The ranges did run apart.
-    CHECK(HasSpan(result.profile(), "Window.Partition"));
+    // The order key counts the rows of a partition, so a distance in it is as many rows.
+    for (const auto unit : {WindowFrame::Unit::Rows, WindowFrame::Unit::Range}) {
+      auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({"p"}, {{"o"}},
+                  {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
+                   v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first")},
+                  {unit, start, end, exclude ? WindowFrame::Exclude::CurrentRow : WindowFrame::Exclude::None})
+          .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
+                   Col("d"), Col("first")})
+          .Collect({.profile = true});
+      CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
+      CHECK(Values(result, 2) == count);
+      CHECK(Values(result, 3) == sum);
+      CHECK(Values(result, 4) == sum);
+      CHECK(Values(result, 5) == low);
+      CHECK(Values(result, 6) == high);
+      CHECK(Values(result, 7) == distinct);
+      CHECK(Values(result, 8) == first);
+      // The ranges did run apart.
+      CHECK(HasSpan(result.profile(), "Window.Partition"));
+    }
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
