@@ -191,8 +191,8 @@ std::vector<Case> Cases() {
       {.name = "many parts, with NULLs", .left = all + "others ", .right = all + "many ", .types = {Full, RightSemi}, .most = 900, .columns = {"k", "u", "v"}, .workers = {1, 4}, .ordered = true},
       {.name = "many NULL integers beside narrow rows", .left = two(integers), .right = "SELECT k, k AS id FROM numbers WHERE k < 10000", .types = {Full}, .most = 600, .limit = 1 << 20, .workers = {1}},
       {.name = "many NULL texts beside narrow rows", .left = two(letters), .right = "SELECT k, k AS id FROM numbers WHERE k < 10000", .types = {Right}, .most = 600, .limit = 1 << 20, .workers = {1}},
-      // Several threads index a part of the right side that came back from the disk.
-      {.name = "large parts", .left = "SELECT k * 7 AS k FROM numbers ", .right = "SELECT CAST(k AS BIGINT) * 3 AS k, v FROM million ", .types = {Inner}, .most = 200, .columns = {"k", "v"}, .limit = 64 << 20},
+      // From 64 MiB on, several threads write to the disk at once, and several index a part of the right side that came back.
+      {.name = "large parts", .left = "SELECT k * 7 AS k FROM numbers ", .right = "SELECT CAST(k AS BIGINT) * 3 AS k, v FROM million ", .types = {Inner}, .most = 200, .columns = {"k", "v"}, .limit = 64 << 20, .workers = {1, 8}, .ordered = true},
       // Some long texts must not make a batch of each short row near them. A batch that comes back from disk has 1/64 of the limit. Two
       // long texts can only be in one if that is more than what a worker may put into a batch.
       {.name = "short rows beside long ones", .left = "SELECT k * 7 AS k FROM numbers WHERE k * 7 < 80000", .right = all + "some_long ", .types = {RightAnti}, .most = 120},
