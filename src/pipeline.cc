@@ -2736,6 +2736,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       std::lock_guard output_lock(output_->mutex);
       others += static_cast<double>(output_->Count()) * last;
       if (others > 0 && others + bytes > share * static_cast<double>(taken.size())) {
+        // A step that has ended can be all that is in the way. If a filter left none of its rows, no batch reaches the next
+        // stage when it goes out, so only this wakes the context.
+        ordered_waiting_ = true;
         texts_->output_blocked = output_->batch.has_value();
         if (texts_->output_blocked) output_->producer_blocked = true;
         return 0;
