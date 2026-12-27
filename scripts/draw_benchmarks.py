@@ -1,7 +1,7 @@
 """Draw benchmark charts from the summary that publish_benchmarks.py checks.
 
 Each function returns one SVG. An engine keeps its color in every chart, and an earlier
-release of Quixote has a paler one. The tables next to the charts on our pages hold every value.
+release of Quixote or a development build of another engine has a paler one. The tables next to the charts on our pages hold every value.
 """
 from __future__ import annotations
 
@@ -30,8 +30,8 @@ PALE = 0.45
 
 
 def _engine(name: str) -> tuple[str, bool]:
-    """`Quixote SQL 0.5.1` is an earlier release of `Quixote SQL`."""
-    engine = re.sub(r" \d[\d.]*$", "", name)
+    """The engine of a row, and whether the row is paler: `Quixote SQL 0.5.1` is an earlier release of `Quixote SQL`."""
+    engine = re.sub(r" (\d[\d.]*|development build)$", "", name)
     return engine, engine != name
 
 

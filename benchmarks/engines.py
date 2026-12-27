@@ -35,11 +35,24 @@ class Configuration:
     options: dict[str, str] = field(default_factory=dict)  # As written after SET.
     keeps: str = "nothing"  # What stays in memory from one query to the next.
     link: str = ""
+    unreleased: str = ""  # The requirement of a development build, which runs in place of the version that bench_<engine>.py pins.
 
     @property
     def settings(self) -> str:
         return describe(self.options)
 
+    @property
+    def pinned(self) -> str:
+        """What has one version in a set: the releases of an engine, or one development build."""
+        return self.unreleased or self.engine
+
+    def script(self, benchmark: str) -> list[str]:
+        """The command that runs this engine's script, without its arguments."""
+        return ["uv", "run", "--no-project", *(["--with", self.unreleased] if self.unreleased else []), f"benchmarks/{benchmark}/bench_{self.engine}.py"]
+
+
+# prepare_parquet.py writes the v2 files with the same build.
+DUCKDB_DEV = "duckdb==2.1.0.dev2612211253"
 
 CONFIGURATIONS = {
     "duckdb": Configuration("duckdb", "DuckDB"),
@@ -49,6 +62,16 @@ CONFIGURATIONS = {
         {"parquet_metadata_cache": "true"},
         keeps="footers",
         link="https://duckdb.org/docs/2.0/configuration/overview.html",
+    ),
+    # The next release, as far as it is. It has rows of its own, beside those of the newest release.
+    "duckdb-dev": Configuration("duckdb", "DuckDB development build", unreleased=DUCKDB_DEV),
+    "duckdb-dev-metadata-cache": Configuration(
+        "duckdb",
+        "DuckDB development build (metadata cache)",
+        {"parquet_metadata_cache": "true"},
+        keeps="footers",
+        link="https://duckdb.org/docs/2.0/configuration/overview.html",
+        unreleased=DUCKDB_DEV,
     ),
     "datafusion": Configuration("datafusion", "DataFusion", keeps="up to 50 MB of footers, and statistics"),
     # Two settings from its tuning guide, in 56.0.0 at 64 threads. A larger cache makes TPC-H
@@ -115,6 +138,12 @@ CONFIGURATIONS = {
 
 # The engines of bench_client.py, which can time our script beside their own client.
 WITH_CLIENT = {"duckdb", "datafusion"}
+
+
+def has_client(engine: str) -> bool:
+    """Whether our script can be compared with the engine's own client. A development build has none that we could install."""
+    configuration = CONFIGURATIONS.get(engine)
+    return configuration is not None and configuration.engine in WITH_CLIENT and not configuration.unreleased
 
 
 def configurations_of(engine: str) -> list[str]:

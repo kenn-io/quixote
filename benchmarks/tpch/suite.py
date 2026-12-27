@@ -44,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks import bench_client, file_reads, kept_queries, prepare_vortex
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
-from benchmarks.engines import CONFIGURATIONS, ran_as_configured
+from benchmarks.engines import CONFIGURATIONS, has_client, ran_as_configured
 from benchmarks.failures import total_ms
 from benchmarks.first_run import disk_bytes_read
 from benchmarks.tpch import harness
@@ -112,8 +112,7 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
         env["POLARS_MAX_THREADS"] = str(threads)
     elif engine in CONFIGURATIONS:
         config = CONFIGURATIONS[engine]
-        cmd = ["uv", "run", "--no-project", f"benchmarks/tpch/bench_{config.engine}.py", *common,
-               "--configuration", engine]
+        cmd = [*config.script("tpch"), *common, "--configuration", engine]
         if config.engine == "datafusion":
             env["TOKIO_WORKER_THREADS"] = str(threads)
     elif engine == "acero":
@@ -414,7 +413,7 @@ def check_clients(benchmark: str, engines: list[str], threads: int, args: argpar
     """Time each engine through its own client too. Returns the engines that our script slows down."""
     checks = manifest.setdefault("client_checks", {})
     for engine in engines:
-        if engine not in CONFIGURATIONS or CONFIGURATIONS[engine].engine not in bench_client.CLIENTS:
+        if not has_client(engine):
             continue
         ours = args.out_dir / result_name(engine, threads, args.condition)
         if not ours.exists():

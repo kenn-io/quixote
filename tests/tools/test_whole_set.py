@@ -28,12 +28,13 @@ def test_a_set_has_three_rounds_of_every_engine_in_both_conditions():
     for condition in (FIRST_RUN, WARM_SESSION):
         for files in ("v1", "v2"):
             assert {(e, r) for d, f, c, e, r in top if (d, f, c) == ("tpch-1", files, condition)} == {
-                ("duckdb", OTHERS), ("duckdb-metadata-cache", OTHERS), ("clickhouse-local", OTHERS), ("chdb", OTHERS),
+                ("duckdb", OTHERS), ("duckdb-metadata-cache", OTHERS), ("duckdb-dev-metadata-cache", OTHERS), ("clickhouse-local", OTHERS), ("chdb", OTHERS),
                 ("datafusion-pushdown", OTHERS), ("polars", OTHERS), ("quixote-sql-open-keys", MAIN),
                 ("quixote-sql-open", MAIN), ("quixote-sql", MAIN), ("quixote", MAIN),
                 ("quixote-sql-open", RELEASE), ("quixote-sql", RELEASE), ("quixote", RELEASE)}
             assert {e for d, f, c, e, _ in top if (d, f, c) == ("clickbench", files, condition)} == {
-                "duckdb", "duckdb-metadata-cache", "clickhouse-local", "chdb", "datafusion-pushdown", "quixote-sql-open", "quixote-sql"}
+                "duckdb", "duckdb-metadata-cache", "duckdb-dev-metadata-cache", "clickhouse-local", "chdb", "datafusion-pushdown", "quixote-sql-open",
+                "quixote-sql"}
     fewer = [c for c in cells if c.threads == 2]
     assert fewer and all((c.condition, c.rounds) == (WARM_SESSION, 2) for c in fewer)
 
