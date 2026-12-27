@@ -285,4 +285,3 @@ SELECT id, sum(amount) AS total FROM shops JOIN charges ON id = shop
 WHERE id IN (SELECT shop FROM charges GROUP BY shop HAVING sum(amount) > 0) GROUP BY id
 ----
 overflow
-
