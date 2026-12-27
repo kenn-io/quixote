@@ -129,6 +129,7 @@ class Answers {
 
 int main() {
   try {
+    ReadAheadSettings().query_bytes = 1 << 20;  // Groupings take several batches for one step, too.
     Answers answers;
     const auto uneven = Uneven(answers.rows()), thousands = InBatchesOf(1000, answers.rows(), 1);
     for (const size_t threads : {1, 8}) {
