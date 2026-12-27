@@ -1162,7 +1162,9 @@ class Plan final : public ScanPlan {
         add(group.Column(c), type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8, type.has_byte_offsets(), growth);
       }
     }
-    return static_cast<uint64_t>(std::min(bytes + largest + decoder, 1e15));  // A damaged footer can say anything.
+    // HasRoom() leaves an eighth free, which has room for the decoder of a reader that takes much more than that.
+    bytes += largest;
+    return static_cast<uint64_t>(std::min(bytes + std::max(decoder - bytes / 8, 0.0), 1e15));  // A damaged footer can say anything.
   }
   // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
   // boundary between them, and each part decodes the dictionaries again.
@@ -2593,10 +2595,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   }
   auto& context = contexts_[index];
   // With its first batch, a reader has about half of what it takes. The next stage can take as much again while it works on
-  // that batch, so the other half counts until it asks for more.
-  context.has_read = true;
+  // that batch, so the other half counts until it asks for more. Only at the start of a scan do all contexts come at once.
   if (!std::exchange(context.has_batch, true)) {
-    const auto rest = context.starting / 2;
+    const auto rest = std::exchange(context.has_read, true) ? 0 : context.starting / 2;
     starting_.fetch_sub(std::exchange(context.starting, rest) - rest, std::memory_order_seq_cst);
   }
   // Somebody else in the query may have given memory back.
