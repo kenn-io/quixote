@@ -44,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
-from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, describe, ran_as_configured  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS, configurations_of, describe, has_client, ran_as_configured  # noqa: E402
 from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
 from benchmarks.whole_set import MACHINES, Machine, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
@@ -167,7 +167,7 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
         raise ValueError(f"{directory}: Quixote ran with limits of ours, and not with its defaults: {limits}")
     for engine, report in reports:
         if not ran_as_configured(engine, report):
-            raise ValueError(f"{directory}: {engine} ran with other settings than benchmarks/engines.py has, which the page would show")
+            raise ValueError(f"{directory}: {engine} {report.get('version')} ran with other settings than benchmarks/engines.py has, or in another version, and the page would show what that file has")
         # The list of older results says what is known about them.
         if (most := busiest_stretch(report)) is None and not report.get("older"):
             raise ValueError(f"{directory}: {engine} has no record of other programs during each query; run the suite with --lock")
@@ -259,7 +259,7 @@ def _missing(tables: dict, clients: dict, release: str, machines: list[Machine])
             rounds = result.get("rounds_s", [])
             if (needed := rounds_needed(cell, rounds)) > len(rounds):
                 found.append(f"{machine.name}: {cell} has {len(rounds)} of {needed} rounds")
-            if cell.engine in CONFIGURATIONS and CONFIGURATIONS[cell.engine].engine in WITH_CLIENT and cell.engine in SHOWN:
+            if has_client(cell.engine) and cell.engine in SHOWN:
                 version = engines.get(name, {}).get("version")
                 if version and version not in clients.get(cell.data, {}).get(cell.engine, {}):
                     found.append(f"nobody compared {cell.engine} {version} with its own client on {cell.data}")
@@ -301,7 +301,7 @@ def collect(data: Path) -> dict:
     def checked_version(engine: str, shown: str, recorded: str) -> str:
         """The version that the page shows. Every result of an engine goes through here, also one with a failed query."""
         version = "" if "@" in shown else _new_version(spec) if engine in QUIXOTE else recorded
-        family = CONFIGURATIONS[engine].engine if engine in CONFIGURATIONS else shown
+        family = CONFIGURATIONS[engine].pinned if engine in CONFIGURATIONS else shown
         if versions.setdefault(family, version) != version:
             raise ValueError(f"{name} has {engine} {version}, and another result has {versions[family]}. No version changes within a set")
         return version
@@ -367,7 +367,7 @@ def collect(data: Path) -> dict:
             raise ValueError(f"{engine} at {threads} threads does not always fail in the same way in {table}")
         if len(kept) not in (0, len(runs)):
             raise ValueError(f"{engine} at {threads} threads has the times of its other queries in some rounds of {table} only")
-        family = CONFIGURATIONS[engine].engine if engine in CONFIGURATIONS else engine
+        family = CONFIGURATIONS[engine].pinned if engine in CONFIGURATIONS else engine
         version = "" if "@" in engine else _new_version(spec) if engine in QUIXOTE else versions.get(family, "")
         tables[table]["engines"].setdefault(engine, {"version": version, "threads": {}})["threads"][str(threads)] = {
             "fails": entries[0]["query"], **{field: entries[0][field] for field in ("short", "error", "note")}, "rounds": len(entries),

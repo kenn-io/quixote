@@ -58,8 +58,10 @@ the causes apart:
 
 We measure DuckDB, ClickHouse, chDB, DataFusion and Polars beside Quixote. Before a set of
 measurements we choose a day. Every engine runs in the newest stable release that was out by
-then, and no version changes until the set is complete. Quixote runs twice: the last release
-and one commit of `main`, so you can read before and after.
+then, and no version changes until the set is complete. A development build of DuckDB's next
+release has rows of its own beside the release, marked as what it is: many of its changes concern
+what we measure. Quixote runs twice: the last release and one commit of `main`, so you can read
+before and after.
 
 We use the Python packages, because that is what most people install. ClickHouse runs as
 `clickhouse-local`. All engines run the same SQL, except Polars: it runs only TPC-H, with
@@ -90,7 +92,7 @@ DataFusion's own clients and compare. If our script is more than 5% slower, or m
 faster, we find out why before we publish. If we know the cause and it is not our script, the
 page shows both numbers and the cause. That is the case for DataFusion: its client and its
 Python package contain different versions of a memory allocator. `clickhouse-local` is
-ClickHouse's own client, and Polars has none.
+ClickHouse's own client. Polars has none, and we compare no client with a development build.
 
 ## Files
 
