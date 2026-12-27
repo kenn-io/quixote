@@ -126,8 +126,8 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 - **`+`, `-`, `*`, a minus sign and `sum` of integers fail if the result does not fit** (#940, #962). Cast an operand first, as in
   `CAST(a AS BIGINT) + b` or `sum(CAST(x AS DECIMAL(38, 0)))`, and in Python `a.cast(qe.Type.int64) + b`. A `TRY_CAST` around the
   sum comes too late. `a + 1` of an `INTEGER` column is a `BIGINT`, as before. Differences of unsigned columns and formulas for
-  hashes are the most likely ones to fail. For `sum`, only the total counts. <!-- To measure again on the release commit. --> The check makes `sum(a + b)` take about 1.5 times as
-  long as in 0.5.1. [Types and overflow](semantics.md#types-and-overflow) has the details.
+  hashes are the most likely ones to fail. For `sum`, only the total counts. The check makes
+  `sum(a + b)` take 1.5 to 1.9 times as long as in 0.5.1, with one thread. [Types and overflow](semantics.md#types-and-overflow) has the details.
 - **`sum(x) OVER (...)` of integers is a `BIGINT`,** or a `UBIGINT` for unsigned ones, like `sum` without `OVER`. It was a
   `DECIMAL(38, 0)`, so Python got a `Decimal` and now gets an `int` (#940).
 - **`round` of an integer returns its own type** in SQL, not `DOUBLE`. `round(x, -2)` gives hundreds, and is an error if the result does
@@ -164,14 +164,9 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
   if the query uses it (#744).
 - On Linux, a runtime with a memory limit of 8 GiB or more keeps up to a quarter of it, and at most 8 GiB, for its next
   queries. The process looks larger from outside. `kept_memory_limit=0` turns that off (#450).
-- <!-- To measure again on the release commit. --> **The wheels are larger**, because there is much more in them: 14 instead of 8 MB for Linux, 9 instead of 5 MB for
-  macOS, and 10 instead of 6 MB for Windows. `import quixote` takes as long as before.
-- **`GROUP BY ALL` groups by a subquery that reads the row.** `SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop)
-  FROM visits GROUP BY ALL` gives one line for each city. Before, it gave one line for each visit, and with `count(*)` beside it
-  the query failed (#1037).
-- **On Linux and macOS, a new Parquet file has the usual permissions of the user**, by the `umask`, and a file that replaces
-  another keeps its permissions. Before, only the user could read it. That is still so if the old file or the new one has an
-  access control list (#1041).
+- **The wheels are larger**, because there is much more in them: 14 instead of 8 MB for Linux, 9.5 instead of 5.3 MB for macOS,
+  and 11 instead of 6 MB for Windows. `import quixote` takes as long as before. The wheel for Linux needs glibc 2.28, as the
+  guide says. The one of 0.5.1 also ran with 2.27.
 
 ### New in SQL
 
@@ -236,10 +231,10 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 - **Writes** bounds for more types of columns (#452), timestamps with all four units, where seconds become milliseconds
   (#701), times of day (#702), and Zstd levels 1 to 22 with `compression_level` (#713). Timestamps also get the old
   annotation, which some older readers need (#701).
-- <!-- To measure again on the release commit. --> **Smaller files** (#705, #712, #762). A string, `DOUBLE` or `INTEGER` column that repeats up to about 16,000 different values
-  now has one dictionary for each row group. A million rows with 3,000 different strings of 25 bytes take 2.0 instead of
-  8.1 MB, and most queries read them faster. Two things get slower: a query that fetches a single row can take twice as long
-  for short strings (0.6 instead of 0.3 ms), and some columns cost more to write, up to 1.47 times the instructions.
+- **Smaller files** (#705, #712, #762). A string, `DOUBLE` or `INTEGER` column that repeats up to about 16,000 different values
+  now has one dictionary for each row group. A million rows with 3,000 different strings of 25 bytes take 1.8 instead of
+  6.9 MB, and most queries read them faster. Two things can get slower: a query that fetches a single row with short strings,
+  and writing some of the columns.
 - **ADBC** can append rows whose columns differ from the table only in whether they may be NULL, or in metadata. A NULL for a
   `NOT NULL` column is still an error (#672). With a `None` among the parameters, an error names the mistake in the statement, such as a
   mistyped column. 0.5.1 called it "incompatible SQL types" (#978).
@@ -249,7 +244,7 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 ### Less memory
 
 - **Parquet with many threads.** Each thread used to take a row group, whatever the limit was. Now only as many read as
-  the memory allows, and long strings are taken in smaller pieces (#668, #765, #855, #865). <!-- To measure again on the release commit. --> These are the smallest memory
+  the memory allows, and long strings are taken in smaller pieces (#668, #765, #855, #865). These are the smallest memory
   limits for one query that worked in all of three runs, with 16 threads and no spill directory. We tried steps of a third
   to a half:
 
@@ -264,10 +259,19 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 - **With a spill directory**, a part of a query that is read more than once goes to disk too. A window over 3 million rows,
   read twice, failed with 32 MiB and now works with 0.5 MiB (#627). A sort behind a join goes to disk only if its own rows
   need that (#868).
-- <!-- To measure again on the release commit. --> **What needs more:** a sort by one whole-number column without NULLs takes 32 instead of 16 bytes for each row, beside the
-  data. It is faster for that: 33 instead of 53 ms for 2.24 million rows. Set operations need up to a quarter more with 4
-  threads. So a query with a tight limit and no spill directory can fail that worked in 0.5.1. A spill directory or a
-  larger limit helps.
+- **What needs more:**
+    - A sort by one whole-number column without NULLs, over a table in memory, takes 32 instead of 16 bytes for each row,
+      beside the data. It is faster for that: 333 instead of 558 ms for 20 million rows with 4 threads. Over a Parquet file
+      it needs as much as before.
+    - Grouping a table in memory by many whole numbers can take up to about 1.7 times the memory, and is about three times as
+      fast. A `sum` for each of 30 million growing ids took 2.7 instead of 1.7 GiB, and 376 instead of 1,047 ms with 8
+      threads. Over Parquet files it needs about as much as before.
+    - Grouping a few million ids in no order, of which later ones lie outside the range of the first, can take up to three
+      times the memory and, with few threads, about twice as long.
+    - `INTERSECT` and `EXCEPT` of millions of numbers need about a tenth more.
+
+    With a tight limit and no spill directory, such a query can fail although it worked in 0.5.1. A spill directory or a larger
+    limit helps.
 
 ### Faster
 
@@ -278,16 +282,16 @@ factor 100 take 29.07 instead of 30.55 s. The ClickBench queries with many group
 ClickBench are slower, by 1.4 to 6.6 %, and five of TPC-H, by at most 2.1 %. This compares two versions of Quixote. We have
 [withdrawn](benchmarks.md) the times for DuckDB that came with 0.5.0 and 0.5.1 (#404).
 
-<!-- To measure again on the release commit. -->
-Some single queries gain much more. In our runs, these were:
+Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
+of six rounds, these were:
 
-- **at least 100 times faster:** `min`, `max` and `count` of a Parquet column, answered from the footer (#637), and an `INSERT`
-  of 5,000 rows of `VALUES` (#601);
-- **at least 15 times:** `GROUP BY ... LIMIT 10` without `ORDER BY` (#381), `ILIKE '%text%'` (#640), an `UPDATE` of one row in
-  5 million (#683), `ORDER BY` with a large `LIMIT` (#654) or on a column that already rises (#607), `executemany()` through
-  ADBC (#651), and regular expressions that only match (#644);
-- **at least 3 times:** strings with few values from Parquet (#413, #594), `count(s)` where a file has no NULL (#851), `lag`
-  with many threads (#613), moving sums (#468), and `CASE` and sorts with strings (#638, #639, #477).
+- **at least 100 times faster:** an `INSERT` of 5,000 rows of `VALUES` (#601);
+- **at least 30 times:** `min`, `max` and `count` of a Parquet column, answered from the footer (#637), an `UPDATE` of one row in
+  5 million (#683), `GROUP BY ... LIMIT 10` without `ORDER BY` (#381), and `ILIKE '%text%'` (#640);
+- **at least 10 times:** `ORDER BY` with a large `LIMIT` (#654) or on a column that already rises (#607), regular expressions that
+  only match (#644), and `executemany()` through ADBC (#651);
+- **at least 3 times:** strings with few values from Parquet (#413, #594), `count(s)` where a file has no NULL (#851), moving sums
+  (#468), and `CASE` and sorts with strings (#638, #639, #477).
 
 Joins get a better order if a filter picks a range of keys and the tables cover different ranges, such as one year of a
 calendar that is much longer than the sales. This needs Parquet files, and a few queries get a worse order (#763).
@@ -298,7 +302,7 @@ Also faster:
 - groupings with many groups (#737, #749, #887), `DISTINCT` over whole numbers that lie far apart (#895), and joins that carry
   strings (#854);
 - queries that only select columns of a table in memory, with 32 threads or more. With 8 threads, a few take a little longer (#911);
-- windows in which one value of `PARTITION BY` has most of the rows, with many threads (#915);
+- windows in which one value of `PARTITION BY` has most of the rows (#915), and `lag` (#613), both with many threads;
 - Snappy and LZ4 files (#598, #681), files with a few large row groups, as PyArrow writes them by default (#501, #503, #542,
   #786), and writing Parquet with more than about 30 threads (#955);
 - several queries at once (#596, #754, #879), and queries with very many threads (#864).
