@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Writes SQL tests for the test program `sqltest` from the templates in this folder. Nothing here runs Quixote.
+
+    uv run --no-sync python tests/sql_templates/generate.py build/generated-sql
+    build/dev/sqltest build/generated-sql
+    build/dev/sqltest --stress build/generated-sql
+
+The same seed gives the same files. A template is a function that writes one file. Its module has a table FILES with the names.
+The right answer of a query is one that the template computes, or that of DuckDB, or with `--no-duckdb` that of a plain run.
+"""
+import argparse
+import collections
+import importlib
+import itertools
+import math
+from pathlib import Path
+import random
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
+from check_sql_tests import quote, rows_of  # noqa: E402
+
+TEMPLATES = ["integers", "set_operations", "outer_joins"]
+MARK = "# Written by tests/sql_templates/generate.py from the template "
+
+
+def text(value):
+    """As the test program writes a value."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return str(value).lower()
+    return quote(value, False) if isinstance(value, str) else repr(value)
+
+
+def literal(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"'{value}'"
+    return "'" + value.replace("'", "''") + "'" if isinstance(value, str) else text(value)
+
+
+def differ(names):
+    """Quixote gives the second column with a name another one, and DuckDB does not."""
+    seen, out = collections.Counter(), []
+    for name, kind in (column.split(" ", 1) for column in names):
+        out.append(f"{name}{f'_{seen[name]}' if seen[name] else ''} {kind}")
+        seen[name] += 1
+    return out
+
+
+class File:
+    def __init__(self, name, seed, duckdb):
+        # Its own numbers, so that a new template changes no other file.
+        self.random = random.Random(f"{name} {seed}")
+        self.parts = [f"{MARK}{name}, seed {seed}.\n"]
+        self.duckdb = duckdb and duckdb.connect(config={"threads": 1})
+
+    def statement(self, sql):
+        self.parts.append(f"statement ok\n{sql}\n")
+        if self.duckdb:
+            self.duckdb.execute(sql)
+
+    def table(self, name, columns, rows):
+        """`columns` has the type of each name."""
+        self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
+        self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
+
+    def query(self, sql, names=None, rows=None):
+        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
+        ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
+        if rows is None and self.duckdb:
+            theirs, rows = rows_of(self.duckdb.sql(sql).to_arrow_table())
+            names = names or differ(theirs)
+            rows = ["  ".join(row) for row in rows]
+        elif rows is not None:
+            rows = ["  ".join(map(text, row)) for row in rows]
+        if rows is None:
+            self.parts.append(f"query same\n{sql}\n")
+        else:
+            self.parts.append("\n".join([f"query{'' if ordered else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
+
+    def some(self, count, **dimensions):
+        """Combinations of values, and as many as asked for if there are more. Each value is in at least one of them."""
+        whole = list(itertools.product(*dimensions.values()))
+        if len(whole) > count:
+            most = max(map(len, dimensions.values()))
+            columns = [list(itertools.islice(itertools.chain.from_iterable(self.random.sample(values, len(values)) for _ in range(most)), most))
+                       for values in map(list, dimensions.values())]
+            whole = list(dict.fromkeys([*zip(*columns), *self.random.sample(whole, max(count - most, 0))]))
+        return [dict(zip(dimensions, values)) for values in whole]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--seed", default="1", help="another one draws other combinations")
+    parser.add_argument("--no-duckdb", action="store_true", help="for a machine without it")
+    arguments = parser.parse_args()
+    duckdb = None if arguments.no_duckdb else importlib.import_module("duckdb")
+    for old in arguments.folder.rglob("*.test"):
+        if not old.read_text(encoding="utf-8").startswith(MARK):
+            sys.exit(f"{old} is not from a template, so this folder is for something else")
+        old.unlink()
+    queries = files = 0
+    for module in TEMPLATES:
+        for name, write in importlib.import_module(module).FILES.items():
+            file = File(f"{module}/{name}", arguments.seed, duckdb)
+            write(file)
+            path = arguments.folder / module / f"{name}.test"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(file.parts), encoding="utf-8")
+            queries, files = queries + sum(part.startswith("query") for part in file.parts), files + 1
+    print(f"{queries} queries in {files} files")
+
+
+if __name__ == "__main__":
+    main()

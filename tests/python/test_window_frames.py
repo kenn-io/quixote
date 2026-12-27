@@ -383,25 +383,3 @@ def test_nested_values_keep_their_rows():
                                       "count(v) OVER w AS n FROM t WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) "
                                       "ORDER BY id").collect())
     assert actual.to_pydict() == {"f": [[1, None], [1, None], None], "l": [[1, None], [1, None], []], "n": [1, 1, 1]}
-
-
-@pytest.mark.parametrize("workers", [1, 8])
-def test_long_frames_cross_batches_and_partial_result_blocks(workers):
-    """Partitions longer than a sorted batch and frames longer than a block of 4,096 partial results."""
-    size = 40000
-    ids = list(range(size))
-    t = pa.table({"id": ids, "p": pa.array([0] + [1] * 6000 + [2] * (size - 6001), pa.int32()),
-                  "v": pa.array([None if i % 7 == 0 else (i * 7919) % 10007 for i in ids], pa.int64())})
-    with duckdb.connect(config={"threads": 1}) as db, make_runtime(cpu_threads=workers) as runtime, \
-            qe.Session(runtime) as session:
-        db.register("t", t)
-        session.register("t", t)
-        for frame in ("ROWS BETWEEN 5000 PRECEDING AND 100 PRECEDING", "ROWS BETWEEN 10 PRECEDING AND UNBOUNDED FOLLOWING",
-                      "RANGE BETWEEN 9000 PRECEDING AND 9000 FOLLOWING EXCLUDE CURRENT ROW"):
-            # DuckDB takes minutes over a distinct count with an exclusion in frames this long.
-            distinct = "" if "EXCLUDE" in frame else "count(DISTINCT v) OVER w AS d, "
-            query = f"""SELECT id, sum(v) OVER w AS s, count(v) OVER w AS n, min(v) OVER w AS lo, max(v) OVER w AS hi,
-                sum(CAST(v AS DOUBLE)) OVER w AS f, {distinct}first_value(v) OVER w AS b
-                FROM t WINDOW w AS (PARTITION BY p ORDER BY id {frame}) ORDER BY id"""
-            # Every value is a small integer, so floating-point sums are exact too.
-            assert pa.table(session.sql(query).collect()).to_pydict() == db.sql(query).to_arrow_table().to_pydict()

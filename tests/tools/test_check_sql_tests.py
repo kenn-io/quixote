@@ -67,6 +67,11 @@ def test_values_at_the_limits_and_odd_names(tmp_path, engine):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_a_query_without_an_answer_is_not_for_this_folder(tmp_path):
+    result = compare(tmp_path, {"sql": "SELECT 1 AS x", "same": True, "rowsort": True, "answer": []})
+    assert result.returncode == 1 and "Give this query an answer" in result.stdout
+
+
 def test_tables_can_come_from_parquet_files(tmp_path):
     pytest.importorskip("quixote")
     if not os.getenv("QUIXOTE_TEST_PARQUET"):

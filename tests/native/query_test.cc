@@ -583,6 +583,87 @@ void CastsBetweenTextAndBytes() {
   }
 }
 
+// A text or its bytes with 64-bit offsets, cast to 32-bit ones. The values point into memory that is only reserved, and
+// what is too long is found from its offsets, so nobody reads or copies the 2 GiB.
+void CastsToNarrowOffsets(bool binary) {
+  const Type wide = binary ? Type::LargeBinary() : Type::LargeUtf8(), narrow = binary ? Type::Binary() : Type::Utf8;
+  const auto literal = [&](std::string_view text) { return binary ? LitBinary(text) : LitUtf8(text); };
+  constexpr int64_t kLong = int64_t{1} << 31;
+  constexpr size_t kReserved = size_t{kLong} + 1;
+  struct Reserved {
+    ~Reserved() { munmap(data, kReserved); }
+    void* data = mmap(nullptr, kReserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  };
+  const auto reserved = std::make_shared<Reserved>();
+  CHECK(reserved->data != MAP_FAILED);
+  static_cast<char*>(reserved->data)[kLong] = 'x';
+  // Long values get batches of their own unless there is far more memory. Nobody takes that much.
+  const auto runtime = Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 40, .kept_memory_limit = 0});
+  Session session(runtime, uint64_t{1} << 39);
+  // The rows from `first` on of a column with these offsets, beside whether each one is the last.
+  const auto rows = [&](std::vector<int64_t> ends, std::vector<uint8_t> valid = {}, size_t first = 0) {
+    const auto ledger = std::make_shared<MemoryLedger>();
+    const auto own = [&](auto values) {
+      const auto kept = std::make_shared<decltype(values)>(std::move(values));
+      return Buffer::Import(ledger, kept, std::as_bytes(std::span(*kept)));
+    };
+    const size_t count = ends.size() - 1 - first;
+    const Column texts{Buffer::Import(ledger, reserved, {static_cast<const std::byte*>(reserved->data), kReserved}),
+                       valid.empty() ? Buffer{} : own(std::move(valid)), first, 0, own(std::move(ends)), 8};
+    const Column last{own(std::vector<uint8_t>{static_cast<uint8_t>(1u << (count - 1))}), {}, 0};
+    const Schema schema{{{"v", wide, true}, {"last", Type::Boolean, false}}};
+    const auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+    return session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, count, std::vector{texts, last})}));
+  };
+  // The texts of a column with 32-bit offsets.
+  const auto texts = [&](const Table& table, size_t column = 0) {
+    CHECK(table.schema().fields[column].type == narrow);
+    std::vector<std::optional<std::string>> out;
+    for (const auto& batch : table.batches())
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto text = StringAt(Columns(batch)[column], r);
+        out.push_back(text ? std::optional<std::string>(*text) : std::nullopt);
+      }
+    return out;
+  };
+  using Texts = std::vector<std::optional<std::string>>;
+  const auto cast = Col("v").Cast(narrow), try_cast = Col("v").TryCast(narrow);
+  const auto error = [](const Query& query) -> std::string {
+    try { (void)query.Collect(); } catch (const EngineError& e) { return e.what(); }
+    return "none";
+  };
+
+  // A short value can lie behind 2 GiB.
+  const auto behind = rows({0, kLong, kLong + 1}, {}, 1);
+  CHECK(texts(behind.Select({cast}).Collect()) == Texts{"x"} && texts(behind.Select({try_cast}).Collect()) == Texts{"x"});
+  // One that is too long is an error where its row is read, and NULL for TryCast. Its neighbors stay as they are.
+  const auto both = rows({0, kLong, kLong + 1});
+  CHECK(error(both.Select({cast})) == "byte data exceeds 32-bit offsets");
+  CHECK(texts(both.Select({try_cast}).Collect()) == (Texts{{}, "x"}));
+  CHECK(texts(rows({0, 0, 0, 0, kLong, kLong + 1, kLong + 1}, {0b011011}, 1).Select({try_cast}).Collect()) == (Texts{"", {}, {}, "x", {}}));
+  const auto chosen = both.Select({IfElse(Col("last"), cast, literal("")).Alias("a"), Coalesce({literal("ok"), cast}).Alias("b")}).Collect();
+  CHECK(texts(chosen, 0) == (Texts{"", "x"}) && texts(chosen, 1) == (Texts{"ok", "ok"}));
+  // Also where nobody builds the narrow column.
+  CHECK(error(both.Select({IfElse(Lit(true), cast, literal("ok")).ByteLength()})) == "cast overflow: a value does not fit " + narrow.ToString());
+  // Each of these fits, and both together do not, whatever the memory.
+  const auto halves = rows({0, kLong / 2, kLong});
+  CHECK(texts(halves.Select({IfElse(Lit(false), cast, literal("ok"))}).Collect()) == (Texts{"ok", "ok"}));
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  std::string together;
+  try { (void)MakeStrings(budget, 2, 4, [&](size_t) -> StringValue { return std::string_view(static_cast<const char*>(reserved->data), kLong / 2); }); }
+  catch (const EngineError& e) { together = e.what(); }
+  CHECK(together == "byte data exceeds 32-bit offsets");
+  // A limit that gives each of two values a batch of its own avoids that. Here they are short.
+  const auto batches = [&](uint64_t limit) {
+    std::vector<uint64_t> out;
+    auto stream = rows({0, 1 << 16, 2 << 16}).Select({try_cast}).Stream({.memory_limit = limit});
+    while (const auto batch = stream.Next()) out.push_back(batch->num_rows());
+    return out;
+  };
+  CHECK(batches(32 << 20) == std::vector<uint64_t>{2});
+  CHECK(batches(1 << 20) == (std::vector<uint64_t>{1, 1}));
+}
+
 void CastsOfNestedValues() {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
@@ -4049,6 +4130,8 @@ int main() {
     RUN(DateFunctionTests());
     RUN(TryCastTests());
     RUN(CastsBetweenTextAndBytes());
+    RUN(CastsToNarrowOffsets(false));
+    RUN(CastsToNarrowOffsets(true));
     RUN(CastsOfNestedValues());
     RUN(ListsOfValues());
   RUN(ComputedListsAreColumns());

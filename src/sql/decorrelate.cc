@@ -2077,7 +2077,7 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   const auto several = [&] {
     if (value.type != Type::Float64 || type.is_floating()) return false;
     const auto number = std::bit_cast<double>(detail::ExprAccess::Get(value.expr).value);
-    return std::abs(number) >= detail::EqualsSeveralFrom(type) && detail::CanBeAsLarge(type, number);
+    return std::abs(number) >= detail::EqualsSeveralFrom(type) && detail::IsInRange(number, type);
   };
   if (kind(value.expr) != detail::Op::Literal || several()) return detail::ExprAccess::FindValue(op, in, value.expr);
   const auto equal_in = [&](const Type& to) {
