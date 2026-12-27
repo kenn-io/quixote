@@ -42,6 +42,7 @@ struct Case {
   bool kept = false;     // The next step keeps all batches. The join must not read its files much more often then.
   bool ordered = false;  // The rows come in the same order from any number of threads.
   uint64_t peak = 0;     // of the memory
+  std::vector<std::string> rows = {};  // The right rows in SQL for each type, if the same join with much memory would copy them in the same way.
 };
 
 // The tables that a case can name, and the rows in each of their batches.
@@ -65,7 +66,7 @@ const std::map<std::string, std::pair<std::string, uint64_t>> kTables{
                  "FROM generate_series(0, 19239) AS g(i)", 481}},
     {"frequent", {"SELECT CASE WHEN i % 2 = 1 THEN 7 ELSE i END AS k, repeat('X', 1000) || i AS s FROM generate_series(0, 3999) AS g(i)", 100}},
     {"rows", {"SELECT i AS k, 'row-' || i AS s FROM generate_series(0, 19999) AS g(i)", 100}},
-    {"million", {"SELECT CAST(i AS INTEGER) AS k, i AS v, CASE WHEN i % 3 <> 1 THEN i * 5 END AS w, CASE WHEN i % 5 <> 1 THEN CAST(i AS FLOAT) / 4 END AS x, i % 7 = 0 AS y, CAST(i AS DECIMAL(26, 2)) AS z FROM generate_series(0, 1048575) AS g(i)", 4096}},
+    {"million", {"SELECT CAST(i AS INTEGER) AS k, i AS v, CASE WHEN i % 3 <> 1 THEN i * 5 END AS w, CASE WHEN i % 5 <> 1 THEN CAST(i * 0.25 AS FLOAT) END AS x, i % 7 = 0 AS y, CAST(i AS DECIMAL(26, 2)) AS z FROM generate_series(0, 1048575) AS g(i)", 4096}},
     {"runs", {"SELECT i // 4 AS a, i % 4 AS b, i AS v FROM generate_series(0, 262143) AS g(i)", 4096}},
     {"many", {"SELECT CASE WHEN i % 509 <> 0 THEN CASE WHEN i % 11 = 0 THEN 7 ELSE i END END AS k, CASE WHEN i % 13 <> 0 THEN 'build-' || i END AS v FROM generate_series(0, 99999) AS g(i)", 4096}},
     {"others", {"SELECT CASE WHEN i % 211 <> 0 THEN i * 3 END AS k, 'probe-' || i AS u FROM generate_series(0, 99999) AS g(i)", 4096}},
@@ -145,8 +146,15 @@ Result Run(const Case& test, JoinType type, RuntimeOptions options, uint64_t lim
 
 void Check(const Case& test) {
   static const Directory directory;
-  for (const auto type : test.types) {
-    const auto expected = Run(test, type, {8, 1, 4ull << 30}, 2ull << 30);
+  for (size_t t = 0; t < test.types.size(); ++t) {
+    const auto type = test.types[t];
+    detail::RowSums expected;
+    if (test.rows.empty()) {
+      expected = Run(test, type, {8, 1, 4ull << 30}, 2ull << 30).rows;
+    } else {
+      const auto rows = Session(Runtime::Make({1, 1, 1ull << 30}), 1 << 30).Sql(test.rows.at(t)).Collect();
+      for (const auto& batch : rows.batches()) expected.Add(batch);
+    }
     std::optional<uint64_t> order;
     for (const auto workers : test.workers) {
       const auto name = test.name + ", join " + std::to_string(static_cast<int>(type)) + ", " + std::to_string(workers) + " workers: ";
@@ -157,7 +165,7 @@ void Check(const Case& test) {
       try { result = Run(test, type, options, test.limit); }
       catch (const EngineError& error) { check(false, error.what()); }
       const auto& stats = result.stats;
-      check(result.rows.SameRows(expected.rows), "other rows");
+      check(result.rows.SameRows(expected), "other rows");
       if (!order) order = result.rows.ordered;
       check(!test.ordered || result.rows.ordered == *order, "another order");
       check((stats.total_spilled_bytes > 0) == test.disk, test.disk ? "nothing went to disk" : "something went to disk");
@@ -183,6 +191,10 @@ std::vector<Case> Cases() {
   std::string integers, letters;
   for (int c = 0; c < 240; ++c) integers += ", i AS c" + std::to_string(c);
   for (int c = 0; c < 480; ++c) letters += ", 'a' AS c" + std::to_string(c);
+  const auto of_million = [](const std::string& more) {
+    return "SELECT CAST(v AS BIGINT) AS v, CAST(v AS INTEGER) AS k, CAST(w AS BIGINT) AS w, CAST(x AS FLOAT) AS x, y, CAST(v AS DECIMAL(26, 2)) AS z "
+           "FROM (VALUES (0, 0, 0, true), (524287, NULL, 131071.75, false), (1048574, 5242870, 262143.5, false)" + more + ") AS t(v, w, x, y)";
+  };
   const auto two = [](const std::string& more) { return "SELECT i * 10000 + 5 AS k" + more + " FROM generate_series(0, 1) AS g(i)"; };
   return {
       // A batch goes from one thread to another, so it has to be full.
@@ -219,7 +231,7 @@ std::vector<Case> Cases() {
       // In memory.
       {.name = "small batches", .left = "SELECT k * 7 - 1 AS k FROM numbers WHERE k < 2857", .right = all + "rows ", .types = {Right, Full, RightSemi, RightAnti}, .most = 10, .columns = {}, .workers = {1, 4}, .disk = false},
       {.name = "a wide text that nobody wants", .left = "SELECT k, repeat('x', 4096 * CAST(k AS INTEGER)) AS wide FROM numbers WHERE k < 2", .right = "SELECT k // 2048 AS k, k AS id FROM numbers WHERE k <= 2048", .types = {Right, Full}, .most = 10, .columns = {"id"}, .limit = 2 << 20, .workers = {1}, .disk = false},
-      {.name = "a million integers in a row", .left = "SELECT CAST(k * 524287 AS INTEGER) AS k FROM numbers WHERE k < 4", .right = all + "million ", .types = {Inner, Left}, .most = 1, .columns = {"v", "k_right", "w", "x", "y", "z"}, .limit = 8 << 20, .workers = {4}, .disk = false},
+      {.name = "a million integers in a row", .left = "SELECT CAST(k * 524287 AS INTEGER) AS k FROM numbers WHERE k < 4", .right = all + "million ", .types = {Inner, Left}, .most = 1, .columns = {"v", "k_right", "w", "x", "y", "z"}, .limit = 8 << 20, .workers = {4}, .disk = false, .rows = {of_million(""), of_million(", (NULL, NULL, NULL, NULL)")}},
       {.name = "two integers in runs", .left = "SELECT k * 65535 AS a, k + 2 AS b FROM numbers WHERE k < 4", .right = all + "runs ", .types = {Left}, .most = 1, .columns = {"v"}, .limit = 7 << 20, .keys = {"a", "b"}, .workers = {1}, .disk = false},
       {.name = "two integers in a row", .left = "SELECT k * 3000 AS a, k % 5 AS b FROM numbers WHERE k < 40", .right = "SELECT k AS a, k % 5 AS b FROM numbers WHERE k < 32000", .types = {Semi}, .most = 1, .limit = 1 << 20, .keys = {"a", "b"}, .workers = {1}, .disk = false},
   };
