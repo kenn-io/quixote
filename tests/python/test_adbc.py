@@ -584,6 +584,15 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
                 cur.fetchall()
 
 
+def test_parameters_of_bit_operators_and_functions(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT ? & 6, 1 << ?, ? ^ 2, sin(?), ~?", (5, 3, 3.0, 0.0, 0))
+        assert cur.fetchall() == [(4, 8, 9.0, 0.0, -1)]
+        cur.execute("CREATE TABLE b (u UBIGINT, s TINYINT)")
+        # Without values yet, a parameter takes the type of the column beside it.
+        assert cur.adbc_prepare("SELECT xor(?, u), xor(s, ?) FROM b").types == [pa.uint64(), pa.int8()]
+
+
 def test_adbc_try_cast_parameters(conn):
     from datetime import date
     from decimal import Decimal
