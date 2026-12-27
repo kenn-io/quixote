@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "window_join.h"
+#include <numeric>
 #include "../vendor/arrow/bit_util.h"
 #include "../window_frame.h"
 #include "series_probe.h"
@@ -68,6 +69,8 @@ class WindowJoin final : public SeriesProbe {
     std::pmr::vector<RowRange> ranges(range.count, resource_.get());
     std::pmr::vector<RangeFunctions::Stretch> stretches(resource_.get());
     FindRanges(range, work, ranges, stretches);
+    std::pmr::vector<uint32_t> places(resource_.get());
+    OrderRanges(ranges, stretches, places);
     const auto input = Columns(range.left);
     const auto batches = index_->distributed() ? std::span<const Batch>(batches_) : index_->batches();
     std::pmr::vector<Column> columns(resource_.get());
@@ -80,6 +83,7 @@ class WindowJoin final : public SeriesProbe {
       } else {
         columns.push_back(work.functions.Evaluate(source - input.size(), fields[i].type, batches, starts_, stretches,
                                                   ranges, query));
+        if (!places.empty()) columns.back() = GatherColumn(budget_, fields[i], columns.back(), places);
       }
     }
     return MakeSinkBatch(budget_, plan_.schema, range.count, columns);
@@ -123,6 +127,37 @@ class WindowJoin final : public SeriesProbe {
     const auto place = [](const RangeFunctions::Stretch& s) { return std::pair{s.rows.begin, s.first}; };
     if (!std::ranges::is_sorted(stretches, {}, place)) std::ranges::sort(stretches, {}, place);
   }
+  // A function steps through all rows that only one of two neighboring ranges has. If the left rows are not in the order
+  // of time, or some have no time, that can be most rows of the series for each of them. Then this puts the ranges of
+  // each stretch in order, empty ones first, and `places` says where each left row has its result.
+  void OrderRanges(std::pmr::vector<RowRange>& ranges, std::span<const RangeFunctions::Stretch> stretches,
+                   std::pmr::vector<uint32_t>& places) const {
+    const auto distance = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
+    uint64_t steps = 0, rows = ranges.size();
+    for (const auto& stretch : stretches) {
+      rows += stretch.rows.end - stretch.rows.begin;
+      for (size_t i = stretch.first + 1; i < stretch.first + stretch.count; ++i)
+        steps += distance(ranges[i - 1].begin, ranges[i].begin) + distance(ranges[i - 1].end, ranges[i].end);
+    }
+    if (steps <= 4 * rows) return;  // In order, each end moves over the rows of a series once.
+    std::pmr::vector<uint32_t> order(ranges.size(), resource_.get());
+    std::iota(order.begin(), order.end(), 0U);
+    for (const auto& stretch : stretches) {
+      const auto first = order.begin() + static_cast<std::ptrdiff_t>(stretch.first);
+      std::ranges::sort(first, first + static_cast<std::ptrdiff_t>(stretch.count), {}, [&](uint32_t i) {
+        const auto [begin, end] = ranges[i];
+        return begin == end ? std::tuple{false, size_t{0}, size_t{0}} : std::tuple{true, begin, end};
+      });
+    }
+    std::pmr::vector<RowRange> ordered(ranges.size(), resource_.get());
+    places.resize(ranges.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      ordered[i] = ranges[order[i]];
+      places[order[i]] = static_cast<uint32_t>(i);
+    }
+    ranges.swap(ordered);
+  }
+
   // The first position after `time`, or the first one at it if `at` is set.
   static uint32_t Edge(const int64_t* all, SeriesIndex::Range rows, Int128 time, bool at, size_t hint) {
     if (time < INT64_MIN) return rows.begin;

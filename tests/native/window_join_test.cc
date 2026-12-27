@@ -94,11 +94,13 @@ void ExtremeTimes() {
 void AgreesWithAllPairs() {
   std::mt19937 random(11);
   const auto pick = [&](int64_t from, int64_t to) { return std::uniform_int_distribution<int64_t>(from, to)(random); };
-  for (int round = 0; round < 80; ++round) {
+  for (int round = 0; round < 100; ++round) {
+    // One series, and many of its rows at once: the join takes these in the order of their windows if that saves steps.
+    const bool alone = round >= 80;
     const auto make = [&](size_t rows, int order) {
       std::vector<std::array<Cell, 3>> table(rows);
       for (auto& [sym, ts, v] : table) {
-        sym = pick(0, 4), ts = pick(-15, 15), v = pick(0, 6) ? Cell{pick(-9, 9)} : Cell{};
+        sym = pick(0, alone ? 0 : 4), ts = pick(-15, 15), v = pick(0, 6) ? Cell{pick(-9, 9)} : Cell{};
         if (order == 3 && !pick(0, 5)) (pick(0, 1) ? sym : ts) = {};
       }
       if (order == 1) std::ranges::stable_sort(table, {}, [](const auto& r) { return std::pair(r[0], r[1]); });
@@ -147,9 +149,10 @@ void AgreesWithAllPairs() {
       std::ranges::sort(values);
       prepared[4].push_back(values.empty() ? Cell{} : Cell{values[(values.size() - 1) / 2]});
     }
-    const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
-    CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4))) == expected);
-    CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4)), Prepared()) == prepared);
+    const auto batch = [&] { return alone ? size_t{50} : size_t(pick(1, 7)); };
+    const SmallSteps steps(alone ? 50 : size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4))) == expected);
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), Prepared()) == prepared);
   }
 }
 
