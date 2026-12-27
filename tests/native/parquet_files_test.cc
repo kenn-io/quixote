@@ -20,21 +20,11 @@
 #include "quixote/sql.h"
 #include "quixote/table_function.h"
 #include "runtime_factory.h"
-#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::test;
 
 namespace {
-// A directory that is removed at the end.
-struct Directory {
-  ~Directory() {
-    std::error_code ignored;
-    std::filesystem::remove_all(dir, ignored);
-  }
-  const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-files");
-};
-
 // Three files of 7,000 rows with small row groups and pages.
 class Files : public Directory {
  public:

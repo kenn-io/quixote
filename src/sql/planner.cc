@@ -1295,7 +1295,7 @@ const detail::BoundPlan* FilteredScan(const Query& query) {
   if ((!data.input->table && !data.input->scan) || plan.upstream || plan.aggregate || plan.row_limit ||
       plan.ExtendsRows() || plan.single_row || !plan.order.empty() || plan.distinct != detail::BoundPlan::Distinct::None ||
       !std::ranges::all_of(plan.values, [](const auto& v) { return v->op == detail::Op::Column; }) ||
-      !std::ranges::all_of(plan.predicates, [](const auto& p) { return detail::IsNonThrowingScanExpr(*p); }))
+      !std::ranges::all_of(plan.predicates, [](const auto& p) { return detail::IsNonThrowingScanExpr(*p, detail::Overflow::MayHide); }))
     return nullptr;
   return &plan;
 }
@@ -1496,7 +1496,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
   // does not depend on it. The order matters more there: the input kept in memory cannot spill.
   const bool semi = ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti ||
                     ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti;
-  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr);
+  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr, detail::Overflow::MayHide);
   const bool flip = !st.inferred_params && any_order &&
                     EstimateCardinality(left.query) < EstimateCardinality(right.query);
   Query joined = flip
@@ -1613,7 +1613,7 @@ bool CanFailBelow(PlannerState& st, const Relation& rel) {
   if (!joins) return !CanSafelyPushFilterOntoLeaf(rel.query);
   std::vector<ColumnRef> columns;
   for (const auto& input : joins->inputs) columns.insert(columns.end(), input.columns.begin(), input.columns.end());
-  return std::ranges::any_of(joins->on, [&](const ExprAst& c) { return !IsNonThrowingBound(columns, BindCondition(st, c, columns)); }) ||
+  return std::ranges::any_of(joins->on, [&](const ExprAst& c) { return !IsNonThrowingBound(columns, BindCondition(st, c, columns), detail::Overflow::MayHide); }) ||
          std::ranges::any_of(joins->using_columns, [&](const std::string& name) {
            return ResolveColumn(joins->inputs[0].columns, "", name, joins->pos)->type !=
                   ResolveColumn(joins->inputs[1].columns, "", name, joins->pos)->type;
@@ -1799,7 +1799,7 @@ std::vector<std::optional<WaitingConditions>> OpenOuterJoins(PlannerState& st, s
     if (placed.source.type || !placed.above.empty()) {
       auto& conditions = waiting.emplace_back();
       if (std::ranges::any_of(own, [&](const ExprAst& p) {
-            return !IsNonThrowingBound(leaves[i].columns, BindCondition(st, p, leaves[i].columns));
+            return !IsNonThrowingBound(leaves[i].columns, BindCondition(st, p, leaves[i].columns), detail::Overflow::MayHide);
           })) {
         // A condition that is found later must not hide its error.
         leaves[i] = PlanPlaced(st, leaves[i], std::move(placed));
@@ -2353,8 +2353,8 @@ std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<Exp
   return DeterminedColumns(rel, physical);
 }
 
-// Integer addition, subtraction and multiplication wrap at the result width.
-// Checked operations must still run on every input, even for a key that HAVING
+// An overflow in a key that nobody reads needs no error. Other checked
+// operations must still run on every input, even for a key that HAVING
 // discards. Floating-point keys also stay put: grouping canonicalizes zeros and
 // NaNs, which need not survive evaluating the expression on a grouped value.
 bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_t>& columns) {
@@ -4845,7 +4845,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     StatementState& statement, const Session& session, const StatementAst& stmt,
     const std::map<std::string, Query>& tables,
     const std::vector<BoundParam>& params,
-    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver = nullptr);
+    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver = nullptr, bool* stopped = nullptr);
 
 BoundParam ToParam(const Value& value) {
   BoundParam param;
@@ -4868,16 +4868,29 @@ void InferNullTypesAs(const detail::ActiveStatement& active, const Session& sess
   // The others are known: read_parquet(?) needs its path before anything can have a type.
   std::vector<std::optional<BoundParam>> known(params.size());
   for (size_t i = 0; i < params.size(); ++i) if (!untyped[i]) known[i] = params[i];
-  std::vector<std::optional<Type>> inferred;
-  try {
-    StatementState statement(active);
-    inferred = PlanForTypesAs(statement, session, stmt, tables, {}, &known, resolver);
-  } catch (const EngineError& error) {
-    // A mistake in the statement is reported when it is planned with all values.
-    if (error.code() == ErrorCode::Cancelled) throw;
+  const auto typed = [&](const std::vector<std::optional<Type>>& types) {
+    auto with = params;
+    for (size_t i = 0; i < with.size(); ++i)
+      if (untyped[i]) with[i].type = i < types.size() && types[i] ? *types[i] : Type(Type::Int32);
+    return with;
+  };
+  bool stopped = false;
+  StatementState statement(active);
+  auto found = typed(PlanForTypesAs(statement, session, stmt, tables, {}, &known, resolver, &stopped));
+  if (stopped) {
+    // A few correct statements come here too, and work with INTEGER. If this one does not, there is a mistake in it, which is
+    // reported when it is planned with all values. The types from the part before the mistake let that plan get as far. With
+    // INTEGER it would complain about a parameter that is fine.
+    try {
+      StatementState again(active);
+      auto integers = typed({});
+      (void)PlanForTypesAs(again, session, stmt, tables, integers, &known, resolver);
+      found = std::move(integers);
+    } catch (const EngineError& error) {
+      if (error.code() == ErrorCode::Cancelled) throw;
+    }
   }
-  for (size_t i = 0; i < params.size(); ++i)
-    if (untyped[i]) params[i].type = i < inferred.size() && inferred[i] ? *inferred[i] : Type(Type::Int32);
+  params = std::move(found);
 }
 
 std::vector<BoundParam> BindValues(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
@@ -5926,7 +5939,8 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
                                      const std::vector<BoundParam>& params,
                                      Type placeholder_type,
                                      const std::vector<std::optional<BoundParam>>* known_params = nullptr,
-                                     const TableResolver* resolver = nullptr) {
+                                     const TableResolver* resolver = nullptr,
+                                     bool* stopped = nullptr) {  // If given, an error in the statement ends the pass and not the call.
   InferencePassResult out;
   out.candidates.resize(stmt.param_count);
   PlannerState st{session, statement, tables, params};
@@ -5938,6 +5952,10 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
     st.known_params = known_params;
   }
   bool unbound = false;
+  const auto stop = [&](const EngineError& error) {  // In a handler.
+    if (!stopped || error.code() == ErrorCode::Cancelled) throw;
+    *stopped = true;
+  };
   try {
     if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
       (void)PlanQuery(st, *q);
@@ -5961,9 +5979,15 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
     }
   } catch (const UnboundTableParam&) {
     unbound = true;
+  } catch (const EngineError& error) {
+    stop(error);
   }
   // Not in the handler: this walks the whole statement again, and on Windows the stack is free only after it.
-  if (unbound) CollectUnboundStatementConstraints(st, stmt);
+  try {
+    if (unbound) CollectUnboundStatementConstraints(st, stmt);
+  } catch (const EngineError& error) {
+    stop(error);
+  }
   out.insert_types = std::move(st.inferred_insert_types);
   out.defaults = std::move(st.inferred_param_defaults);
   return out;
@@ -5973,7 +5997,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     StatementState& statement, const Session& session, const StatementAst& stmt,
     const std::map<std::string, Query>& tables,
     const std::vector<BoundParam>& params,
-    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver) {
+    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
   // With bound values, validate with them; otherwise infer parameter types from their uses.
   if (!params.empty()) {
     const auto limited = WithLimits(session, stmt, params);
@@ -5981,7 +6005,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     return std::vector<std::optional<Type>>(stmt.param_count);
   }
 
-  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver);
+  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver, stopped);
 
   // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
   // re-plan with a different placeholder type. Candidates that vary with the placeholder

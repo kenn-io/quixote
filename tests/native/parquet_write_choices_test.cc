@@ -17,8 +17,10 @@
 #include "array_fixture.h"
 #include "nested.h"
 #include "parquet_compare.h"
+#include "parquet_pages.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "temporal.h"
 #include "utf8.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -86,7 +88,8 @@ void CheckSame(const Table& a, const Table& b, const Footer& footer) {
   CHECK(a.num_rows() == b.num_rows() && a.schema().fields.size() == b.schema().fields.size());
   size_t leaf = 0;
   for (size_t c = 0; c < a.schema().fields.size(); leaf += Leaves(a.schema().fields[c++].type)) {
-    const auto& [name, type, _, metadata] = a.schema().fields[c];
+    const auto& [name, type, nullable, metadata] = a.schema().fields[c];
+    CHECK(b.schema().fields[c].type == type && b.schema().fields[c].nullable == nullable);
     size_t batch = 0, row = 0, group = 0;
     int64_t done = 0, nulls = 0;
     detail::CellValue low, high;
@@ -108,7 +111,7 @@ void CheckSame(const Table& a, const Table& b, const Footer& footer) {
         const auto is = [&](const std::string& bound, const detail::CellValue& value) {
           if (type.is_floating() || type == Type::Boolean || type.precision() > 18 || value.text.size() > 256) return true;
           if (type.has_byte_offsets()) return bound == value.text;
-          const bool short_one = type.precision() ? type.precision() <= 9 : detail::ValueBitWidth(type) <= 32;
+          const bool short_one = type.id() == TypeId::Decimal128 ? type.precision() <= 9 : detail::ValueBitWidth(type) <= 32;
           return bound.size() == (short_one ? 4 : 8) && !std::memcmp(bound.data(), &value.number, bound.size());
         };
         CHECK(!low.valid || (is(known.min_value, low) && is(known.max_value, high)));
@@ -150,7 +153,7 @@ Table As(const Table& table, const Type& type) { return As(table, {{"x", type, t
 
 class Files {
  public:
-  Files() : session_(MakeTestRuntime({2, 1, 4ULL << 30}), 1 << 30) {}
+  Files() : session_(MakeTestRuntime({2, 1, 4ULL << 30}), 1 << 30) { EnableParquetSql(session_); }
   // The columns i, the number of the row, and a, b and so on.
   Table Make(size_t rows, const std::vector<Number>& columns, const std::string& select) {
     Schema schema{{{"i", Type::Int64, false, {}}}, {}};
@@ -170,11 +173,52 @@ class Files {
     const Schema schema{{{"x", Type::Binary(), true, {}}}, {}};
     return Table::FromBatches(schema, {detail::MakeBatch(budget, schema, rows, std::span(&column, 1))});
   }
-  Footer Write(const Table& table, ParquetWriteOptions options = {}) {
+  Footer Write(const Table& table, ParquetWriteOptions options = {}) { return Write(table, options, table); }
+  // The file has these rows if Parquet has no such type.
+  Footer Write(const Table& table, ParquetWriteOptions options, const Table& stored) {
     options.overwrite = true;
     WriteParquet(session_.FromTable(table), path_, options);
     Footer footer(path_);
-    CheckSame(table, ScanParquet(session_, path_).Collect(), footer);
+    CheckSame(stored, ScanParquet(session_, path_).Collect(), footer);
+    return footer;
+  }
+  // The error, after which the file before it is still there, and nothing else.
+  EngineError Refuse(const Table& table, ParquetWriteOptions options = {}) {
+    options.overwrite = true;
+    WriteParquet(session_.Sql("SELECT 1 AS before"), path_, {.overwrite = true});
+    const auto before = test::Load(path_);
+    try { WriteParquet(session_.FromTable(table), path_, options); }
+    catch (const EngineError& error) {
+      CHECK(*test::Load(path_) == *before && std::distance(std::filesystem::directory_iterator(folder_.dir), {}) == 1);
+      return error;
+    }
+    throw std::runtime_error("no error for " + table.schema().fields[0].type.ToString());
+  }
+  // A file of ours, or of another writer.
+  Query Stored(const Table& table, ParquetWriteOptions options) {
+    options.overwrite = true;
+    WriteParquet(session_.FromTable(table), other_, options);
+    return ScanParquet(session_, other_);
+  }
+  Query Stored(const std::shared_ptr<const test::Bytes>& file) { return ScanParquet(session_, {test::InMemory(file)}); }
+  // Writes what a statement gives over a file with these rows. It is the same as over the rows.
+  void Copy(const Table& rows, const Query& file, const std::string& sql, ParquetWriteOptions options, uint64_t limit = 1 << 30) {
+    const auto want = session_.Sql(sql, {{"t", session_.FromTable(rows)}}).Collect();
+    options.overwrite = true;
+    for (const size_t threads : {1, 2}) {
+      WriteParquet(session_.Sql(sql, {{"t", file}}), path_, options, {.memory_limit = limit, .max_contexts = threads});
+      const Footer footer(path_);
+      CheckSame(want, ScanParquet(session_, path_).Collect(), footer);
+      for (size_t group = 0; group + 1 < footer.data.row_groups.size(); ++group) CHECK(footer.data.row_groups[group].num_rows == options.row_group_rows);
+    }
+  }
+  // The rows that COPY writes, of those with this condition.
+  Footer Copied(const Table& table, const std::string& condition) {
+    const auto sql = "SELECT * FROM t WHERE " + condition;
+    const std::map<std::string, Query> tables{{"t", session_.FromTable(table)}};
+    session_.Execute("COPY (" + sql + ") TO '" + path_ + "' (FORMAT PARQUET)", tables);
+    Footer footer(path_);
+    CheckSame(session_.Sql(sql, tables).Collect(), ScanParquet(session_, path_).Collect(), footer);
     return footer;
   }
   // Nothing if the limit is too small. The very file that this table gave the last time is not read again.
@@ -183,7 +227,11 @@ class Files {
     options.overwrite = true;
     Session session(runtime, 1 << 30);
     try { WriteParquet(session.FromTable(table), path_, options, {.memory_limit = limit}); }
-    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); return {}; }
+    catch (const EngineError& error) {
+      const auto stats = runtime->stats();
+      CHECK(error.code() == ErrorCode::ResourceLimit && !stats.working_live_bytes && !stats.active_reserved_bytes);
+      return {};
+    }
     Footer footer(path_);
     if (!last_table_ || &last_table_->batches()[0] != &table.batches()[0] || *last_file_ != *footer.file)
       CheckSame(table, ScanParquet(session_, path_).Collect(), footer);
@@ -200,9 +248,9 @@ class Files {
   }
 
  private:
-  test::Folder folder_;
+  test::Folder folder_, other_folder_;
   Session session_;
-  const std::string path_ = (folder_.dir / "t.parquet").string();
+  const std::string path_ = (folder_.dir / "t.parquet").string(), other_ = (other_folder_.dir / "t.parquet").string();
   std::optional<Table> last_table_;
   std::shared_ptr<const test::Bytes> last_file_;
 };
@@ -375,6 +423,86 @@ void Decimals(Files& files) {
     const auto wide = precision <= 18 ? format::Type::INT64 : format::Type::FIXED_LEN_BYTE_ARRAY;
     CHECK(footer.chunk().type == (precision <= 9 ? format::Type::INT32 : wide));
   }
+}
+
+// The scan hands on decimals in 4, 8 or 16 bytes, also where a filter leaves some of the rows. An addition makes them wide. Our own
+// files never have a dictionary of decimals, but those of other writers do.
+void ScannedDecimals(Files& files) {
+  for (const int precision : {9, 18, 19})
+    for (const auto coding : {test::Coding::Plain, test::Coding::Dictionary, test::Coding::EndsEarly}) {
+      const auto type = "DECIMAL(" + std::to_string(precision) + ", 2)";
+      // Few values, of which the first row group with 18 digits needs 4 bytes and the second one 8.
+      const std::string few = precision == 9 ? "i % 41 - 20" : "CASE WHEN i % 41 = 1 AND i > 519 THEN 99999999999 ELSE i % 41 - 20 END";
+      const std::string number = coding != test::Coding::Plain ? few : precision == 18 ? "(516 - i) * 10000000000" : "516 - i";
+      const auto rows = files.Make(1033, {}, "i AS key, (CASE WHEN i % 7 <> 0 AND i NOT BETWEEN 257 AND 513 THEN (" + number + ") / 100 END)::" + type + " AS x");
+      std::vector<Query> stored{files.Stored(rows, {.row_group_rows = 519, .page_rows = 257})};
+      for (const bool integers : {false, true})
+        stored.push_back(files.Stored(test::MakeFile(test::PagesOf(rows, {.coding = coding, .decimals_as_integers = integers, .required = {"key"}}), {.group_rows = 519, .page_rows = 257, .version_2 = integers})));
+      for (const auto& file : stored)
+        for (const std::string select : {"x FROM t WHERE x < 0", "x FROM t WHERE key < 516", "x + 0.01 AS x FROM t WHERE key < 516", "x, key FROM t WHERE key % 5 = 1"})
+          files.Copy(rows, file, "SELECT " + select, {.row_group_rows = 263, .page_rows = 67});
+    }
+}
+
+// A file without rows still has its columns, and says which of them hold no null.
+void NoRows(Files& files) {
+  const auto table = As(files.Make(3, {}, "(42 - i)::UINTEGER, CASE WHEN i <> 1 THEN 'abc' ELSE '' END, i"),
+                        {{"id", Type::UInt32, false, {}}, {"label", Type::Utf8, false, {}}, {"maybe", Type::Int64, true, {}}});
+  CHECK(files.Copied(table, "true").data.num_rows == 3 && files.Copied(table, "false").data.num_rows == 0);
+}
+
+// Parquet has no seconds, so they become milliseconds. Its older annotation has no nanoseconds: who knows only that one sees numbers.
+void Times(Files& files) {
+  using Old = format::ConvertedType;
+  constexpr size_t rows = 3000;
+  for (const bool of_day : {true, false})
+    for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
+      for (const std::string zone : of_day ? std::vector<std::string>{""} : std::vector<std::string>{"", "UTC"}) {
+        const auto in_file = unit == TimeUnit::Second ? TimeUnit::Milli : unit;
+        const auto type = of_day ? Type::Time(unit) : Type::Timestamp(unit, zone), stored = of_day ? Type::Time(in_file) : Type::Timestamp(in_file, zone);
+        const bool narrow = of_day && in_file == TimeUnit::Milli;
+        const std::string storage = narrow ? "::INTEGER" : "::BIGINT", scale = unit == TimeUnit::Second ? " * 1000)" : ")";
+        const auto write = [&](size_t count, const Number& number, const ParquetWriteOptions& options) {
+          return files.Write(As(files.Make(count, {number}, "a" + storage), type), options, As(files.Make(count, {number}, "(a" + scale + storage), stored));
+        };
+        // Few values, values in steps, and values without an order.
+        CHECK(write(rows, [](size_t r) { return static_cast<int64_t>(r % 3); }, {.compression = kPlain}).Dictionary());
+        CHECK(!write(rows, [](size_t r) { return static_cast<int64_t>(r); }, {.compression = kPlain}).Dictionary());
+        CHECK(!write(rows, [](size_t r) { return static_cast<int64_t>(r * 2'654'435'761 % 86'399); }, {.compression = kPlain}).Dictionary());
+        // The ends of a day, and for a timestamp also before 1970. Pages of nulls, and pages that begin with one.
+        const auto last = 86'400 * detail::TicksPerSecond(unit) - 1;
+        const std::vector<Cell> cells{Cell(), last, 0, Cell(), of_day ? last / 2 : int64_t{-1}};
+        write(400, [&](size_t r) { return r / 50 == 2 ? Cell() : cells[r % 5]; }, {.row_group_rows = 200, .page_rows = 50});
+        write(1, [&](size_t) { return cells[0]; }, {});
+
+        const std::string x = "a" + storage, y = "(a" + scale + storage;
+        const auto nested = [&](const Type& t, const std::string& v) {
+          return As(files.Make(60, {[&](size_t r) { return cells[r % 5]; }}, v + ", [" + v + ", NULL], {'x': " + v + "}, MAP([i], [" + v + "])"),
+                    {{"x", t, true, {}}, {"list", Type::List(t), true, {}}, {"struct", StructOf(t), true, {}}, {"map", Type::Map(Type::Int64, t), true, {}}});
+        };
+        const auto footer = files.Write(nested(type, x), {}, nested(stored, y));
+        size_t found = 0;
+        for (const auto& element : footer.data.schema) {
+          if (element.num_children || element.type == format::Type::INT64 && !element.__isset.logicalType) continue;  // The key of the map is a number.
+          ++found;
+          CHECK(element.type == (narrow ? format::Type::INT32 : format::Type::INT64));
+          const auto& logical = element.logicalType;
+          CHECK(logical.__isset.TIME == of_day && logical.__isset.TIMESTAMP == !of_day);
+          CHECK((of_day ? logical.TIME.isAdjustedToUTC : logical.TIMESTAMP.isAdjustedToUTC) == !zone.empty());
+          const auto& units = of_day ? logical.TIME.unit : logical.TIMESTAMP.unit;
+          CHECK(units.__isset.MILLIS == (in_file == TimeUnit::Milli) && units.__isset.MICROS == (in_file == TimeUnit::Micro) && units.__isset.NANOS == (in_file == TimeUnit::Nano));
+          // The format demands it without UTC, too.
+          CHECK(element.__isset.converted_type == (in_file != TimeUnit::Nano));
+          const bool millis = in_file == TimeUnit::Milli;
+          if (element.__isset.converted_type)
+            CHECK(element.converted_type == (of_day ? millis ? Old::TIME_MILLIS : Old::TIME_MICROS : millis ? Old::TIMESTAMP_MILLIS : Old::TIMESTAMP_MICROS));
+        }
+        CHECK(found == 4);
+      }
+  // As far as seconds go in milliseconds.
+  const int64_t most = INT64_MAX / 1000;
+  const auto far_away = [&](const std::string& value) { return files.Make(2, {[&](size_t r) { return r ? most : -most; }}, value); };
+  files.Write(As(far_away("a"), Type::Timestamp(TimeUnit::Second)), {}, As(far_away("a * 1000"), Type::Timestamp(TimeUnit::Milli)));
 }
 
 // A codec finds more in floating-point numbers if the first bytes of all come first, then the second ones, and so on.
@@ -572,9 +700,11 @@ void SmallBudgets(Files& files) {
   const auto fits = [&](size_t threads, uint64_t limit, const Table& table, const ParquetWriteOptions& options) {
     auto runtime = MakeTestRuntime({threads, 2, 4ULL << 30});
     const auto footer = files.WriteWithin(limit, table, options, runtime);
-    CHECK(footer);
     const auto stats = runtime->stats();
-    CHECK(stats.peak_working_bytes <= limit && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+    if (!footer || stats.peak_working_bytes > limit)
+      throw std::runtime_error(std::string(footer ? "a write took " : "a write did not fit, and had taken ") + std::to_string(stats.peak_working_bytes) +
+                               " bytes, with a limit of " + std::to_string(limit) + " and " + std::to_string(threads) + " threads");
+    CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
     return *footer;
   };
   // In a row group of the second one are 32 KiB of values, of which the query never has half. It needs 12 KiB, and more on Windows.
@@ -593,6 +723,11 @@ void SmallBudgets(Files& files) {
         fits(1, (nullable && codec != kPlain ? 256 : 128) * K, table,
              {.compression = codec, .row_group_rows = 32'771, .page_rows = 32'768});
     }
+  // The same from a file. The scan needs some of the memory, too.
+  const ParquetWriteOptions options{.compression = kPlain, .row_group_rows = 32'768, .page_rows = 8192};
+  const auto decimals = files.Make(65'539, {}, "((i - 32769) / 100)::DECIMAL(9, 2) AS x"), long_texts = files.Make(2000, {}, "repeat('abcdef', 500 + i % 7) AS x");
+  files.Copy(decimals, files.Stored(decimals, options), "SELECT x FROM t", options, 384 * K);
+  files.Copy(long_texts, files.Stored(long_texts, {.compression = Codec::Gzip}), "SELECT x FROM t", {.compression = Codec::Gzip}, 64 << 20);
   // Row groups with long texts come after others with short ones, and before.
   // Each has its own random bytes, so that no dictionary and no codec makes the pages smaller.
   const auto texts = [&](const std::vector<std::pair<size_t, size_t>>& sizes) {
@@ -608,6 +743,44 @@ void SmallBudgets(Files& files) {
   const auto late = fits(8, 12 * K * K, texts({{96, 8 * K}, {16, 256 * K}}), {.row_group_rows = 8, .page_rows = 8});
   for (const auto* chunk : {&few.chunk(0, 1), &few.chunk(0, 2), &late.chunk(0, 12), &late.chunk(0, 13)})
     CHECK(chunk->total_compressed_size > static_cast<int64_t>(8 * 256 * K));
+}
+
+// Arrow and C++ can hold values that Parquet cannot, or that are wrong for their type.
+void Refused(Files& files) {
+  const auto refuse = [&](const std::string& select, const Type& type, ErrorCode code, std::string_view part) {
+    const auto error = files.Refuse(As(files.Make(3, {}, select), type));
+    if (error.code() != code || !test::Has(error.what(), part)) throw std::runtime_error(select + " as " + type.ToString() + ": " + error.what());
+  };
+  for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
+    for (const int64_t value : {int64_t{-1}, 86'400 * detail::TicksPerSecond(unit)}) {
+      const auto x = "(i * " + std::to_string(value) + ")::" + (unit == TimeUnit::Second || unit == TimeUnit::Milli ? "INTEGER" : "BIGINT");
+      const auto type = Type::Time(unit);
+      for (const auto& [select, kind] : std::vector<std::pair<std::string, Type>>{{x, type}, {"[" + x + "]", Type::List(type)}})
+        refuse("CASE WHEN i < 2 THEN " + select + " END", kind, ErrorCode::Invalid, "Parquet TIME requires values from 00:00:00 to before 24:00:00");
+    }
+  for (const std::string value : {"9223372036854776", "-9223372036854776"})
+    refuse(value + "::BIGINT", Type::Timestamp(TimeUnit::Second), ErrorCode::Invalid, "Parquet has no seconds, and this timestamp(s) value is too large");
+  // A file can only say whether a timestamp is in UTC.
+  for (const std::string zone : {"Europe/Berlin", "+02:00"})
+    refuse("i", Type::Timestamp(TimeUnit::Milli, zone), ErrorCode::NotImplemented, "does not support timestamp(ms, " + zone + ") (column x)");
+  refuse("86400000 + i", Type::Date64(), ErrorCode::Invalid, "midnight");
+  for (const int precision : {9, 18, 37})
+    for (const std::string sign : {"", "-"}) {
+      const auto limit = "1" + std::string(static_cast<size_t>(precision), '0');
+      for (const std::string& value : precision < 18 ? std::vector{limit, std::string("79228162514264337593543950336")} : std::vector{limit})
+        refuse("CASE WHEN i = 1 THEN '" + sign + value + "' ELSE '123' END::DECIMAL(38, 0)", Type::Decimal128(precision, 2), ErrorCode::Invalid, "decimal value exceeds its precision");
+    }
+  // Whatever lies under a null does not count.
+  const auto wrong = As(files.Make(3, {}, "CASE WHEN i = 1 THEN '79228162514264337593543950336' ELSE '123' END::DECIMAL(38, 0)"), Type::Decimal128(9, 2));
+  const auto holes = files.Make(3, {}, "CASE WHEN i <> 1 THEN 1.23 END::DECIMAL(9, 2) AS x");
+  auto column = detail::Columns(wrong.batches()[0])[0];
+  column.validity = detail::Columns(holes.batches()[0])[0].validity;
+  const auto batch = detail::MakeBatch(MakeBudget(), holes.schema(), 3, std::span(&column, 1));
+  files.Write(Table::FromBatches(holes.schema(), {batch}), {}, holes);
+
+  const auto numbers = files.Make(3, {}, "i");
+  for (const auto& options : {ParquetWriteOptions{.page_rows = 0}, {.row_group_rows = 0}, {.row_group_rows = 1, .page_rows = 2}})
+    CHECK(files.Refuse(numbers, options).code() == ErrorCode::Invalid);
 }
 
 // Little memory makes a file larger, but more of it never makes a write fail.
@@ -694,10 +867,14 @@ int main() {
   RUN(Integers(files));
   RUN(DeltasOrPlain(files));
   RUN(Decimals(files));
+  RUN(ScannedDecimals(files));
+  RUN(NoRows(files));
+  RUN(Times(files));
   RUN(Floats(files));
   RUN(Dictionaries(files));
   RUN(ValuesBetweenNulls(files));
   RUN(DictionaryOrNot(files));
+  RUN(Refused(files));
   RUN(SmallBudgets(files));
   RUN(LittleMemory(files));
 }

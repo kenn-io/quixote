@@ -264,20 +264,19 @@ def corrupt_data_page(path, group, column):
         stream.write(b"\xff" * chunk.total_compressed_size)
 
 
-def test_checked_filter_error_precedes_pruning(tmp_path):
+def test_a_filter_that_can_fail_sees_only_what_the_others_keep(tmp_path):
     path = tmp_path / "checked.parquet"
     pq.write_table(pa.table({"x": [2**40, 0], "key": [7, 7], "s": ["run", "run"]}), path, compression="NONE")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path))
         checked = qe.col("x").cast(qe.Type.int32) == qe.lit(0).cast(qe.Type.int32)
         no_match = qe.col("key") < 0
-        with pytest.raises(ValueError):
-            scan.filter(checked).filter(no_match).collect()
-        with pytest.raises(ValueError):
-            scan.filter(no_match & checked).collect()
-        with pytest.raises(ValueError):
-            scan.filter(((qe.col("s") == "skip") & no_match) & checked).collect()
-        assert pa.table(scan.filter(no_match).filter(checked).collect()).num_rows == 0
+        for query in (scan.filter(checked).filter(no_match), scan.filter(no_match & checked), scan.filter(checked & no_match),
+                      scan.filter(((qe.col("s") == "skip") & no_match) & checked), scan.filter(no_match).filter(checked)):
+            assert pa.table(query.collect()).num_rows == 0
+        for query in (scan.filter(checked).filter(~no_match), scan.filter(checked & (qe.col("s") == "run")), scan.filter(checked)):
+            with pytest.raises(ValueError):
+                query.collect()
 
 
 def test_filtered_scan_channel_keeps_row_order_at_limit(tmp_path):
@@ -663,6 +662,25 @@ def test_integers_from_pyarrow_and_for_other_readers(tmp_path, codec):
         assert chunk.has_dictionary_page
         plain = footer.row_group(1).column(i)
         assert not plain.has_dictionary_page and "PLAIN" in plain.encodings
+
+
+def test_less_common_types_from_pyarrow(tmp_path):
+    ticks = [0, None, 43_200_123, 86_399_999]
+    columns = {f"time_{unit}": pa.array(ticks, pa.int32() if unit == "ms" else pa.int64()).cast((pa.time32 if unit == "ms" else pa.time64)(unit)) for unit in ("ms", "us", "ns")}
+    columns |= {f"stamp_{unit}": pa.array([-1, None, 0, 1_790_000_000_123], pa.timestamp(unit, zone)) for unit, zone in (("ms", None), ("us", "UTC"), ("ns", None))}
+    table = pa.table({**columns, "half": pa.array([1.5, None, -2.0, float("inf")], pa.float16()), "nothing": pa.nulls(4)})
+    inside = pa.table({"list": pa.ListArray.from_arrays([0, 3, 3, 4], columns["time_ns"]), "map": pa.MapArray.from_arrays([0, 1, 1, 4], pa.array(["a", "b", "c", "d"]), columns["stamp_ms"])})
+    pq.write_table(table, tmp_path / "t.parquet", version="2.6")
+    pq.write_table(inside, tmp_path / "inside.parquet", version="2.6")
+    # INT96, as Impala, Hive and Spark wrote it, reads as microseconds.
+    pq.write_table(table.select(["stamp_ns"]), tmp_path / "int96.parquet", use_deprecated_int96_timestamps=True)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        back = session.scan_parquet(tmp_path / "t.parquet").collect().to_arrow()
+        assert back.select([*columns]).equals(table.select([*columns]))
+        assert back.schema.types[-2:] == [pa.float32(), pa.int32()] and back["half"].to_pylist() == table["half"].to_pylist() and back["nothing"].null_count == 4
+        assert session.scan_parquet(tmp_path / "inside.parquet").collect().to_arrow().equals(inside)
+        old = session.scan_parquet(tmp_path / "int96.parquet").collect().to_arrow()["stamp_ns"]
+        assert old.type == pa.timestamp("us") and old.cast(pa.int64()).to_pylist() == [-1, None, 0, 1_790_000_000]
 
 
 @pytest.mark.parametrize("indexed", [False, True])

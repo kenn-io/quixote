@@ -172,40 +172,40 @@ static bool TakesPart(Op op) {
 
 // An AND evaluates both arms on every input row. Splitting it into filters
 // evaluates later arms on survivors only, so keep checked expressions intact.
-bool IsNonThrowingScanExpr(const BoundExpr& e) {
+bool IsNonThrowingScanExpr(const BoundExpr& e, Overflow overflow) {
   CheckStack();
   // A part of a column is no longer than all of it, so it fits wherever the column does. A literal is there once,
   // also inside a CASE, and could have a part for each row. Lower and Upper can give letters that take more bytes.
   if (TakesPart(e.op))
-    return (e.left->op == Op::Column || TakesPart(e.left->op)) && IsNonThrowingScanExpr(*e.left) &&
-           (!e.right || IsNonThrowingScanExpr(*e.right)) && (!e.otherwise || IsNonThrowingScanExpr(*e.otherwise));
+    return (e.left->op == Op::Column || TakesPart(e.left->op)) && IsNonThrowingScanExpr(*e.left, overflow) &&
+           (!e.right || IsNonThrowingScanExpr(*e.right, overflow)) && (!e.otherwise || IsNonThrowingScanExpr(*e.otherwise, overflow));
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: case Op::Unreadable: return true;
     // These fail for some types and operands only.
     case Op::Cast: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide:
     case Op::Modulo: case Op::Negate: case Op::Abs:
-      return !OperatorCanFail(e) && IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
+      return !OperatorCanFail(e, overflow) && IsNonThrowingScanExpr(*e.left, overflow) && (!e.right || IsNonThrowingScanExpr(*e.right, overflow));
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::IsIn:
-      return IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
+      return IsNonThrowingScanExpr(*e.left, overflow) && (!e.right || IsNonThrowingScanExpr(*e.right, overflow));
     // ShiftLeft, Gcd and Lcm are absent: a result can leave the type.
     case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot: case Op::ShiftRight:
     case Op::MathFunction: case Op::Atan2: case Op::IsNan: case Op::IsInfinite: case Op::IsFinite:
-      return IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
+      return IsNonThrowingScanExpr(*e.left, overflow) && (!e.right || IsNonThrowingScanExpr(*e.right, overflow));
     case Op::Between:
-      return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
+      return IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.right, overflow) && IsNonThrowingScanExpr(*e.otherwise, overflow);
     // ConcatWs is absent, like Concat: a row whose result passes the offset width fails.
     case Op::InExprs:
-      return IsNonThrowingScanExpr(*e.left) &&
-             std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
+      return IsNonThrowingScanExpr(*e.left, overflow) &&
+             std::ranges::all_of(e.fields, [&](const auto& f) { return IsNonThrowingScanExpr(*f, overflow); });
     // Decimals of other scales can become too large.
     case Op::IfElse:
       return (e.type.id() != TypeId::Decimal128 || (e.right->type == e.type && e.otherwise->type == e.type)) &&
-             IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
+             IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.right, overflow) && IsNonThrowingScanExpr(*e.otherwise, overflow);
     case Op::SimpleCase:
-      return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.otherwise) &&
-             std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
+      return IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.otherwise, overflow) &&
+             std::ranges::all_of(e.fields, [&](const auto& f) { return IsNonThrowingScanExpr(*f, overflow); });
     default: return false;
   }
 }

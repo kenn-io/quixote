@@ -2,7 +2,8 @@ name: Sanitizers
 
 # AddressSanitizer and UndefinedBehaviorSanitizer on the native tests. A pull request that
 # changes engine code runs the suites that read outside data and the files of tests/sql. Pushes to main, manual runs and
-# pull requests labeled run-sanitizers run every native suite.
+# pull requests labeled run-sanitizers run every native suite, in two jobs side by side. The check `sanitizers` at the end
+# says whether all jobs passed.
 on:
   workflow_dispatch:
   pull_request:
@@ -42,19 +43,22 @@ permissions:
   contents: read
 
 jobs:
-  linux:
-    # A skipped job still reports a check. Under its own name, a run for some other label
-    # cannot replace the result of the last real run.
-    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'run-sanitizers' && 'other label' || 'sanitizers' }}
+  native:
+    name: ${{ matrix.recipe }} ${{ matrix.part }}
     if: github.event.action != 'labeled' || github.event.label.name == 'run-sanitizers'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each part takes every second program of the recipe, so a new one belongs to a part without another line here.
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-sanitizers')) && '[{"recipe":"standalone","part":"1/2"},{"recipe":"standalone","part":"2/2"}]' || '[{"recipe":"sanitize-inputs","part":"1/1"}]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The steps have limits of their own that end before this one, so that the compiler cache is saved in any case.
+    timeout-minutes: 50
     env:
       CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
-      CCACHE_MAXSIZE: 2GiB
+      CCACHE_MAXSIZE: 1GiB
       CMAKE_BUILD_PARALLEL_LEVEL: "4"
       UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
-      RECIPE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-sanitizers')) && 'standalone' || 'sanitize-inputs' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -71,15 +75,17 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: prefix/ccache-store
-          key: ccache-linux-sanitizers-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ccache-linux-sanitizers-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+          key: ccache-linux-sanitizers-${{ strategy.job-index }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-linux-sanitizers-${{ strategy.job-index }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
       - name: Restore fallback compiler cache
         if: github.event_name != 'workflow_dispatch' && steps.ccache-restore.outputs.cache-matched-key == ''
         uses: actions/cache/restore@v6.1.0
         with:
           path: prefix/ccache-store
-          key: ccache-linux-sanitizers-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ccache-linux-sanitizers-
+          key: ccache-linux-sanitizers-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-linux-sanitizers-${{ strategy.job-index }}-
+            ccache-linux-sanitizers-
       - name: Prepare workspace-local tools
         run: |
           mkdir -p prefix/ccache prefix/mold
@@ -99,6 +105,7 @@ jobs:
           # The restored cache carries earlier runs' counts; report this run's.
           prefix/ccache/ccache --zero-stats
       - name: Build and run each suite
+        timeout-minutes: 30
         run: |
           uv run --no-sync python scripts/workspace.py check
           cmake --preset asan -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_CONSUMER_PARQUET=ON
@@ -116,9 +123,11 @@ jobs:
           ASAN_OPTIONS = "halt_on_error=1:detect_leaks=1"
           UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1"
           EOF
-          uv run --no-sync python scripts/experiment.py ctest "tests/qualification/$RECIPE.toml" \
-            --paths build/qualification/paths.toml --output build/qualification/run
+          uv run --no-sync python scripts/experiment.py ctest "tests/qualification/${{ matrix.recipe }}.toml" \
+            --part "${{ matrix.part }}" --discard-images --paths build/qualification/paths.toml --output build/qualification/run
       - name: Run the generated SQL tests
+        if: strategy.job-index == 0
+        timeout-minutes: 10
         env:
           ASAN_OPTIONS: "halt_on_error=1:detect_leaks=1"
           UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
@@ -132,7 +141,7 @@ jobs:
         if: failure()
         run: |
           shopt -s nullglob
-          for receipt in build/qualification/run/registration.json build/qualification/run/*/{build,check}.json; do
+          for receipt in build/qualification/run/{registration,listed,objects}.json build/qualification/run/*/{build,check}.json; do
             jq -r 'select(.returncode != 0 or .error) | .error // empty, .stdout, .stderr' "$receipt"
           done
       - name: Disk use and compiler cache statistics
@@ -148,8 +157,26 @@ jobs:
             echo "save=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Save compiler cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache-stats.outputs.save == 'true'
+        # Also after a failure or at the time limit. Without this, one slow run on main makes the next one slow, too.
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache-stats.outputs.save == 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: prefix/ccache-store
           key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+
+  sanitizers:
+    # A skipped job still reports a check. Under its own name, a run for some other label
+    # cannot replace the result of the last real run.
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'run-sanitizers' && 'other label' || 'sanitizers' }}
+    needs: native
+    # A failed part must not skip this job, because a skipped check looks like one that nobody needs.
+    if: ${{ !cancelled() && (github.event.action != 'labeled' || github.event.label.name == 'run-sanitizers') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: All parts have to pass
+        env:
+          RESULT: ${{ needs.native.result }}
+        run: |
+          echo "The parts together: $RESULT"
+          test "$RESULT" = success

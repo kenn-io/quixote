@@ -1,12 +1,16 @@
-"""Subqueries nested through FROM: each level is planned a fixed number of times, whatever is around it."""
+"""Subqueries nested through FROM: each level is planned a fixed number of times, whatever is around it. The answers of a few levels are in
+tests/sql_templates/correlated.py."""
+import runpy
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
 import quixote as qe
 from runtime_factory import make_runtime
 
+FORMS = runpy.run_path(str(Path(__file__).parents[1] / "sql_templates/correlated.py"))["NESTED"]
 X = pa.table({"k": pa.array([1, 2, 3, None], pa.int64()), "w": pa.array([3, 1, 2, 2], pa.int64())})
 
 
@@ -17,58 +21,12 @@ def session():
         yield s
 
 
-# The innermost subquery, the one around it at each level, and the statement. x{o} is a table of the
-# next query out.
-EXISTS = "SELECT k FROM x x0 WHERE EXISTS ({sql})"
-FORMS = {
-    "EXISTS": ("SELECT k FROM x", "SELECT k FROM (SELECT k FROM x WHERE EXISTS ({sql})) q", EXISTS),
-    "EXISTS in OR": ("SELECT k FROM x", "SELECT k FROM (SELECT k FROM x WHERE k > 2 OR EXISTS ({sql})) q", EXISTS),
-    "EXISTS in ON": ("SELECT k FROM x",
-                     "SELECT k FROM (SELECT x.k FROM x JOIN x b ON x.k = b.k AND EXISTS ({sql})) q", EXISTS),
-    "EXISTS in LATERAL": ("SELECT k FROM x",
-                          "SELECT l.k FROM x x{i}, LATERAL (SELECT k FROM x y WHERE y.k = x{i}.k AND EXISTS ({sql})) l", EXISTS),
-    "correlated by equality": (
-        "SELECT y.k FROM x y WHERE y.k = x{o}.k",
-        "SELECT q.k FROM (SELECT x{i}.k FROM x x{i} WHERE EXISTS ({sql})) q WHERE q.k = x{o}.k AND q.k > 1", EXISTS),
-    "correlated by another comparison": (
-        "SELECT y.k FROM x y WHERE y.k < x{o}.k",
-        "SELECT q.k FROM (SELECT x{i}.k FROM x x{i} WHERE EXISTS ({sql})) q WHERE q.k <= x{o}.k", EXISTS),
-    "NOT EXISTS": ("SELECT y.k FROM x y WHERE y.k > x{o}.k",
-                   "SELECT q.k FROM (SELECT x{i}.k FROM x x{i} WHERE NOT EXISTS ({sql})) q WHERE q.k = x{o}.k", EXISTS),
-    "IN": ("SELECT k FROM x WHERE k > 1", "SELECT k FROM (SELECT k FROM x WHERE k IN ({sql})) q",
-           "SELECT k FROM x WHERE k IN ({sql})"),
-    "correlated IN": ("SELECT y.k FROM x y WHERE y.w = x{o}.w",
-                      "SELECT q.k FROM (SELECT * FROM x x{i} WHERE x{i}.k IN ({sql})) q WHERE q.w = x{o}.w AND q.k > 1",
-                      "SELECT k FROM x x0 WHERE k IN ({sql})"),
-    "ALL": ("SELECT k FROM x WHERE k < 3", "SELECT k FROM (SELECT k FROM x WHERE k >= ALL ({sql})) q",
-            "SELECT k FROM x WHERE k >= ALL ({sql})"),
-    "ANY": ("SELECT k FROM x WHERE k > 1", "SELECT k FROM (SELECT k FROM x WHERE k < ANY ({sql}) OR k = 3) q",
-            "SELECT k FROM x WHERE k = ANY ({sql})"),
-    "one value": ("SELECT max(k) FROM x", "SELECT max(q.k) FROM (SELECT k FROM x WHERE k <= ({sql})) q",
-                  "SELECT k FROM x WHERE k = ({sql})"),
-    "one value in SELECT": ("SELECT min(w) FROM x", "SELECT max(q.z) FROM (SELECT ({sql}) + 0 * k AS z FROM x) q",
-                            "SELECT k, ({sql}) AS z FROM x"),
-}
-
-
 def nest(form, levels):
     sql, level, statement = form
     sql = sql.format(o=levels)
     for i in range(levels, 0, -1):
         sql = level.format(sql=sql, i=i, o=i - 1)
     return statement.format(sql=sql)
-
-
-@pytest.mark.parametrize("form", FORMS.values(), ids=FORMS)
-def test_nested_subqueries_match_duckdb(session, form):
-    import duckdb
-
-    sql = nest(form, 3)
-    with duckdb.connect(config={"threads": 1}) as con:
-        con.register("x", X)
-        expected = con.sql(sql).fetchall()
-    rows = [tuple(r.values()) for r in pa.table(session.sql(sql).collect()).to_pylist()]
-    assert sorted(rows, key=str) == sorted(expected, key=str)
 
 
 def with_large_stack(work, kib=32 << 10):

@@ -129,6 +129,7 @@ struct Input {
   Type type;
   std::vector<Value> values;
   std::vector<bool> hidden{};  // A null that still has its value in memory.
+  bool nullable = true;
 };
 
 struct Layout { size_t offset, shift, batch; };  // The first row of a buffer, bytes before it, rows of a batch.
@@ -161,6 +162,8 @@ inline detail::Column MakeColumn(const std::shared_ptr<detail::MemoryLedger>& le
     const auto end = static_cast<int64_t>(data->size());
     std::memcpy(ends->data() + (place + 1) * wide, &end, wide);
   }
+  // What comes after a slice does not belong to it.
+  for (size_t place = total; place % 8; ++place) (*valid)[place / 8] |= std::byte(1 << place % 8);
   const auto import = [&](const auto& bytes, size_t skip = 0) {
     return Buffer::Import(ledger, bytes, std::as_bytes(std::span(*bytes)).subspan(skip));
   };
@@ -293,14 +296,15 @@ class Rows {
   explicit Rows(size_t count) : count_(count), runtime_(MakeTestRuntime({2, 1, 1ULL << 30})), session_(runtime_, 256ULL << 20) {
     Add("k", Type::Int64, [](size_t row) { return N(static_cast<Int128>(row)); });
   }
-  void Add(const std::string& name, const Type& type, const std::function<Value(size_t)>& make) {
-    Input input{type, {}};
+  void Add(const std::string& name, const Type& type, const std::function<Value(size_t)>& make, bool nullable = true) {
+    Input input{type, {}, {}, nullable};
     for (size_t row = 0; row < count_; ++row) input.values.push_back(make(row));
     inputs_.insert_or_assign(name, std::move(input));
   }
   // The same values, of which some are null and stay in memory.
   void Hide(const std::string& name, const std::string& from, const std::function<bool(size_t)>& hidden) {
     auto input = inputs_.at(from);
+    input.nullable = true;
     for (size_t row = 0; row < count_; ++row) input.hidden.push_back(hidden(row));
     inputs_.insert_or_assign(name, std::move(input));
   }
@@ -389,21 +393,7 @@ class Rows {
         if (wanted[c][row].kind == Value::Fails) --left, CheckFails(source, k.Equal(Lit(static_cast<int64_t>(row))), cases[c]);
   }
 
- private:
-  Table MakeTable(const Layout& layout) {
-    auto ledger = std::make_shared<detail::MemoryLedger>();
-    auto budget = std::make_shared<detail::QueryBudget>(ledger, 1ULL << 30);
-    Schema schema;
-    for (const auto& [name, input] : inputs_) schema.fields.push_back({name, input.type, true, {}});
-    std::vector<Batch> batches;
-    for (size_t first = 0; first < count_; first += layout.batch) {
-      const auto rows = std::min(layout.batch, count_ - first);
-      std::vector<detail::Column> columns;
-      for (const auto& [_, input] : inputs_) columns.push_back(MakeColumn(ledger, input, first, rows, layout));
-      batches.push_back(detail::MakeBatch(budget, schema, rows, columns));
-    }
-    return Table::FromBatches(schema, std::move(batches));
-  }
+  // What a query can read as a table, as often as it wants.
   using Source = std::function<quixote::Query()>;
   Source MakeSource(const Layout& layout) {
     const auto table = MakeTable(layout);
@@ -423,6 +413,22 @@ class Rows {
 #else
     return [this, table] { return session_.FromTable(table); };
 #endif
+  }
+
+ private:
+  Table MakeTable(const Layout& layout) {
+    auto ledger = std::make_shared<detail::MemoryLedger>();
+    auto budget = std::make_shared<detail::QueryBudget>(ledger, 1ULL << 30);
+    Schema schema;
+    for (const auto& [name, input] : inputs_) schema.fields.push_back({name, input.type, input.nullable, {}});
+    std::vector<Batch> batches;
+    for (size_t first = 0; first < count_; first += layout.batch) {
+      const auto rows = std::min(layout.batch, count_ - first);
+      std::vector<detail::Column> columns;
+      for (const auto& [_, input] : inputs_) columns.push_back(MakeColumn(ledger, input, first, rows, layout));
+      batches.push_back(detail::MakeBatch(budget, schema, rows, columns));
+    }
+    return Table::FromBatches(schema, std::move(batches));
   }
   Table Run(const Source& source, const std::optional<Expr>& filter, const std::vector<const Case*>& cases) {
     auto rows = source();

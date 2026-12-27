@@ -40,6 +40,8 @@ set_target_properties(dynamic_typed_catch PROPERTIES
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(dynamic_typed_catch PRIVATE ../support)
 target_link_libraries(dynamic_typed_catch PRIVATE Quixote::core ${CMAKE_DL_LIBS})
+# It loads the library when it runs, so nothing else tells CMake that it needs it.
+add_dependencies(dynamic_typed_catch error_thrower)
 add_test(NAME dynamic_typed_catch COMMAND dynamic_typed_catch $<TARGET_FILE:error_thrower>)
 set_tests_properties(dynamic_typed_catch PROPERTIES LABELS consumer TIMEOUT 10)
 

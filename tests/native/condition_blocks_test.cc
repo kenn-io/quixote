@@ -197,29 +197,34 @@ void CostlyOperands() {
 }
 
 #ifdef QUIXOTE_ROWS_FROM_PARQUET
-// The statistics of a file count for all conditions, also for those behind a costly one. But a cast that can fail has to see
-// every row.
+// The statistics of a file count for all conditions, also for those behind a costly one or one that can fail.
 void LeftOutRows() {
   Rows rows(4000);
   rows.Add("mode", Type::Utf8, [](size_t r) { return T(std::array{"AIR", "RAIL", "SHIP", "TRUCK"}[r % 4]); });
   rows.Add("digits", Type::Utf8, [](size_t r) { return T(r % 5 ? std::to_string(r) : "none"); });
   const auto source = rows.File(500, 100);
-  const auto run = [&](const std::string& where) {
+  const auto run = [&](const std::string& where, int64_t found = 600) {
     const auto table = rows.session().Sql("SELECT count(*) AS n FROM t WHERE " + where, {{"t", source}}).Collect({.profile = true});
     const auto profile = table.profile();
     std::pair<uint64_t, uint64_t> pruned;
     for (const auto& op : profile->operators) pruned.first += op.row_groups_pruned, pruned.second += op.pages_pruned;
-    CHECK(Values(table) == std::vector<Cell>{600});
+    CHECK(Values(table) == std::vector<Cell>{found});
     return pruned;
   };
   const auto first = run("k < 600 AND length(mode) > 2");
   CHECK(first.first == 6 && first.second > 0);
   for (const std::string costly : {"length(mode) > 2", "regexp_matches(mode, '[A-Z]+')", "upper(mode) <> 'x'"})
     CHECK(run(costly + " AND k < 600") == first && run("k < 600 AND " + costly) == first);
-  bool failed = false;
-  try { (void)run("CAST(digits AS INTEGER) >= 0 AND k < 0"); }
-  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
-  CHECK(failed);
+  // The cast fails for row 0 and none of the next four.
+  const std::string cast = "CAST(digits AS INTEGER) >= 0";
+  CHECK(run("k BETWEEN 1 AND 4 AND " + cast, 4).first == 7);
+  (void)run(cast + " AND k BETWEEN 1 AND 4", 4);
+  for (const auto& where : {cast + " AND k BETWEEN 0 AND 4", "k BETWEEN 0 AND 4 AND " + cast}) {
+    bool failed = false;
+    try { (void)run(where, 4); }
+    catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+    CHECK(failed);
+  }
 }
 #endif
 }  // namespace

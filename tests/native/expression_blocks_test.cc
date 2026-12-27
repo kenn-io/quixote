@@ -29,11 +29,13 @@ struct Operator {
 };
 using Operand = const Expr&;
 const std::vector<Operator> operators{
-    {[](Operand a, Operand b) { return a.Add(b); }, [](Int128 a, Int128 b, const Range& r) { return r.Wrap(UInt128(a) + UInt128(b)); }},
-    {[](Operand a, Operand b) { return a.Subtract(b); },
-     [](Int128 a, Int128 b, const Range& r) { return r.Wrap(UInt128(a) - UInt128(b)); }},
-    {[](Operand a, Operand b) { return a.Multiply(b); },
-     [](Int128 a, Int128 b, const Range& r) { return r.Wrap(UInt128(a) * UInt128(b)); }},
+    {[](Operand a, Operand b) { return a.Add(b); }, [](Int128 a, Int128 b, const Range& r) { return r.Fits(a + b); },
+     "integer overflow: a result of +"},
+    {[](Operand a, Operand b) { return a.Subtract(b); }, [](Int128 a, Int128 b, const Range& r) { return r.Fits(a - b); },
+     "integer overflow: a result of -"},
+    {[](Operand a, Operand b) { return a.Multiply(b); }, [](Int128 a, Int128 b, const Range& r) {
+      Int128 product;
+      return __builtin_mul_overflow(a, b, &product) ? fails : r.Fits(product); }, "integer overflow: a result of *"},
     {[](Operand a, Operand b) { return a.Modulo(b); }, [](Int128 a, Int128 b, const Range&) { return b ? N(a % b) : fails; },
      "invalid modulo: division by zero or operand overflow"},
     {[](Operand a, Operand b) { return a.IntDivide(b); }, [](Int128 a, Int128 b, const Range& r) { return b ? r.Fits(a / b) : fails; },
@@ -55,7 +57,8 @@ const std::vector<Operator> operators{
     {[](Operand a, Operand) { return a.BitwiseNot(); }, [](Int128 a, Int128, const Range& r) { return r.Wrap(~UInt128(a)); }, "", true},
     {[](Operand a, Operand) { return a.Abs(); }, [](Int128 a, Int128, const Range& r) { return r.Fits(a < 0 ? -a : a); }, "overflow", true},
     {[](Operand a, Operand) { return a.Sign(); }, [](Int128 a, Int128, const Range&) { return N((a > 0) - (a < 0)); }, "", true},
-    {[](Operand a, Operand) { return a.Negate(); }, [](Int128 a, Int128, const Range& r) { return r.Wrap(-UInt128(a)); }, "", true}};
+    {[](Operand a, Operand) { return a.Negate(); }, [](Int128 a, Int128, const Range& r) { return r.Fits(-a); },
+     "integer overflow: a result of -", true}};
 
 // First each two of the values at the ends of the type, around zero and around its width, and then others.
 std::vector<Value> Operands(const Type& type, bool second, std::mt19937_64& random, size_t count) {
