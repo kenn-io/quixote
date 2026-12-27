@@ -597,7 +597,7 @@ std::unique_ptr<OpenedFilesMap> SessionCatalog::TakeOpened() noexcept {
   return std::move(opened_);
 }
 
-bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
+bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex" || format == "lance"; }
 
 std::string FileFormatLabel(std::string_view format) {
   std::string label(format);
@@ -783,6 +783,7 @@ std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, 
   const auto extension = "." + std::string(format);
   if (path.empty()) throw EngineError(ErrorCode::Invalid, label + " path cannot be empty");
   if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, label + " path contains null byte");
+  if (format == "lance") return {path};  // A table is a directory, and which of its files count is up to Lance.
   std::error_code ec;
   const auto p = PathFromText(path);
   const auto p_st = std::filesystem::status(p, ec);

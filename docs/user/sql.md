@@ -26,7 +26,7 @@ Run `examples/sql.py` to register an Arrow table, create a view and group it.
 `Query`, a `Result`, a `Batch`, an Arrow table or stream (anything with
 `__arrow_c_stream__` or `__arrow_c_array__`), or a Parquet file, directory,
 glob pattern or list of them. A [Vortex build](vortex.md) also accepts
-`.vortex` files and directories. Arrow streams are read once when you register
+`.vortex` files and directories, and a [Lance build](lance.md) a `.lance` table. Arrow streams are read once when you register
 them, so the name can be queried many times. Registering a name again replaces
 it. `unregister(name)` removes it and `tables()` lists the names. Use
 `with qe.Session() as session:` when you want an isolated catalog without
@@ -119,6 +119,12 @@ them or a string parameter, and
 `COPY (SELECT * FROM sales) TO 'sales.vortex' (FORMAT VORTEX)` to write one.
 Both require [Vortex support](vortex.md) in Python or C++. The ADBC driver
 cannot read or write Vortex files.
+
+## Query Lance tables
+
+Use `FROM read_lance('docs.lance')` or a string parameter to read the latest version of a
+local table. This requires [Lance support](lance.md) in Python or C++. The ADBC driver
+cannot read Lance tables.
 
 ## Generate numbers and dates
 

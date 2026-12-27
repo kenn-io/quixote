@@ -20,4 +20,8 @@ struct LanceScanOptions {
 // QUIXOTE_LANCE_LIBRARY says.
 QUIXOTE_EXPORT Query ScanLance(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns = std::nullopt, LanceScanOptions options = {});
+// Enables read_lance(...) on this session.
+QUIXOTE_EXPORT void EnableLanceSql(Session& session);
+// Registers a Lance table as a catalog table. Each statement reads the latest version at that time.
+QUIXOTE_EXPORT void RegisterLance(Session& session, std::string name, const std::string& path);
 }  // namespace quixote

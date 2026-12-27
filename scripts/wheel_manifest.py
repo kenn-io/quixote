@@ -78,8 +78,8 @@ def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
     return directory
 
 
-# Match pytest's skip markers, including optional Vortex tests (default wheels
-# build without Vortex) and platform-specific tests.
+# Match pytest's skip markers, including optional Vortex and Lance tests (default wheels
+# build without both) and platform-specific tests.
 VORTEX_SKIPS = {
     ("test_vortex", name, "requires the optional Vortex component")
     for name in (
@@ -105,6 +105,16 @@ VORTEX_SKIPS = {
     )
 }
 
+LANCE_SKIPS = {
+    ("test_lance", name, "requires the optional Lance component")
+    for name in (
+        "test_values_arrive_in_arrow",
+        "test_versions_and_paths",
+        "test_tables_of_sql",
+        "test_unsupported_columns_are_named",
+    )
+}
+
 MACOS_SKIPS = {
     ("test_paths", "test_pathlike_surrogateescaped_filename", "Linux filesystem byte-name support"),
     ("test_parquet", "test_grouped_semi_join_reads_shared_columns_once[1]", "Linux read accounting"),
@@ -125,9 +135,9 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
 }
 
 EXPECTED_SKIPS = {
-    "linux": VORTEX_SKIPS,
-    "darwin": VORTEX_SKIPS | MACOS_SKIPS,
-    "windows": VORTEX_SKIPS | WINDOWS_SKIPS,
+    "linux": VORTEX_SKIPS | LANCE_SKIPS,
+    "darwin": VORTEX_SKIPS | LANCE_SKIPS | MACOS_SKIPS,
+    "windows": VORTEX_SKIPS | LANCE_SKIPS | WINDOWS_SKIPS,
 }
 
 

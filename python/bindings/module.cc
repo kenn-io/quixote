@@ -17,6 +17,10 @@
 #ifdef QUIXOTE_WITH_TBB
 #include "quixote/tbb.h"
 #endif
+#ifdef QUIXOTE_WITH_LANCE
+#include "lance/scan_plan.h"
+#include "quixote/lance.h"
+#endif
 #ifdef QUIXOTE_WITH_VORTEX
 #include "quixote/vortex.h"
 #include "vortex/scan_plan.h"
@@ -325,6 +329,17 @@ std::vector<std::string> VortexFiles(const std::vector<std::string>& paths) {
   return files;
 }
 #endif
+// Whether this is one path of a directory whose name ends in .lance.
+[[maybe_unused]] bool LancePath(const std::vector<std::string>& paths) {
+  if (paths.size() != 1) return false;
+  auto text = paths[0];
+  while (text.size() > 1 && text.back() == '/') text.pop_back();
+  std::error_code ec;
+  return detail::PathFromText(text).extension() == ".lance" && std::filesystem::is_directory(detail::PathFromText(text), ec);
+}
+[[noreturn, maybe_unused]] void NoLance() {
+  throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Lance support");
+}
 [[noreturn, maybe_unused]] void NoVortex() {
   throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Vortex support");
 }
@@ -378,6 +393,12 @@ Query SqlSource(PySession& session, nb::handle source) {
     return *query.value;
   }
   if (IsPathLike(source) || IsPathList(source)) {
+#ifdef QUIXOTE_WITH_LANCE
+    if (auto paths = FilePaths(source); LancePath(paths)) {
+      WithoutGil unlock;
+      return ScanLance(*session.value, paths[0]);
+    }
+#endif
 #ifdef QUIXOTE_WITH_VORTEX
     if (auto paths = FilePaths(source); VortexPaths(paths)) {
       WithoutGil unlock;
@@ -535,6 +556,13 @@ void RegisterSource(PySession& session, std::string name, nb::handle source, con
     return;
   }
   if (IsPathLike(source) || IsPathList(source)) {
+#ifdef QUIXOTE_WITH_LANCE
+    if (auto paths = FilePaths(source); LancePath(paths)) {
+      WithoutGil unlock;
+      detail::lance::RegisterLanceWithKey(*session.value, std::move(name), paths[0], primary_key);
+      return;
+    }
+#endif
 #ifdef QUIXOTE_WITH_VORTEX
     if (auto paths = FilePaths(source); VortexPaths(paths)) {
       WithoutGil unlock;
@@ -820,6 +848,9 @@ void Bind(nb::module_& module) {
 #ifdef QUIXOTE_WITH_PARQUET
       EnableParquetSql(*session);
 #endif
+#ifdef QUIXOTE_WITH_LANCE
+      EnableLanceSql(*session);
+#endif
 #ifdef QUIXOTE_WITH_VORTEX
       EnableVortexSql(*session);
 #endif
@@ -854,6 +885,18 @@ void Bind(nb::module_& module) {
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
        "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+    .def("scan_lance", [](PySession& self, nb::handle path, std::optional<std::vector<std::string>> columns,
+                          std::optional<uint64_t> version) -> std::unique_ptr<PyQuery> {
+#ifdef QUIXOTE_WITH_LANCE
+      const auto native_path = FilePath(path);
+      WithoutGil unlock;
+      return std::make_unique<PyQuery>(ScanLance(*self.value, native_path, std::move(columns), {.version = version}), self.value);
+#else
+      (void)self; (void)path; (void)columns; (void)version;
+      NoLance();
+#endif
+    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(), "version"_a = nb::none(),
+       "Scan a local Lance table. columns limits input fields. version is an earlier version than the latest.\nMetadata is read during planning; data reads run on execution.")
     .def("scan_vortex", [](PySession& self, nb::handle path,
                           std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_VORTEX

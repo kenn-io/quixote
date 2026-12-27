@@ -28,7 +28,7 @@ __all__ = [
     "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "WindowFrame", "__version__",
     "close_default_session", "coalesce", "col", "count_rows", "default_runtime", "default_session", "dense_rank",
     "execute", "float32", "from_arrow", "from_polars", "greatest", "groups_between", "if_else", "least", "list_", "lit", "lit_float32", "lit_null", "make_date", "make_time", "make_timestamp", "null_if", "range_between", "rank",
-    "register", "row_number", "rows_between", "scan_parquet", "scan_vortex", "set_default_session", "sql", "struct_",
+    "register", "row_number", "rows_between", "scan_lance", "scan_parquet", "scan_vortex", "set_default_session", "sql", "struct_",
     "tables", "union_all", "unregister",
 ]
 
@@ -214,6 +214,11 @@ def scan_parquet(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]]
                  columns: Sequence[str] | None = None) -> Query:
     """Scan local Parquet files, directories, or globs on the default Session."""
     return default_session().scan_parquet(path, columns=columns)
+
+
+def scan_lance(path: str | os.PathLike[str], *, columns: Sequence[str] | None = None, version: int | None = None) -> Query:
+    """Scan a local Lance table on the default Session."""
+    return default_session().scan_lance(path, columns=columns, version=version)
 
 
 def scan_vortex(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,

@@ -17,4 +17,5 @@ struct ScanSizes {
 };
 std::shared_ptr<ScanPlan> MakeLanceScan(const std::string& path, const std::optional<std::vector<std::string>>& columns,
                                         std::optional<uint64_t> version, const ScanSizes& sizes = {});
+void RegisterLanceWithKey(Session& session, std::string name, const std::string& path, const std::vector<std::string>& primary_key);
 }  // namespace quixote::detail::lance

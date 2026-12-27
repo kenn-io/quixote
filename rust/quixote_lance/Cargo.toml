@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 # Lance 16.0.0-rc.3. The release on crates.io takes its place as soon as there is one.
 [dependencies]
 lance-core = { git = "https://github.com/lance-format/lance", rev = "70921948014e957f551159d622c57c7fb114395f", default-features = false }
+lance-file = { git = "https://github.com/lance-format/lance", rev = "70921948014e957f551159d622c57c7fb114395f", default-features = false }
 lance-table-runtime = { git = "https://github.com/lance-format/lance", rev = "70921948014e957f551159d622c57c7fb114395f", default-features = false }
 arrow = { version = "59.2.0", default-features = false, features = ["ffi"] }
 futures = "0.3"

@@ -517,6 +517,44 @@ To upgrade Vortex, change the pins in `cmake/Vortex.cmake` and this table
 together, then rerun the full `vortex` test label and the checks in
 [the design](design/vortex.md#verification).
 
+## Optional Lance scan
+
+The Lance component has two parts (see [the design](design/lance.md)). `src/lance`
+is C++ and links nothing of Lance. `rust/quixote_lance` is a small Rust crate that
+becomes the shared library `libquixote_lance`. `src/lance/quixote_lance.h` is the
+interface between them. The default build and wheels do not change.
+
+`rust/quixote_lance` pins everything: the commit of Lance in `Cargo.toml`, all other
+crates in `Cargo.lock`, and Rust 1.98.1 in `rust-toolchain.toml`. Keep the toolchain
+under `build/deps/`, as for Vortex:
+
+```sh
+export RUSTUP_HOME=$PWD/build/deps/rustup CARGO_HOME=$PWD/build/deps/cargo
+rustup toolchain install 1.98.1 --profile minimal --no-self-update
+cmake --preset dev -DQUIXOTE_BUILD_LANCE=ON \
+  -DQUIXOTE_LANCE_CARGO=$(rustup which --toolchain 1.98.1 cargo)
+cmake --build --preset dev
+ctest --preset dev -L lance --no-tests=error --output-on-failure
+```
+
+The first build compiles about 390 crates, which takes a few minutes and 1.5 GB
+under `build/dev/lance-target`. To use a library that is built already, set
+`QUIXOTE_LANCE_LIBRARY` to it in place of `QUIXOTE_LANCE_CARGO`.
+
+For the Python package, pass the same options and run the Lance tests explicitly:
+
+```sh
+uv pip install --no-build-isolation --no-deps -e . \
+  -C cmake.define.QUIXOTE_BUILD_LANCE=ON \
+  -C cmake.define.QUIXOTE_LANCE_CARGO=$(rustup which --toolchain 1.98.1 cargo)
+QUIXOTE_TEST_LANCE=1 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+```
+
+To upgrade Lance, change the commit in `Cargo.toml` and the version in `src/lib.rs`,
+start again from the `Cargo.lock` of that version of Lance, write the
+[test tables](../tests/fixtures/lance/README.md) again, and run the `lance` tests. The old
+tables must stay readable, so read them with the new library first.
+
 ## Wheel candidates
 
 Runtime metadata and CMake accept Python 3.11 and newer. Developer/research tools

@@ -18,6 +18,7 @@
 #include "query.h"
 #include "quixote/lance.h"
 #include "runtime.h"
+#include "sql/catalog.h"
 #include "utf8.h"
 
 namespace quixote::detail::lance {
@@ -511,5 +512,29 @@ Query ScanLance(const Session& session, const std::string& path, std::optional<s
   sizes.cache_bytes = std::clamp<uint64_t>(detail::RuntimeAccess::MemoryLimit(binding, {}) / 16, 1U << 20, sizes.cache_bytes);
   auto scan = detail::lance::MakeLanceScan(path, columns, options.version, sizes);
   return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+}
+
+void EnableLanceSql(Session& session) {
+  const auto scan = [](const Session& s, const std::vector<std::string>& paths) {
+    if (paths.size() != 1) throw EngineError(ErrorCode::NotImplemented, "read_lance reads one table. Combine several with UNION ALL");
+    return ScanLance(s, paths.front());
+  };
+  detail::FileFormatSqlHooks hooks;
+  hooks.scan = [scan](const Session& s, const std::vector<std::string>& paths, const std::shared_ptr<const detail::OpenedFiles>&) {
+    return scan(s, paths);
+  };
+  hooks.inspect = [scan](const Session& s, const std::vector<std::string>& paths) { return scan(s, paths).schema(); };
+  detail::CatalogAccess::SetFormatHooks(session, "lance", std::move(hooks));
+}
+
+void RegisterLance(Session& session, std::string name, const std::string& path) {
+  detail::lance::RegisterLanceWithKey(session, std::move(name), path, {});
+}
+
+void detail::lance::RegisterLanceWithKey(Session& session, std::string name, const std::string& path,
+                                         const std::vector<std::string>& primary_key) {
+  EnableLanceSql(session);
+  auto schema = ScanLance(session, path).schema();
+  detail::CatalogAccess::RegisterFileEntry(session, "lance", std::move(name), {path}, std::move(schema), false, primary_key);
 }
 }  // namespace quixote

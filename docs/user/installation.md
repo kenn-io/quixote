@@ -63,7 +63,8 @@ uv run --no-project --python .venv/bin/python python -I examples/getting_started
 ```
 
 The standard wheel and source build omit Vortex. To read or write
-[Vortex files](vortex.md), build the optional Vortex component.
+[Vortex files](vortex.md), build the optional Vortex component. To read
+[Lance tables](lance.md), build the optional Lance component.
 
 ## ADBC driver
 
@@ -106,6 +107,7 @@ Ubuntu 24.04.
 | `QUIXOTE_BUILD_PARQUET=ON` | `parquet` | `Quixote::parquet` | Read and write Parquet files: `<quixote/parquet.h>`, see [Parquet](parquet.md) |
 | `QUIXOTE_BUILD_ADBC`, on by default | `adbc` | `Quixote::adbc` | Link the ADBC driver into your program: `<quixote/adbc.h>`, see [ADBC](adbc.md#c-and-c) |
 | `QUIXOTE_BUILD_VORTEX=ON` | `vortex` | `Quixote::vortex` | Read and write local [Vortex files](vortex.md): `<quixote/vortex.h>` |
+| `QUIXOTE_BUILD_LANCE=ON` | `lance` | `Quixote::lance` | Read local [Lance tables](lance.md): `<quixote/lance.h>` |
 | `QUIXOTE_BUILD_TBB=ON` | `tbb` | `Quixote::tbb` | Use shared oneTBB in place of the default thread pool: create the runtime with `MakeTbbRuntime(options)` from `<quixote/tbb.h>` |
 | `QUIXOTE_BUILD_ARROW_ADAPTER=ON` | `arrow_adapter` | `Quixote::arrow` | Convert Apache Arrow C++ `RecordBatch` and reader objects with `FromArrow` and `ToArrow` from `<quixote/arrow.h>` |
 

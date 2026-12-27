@@ -158,15 +158,6 @@ void CountWithoutReading() {
   CHECK(error.find(copy.string()) != std::string::npos);
 }
 
-void EmptyTable() {
-  Engine e;
-  const auto scan = e.Scan("empty.lance");
-  CHECK(scan.schema().fields.size() == 8);
-  CHECK(scan.Collect().num_rows() == 0);
-  CHECK(scan.Filter(Col("id").Greater(Lit(int64_t{1}))).Collect().num_rows() == 0);
-  CHECK(Values(scan.Select({Lit(int64_t{1}).Count().Alias("n")}).Collect()) == std::vector<Cell>{0});
-}
-
 template <class F>
 std::string Fails(ErrorCode code, F&& call, int line = __builtin_LINE()) {
   try {
@@ -178,6 +169,41 @@ std::string Fails(ErrorCode code, F&& call, int line = __builtin_LINE()) {
   }
   std::cerr << "no error in line " << line << "\n";
   std::exit(1);
+}
+
+// The columns that a condition does not name are read only for the rows that pass. So it does not matter that the files of
+// one are gone until a row passes.
+void OnlyPassingRowsAreFetched() {
+  Engine e;
+  const auto copy = std::filesystem::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / ("lance-fetch-" + std::to_string(getpid()));
+  std::filesystem::copy(fixtures / kTables[0], copy, std::filesystem::copy_options::recursive);
+  const auto run = [&](const std::string& query) { return e.session.Sql(query, {{"t", ScanLance(e.session, copy.string())}}).Collect().num_rows(); };
+  // In the last version `note` has files of its own. They are those without which `id` can still be read.
+  std::vector<std::filesystem::path> files;
+  for (const auto& file : std::filesystem::directory_iterator(copy / "data")) files.push_back(file.path());
+  for (const auto& file : files) {
+    const auto aside = copy / "aside";
+    std::filesystem::rename(file, aside);
+    try {
+      (void)run("SELECT id FROM t");
+      std::filesystem::remove(aside);
+    } catch (const EngineError&) {
+      std::filesystem::rename(aside, file);
+    }
+  }
+  CHECK(run("SELECT id, note FROM t WHERE id < 0") == 0);
+  CHECK(run("SELECT * FROM t WHERE k > 5000") == 0);
+  Fails(ErrorCode::IO, [&] { run("SELECT id, note FROM t WHERE id = 10"); });
+  std::filesystem::remove_all(copy);
+}
+
+void EmptyTable() {
+  Engine e;
+  const auto scan = e.Scan("empty.lance");
+  CHECK(scan.schema().fields.size() == 8);
+  CHECK(scan.Collect().num_rows() == 0);
+  CHECK(scan.Filter(Col("id").Greater(Lit(int64_t{1}))).Collect().num_rows() == 0);
+  CHECK(Values(scan.Select({Lit(int64_t{1}).Count().Alias("n")}).Collect()) == std::vector<Cell>{0});
 }
 
 void Refusals() {
@@ -233,16 +259,46 @@ void DamagedFiles() {
           out.write("\xff\xff\xff\xff\xff\xff\xff\xff", 8);
         }
       }
-      bool failed = false;
+      std::string failure;
       try {
         (void)ScanLance(e.session, root.string()).Collect();
       } catch (const EngineError& error) {
-        failed = error.code() == ErrorCode::IO || error.code() == ErrorCode::Internal || error.code() == ErrorCode::NotImplemented;
+        CHECK(error.code() == ErrorCode::IO || error.code() == ErrorCode::Internal || error.code() == ErrorCode::NotImplemented);
+        failure = error.what();
       }
-      CHECK(failed);
+      CHECK(failure.find(root.string()) != std::string::npos && failure.find(".rs:") == std::string::npos);
+      // Only files that say 2.3 can be from the preview.
+      CHECK((failure.find("before 16") != std::string::npos) == (name == "history-2.3.lance"));
       CHECK(e.Scan(name, {{"id"}}).Collect().num_rows() == Ids(4).size());
     }
   std::filesystem::remove_all(root);
+}
+
+void SqlNames() {
+  Engine e;
+  const auto table = (fixtures / kTables[1]).string();
+  const auto count = "SELECT count(*) AS n FROM read_lance('" + table + "')";
+  Fails(ErrorCode::NotImplemented, [&] { e.session.Sql(count); });
+  EnableLanceSql(e.session);
+  const std::vector<Cell> all{static_cast<int64_t>(Ids(4).size())};
+  CHECK(Values(e.session.Sql(count).Collect()) == all);
+  Fails(ErrorCode::NotImplemented, [&] { e.session.Sql("SELECT * FROM read_lance(['" + table + "', '" + table + "'])"); });
+  Fails(ErrorCode::NotImplemented, [&] { e.session.Execute("COPY (SELECT 1 AS x) TO 'x.lance' (FORMAT LANCE)"); });
+  CHECK(!std::filesystem::exists("x.lance"));
+
+  // A registered table is the latest version at each statement.
+  const auto copy = std::filesystem::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / ("lance-sql-" + std::to_string(getpid()));
+  std::filesystem::copy(table, copy, std::filesystem::copy_options::recursive);
+  const auto last = copy / "_versions" / "18446744073709551611.manifest", hidden = copy / "hidden";
+  CHECK(std::filesystem::exists(last));
+  std::filesystem::rename(last, hidden);
+  std::filesystem::remove(copy / "_versions" / "latest_version_hint.json");
+  RegisterLance(e.session, "h", copy.string());
+  const auto old = "SELECT count(*) AS n FROM h WHERE note LIKE 'old %'";
+  CHECK(Values(e.session.Sql(old).Collect()) == all);
+  std::filesystem::rename(hidden, last);
+  CHECK(Values(e.session.Sql(old).Collect()) == std::vector<Cell>{0});
+  std::filesystem::remove_all(copy);
 }
 
 // With a small limit a query answers or fails with that error, and all of its memory comes back.
@@ -274,10 +330,12 @@ int main(int argc, char** argv) {
   ListsAndVectors();
   Queries();
   CountWithoutReading();
+  OnlyPassingRowsAreFetched();
   EmptyTable();
   Refusals();
   NamesOfDirectories();
   DamagedFiles();
+  SqlNames();
   SmallMemory();
   std::cout << "lance scan tests passed\n";
 }

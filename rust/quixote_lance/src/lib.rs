@@ -16,6 +16,7 @@ use lance_core::Error;
 use lance_core::cache::{CacheBackend, LanceCache, MokaCacheBackend};
 use lance_core::datatypes::Schema;
 use lance_core::utils::tokio::{ComputeConfig, configure};
+use lance_file::version::ConcreteFileVersion;
 use lance_table_runtime::{FragReadConfig, FragmentReader, Table, TableBuilder, TableSession};
 use tokio::runtime::{Builder, Runtime};
 
@@ -46,8 +47,19 @@ impl From<Error> for Failure {
             Error::Internal { .. } => INTERNAL,
             _ => IO,
         };
-        Failure { code, text: error.to_string() }
+        Failure { code, text: without_locations(&error.to_string()) }
     }
+}
+
+/// Lance ends its messages with the place in its source, such as `, rust/lance-io/src/local.rs:120:9`. An error inside
+/// another has one as well.
+fn without_locations(text: &str) -> String {
+    let is_location = |part: &&str| {
+        let mut parts = part.rsplitn(3, ':');
+        let mut number = || parts.next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        number() && number() && parts.next().is_some_and(|file| file.ends_with(".rs"))
+    };
+    text.split(", ").filter(|part| !is_location(part)).collect::<Vec<_>>().join(", ")
 }
 
 impl From<arrow::error::ArrowError> for Failure {
@@ -68,7 +80,12 @@ fn misuse(text: &str) -> Failure {
 
 /// Runs the body of a C function. No panic can pass through C, so it becomes an error as well.
 unsafe fn guard(error: *mut *mut c_char, body: impl FnOnce() -> Result<(), Failure>) -> c_int {
-    let failure = match catch_unwind(AssertUnwindSafe(body)) {
+    unsafe { guard_with_note(error, "", body) }
+}
+
+/// The same with a note after the text of an error that a damaged file can cause.
+unsafe fn guard_with_note(error: *mut *mut c_char, note: &str, body: impl FnOnce() -> Result<(), Failure>) -> c_int {
+    let mut failure = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(())) => return OK,
         Ok(Err(failure)) => failure,
         Err(panic) => {
@@ -80,6 +97,9 @@ unsafe fn guard(error: *mut *mut c_char, body: impl FnOnce() -> Result<(), Failu
             Failure { code: INTERNAL, text: format!("panic in Lance: {text}") }
         }
     };
+    if failure.code == IO || failure.code == INTERNAL {
+        failure.text += note;
+    }
     if !error.is_null() {
         let text = CString::new(failure.text.replace('\0', " ")).unwrap_or_default();
         unsafe { *error = text.into_raw() };
@@ -141,8 +161,14 @@ impl TableHandle {
     }
 }
 
+/// Lance 15 could write files that say 2.3 before that format was final. Nothing in them tells them apart, and reading
+/// them fails here and there.
+const PREVIEW_NOTE: &str = ". The table has file format 2.3. If a version of Lance before 16 wrote it, that was a \
+    preview of the format, which cannot be read. Write the table again with Lance 16 then";
+
 /// Reads one range or one list of rows after another.
 pub struct ReaderHandle {
+    note: &'static str,
     // Dropped in this order: the stream and the fragment before the runtime that they run on.
     batches: BoxStream<'static, Result<RecordBatch, Error>>,
     fragment: Option<(usize, FragmentReader)>,
@@ -165,7 +191,9 @@ impl ReaderHandle {
         }
         let schema = Schema { fields, metadata: Default::default() };
         let types = arrow::datatypes::Schema::from(&schema).fields.iter().map(|field| field.data_type().clone()).collect();
+        let preview = table.table.manifest().data_storage_format.version == ConcreteFileVersion::V2_3;
         Ok(ReaderHandle {
+            note: if preview { PREVIEW_NOTE } else { "" },
             batches: futures::stream::empty().boxed(),
             fragment: None,
             schema,
@@ -332,7 +360,7 @@ pub unsafe extern "C" fn qxl_reader_range(
     batch_rows: u32,
     error: *mut *mut c_char,
 ) -> c_int {
-    unsafe { guard(error, || (*reader).range(begin, end, batch_rows)) }
+    unsafe { guard_with_note(error, (*reader).note, || (*reader).range(begin, end, batch_rows)) }
 }
 
 #[unsafe(no_mangle)]
@@ -343,7 +371,7 @@ pub unsafe extern "C" fn qxl_reader_rows(
     error: *mut *mut c_char,
 ) -> c_int {
     unsafe {
-        guard(error, || {
+        guard_with_note(error, (*reader).note, || {
             let rows = if count == 0 { &[] } else { std::slice::from_raw_parts(rows, count) };
             (*reader).rows(rows)
         })
@@ -357,7 +385,7 @@ pub unsafe extern "C" fn qxl_reader_next(
     error: *mut *mut c_char,
 ) -> c_int {
     unsafe {
-        guard(error, || {
+        guard_with_note(error, (*reader).note, || {
             let array = match (*reader).next()? {
                 Some(batch) => to_ffi(&StructArray::from(batch).to_data())?.0,
                 None => FFI_ArrowArray::empty(),
@@ -365,5 +393,17 @@ pub unsafe extern "C" fn qxl_reader_next(
             std::ptr::write(out, array);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_locations;
+
+    #[test]
+    fn messages_lose_only_the_places_in_the_source() {
+        let text = "not found: a, b.rs, of x, /x/rust/lance-io/src/local.rs:120:9, src/read.rs:7:1";
+        assert_eq!(without_locations(text), "not found: a, b.rs, of x");
+        assert_eq!(without_locations("rows 1:2, 3:4"), "rows 1:2, 3:4");
     }
 }

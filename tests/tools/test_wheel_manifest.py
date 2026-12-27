@@ -195,8 +195,8 @@ def test_the_binding_tests_use_every_public_name(manifest_tool):
                 used.add(f"{node.arg}=")
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 used.add(node.value)  # For tests that go through a list of names with getattr().
-    # The wheels are built without Vortex.
-    missing = public - used - {"scan_vortex", "sink_vortex"}
+    # The wheels are built without Vortex and Lance.
+    missing = public - used - {"scan_vortex", "sink_vortex", "scan_lance", "version="}
     assert not missing, (f"no quick test uses {sorted(missing)}: add one to tests/python/test_binding_calls.py, "
                          "or its file to BINDING_TESTS in scripts/wheel_manifest.py if that takes no longer than a second")
 
@@ -277,6 +277,8 @@ _SKIPIF_PLATFORMS = {
     "os.environ.get('QUIXOTE_TEST_PARQUET') != '1'": set(),
     "bool(os.environ.get('QUIXOTE_TEST_VORTEX'))": set(),
     "not os.environ.get('QUIXOTE_TEST_VORTEX')": {"linux", "darwin", "windows"},
+    "bool(os.environ.get('QUIXOTE_TEST_LANCE'))": set(),
+    "not os.environ.get('QUIXOTE_TEST_LANCE')": {"linux", "darwin", "windows"},
     "sys.platform != 'linux'": {"darwin", "windows"},
     "not os.path.exists('/proc/self/io')": {"darwin", "windows"},
     "sys.platform == 'win32'": {"windows"},
