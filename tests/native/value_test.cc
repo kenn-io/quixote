@@ -50,13 +50,17 @@ template <class T> concept HasBatches = requires(T&& value) { std::forward<T>(va
 template <class T> concept HasFields = requires(T&& value) { std::forward<T>(value).fields(); };
 template <class T> concept HasZone = requires(T&& value) { std::forward<T>(value).timezone(); };
 template <class T> concept HasText = requires(T&& value) { std::forward<T>(value).as_string(); };
-static_assert(HasBatches<const Table&> && !HasBatches<Table> && HasText<const Value&> && !HasText<Value>);
-static_assert(HasFields<const Type&> && !HasFields<Type> && HasZone<const Type&> && !HasZone<Type>);
+static_assert(HasBatches<const Table&> && !HasBatches<Table> && !HasBatches<const Table>);
+static_assert(HasText<const Value&> && !HasText<Value> && !HasText<const Value>);
+static_assert(HasFields<const Type&> && !HasFields<Type> && !HasFields<const Type>);
+static_assert(HasZone<const Type&> && !HasZone<Type> && !HasZone<const Type>);
 template <class T> using SchemaOf = decltype(std::declval<T>().schema());
 static_assert(std::is_same_v<SchemaOf<const Table&>, const Schema&> && std::is_same_v<SchemaOf<Table>, Schema>);
 static_assert(std::is_same_v<SchemaOf<const Batch&>, const Schema&> && std::is_same_v<SchemaOf<Batch>, Schema>);
 static_assert(std::is_same_v<SchemaOf<const Query&>, const Schema&> && std::is_same_v<SchemaOf<Query>, Schema>);
 static_assert(std::is_same_v<SchemaOf<const ResultStream&>, const Schema&> && std::is_same_v<SchemaOf<ResultStream>, Schema>);
+static_assert(std::is_same_v<SchemaOf<const Table>, Schema> && std::is_same_v<SchemaOf<const Batch>, Schema> && std::is_same_v<SchemaOf<const Query>, Schema>);
+static_assert(std::is_same_v<decltype(std::declval<const Type>().key_field()), Field> && std::is_same_v<decltype(std::declval<const Type>().item_field()), Field>);
 static_assert(std::is_same_v<decltype(std::declval<Type>().value_field()), Field> && std::is_same_v<decltype(std::declval<Value>().type()), Type>);
 
 void TextIsATextLiteral() {

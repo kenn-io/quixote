@@ -1,19 +1,26 @@
 # INT8 is one byte in some systems and eight in DuckDB and PostgreSQL, so neither meaning is taken without a word.
+skipif duckdb
 statement error Invalid
 SELECT 1::INT8
 ----
 INT8 can mean one byte or eight; use TINYINT for one byte or BIGINT for eight
 
+# INT8 is a BIGINT in DuckDB.
+skipif duckdb
 statement error Invalid
 SELECT TRY_CAST(1 AS int8)
 ----
 INT8 can mean one byte or eight; use TINYINT for one byte or BIGINT for eight
 
+# INT8 is a BIGINT in DuckDB.
+skipif duckdb
 statement error Invalid
 SELECT [1]::INT8[]
 ----
 INT8 can mean one byte or eight; use TINYINT for one byte or BIGINT for eight
 
+# INT8 is a BIGINT in DuckDB.
+skipif duckdb
 statement error Invalid
 CREATE TABLE t (a INT8)
 ----

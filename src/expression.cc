@@ -128,7 +128,7 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
 }
 Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
-  return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
+  return Make({Op::NullIf, {}, only_nulls ? kCastOfSql | kCastOnlyNulls : kCastOfSql, std::move(type), a.node_, b.node_});
 }
 Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
   auto node = Get(expr);
@@ -860,7 +860,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 const Field* SameField(std::span<const Field> fields, std::string_view name, int64_t mode) {
   const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
   auto same = std::ranges::find(fields, name, &Field::name);
-  if (same == fields.end() && (mode & 1))
+  if (same == fields.end() && (mode & kCastOfSql))
     same = std::ranges::find_if(fields, [&](const Field& f) { return std::ranges::equal(f.name, name, {}, lower, lower); });
   return same == fields.end() ? nullptr : &*same;
 }
@@ -870,7 +870,7 @@ Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
 }
 
 // What becomes of the parts of a nested value in a cast to `to`: the elements of a list, the
-// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast. With kOnlyNulls it
+// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast. With kCastOnlyNulls it
 // allows parts of types that cannot be cast, since these are NULL in every row.
 std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to, int64_t mode) {
   CheckStack();
@@ -901,7 +901,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
       try {
         return bind(Col(part->name));
       } catch (const EngineError& error) {
-        if (!(mode & ExprAccess::kOnlyNulls) || error.code() != ErrorCode::Type) throw;
+        if (!(mode & kCastOnlyNulls) || error.code() != ErrorCode::Type) throw;
         return bind(LitNull(target[i].type));
       }
     };

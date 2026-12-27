@@ -48,7 +48,7 @@ class QUIXOTE_EXPORT TableVersion {
   Kind kind() const noexcept;
   // Two versions of a table are the same one if these have the same type and value.
   const Value& value() const& noexcept { return value_; }
-  Value value() && { return value(); }
+  Value value() const&& { return value(); }
 
  private:
   Value value_;

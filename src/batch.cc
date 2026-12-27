@@ -86,9 +86,9 @@ const Field& Type::value_field() const& {
   if (!is_list()) throw EngineError(ErrorCode::Type, "value_field requires a list");
   return fields_->fields.front();
 }
-Field Type::key_field() && { return key_field(); }
-Field Type::item_field() && { return item_field(); }
-Field Type::value_field() && { return value_field(); }
+Field Type::key_field() const&& { return key_field(); }
+Field Type::item_field() const&& { return item_field(); }
+Field Type::value_field() const&& { return value_field(); }
 namespace {
 const char* UnitName(TimeUnit unit) {
   switch (unit) {

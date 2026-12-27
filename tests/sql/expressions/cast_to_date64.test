@@ -10,7 +10,8 @@ INSERT INTO moments VALUES
   (3, '1969-12-30 00:00:00', '1969-12-30 00:00:01', '1969-12-30 12:00:00', '1969-12-30 00:00:00'),
   (4, NULL, NULL, NULL, NULL)
 
-# The milliseconds show whether there is a time of day in it.
+# The milliseconds show whether there is a time of day in it. DuckDB has no DATE64.
+skipif duckdb
 query
 SELECT i, t::DATE64 AS a, t::DATE64::BIGINT AS ta, s::DATE64::BIGINT AS sa, n::DATE64::BIGINT AS na, z::DATE64::BIGINT AS za FROM moments ORDER BY i
 ----
@@ -21,13 +22,16 @@ i int32  a date64    ta int64       sa int64       na int64       za int64
 3        1969-12-30  -172800000     -172800000     -172800000     -172800000
 4        NULL        NULL           NULL           NULL           NULL
 
+# DuckDB has no DATE64.
+skipif duckdb
 query
 SELECT count(*) AS n FROM moments WHERE t::DATE64 = t::DATE AND t::DATE64::TIMESTAMP = date_trunc('day', t)
 ----
 n int64
 4
 
-# From a number of milliseconds too.
+# From a number of milliseconds too. DuckDB has no DATE64.
+skipif duckdb
 query
 SELECT x, x::DATE64::BIGINT AS a, TRY_CAST(x AS DATE64)::BIGINT AS b FROM (VALUES (-86400001), (-1), (0), (86399999), (86400000)) AS v(x) ORDER BY x
 ----
@@ -38,6 +42,8 @@ x int64    a int64     b int64
 86399999   0           0
 86400000   86400000    86400000
 
+# DuckDB has no DATE64.
+skipif duckdb
 query
 SELECT [TIMESTAMP '2024-03-01 12:00:00']::DATE64[] AS days, '2024-03-01'::DATE64::BIGINT AS text, DATE '2024-03-01'::DATE64::BIGINT AS day
 ----
@@ -50,6 +56,8 @@ SELECT (-9223372036854775807)::DATE64
 ----
 a value does not fit date64
 
+# DuckDB has no DATE64.
+skipif duckdb
 query
 SELECT TRY_CAST(-9223372036854775807 AS DATE64) AS none
 ----

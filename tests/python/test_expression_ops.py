@@ -436,6 +436,13 @@ def test_casts_round_as_in_sql_or_truncate():
                 assert got == [int(x) for x in values(in_sql)[0]], (name, source)
                 even = not name.startswith("DEC") and not source.endswith("d")
                 assert got[:5] == ([0, 2, 2, 4, 3] if even else [1, 2, 3, 4, 3]), (name, source)
+        # Parts that have no cast to the type are an error in each way to round, and no NULLs.
+        parts = session.from_arrow(pa.table({"l": pa.array([[True]]), "s": pa.array([{"a": True}])}))
+        for name, to in {"l": qe.Type.list_(qe.Type.date32), "s": qe.Type.struct([qe.Field("a", qe.Type.date32)])}.items():
+            for how in ("nearest", "truncate"):
+                for method in ("cast", "try_cast"):
+                    with pytest.raises(TypeError, match="cannot cast"):
+                        parts.select(getattr(qe.col(name), method)(to, rounding=how).alias("x"))
         # Also inside of a list.
         lists = query.select(qe.list_(qe.col("f")).cast(qe.Type.list_(whole), rounding="truncate").alias("x"))
         assert values(lists) == [[[0], [0], [0], [2], [-3]]]

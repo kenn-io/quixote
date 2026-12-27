@@ -188,6 +188,22 @@ class PythonSource final : public BatchSource, public detail::UncheckedReads {
   std::shared_ptr<CallbackError> error_;
 };
 
+// For a query that reads no column, but counts the rows.
+class RowsOnly final : public BatchSource {
+ public:
+  RowsOnly(std::shared_ptr<BatchSource> source, Schema schema) : source_(std::move(source)), schema_(std::move(schema)) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    const auto batch = source_->Next();
+    if (!batch) return {};
+    return Batch::WithoutColumns(schema_, batch->num_rows());
+  }
+  void RequestCancel() noexcept override { source_->RequestCancel(); }
+ private:
+  const std::shared_ptr<BatchSource> source_;
+  const Schema schema_;
+};
+
 // An exported live cursor retains its Session. A foreign consumer can call us
 // with the GIL held: release it before native execution or cancellation drains.
 struct CursorOwner {
@@ -347,16 +363,19 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     // is at its end would give no rows, without an error.
     const auto again = InMemory(input);
     const auto first = again.is_valid() ? OpenStream(again) : OpenStream(input);
-    if (!detail::interop::HasColumns(*first->inner))
-      return std::make_unique<PyQuery>(session.value->FromSource(first), session.value);
+    // A Series can be a stream of one column that is not in a record batch.
+    const bool selects = detail::interop::HasColumns(*first->inner);
+    if (!selects && !again.is_valid()) return std::make_unique<PyQuery>(session.value->FromSource(first), session.value);
     // Once the plan is known, the stream gives only the columns that the query reads. It can do that for one execution.
-    auto open = [first, table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
+    auto open = [first, selects, table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
                  opened = std::make_shared<std::atomic<bool>>(false)](const ScanRequest& request) -> std::shared_ptr<BatchSource> {
       auto stream = first;
       if (opened->exchange(true)) {
         if (!table) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
         stream = OpenAgain(*table);
       }
+      if (!selects && request.columns.empty()) return std::make_shared<RowsOnly>(std::move(stream), request.Project(first->schema()));
+      if (!selects) return stream;
       auto part = std::make_shared<PythonSource>(stream->error());
       part->inner = detail::interop::SelectColumns(stream->inner, request.columns);
       return part;

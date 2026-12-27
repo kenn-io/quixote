@@ -1701,7 +1701,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       typed.type = known;
       typed.left = side(node.left);
       // Some NULLIF compare in the type of the second value, which stays.
-      if (node.op == detail::Op::NullIf && node.value) typed.value |= detail::ExprAccess::kOnlyNulls;
+      if (node.op == detail::Op::NullIf && node.value) typed.value |= detail::kCastOnlyNulls;
       else typed.right = side(node.right);
       const auto value = detail::ExprAccess::Make(std::move(typed));
       return known == type ? value : cast(value);

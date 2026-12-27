@@ -107,7 +107,7 @@ class QUIXOTE_EXPORT Type {
   // It lives as long as this Type. Everything here that returns a view is like that, so it cannot be called on a temporary.
   // What returns a reference makes a copy then.
   std::string_view timezone() const&;
-  std::string_view timezone() && = delete;
+  std::string_view timezone() const&& = delete;
   constexpr bool is_unsigned_integer() const { return id_ >= TypeId::UInt8 && id_ <= TypeId::UInt64; }
   constexpr int integer_bits() const {
     switch (id_) {
@@ -137,9 +137,9 @@ class QUIXOTE_EXPORT Type {
   static Type Map(Field key, Field item, bool keys_sorted = false);
   static Type Map(Type key, Type item, bool keys_sorted = false);
   const Field& key_field() const&;
-  Field key_field() &&;
+  Field key_field() const&&;
   const Field& item_field() const&;
-  Field item_field() &&;
+  Field item_field() const&&;
   bool keys_sorted() const { return keys_sorted_; }
   static Type Struct(std::vector<Field> fields);
   static Type List(Field item);
@@ -147,9 +147,9 @@ class QUIXOTE_EXPORT Type {
   static Type LargeList(Field item);
   static Type LargeList(Type item);
   std::span<const Field> fields() const&;
-  std::span<const Field> fields() && = delete;
+  std::span<const Field> fields() const&& = delete;
   const Field& value_field() const&;
-  Field value_field() &&;
+  Field value_field() const&&;
   std::string ToString() const;
  private:
   constexpr Type(TypeId id, uint8_t precision = 0, int8_t scale = 0, bool utc = false)
@@ -216,7 +216,7 @@ class QUIXOTE_EXPORT Batch {
   static Batch WithoutColumns(Schema schema, uint64_t rows);
   uint64_t num_rows() const noexcept;
   const Schema& schema() const& noexcept;
-  Schema schema() && { return schema(); }
+  Schema schema() const&& { return schema(); }
  private:
   friend struct detail::BatchAccess;
   explicit Batch(std::shared_ptr<const detail::BatchData> data);
@@ -230,10 +230,10 @@ class QUIXOTE_EXPORT Table {
   static Table FromBatches(Schema schema, std::vector<Batch> batches);
   uint64_t num_rows() const noexcept;
   const Schema& schema() const& noexcept;
-  Schema schema() && { return schema(); }
+  Schema schema() const&& { return schema(); }
   std::optional<QueryProfile> profile() const;
   std::span<const Batch> batches() const& noexcept;
-  std::span<const Batch> batches() && = delete;
+  std::span<const Batch> batches() const&& = delete;
  private:
   friend struct detail::TableAccess;
   explicit Table(std::shared_ptr<const detail::TableData> data);

@@ -212,6 +212,7 @@ enum class Op {
 constexpr int64_t kCastOfSql = 1;      // reads and writes text and BLOBs as SQL does
 constexpr int64_t kCastTries = 2;      // gives null in place of an error
 constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
+constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
 
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
@@ -354,8 +355,7 @@ struct ExprAccess {
   // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
   static Expr NullIfEqual(Expr a, Expr b);
   // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
-  // of `a` that has no cast to that one is NULL in every row.
-  static constexpr int64_t kOnlyNulls = 4;  // in the value of the node, beside the mode of the cast
+  // of `a` that has no cast to that one is NULL in every row: see kCastOnlyNulls.
   static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
   // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
   // or of the struct that a field is taken from.
