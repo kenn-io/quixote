@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -32,6 +33,7 @@
 #include "pipeline.h"
 #include "range_selection.h"
 #include "set_ops.h"
+#include "sort.h"
 #include "string_ops.h"
 #include "utf8.h"
 
@@ -2599,6 +2601,60 @@ void QuantilesOfGroups() {
   }
 }
 
+// The group already occupies 256 bytes. With a sample of two, 128 bytes more suffice
+// for the answer and the candidates, but cannot hold another copy of the group.
+void QuantileWithLittleScratch() {
+  using namespace quixote::detail;
+  const auto v = Col("v");
+  alignas(int64_t) std::byte storage[128];
+  std::pmr::monotonic_buffer_resource small(storage, sizeof(storage), std::pmr::null_memory_resource());
+  const auto evaluate = [&](const auto& numbers, Type type, Expr aggregate, std::pmr::memory_resource* resource) {
+    small.release();
+    const Schema schema{{{"v", type, false, {}}}, {}};
+    const auto plan = BindSelect(BindInput(schema), {aggregate});
+    Vector group;
+    group.string_literal = {reinterpret_cast<const char*>(numbers.data()), sizeof(numbers)};
+    KernelScratch::Slot out(resource);
+    out.values.resize(1);
+    out.validity.resize(1);
+    EvaluateQuantile(*plan.values.front(), group, 1, {}, out, nullptr, 2);
+    CHECK(out.validity[0] == 1);
+    return std::bit_cast<double>(out.values[0]);
+  };
+  std::array<int64_t, 32> numbers;
+  // Flip the low bit to change an unsampled value in the same half.
+  const auto left = SampledRow(0, 16), right = SampledRow(1, 16);
+  std::fill_n(numbers.begin(), 16, -2);
+  std::fill_n(numbers.begin() + 16, 16, 9);
+  CHECK(evaluate(numbers, Type::Int64, v.Median(), &small) == 3.5);
+  numbers[left ^ 1] = 5;
+  numbers[right ^ 1] = 1;
+  CHECK(evaluate(numbers, Type::Int64, v.Median(), &small) == 3);
+  std::array<double, 32> floating;
+  std::fill_n(floating.begin(), 16, -0.0);
+  std::fill_n(floating.begin() + 16, 16, std::numeric_limits<double>::quiet_NaN());
+  floating[right ^ 1] = 8.5;
+  CHECK(evaluate(floating, Type::Float64, v.Median(), &small) == 4.25);
+  // Neither extreme occurs in the sample. The discrete result must be a value from the input.
+  constexpr uint64_t nan = 0xfff8000000000421ULL;
+  floating.fill(7);
+  floating[left ^ 1] = -9;
+  floating[right ^ 1] = std::bit_cast<double>(nan);
+  CHECK(evaluate(floating, Type::Float64, v.QuantileCont(0), &small) == -9);
+  CHECK(std::bit_cast<uint64_t>(evaluate(floating, Type::Float64, v.QuantileDisc(1), &small)) == nan);
+
+  // Both samples are -1. Only the lower of the two middle values is in range.
+  std::fill_n(numbers.begin(), 16, -1);
+  std::fill_n(numbers.begin() + 16, 16, 17);
+  std::swap(numbers[left ^ 1], numbers[right]);
+  CHECK(evaluate(numbers, Type::Int64, v.Median(), std::pmr::get_default_resource()) == 8);
+  // All 30 other values lie between the samples, overflowing the candidate buffer.
+  numbers.fill(17);
+  numbers[left] = -1;
+  numbers[right] = 80;
+  CHECK(evaluate(numbers, Type::Int64, v.Median(), std::pmr::get_default_resource()) == 17);
+}
+
 void KeptRowsAndPairStatistics() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
@@ -4000,6 +4056,7 @@ int main() {
     RUN(BooleanLogicAndCheckedErrors());
     RUN(AggregateStages());
     RUN(QuantilesOfGroups());
+    RUN(QuantileWithLittleScratch());
     RUN(KeptRowsAndPairStatistics());
     RUN(MergedPairTotalsKeepLargeNumbers());
     RUN(CancelledAggregateStops());

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "quantile.h"
 #include "runtime.h"
+#include "sort.h"
 #include "temporal.h"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <span>
 
 namespace quixote {
 namespace {
@@ -74,8 +76,12 @@ std::optional<Type> InterpolatedType(const Type& input) {
 }
 
 QuantilePosition LocateQuantile(const BoundExpr& quantile, uint64_t count) {
-  const Int128 whole = DecimalPower(static_cast<int>(quantile.length));
   const bool discrete = quantile.op == Op::QuantileDisc;
+  if (quantile.value & QuantileFlags::kMedian) {
+    const auto lower = (count - 1) / 2, upper = discrete ? lower : count / 2;
+    return {lower, upper, upper - lower, 2};
+  }
+  const Int128 whole = DecimalPower(static_cast<int>(quantile.length));
   const auto place = MultiplyDivide(static_cast<UInt128>(quantile.decimal), discrete ? count : count - 1,
                                     static_cast<UInt128>(whole));
   auto lower = static_cast<uint64_t>(place.quotient);
@@ -141,16 +147,75 @@ struct Precedes {
   }
 };
 
-// Moves the values at the quantile's position into place and returns that position.
-template <class T, class Less>
-QuantilePosition Select(const BoundExpr& quantile, std::pmr::vector<T>& values, Less precedes) {
-  if (quantile.value & QuantileFlags::kDistinct) {
-    std::sort(values.begin(), values.end(), precedes);
-    values.erase(std::unique(values.begin(), values.end(),
-                             [&](const T& a, const T& b) { return !precedes(a, b) && !precedes(b, a); }), values.end());
-    return LocateQuantile(quantile, values.size());
+// The sample suggests an interval. Count over the whole group to prove that both
+// positions are inside and to find their exact ranks there. On a miss or if the
+// interval holds too many values, the caller selects from the original bytes.
+template <class T>
+bool Narrow(std::string_view bytes, QuantilePosition& position, std::pmr::vector<T>& values,
+            CancelCheck& check, size_t sample_rows) {
+  const auto rows = bytes.size() / sizeof(T);
+  const auto read = [&](size_t i) {
+    T value;
+    std::memcpy(&value, bytes.data() + i * sizeof(T), sizeof(T));
+    return value;
+  };
+  // For 4,096 samples we expect to keep about 1/16 of the rows. Allow twice that
+  // and one copy of each bound. The sample uses the same storage as the candidates.
+  values.resize(rows / 8 + 2);
+  const auto sample = std::span(values).first(sample_rows);
+  const double stride = double(rows) / double(sample_rows);
+  for (size_t i = 0; i < sample_rows; ++i) sample[i] = read(SampledRow(i, stride));
+  // Four standard deviations at the median. Near either end the sample minimum or
+  // maximum can easily miss the answer, so leave that end open.
+  const double center = double(position.lower) / stride;
+  const double margin = std::min(double(sample_rows) / 4, 2 * std::sqrt(double(sample_rows)));
+  const auto bound = [&](double place) -> std::optional<T> {
+    if (place < 0 || place >= double(sample_rows)) return {};
+    const auto at = sample.begin() + static_cast<ptrdiff_t>(place);
+    std::nth_element(sample.begin(), at, sample.end(), Precedes{});
+    return *at;
+  };
+  const auto low = bound(center - margin), high = bound(center + margin);
+  const auto key = [](T x) {
+    if constexpr (std::is_floating_point_v<T>) return FloatWord(x);
+    else return x;
+  };
+  const auto low_key = key(low.value_or(T{})), high_key = key(high.value_or(T{}));
+
+  // Keep each bound just once, even if the whole group has that value.
+  const size_t first = low.has_value();
+  size_t below = 0, through_low = 0, above = 0, next = first;
+  for (size_t i = 0; i < rows;) {
+    check.Now();
+    const size_t end = i + std::min({rows - i, values.size() - next, size_t{4096}});
+    for (; i < end; ++i) {
+      const T x = read(i);
+      const auto k = key(x);
+      const size_t after = !low || low_key < k, before = !high || k < high_key;
+      below += k < low_key;
+      through_low += !after;
+      above += k > high_key;
+      // Advance only for an interior value, without branching on which side it falls.
+      values[next] = x;
+      next += after & before;
+    }
+    if (next == values.size()) return false;
   }
-  const auto position = LocateQuantile(quantile, values.size());
+  if (low && std::min(position.lower, position.upper) < below) return false;
+  if (high && std::max(position.lower, position.upper) >= rows - above) return false;
+  if (low) values[0] = *low;
+  if (high) values[next] = *high;
+  values.resize(next + high.has_value());
+  // Ranks tied at a bound map to its single copy. Interior ranks start at first.
+  const auto rank = [&](size_t i) { return i < through_low ? 0 : std::min(i - through_low + first, next); };
+  position.lower = rank(position.lower);
+  position.upper = rank(position.upper);
+  return true;
+}
+
+// The positions are either the same or neighbors, in either order.
+template <class T, class Less>
+QuantilePosition SelectAt(QuantilePosition position, std::pmr::vector<T>& values, Less precedes) {
   const auto [first, second] = std::minmax(position.lower, position.upper);
   const auto low = values.begin() + static_cast<ptrdiff_t>(first);
   std::nth_element(values.begin(), low, values.end(), precedes);
@@ -159,24 +224,54 @@ QuantilePosition Select(const BoundExpr& quantile, std::pmr::vector<T>& values, 
   return position;
 }
 
+struct CheckedPrecedes {
+  CancelCheck& check;
+  template <class T>
+  bool operator()(const T& a, const T& b) const {
+    check();
+    return Precedes{}(a, b);
+  }
+};
+
 // Only a large group is worth watching for cancellation at every comparison.
 template <class T>
 QuantilePosition Select(const BoundExpr& quantile, std::pmr::vector<T>& values, CancelCheck& check) {
-  if (values.size() <= 1 << 16) return Select(quantile, values, Precedes{});
-  return Select(quantile, values, [&](const T& a, const T& b) {
-    check();
-    return Precedes{}(a, b);
-  });
+  const auto select = [&](auto precedes) {
+    if (quantile.value & QuantileFlags::kDistinct) {
+      std::sort(values.begin(), values.end(), precedes);
+      values.erase(std::unique(values.begin(), values.end(),
+                               [&](const T& a, const T& b) { return !precedes(a, b) && !precedes(b, a); }), values.end());
+      return LocateQuantile(quantile, values.size());
+    }
+    return SelectAt(LocateQuantile(quantile, values.size()), values, precedes);
+  };
+  if (values.size() <= 1 << 16) return select(Precedes{});
+  return select(CheckedPrecedes{check});
+}
+
+template <class T>
+QuantilePosition SelectNumbers(const BoundExpr& quantile, std::string_view bytes, std::pmr::vector<T>& values,
+                               CancelCheck& check, size_t sample_rows) {
+  const auto rows = bytes.size() / sizeof(T);
+  if (sample_rows >= 2 && rows / 16 >= sample_rows && !(quantile.value & QuantileFlags::kDistinct)) {
+    auto position = LocateQuantile(quantile, rows);
+    if (Narrow(bytes, position, values, check, sample_rows)) return SelectAt(position, values, CheckedPrecedes{check});
+    // Release the candidates before allocating scratch for the whole group.
+    std::pmr::vector<T>(values.get_allocator()).swap(values);
+  }
+  values.resize(rows);
+  std::memcpy(values.data(), bytes.data(), rows * sizeof(T));
+  return Select(quantile, values, check);
 }
 
 }  // namespace
 
-void CancelCheck::Check() const {
-  if (query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "aggregate cancelled");
+void CancelCheck::Now() const {
+  if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "aggregate cancelled");
 }
 
 void EvaluateQuantile(const BoundExpr& quantile, const Vector& collected, uint64_t count, Selection selection,
-                      KernelScratch::Slot& out, const QueryState* query) {
+                      KernelScratch::Slot& out, const QueryState* query, size_t sample_rows) {
   CancelCheck check(query);
   const auto input = quantile.fields.front()->type;
   auto* resource = out.values.get_allocator().resource();
@@ -210,9 +305,7 @@ void EvaluateQuantile(const BoundExpr& quantile, const Vector& collected, uint64
     using T = decltype(kind);
     std::pmr::vector<T> values(resource);
     for_each([&](uint64_t row, std::string_view bytes) {
-      values.resize(bytes.size() / sizeof(T));
-      std::memcpy(values.data(), bytes.data(), values.size() * sizeof(T));
-      const auto position = Select(quantile, values, check);
+      const auto position = SelectNumbers(quantile, bytes, values, check, sample_rows);
       const auto lower = CollectedLane(values[position.lower]);
       const auto value = quantile.op == Op::QuantileDisc
           ? lower : Interpolate(quantile, position, lower, CollectedLane(values[position.upper]));
