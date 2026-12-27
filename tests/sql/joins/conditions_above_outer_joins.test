@@ -107,21 +107,43 @@ SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND 10 // a.x > 1 JOIN c ON ((a.x = 1
 ----
 division by zero
 
-# DuckDB does not get to the row where x is 0, because the OR drops it first.
-skipif duckdb
-statement error Invalid
+# The division fails only for a row that ON drops, or that the rest of an arm of OR drops.
+query rowsort
 SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) WHERE 10 // a.x > 1
 ----
-division by zero
+k int64
+1
+4
+4
 
-statement error Invalid
+# DuckDB divides before it looks at the rest of the arm.
+skipif duckdb
+query
 SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = 0 AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)
+----
+k int64
+1
+
+query rowsort
+SELECT a.k FROM a, c WHERE ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) AND 10 // (a.x * c.k) > 0
+----
+k int64
+1
+4
+4
+
+# Here it fails for a row that they keep.
+statement error Invalid
+SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) WHERE 10 // (a.x - 1) > 1
 ----
 division by zero
 
-# The OR says what x is, but a filter with that would leave out the row for which the other condition fails. DuckDB has the filter.
-skipif duckdb
 statement error Invalid
-SELECT a.k FROM a, c WHERE ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) AND 10 // (a.x * c.k) > 0
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = 1 AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)
+----
+division by zero
+
+statement error Invalid
+SELECT a.k FROM a, c WHERE ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) AND 10 // (a.x * c.k - 1) > 0
 ----
 division by zero

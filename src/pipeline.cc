@@ -965,7 +965,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   void BindChoiceScan(ScanProjection& projection) {
     const auto column = choice_->TestedColumn();
     if (!column || !input_->scan || eof_ || !runtime_filters_.empty() ||
-        !std::ranges::all_of(plan_->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })) return;
+        !std::ranges::all_of(plan_->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); })) return;
     const auto source = projection.outputs[*column];
     // An output slot can hold the byte lengths of a string column.
     if (std::ranges::find(projection.byte_lengths, source) != projection.byte_lengths.end()) return;
@@ -2280,11 +2280,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto& right = output[value.right->column];
     if (p.validity.size() || left.validity.size() || right.validity.size() ||
         p.value_width || left.value_width || right.value_width) return false;
+    const auto* const x = left.values.data() + (left.offset + begin) * 8;
+    const auto* const y = right.values.data() + (right.offset + begin) * 8;
+    // The usual way finds out whether such a row passes the filter.
+    if (AnyOverflow(false, false, x, y, count)) return false;
     if (local.accumulators.empty()) local.accumulators.resize(1);
     ProfileScope fused(output_->filter_op, "FilterAggregate.PartialSum", ProfilePhase::Fused);
-    const auto result = FilterSumInt64(p.values.data() + (p.offset + begin) * 8,
-        left.values.data() + (left.offset + begin) * 8,
-        right.values.data() + (right.offset + begin) * 8,
+    const auto result = FilterSumInt64(p.values.data() + (p.offset + begin) * 8, x, y,
         count, predicate.right->value, predicate.op == Op::Less);
     fused.rows = matched = result.count;
     AddExact(local.accumulators[0], result.sum, result.count != 0);
@@ -5499,7 +5501,7 @@ std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
   for (;;) {
     const auto& plan = *probe->plan;
     if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) return {};
-    const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
+    const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); };
     if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) return {};
     const auto* e = plan.values[column].get();
     if (e->type != Type::Int64 && e->type != Type::Int32 && e->type != Type::Date32) return {};
@@ -5965,7 +5967,7 @@ std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan
   const auto& key = sort.order.front();
   const auto& value = *scan.values[key.column];
   if (value.op != Op::Column || !TopKCutoff::Supports(value.type) || !input.scan->CanUseCutoff(value.column)) return {};
-  auto safe = [](const auto& expr) { return IsNonThrowingScanExpr(*expr); };
+  auto safe = [](const auto& expr) { return IsNonThrowingScanExpr(*expr, Overflow::MayHide); };
   if (!std::ranges::all_of(scan.predicates, safe) || !std::ranges::all_of(scan.values, safe)) return {};
   return std::make_shared<TopKCutoff>(value.column, value.type, key, sort.order.size() == 1);
 }
@@ -6057,7 +6059,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   std::vector<bool> needed_output(num_outputs, false);
   for (const auto& key : sort_stage->order) needed_output[key.column] = true;
   for (size_t c = 0; c < num_outputs; ++c) {
-    if (!needed_output[c] && !IsNonThrowingScanExpr(*scan_stage->values[c])) return false;
+    if (!needed_output[c] && !IsNonThrowingScanExpr(*scan_stage->values[c], Overflow::MayHide)) return false;
   }
   const size_t num_physical = input->scan->schema().fields.size();
   std::vector<bool> phase1_physical(num_physical, false), all_physical(num_physical, false);
@@ -6174,7 +6176,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
 
 bool SafeGroupProjection(const BoundExpr& e) {
   if (e.type.has_byte_offsets() || e.type.is_nested()) return e.op == Op::Column || e.op == Op::Literal;
-  return IsNonThrowingScanExpr(e);
+  return IsNonThrowingScanExpr(e, Overflow::MayHide);
 }
 
 // Leave the actual filter, projection and TopK in place. A filter must

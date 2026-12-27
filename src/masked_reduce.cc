@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "masked_reduce.h"
 #include "kernels.h"
+#include "overflow_lanes.h"
 #include <cstring>
 #if defined(__aarch64__) && !defined(QUIXOTE_MASKS_PORTABLE)
 #include <arm_neon.h>
@@ -13,6 +14,8 @@ Int128 SumInt64Avx2(const std::byte*, uint32_t, bool) noexcept;
 std::pair<int32_t, int32_t> MinMaxInt32Avx2(const std::byte*, uint32_t) noexcept;
 SelectedSum FilterSumInt64Avx2(const std::byte*, const std::byte*, const std::byte*,
     uint64_t, int64_t, bool) noexcept;
+bool AnyOverflowAvx2(bool, bool, const std::byte*, const std::byte*, size_t) noexcept;
+std::pair<uint64_t, uint64_t> MagnitudesAvx2(bool, const std::byte*, const std::byte*, size_t) noexcept;
 #endif
 
 int64_t SumInt16(const std::byte* data, uint32_t rows) noexcept {
@@ -125,6 +128,20 @@ SelectedSum FilterSumInt64(const std::byte* predicate, const std::byte* left,
 #endif
   return less ? Reduce<true>(predicate, left, right, rows, value)
               : Reduce<false>(predicate, left, right, rows, value);
+}
+
+bool AnyOverflow(bool subtract, bool is_unsigned, const std::byte* left, const std::byte* right, size_t rows) noexcept {
+#if defined(QUIXOTE_HAS_MASKED_REDUCE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (__builtin_cpu_supports("avx2")) return AnyOverflowAvx2(subtract, is_unsigned, left, right, rows);
+#endif
+  return AnyLeaves<Lanes16>(subtract, is_unsigned, left, right, rows);
+}
+
+std::pair<uint64_t, uint64_t> Magnitudes(bool is_unsigned, const std::byte* left, const std::byte* right, size_t rows) noexcept {
+#if defined(QUIXOTE_HAS_MASKED_REDUCE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (__builtin_cpu_supports("avx2")) return MagnitudesAvx2(is_unsigned, left, right, rows);
+#endif
+  return is_unsigned ? AllBits<Lanes16, true>(left, right, rows) : AllBits<Lanes16, false>(left, right, rows);
 }
 
 bool SupportsMaskedReduction(const BoundPlan& plan) noexcept {

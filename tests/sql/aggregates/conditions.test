@@ -51,7 +51,7 @@ SELECT max(v) AS hi, min(v) AS lo, avg(v) AS a, count(v) AS n FROM t WHERE k > 0
 hi int64             lo int64  a float64              n int64
 9223372036854775807  2         6.148914691236517e+18  3
 
-# A part of a condition that fails counts, although the other part decides.
+# A part of a condition that fails counts for a row that the other part does not decide.
 foreach where "k IN (1, 3) OR i % 0 = 1" "NOT (k IS NULL AND i % 0 = 1)"
 
 statement error Invalid
@@ -61,12 +61,11 @@ division by zero
 
 endloop
 
-# DuckDB does not compute the second part here.
-skipif duckdb
-statement error Invalid
-SELECT k FROM t WHERE i IS NOT NULL OR CAST(i + 300 AS TINYINT) = 1
+query
+SELECT count(*) AS n, count(k) AS k FROM t WHERE i IS NOT NULL OR CAST(i + 300 AS TINYINT) = 1
 ----
-does not fit
+n int64  k int64
+6        4
 
 # A product of three decimals as in TPC-H, whose factors can be too large in a row that is left out.
 statement ok

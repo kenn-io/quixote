@@ -75,13 +75,16 @@ def test_checked_failures_cross_boolean_nodes_without_payload_dependent_nulls():
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.record_batch({"b": pa.array([None, None], pa.bool_()),
             "d": pa.array([None, None], pa.decimal128(38, 0)), "id": [0, 1]}))
-        for expression in [False & comparison, True | comparison, comparison & null,
+        for expression in [True & comparison, False | comparison, comparison & null,
                            comparison | null, ~(comparison & null), (comparison | null).is_null(),
                            overflow.is_not_null()]:
             with pytest.raises(ValueError, match="overflow"):
                 query.select(expression).collect()
             assert runtime.stats()["working_live_bytes"] == 0
             assert runtime.stats()["active_reserved_bytes"] == 0
+        # The other side decides alone.
+        decided = query.select((False & comparison).alias("both"), (comparison | True).alias("one")).collect()
+        assert pa.table(decided).to_pydict() == {"both": [False, False], "one": [True, True]}
         # An independent null operand of a strict comparison masks the failed
         # branch; null tests over strict-null arithmetic still return known values.
         result = query.select(((comparison & null) == null).alias("masked"),

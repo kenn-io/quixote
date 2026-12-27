@@ -230,6 +230,10 @@ inline bool FitsResult(const Accumulator& a, const Type& type) {
 }
 [[noreturn]] void ThrowSumOverflow();
 
+// The first row, or with `errors` all rows, where an operator with `can_overflow` leaves its type.
+std::optional<uint64_t> FindOverflow(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
+                                     uint8_t* errors);
+
 // Up to 2^32 signed or unsigned 32-bit values fit in a matching 64-bit
 // total. Above that count, sum indexes an exact 128-bit total in the arena.
 inline constexpr uint64_t kInlineAverageRows = uint64_t{1} << 32;

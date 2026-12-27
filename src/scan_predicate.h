@@ -16,7 +16,7 @@ struct StringPredicate {
   bool Matches(std::string_view) const;
 };
 
-bool IsNonThrowingScanExpr(const BoundExpr&);
+bool IsNonThrowingScanExpr(const BoundExpr&, Overflow overflow = Overflow::Fails);
 void SplitScanConjunctions(BoundPlan&);
 // The conditions of a filter over rows in memory, with the simple ones on numbers before the first costly one on a text,
 // as far as no error can appear or vanish by that. All others keep their order. Nothing if none moves. Not for a scan of

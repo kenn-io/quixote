@@ -2,6 +2,7 @@
 #include "shared_subplan.h"
 #include "column_pruning.h"
 #include "filter_pushdown.h"
+#include "late_overflow.h"
 #include "host_function.h"
 #include "iterate.h"
 #include "scan_predicate.h"
@@ -708,6 +709,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   auto [root, producers] = BuildPlan(data, collect, contexts);
+  ComputeOverflowsAboveJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
   UseSemiJoins(root, producers);

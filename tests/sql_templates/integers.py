@@ -1,5 +1,4 @@
-"""Operators and casts of whole numbers, against Python's arithmetic. DuckDB would not do: it fails where Quixote goes around at the
-end of a type."""
+"""Operators and casts of whole numbers, against Python's arithmetic. DuckDB would not do: it gives NULL for a division by zero."""
 import functools
 import math
 
@@ -30,19 +29,19 @@ def operators(kind):
     around = lambda x: (x - low) % (high - low + 1) + low  # noqa: E731
     fits = lambda x: x if low <= x <= high else None  # noqa: E731
     always = {
-        "a + b": lambda a, b: around(a + b), "a - b": lambda a, b: around(a - b), "a * b": lambda a, b: around(a * b),
         "a & b": lambda a, b: a & b, "a | b": lambda a, b: a | b, "xor(a, b)": lambda a, b: a ^ b,
         "a >> b": lambda a, b: a >> b if 0 <= b < bits else 0,
         "a / b": lambda a, b: float(a) / float(b) if b else math.copysign(math.inf, a) if a else math.nan,
         "a < b": lambda a, b: a < b, "a <= b": lambda a, b: a <= b, "a = b": lambda a, b: a == b, "a <> b": lambda a, b: a != b}
     fails = {
+        "a + b": lambda a, b: fits(a + b), "a - b": lambda a, b: fits(a - b), "a * b": lambda a, b: fits(a * b),
         "a % b": lambda a, b: a - b * quotient(a, b) if b else None, "a // b": lambda a, b: fits(quotient(a, b)) if b else None,
         "a << b": lambda a, b: None if a < 0 or b < 0 or a and b >= bits else fits(a << (b if a else 0))}
     alone = {"~a": lambda a, b: around(~a), "sign(a)": lambda a, b: (a > 0) - (a < 0), "round(a)": lambda a, b: a, "floor(a)": lambda a, b: a}
-    alone |= {f"trunc(a, {-n})": lambda a, b, tens=10**n: tens * quotient(a, tens) for n in (1, 3, 18, 19, 20)} | ({"-a": lambda a, b: around(-a)} if low else {})
+    alone |= {f"trunc(a, {-n})": lambda a, b, tens=10**n: tens * quotient(a, tens) for n in (1, 3, 18, 19, 20)}
     # A half goes away from zero.
     rounds = {f"round(a, {-n})": lambda a, b, tens=10**n: fits(tens * quotient(a + (tens // 2 if a > 0 else -tens // 2), tens)) for n in (1, 2, 4, 9, 18, 19, 20)}
-    return always, fails, alone, {"abs(a)": lambda a, b: fits(abs(a))} | rounds
+    return always, fails, alone, {"abs(a)": lambda a, b: fits(abs(a))} | ({"-a": lambda a, b: fits(-a)} if low else {}) | rounds
 
 
 def result(expression, kind):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Simple conditions of a WHERE can run before a costly one, and the statistics of a file count for all of them. Neither the
-answer nor an error may depend on how they are written, except that a condition protects those after it from the rows that
-it drops."""
+answer nor an error may depend on how they are written: an error counts only for a row that all the other conditions
+let through."""
 import itertools
 import os
 
@@ -57,14 +57,20 @@ def test_the_answer_does_not_depend_on_the_order(table):
     ("regexp_matches(digits, '^[0-9]+$') AND CAST(digits AS INTEGER) < 3", [1, 2]),
     ("length(digits) <> 4 AND CAST(digits AS INTEGER) < 3 AND id > 1", [2]),
     ("regexp_matches(digits, '^[0-9]+$') AND CAST(digits AS INTEGER) < 12 AND mode = 'SHIP' AND id > 1", [2, 6]),
-    # A cheap condition after the one that fails does not keep them away.
-    ("CAST(digits AS INTEGER) < 3 AND digits <> 'none'", None),
-    ("CAST(digits AS INTEGER) < 3 AND id < 0", None),
+    # So does one after the cast, whether it is cheap or not.
+    ("CAST(digits AS INTEGER) < 3 AND digits <> 'none'", [1, 2]),
+    ("CAST(digits AS INTEGER) < 3 AND id < 0", []),
     ("regexp_matches(words, 'x') AND id < 0 AND CAST(digits AS INTEGER) < 3", []),
-    ("id >= 0 AND CAST(digits AS INTEGER) < 3 AND id < 0 AND mode = 'AIR'", None),
+    ("id >= 0 AND CAST(digits AS INTEGER) < 3 AND regexp_matches(digits, '^[0-9]+$') AND mode = 'RAIL'", [1]),
+    ("CAST(digits AS INTEGER) < 3 AND 10 // (id % 5) > 4 AND digits <> 'none' AND id % 5 > 0", [1, 2]),
+    # And one that could fail itself.
+    ("CAST(digits AS INTEGER) < 3 AND 10 // (id + 1) < 0", []),
+    ("10 // (id + 1) < 0 AND CAST(digits AS INTEGER) < 3", []),
+    ("CAST(digits AS INTEGER) < 3 AND 10 // (id % 5) > 4", None),
+    ("CAST(digits AS INTEGER) < 3 AND mode <> 'AIR'", None),
     ("id < 5 AND upper(mode) <> 'AIR' AND CAST(digits AS INTEGER) < 3", [1, 2]),
 ])
-def test_errors_stay_as_they_are(table, where, rows):
+def test_an_error_needs_a_row_that_no_other_condition_drops(table, where, rows):
     if rows is None:
         with pytest.raises(ValueError, match="(?i)cast|convert|integer"):
             table(where)
@@ -99,6 +105,3 @@ def test_pages_are_left_out_behind_a_costly_condition(tmp_path):
         first = pruned("id < 600 AND length(mode) > 2")
         assert first > 0
         assert pruned("length(mode) > 2 AND id < 600") == first
-        # The cast has to see every row, because it can fail on one.
-        with pytest.raises(ValueError, match="(?i)cast|convert|integer"):
-            pruned("CAST(digits AS INTEGER) >= 0 AND id < 0")

@@ -73,8 +73,8 @@ fit the query budget together with its result, or the query raises
 
 | Type | Operations and limits |
 | --- | --- |
-| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Sums return Int64. |
-| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Sums return UInt64. Unsigned negation requires a cast. |
+| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation raise an error if the result does not fit into its type. Sums return Int64. |
+| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication raise an error if the result does not fit into its type. Sums return UInt64. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
@@ -87,11 +87,26 @@ fit the query budget together with its result, or the query raises
 | Map | Ordered key-value pairs with required keys. Values can be nullable. |
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
 
+The sum of two Int32 columns is an Int32, so a query that adds 1 to 2,147,483,647 there
+fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Type.int64) + qe.col("b")`,
+or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
+it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
+
+There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
+Three forms can fail all the same, and a larger type avoids it in each of them:
+
+- A condition is tested as soon as the tables that it reads are joined. So it can fail on a
+  row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
+- A subquery that sorts, has a `UNION ALL` or gives `a + b > 0` can compute this for all its
+  rows, also for those that a join outside of it drops.
+- A `CASE` around a column that a subquery computes can come too late.
+
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
 cast the values first: `qe.col("x").cast(qe.Type.decimal128(38, 0)).sum()`. The error always comes if
 the answer depends on such a total: because it is in the result, decides which groups come
-first, or is read by `HAVING`. A total of any other group can cause it, but need not.
+first, or is read by `HAVING`. Any other total can cause it, but need not: that of a
+group that a later step drops, or one that no later step reads.
 
 A null list and an empty list are distinct. List length counts null elements.
 Python and C++ count the elements of a list in two ways, and SQL only from 1. A
@@ -185,16 +200,16 @@ digits as its type allows. A value with more digits is taken as it is, and a que
 that cannot compute with it exactly raises an error. This can happen even for a
 row that a join would leave out. Cast such a column to a type with 38 digits first.
 
-Quixote chooses the order of the conditions of a filter. If one of them leaves a row
-out, an error of another one for that row may not appear. For example,
-`length(s || s) > 0` fails for a text of more than 1 GiB, unless a condition such as
-`id < 5` has left out its row.
+An error in one condition of a filter does not count for a row that another one drops,
+wherever they stand. So `10 // x > 2 AND x <> 0` never fails. In the same way, an error in one
+argument of `&` or `|` (`AND` or `OR` in SQL) does not count if the other decides alone, as in
+`CASE WHEN x <> 0 AND 10 // x > 2 THEN 1 END`. An error that is not about one value, such as too
+little memory, always counts.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
 `false & null` is false and `true | null` is true. Other combinations with null
-return null. Boolean operations evaluate both arguments, so an error in either
-argument can fail the query.
+return null.
 
 `if_else(condition, yes, no)` selects `yes` for true and `no` for false or null.
 Decimal branches use a common scale and can include integer literals. A selected
