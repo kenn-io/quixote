@@ -5074,22 +5074,26 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
          (!sel.having || own_rows(*sel.having));
 }
 
-// Whether a subquery in the SELECT list or ORDER BY has an aggregate that belongs to this query, with the tables `own`. It
-// can read `outer` too. Without GROUP BY this query is a total then, as with an aggregate that stands there itself.
-bool AggregatesFurtherIn(PlannerState& st, const OuterReads& reads, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer) {
+// Whether a query without GROUP BY, with the tables `own`, has an aggregate in its SELECT list or ORDER BY. It then gives one
+// row, whatever it reads. The aggregate can stand in a subquery there, and read `outer` too: it belongs to the nearest query
+// that has one of its columns.
+bool IsTotal(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by, const std::vector<ColumnRef>& own,
+             const std::vector<ColumnRef>& outer) {
   auto scope = own;
   scope.insert(scope.end(), outer.begin(), outer.end());
   bool found = false;
   const auto look = [&](const ExprAst& e) {
+    found = found || ContainsAggregate(e);
     ForEachSubquery(e, [&](const ExprAst& ast) {
+      if (found) return;
       (void)ReplaceOuterParts(st, ast.subquery, scope, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
         if (IsAggregateCall(part)) ForEachColumn(part, [&](const ExprAst& c) { found = found || ScopeHas(own, c); });
         return std::nullopt;
       });
     });
   };
-  for (const auto& it : reads.sel.items) look(it.expr);
-  for (const auto& o : reads.order_by) look(o.expr);
+  for (const auto& it : sel.items) look(it.expr);
+  for (const auto& o : order_by) look(o.expr);
   return found;
 }
 
@@ -5145,9 +5149,7 @@ class JoinableSubquery {
     if (reads.columns.empty()) return;
     // Also those that EXISTS does not evaluate: with an aggregate of its own the subquery always has a row.
     ForEachClause(reads.sel, reads.order_by, [&](const ExprAst& e) { RefuseOuterAggregates(st, e, *from); });
-    // EXISTS would join without a look at the SELECT list. A total has a row for each outer row, with a match or not.
-    if (!reads.further_in && JoinsByEquality(query(), reads.sel, *from, rel.columns, use) &&
-        (use != SubqueryUse::Existence || !AggregatesFurtherIn(st, reads, *from, rel.columns))) {
+    if (!reads.further_in && JoinsByEquality(query(), reads.sel, *from, rel.columns, use)) {
       columns_ = *from;
       return;
     }
@@ -5476,9 +5478,7 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   // Outer references are bound once, here; every later step binds them by physical name.
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), *own, rel.columns);
   // As in ordinary SELECT, an aggregate in the select list or ORDER BY makes one global group.
-  bool ungrouped_aggregate = false;
-  for (const auto& it : sel.items) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(it.expr);
-  for (const auto& o : sub.order_by) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(o.expr);
+  const bool ungrouped_aggregate = IsTotal(st, sel, sub.order_by, *own, rel.columns);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, *own, rel.columns);
   Relation inner = joinable.PlanRows(split.inner_only);
@@ -6074,9 +6074,7 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
   }
 
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), *own, rel.columns);
-  bool ungrouped_aggregate = false;
-  for (const auto& it : sel.items) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(it.expr);
-  for (const auto& o : sub.order_by) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(o.expr);
+  const bool ungrouped_aggregate = IsTotal(st, sel, sub.order_by, *own, rel.columns);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, *own, rel.columns);
   Relation inner = joinable.PlanRows(split.inner_only);

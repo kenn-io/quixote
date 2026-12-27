@@ -53,12 +53,26 @@ id int32
 1
 2
 
-# An aggregate that reads both queries belongs to the inner one, too. No subquery can have it yet. DuckDB can.
-skipif duckdb
-statement error NotImplemented
-SELECT id FROM o WHERE EXISTS (SELECT (SELECT max(p.b + o.id)) FROM p WHERE p.a = o.id)
+# An aggregate that reads both queries belongs to the inner one, too.
+query
+SELECT id FROM o WHERE EXISTS (SELECT (SELECT max(p.b + o.id)) FROM p WHERE p.a = o.id) ORDER BY id
 ----
-belongs to the outer query, which is not supported
+id int32
+1
+2
+
+# Nobody reads the total, so it cannot be too large. A column that is in no aggregate is still a mistake.
+query
+SELECT id, EXISTS (SELECT (SELECT sum(p.b + 9223372036854775800)) FROM p WHERE p.a = o.id) AS e FROM o ORDER BY id
+----
+id int32  e boolean
+1         true
+2         true
+
+statement error Invalid
+SELECT id FROM o WHERE EXISTS (SELECT p.b, (SELECT sum(p.b)) FROM p WHERE p.a = o.id)
+----
+must appear in the GROUP BY clause
 
 # Two levels down.
 query
