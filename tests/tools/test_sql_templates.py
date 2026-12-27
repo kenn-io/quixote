@@ -1,5 +1,6 @@
 """The files that tests/sql_templates writes. The test program checks what is in them."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import sys
 import pytest
 
 ROOT = Path(__file__).parents[2]
+SHORT = "52111579213"  # Refuses few of its first statements in table_changes/random_merges.
 
 
 def generate(folder, *options, root=ROOT):
@@ -16,11 +18,15 @@ def generate(folder, *options, root=ROOT):
 
 
 def test_a_seed_gives_the_same_files(tmp_path):
-    (first, files), (_, same), (_, other) = (generate(tmp_path / name, "--no-duckdb", "--seed", seed) for name, seed in (("a", "7"), ("b", "7"), ("c", "8")))
+    (first, files), (_, same), (_, other) = (generate(tmp_path / name, "--no-duckdb", "--seed", seed) for name, seed in (("a", SHORT), ("b", SHORT), ("c", "8")))
     assert first.returncode == 0, first.stderr
     assert files == same and files.keys() == other.keys() and all(files[name] != other[name] for name in files)
     # Without DuckDB, the test program compares a query with a plain run of it. Python's own answers are there all the same.
     assert "query same\n" in files["outer_joins/using.test"] and "query same\n" not in files["integers/bigint.test"]
+    # A template that draws its statements goes on until it has enough of each kind.
+    merges = files["table_changes/random_merges.test"]
+    changed = len(re.findall(r"^statement count [1-9]", merges, re.MULTILINE))
+    assert min(merges.count("statement error Invalid\n"), merges.count("statement count 0\n"), changed) > 10
 
 
 def test_duckdb_answers(tmp_path):
