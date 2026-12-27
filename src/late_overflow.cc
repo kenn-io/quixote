@@ -29,6 +29,13 @@ bool IsNullOfNulls(const BoundExpr& e) {
   }
 }
 
+// Whether the expression has no more than `room` nodes, where a shared one counts each time.
+bool IsShort(const BoundExpr& e, int& room) {
+  CheckStack();
+  return --room >= 0 && (!e.left || IsShort(*e.left, room)) && (!e.right || IsShort(*e.right, room)) &&
+         (!e.otherwise || IsShort(*e.otherwise, room)) && std::ranges::all_of(e.fields, [&](const auto& field) { return IsShort(*field, room); });
+}
+
 ExprPtr ColumnAt(const Field& field, size_t column) {
   return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, column});
 }
@@ -177,7 +184,9 @@ class Mover {
     std::shared_ptr<BoundPlan> plan;
     for (size_t c = 0; c < side.had; ++c) {
       const auto& value = stage.values[c];
-      if (stays[first + c] || !OnlyOverflows(*value) || value->type.is_nested() || (nulls && !IsNullOfNulls(*value))) continue;
+      // Many joins one above the other could otherwise double what is in it each time, as in x + x.
+      int room = 100;
+      if (stays[first + c] || !IsShort(*value, room) || !OnlyOverflows(*value) || value->type.is_nested() || (nulls && !IsNullOfNulls(*value))) continue;
       if (!plan) {
         plan = std::make_shared<BoundPlan>(stage);
         side.moved.resize(side.had);

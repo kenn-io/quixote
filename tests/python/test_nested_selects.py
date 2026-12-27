@@ -63,6 +63,19 @@ def test_many_levels_of_subqueries(session, source, step):
     assert session.sql(query).to_arrow().to_pydict() == {"k": EXPECTED[step]}
 
 
+@pytest.mark.parametrize("level", [
+    "SELECT a.k + a.k AS k, a.x FROM ({}) AS a JOIN {} AS b ON b.x = a.x",
+    "SELECT a.k + a.k AS k, a.x FROM ({}) AS a UNION ALL SELECT k, x FROM {} WHERE x > 5",
+], ids=["joins", "unions"])
+def test_many_levels_with_a_step_between(session, source, level):
+    # A sum that can overflow is computed above a join, and a condition on it below a UNION ALL.
+    query = f"SELECT k, x FROM {source}"
+    for _ in range(40):
+        query = level.format(query, source)
+    rows = session.sql(f"SELECT k FROM ({query}) AS q WHERE k > 0 AND x < 3 ORDER BY x").to_arrow()
+    assert rows.to_pydict() == {"k": [2**40, 2 * 2**40, 3 * 2**40]}
+
+
 def test_a_cast_of_a_struct_below_many_levels(session, source):
     # The cast can fail, so it stays an expression, but what it reads gets a stage of its own. The
     # copy that reads the stage has to convert the fields as before.
