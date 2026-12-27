@@ -23,7 +23,7 @@ def options(file):
 
     number = 0
     for number, option in enumerate(REPLACE):
-        file.statement(f"COPY (SELECT {number} AS a) TO '{FILE}' {option}", theirs=False)
+        file.statement(f"COPY (SELECT {number} AS a) TO '{FILE}' {option}", duckdb=False)
         see(number)
     for value in KEEP:
         # Each system has its own words for a file that exists.
@@ -45,7 +45,7 @@ def options(file):
         see(number)
     for value in KEEP:
         name = f"new{KEEP.index(value)}"
-        file.statement(f"COPY (SELECT 1 AS a) TO '${{folder}}/{name}.parquet' (OVERWRITE {value})", theirs=False)
+        file.statement(f"COPY (SELECT 1 AS a) TO '${{folder}}/{name}.parquet' (OVERWRITE {value})", duckdb=False)
         file.query(f"SELECT a FROM '${{folder}}/{name}.parquet'", ["a int64"], [(1,)])
     # An error says where the option stands.
     statement = "COPY (SELECT 1 AS a) TO 'x.parquet' ("

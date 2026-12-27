@@ -1,8 +1,7 @@
-"""WHERE above an outer join: which conditions go below it, and which make it an inner join."""
-import datetime as dt
+"""The plan of WHERE above an outer join: which conditions go below it, and which make it an inner join. The answers are in
+tests/sql_templates/outer_joins.py."""
 import re
 
-import duckdb
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -14,9 +13,7 @@ TABLES = {
     "a": pa.table({"k": pa.array([1, 2, 2, 3, 4, None, 7], INT), "x": pa.array([1, 0, 5, None, 3, 2, 0], INT),
                    "s": ["1", "2", "x", None, "4", "5", "6"]}),
     "b": pa.table({"k": pa.array([1, 2, 3, 3, 5, None, 8], INT), "y": pa.array([0, 1, None, 4, 2, 3, 0], INT),
-                   "t": ["p", "2", "q", None, "5", "6", "z"],
-                   "d": [dt.date(2024, 1, 1), None, dt.date(2024, 5, 1), dt.date(2023, 1, 1), dt.date(2024, 2, 2), None,
-                         dt.date(2020, 1, 1)]}),
+                   "t": ["p", "2", "q", None, "5", "6", "z"]}),
     "c": pa.table({"k": pa.array([1, 3, 3, 5, 9, None], INT), "z": pa.array([2, 0, 7, None, 1, 4], INT)}),
     "small": pa.table({"k": pa.array([1, 2, 3, None, -4], pa.int32()), "x": pa.array([1, 0, 5, 2, 3], INT)}),
     "p": pa.table({"id": pa.array([1, 2, 3, 4, 5], INT), "x": pa.array([5, 0, None, 2, 7], INT)}),
@@ -31,80 +28,8 @@ def session():
         yield s
 
 
-@pytest.fixture(scope="module")
-def db():
-    with duckdb.connect(config={"threads": 1}) as con:
-        for name, table in TABLES.items():
-            con.register(name, table)
-        yield con
-
-
 def rows(session, sql):
     return sorted((tuple(r.values()) for r in session.sql(sql).collect().to_arrow().to_pylist()), key=repr)
-
-
-def answer(run, sql):
-    """The rows in a fixed order, or None if a cast or a division failed on a row. No other error is expected."""
-    try:
-        return sorted(run(sql), key=repr)
-    except (ValueError, duckdb.ConversionException, duckdb.InvalidInputException) as error:
-        if ("CAST(" in sql or "//" in sql) and re.search("invalid cast|integer division|Could not convert|Division by zero", str(error)):
-            return None
-        raise AssertionError(sql) from error
-
-
-def check(session, db, statements):
-    different = []
-    for sql, reference in (s if isinstance(s, tuple) else (s, s) for s in statements):
-        found = answer(lambda q: rows(session, q), sql)
-        expected = answer(lambda q: db.execute(q).fetchall(), reference)
-        # Either engine can leave out a row before another condition fails on it.
-        if found != expected and None not in (found, expected):
-            different.append((sql, found, expected))
-    assert not different, f"{len(different)} differ, such as {different[0]}"
-
-
-OF_A = ["a.x > 1", "a.x IS NULL", "a.k IN (1, 3, 7)", "coalesce(a.x, 9) > 4", "CAST(s AS INTEGER) > 1", "10 // a.x > 2"]
-OF_B = ["b.y > 0", "b.y IS NULL", "b.k IS NULL", "b.y IS NOT NULL", "NOT (b.y IS NULL)", "b.y NOT IN (1, 2)", "coalesce(b.y, 0) = 0",
-        "CASE WHEN b.y > 0 THEN false ELSE true END", "b.y IS DISTINCT FROM 1", "(b.y > 0) IS NULL", "(b.y > 0) IS NOT TRUE",
-        "b.y > 0 OR b.y < 0", "b.y > 0 OR b.y IS NULL", "b.y > 0 AND t IS NULL", "b.y BETWEEN 0 AND 2", "5 BETWEEN b.y AND 9",
-        "greatest(b.y, 0) = 0", "concat(t, 'x') = 'x'", "nullif(b.y, 0) > 1", "TRY_CAST(t AS INTEGER) IS NULL",
-        "CAST(t AS INTEGER) > 1", "10 // b.y > 2", "lower(t) LIKE 'q%'", "year(b.d) = 2024", "b.d >= DATE '2024-01-01'",
-        # The planner simplifies these until they read no column.
-        "(b.y IN (NULL)) IS NULL", "NOT ((b.y NOT IN (NULL)) IS NOT NULL)"]
-
-
-@pytest.mark.parametrize("kind", ["SEMI", "ANTI"])
-def test_semi_and_anti_joins(session, db, kind):
-    constant = ["false", "NULL", "true"]
-    check(session, db, [
-        *(f"SELECT * FROM a {kind} JOIN b {on} WHERE {c}" for on in ("ON a.k = b.k AND b.y > 0", "USING (k)")
-          for c in [*OF_A, *constant, "a.x > 0 AND false"]),
-        # DuckDB has no RIGHT SEMI JOIN. It is a SEMI JOIN with its tables the other way round.
-        *((f"SELECT * FROM a RIGHT {kind} JOIN b ON a.k = b.k AND a.x > 0 WHERE {c}",
-           f"SELECT * FROM b {kind} JOIN a ON a.k = b.k AND a.x > 0 WHERE {c}") for c in [*OF_B, *constant, "b.y > 0 AND NULL"]),
-        # A column that an earlier USING merged is not one of this join.
-        *(f"SELECT * FROM a {outer} JOIN b USING (k) {kind} JOIN (SELECT z AS x, k AS w FROM c) q USING (x) WHERE {c}"
-          for outer in ("INNER", "LEFT", "RIGHT", "FULL") for c in ["k = 1", "k = 2", "k IS NULL", "x = 1", "k > 1 AND b.y > 0", *constant]),
-        *(f"SELECT * FROM a {kind} JOIN (SELECT z AS x FROM c) q USING (x) LEFT JOIN b USING (k) WHERE {c}"
-          for c in ["k = 1", "k = 4 AND b.y IS NULL", "b.y > 0"]),
-    ])
-
-
-def test_other_places(session, db):
-    check(session, db, [
-        # Types that differ, so the merged column is not the one of either side.
-        *(f"SELECT * FROM {tables} USING (k) WHERE {c}" for tables in ("small a LEFT JOIN b", "b RIGHT JOIN small a", "b FULL JOIN small a")
-          for c in ("k = 2", "k IS NULL", "k < 2.5 AND x > 0", "k > 0 AND b.y IS NULL")),
-        *(f"SELECT * FROM a {kind} JOIN b USING (k) WHERE {c}" for kind in ("SEMI", "ANTI") for c in ("a.x > 1", "10 // a.x > 2")),
-        # Groups on a declared key, which can move below the join.
-        *(f"SELECT p.id, count(*), count(z), max(z) FROM p LEFT JOIN (SELECT k, z FROM c UNION ALL SELECT k, y FROM b) m ON p.id = m.k "
-          f"WHERE {c} GROUP BY p.id" for c in ("x > 1", "x > 1 AND z > 0", "z IS NULL", "x > z")),
-        *(f"SELECT k, (SELECT count(*) FROM a LEFT JOIN b ON a.k = b.k WHERE {c}) FROM c"
-          for c in ("b.k = c.k", "a.x > c.z", "a.k = c.k AND b.y IS NULL", "b.k = c.k AND a.x > 0")),
-        *(f"SELECT a.k, b.y, l.v FROM a LEFT JOIN b ON a.k = b.k, LATERAL (SELECT max(z) AS v FROM c WHERE c.k = a.k) l WHERE {c}"
-          for c in ("a.x > 1", "b.y > 0", "l.v > 1 AND b.y IS NULL")),
-    ])
 
 
 def plan(session, sql):

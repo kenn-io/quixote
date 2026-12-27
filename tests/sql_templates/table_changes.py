@@ -117,7 +117,7 @@ def see(file, kept, added=(), names=NAMES):
 def updates(file):
     for sql, count, rows in UPDATES:
         start(file)
-        file.statement(sql, count, theirs=False)
+        file.statement(sql, count, duckdb=False)
         see(file, rows)
 
 
@@ -126,7 +126,7 @@ def merges(file):
     file.statement("INSERT INTO s VALUES (2, 200), (NULL, 300), (5, 500)")
     for sql, count, kept, added in MERGES:
         start(file)
-        file.statement(sql, count, theirs=False)
+        file.statement(sql, count, duckdb=False)
         see(file, kept, added)
     start(file)
     file.statement("CREATE VIEW seen AS SELECT * FROM t")
@@ -152,7 +152,7 @@ def conflicts(file):
     for change, kept in changes.items():
         # Only rows that change something count. New rows are all added, also with equal keys.
         start(file)
-        file.statement(f"{JOIN}WHEN MATCHED AND s.v = 200 THEN DO NOTHING WHEN MATCHED THEN {change} WHEN NOT MATCHED AND k = 5 THEN INSERT (k, v) VALUES (k, v)", 3, theirs=False)
+        file.statement(f"{JOIN}WHEN MATCHED AND s.v = 200 THEN DO NOTHING WHEN MATCHED THEN {change} WHEN NOT MATCHED AND k = 5 THEN INSERT (k, v) VALUES (k, v)", 3, duckdb=False)
         see(file, kept, [(5, 500, None), (5, 501, None)])
 
     # Only rows of a clause can fail in it.
@@ -160,7 +160,7 @@ def conflicts(file):
     file.statement("CREATE TABLE raw (k INTEGER, x VARCHAR)")
     file.statement("INSERT INTO raw VALUES (1, 'word'), (2, '7'), (8, '8'), (9, 'text')")
     file.statement("MERGE INTO t USING raw ON t.k = raw.k WHEN MATCHED AND x = 'word' THEN UPDATE SET note = x WHEN MATCHED AND CAST(x AS INTEGER) > 5 THEN UPDATE SET v = CAST(x AS INTEGER) "
-                   "WHEN NOT MATCHED AND x = 'text' THEN INSERT (k, note) VALUES (raw.k, x) WHEN NOT MATCHED THEN INSERT (k, v) VALUES (raw.k, CAST(x AS INTEGER))", 4, theirs=False)
+                   "WHEN NOT MATCHED AND x = 'text' THEN INSERT (k, note) VALUES (raw.k, x) WHEN NOT MATCHED THEN INSERT (k, v) VALUES (raw.k, CAST(x AS INTEGER))", 4, duckdb=False)
     see(file, [(1, 10, "word"), (2, 7, "b"), N, C], [(8, 8, None), (9, None, "text")])
 
     # Subqueries see the table as it was. There are two names for 3, but only the row without a key gets to the last one.
@@ -170,7 +170,7 @@ def conflicts(file):
     name = "(SELECT name FROM names n WHERE n.k = {}.k)"
     file.statement(f"{JOIN}WHEN MATCHED AND EXISTS (SELECT 1 FROM names n WHERE n.k = s.k) THEN UPDATE SET v = (SELECT max(v) FROM t), note = {name.format('t')} "
                    f"WHEN NOT MATCHED AND s.k IN (SELECT k FROM names) THEN INSERT VALUES (s.k, (SELECT count(*) FROM t q WHERE q.k < s.k), {name.format('s')}) "
-                   f"WHEN NOT MATCHED BY SOURCE AND t.k IS NULL THEN UPDATE SET note = {name.format('t')}", 3, theirs=False)
+                   f"WHEN NOT MATCHED BY SOURCE AND t.k IS NULL THEN UPDATE SET note = {name.format('t')}", 3, duckdb=False)
     see(file, [A, (2, 40, "two"), (None, 30, None), C], [(5, 3, "five")])
 
 
@@ -185,7 +185,7 @@ def store(file, name, rows):
     parts = [rows[a:b] for a, b in zip([0, *cuts], [*cuts, len(rows)])]
     file.statement(f"CREATE OR REPLACE TABLE {name} AS " + " UNION ALL ".join(
         f"SELECT k::INTEGER AS k, v::INTEGER AS v FROM (VALUES {', '.join(f'({text(k)}, {text(v)})' for k, v in part)}) x(k, v)" if part else "SELECT 1::INTEGER AS k, 1::INTEGER AS v WHERE false"
-        for part in parts), theirs=False)
+        for part in parts), duckdb=False)
 
 
 SET = {"k": lambda k, v: k, "v * 2 + 1": lambda k, v: nullable(lambda v: v * 2 + 1)(v), "k + v": nullable(int.__add__), "coalesce(v, -1)": lambda k, v: -1 if v is None else v, "NULL": lambda k, v: None}
@@ -209,7 +209,7 @@ def random_updates(file):
                 values = {c: random.choice(list(SET.items())) for c in random.sample([0, 1], random.randrange(1, 3))}
                 sql = "UPDATE t SET " + ", ".join(f"{'kv'[c]} = {value}" for c, (value, _) in values.items())
                 rows = [tuple(values[c][1](*row) if c in values else row[c] for c in (0, 1)) if fits(*row) else row for row in rows]
-            file.statement(f"{sql} WHERE {where}", count, theirs=False)
+            file.statement(f"{sql} WHERE {where}", count, duckdb=False)
             see(file, rows, names=NAMES[:2])
 
 
@@ -279,7 +279,7 @@ def random_merges(file):
         store(file, "s", source)
         sql, result = f"MERGE INTO t USING s ON {on} {clauses}", merged(target, source, joins, kinds)
         if result:
-            file.statement(sql, result[0], theirs=False)
+            file.statement(sql, result[0], duckdb=False)
         else:
             file.refused("Invalid", "more than one row", sql)
         see(file, *(result[1:] if result else [target]), names=NAMES[:2])

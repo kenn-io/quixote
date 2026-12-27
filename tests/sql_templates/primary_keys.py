@@ -129,7 +129,7 @@ def with_and_without(tables, queries, file):
         file.query(query)
     for name, (_, _, key) in tables.items():
         if key:
-            file.statement(f"ALTER TABLE {name} ADD PRIMARY KEY ({key}) NOT ENFORCED", theirs=False)
+            file.statement(f"ALTER TABLE {name} ADD PRIMARY KEY ({key}) NOT ENFORCED", duckdb=False)
     for query in queries:
         file.query(query)
 
@@ -141,7 +141,7 @@ def carried(file):
     for _ in range(2):
         file.query("SELECT id, f, CAST(f AS VARCHAR) AS shown, name, sum(minutes) AS total FROM people JOIN visits ON id = person GROUP BY id, f, name ORDER BY id",
                    ["id int64", "f float32", "shown utf8", "name utf8", "total int64"], [(1, 0.0, "0.0", "x", 11), (2, float("nan"), "nan", "y", 7)])
-        file.statement("ALTER TABLE people ADD PRIMARY KEY (id) NOT ENFORCED", theirs=False)
+        file.statement("ALTER TABLE people ADD PRIMARY KEY (id) NOT ENFORCED", duckdb=False)
 
 
 def declared(file):
@@ -151,7 +151,7 @@ def declared(file):
                    [(name, "utf8" if name == "name" else "int64", "YES", "PRI" if name in names else "") for name in columns], nosort=True)
 
     def declare(table, columns):
-        file.statement(f"ALTER TABLE {table} ADD PRIMARY KEY ({columns}) NOT ENFORCED", theirs=False)
+        file.statement(f"ALTER TABLE {table} ADD PRIMARY KEY ({columns}) NOT ENFORCED", duckdb=False)
 
     file.table("customer", PEOPLE, [(1, "a"), (2, "b"), (3, "c")])
     file.table("orders", {"oid": "BIGINT"}, [(1,)])
@@ -159,11 +159,11 @@ def declared(file):
     declare("customer", "ID")
     keys("customer", "id")
     # A temporary table of the same name is the one a bare name means.
-    file.statement("CREATE TEMP TABLE customer AS SELECT id, name FROM main.customer WHERE id < 3", theirs=False)
+    file.statement("CREATE TEMP TABLE customer AS SELECT id, name FROM main.customer WHERE id < 3", duckdb=False)
     keys("customer")
     declare("customer", "name, id")
     keys("customer", "id", "name")
-    file.statement("DROP TABLE temp.customer", theirs=False)
+    file.statement("DROP TABLE temp.customer", duckdb=False)
     keys("customer", "id")
     declare("main.orders", "oid")
     keys("orders", "oid", columns=["oid"])

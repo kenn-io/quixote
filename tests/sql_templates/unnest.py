@@ -248,7 +248,7 @@ def answers(queries, file):
     for query in queries:
         file.query(query, whole="int64")
     # A declared key changes no answer. unnest() can repeat a row, and then the key is not unique any more.
-    file.statement("ALTER TABLE t ADD PRIMARY KEY (id) NOT ENFORCED", theirs=False)
+    file.statement("ALTER TABLE t ADD PRIMARY KEY (id) NOT ENFORCED", duckdb=False)
     for query in queries:
         file.query(query, whole="int64")
 
