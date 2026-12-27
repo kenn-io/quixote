@@ -143,17 +143,20 @@ def test_median_and_ordered_text_across_partial_batches(session):
         "m": [b], "joined": [b + c * 1000 + a * 999], "n": [1500.5]}
 
 
-def test_median_fits_one_copy_and_the_selection_scratch(session):
-    # Start the two batches at different offsets. Both span several input steps.
-    values = pa.array(range(80003), pa.int64())
-    chunks = pa.chunked_array([values.slice(40002), values.slice(1, 40001)])
+@pytest.mark.parametrize("contiguous,limit", [(True, "384 KiB"), (False, "1 MiB")])
+def test_median_of_a_slice_with_little_memory(session, contiguous, limit):
+    # The values occupy 625 KiB. Allow selection scratch and, for reordered slices, one copy.
+    values = pa.array(range(80004), pa.int64())
+    part = values.slice(1, 80002)
+    chunks = part if contiguous else pa.chunked_array([part.slice(40001), part.slice(0, 40001)])
     session.register("parts", pa.table({"v": chunks}))
     query = session.sql("SELECT median(v) AS m, quantile_disc(v, 1) AS top, count(*) AS n FROM parts")
-    result = query.collect(memory_limit="1 MiB", profile=True)
+    result = query.collect(memory_limit=limit, profile=True)
     assert pa.table(result).to_pydict() == {"m": [40001.5], "top": [80002], "n": [80002]}
     rows = {op["name"]: (op["rows_in"], op["rows_out"]) for op in result.profile.operators}
     assert rows["TableScan"] == (80002, 80002)
     assert rows["GroupBy"] == (80002, 1)
+    assert values.equals(pa.array(range(80004), pa.int64()))
 
 
 def test_a_fraction_selects_by_its_decimal_value(session):

@@ -333,22 +333,37 @@ bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selec
   }
 }
 
-size_t CollectedColumnWidth(const BoundExpr& aggregate, const Table& table) {
+size_t CollectedColumn::Prepare(const std::shared_ptr<QueryBudget>& budget, const BoundExpr& aggregate, const Table& table) {
   if (aggregate.op != Op::Collect || aggregate.left->op != Op::Column) return 0;
   const auto& type = aggregate.left->type;
   if (type.has_byte_offsets() || type.is_nested()) return 0;
   const auto width = VisitCollectedType(type, [](auto value) { return sizeof(value); });
   if (width * 8 != ValueBitWidth(type)) return 0;
+  const Column* first = nullptr;
+  uint64_t rows = 0;
+  bool contiguous = true;
   for (const auto& batch : table.batches()) {
     const auto& col = Columns(batch)[aggregate.left->column];
     if (col.validity.size() || col.value_width) return 0;
+    if (!batch.num_rows()) continue;
+    if (!first) first = &col;
+    contiguous &= col.values.data() == first->values.data() && col.offset == first->offset + rows &&
+                  col.values.storage().origin == first->values.storage().origin;
+    rows += batch.num_rows();
   }
+  const auto bytes = CheckedSize(rows, width);
+  // One owner on this ledger must already cover the entire slice. Even
+  // adjacent addresses can have independent release callbacks.
+  if (contiguous && first && !first->values.ForeignOwner(budget->state()->ledger.get()).first &&
+      first->offset + rows <= first->values.size() / width)
+    view = first->values.Slice(first->offset * width, bytes);
+  else if (bytes) buffer = MutableBuffer::Allocate(budget, bytes);
   return width;
 }
 
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
-    std::span<Accumulator> state, std::span<DecimalSum> decimals, std::span<MutableBuffer> collected) {
+    std::span<Accumulator> state, std::span<DecimalSum> decimals, std::span<CollectedColumn> collected) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   if (!rows) return;
@@ -373,8 +388,9 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       if (expr.op == Op::Collect && !collected.empty() && collected[c].size()) {
         const auto width = ValueBitWidth(type) / 8;
         assert(!selection && (scratch.place + begin + count) * width <= collected[c].size());
-        std::memcpy(collected[c].data() + (scratch.place + begin) * width,
-                    col.values.data() + (col.offset + begin) * width, count * width);
+        if (!collected[c].view.size())
+          std::memcpy(collected[c].buffer.data() + (scratch.place + begin) * width,
+                      col.values.data() + (col.offset + begin) * width, count * width);
         state[c].count += count;
         continue;
       }
@@ -522,7 +538,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
-    const QueryState* query, std::span<MutableBuffer> collected) {
+    const QueryState* query, std::span<CollectedColumn> collected) {
   return BuildBatch(budget, plan.schema, 1, [&](size_t c) {
     const auto sum = plan.values[c]->op == Op::Sum;
     const bool valid = !sum || state[c].count != 0;

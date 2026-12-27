@@ -261,15 +261,23 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage = false,
     std::optional<Column> row_positions = {});
-// For a column of an unfiltered table that can be collected in place, the number of bytes per row.
-size_t CollectedColumnWidth(const BoundExpr& aggregate, const Table& table);
+// A scalar collection can use a contiguous input range directly. Otherwise
+// the workers fill a buffer, or the merge does if the size is not known yet.
+struct CollectedColumn {
+  Buffer view;
+  MutableBuffer buffer;
+  size_t size() const { return view.size() ? view.size() : buffer.size(); }
+  Buffer Freeze() && { return view.size() ? std::move(view) : std::move(buffer).Freeze(); }
+  // The bytes per row for an unfiltered table, or zero to build partials.
+  size_t Prepare(const std::shared_ptr<QueryBudget>& budget, const BoundExpr& aggregate, const Table& table);
+};
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
-    std::span<Accumulator> state, std::span<DecimalSum> decimals, std::span<MutableBuffer> collected = {});
+    std::span<Accumulator> state, std::span<DecimalSum> decimals, std::span<CollectedColumn> collected = {});
 // A long list or text can take a while to build. With a query, both functions stop when that is cancelled.
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
-    const QueryState* query = nullptr, std::span<MutableBuffer> collected = {});
+    const QueryState* query = nullptr, std::span<CollectedColumn> collected = {});
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
 // Rows for a count of distinct tuples: the keys of the count, and one or zero

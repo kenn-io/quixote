@@ -2596,6 +2596,23 @@ void QuantilesOfGroups() {
   }
 }
 
+void QuantileOfOverlappingSlices() {
+  using namespace quixote::detail;
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime();
+  Session session(runtime);
+  auto owner = std::make_shared<QueryBudget>(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 1 << 20);
+  const int64_t values[] = {-1, 5, 2, 90, 9, 8, 1};
+  const auto data = Buffer::Copy(owner, std::as_bytes(std::span(values)));
+  const auto part = [&](uint64_t start) { return MakeBatch(owner, schema, 2, std::array{Column{data, {}, start}}); };
+  // The same allocation covers all six rows, but 90 is in the gap and 5 and 2 occur twice.
+  auto table = Table::FromBatches(schema, {part(1), part(4), part(1)});
+  const auto v = Col("v");
+  auto result = session.FromTable(table).Select({v.QuantileDisc(1).Alias("top"), v.QuantileDisc(0.25).Alias("q")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{9}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{2}));
+}
+
 // Leave space for one column of three values and its bookkeeping. The
 // second column needs the space the partials of the first one occupied.
 void MergeCollectedWithinBudget() {
@@ -4093,6 +4110,7 @@ int main() {
     RUN(BooleanLogicAndCheckedErrors());
     RUN(AggregateStages());
     RUN(QuantilesOfGroups());
+    RUN(QuantileOfOverlappingSlices());
     RUN(MergeCollectedWithinBudget());
     RUN(QuantileWithLittleScratch());
     RUN(KeptRowsAndPairStatistics());

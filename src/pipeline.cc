@@ -736,8 +736,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     passes_on_ = PassesAllOn(*plan_, input_->schema);
     if (rows) input_rows_ = *rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
-    if (plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
-        [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
       distinct_plan_->operands = DistinctOperands(*plan, *plan_);
@@ -914,6 +912,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);
     FindLongTexts(projection);
     if (plan_->row_limit == 0) eof_ = true;
+    if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
+        [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
   }
 
 #if defined(__APPLE__)
@@ -1623,11 +1623,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             Accumulate(local.scratch, InputPlan(), Columns(batch), 0, batch.num_rows(), {},
                        local.accumulators, local.decimals, collections_);
             local.scratch.place += batch.num_rows();
-            if (output_->scan_op) {
-              output_->scan_op->Input(batch.num_rows());
-              output_->scan_op->Output(batch.num_rows());
-            }
-            if (output_->op) output_->op->Input(batch.num_rows());
+            CountCollectionRows(batch.num_rows());
           }
         }
         if (distinct_) {
@@ -4895,12 +4891,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  // Without keys, a collection is a single LargeBinary value. When every
-  // input row contributes a fixed number of bytes, its position in the
-  // table gives each context a disjoint range to fill.
+  void CountCollectionRows(uint64_t rows) {
+    if (output_->scan_op) {
+      output_->scan_op->Input(rows);
+      output_->scan_op->Output(rows);
+    }
+    if (output_->op) output_->op->Input(rows);
+  }
+
+  // Without keys, a collection is a single LargeBinary value. An unfiltered
+  // table may already have it, or give each context a disjoint range to fill.
   void PrepareCollections() {
     collections_.resize(plan_->values.size());
-    if (!input_->table || replay_ || has_distinct_) return;
+    if (!input_->table || !input_rows_ || replay_ || has_distinct_) return;
+    ProfileScope scan(output_->scan_op);
     // Keep the immutable batches instead of importing each one under the input lock.
     collection_input_.emplace(budget_->state()->ledger, *input_->table, resource_.get());
     if (!plan_->predicates.empty()) return;
@@ -4908,13 +4912,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     bool only_copies = true;
     for (size_t c = 0; c < plan_->values.size(); ++c) {
       const auto& value = *plan_->values[c];
-      const auto width = CollectedColumnWidth(value, *input_->table);
-      if (width) {
-        collections_[c] = MutableBuffer::Allocate(budget_, CheckedSize(input_rows_, width));
-        bytes += width;
-      } else if (value.op != Op::CountRows) only_copies = false;
+      if (const auto width = collections_[c].Prepare(budget_, value, *input_->table)) bytes += width;
+      else if (value.op != Op::CountRows) only_copies = false;
     }
-    if (only_copies && bytes) copy_rows_ = (1 << 20) / bytes;
+    if (!only_copies || !bytes) return;
+    if (std::ranges::any_of(collections_, [](const auto& col) { return col.buffer.size(); })) {
+      copy_rows_ = (1 << 20) / bytes;
+      return;
+    }
+    // Only views and count(*). Nothing remains for the workers to copy.
+    for (const auto& batch : input_->table->batches()) RequireCanonicalBatch(batch);
+    SizeScalarState(locals_.front());
+    for (auto& state : locals_.front().accumulators) state.count = input_rows_;
+    CountCollectionRows(input_rows_);
+    eof_ = true;
   }
 
   // If the final size is unknown, set aside each large partial before
@@ -4947,8 +4958,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (bytes.size() > INT64_MAX - total) throw EngineError(ErrorCode::ResourceLimit, "byte data exceeds 64-bit offsets");
       total += bytes.size();
     });
-    collections_[c] = MutableBuffer::Allocate(budget_, total);
-    auto* out = collections_[c].data();
+    collections_[c].buffer = MutableBuffer::Allocate(budget_, total);
+    auto* out = collections_[c].buffer.data();
     parts([&](std::pmr::string& bytes) {
       std::string_view source = bytes;
       while (!source.empty()) {
@@ -5021,7 +5032,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
-  std::pmr::vector<MutableBuffer> collections_{resource_.get()};
+  std::pmr::vector<CollectedColumn> collections_{resource_.get()};
   std::optional<TableInputLease> collection_input_;
   size_t copy_rows_ = 0;
   // Outlives locals_, whose kept results refer to it.
