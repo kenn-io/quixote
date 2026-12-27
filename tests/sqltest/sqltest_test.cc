@@ -603,7 +603,6 @@ void TestLittleMemory() {
 int main() {
 #ifndef _WIN32
   TestLastWords();  // Before there are other threads, which a new process would not have.
-  TestFolder();
 #endif
   TestStress();
   TestLittleMemory();
@@ -613,6 +612,9 @@ int main() {
   TestStatements();
   TestMistakes();
   TestLoops();
+#ifndef _WIN32
+  TestFolder();
+#endif
   TestValues();
   TestPicture();
   TestOneLine();
