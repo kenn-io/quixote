@@ -177,12 +177,8 @@ def _make_audited_context(
         def limit(self, n: int) -> _TrackedQuery:
             return _wrap_query(queries_by_token[self._tok].limit(n))
 
-        def sort(self, *by, descending=False, nulls_first=False) -> _TrackedQuery:
-            return _wrap_query(
-                queries_by_token[self._tok].sort(
-                    *by, descending=descending, nulls_first=nulls_first
-                )
-            )
+        def sort(self, *by) -> _TrackedQuery:
+            return _wrap_query(queries_by_token[self._tok].sort(*by))
 
         def join(self, other, *args, **kwargs) -> _TrackedQuery:
             if not isinstance(other, _TrackedQuery) or other._tok not in queries_by_token:
