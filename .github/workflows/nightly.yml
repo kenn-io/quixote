@@ -1,7 +1,8 @@
 name: Nightly
 
 # Faults that need two threads to meet in the wrong moment show once in hundreds or thousands of runs. A pull request runs
-# each file of tests/sql once with small limits. This runs them many times.
+# each file of tests/sql once with small limits. This runs them for half an hour, and once other generated files than a pull
+# request does.
 on:
   workflow_dispatch:
   schedule:
@@ -40,15 +41,38 @@ jobs:
           printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
           tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
           uv python install --no-bin 3.14.4
-          uv venv --python 3.14.4
+          uv sync --locked --no-install-project --only-group interop
           uv venv prefix/tools --python 3.14.4
           uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
           for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
       - name: Build the SQL test program
+        id: build
         run: |
-          uv run --no-project python scripts/workspace.py check
+          uv run --no-sync python scripts/workspace.py check
           cmake --preset parquet -DQUIXOTE_BUILD_PYTHON=OFF
           cmake --build --preset parquet --target sqltest
-      - name: Repeat each file with small limits
-        # A file that hangs is stopped after a minute, and its last test is named.
-        run: ctest --preset parquet --no-tests=error -j 4 -R '^sql_(stress|memory)/' --repeat until-fail:1000
+      - name: Run generated files with a new seed
+        run: |
+          echo "The seed is $GITHUB_RUN_ID."
+          uv run --no-sync python tests/sql_templates/generate.py --seed "$GITHUB_RUN_ID" build/generated-sql
+          for mode in "" --stress --little-memory; do build/parquet/sqltest $mode build/generated-sql; done
+      - name: Repeat all files with small limits
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          # A round takes a second or two. One that hangs is stopped after a minute, and the program names the tests that had not ended.
+          repeat() {
+            local rounds=0 end=$((SECONDS + 60 * $2))
+            while ((SECONDS < end)); do
+              if ! timeout --kill-after=5 60 build/parquet/sqltest "$1" tests/sql > round.txt 2>&1; then
+                tail -n 200 round.txt
+                echo "After $rounds good rounds with $1, one failed."
+                return 1
+              fi
+              rounds=$((rounds + 1))
+            done
+            echo "$rounds rounds with $1 passed."
+          }
+          failed=0
+          repeat --stress 20 || failed=1
+          repeat --little-memory 10 || failed=1
+          exit $failed

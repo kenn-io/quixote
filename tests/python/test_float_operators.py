@@ -141,10 +141,11 @@ INTEGERS = {"int8": (-(2**7), 2**7 - 1), "int16": (-(2**15), 2**15 - 1), "uint16
 def test_casts_to_integers(session, kind, to):
     least, greatest = INTEGERS[to]
 
-    def cut(x, y):
-        return math.trunc(x) if math.isfinite(x) and least <= math.trunc(x) <= greatest else None
+    for rounding, whole in {"nearest": round, "truncate": math.trunc}.items():
+        def cast(x, y, whole=whole):
+            return whole(x) if math.isfinite(x) and least <= whole(x) <= greatest else None
 
-    check(session, random.Random(f"{kind} {to}"), kind, lambda a, b: a.cast(getattr(qe.Type, to)), cut, unary=True)
+        check(session, random.Random(f"{kind} {to}"), kind, lambda a, b, r=rounding: a.cast(getattr(qe.Type, to), rounding=r), cast, unary=True)
 
 
 @pytest.mark.parametrize("kind", TYPES)

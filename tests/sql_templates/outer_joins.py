@@ -37,7 +37,7 @@ JOINS = {
 def write(tables, conditions, file):
     for name, (columns, rows) in TABLES.items():
         file.table(name, columns, rows)
-    for one in file.some(1000, tables=tables, kind=["LEFT", "RIGHT", "FULL"], condition=conditions):
+    for one in file.all(tables=tables, kind=["LEFT", "RIGHT", "FULL"], condition=conditions):
         file.query(f"SELECT * FROM {one['tables'].format(one['kind'])} WHERE {one['condition']}")
 
 

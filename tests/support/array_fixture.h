@@ -10,6 +10,9 @@
 
 using Cell = std::optional<int64_t>;
 
+// Of a table that nobody keeps: Table::batches() is a view, so a temporary has none.
+inline quixote::Batch FirstBatch(const quixote::Table& table) { return table.batches().front(); }
+
 // A cell of a Float64 column holds the bits of the number, as Values() returns them.
 inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
     const std::vector<std::vector<Cell>>& columns, std::size_t offset = 0,

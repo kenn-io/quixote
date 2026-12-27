@@ -232,17 +232,17 @@ def test_a_column_that_is_not_null_says_so_in_arrow(session):
     assert schema.field("i").nullable and not schema.field("n").nullable
 
 
-def test_python_casts_cut_what_sql_rounds():
+def test_python_casts_can_cut_what_sql_rounds():
     numbers = pa.table({
         "d": pa.array([178.38, 0.29, 17.999, 3.5, -2.5], pa.float64()),
         "dec2": pa.array([Decimal("2.50"), Decimal("3.50"), Decimal("-2.50"), Decimal("0.00"), Decimal("1.99")], pa.decimal128(12, 2)),
         "dec3": pa.array([Decimal("178.380"), Decimal("0.290"), Decimal("-1.999"), Decimal("0.000"), Decimal("1.000")], pa.decimal128(12, 3)),
     })
     got = pa.table(qe.from_arrow(numbers).select(
-        qe.col("d").cast(qe.Type.decimal128(12, 2)).alias("d_dec"),
-        qe.col("d").cast(qe.Type.int64).alias("d_i64"),
-        qe.col("dec2").cast(qe.Type.int64).alias("dec2_i64"),
-        qe.col("dec3").cast(qe.Type.decimal128(12, 1)).alias("dec3_dec1"),
+        qe.col("d").cast(qe.Type.decimal128(12, 2), rounding="truncate").alias("d_dec"),
+        qe.col("d").cast(qe.Type.int64, rounding="truncate").alias("d_i64"),
+        qe.col("dec2").cast(qe.Type.int64, rounding="truncate").alias("dec2_i64"),
+        qe.col("dec3").cast(qe.Type.decimal128(12, 1), rounding="truncate").alias("dec3_dec1"),
     ).collect()).to_pydict()
     assert got["d_dec"][1:3] == [Decimal("0.28"), Decimal("17.99")]
     assert got["d_i64"] == [178, 0, 17, 3, -2]

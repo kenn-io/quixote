@@ -560,15 +560,21 @@ PreparedChanges PrepareChanges(const detail::SessionCatalog& cat, const detail::
     out.places = false;
     PrepareMerge(*merge, out);
   } else if (const auto* up = std::get_if<UpdateAst>(&stmt.body)) {
-    const auto values = ValuesOf(up->assignments, schema, up->pos);
-    for (size_t i = 0; i < values.size(); ++i) {
-      if (!values[i]) continue;
-      // An aggregate or window would change how many rows there are.
-      if (ContainsAggregate(*values[i]) || ContainsWindow(*values[i]) || ContainsUnnest(*values[i]))
-        Fail(values[i]->pos, "UPDATE values cannot use aggregate or window functions or unnest; use a scalar subquery");
-      out.updated[i] = true;
-      out.columns.push_back(i);
-    }
+    out.columns = ColumnsOf(*up, schema);
+    for (const auto i : out.columns) out.updated[i] = true;
+  }
+  return out;
+}
+
+std::vector<size_t> ColumnsOf(const UpdateAst& update, const Schema& schema) {
+  std::vector<size_t> out;
+  const auto values = ValuesOf(update.assignments, schema, update.pos);
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (!values[i]) continue;
+    // An aggregate or window would change how many rows there are.
+    if (ContainsAggregate(*values[i]) || ContainsWindow(*values[i]) || ContainsUnnest(*values[i]))
+      Fail(values[i]->pos, "UPDATE values cannot use aggregate or window functions or unnest; use a scalar subquery");
+    out.push_back(i);
   }
   return out;
 }
@@ -592,12 +598,12 @@ void ForEachValue(const StatementAst& stmt, const Schema& schema, const RecordTy
   }
 }
 
-TargetRows ReadTarget(PlannerState& st, const std::string& name, bool places) {
+TargetRows ReadTarget(PlannerState& st, const std::string& name, size_t hidden) {
   TargetRows out{{*st.rewrite_source, {}}, {}};
-  out.rows.query = RenameToFresh(st, out.rows.query, name, out.rows.columns);
-  if (places) {
-    auto& c = out.rows.columns.back();
-    out.place = c.physical;
+  auto& columns = out.rows.columns;
+  out.rows.query = RenameToFresh(st, out.rows.query, name, columns);
+  for (auto& c : std::span(columns).last(hidden)) {
+    out.hidden.push_back(c.physical);
     c.qualifier = c.folded_qualifier = c.name = c.folded_name = {};
     c.hidden = true;
   }
@@ -620,12 +626,20 @@ Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, b
 
 Query SortChanges(const Query& changes) { return changes.Sort({{kPlace}}); }
 
-std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared) {
-  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) return PlanMerge(st, *merge, prepared);
+namespace {
+// The rows that an UPDATE or DELETE changes.
+struct ChangedRows {
+  TargetRows target;
+  std::vector<ExprAst> values;  // of the columns that an UPDATE sets, in the order of the table
+  bool in_order = true;         // as in the table
+};
+
+ChangedRows PlanChangedRows(PlannerState& st, const StatementAst& stmt, const Schema& schema, size_t hidden) {
   const auto* up = std::get_if<UpdateAst>(&stmt.body);
   const auto& where = up ? up->where : std::get<DeleteAst>(stmt.body).where;
   const auto s = AsChanging(stmt).value();
-  auto [rows, place] = ReadTarget(st, s.name, true);
+  ChangedRows out{ReadTarget(st, s.name, hidden), {}};
+  auto& rows = out.target.rows;
   // Before the SELECT below, so that no name in the condition can mean one of its outputs.
   if (where) {
     RefuseHostCalls(st, *where, "WHERE");
@@ -638,18 +652,42 @@ std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, con
   }
   // A filter and a projection keep the order of the rows. The joins for a subquery do not, and nobody
   // promises it for a function of the host.
-  bool in_order = !(where && ContainsSubquery(*where));
+  out.in_order = !(where && ContainsSubquery(*where));
   const HostCalls host(st, rows);
-  std::vector<ExprAst> values;
   if (up) {
-    for (const auto* value : ValuesOf(up->assignments, prepared.stored.table.schema(), up->pos)) {
+    for (const auto* value : ValuesOf(up->assignments, schema, up->pos)) {
       if (!value) continue;
-      in_order = in_order && !ContainsSubquery(*value) && !host.In({{*value, ""}});
-      values.push_back(*value);
-      SettleOnNames(st, values.back(), {rows}, {0});
+      out.in_order = out.in_order && !ContainsSubquery(*value) && !host.In({{*value, ""}});
+      out.values.push_back(*value);
+      SettleOnNames(st, out.values.back(), {rows}, {0});
     }
   }
-  auto changes = SelectChanges(st, std::move(rows), place, !up, std::move(values), prepared, s.pos);
+  return out;
+}
+}  // namespace
+
+std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared) {
+  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) return PlanMerge(st, *merge, prepared);
+  auto [target, values, in_order] = PlanChangedRows(st, stmt, prepared.stored.table.schema(), 1);
+  auto changes = SelectChanges(st, std::move(target.rows), target.hidden.front(), std::holds_alternative<DeleteAst>(stmt.body),
+                               std::move(values), prepared, AsChanging(stmt)->pos);
   return in_order ? changes : SortChanges(changes);
+}
+
+Query PlanChangesOfHost(PlannerState& st, const StatementAst& stmt, const Schema& schema, const std::vector<size_t>& columns) {
+  const auto pos = AsChanging(stmt)->pos;
+  const auto* up = std::get_if<UpdateAst>(&stmt.body);
+  auto [target, values, in_order] = PlanChangedRows(st, stmt, schema, st.rewrite_source->schema().fields.size() - schema.fields.size());
+  std::vector<SelectItemAst> items;
+  for (const auto& hidden : target.hidden) items.push_back({PhysicalColumn(hidden, pos), "__qx_row" + std::to_string(items.size())});
+  auto value = values.begin();
+  const auto set = up ? ColumnsOf(*up, schema) : std::vector<size_t>();
+  for (const auto column : columns) {
+    const bool changes = std::ranges::binary_search(set, column);
+    items.push_back({changes ? CastTo(std::move(*value++), schema.fields[column].type, pos)
+                             : PhysicalColumn(target.rows.columns[column].physical, pos),
+                     "__qx_value" + std::to_string(column)});
+  }
+  return PlanQuery(st, SelectFrom(PlannedTable(std::move(target.rows), pos), std::move(items), std::nullopt, pos)).query;
 }
 }  // namespace quixote::sql

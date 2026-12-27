@@ -58,7 +58,8 @@ class QUIXOTE_EXPORT Value {
                        std::in_range<int64_t>(high) && std::in_range<uint64_t>(low));
   }
 
-  const Type& type() const noexcept { return type_; }
+  const Type& type() const& noexcept { return type_; }
+  Type type() const&& { return type(); }
   bool is_null() const noexcept { return null_; }
 
   // The value in C++, exactly. Each fails with ErrorCode::Type for NULL and for another kind of type.
@@ -69,7 +70,8 @@ class QUIXOTE_EXPORT Value {
   double as_double() const;    // A floating-point type.
   bool as_bool() const;        // Boolean.
   // A text or binary type. The bytes can contain zeros. Valid as long as this Value.
-  std::string_view as_string() const;
+  std::string_view as_string() const&;
+  std::string_view as_string() const&& = delete;
   std::pair<int64_t, uint64_t> as_decimal() const;  // As for Decimal(): the high and the low half.
 
   // The text of a cast in SQL, with every digit of a decimal. "NULL" for NULL, and hexadecimal

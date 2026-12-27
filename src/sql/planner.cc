@@ -21,6 +21,7 @@
 #include <exception>
 #include <limits>
 #include <list>
+#include <numeric>
 #include <ranges>
 #include <sstream>
 #include <typeinfo>
@@ -4823,7 +4824,7 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
 }
 
 [[noreturn]] void RefuseWrite(const detail::SessionCatalog& cat, const std::string& catalog, Position pos) {
-  Fail(pos, (cat.Snapshot().FindHost(catalog) ? "only INSERT, CREATE TABLE and DROP TABLE can write to a catalog of the application: "
+  Fail(pos, (cat.Snapshot().FindHost(catalog) ? "only INSERT, UPDATE, DELETE, CREATE TABLE and DROP TABLE can write to a catalog of the application: "
                                               : "unknown catalog: ") + catalog);
 }
 
@@ -5007,6 +5008,39 @@ HostWrite* WriteOf(PlannerState& st, std::string_view verb, const std::string& c
   return write.get();
 }
 
+// What an UPDATE or DELETE gives to a catalog of the host.
+struct HostChanges {
+  HostWrite& write;
+  std::vector<size_t> columns;  // of WriteRequest
+  std::vector<size_t> given;    // whose values the rows have
+  Schema schema;                // of the rows
+
+  // Nothing for any other statement, or if the table is in no such catalog.
+  static std::optional<HostChanges> Of(PlannerState& st, const StatementAst& stmt) {
+    const auto s = AsChanging(stmt);
+    if (!s || std::holds_alternative<MergeAst>(stmt.body)) return {};
+    auto* const write = WriteOf(st, s->verb, s->catalog, s->schema, s->name, s->pos);
+    if (!write) return {};
+    const auto* up = std::get_if<UpdateAst>(&stmt.body);
+    write->Resolve(up ? WriteKind::Update : WriteKind::Delete);
+    HostChanges out{*write, {}, {}, {}};
+    const Schema& table = write->schema();
+    const Schema rows = write->rows().schema();
+    if (up) out.columns = out.given = ColumnsOf(*up, table);
+    if (up && write->whole_rows()) {
+      out.given.resize(table.fields.size());
+      std::iota(out.given.begin(), out.given.end(), size_t{0});
+    }
+    out.schema.fields.assign(rows.fields.begin() + static_cast<ptrdiff_t>(table.fields.size()), rows.fields.end());
+    for (const auto column : out.given) out.schema.fields.push_back(table.fields[column]);
+    return out;
+  }
+  Query Plan(PlannerState& st, const StatementAst& stmt) const {
+    st.rewrite_source = write.rows();
+    return PlanChangesOfHost(st, stmt, write.schema(), given);
+  }
+};
+
 // Resolves an INSERT's table and plans its rows in `st`. Unqualified names resolve
 // as queries do: a temporary table shadows a main one.
 PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st, const InsertAst& ins) {
@@ -5014,7 +5048,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
   Schema schema;
   auto* const host = WriteOf(st, "INSERT into", ins.catalog, ins.schema, ins.name, ins.pos);
   if (host) {
-    host->Resolve();
+    host->Resolve(WriteKind::Insert);
     schema = host->schema();
   } else {
     // INSERT appends, so the version does not matter. The catalog checks the schema when it publishes.
@@ -5251,7 +5285,7 @@ static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const
       Fail(create.pos, "table already exists: " + host->name());
     }
     if (query) {
-      host->Resolve();
+      host->Resolve(WriteKind::Insert);
       rows = RowsForNewTable(st, *host, *query, request.schema, create.pos);
     }
     write = std::move(st.statement.write);
@@ -5260,7 +5294,7 @@ static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const
   if (!in_host) return {};
   if (!write && cancelled()) detail::ThrowCancelled();
   if (!write) return 0;
-  if (rows) return write->Insert(rows->query, rows->schema, rows->columns, options, cancelled, error_stands);
+  if (rows) return write->Write(rows->query, rows->schema, rows->columns, options, cancelled, error_stands);
   write->Commit(cancelled, error_stands);
   return 0;
 }
@@ -5443,6 +5477,18 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
 
 
   if (const auto changing = AsChanging(stmt)) {
+    std::unique_ptr<HostWrite> write;  // rolls back if anything fails
+    if (!changing->catalog.empty()) {
+      struct Changes { Query query; Schema schema; std::vector<size_t> columns; };
+      auto changes = plan([&](PlannerState& st) -> std::optional<Changes> {
+        auto of_host = HostChanges::Of(st, stmt);
+        if (!of_host) return {};
+        Changes out{of_host->Plan(st, stmt), std::move(of_host->schema), std::move(of_host->columns)};
+        write = std::move(st.statement.write);
+        return out;
+      });
+      if (changes) return {std::nullopt, write->Write(changes->query, changes->schema, std::move(changes->columns), options, cancelled, error_stands)};
+    }
     auto statement = std::make_optional<StatementState>(active, statement_time_us);
     const PreparedChanges prepared = PrepareChanges(*cat, statement->catalog, stmt);
     const Table& read = prepared.stored.table;
@@ -5483,7 +5529,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return result;
     });
     if (write)
-      return {std::nullopt, write->Insert(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
+      return {std::nullopt, write->Write(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
       rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
@@ -5750,8 +5796,10 @@ void CollectUnboundStatementConstraints(PlannerState& st, const StatementAst& st
     if (ins->query) CollectUnboundQueryConstraints(st, *ins->query);
   } else if (AsChanging(stmt)) {
     if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) CollectUnboundTableConstraints(st, *merge->source);
-    const auto prepared = PrepareChanges(*detail::CatalogAccess::Get(st.session), st.statement.catalog, stmt);
-    ForEachValue(stmt, prepared.stored.table.schema(), [&](const ExprAst& value, std::optional<Type> type) {
+    const auto of_host = HostChanges::Of(st, stmt);
+    const auto schema = of_host ? of_host->write.schema()
+                                : PrepareChanges(*detail::CatalogAccess::Get(st.session), st.statement.catalog, stmt).stored.table.schema();
+    ForEachValue(stmt, schema, [&](const ExprAst& value, std::optional<Type> type) {
       CollectUnboundExprConstraints(st, value, std::move(type));
     });
   } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
@@ -5791,6 +5839,8 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
       if (ct->query) (void)PlanQuery(st, *ct->query);
     } else if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
       (void)PrepareInsert(*detail::CatalogAccess::Get(session), st, *ins);
+    } else if (const auto of_host = HostChanges::Of(st, stmt)) {
+      (void)of_host->Plan(st, stmt);
     } else if (AsChanging(stmt)) {
       const auto prepared = PrepareChanges(*detail::CatalogAccess::Get(session), statement.catalog, stmt);
       const auto& schema = prepared.stored.table.schema();

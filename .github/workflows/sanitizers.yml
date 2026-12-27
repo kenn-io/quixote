@@ -14,6 +14,7 @@ on:
       - cmake/**
       - include/**
       - scripts/cancellation.py
+      - scripts/check_sql_tests.py
       - scripts/experiment.py
       - scripts/workspace.py
       - src/**
@@ -23,6 +24,7 @@ on:
       - tests/native/**
       - tests/qualification/**
       - tests/sql/**
+      - tests/sql_templates/**
       - tests/sqltest/**
       - tests/support/**
       - third_party/**
@@ -90,8 +92,7 @@ jobs:
           tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
           rm prefix/mold/archive
           uv python install --no-bin 3.14.4
-          # The recipe runner uses only the standard library, so the environment stays empty.
-          uv venv --python 3.14.4
+          uv sync --locked --no-install-project --only-group interop
           uv venv prefix/tools --python 3.14.4
           uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
           for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
@@ -117,6 +118,15 @@ jobs:
           EOF
           uv run --no-sync python scripts/experiment.py ctest "tests/qualification/$RECIPE.toml" \
             --paths build/qualification/paths.toml --output build/qualification/run
+      - name: Run the generated SQL tests
+        env:
+          ASAN_OPTIONS: "halt_on_error=1:detect_leaks=1"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+        run: |
+          cmake --build build/asan-gcc --target sqltest  # The last step removes each program after its tests.
+          uv run --no-sync python tests/sql_templates/generate.py build/generated-sql
+          build/asan-gcc/sqltest build/generated-sql
+          build/asan-gcc/sqltest --stress build/generated-sql
       - name: Show the failed build or test
         # The runner writes each command's output to a file and names only the file.
         if: failure()
