@@ -82,7 +82,8 @@ void Totals() {
       Product(price, Plus(one, rate)), Product(Product(price, Minus(one, rate)), Plus(one, rate)),
       Product(Plus(rate, one), Product(Minus(rate, one), price)), Product(Product(nullable, Minus(one, rate)), Plus(one, rate)),
       Product(full, one), Product(full, rate), Product(whole, Minus(one, rate)),
-      Product(Product(whole, Minus(one, whole)), Plus(one, whole)), Plus(price, full), Minus(price, nullable)};
+      Product(Product(whole, Minus(one, whole)), Plus(one, whole)), Plus(price, full), Minus(price, nullable),
+      Product(Product(price, Minus(one, rate)), nullable), Product(Product(rate, Plus(one, rate)), Minus(one, nullable))};
   const std::vector<Case> filters{{"true", N(1)}, k % 3 == 1, k % 40 == 7, k < 300, k > 5000, k % 5 != 0 && k % 7 < 3};
   constexpr int groups = 5;
   for (const auto& value : values)

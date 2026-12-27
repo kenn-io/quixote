@@ -65,6 +65,17 @@ void NumbersInLists() {
   low.push_back(all[10]), low.push_back(all[11]);
   add(rows["ends"], low), add(rows["ends"], all);
   rows.Check(cases), rows.CheckWhere(conditions);
+  // SQL compares with such numbers in another way than the method.
+  std::vector<InValue> numbers;
+  std::vector<Case> calls;
+  for (uint64_t i = 0; i < 10; ++i) numbers.emplace_back((uint64_t{1} << 63) + i);
+  calls.push_back({Col("ends").IsIn(numbers), [](size_t) { return N(0); }});
+  numbers.emplace_back(INT64_MAX);
+  calls.push_back({Col("ends").IsIn(numbers), [&](size_t r) { return N(ends[r % 5] == INT64_MAX); }});
+  for (int64_t i = 100; i < 109; ++i) numbers.emplace_back(i);
+  numbers.emplace_back(INT64_MIN), numbers.emplace_back(INT64_MIN + 5);
+  calls.push_back({Col("ends").IsIn(numbers), [&](size_t r) { return N(ends[r % 5] != -1 && ends[r % 5] != 0); }});
+  rows.Check(calls);
 }
 
 void ThreeValues() {
@@ -155,6 +166,9 @@ void CostlyOperands() {
   }
   cases.push_back(When({{g == 1, upper}, {g == 2, When({{k > 700, upper}}, lower)}, {nine, Text("nine")}}, Coalesce({o, upper})));
   cases.push_back(When({{g == 0, digits}}, digits)), cases.push_back(digits);
+  // Where the first side is null, the second one can still decide.
+  const auto known = o < Text("known 5");
+  cases.insert(cases.end(), {known && seven, known || seven, !known && nine, When({{known && seven, 1}, {known || nine, 2}}, 3)});
   cases.insert(cases.end(),
                {When({{Between(rest, 40, 41), bad}}), When({{rest == 3, bad}}), When({{rest != 3, 1}}, bad),
                 Coalesce({When({{rest != 3, 1}}), bad})});
