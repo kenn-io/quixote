@@ -268,6 +268,18 @@ inline std::string Compress(Codec codec, const std::string& data) {
     out.resize(size);
     return out;
   }
+  if (codec == Codec::BROTLI) {  // We have no encoder for it, so these blocks are stored as they are. The window has 64 KiB.
+    constexpr size_t most = 1 << 16;
+    std::string out;
+    for (size_t at = 0; at < data.size(); at += most) {
+      const auto block = data.substr(at, most);
+      // Its size and that it is stored, behind the size of the window in one bit at the start.
+      const auto head = ((block.size() - 1) << 3 | size_t{1} << 19) << (at == 0);
+      for (int i = 0; i < 3; ++i) out += static_cast<char>(head >> (8 * i));
+      out += block;
+    }
+    return out + static_cast<char>(data.empty() ? 6 : 3);
+  }
   std::pmr::vector<uint32_t> table;
   std::pmr::vector<std::byte> out;
   const auto input = std::as_bytes(std::span(data));

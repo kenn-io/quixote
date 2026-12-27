@@ -335,7 +335,7 @@ if(QUIXOTE_BUILD_PARQUET)
       set_tests_properties(parquet_split_streams_${variant} PROPERTIES LABELS parquet TIMEOUT 10)
     endforeach()
     add_executable(brotli_codec_test tests/native/brotli_codec_test.cc)
-    target_include_directories(brotli_codec_test PRIVATE src tests/support)
+    target_include_directories(brotli_codec_test PRIVATE src tests/support third_party/zstd/lib)
     target_link_libraries(brotli_codec_test PRIVATE Quixote::parquet)
     add_test(NAME brotli_codec COMMAND brotli_codec_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
