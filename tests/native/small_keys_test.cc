@@ -85,7 +85,8 @@ void EveryWayFindsTheSameGroups() {
   struct Keys { std::vector<Expr> keys; std::vector<int> parts; };  // 0 s, 1 u, 2 i, 3 j, 4 i + 1, 5 i % 5.
   const Keys shapes[] = {{{Col("s")}, {0}}, {{Col("s"), Col("u")}, {0, 1}}, {{Col("s"), i}, {0, 2}}, {{plus}, {4}},
                          {{rest, j}, {5, 3}}, {{j, Col("u"), rest}, {3, 1, 5}}, {{i, Col("s"), j}, {2, 0, 3}},
-                         {{Col("u"), j, i, Col("s")}, {1, 3, 2, 0}}, {{i, j}, {2, 3}}, {{i, j, plus}, {2, 3, 4}}};
+                         {{Col("u"), j, i, Col("s")}, {1, 3, 2, 0}}, {{i, j}, {2, 3}}, {{i, j, plus}, {2, 3, 4}},
+                         {{i}, {2}}, {{j}, {3}}};
   size_t with_table = 0, others = 0;
   for (uint32_t seed = 0; seed < 300; ++seed) {
     std::mt19937_64 random(seed);
@@ -333,6 +334,33 @@ void SortedKeysKeepTheirRanges() {
   CHECK(with_table > 0);
 }
 
+// One integer column has a table too, for few keys in no order. Keys that rise need no lookup without a filter, and the
+// groups of several contexts then need no merge. A table would lose that, even if two rows share each key.
+void OneRisingKeyNeedsNoTable() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("i")}, {Col("v").Sum().Alias("s")});
+  for (const bool rising : {true, false}) for (const bool selected : {false, true}) {
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    for (int64_t batch = 0; batch < 4; ++batch) {
+      std::vector<std::vector<Cell>> cells(5, std::vector<Cell>(400, 1));
+      std::vector<uint32_t> rows;
+      for (int64_t r = 0; r < 400; ++r) {
+        // Without the selection, each tenth row would fall.
+        const bool chosen = !selected || r % 10;
+        cells[2][r] = !chosen ? -5 : rising ? batch * 1000 + r / 2 : r * 7919 % 50;
+        if (chosen) rows.push_back(static_cast<uint32_t>(r));
+      }
+      auto input = Input(memory, {Texts{"a", "b"}, Texts{"a", "b"}}, {}, cells);
+      input[2].validity = {};
+      AccumulateGroups(scratch, plan, input, 0, 400, selected ? Selection(rows) : Selection{}, groups);
+    }
+    CHECK(groups.scratch.small_keys.groups.empty() == rising);
+    CHECK(groups.size() == (rising ? 800 : selected ? 45 : 50));
+    CHECK(selected || groups.OrderedKeys().size() == (rising ? 800 : 0));
+  }
+}
+
 // A batch whose runs have three rows on average, the shortest that are looked up once. The first rows of the runs and
 // their groups then lie closest together in one array. Every row must get the group with its own keys, from the
 // smallest batch to the largest, with a selection and with dictionaries.
@@ -409,6 +437,7 @@ int main() {
     RUN(OneTableForTwoRanges());
     RUN(ManyDictionaries());
     RUN(SortedKeysKeepTheirRanges());
+    RUN(OneRisingKeyNeedsNoTable());
     RUN(ShortestRunsInEveryBatch());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

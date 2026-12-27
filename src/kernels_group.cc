@@ -350,17 +350,37 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
   if (observe) groups.ObserveLookups(std::span(work.ids).first(rows), groups_before, strings_before);
 }
 
-// One integer column is looked up about as fast as anything else can be done with it.
 bool OneInteger(const BoundPlan& plan) {
   const auto& key = *plan.keys.front();
   return plan.keys.size() == 1 && key.op == Op::Column &&
       (key.type == Type::Int32 || key.type == Type::Int64 || key.type == Type::Date32);
 }
 
+// Whether the only key is an integer column without NULLs whose first rows rise. A context appends such keys to its
+// groups without a lookup, as long as no batch comes out of order. That is faster than anything else.
+bool Rises(const BoundPlan& plan, std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) {
+  if (!OneInteger(plan)) return false;
+  const auto& column = input[plan.keys.front()->column];
+  if (column.validity.size()) return false;
+  // Keys in no order fall within a few rows.
+  const auto rows = std::min<size_t>(selection ? selection->size() : count, 64);
+  const auto rise = [&]<class T>() {
+    const auto value = [&](size_t i) {
+      T key;
+      const uint64_t row = column.offset + begin + (selection ? (*selection)[i] : i);
+      std::memcpy(&key, column.values.data() + row * sizeof(T), sizeof(T));
+      return key;
+    };
+    for (size_t i = 1; i < rows; ++i) if (value(i) < value(i - 1)) return false;
+    return true;
+  };
+  return plan.keys.front()->type == Type::Int64 ? rise.template operator()<int64_t>() : rise.template operator()<int32_t>();
+}
+
 // The group of each row, in the first of `work.ids`.
 void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
              uint64_t count, Selection selection, GroupState& groups) {
-  if (OneInteger(plan) || groups.Appending() ||
+  if (groups.Appending() || Rises(plan, input, begin, count, selection) ||
       !MapSmallKeys(scratch, plan, input, begin, count, selection, groups, LookUp))
     return LookUp(scratch, plan, input, begin, count, selection, groups);
   groups.scratch.fast_pairs = true;
