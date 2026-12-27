@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -58,22 +59,25 @@ class Store : public Catalog {
   std::function<void(WriteTarget&)> change = [](WriteTarget&) {};
   std::function<Schema(Schema)> make = [](Schema schema) { return schema; };  // what becomes of the columns of a new table
   std::shared_ptr<TableWriter> instead;  // of a writer of its own
+  bool whole_rows = false;               // for UPDATE
+  size_t file_rows = 1000;               // UPDATE and DELETE know a row by its file and the place in it
   std::vector<Value> versions;           // that statements have asked for
 
   Store() {
     tables["t"] = {Schema{{{"id", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}}, {}, {{}, {}}};
     tables["log"] = {Schema{{{"n", Type::Int64, true, {}}}, {}}, {}, {{}}};
   }
-  // With one "insert" for all batches in a row, because their number is no promise.
+  // With one "insert", "update" or "delete" for all batches in a row, because their number is no promise.
   Calls TakeCalls() {
     std::lock_guard lock(mutex_);
     Calls calls;
     int64_t rows = 0;
     for (auto& call : std::exchange(calls_, {})) {
-      const bool insert = call.starts_with("insert ");
-      if (insert && rows) calls.pop_back();
-      rows = insert ? rows + std::stoll(call.substr(7)) : 0;
-      calls.push_back(insert ? "insert " + std::to_string(rows) : std::move(call));
+      const auto kind = call.substr(0, 7);
+      const bool batch = kind == "insert " || kind == "update " || kind == "delete ";
+      if (batch && rows) calls.pop_back();
+      rows = batch ? rows + std::stoll(call.substr(7)) : 0;
+      calls.push_back(batch ? kind + std::to_string(rows) : std::move(call));
     }
     return calls;
   }
@@ -97,6 +101,8 @@ class Store : public Catalog {
     Writer(Transaction& to, const std::string& table, WriteRequest request) : to_(to), table_(table), request_(std::move(request)) {}
     ~Writer() override { Expect(ends_ == 1, "one of Finish() and Abandon()"); }
     void Insert(const Batch& rows) override;
+    void Update(const Batch& rows) override { Change(rows, "update "); }
+    void Delete(const Batch& rows) override { Change(rows, "delete "); }
     void Finish() override {
       ++ends_;
       to_.store.Enter("finish", request_.cancel);
@@ -107,6 +113,7 @@ class Store : public Catalog {
     }
 
    private:
+    void Change(const Batch& rows, const std::string& call);
     Transaction& to_;
     const std::string table_;
     const WriteRequest request_;
@@ -132,9 +139,10 @@ class Store : public Catalog {
       return ResolveTable(context, name);
     }
     std::optional<WriteTarget> ResolveWriteTarget(const BindContext& context, const TableName& name, WriteKind kind) override {
-      CHECK(kind == WriteKind::Insert);
+      CHECK(kind == WriteKind::Insert || kind == WriteKind::Update || kind == WriteKind::Delete);
       const std::string table(name.table);
-      store.Enter("target " + std::string(name.schema) + "." + table, context.cancel());
+      store.Enter("target " + std::string(name.schema) + "." + table +
+                      (kind == WriteKind::Update ? " update" : kind == WriteKind::Delete ? " delete" : ""), context.cancel());
       const auto* found = Find(table);
       if (!found) return {};
       WriteTarget target{found->schema, found->with_default, [this, table](const WriteRequest& request) {
@@ -144,6 +152,10 @@ class Store : public Catalog {
         if (store.instead) return store.instead;
         return std::shared_ptr<TableWriter>(std::make_shared<Writer>(*this, table, request));
       }};
+      if (kind == WriteKind::Update || kind == WriteKind::Delete) {
+        target.rows = WithPlaces(context.session(), *found);
+        target.whole_rows = store.whole_rows;
+      }
       store.change(target);
       staged_ = 1;
       return target;
@@ -182,6 +194,17 @@ class Store : public Catalog {
       auto tables = store.tables;
       for (const auto& table : dropped_) tables.erase(table);
       for (const auto& [table, content] : created_) tables[table] = content;
+      for (const auto& [name, rows] : changed) {
+        auto& columns = tables[name].columns;
+        for (const auto& [row, values] : rows)
+          for (const auto& [column, value] : values) columns[column][row] = value;
+        for (auto& column : columns) {
+          Cells left;
+          for (size_t row = 0; row < column.size(); ++row)
+            if (const auto change = rows.find(row); change == rows.end() || !change->second.empty()) left.push_back(column[row]);
+          column = std::move(left);
+        }
+      }
       for (auto& [name, columns] : staged)
         for (size_t c = 0; c < columns.size(); ++c) std::ranges::copy(columns[c], std::back_inserter(tables[name].columns[c]));
       store.tables.swap(tables);
@@ -189,12 +212,31 @@ class Store : public Catalog {
     void Rollback() noexcept override {
       ++ends_;
       staged.clear();
+      changed.clear();
       store.Enter("rollback", {});
     }
     Store& store;
     std::map<std::string, std::vector<Cells>> staged;
+    // The new values of a row by its number, or none if it goes away.
+    std::map<std::string, std::map<size_t, std::map<size_t, Cell>>> changed;
 
    private:
+    // In several batches, for several threads.
+    Query WithPlaces(const Session& session, const Content& content) const {
+      auto [schema, with_default, columns] = content;
+      schema.fields.push_back({"file", Type::Int64, false, {}});
+      schema.fields.push_back({"place", Type::Int64, false, {}});
+      std::vector<Batch> batches;
+      for (size_t from = 0; from < columns[0].size(); from += store.file_rows) {
+        const auto count = std::min(store.file_rows, columns[0].size() - from);
+        std::vector<Cells> cells;
+        for (const auto& column : columns) cells.emplace_back(column.begin() + from, column.begin() + from + count);
+        cells.emplace_back(count, Cell(from / store.file_rows));
+        for (cells.emplace_back(); cells.back().size() < count;) cells.back().push_back(cells.back().size());
+        batches.push_back(FixtureBatch(schema, cells));
+      }
+      return session.FromTable(Table::FromBatches(schema, batches));
+    }
     const std::map<std::string, Content> before_;
     std::map<std::string, Content> created_;
     std::set<std::string> dropped_;
@@ -221,6 +263,33 @@ inline void Store::Writer::Insert(const Batch& rows) {
       cells = Values(given, at);
     }
     std::ranges::copy(cells, std::back_inserter(staged[c]));
+  }
+}
+
+inline void Store::Writer::Change(const Batch& rows, const std::string& call) {
+  Expect(ends_ == 0, "no change after the end");
+  const auto& fields = rows.schema().fields;
+  const bool whole = to_.store.whole_rows && call == "update ";
+  auto columns = request_.columns;
+  if (whole) {
+    columns.resize(to_.Find(table_)->schema.fields.size());
+    std::iota(columns.begin(), columns.end(), size_t{0});
+  }
+  Expect(rows.num_rows() > 0 && fields.size() == 2 + columns.size(), "rows with their place and the columns of the request, or all");
+  CHECK(fields[0].name == "file" && fields[1].name == "place");
+  to_.store.Enter(call + std::to_string(rows.num_rows()), request_.cancel);
+  const auto& table = *to_.Find(table_);
+  const auto given = Table::FromBatches(rows.schema(), {rows});
+  const auto files = Values(given, 0), places = Values(given, 1);
+  std::vector<Cells> values;
+  for (size_t v = 0; v < columns.size(); ++v) {
+    CHECK(fields[2 + v] == table.schema.fields[columns[v]]);
+    values.push_back(Values(given, 2 + v));
+  }
+  for (size_t i = 0; i < files.size(); ++i) {
+    std::map<size_t, Cell> row;
+    for (size_t v = 0; v < values.size(); ++v) row[columns[v]] = values[v][i];
+    Expect(to_.changed[table_].emplace(*files[i] * to_.store.file_rows + *places[i], std::move(row)).second, "each row once");
   }
 }
 

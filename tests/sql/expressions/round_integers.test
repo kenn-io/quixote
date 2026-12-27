@@ -1,0 +1,98 @@
+# round() of whole numbers. They keep their type and all of their digits, and do not go by way of a DOUBLE.
+
+statement ok
+CREATE TABLE numbers (i INTEGER, b BIGINT, s SMALLINT)
+
+statement count 9
+INSERT INTO numbers VALUES
+  (0, 9007199254740993, 5), (1, -9007199254740993, -5), (2, 9223372036854775800, 32700), (3, 15, 15), (4, 14, 14), (5, -15, -15),
+  (6, 4999999999999999999, 49), (7, 0, 0), (8, NULL, NULL)
+
+query
+SELECT i, round(b) AS a, round(b, 2) AS c, round(b, -1) AS d, round(b, -2) AS e, round(s, -1) AS f FROM numbers ORDER BY i
+----
+i int32  a int64              c int64              d int64              e int64              f int16
+0        9007199254740993     9007199254740993     9007199254740990     9007199254741000     10
+1        -9007199254740993    -9007199254740993    -9007199254740990    -9007199254741000    -10
+2        9223372036854775800  9223372036854775800  9223372036854775800  9223372036854775800  32700
+3        15                   15                   20                   0                    20
+4        14                   14                   10                   0                    10
+5        -15                  -15                  -20                  0                    -20
+6        4999999999999999999  4999999999999999999  5000000000000000000  5000000000000000000  50
+7        0                    0                    0                    0                    0
+8        NULL                 NULL                 NULL                 NULL                 NULL
+
+query
+SELECT i, round(b, -19) AS a, round(b, -20) AS c, round(b, -400) AS d, trunc(b, -1) AS e FROM numbers WHERE i <> 2 ORDER BY i
+----
+i int32  a int64  c int64  d int64  e int64
+0        0        0        0        9007199254740990
+1        0        0        0        -9007199254740990
+3        0        0        0        10
+4        0        0        0        10
+5        0        0        0        -10
+6        0        0        0        4999999999999999990
+7        0        0        0        0
+8        NULL     NULL     NULL     NULL
+
+# A result that does not fit is an error, but only in a row that somebody needs.
+statement error Invalid
+SELECT round(b, -19) FROM numbers WHERE i = 2
+----
+does not fit int64
+
+statement error Invalid
+SELECT round(s, -3) FROM numbers WHERE i = 2
+----
+does not fit int16
+
+query
+SELECT i, CASE WHEN i <> 2 THEN round(s, -3) END AS a FROM numbers WHERE i > 0 AND i < 5 ORDER BY i
+----
+i int32  a int16
+1        0
+2        NULL
+3        0
+4        0
+
+query
+SELECT count(*) AS n FROM numbers WHERE i <> 2 AND round(s, -3) = 0
+----
+n int64
+7
+
+query
+SELECT round(2147483647) = 2147483647 AS a, round(-15, -1) = -20 AS b, round(170141183460469231731, -3) = 170141183460469232000 AS c,
+  round(CAST(NULL AS INTEGER), -1) AS d
+----
+a boolean  b boolean  c boolean  d int32
+true       true       true       NULL
+
+query
+SELECT i, round(sum(b), -1) = 20 AS a, round(avg(i), 1) AS c, round(i / 2) AS e FROM numbers WHERE i IN (3, 7) GROUP BY i ORDER BY i
+----
+i int32  a boolean  c float64  e float64
+3        true       3.0        2.0
+7        false      7.0        4.0
+
+# DuckDB makes a BIGINT or a HUGEINT of these.
+skipif duckdb
+query
+SELECT round(200::UTINYINT, -2) AS a, round(18446744073709551615::UBIGINT) AS b, round(18446744073709551604::UBIGINT, -1) AS c
+----
+a uint8  b uint64              c uint64
+200      18446744073709551615  18446744073709551600
+
+# So 260 fits there.
+skipif duckdb
+statement error Invalid
+SELECT round(x, -1) FROM (VALUES (255::UTINYINT)) AS t(x)
+----
+does not fit uint8
+
+# And 18446744073709551620 too.
+skipif duckdb
+statement error Invalid
+SELECT round(x, -1) FROM (VALUES (18446744073709551615::UBIGINT)) AS t(x)
+----
+does not fit uint64

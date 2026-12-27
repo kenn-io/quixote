@@ -14,8 +14,13 @@ int main(int argc, char** argv) try {
     auto scan = ScanParquet(session, argv[1]);
     const ExecutionOptions options{16 << 20, contexts};
     auto selected = scan.Filter(Col("p").Less(Lit(int64_t{0})));
-    CHECK(Values(selected.Select({Col("x").Add(Col("z")).Sum()}).Collect(options)) ==
-          (std::vector<Cell>{INT64_MAX - 9}));
+    const auto both = Col("x").Add(Col("z")).Sum();
+    CHECK(Values(scan.Filter(Col("p").Equal(Lit(int64_t{0}))).Select({both}).Collect(options)) == (std::vector<Cell>{13}));
+    // The least value and three that add up to -10.
+    bool rejected = false;
+    try { selected.Select({both}).Collect(options); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
     // x is borrowable, y is dictionary encoded: a failed borrow must not consume x.
     CHECK(Values(selected.Select({Col("x").Add(Col("y")).Sum()}).Collect(options)) ==
           (std::vector<Cell>{INT64_MIN + 24}));

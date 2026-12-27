@@ -67,6 +67,13 @@ SELECT CAST(x AS INTEGER) IN (a, b) AS a, CAST(x AS INTEGER) = a OR CAST(x AS IN
 a boolean  b boolean
 NULL       NULL
 
+# The left side does not protect the right one, as it does in DuckDB.
+skipif duckdb
+statement error Invalid
+SELECT i FROM range(3) AS t(i) WHERE i >= 0 OR i % 0 = 0
+----
+invalid modulo
+
 # CASE compares with =, for which NULL is no match. IS DISTINCT FROM takes NULL as a value.
 query nosort
 SELECT x, CASE x WHEN 0 THEN 2 WHEN NULL THEN 5 WHEN 1 THEN 1 ELSE 3 END AS a, CASE abs(x) - 1 WHEN 0 THEN 'one' WHEN 6 THEN 'seven' END AS b,

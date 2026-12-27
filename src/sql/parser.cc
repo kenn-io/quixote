@@ -237,14 +237,15 @@ void SetArgs(ExprAst& expr, auto&&... operands) {
 
 class Parser {
  public:
-  Parser(std::string_view source, std::vector<Token> tokens, HostAggregateNames host_aggregates)
-      : source_(source), tokens_(std::move(tokens)), host_aggregates_(std::move(host_aggregates)) {}
+  Parser(std::string_view source, std::vector<Token> tokens, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
+      : source_(source), tokens_(std::move(tokens)), host_aggregates_(std::move(host_aggregates)), limits_(limits) {}
 
   std::vector<StatementAst> ParseAll() {
     std::vector<StatementAst> stmts;
     while (!AtEof()) {
       if (MatchSym(";")) continue;
       const size_t stmt_start = Peek().begin;
+      const Position stmt_pos = Peek().pos;
       ResetParams();
       StatementBody body = ParseStatementBody();
       const size_t stmt_end = tokens_[pos_ > 0 ? pos_ - 1 : 0].end;
@@ -252,6 +253,8 @@ class Parser {
       stmt.body = std::move(body);
       stmt.param_count = param_count_;
       stmt.numbered_params = seen_numbered_;
+      stmt.source_pos = stmt_pos;
+      stmt.limit_params = limit_params_;
       if (stmt_end >= stmt_start && stmt_end <= source_.size())
         stmt.source_text = std::string(source_.substr(stmt_start, stmt_end - stmt_start));
       stmts.push_back(std::move(stmt));
@@ -266,6 +269,7 @@ class Parser {
     while (MatchSym(";")) {}
     if (AtEof()) Fail({1, 1}, "empty SQL statement");
     const size_t stmt_start = Peek().begin;
+    const Position stmt_pos = Peek().pos;
     ResetParams();
     StatementBody body = ParseStatementBody();
     const size_t stmt_end = tokens_[pos_ > 0 ? pos_ - 1 : 0].end;
@@ -275,6 +279,8 @@ class Parser {
     stmt.body = std::move(body);
     stmt.param_count = param_count_;
     stmt.numbered_params = seen_numbered_;
+    stmt.source_pos = stmt_pos;
+    stmt.limit_params = limit_params_;
     if (stmt_end >= stmt_start && stmt_end <= source_.size())
       stmt.source_text = std::string(source_.substr(stmt_start, stmt_end - stmt_start));
     return stmt;
@@ -334,6 +340,24 @@ class Parser {
     param_count_ = 0;
     seen_qmark_ = false;
     seen_numbered_ = false;
+    limit_params_.clear();
+  }
+
+  // The number of the parameter at this place, from 1.
+  int64_t TakeParam() {
+    const auto& t = Peek();
+    const auto number = t.param_num;
+    if (number == 0) {
+      if (seen_numbered_) Fail(t.pos, "cannot mix '?' and '$N' parameters in one statement");
+      seen_qmark_ = true;
+      ++param_count_;
+    } else {
+      if (seen_qmark_) Fail(t.pos, "cannot mix '?' and '$N' parameters in one statement");
+      seen_numbered_ = true;
+      param_count_ = std::max(param_count_, static_cast<size_t>(number));
+    }
+    Advance();
+    return number == 0 ? static_cast<int64_t>(param_count_) : number;
   }
 
   const Token& Peek(size_t offset = 0) const {
@@ -1136,6 +1160,7 @@ class Parser {
       const size_t saved_params = param_count_;
       const bool saved_qmark = seen_qmark_;
       const bool saved_numbered = seen_numbered_;
+      const size_t saved_limits = limit_params_.size();
       Advance();  // '('
       ExprAst first = ParseExpr();
       if (MatchSym(",")) {
@@ -1153,6 +1178,7 @@ class Parser {
       param_count_ = saved_params;
       seen_qmark_ = saved_qmark;
       seen_numbered_ = saved_numbered;
+      limit_params_.resize(saved_limits);
     }
     return {ParseExpr()};
   }
@@ -1314,8 +1340,16 @@ class Parser {
         q.order_by.push_back(std::move(ord));
       } while (MatchSym(","));
     }
-    auto parse_nonneg_u64 = [&]() -> uint64_t {
+    // Nothing if it is a parameter that has no value, or NULL.
+    auto parse_nonneg_u64 = [&](const char* clause) -> std::optional<uint64_t> {
       const auto& t = Peek();
+      if (t.kind == TokKind::Param) {
+        const auto pos = t.pos;
+        const auto index = TakeParam();
+        if (limits_) return limits_->at(static_cast<size_t>(index) - 1);
+        limit_params_.push_back({index, pos, clause});
+        return {};
+      }
       if (t.kind != TokKind::Number || t.is_float || !t.folded.empty())
         Fail(t.pos, "expected nonnegative integer for LIMIT/OFFSET");
       uint64_t v = 0;
@@ -1330,16 +1364,16 @@ class Parser {
       if (!seen_limit && MatchKw("limit")) {
         seen_limit = true;
         if (MatchKw("all")) { q.limit = std::nullopt; }
-        else { q.limit = parse_nonneg_u64(); }
+        else { q.limit = parse_nonneg_u64("LIMIT"); }
       } else if (!seen_offset && MatchKw("offset")) {
         seen_offset = true;
-        q.offset = parse_nonneg_u64();
+        q.offset = parse_nonneg_u64("OFFSET").value_or(0);
         MatchKw("rows") || MatchKw("row");
       } else if (!seen_limit && MatchKw("fetch")) {
         seen_limit = true;
         if (!MatchKw("first") && !MatchKw("next"))
           Fail(Peek().pos, "expected FIRST or NEXT after FETCH");
-        q.limit = parse_nonneg_u64();
+        q.limit = parse_nonneg_u64("FETCH");
         if (!MatchKw("rows") && !MatchKw("row")) Fail(Peek().pos, "expected ROW or ROWS in FETCH");
         ExpectKw("only");
       } else {
@@ -2440,17 +2474,7 @@ class Parser {
       e.kind = ExprKind::Param;
       e.pos = p;
       e.text = t.text;
-      if (t.param_num == 0) {
-        if (seen_numbered_) Fail(p, "cannot mix '?' and '$N' parameters in one statement");
-        seen_qmark_ = true;
-        e.param_index = static_cast<int64_t>(++param_count_);
-      } else {
-        if (seen_qmark_) Fail(p, "cannot mix '?' and '$N' parameters in one statement");
-        seen_numbered_ = true;
-        e.param_index = t.param_num;
-        param_count_ = std::max(param_count_, static_cast<size_t>(t.param_num));
-      }
-      Advance();
+      e.param_index = TakeParam();
       return e;
     }
     if (MatchSym("(")) {
@@ -2943,6 +2967,8 @@ class Parser {
   size_t param_count_ = 0;
   bool seen_qmark_ = false;
   bool seen_numbered_ = false;
+  std::vector<LimitParam> limit_params_;
+  const LimitValues* limits_;
 };
 
 }  // namespace
@@ -3056,8 +3082,8 @@ ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms) {
   return combine(combine, 0, terms.size());
 }
 
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates) {
-  Parser parser(sql, Tokenize(sql), std::move(host_aggregates));
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates, const LimitValues* limits) {
+  Parser parser(sql, Tokenize(sql), std::move(host_aggregates), limits);
   return parser.ParseSingle();
 }
 

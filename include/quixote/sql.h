@@ -54,12 +54,15 @@ class QUIXOTE_EXPORT TableVersion {
   Value value_;
 };
 
-// EXPERIMENTAL, like all that writes to a catalog: this can still change.
-enum class WriteKind : uint8_t { Insert };
+// EXPERIMENTAL, like all that writes to a catalog: this can still change. More kinds can come, such as MERGE. So a catalog
+// has to refuse one that it does not know, with an exception.
+enum class WriteKind : uint8_t { Insert, Update, Delete };
 
 struct WriteRequest {
-  // The columns that the statement names, as numbers in WriteTarget::schema, in ascending order. The rows have
-  // these and no others.
+  // The columns that the statement names, as numbers in WriteTarget::schema, in ascending order. The rows of
+  // TableWriter::Insert() have these and no others. For UPDATE those that SET names, also with
+  // WriteTarget::whole_rows, and for DELETE none. A host that does not let a statement write to one of them, such as a
+  // key, throws in WriteTarget::open.
   std::vector<std::size_t> columns;
   // Cancelled if the statement is, or if its query fails. Quixote cannot interrupt a call, so one that waits should
   // give up then. The caller of the statement gets the error that came first.
@@ -79,6 +82,12 @@ class QUIXOTE_EXPORT TableWriter {
   // sources holds. To collect another query of the same runtime is an error in here, because there may be no memory
   // for both.
   virtual void Insert(const Batch& rows);
+  // The same for rows of WriteTarget::rows that change, in any order. `rows` has the columns that say which row it is, with
+  // their old values, and then the new values of WriteRequest::columns, or whole rows with WriteTarget::whole_rows. The
+  // statement has read all it needs before Finish(), so what is staged never changes a second time.
+  virtual void Update(const Batch& rows);
+  // For rows that go away: only the columns that say which row it is.
+  virtual void Delete(const Batch& rows);
   // All rows have come, or there were none, and the query has ended without an error. When this returns, everything
   // has to be staged, also rows that the writer has collected. An exception from here still rolls back. One from
   // CatalogTransaction::Commit() does not.
@@ -91,11 +100,20 @@ class QUIXOTE_EXPORT TableWriter {
 struct WriteTarget {
   // Quixote casts the rows to these types, and checks that columns that are not nullable hold no null.
   Schema schema;
-  // Columns that the host fills if a statement does not name them, as numbers in `schema`. To leave out one that is
+  // Columns that the host fills if an INSERT does not name them, as numbers in `schema`. To leave out one that is
   // not nullable is an error unless it is listed here.
   std::vector<std::size_t> columns_with_default = {};
-  // Called when the statement runs, once, before its query reads anything. Every target needs it.
+  // Called when the statement runs, before its query reads anything, for each list of columns that it writes. INSERT,
+  // UPDATE and DELETE have one list. Every target needs this.
   std::function<std::shared_ptr<TableWriter>(const WriteRequest& request)> open;
+  // For UPDATE and DELETE: the rows of the table as ResolveTable() would give them, a query of context.session(). It has the
+  // columns of `schema`, in this order, and behind them at least one that says which row it is, such as a key, or a
+  // file and the place in it. Only the host knows what these mean. No name in SQL finds them. Without `rows`, the
+  // statement fails, as in a catalog that only takes INSERT.
+  std::optional<Query> rows = {};
+  // Whether TableWriter::Update() gets all columns of `schema`, with the old values of those that the statement does not
+  // set. For a host that has to write each changed row anew.
+  bool whole_rows = false;
 };
 
 // What CREATE TABLE asks for.
@@ -131,8 +149,8 @@ class QUIXOTE_EXPORT CatalogTransaction {
   virtual std::optional<Query> ResolveTableAt(const BindContext& context, const TableName& name,
                                               const TableVersion& version);
   // The table that the statement writes to, or nothing if there is no such table. For one that takes no rows, throw an
-  // exception that says so. An INSERT calls this also if it is only planned, and CREATE TABLE AS only if it runs. Unless
-  // this is overridden, the statement fails.
+  // exception that says so. INSERT, UPDATE and DELETE call this also if they are only planned, and CREATE TABLE AS only
+  // if it runs. Unless this is overridden, the statement fails.
   virtual std::optional<WriteTarget> ResolveWriteTarget(const BindContext& context, const TableName& name, WriteKind kind);
   // Stages a new table without rows. Returns false if there is one by this name and `request` does not replace it.
   // Quixote then says so, or does nothing for IF NOT EXISTS. If something else has the name, such as a view, throw.
