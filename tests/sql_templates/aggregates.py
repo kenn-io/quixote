@@ -81,6 +81,88 @@ def constants(file):
                 file.query(f"SELECT {asked} FROM range({ROWS}) AS r(i){rest}", names, [row] * groups)
 
 
+def nearest(values):
+    """The DOUBLE that is nearest to the average."""
+    return float(Fraction(sum(values), len(values))) if values else None
+
+
+FILTERS = {"": lambda k: True, " WHERE k % 3 <> 1": lambda k: k % 3 != 1, " WHERE k < 0": lambda k: False, " WHERE k BETWEEN 500 AND 999": lambda k: 500 <= k <= 999}
+
+
+def computed(file):
+    """Whole numbers and days that are computed in the query, over several blocks. Some stretches of rows have no value."""
+    rows = 3000
+    gaps = lambda make: [None if k // 500 % 4 == 1 or file.random.random() < 0.2 else make(file.random) for k in range(rows)]  # noqa: E731
+    for number, kind in enumerate(kind for kind in WHOLE if kind != "UBIGINT"):
+        wide = gaps(MAKE[kind])
+        near = [v and max(limit, v) for v, limit in zip(gaps(lambda random: random.randrange(-40, 60)), [0 if kind[0] == "U" else -40] * rows)]
+        file.table(f"t{number}", {"k": "BIGINT", "x": kind, "zero": kind, "w": kind}, [(k, x, 0, w) for k, (x, w) in enumerate(zip(wide, near))])
+        # Each sum of a column and a constant comes from one sum and one count.
+        sums = [("w", lambda w: w), *((f"w + {n}", lambda w, n=n: w + n) for n in range(1, 30)), ("w - 17", lambda w: w - 17), ("100 - w", lambda w: 100 - w), ("25 + w", lambda w: 25 + w)]
+        for where, keep in FILTERS.items():
+            x, w = ([v for k, v in enumerate(column) if v is not None and keep(k)] for column in (wide, near))
+            answer = [nearest(x), min(x, default=None), max(x, default=None), len(x)]
+            kinds = ["float64", ARROW[kind], ARROW[kind], "int64"]
+            for value in ("x + zero", "x"):
+                file.query(f"SELECT avg({value}) AS a, min({value}) AS b, max({value}) AS c, count({value}) AS d FROM t{number}{where}", [f"{name} {one}" for name, one in zip("abcd", kinds)], [answer])
+            file.query("SELECT " + ", ".join(f"sum({sql}) AS s{n}" for n, (sql, _) in enumerate(sums)) + f" FROM t{number}{where}",
+                       [f"s{n} {'uint64' if kind[0] == 'U' and not n else 'int64'}" for n in range(len(sums))], [[sum(map(f, w)) if w else None for _, f in sums]])
+    a, b = gaps(lambda random: random.randint(-700_000, 2_900_000)), gaps(lambda random: random.randint(-700_000, 2_900_000))
+    file.table("numbers", {"k": "BIGINT", "a": "INTEGER", "b": "INTEGER"}, list(zip(range(rows), a, b)))
+    file.statement("CREATE TABLE days AS SELECT k, DATE '1970-01-01' + a AS a, DATE '1970-01-01' + b AS b FROM numbers")
+    for where, keep in FILTERS.items():
+        days = [x - y for k, (x, y) in enumerate(zip(a, b)) if x is not None and y is not None and keep(k)]
+        file.query(f"SELECT avg(a - b) AS a, sum(a - b) AS b, min(a - b) AS c, max(a - b) AS d, count(a - b) AS e FROM days{where}", ["a float64", *(f"{name} int64" for name in "bcde")],
+                   [[nearest(days), sum(days) if days else None, min(days, default=None), max(days, default=None), len(days)]])
+        file.query(f"SELECT min(a + 7) - DATE '1970-01-01' AS a, max(a + 7) - DATE '1970-01-01' AS b FROM days{where}", ["a int64", "b int64"],
+                   [[end((v + 7 for k, v in enumerate(a) if v is not None and keep(k)), default=None) for end in (min, max)]])
+    for query in ("SELECT avg(x + 0) FILTER (WHERE k % 2 = 1) AS a, min(x + zero) FILTER (WHERE k % 2 = 1) AS b, max(x + zero) FILTER (WHERE k < 0) AS c, bit_or(x + zero) AS d FROM t2",
+                  "SELECT min(coalesce(x, zero)) AS a, max(coalesce(x, zero)) AS b, sum(coalesce(x, zero)) AS c, count(coalesce(x, w)) AS d FROM t2", "SELECT sum(w + NULL::BIGINT) AS a, sum(w + 1) AS b FROM t2 WHERE k < 40"):
+        file.query(query)
+
+
+STATISTICS = ["var_pop", "var_samp", "stddev_samp", "covar_pop", "covar_samp", "corr", "regr_slope"]
+
+
+def statistic(name, pairs):
+    """Of pairs (y, x), where the variances read only y. Nothing for too few rows."""
+    alone = name.startswith(("var", "stddev"))
+    pairs = [(Fraction(y), Fraction(0 if alone else x)) for y, x in pairs if y is not None and (alone or x is not None)]
+    count = len(pairs)
+    if not count or (name.endswith("samp") and count < 2):
+        return None
+    mean_y, mean_x = (sum(pair[k] for pair in pairs) / count for k in (0, 1))
+    yy, xx, yx = sum((y - mean_y) ** 2 for y, _ in pairs), sum((x - mean_x) ** 2 for _, x in pairs), sum((y - mean_y) * (x - mean_x) for y, x in pairs)
+    if name == "corr":
+        return float(yx) / math.sqrt(yy * xx) if yy * xx else math.nan
+    if name == "regr_slope":
+        return float(yx / xx) if xx else math.nan
+    total = (yx if name.startswith("covar") else yy) / (count - 1 if name.endswith("samp") else count)
+    return math.sqrt(total) if name.startswith("stddev") else float(total)
+
+
+def spread(file):
+    """Statistics over blocks of 256 rows, against exact sums. A query compares its numbers with a table of the right ones, up to the ninth digit."""
+    close = " AND ".join(f"CASE WHEN p.{name} IS NULL OR q.{name} IS NULL THEN p.{name} IS NULL AND q.{name} IS NULL WHEN isnan(p.{name}) OR isnan(q.{name}) THEN isnan(p.{name}) AND isnan(q.{name})"
+                         f" ELSE abs(p.{name} - q.{name}) <= 1e-9 * greatest(abs(q.{name}), 1) END" for name in STATISTICS)
+    calls = ", ".join(f"{name}({'y' if name.startswith(('var', 'stddev')) else 'y, x'}) AS {name}" for name in STATISTICS)
+    # Around the ends of blocks, with a first block without a value, and with so many groups that their states are fetched ahead.
+    for number, (count, groups, empty) in enumerate(((1, 1, 0), (2, 1, 0), (255, 1, 0), (256, 1, 0), (257, 1, 1), (900, 1, 300), (900, 3, 300), (6000, 3000, 0))):
+        random = file.random
+        rows = [(random.randrange(groups), None if i < empty or random.random() < 0.1 else random.randrange(-(10**6), 10**6), None if random.random() < 0.1 else random.randrange(-400, 500) / 8) for i in range(count)]
+        file.table(f"t{number}", {"g": "INTEGER", "y": "BIGINT", "x": "DOUBLE"}, rows)
+        for form, (where, keep) in enumerate((("", lambda x: True), (" WHERE x > 20", lambda x: x is not None and x > 20))):
+            sets = {-1: []}
+            for g, y, x in rows:
+                if keep(x):
+                    sets[-1].append((y, x))
+                    sets.setdefault(g, []).append((y, x))
+            name = f"right{number}_{form}"
+            file.table(name, {"g": "INTEGER", **dict.fromkeys(STATISTICS, "DOUBLE")}, [(g, *(statistic(one, pairs) for one in STATISTICS)) for g, pairs in sets.items()])
+            for select, found in ((f"SELECT -1 AS g, {calls} FROM t{number}{where}", 1), (f"SELECT g, {calls} FROM t{number}{where} GROUP BY g", len(sets) - 1)):
+                file.query(f"SELECT count(*) AS n, count(*) FILTER (WHERE {close}) AS same FROM ({select}) AS p JOIN {name} AS q ON p.g = q.g", ["n int64", "same int64"], [[found, found]])
+
+
 # Groups 3 and 4 have no row, or one, with a value in most columns. `id` orders the rows, and `k` has ties and NULLs.
 SMALL = {
     "id": ("BIGINT", range(14)), "g": ("INTEGER", [1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4, None, None, 2]),
@@ -226,4 +308,4 @@ def quantiles(file):
         file.query(query)
 
 
-FILES = {"extremes": extremes, "constants": constants, "collected": collected, "pairs": pairs, "bits": bits, "quantiles": quantiles, "exact_quantiles": exact_quantiles}
+FILES = {"extremes": extremes, "constants": constants, "computed": computed, "spread": spread, "collected": collected, "pairs": pairs, "bits": bits, "quantiles": quantiles, "exact_quantiles": exact_quantiles}

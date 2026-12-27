@@ -176,3 +176,14 @@ statement ok
 DROP TABLE t
 
 endloop
+
+# One infinite value leaves no variance, wherever it stands in a block of rows.
+foreach place 0 5 299
+
+query
+SELECT var_pop(v) AS a, corr(v, w) AS b, corr(w, v) AS c FROM (SELECT CASE WHEN i = ${place} THEN CAST('inf' AS DOUBLE) ELSE CAST(i % 7 AS DOUBLE) END AS v, CAST(i AS DOUBLE) AS w FROM range(300) AS r(i)) AS q
+----
+a float64  b float64  c float64
+nan        nan        nan
+
+endloop
