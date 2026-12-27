@@ -41,7 +41,7 @@ CAPTURES = [
     # Each can only begin with some characters, or, last in the list, with any or none. The Kelvin sign and the long s fold to ASCII letters.
     "([aeiou]+)", r"(\s+)", r"([a-c]|\d)x?", "(é|[xy])+", "([^a-z]+)", "([😀-😂]|b)a*", "(?i)([k-m])", "(?m)^([ab])", "(?m)([ab])$", "(?i)([ks])", "(?i)(s|zz)", "(ab|[cd]e)+",
     r"(\w)(\w)", "(a+?)b", "([^é]b)", "(x*)", "(b|)", r"(?s)(.)\n", "($)", "(?m)(^)"]
-WHOLE = [r"^foo", r"(?m)^foo", r"^a*$", r"(?s)^[^/]+/.*$", r"(?:[^雪\S]|[\w-])+", r"[\D_][\s\S]??", "(?i:é|k|σ|[a-c])+", r"\.\+\*\\\n\r\t", "(?:a?)*", "ab{0,2}?|b{1,}", "", "a*"]
+WHOLE = [r"^foo", r"(?m)^foo", r"^a*$", r"(?s)^[^/]+/.*$", r"(?:[^雪\S]|[\w-])+", r"[\D_][\s\S]??", "(?i:é|k|σ|[a-c])+", r"\.\+\*\\\n\r\t", "(?:a?)*", "ab{0,2}?|b{1,}", "[a-]x|[-b]", "", "a*"]
 # With many texts, the matcher goes on with a table of states.
 STATES = ["", "abc", "^abc", "x$", "^$", "é", r"a\nb", "ab|cx", "[a-c]+x", ".*a.*b", "(?s).*a.*b$", "(?i)sk", "(?i)s+k", "(?m)^a", "(?m)b$", "(?m)^$", r"(?m)$\n^a", "(?m)$^", r"(?m)b\n$^",
           "a$|^b", "[ab]*a[ab]{12}", "[ab]*a[ab]{14}c", r"\d+ ", "и+[^a]", "(?i)^k|s$", "[a-c]+x|K$", "(?i)(sk|ab|[xé]7)+", "(?m)^a.*b$", "[a-cx]+ [07]", "и|😀.*a"]

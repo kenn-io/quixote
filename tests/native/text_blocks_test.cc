@@ -164,6 +164,15 @@ void Lengths() {
     length("length(substr(" + name + ", 2))", [](auto& v) { return std::max(Characters(v), size_t{1}) - 1; });
   }
   rows.Check(cases);
+  std::vector<Case> conditions;
+  for (const std::string name : {"ascii", "few", "many", "large", "hidden2"})
+    for (const bool other : {true, false})
+      conditions.push_back({"length(" + name + ")" + (other ? " < " : " = ") + "octet_length(" + name + ")",
+                            [&rows, name, other](size_t r) {
+        const auto v = rows.At(name, r);
+        return v.kind ? N((Characters(v.text) < v.text.size()) == other) : null;
+      }});
+  rows.CheckWhere(conditions);
   int64_t sum = 0, bytes = 0, most = 0, rest = 0;
   for (size_t r = 0; r < count; ++r) {
     const auto v = rows.At("many", r).text;
