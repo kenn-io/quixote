@@ -161,6 +161,10 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
         layout.checked_sums = true;
       } else {
         layout.aggs.push_back({AggKind::SumInt, SlotBytes(in_type, kSummedBits)});
+        if (agg->exact_sum) {
+          layout.aggs.back().exact = in_type == Type::UInt64 ? 2 : 1;
+          layout.checked_sums = true;
+        }
       }
     } else if (agg->op == Op::Avg) {
       if (NarrowAverage(*agg)) {
@@ -658,7 +662,10 @@ bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const 
       switch (agg.kind) {
         case RadixGroupLayout::AggKind::SumInt:
         case RadixGroupLayout::AggKind::AvgInt:
-          if (commit) {
+          if (!commit) {
+            if (agg.exact == 1 && !add.template operator()<int64_t>(agg.offset, false)) return false;
+            if (agg.exact == 2 && !add.template operator()<uint64_t>(agg.offset, false)) return false;
+          } else {
             const uint64_t sum = static_cast<uint64_t>(FetchLane(row + agg.offset, agg.bytes)) + static_cast<uint64_t>(FetchLane(src + agg.offset, agg.bytes));
             StoreLane(row + agg.offset, static_cast<int64_t>(sum), agg.bytes);
           }
@@ -1435,6 +1442,13 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         });
         break;
       case RadixGroupLayout::AggKind::SumInt:
+        if (as.exact) {
+          each_row(a, false, [&, offset = as.offset, is_unsigned = as.exact == 2](size_t r) {
+            const std::byte* src = rows + r * stride;
+            if (GetValidBit(src, bit_idx)) AddExactLane(accs[static_cast<size_t>(gids[r]) * A + a], LoadSlot<int64_t>(src + offset), is_unsigned);
+          });
+          break;
+        }
         WithSlotType(as.bytes, [&, offset = as.offset](auto lane) {
           each_row(a, false, [&](size_t r) {
             const std::byte* src = rows + r * stride;

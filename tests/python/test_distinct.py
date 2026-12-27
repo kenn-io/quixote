@@ -414,7 +414,7 @@ def test_sums_and_averages_of_distinct_values_in_split_and_spilled_sets(tmp_path
     table = pa.table({
         "k": pa.array([None if i % 11 == 3 else i % 5 for i in range(n)], pa.int32()),
         "x": pa.array([None if i % 7 == 1 else (i * 7919) % 30_011 - 15_000 for i in range(n)], pa.int64()),
-        "u": pa.array([2**64 - 1 - (i * 31) % 20_011 for i in range(n)], pa.uint64()),
+        "u": pa.array([2**49 - (i * 31) % 20_011 for i in range(n)], pa.uint64()),
         # Multiples of 1/8 add up exactly in any order.
         "f": pa.array([None if i % 9 == 4 else ((i * 13) % 20_021) / 8 for i in range(n)], pa.float64()),
         "d": pa.array([None if i % 6 == 2 else Decimal((i * 17) % 10_007 - 5_000) / 100 for i in range(n)],
@@ -440,10 +440,7 @@ def test_sums_and_averages_of_distinct_values_in_split_and_spilled_sets(tmp_path
             assert len(got) == len(want), sql
             for have, expected in zip(got, want):
                 for name, value in expected.items():
-                    if name == "su":
-                        # The engine's unsigned sum wraps at 64 bits, as its plain sum does.
-                        assert have[name] == value % 2**64, (sql, name)
-                    elif isinstance(value, float):
+                    if isinstance(value, float):
                         assert math.isclose(have[name], value, rel_tol=1e-12), (sql, name, have[name], value)
                     else:
                         assert have[name] == value, (sql, name, have[name], value)

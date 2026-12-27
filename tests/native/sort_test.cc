@@ -3386,11 +3386,7 @@ void WindowStreamingPartitionsBoundedMemory() {
         const bool sv_valid = !cols[8].validity.size() ||
             bits::GetBit(reinterpret_cast<const uint8_t*>(cols[8].validity.data()), cols[8].offset + r);
         CHECK(sv_valid == (exp_cnt[verified] > 0));
-        if (sv_valid) {
-          Int128 actual_sv = 0;
-          std::memcpy(&actual_sv, cols[8].values.data() + (cols[8].offset + r) * sizeof(Int128), sizeof(Int128));
-          CHECK(actual_sv == exp_sum[verified]);
-        }
+        if (sv_valid) CHECK(i64(8) == exp_sum[verified]);
         CHECK(i64(9) == exp_cnt[verified]);  // cv
         const auto got_min = StringAt(cols[10], r);
         const auto got_max = StringAt(cols[11], r);
@@ -3652,7 +3648,7 @@ void WindowTypedNarrowDecimalsAndEdgeValues() {
     CHECK(is_valid(6, r) && dec128(6, r) == -50);              // mind4
     CHECK(is_valid(7, r) && dec128(7, r) == 125);              // maxd4
     CHECK(is_valid(9, r) && dec128(9, r) == 75000000000LL);    // sd8
-    CHECK(is_valid(11, r) && dec128(11, r) == Int128(UINT64_MAX - 10) + 5);  // su64
+    CHECK(is_valid(11, r) && u64_at(11, r) == UINT64_MAX - 5);  // su64
     CHECK(is_valid(12, r) && u64_at(12, r) == 5);              // minu64
     CHECK(is_valid(13, r) && u64_at(13, r) == UINT64_MAX - 10);  // maxu64
     CHECK(is_valid(14, r) && std::isnan(f64_at(14, r)));       // sf32
@@ -3669,7 +3665,7 @@ void WindowTypedNarrowDecimalsAndEdgeValues() {
   // Partition k=2 (rows 3..4): all-null d4/d8/f32, u64={0, UINT64_MAX}
   for (size_t r : {size_t{3}, size_t{4}}) {
     CHECK(!is_valid(5, r) && !is_valid(6, r) && !is_valid(7, r) && !is_valid(9, r));
-    CHECK(is_valid(11, r) && dec128(11, r) == Int128(UINT64_MAX));
+    CHECK(is_valid(11, r) && u64_at(11, r) == UINT64_MAX);
     CHECK(is_valid(12, r) && u64_at(12, r) == 0);
     CHECK(is_valid(13, r) && u64_at(13, r) == UINT64_MAX);
     CHECK(!is_valid(14, r) && !is_valid(15, r) && !is_valid(16, r));
@@ -3768,10 +3764,9 @@ void WindowStreamingRetiresMidBatchPartitions() {
       for (uint64_t r = 0; r < out.num_rows(); ++r, ++verified) {
         const size_t part = verified / kPartRows;
         const size_t pos = verified % kPartRows;
-        int64_t rn = 0, lagv = 0;
-        Int128 sv = 0;
+        int64_t rn = 0, sv = 0, lagv = 0;
         std::memcpy(&rn, cols[3].values.data() + (cols[3].offset + r) * sizeof(int64_t), sizeof(int64_t));
-        std::memcpy(&sv, cols[4].values.data() + (cols[4].offset + r) * sizeof(Int128), sizeof(Int128));
+        std::memcpy(&sv, cols[4].values.data() + (cols[4].offset + r) * sizeof(int64_t), sizeof(int64_t));
         std::memcpy(&lagv, cols[5].values.data() + (cols[5].offset + r) * sizeof(int64_t), sizeof(int64_t));
         CHECK(rn == static_cast<int64_t>(pos + 1));
         CHECK(sv == expected_part_sum);

@@ -73,8 +73,8 @@ fit the query budget together with its result, or the query raises
 
 | Type | Operations and limits |
 | --- | --- |
-| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
-| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Scalar and grouped sums return UInt64, modulo 2⁶⁴. Unsigned negation requires a cast. |
+| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Sums return Int64. |
+| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Sums return UInt64. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
@@ -146,7 +146,7 @@ Integer arithmetic uses the wider operand type when signedness matches. For mixe
 signedness it uses the smallest signed type that can hold both ranges. Combining
 UInt64 with a signed integer requires an explicit cast for arithmetic, conditional
 branches and coalesce. Integer comparisons are exact across all widths. Integer
-division returns Float64. Integer window sums return Decimal128(38, 0).
+division returns Float64.
 Integer remainder (`%` or `modulo`) truncates the quotient toward zero.
 What a zero divisor does depends on the operator, in SQL too:
 
@@ -494,7 +494,7 @@ with a null shows the mean so far. Rows with equal order keys count one after th
 other. An infinity or NaN stays in all later results of its partition. The function takes
 no notice of the frame.
 
-Integer window sums use Decimal128(38, 0). Integer and decimal totals over a
+Integer and decimal totals over a
 moving frame are exact. A floating-point sum, average or variance adds up only
 the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
@@ -648,7 +648,7 @@ takes the five minutes before the news and leaves out trades at its own time.
 
 It takes the aggregates of [window functions](#window-functions), and also
 `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
-types: a sum of integers is a decimal, and null without rows. A count is then zero.
+types. Without rows a sum is null and a count zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 

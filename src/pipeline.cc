@@ -2276,8 +2276,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         right.values.data() + (right.offset + begin) * 8,
         count, predicate.right->value, predicate.op == Op::Less);
     fused.rows = matched = result.count;
-    local.accumulators[0].sum += result.sum;
-    local.accumulators[0].count += result.count;
+    AddExact(local.accumulators[0], result.sum, result.count != 0);
     return true;
   }
   struct Work {
@@ -4873,6 +4872,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             MergeExtended(expr, merged[c], WideAggregate(expr) ? &decimals[c] : nullptr, aggregate_storage,
                           local.accumulators[c], WideAggregate(expr) ? &local.decimals[c] : nullptr,
                           local.scratch.aggregate_storage);
+            continue;
+          }
+          if (expr.exact_sum) {
+            MergeExact(merged[c], local.accumulators[c]);
             continue;
           }
           merged[c].sum += local.accumulators[c].sum;

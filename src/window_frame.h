@@ -16,6 +16,9 @@ bool RunsByRow(const BoundFrame& frame, Op function, Type input);
 // the default frame, and a last_value that is always the value of the current row into lag(x, 0).
 void SimplifyFrame(WindowFunction& function);
 
+// For a sum or an average in a window that does not fit `type`.
+[[noreturn]] void ThrowWindowSum(Type type);
+
 // Rows, peer groups and partitions are numbered through the whole sorted input.
 struct RowRange {
   size_t begin = 0, end = 0;

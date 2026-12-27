@@ -71,6 +71,8 @@ int main() {
       }
     }
   }
+  // Two values that overflow wrap within their row. The total does not.
+  const auto limit = quixote::detail::Int128{1} << 63;
   std::array<uint64_t, 64> left{}, right{};
   std::array<int64_t, 64> predicate{};
   const std::array<uint64_t, 4> a{UINT64_MAX, INT64_MAX, 1, uint64_t{1} << 63};
@@ -82,19 +84,19 @@ int main() {
   const auto* lhs = reinterpret_cast<const std::byte*>(left.data());
   const auto* rhs = reinterpret_cast<const std::byte*>(right.data());
   auto wrapped = FilterSumInt64(p, lhs, rhs, 64, 0, true);
-  CHECK(wrapped.sum == 9 && wrapped.count == 64);
+  CHECK(wrapped.sum == 9 - 16 * limit && wrapped.count == 64);
   auto alias_wrapped = FilterSumInt64(p, lhs, lhs, 64, 0, true);
-  CHECK(alias_wrapped.sum == UINT64_MAX - 31 && alias_wrapped.count == 64);
+  CHECK(alias_wrapped.sum == -32 && alias_wrapped.count == 64);
   for (std::size_t i = 0; i < 64; ++i)
     predicate[i] = std::array<int64_t, 4>{INT64_MIN, INT64_MAX, 0, -1}[i % 4];
   auto negative = FilterSumInt64(p, lhs, rhs, 64, 0, true);
   CHECK(negative.sum == 9 && negative.count == 32);
   auto negative_alias_left = FilterSumInt64(p, p, rhs, 64, 0, true);
-  CHECK(negative_alias_left.sum == 9 && negative_alias_left.count == 32);
+  CHECK(negative_alias_left.sum == 9 - 2 * limit && negative_alias_left.count == 32);
   auto negative_alias_right = FilterSumInt64(p, lhs, p, 64, 0, true);
-  CHECK(negative_alias_right.sum == UINT64_MAX - 31 && negative_alias_right.count == 32);
+  CHECK(negative_alias_right.sum == 32 * (limit - 1) && negative_alias_right.count == 32);
   auto maximum = FilterSumInt64(p, lhs, rhs, 64, INT64_MAX, false);
-  CHECK(maximum.sum == 0 && maximum.count == 16);
+  CHECK(maximum.sum == -16 * limit && maximum.count == 16);
   auto minimum = FilterSumInt64(p, lhs, rhs, 64, INT64_MIN, true);
   CHECK(minimum.sum == 0 && minimum.count == 0);
 }
