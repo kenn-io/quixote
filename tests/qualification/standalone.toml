@@ -8,7 +8,8 @@ build_timeout = 1200
 timeout = 300
 retain_images = ["typed_catch", "dynamic_typed_catch"]
 
-# The time limit is for all tests of a target. Those of a program that runs in parts go side by side.
+# The time limit is for all tests of a target. Those of a program that runs in parts go side by side, if each needs less
+# than all processors.
 [ctest.environment]
 CTEST_PARALLEL_LEVEL = "4"
 
