@@ -741,6 +741,36 @@ class PlanAttempt {
   const size_t plans_;
 };
 
+// Calls `plan`, and again if a subquery in it has failed because it reads an aggregate or a computed key of the SELECT
+// around it, or a query further out. Few do, and looking for that takes time. `part` is that SELECT. It stands only for
+// itself, so any one will do for a part of a statement that is not a SELECT.
+template <typename Plan>
+auto PlanWithSubqueries(PlannerState& st, const SelectAst& part, const Plan& plan) -> decltype(plan()) {
+  struct Innermost {
+    PlannerState& st;
+    const SelectAst* before;
+    ~Innermost() { st.can_plan_again = before; }
+  } const innermost{st, std::exchange(st.can_plan_again, &part)};
+  const size_t plans = st.cached_uncorr_in.size();
+  for (;;) {
+    std::exception_ptr error;
+    try {
+      return plan();
+    } catch (const EngineError&) {
+      error = std::current_exception();
+    }
+    // Not in the handler, as in WithCleanup.
+    if (st.reads.plan_again != &part) std::rethrow_exception(std::move(error));
+    st.reads.plan_again = nullptr;
+    st.ForgetPlans(plans);
+    // It can turn out now that something reads an outer query.
+    for (auto& [query, facts] : st.subquery_facts) {
+      if (facts.reads_outer == false) facts.reads_outer.reset();
+      if (facts.parts_read_outer == false) facts.parts_read_outer.reset();
+    }
+  }
+}
+
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
  public:

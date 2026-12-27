@@ -4121,41 +4121,19 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
 
 Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent, DomainRows* rows = nullptr) {
-  // Few subqueries read an aggregate or a computed key of the SELECT around them, or a query further out, and looking for
-  // that takes time. So a SELECT is planned again if one of its subqueries has failed because of that.
   // With grouping sets, a computed key is null where it is left out, although its columns can be there. A subquery that
   // computes it from them would not fail. So its value is always handed in.
   const bool sets = !sel.grouping_sets.empty();
   const auto keys = rows ? rows->keys : std::vector<std::string>();
   const bool single = rows && rows->single;
-  struct Innermost {
-    PlannerState& st;
-    const SelectAst* before;
-    ~Innermost() { st.can_plan_again = before; }
-  } const innermost{st, std::exchange(st.can_plan_again, &sel)};
-  const size_t plans = st.cached_uncorr_in.size();
-  for (;;) {
-    std::exception_ptr error;
-    try {
-      return PlanSelectOnce(st, sel, order_by, limit, offset, aggregate_parent, rows,
-                            sets || st.reads.aggregates.contains({sel.pos.line, sel.pos.column}));
-    } catch (const EngineError&) {
-      error = std::current_exception();
-    }
-    // Not in the handler, as in WithCleanup.
-    if (st.reads.plan_again != &sel) std::rethrow_exception(std::move(error));
-    st.reads.plan_again = nullptr;
-    st.ForgetPlans(plans);
-    // It can turn out now that something reads an outer query.
-    for (auto& [query, facts] : st.subquery_facts) {
-      if (facts.reads_outer == false) facts.reads_outer.reset();
-      if (facts.parts_read_outer == false) facts.parts_read_outer.reset();
-    }
+  return PlanWithSubqueries(st, sel, [&] {
     if (rows) {
       rows->keys = keys;
       rows->single = single;
     }
-  }
+    return PlanSelectOnce(st, sel, order_by, limit, offset, aggregate_parent, rows,
+                          sets || st.reads.aggregates.contains({sel.pos.line, sel.pos.column}));
+  });
 }
 
 // Lines up the inputs of UNION BY NAME: the left columns in order, then those only the
