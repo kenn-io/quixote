@@ -6430,9 +6430,9 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
     if (!limit->row_limit || !plain(*limit) || !limit->predicates.empty() || !std::ranges::all_of(limit->values, is_column) ||
         !plain(*select) || select->row_limit || std::ranges::none_of(select->values, computed) ||
         // A filter computes the rows that pass without a copy of their columns. That is worth a batch of rows
-        // too many, if none of them can fail.
+        // too many, if none of them can fail or overflow.
         (!select->predicates.empty() && !limit->row_offset && *limit->row_limit >= 32768 &&
-         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value); }))) {
+         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value) && !MayOverflow(*value); }))) {
       ++i;
       continue;
     }
