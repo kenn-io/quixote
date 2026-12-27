@@ -448,6 +448,66 @@ void StarExpansionLimitTests() {
   }, ErrorCode::ResourceLimit, "columns");
 }
 
+void PlanWorkLimitTests() {
+  // Binding an expression visits one node for each occurrence in its tree, and so do the walks the
+  // planner makes around binding (which special aggregates it has, whether it makes a series, and so on).
+  // A tuple IN repeats its probe in a comparison with every item, and a simple CASE its subject in a
+  // comparison with every arm, so nesting such a form builds a tree whose size doubles at each level
+  // while its text grows by a constant. The planner charges a budget for the nodes a pass visits and
+  // fails once it is spent, before the doubling can allocate a huge tree. Lower detail::max_plan_work on
+  // this (the planning) thread to reach the limit with a shallow, quick statement. Each s.Sql() plans
+  // afresh, so the budget starts over for each statement.
+  auto rt = MakeTestRuntime({1, 1, 8 << 20});
+  Session s(rt, 2 << 20);
+  struct CapGuard {
+    size_t saved = detail::max_plan_work;
+    explicit CapGuard(size_t v) { detail::max_plan_work = v; }
+    ~CapGuard() { detail::max_plan_work = saved; }
+  } cap(4000);
+
+  // `r` is a real column over two rows, so nothing folds the nested IN to a constant before it is bound.
+  // Each level wraps the last in a tuple IN whose probe is that level, which the expansion compares to
+  // both items, so the previous level's tree appears twice in this one.
+  const std::string from = " FROM range(2) t(r)";
+  const auto nest = [](int levels) {
+    std::string e = "r";
+    for (int i = 0; i < levels; ++i)
+      e = "(CASE WHEN ((" + e + ", 1) IN ((1, 1), (2, 1))) THEN 1 ELSE 0 END)";
+    return e;
+  };
+
+  // An ordinary statement, and a shallow nesting, are far under the budget: they plan and run.
+  CHECK(s.Sql("SELECT r, r + 1 AS a, r * 2 AS b" + from).Collect().num_rows() == 2);
+  CHECK(s.Sql("SELECT " + nest(3) + " AS x" + from).Collect().num_rows() == 2);
+
+  // A deeper nesting doubles the tree at each level and crosses the budget. It is rejected while the
+  // planner walks the shared tree, not after it has allocated an enormous one. (The depth stays well
+  // under the parser's nesting limit, so this is the budget talking, not the parser.)
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT " + nest(14) + " AS x" + from);
+  }, ErrorCode::ResourceLimit, "too complex to plan");
+
+  // The budget is for the whole planning pass, not reset per expression. One shallow nesting is under it,
+  // but many of them in one SELECT add up and cross it.
+  std::string many = "SELECT " + nest(5) + " AS c0";
+  for (int i = 1; i < 40; ++i) many += ", " + nest(5) + " AS c" + std::to_string(i);
+  ExpectThrows([&] { (void)s.Sql(many + from); }, ErrorCode::ResourceLimit, "too complex to plan");
+
+  // A BETWEEN of nested types binds its probe once but shares it in two comparisons (four with
+  // SYMMETRIC), so Bind's own work stays linear while the bound tree grows. Wrapping each level's result
+  // in a one-element list feeds it back as the nested probe of the next, doubling that tree each time.
+  // The charge on the bound BETWEEN tree catches it even though the per-node walks above do not.
+  const auto between = [](int levels) {
+    std::string e = "[r > 0]";
+    for (int i = 0; i < levels; ++i) e = "[" + e + " BETWEEN [false] AND [true]]";
+    return e;
+  };
+  (void)s.Sql("SELECT (" + between(2) + ") IS NOT NULL AS x" + from);  // shallow: plans
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT (" + between(16) + ") IS NOT NULL AS x" + from);
+  }, ErrorCode::ResourceLimit, "too complex to plan");
+}
+
 void ExpressionsAndTypedNullTests() {
   auto rt = MakeTestRuntime({1, 1, 8 << 20});
   Session s(rt, 2 << 20);
@@ -3522,6 +3582,7 @@ int main() {
   RUN(ParserAndDepthTests());
   RUN(GroupingLimitTests());
   RUN(StarExpansionLimitTests());
+  RUN(PlanWorkLimitTests());
   RUN(ExpressionsAndTypedNullTests());
   RUN(MapLiteralTests());
   RUN(DecorrelationEdgeCaseTests());

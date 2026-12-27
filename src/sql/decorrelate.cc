@@ -1654,6 +1654,7 @@ std::pair<Type, Expr> CastField(const detail::ExprNode& node, const Type& from, 
 // start. An INTEGER that is NULL could not become a DATE.
 Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
   detail::CheckStack();
+  detail::ChargePlanWork();
   if (HasNoType(untyped)) return RewriteUntypedNullExpr(expr, type);
   const auto cast = [&](const Expr& value) { return detail::ExprAccess::SqlCast(value, type, try_cast); };
   if (!untyped) return cast(expr);
@@ -1804,6 +1805,7 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
 
 Expr RewriteUntypedNullExpr(Expr expr, Type target) {
   detail::CheckStack();
+  detail::ChargePlanWork();
   const auto& node = detail::ExprAccess::Get(expr);
   switch (node.op) {
     case detail::Op::TypedNull:
