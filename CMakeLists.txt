@@ -57,6 +57,11 @@ if(WIN32)
   # /EHsc lets the compiler assume extern "C" functions never throw; GCC and Clang
   # elsewhere make no such assumption.
   string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  # With the static C++ runtime, still use the C runtime of Windows, which Python uses too. A
+  # static copy would have an environment, a locale and a heap of its own.
+  if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded")
+    add_link_options(/NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib)
+  endif()
   # Executables here are tests and tools. Give them Linux's 8 MiB main-thread stack:
   # the SQL front end recurses about 1.5 MiB deep at its nesting limits.
   string(APPEND CMAKE_EXE_LINKER_FLAGS " /STACK:8388608")

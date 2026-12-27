@@ -2,7 +2,8 @@ name: Nightly
 
 # Faults that need two threads to meet in the wrong moment show once in hundreds or thousands of runs. A pull request runs
 # each file of tests/sql once with small limits. This runs them for half an hour, and once other generated files than a pull
-# request does. Then ThreadSanitizer looks for threads that touch the same memory without a common lock.
+# request does. Then ThreadSanitizer looks for threads that touch the same memory without a common lock. A job of its own
+# builds with the oldest compiler that the guide names.
 on:
   workflow_dispatch:
   schedule:
@@ -99,3 +100,26 @@ jobs:
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
         run: build/tsan/sqltest --stress tests/sql build/generated-sql
+
+  oldest-compiler:
+    # Installs from source, as the guide says it. All other jobs have a newer compiler.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: gcc-11
+      CXX: g++-11
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.14.0"
+      - name: Build with GCC 11 and run the first example
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends g++-11
+          uv venv prefix/oldest --managed-python --python 3.14.4
+          uv pip install --python prefix/oldest . pyarrow
+          uv run --no-project --python prefix/oldest python -I examples/getting_started.py

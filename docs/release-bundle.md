@@ -74,6 +74,8 @@ Silicon, use `sdk/macos` instead.
 The SDK includes Parquet and its private static codecs. Request the CMake
 `parquet` component and link `Quixote::parquet` to read or write Parquet files.
 This bundle does not contain the optional Arrow C++ adapter or TBB executor.
+The SDK for Linux is built on Ubuntu 24.04. To link with it you need GCC 13 or later, and
+its shared ADBC driver needs glibc 2.38. The driver in the Python wheel does not.
 
 ## Guide and limits
 

@@ -121,6 +121,35 @@ tables with `CREATE TABLE ... AS`. A statement that is not a query, such as
 `INSERT` or `CREATE TABLE`, reports a `Count` column with its affected row count.
 A `SELECT` that finds nothing keeps its own columns and has no rows.
 
+## Several open cursors
+
+A cursor with rows that you have not read keeps the memory limit of its query, by default
+a quarter of the database's memory. With three or four such cursors, the next query waits,
+even `SELECT 1`. It never begins and there is no message. In a program with one thread
+nothing can end that but Ctrl-C:
+
+```python
+connection = quixote.adbc.connect()
+cursors = []
+for number in range(5):
+    cursor = connection.cursor()
+    cursor.execute("SELECT * FROM range(1000000)")
+    cursor.fetchone()  # the other rows stay unread
+    cursors.append(cursor)  # the fourth or fifth execute() waits for ever
+```
+
+Read all rows, or close a cursor as soon as you have enough of them, as
+`with connection.cursor() as cursor:` does. If you need many at once, give each query
+less memory:
+
+```python
+quixote.adbc.connect(db_kwargs={"quixote.query_memory_limit": str(256 * 1024 * 1024)})
+```
+
+The limit is free again as soon as the query has produced its last row, even if you have
+not read it. Small results often get there at once, but do not count on it: 5,000 rows
+from a Parquet file with many small row groups can keep the limit too.
+
 ## Behavior
 
 - Each new database starts empty and lives in memory. `quixote.adbc.connect()`

@@ -1,0 +1,72 @@
+# A grouping moves below a join that looks a table up by its primary key. The rows without a partner are then grouped,
+# too. So it stays above the join if a value of such a row could fail: here 'bad' and the rows beside it.
+
+statement ok
+CREATE TABLE d (id INTEGER, name VARCHAR)
+
+statement count 2
+INSERT INTO d VALUES (0, 'x'), (1, 'y')
+
+# DuckDB has no NOT ENFORCED.
+skipif duckdb
+statement ok
+ALTER TABLE d ADD PRIMARY KEY (id) NOT ENFORCED
+
+statement ok
+CREATE TABLE f (a INTEGER, s VARCHAR, z INTEGER, u INTEGER)
+
+statement count 4
+INSERT INTO f VALUES (0, '5', 1, 1), (1, '6', 1, 2), (1, '7', 1, 3), (9, 'bad', 0, 4)
+
+query
+SELECT d.id, d.name, sum(CAST(f.s AS INTEGER))::BIGINT AS n, sum(10 // f.z)::BIGINT AS q
+FROM f JOIN d ON f.a = d.id GROUP BY d.id, d.name ORDER BY d.id
+----
+id int32  name utf8  n int64  q int64
+0         x          5        10
+1         y          13       20
+
+query
+SELECT f.a, count(*) FILTER (WHERE CAST(f.s AS INTEGER) > 6) AS n, count(CAST(f.s AS INTEGER)) AS c
+FROM f JOIN d ON f.a = d.id GROUP BY f.a ORDER BY f.a
+----
+a int32  n int64  c int64
+0        0        1
+1        1        2
+
+query
+SELECT d.name, sum(CAST(f.s AS INTEGER))::BIGINT AS n FROM f JOIN d ON f.a = d.id GROUP BY d.id, d.name ORDER BY n DESC LIMIT 1
+----
+name utf8  n int64
+y          13
+
+# These aggregates take several steps.
+query
+SELECT d.id, count(DISTINCT CAST(f.s AS INTEGER)) AS c, median(20 // f.z) AS m, list(10 // f.z ORDER BY f.s) AS l, first(f.s ORDER BY CAST(f.s AS INTEGER) DESC) AS o
+FROM f JOIN d ON f.a = d.id GROUP BY d.id ORDER BY d.id
+----
+id int32  c int64  m float64  l list<item: int64>  o utf8
+0         1        20.0       [10]                 5
+1         2        20.0       [10, 10]             7
+
+# Values that cannot fail, but for a product that does not fit. tests/sql_templates/primary_keys.py has the plans.
+query
+SELECT d.id, count(*) AS n, sum(f.u * f.a)::BIGINT AS u, max(f.s) AS s, sum(f.u * 0.5::DOUBLE) AS h FROM f JOIN d ON f.a = d.id GROUP BY d.id ORDER BY d.id
+----
+id int32  n int64  u int64  s utf8  h float64
+0         1        0        5       0.5
+1         2        5        7       2.5
+
+# The row counts if it has a partner.
+statement count 1
+INSERT INTO d VALUES (9, 'z')
+
+# DuckDB has no NOT ENFORCED.
+skipif duckdb
+statement ok
+ALTER TABLE d ADD PRIMARY KEY (id) NOT ENFORCED
+
+statement error Invalid
+SELECT d.id, sum(CAST(f.s AS INTEGER))::BIGINT AS n FROM f JOIN d ON f.a = d.id GROUP BY d.id
+----
+invalid cast: a string cannot be converted to int32

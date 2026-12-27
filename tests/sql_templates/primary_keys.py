@@ -24,6 +24,8 @@ QUERIES = [
      "GROUP BY id, name HAVING name <> 'ann' OR id = 1 ORDER BY name DESC, id", 2, 1, 1),
     ("SELECT id, name, count(DISTINCT amount) AS kinds, count(*) AS n FROM customer JOIN orders ON id = cust "
      "GROUP BY id, name", 2, 1, 1),
+    # A product can become too large, but nothing else in it can fail.
+    ("SELECT id, name, sum(oid * cust) AS total, sum(oid::DECIMAL(38, 0) * 0.1 * 0.1) AS part FROM customer JOIN orders ON id = cust GROUP BY id, name", 2, 1, 1),
     # A filter on the rows that are grouped moves below the lookup with them, and so does a subquery.
     ("SELECT id, name, sum(amount) AS total FROM customer JOIN orders ON id = cust WHERE amount > 2 GROUP BY id, name", 2, 1, 1),
     ("SELECT id, name, sum(amount) AS total FROM (SELECT cust, amount FROM orders WHERE amount < 10) o "
@@ -43,6 +45,9 @@ QUERIES = [
     ("SELECT id, name, sum(amount) AS total FROM customer JOIN orders ON id = cust WHERE amount > score GROUP BY id, name", 2, 1, 0),
     ("SELECT id, upper(name) AS shout, max(city) AS c FROM customer JOIN orders ON id = cust "
      "GROUP BY id, name HAVING name <> 'ann' OR id = 1 ORDER BY name DESC, id", 2, 1, 0),
+    # A value that can fail must not be computed for an order without a customer.
+    ("SELECT id, name, sum(1000 // cust) AS total FROM customer JOIN orders ON id = cust GROUP BY id, name", 2, 1, 0),
+    ("SELECT id, name, count(DISTINCT CAST(CAST(oid AS VARCHAR) AS INTEGER)) AS kinds FROM customer JOIN orders ON id = cust GROUP BY id, name", 2, 1, 0),
     # Integers are carried as strings are, but a float and a decimal stay keys. A float from the
     # looked-up table also keeps the join below: grouping would fold -0.0 into 0.0.
     ("SELECT id, nation, score, name, count(*) AS n FROM customer JOIN orders ON id = cust "
