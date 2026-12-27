@@ -1,0 +1,68 @@
+[measure]
+blocks = 7
+seed = 2026111901
+timeout = 180
+launch = "$work/launch"
+baseline = "original"
+candidate = "acero"
+
+[measure.variants.original]
+image = "$control"
+[measure.variants.acero]
+image = "$probe"
+
+[[measure.cases]]
+name = "low-one"
+argv = ["1048576", "1024", "1", "4", "uniform"]
+[measure.cases.expect]
+completed_queries = 4
+result_rows = 1024
+working_bytes = 0
+
+[[measure.cases]]
+name = "low-four"
+argv = ["1048576", "1024", "4", "4", "uniform"]
+[measure.cases.expect]
+completed_queries = 4
+result_rows = 1024
+working_bytes = 0
+
+[[measure.cases]]
+name = "high-four"
+argv = ["1048576", "262144", "4", "4", "uniform"]
+[measure.cases.expect]
+completed_queries = 4
+result_rows = 262144
+working_bytes = 0
+
+[[measure.cases]]
+name = "skew-four"
+argv = ["1048576", "65536", "4", "4", "skew"]
+[measure.cases.expect]
+completed_queries = 4
+result_rows = 32768
+working_bytes = 0
+
+[[measure.cases]]
+name = "nulls-four"
+argv = ["1048576", "1024", "4", "4", "nulls"]
+[measure.cases.expect]
+completed_queries = 4
+result_rows = 1025
+working_bytes = 0
+
+[[measure.cases]]
+name = "tuple-four"
+argv = ["1048576", "1024", "4", "4", "tuple"]
+[measure.cases.expect]
+completed_queries = 4
+result_rows = 4096
+working_bytes = 0
+
+[[measure.cases]]
+name = "nullable-tuple-four"
+argv = ["1048576", "1024", "4", "4", "nullable-tuple"]
+[measure.cases.expect]
+completed_queries = 4
+result_rows = 5125
+working_bytes = 0

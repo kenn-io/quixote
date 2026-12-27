@@ -97,7 +97,7 @@ wheel builds use SwissTable in hash partitions and keep the original
 linear lookup for the other grouping tables. Configure with
 `-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=ON` to select Acero for both ingestion
 and context merging. The standalone SwissTable test runs in either build.
-See the [benchmark and qualification commands](https://github.com/kenn-io/quixote/blob/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/group_index/README.md).
+See the [benchmark and qualification commands](../../benchmarks/experiments/group_index/README.md).
 
 In the Acero build, key expressions produce dense selected values, validities
 and Arrow's 32-bit integer hashes. Ingestion and merging split input into up to
@@ -229,7 +229,7 @@ worker. Both trials and the historical executables are in the Linux evidence
 capsule. Its research results directory is `quixote-fused-simd-20261129`.
 The archive SHA-256 is `31a23a9dd8c83fccf1e4f29ed06dee72fa2e88e14e4d3cec40d0047694d8be96`.
 It contains the measured executables, source, Q6 inputs, build flags and raw
-results. The [recipe](https://github.com/kenn-io/quixote/blob/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/group_index/fused.toml)
+results. The [recipe](../../benchmarks/experiments/group_index/fused.toml)
 replays all seven shapes.
 
 ## Fingerprint experiment

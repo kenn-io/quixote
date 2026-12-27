@@ -1,0 +1,17 @@
+[measure]
+cases_from = "acero.toml"
+blocks = 7
+seed = 2026112901
+timeout = 180
+launch = "$work/launch"
+baseline = "linear"
+candidate = "fused"
+
+[measure.variants.linear]
+image = "$control"
+[measure.variants.fused]
+image = "$probe"
+[measure.variants.previous]
+image = "$work/prior/experimental-probe"
+[measure.variants.original]
+image = "$work/prior/default-probe"

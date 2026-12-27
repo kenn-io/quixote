@@ -1,0 +1,37 @@
+[[check]]
+name = "uniform-tail"
+argv = ["$probe", "33", "3", "1", "2", "uniform"]
+cwd = "$repo"
+stdout_contains = '"result_rows":3'
+
+[[check]]
+name = "nullable-tuple-merge"
+argv = ["$probe", "65539", "17", "4", "2", "nullable-tuple"]
+cwd = "$repo"
+stdout_contains = '"result_rows":90'
+
+[[check]]
+name = "skew"
+argv = ["$probe", "65539", "1024", "4", "2", "skew"]
+cwd = "$repo"
+stdout_contains = '"result_rows":512'
+
+[[check]]
+name = "nullable-tuple-all-groups"
+argv = ["$probe", "1048576", "1024", "4", "1", "nullable-tuple"]
+cwd = "$repo"
+stdout_contains = '"result_rows":5125'
+
+[[check]]
+name = "bad-number"
+argv = ["$probe", "33oops", "3", "1", "2", "uniform"]
+cwd = "$repo"
+expect_nonzero = true
+stderr_contains = "positive integer"
+
+[[check]]
+name = "bad-shape"
+argv = ["$probe", "33", "3", "1", "2", "unknown"]
+cwd = "$repo"
+expect_nonzero = true
+stderr_contains = "invalid group probe arguments"
