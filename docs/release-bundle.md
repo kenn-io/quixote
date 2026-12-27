@@ -54,6 +54,7 @@ cmake --build build/cpp --parallel 4
 ./build/cpp/quixote_catalog
 ./build/cpp/quixote_catalog_versions
 ./build/cpp/quixote_catalog_insert
+./build/cpp/quixote_catalog_change
 ./build/cpp/quixote_catalog_transaction
 ./build/cpp/quixote_catalog_create
 ./build/cpp/quixote_catalog_cancel
@@ -65,10 +66,10 @@ cmake --build build/cpp --parallel 4
 Expected output: `total=36 rows=3`, then `events=5, sent 5` and
 `latest=98, sent 33`, then `rows=3 parts=1 visible=1` and what the file says
 about its columns, then `lookup: eu.orders` and `total=55`, `now=140` and
-`change=20`, `copied=2` and `refused, orders=4`, three lines that end with
-`committed: mine=2/42 other=2/42`, `large=2` and `orders are gone`, `cancelled`,
-then `total=47055`, `pairs=3` and an error on purpose about the name 'roots', then
-`most=2`, then `home: visits=12, users=4` and `shop: visits=2, users=1`. On Apple
+`change=20`, `copied=2` and `refused, orders=4`, `changed=10 deleted=11` and `left=9`,
+three lines that end with `committed: mine=2/42 other=2/42`, `large=2` and `orders are gone`,
+`cancelled`, then `total=47055`, `pairs=3` and an error on purpose about the name 'roots',
+then `most=2`, then `home: visits=12, users=4` and `shop: visits=2, users=1`. On Apple
 Silicon, use `sdk/macos` instead.
 The SDK includes Parquet and its private static codecs. Request the CMake
 `parquet` component and link `Quixote::parquet` to read or write Parquet files.
