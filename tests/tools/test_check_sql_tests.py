@@ -98,6 +98,36 @@ def test_tables_can_come_from_parquet_files(tmp_path, monkeypatch):
     assert wrong.returncode == 1 and "another error" in wrong.stdout and wrong.stdout.count("and differs in 2") == 3, wrong.stdout + wrong.stderr
 
 
+def test_tables_can_come_in_other_arrow_layouts(tmp_path):
+    pytest.importorskip("quixote")
+    rows = ", ".join(f"({i}, {'NULL' if i % 5 == 2 else repr('text ' + str(i % 4))}, [{i}, NULL], {i % 3 == 0})" for i in range(30))
+    tests = [
+        {"sql": f"CREATE TABLE t AS SELECT * FROM (VALUES {rows}) AS v(i, s, l, b)", "count": 30},
+        query("SELECT s, count(*) AS n, sum(i) AS i, count(*) FILTER (WHERE b) AS b FROM t GROUP BY s ORDER BY s", ("s utf8", "n int64", "i int64", "b int64"),
+              ("text 0", "7", "100", "2"), ("text 1", "7", "103", "2"), ("text 2", "5", "74", "2"), ("text 3", "5", "71", "2"), ("NULL", "6", "87", "2")),
+        query("SELECT l FROM t WHERE i = 29", ("l list<item: int64>",), ("[29, NULL]",)),
+        {"sql": "SELECT l::INTEGER FROM t", "kind": "Type", "error": "cannot cast list<item: int64> to int32"}]
+    right = compare(tmp_path, *tests, engine="quixote-arrow")
+    assert right.returncode == 0 and right.stdout.count("agrees with 4 tests") == 3, right.stdout + right.stderr
+    wrong = compare(tmp_path, *tests[:-1], query("SELECT count(s) AS n FROM t", ("n int64",), ("30",)), engine="quixote-arrow")
+    assert wrong.returncode == 1 and wrong.stdout.count("and differs in 1") == 3, wrong.stdout + wrong.stderr
+
+
+def test_the_layouts_are_unusual_and_hold_the_same_values():
+    pa = pytest.importorskip("pyarrow")
+    sys.path.insert(0, str(SCRIPT.parent))
+    from check_sql_tests import coded, later, wide
+    texts = pa.array(["a", None, None, "b", "a"])
+    for values in (texts, pa.array([1, None, 3]), pa.array([True, None, False]), pa.array([[1], None, []])):
+        moved = later(values)
+        moved.validate(full=True)
+        assert moved.offset == 3 and moved.to_pylist() == values.to_pylist()
+        assert pa.types.is_nested(values.type) or all(b.address % 2 for b in moved.buffers() if b)
+    places = coded(texts)
+    assert places.to_pylist() == texts.to_pylist() and None in places.dictionary.to_pylist() and places.indices.null_count == 1
+    assert wide(pa.struct([("x", pa.list_(pa.string()))])) == pa.struct([("x", pa.large_list(pa.large_string()))])
+
+
 def test_the_package_has_types_that_duckdb_does_not_have(tmp_path):
     pytest.importorskip("quixote")
     names, values = ("a large_utf8", "b large_binary", "c date64", "d date64"), ("x", "0x78", "2024-02-29", "1969-12-31")
