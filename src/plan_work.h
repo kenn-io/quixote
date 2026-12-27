@@ -2,7 +2,9 @@
 #pragma once
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <string>
+#include <utility>
 
 #include "quixote/error.h"
 
@@ -19,17 +21,35 @@ namespace quixote::detail {
 // A planning pass installs a `PlanWork`, and every recursive walk over an expression charges it one unit
 // per node it visits. The pass fails with `ErrorCode::ResourceLimit` once the units run out, long before
 // the exponential walk can allocate, because the first (non-allocating) walk over the shared tree already
-// crosses the limit. The limit is far above any real statement; a test lowers `max_plan_work` on the
-// planning thread to reach it with a tiny input.
+// crosses the limit. The budget is at least `max_plan_work` and scales linearly with the statement's text
+// length so large linear statements (such as a big `INSERT ... VALUES`) still plan while small multiplying
+// statements are refused. Tests lower `max_plan_work` and `plan_work_per_byte` on the planning thread to
+// reach the limit with a tiny input.
 inline constexpr std::size_t kMaxPlanWork = std::size_t{1} << 20;
+inline constexpr std::size_t kPlanWorkPerByte = 8;
 inline thread_local std::size_t max_plan_work = kMaxPlanWork;
+inline thread_local std::size_t plan_work_per_byte = kPlanWorkPerByte;
+
+inline std::size_t PlanWorkBudget(std::size_t source_bytes) noexcept {
+  const std::size_t floor = max_plan_work;
+  const std::size_t rate = plan_work_per_byte;
+  if (rate == 0 || source_bytes == 0) return floor;
+  const std::size_t scaled = source_bytes <= std::numeric_limits<std::size_t>::max() / rate
+                                 ? source_bytes * rate
+                                 : std::numeric_limits<std::size_t>::max();
+  return scaled > floor ? scaled : floor;
+}
 
 struct PlanWork {
+  std::size_t limit;
   std::size_t remaining;
   // Asked about every 1024 units so that long planning still answers a cancel. Empty for a standalone
   // bind through the C++ API, which has no statement to cancel.
   std::function<void()> check_cancel;
   std::size_t since_check = 0;
+
+  explicit PlanWork(std::size_t budget, std::function<void()> cancel = {}) noexcept
+      : limit(budget), remaining(budget), check_cancel(std::move(cancel)) {}
 };
 
 // The budget of the planning pass on this thread, or null when none is installed (then a charge does
@@ -43,12 +63,14 @@ inline thread_local PlanWork* current_plan_work = nullptr;
 inline void ChargePlanWork(std::size_t n = 1) {
   PlanWork* work = current_plan_work;
   if (!work) return;
-  if (n > work->remaining)
+  if (n > work->remaining) {
+    work->remaining = 0;
     throw EngineError(ErrorCode::ResourceLimit,
                       "the statement is too complex to plan: binding its expressions would visit more than " +
-                          std::to_string(max_plan_work) +
+                          std::to_string(work->limit) +
                           " nodes. Write fewer or simpler expressions (for example fewer nested IN lists or CASE "
                           "arms), or store an inner result in a temporary table");
+  }
   work->remaining -= n;
   if ((work->since_check += n) >= 1024) {
     work->since_check = 0;

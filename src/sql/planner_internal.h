@@ -305,6 +305,8 @@ struct StatementState {
   // also parses its footer, so all references share the immutable scan.
   std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
   std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  // Length of the statement's SQL text in bytes, used to scale the per-pass planning work budget.
+  size_t source_bytes = 0;
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
@@ -324,7 +326,7 @@ struct PlannerState {
   // expression tree, and a long pass still answers a cancel. Nested passes (type inference) save and
   // restore the budget around their own. These come after every member that a construction can set by
   // position, so positional initialization still reaches `catalog`.
-  detail::PlanWork plan_work{detail::max_plan_work, [this] { statement.Check(); }};
+  detail::PlanWork plan_work{detail::PlanWorkBudget(statement.source_bytes), [this] { statement.Check(); }};
   detail::PlanWorkScope plan_work_scope{plan_work};
   const TableResolver* table_resolver = nullptr;
   uint64_t next_col_id = 0;

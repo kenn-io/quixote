@@ -1132,6 +1132,8 @@ namespace {
 // Pure scalar expressions built only from constants, which the planner can
 // evaluate once during binding so scans and SIMD range filters see literals.
 bool IsFoldableScalar(const detail::ExprNode& n) {
+  detail::CheckStack();
+  detail::ChargePlanWork();
   using Op = detail::Op;
   switch (n.op) {
     case Op::Literal:
