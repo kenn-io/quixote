@@ -17,22 +17,22 @@ TABLE = pa.table({
     "s": ["hello world", " Café 🎉 ", "", None, "a%b"], "p": ["hello%", "%é%", "", "x", "a!%b"],
     "day": [dt.date(2024, 2, 29), dt.date(1969, 12, 31), dt.date(2000, 1, 1), None, dt.date(1900, 3, 1)],
     "t": pa.array([dt.datetime(2024, 2, 29, 13, 14, 15, 500000), dt.datetime(1969, 12, 31, 23, 59, 59, 999999), None, dt.datetime(2000, 1, 1), dt.datetime(2023, 7, 4, 1)], pa.timestamp("us")),
-    "y": [b"ab", b"", None, b"\xff\x00", b"b"]})
-i, j, n, u, x, f, m, w, b, c, s, p, day, t, y = map(qe.col, TABLE.column_names)
+    "z": pa.array([0, None, -1, 86_400_000_000, 1], pa.timestamp("us", "UTC")), "y": [b"ab", b"", None, b"\xff\x00", b"b"]})
+i, j, n, u, x, f, m, w, b, c, s, p, day, t, z, y = map(qe.col, TABLE.column_names)
 END_OF_MONTH = dt.date(2024, 1, 31)
 UNIT = f.cast(qe.Type.float64) / 1e31  # Between -1 and 1, where all functions have a value.
 SAME = [
     (i + j, "i + j"), (1 + i, "1 + i"), (i - j, "i - j"), (10 - i, "10 - i"), (i * j, "i * j"), (3 * n, "3 * n"), (i / j, "i / j"), (1 / x, "1 / x"), (i % j, "i % j"), (100 % j, "100 % j"),
     (i.modulo(j), "i % j"), (i.int_divide(j), "i // j"), (-i, "-i"), (-m, "-m"), (m + w, "m + w"), (m * w, "m * w"), (m - D("0.001"), "m - 0.001"), (D(1) - m, "1 - m"), (m / w, "m / w"), (m % D("2.00"), "m % 2.00"),
-    (f + n, "f + n"), (f * f, "f * f"), (f % 2, "f % 2"), (n + u, "n + u"), (u + qe.lit_uint8(255), "u + 255::UTINYINT"),
+    (f + n, "f + n"), (f * f, "f * f"), (f % 2, "f % 2"), (n + u, "n + u"), (u - qe.lit_uint8(3), "u - 3::UTINYINT"),
     # The numbers with a type of their own.
     (qe.lit_int8(-1) + qe.lit_uint8(255), "-1::TINYINT + 255::UTINYINT"), (qe.lit_int16(-1) + qe.lit_uint16(65535), "-1::SMALLINT + 65535::USMALLINT"), (qe.lit_uint32(2**32 - 1) + n, "4294967295::UINTEGER + n"),
     (qe.lit_uint64(2**64 - 1) > i, "18446744073709551615::UBIGINT > i"), (qe.lit_float32(16777217), "16777217::REAL"), (qe.lit_null(qe.Type.utf8), "NULL::VARCHAR"),
     (i < j, "i < j"), (i <= 7, "i <= 7"), (m > w, "m > w"), (x >= f, "x >= f"), (s == "", "s = ''"), (s != p, "s <> p"), (day < END_OF_MONTH, "day < DATE '2024-01-31'"), (y == b"ab", "y = 'ab'::BLOB"),
     (t > dt.datetime(2000, 1, 1), "t > TIMESTAMP '2000-01-01'"), (b & c, "b AND c"), (b | c, "b OR c"), (~b, "NOT b"), (True & b, "true AND b"), (False | b, "false OR b"), (b.is_null(), "b IS NULL"), (s.is_not_null(), "s IS NOT NULL"),
-    (i.is_in([7, None]), "i IN (7, NULL)"), (day.is_in([END_OF_MONTH]), "day IN (DATE '2024-01-31')"), (y.is_in([b"b"]), "y IN ('b'::BLOB)"),
+    (i.is_in([7, None]), "i IN (7, NULL)"), (day.is_in([END_OF_MONTH]), "day IN (DATE '2024-01-31')"), (y.is_in([b"b"]), "y IN ('b'::BLOB)"), (t.is_in([dt.datetime(2000, 1, 1)]), "t IN (TIMESTAMP '2000-01-01')"), (z.is_in([dt.datetime(1970, 1, 2, tzinfo=dt.UTC)]), "z IN (TIMESTAMPTZ '1970-01-02 00:00:00+00')"),
     (i.cast(qe.Type.float64), "i::DOUBLE"), (x.try_cast(qe.Type.int32), "TRY_CAST(x AS INTEGER)"), (m.cast(qe.Type.utf8), "m::VARCHAR"), (day.cast(qe.Type.timestamp("us")), "day::TIMESTAMP"), (m.cast(qe.Type.int64), "m::BIGINT"),
-    (i.abs(), "abs(i)"), (m.floor(), "floor(m)"), (f.ceil(), "ceil(f)"), (x.round(1), "round(x, 1)"), (m.round(), "round(m)"), (i.round(-1), "round(i, -1)"), (m.trunc(1), "trunc(m, 1)"), (x.trunc(), "trunc(x)"),
+    (i.abs(), "abs(i)"), (m.floor(), "floor(m)"), (f.ceil(), "ceil(f)"), (x.round(1), "round(x, 1)"), (m.round(), "round(m)"), (i.round(-1), "round(i, -1)"), (m.trunc(1), "trunc(m, 1)"), (x.trunc(), "trunc(x)"), (x.trunc(1), "trunc(x, 1)"),
     (x.sqrt(), "sqrt(x)"), (i.power(2), "power(i, 2)"), (x.ln(), "ln(x)"), (x.log10(), "log10(x)"), (x.log2(), "log2(x)"), (x.exp(), "exp(x)"), (m.sign(), "sign(m)"), (x.sign(), "sign(x)"),
     *((getattr(UNIT, name)(), f"{name}(f::DOUBLE / 1e31)") for name in ("sin", "cos", "tan", "cot", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "atanh", "cbrt", "degrees", "radians")),
     (qe.lit(1.5).acosh(), "acosh(1.5)"), (x.is_nan(), "isnan(x)"), (x.is_infinite(), "isinf(x)"), (x.is_finite(), "isfinite(x)"), (x.atan2(2), "atan2(x, 2)"), (i.gcd(j), "gcd(i, j)"), (i.lcm(j), "lcm(i, j)"),
@@ -50,9 +50,9 @@ SAME = [
     (s.regexp_replace("l", "_"), "regexp_replace(s, 'l', '_')"), (s.regexp_replace("l", "_", replace_all=True), "regexp_replace(s, 'l', '_', 'g')"), (s.split_part(" ", 2), "split_part(s, ' ', 2)"),
     (s.left(n), "left(s, n)"), (s.right(2), "right(s, 2)"), (s.lpad(12), "lpad(s, 12, ' ')"), (s.lpad(3, "x"), "lpad(s, 3, 'x')"), (p.rpad(9, "🎉a"), "rpad(p, 9, '🎉a')"), (s.repeat(2), "repeat(s, 2)"), (s.reverse(), "reverse(s)"),
     (s.strpos("o"), "strpos(s, 'o')"), (s.strpos(p), "strpos(s, p)"), (s.initcap(), "initcap(s)"), (s.ascii(), "ascii(s)"), ((n.abs() + 60).chr(), "chr(abs(n) + 60)"), (s.hex(), "hex(s)"), (s.md5(), "md5(s)"), (s.translate("lo", "0"), "translate(s, 'lo', '0')"),
-    (qe.coalesce(n, i, 5), "coalesce(n, i, 5)"), (qe.greatest(i, j), "greatest(i, j)"), (qe.least(m, w), "least(m, w)"), (qe.null_if(i, 7), "nullif(i, 7)"), (qe.if_else(b, i, x), "CASE WHEN b THEN i ELSE x END"),
+    (qe.coalesce(n, i, 5), "coalesce(n, i, 5)"), (qe.greatest(i, j), "greatest(i, j)"), (qe.least(m, w), "least(m, w)"), (qe.null_if(i, 7), "nullif(i, 7)"), (qe.if_else(b, i, x), "CASE WHEN b THEN i ELSE x END"), (qe.if_else(b, m, 1), "CASE WHEN b THEN m ELSE 1 END"), (qe.coalesce(f, i), "coalesce(f, i)::DOUBLE"), (qe.coalesce(n, x), "coalesce(n, x)"), (f + D("2.0"), "f::DOUBLE + 2.0"),
     (qe.struct_(a=i, b=s), "{'a': i, 'b': s}"), (qe.struct_(a=i, b=s).struct_field("b"), "s"), (qe.list_(i, j), "[i, j]"), (qe.list_(i, j).list_length(), "len([i, j])"), (qe.list_(i, j).list_element(-1), "j"),
-    (qe.list_(i, j).list_contains(7), "list_contains([i, j], 7)"),
+    (qe.list_(i, j).list_contains(7), "list_contains([i, j], 7)"), (qe.greatest(qe.list_(i), qe.list_(j)), "greatest([i], [j])"),
 ]
 
 
@@ -99,8 +99,8 @@ REFUSED = [
     (lambda: s.like(p, escape="\x00"), ValueError, "ESCAPE"), (lambda: qe.Type.timestamp("minutes"), ValueError, ""), (lambda: qe.lit(dt.datetime(2020, 1, 1, tzinfo=zoneinfo.ZoneInfo("Europe/Paris"))), (TypeError, ValueError), ""),
     # SQL casts many of these. In Python the types have to fit.
     *((lambda e=e: e, TypeError, "") for e in (
-        i & True, b | 1, ~i, b - True, i != True, day - END_OF_MONTH, i - D(1), x + m, y == "", t == y, qe.if_else(True, y, ""), -u, b.abs(), t.date_trunc("day") + 1, day.hour(), qe.lit_uint64(1) + i, qe.coalesce(qe.lit_uint64(1), 1),
-        qe.greatest(i, s), s.strpos(123), s.chr(), i.ascii(), i.initcap(), i.translate("a", "b"), s.translate(1, "b"), y.upper(), t == dt.datetime(2020, 1, 1, tzinfo=dt.UTC), qe.coalesce(D("1.10"), D("1.1")),
+        i & True, b | 1, ~i, i.is_in(["a"]), y.is_in([""]), qe.coalesce(qe.list_(i), qe.struct_(a=i)), b - True, i != True, day - END_OF_MONTH, i - D(1), x + m, y == "", t == y, qe.if_else(True, y, ""), -u, b.abs(), t.date_trunc("day") + 1, day.hour(), qe.lit_uint64(1) + i, qe.coalesce(qe.lit_uint64(1), 1),
+        qe.greatest(i, s), s.strpos(123), s.chr(), i.ascii(), i.initcap(), i.translate("a", "b"), s.translate(1, "b"), s.translate("a", 1), y.upper(), t == dt.datetime(2020, 1, 1, tzinfo=dt.UTC), qe.coalesce(D("1.10"), D("1.1")),
         *(getattr(s, name)() for name in ("sqrt", "ln", "log10", "log2", "exp", "sign", "trunc")), s.power(2), s.int_divide(2))),
     (lambda: day.date_trunc("minute"), ValueError, ""), (lambda: t.date_trunc("millennium"), ValueError, "invalid date_trunc unit: millennium"),
 ]

@@ -41,10 +41,8 @@ void DatesThatDoNotFit() {
     std::getline(in, line);
     CHECK(error.find(message) != error.npos && line == "original" && std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
   }
-  const std::vector<Cell> ends{0, {}, -kDay, ((int64_t{1} << 31) - 1) * kDay, (int64_t{-1} << 31) * kDay};
-  write(ends);
-  const auto back = ScanParquet(session, path.string()).Collect();
-  CHECK(back.schema().fields[0].type == Type::Date64() && Values(back) == ends);
+  write({0, {}, -kDay, INT32_MAX * kDay, INT32_MIN * kDay});
+  CHECK(Values(ScanParquet(session, path.string()).Collect()) == (std::vector<Cell>{0, {}, -1, INT32_MAX, INT32_MIN}));
 }
 
 // After its three rows, the LIMIT needs no more from the source, but the read that has begun can still fail. The new

@@ -98,3 +98,45 @@ def test_a_default_takes_the_type_of_the_column(session, subtests):
             if kind == pa.date64():
                 before, after = before.cast(pa.int64()), after.cast(pa.int64())
             assert before.to_pylist() == [stored, *values[:2]] and after.to_pylist() == [*values[1:], stored]
+
+
+def test_what_an_operator_gives_with_offsets_of_two_sizes(session):
+    texts, more, blobs = ["é", None, "x"], ["é", "b", None], [b"\xff", None, b"x"]
+    query = session.from_arrow(pa.table({"s": texts, "l": pa.array(more, pa.large_string()), "b": blobs, "k": pa.array([b"\xff", b"b", None], pa.large_binary())}))
+    s, l, b, k = map(qe.col, "slbk")  # noqa: E741
+    text, blob, flag = pa.large_string(), pa.large_binary(), pa.bool_()
+    for expression, kind, values in [
+        (qe.coalesce(s, l), text, ["é", "b", "x"]), (qe.coalesce(k, b), blob, [b"\xff", b"b", b"x"]), (qe.coalesce(k, b"none"), blob, [b"\xff", b"b", b"none"]), (qe.if_else(l.is_null(), "none", l.lower()), text, ["é", "b", "none"]),
+        (qe.null_if(s, l), text, [None, None, "x"]), (qe.null_if(k, b""), blob, [b"\xff", b"b", None]), (s.concat(l), text, ["éé", None, None]), (l.replace("b", "xy"), text, ["é", "xy", None]), (l.split_part("é", 1), text, ["", "b", None]),
+        (s == l, flag, [True, None, None]), (l.is_in(["b"]), flag, [False, True, None]), (l.cast(qe.Type.utf8), pa.string(), more), (l.byte_length(), pa.int64(), [2, 1, None])]:
+        found = pa.table(query.select(expression.alias("v")).collect())["v"]
+        assert (found.type, found.to_pylist()) == (kind, values), values
+
+
+def test_a_date_in_milliseconds_can_have_a_time_of_day(session):
+    """Arrow only allows whole days there, but not all writers keep to that. test_sql_dates.py has more of it in SQL."""
+    values = [None, -1, -DAY, 0, 11016 * DAY + 123]
+    d, kinds = qe.col("d"), qe.Type
+    query = session.from_arrow(pa.table({"d": ticks(pa.date64(), *values)}))
+    parts = [d.year(), d.month(), d.day(), d.date_diff_days(d.date_trunc("year")), d.date_trunc("day").cast(kinds.int64), d.date_add_days(1).cast(kinds.int64), d.cast(kinds.int64), d.cast(kinds.timestamp("us")).cast(kinds.int64)]
+    found = pa.table(query.select(d.cast(kinds.date32).alias("day"), *(part.alias(str(k)) for k, part in enumerate(parts))).collect())
+    assert [column.to_pylist() for column in found.columns] == [
+        [None, dt.date(1969, 12, 31), dt.date(1969, 12, 31), dt.date(1970, 1, 1), dt.date(2000, 2, 29)], [None, 1969, 1969, 1970, 2000], [None, 12, 12, 1, 2], [None, 31, 31, 1, 29], [None, 364, 364, 0, 59],
+        [None, -DAY, -DAY, 0, 11016 * DAY], [None, DAY - 1, 0, DAY, 11017 * DAY + 123], values, [value and value * 1000 for value in values]]
+    last = session.from_arrow(pa.table({"d": ticks(pa.date64(), 2**63 - 1)}))
+    for kind in (kinds.timestamp("us"), kinds.date32):
+        with pytest.raises(ValueError, match="overflow"):
+            last.select(d.cast(kind)).collect()
+
+
+def test_a_decimal_can_be_larger_than_its_type(session):
+    """The engine takes a column without a look at each value. Such a one equals no value of the type, and comes back as it was."""
+    def decimals(kind, *numbers):
+        return pa.Array.from_buffers(kind, len(numbers), [None, pa.py_buffer(b"".join(number.to_bytes(16, "little", signed=True) for number in numbers))])
+
+    session.register("t", pa.table({"a": decimals(pa.decimal128(2, 0), 100, 7), "b": decimals(pa.decimal128(12, 2), 10**12, 150)}))
+    equal = {"nullif(a, 100)": [True, False], "nullif(a, 100.0)": [True, False], "nullif(b, 10000000000)": [True, False], "nullif(b, 1.5)": [False, True], "nullif(a, 7.5)": [False, False]}
+    kept = {"nullif(a, 1000)": ["100", "7"], "nullif(a, 7)": ["100", None], "nullif(a, 7.5)": ["100", "7"], "nullif(b, 20000000000)": ["10000000000.00", "1.50"]}
+    for calls, form in ((equal, "{} IS NULL"), (kept, "{}::VARCHAR")):
+        found = pa.table(session.sql(f"SELECT {', '.join(f'{form.format(call)} AS x{k}' for k, call in enumerate(calls))} FROM t").collect())
+        assert [column.to_pylist() for column in found.columns] == [*calls.values()]

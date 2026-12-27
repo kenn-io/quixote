@@ -64,6 +64,9 @@ def uses(name, file):
         for value in "xy":
             file.query(f"SELECT nr, {value} FROM more ORDER BY {value} {order}, nr LIMIT 7 OFFSET 2")
             file.query(f"SELECT {value} FROM more WHERE nr % 7 <> 2 ORDER BY {value} {order} LIMIT 40")
+    # For most of the rows a sort of all takes less than a heap.
+    for limit in (ROWS - 50, ROWS + 1):
+        file.query(f"SELECT nr, x FROM t ORDER BY x DESC, nr LIMIT {limit}")
     calls = ["lag(y) OVER w", "lead(y, 2) OVER w", "first_value(y) OVER w", "last_value(y) OVER w", "min(y) OVER w", "max(y) OVER w", "count(y) OVER w", "row_number() OVER w"]
     file.query(f"SELECT nr, {', '.join(f'{call} AS w{k}' for k, call in enumerate(calls))} FROM t WINDOW w AS (PARTITION BY x ORDER BY nr) ORDER BY nr")
     file.query("SELECT nr, rank() OVER w AS r, dense_rank() OVER w AS d, count(*) OVER w AS n FROM t WINDOW w AS (PARTITION BY nr % 2 ORDER BY x) ORDER BY nr")
@@ -92,4 +95,29 @@ def zeros(file):
         file.query(f"SELECT count(*) AS n FROM z_{table} a JOIN z_{table} b USING (v)", ["n int64"], [(10,)])
 
 
-FILES = {name: functools.partial(uses, name) for name in KINDS} | {"zeros": zeros}
+def logic(file):
+    """AND, OR and NOT with NULLs, and filters that decide a condition part by part: a part only sees the rows that those before it leave open."""
+    file.statement("CREATE TABLE truth AS SELECT i AS nr, CASE i // 3 % 3 WHEN 0 THEN false WHEN 1 THEN true END AS a, CASE i % 3 WHEN 0 THEN false WHEN 1 THEN true END AS b FROM range(600) AS r(i)")
+    both = ["a AND b", "a OR b", "NOT a", "a IS NULL", "b IS NOT NULL", "false AND a", "true OR a", "true AND a", "false OR b", "NULL AND a", "NULL OR a", "NOT (a AND b)", "NOT a OR NOT b", "a = b", "a < b", "(a OR b) IS NULL", "(a AND NOT b) OR (b AND NOT a)"]
+    file.query(f"SELECT DISTINCT a, b, {', '.join(f'{one} AS x{k}' for k, one in enumerate(both))} FROM truth WHERE nr % 7 <> 2")
+    for one in both:
+        file.query(f"SELECT {one} AS x, count(*) AS n, min(nr) AS first FROM truth GROUP BY x ORDER BY x")
+        file.query(f"SELECT count(*) AS n, sum(nr)::BIGINT AS s FROM truth WHERE {one}")
+
+    maybe = lambda make: [None if file.random.random() < 0.1 else make() for _ in range(3000)]  # noqa: E731
+    below = file.random.randrange
+    exact = lambda value, scale: Decimal(value).scaleb(-scale, Context(prec=38))  # noqa: E731
+    file.arrow("t", pa.table({
+        "i": pa.array(maybe(lambda: below(50)), pa.int64()), "j": pa.array([below(50) for _ in range(3000)], pa.int64()), "small": pa.array([below(100) for _ in range(3000)], pa.int32()),
+        "d": pa.array(maybe(lambda: exact(below(5000), 2)), pa.decimal128(15, 2)), "w": pa.array(maybe(lambda: exact(below(-50, 50) * 10**25, 0)), pa.decimal128(38, 0)),
+        "day": pa.array(maybe(lambda: dt.date(1995, 1, 1) + dt.timedelta(below(400)))), "s": pa.array(maybe(lambda: file.random.choice(["a", "b", "c", "dd"]))), "b": pa.array(maybe(lambda: file.random.random() < 0.3))}))
+    parts = ["i <= 11", "i >= 40", "i = 5", "d BETWEEN 1 AND 11", "d > 25", f"w < -{10**26}", f"w > {10**26}", "i < j", "i = j", "b", "NOT b", "i + 1 > 45", "small > 90", "day < DATE '1995-07-20'", "s = 'b'", "s <> 'a'", "s IN ('a', 'dd')", "s IS NULL", "i % 3 = 1"]
+    for form in ("{} OR {}", "{} OR {} OR {}", "({} OR {}) AND ({} OR {})", "({} AND {}) OR ({} AND {})", "NOT ({} OR {})", "({} OR {} AND {}) OR {}"):
+        for _ in range(14):
+            condition = form.format(*file.random.sample(parts, form.count("{}")))
+            for rows in ("", "nr % 3 <> 0 AND "):
+                file.query(f"SELECT count(*) AS n, sum(nr)::BIGINT AS s FROM t WHERE {rows}({condition})")
+            file.query(f"SELECT {condition} AS x, count(*) AS n FROM t GROUP BY x ORDER BY x")
+
+
+FILES = {name: functools.partial(uses, name) for name in KINDS} | {"zeros": zeros, "logic": logic}

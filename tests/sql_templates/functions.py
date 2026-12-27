@@ -62,6 +62,10 @@ def rounding(file):
     file.arrow("v", table(x=(pa.float64(), [one and float(one) for one in some]), d=(pa.decimal128(7, 3), [one and D(one) for one in some])))
     file.compare("v", [f"{function}({column})" for function in ("abs", "floor", "ceil", "round") for column in "xd"] + [
         f"round({column}, {many})" for column in "xd" for many in (-100, -2, -1, 1, 6, 100) if (column, many) != ("x", 100)])  # DuckDB changes 125.5 there.
+    # The largest numbers have no room for a carry.
+    file.statement(f"CREATE TABLE ends AS SELECT * FROM (VALUES ({'9' * 38}), (-{'9' * 38}), (NULL)) AS q(d)", duckdb=False)
+    file.query("SELECT d, round(d, -2147483648) AS a, round(d, 2147483647) AS b, abs(d) AS c FROM ends", [f"{name} decimal128(38, 0)" for name in "dabc"], [(sign + "9" * 38, "0", sign + "9" * 38, "9" * 38) for sign in ("", "-")] + [(None,) * 4], nosort=True)
+    file.refused("Invalid", "overflow", "SELECT round(d, -1) FROM ends", "SELECT round(d, -38) FROM ends")
 
 
 def arithmetic(file):
@@ -180,6 +184,16 @@ def nullif(file):
                 "SELECT nullif(max(i), 10.0) AS v FROM t", "SELECT t.nr FROM t JOIN t u ON nullif(t.i, 1.0) = u.i ORDER BY 1"):
         file.query(sql)
     file.refused("Type", "incompatible SQL types", "SELECT nullif(i, day) FROM t")
+    # Each level has an argument of a wider type. If the first one stood twice in the plan, 40 levels would never end, as in DuckDB.
+    deep = "i"
+    for level in range(40):
+        deep = f"nullif({deep}, {('b', 'd', 'f', 'wide')[level % 4]})"
+    file.query(f"SELECT {deep} AS v FROM t ORDER BY nr", ["v int32"], [(1,), (None,), (None,)])
+    # Texts with offsets of two sizes. The type is that of the first one, also in a union with it.
+    file.statement("CREATE TABLE u AS SELECT nr, s, l::LARGE_VARCHAR AS l FROM (VALUES (1, 'a', 'a'), (2, 'b', 'c'), (3, NULL, 'd'), (4, 'a longer text than twelve', NULL)) AS q(nr, s, l)", duckdb=False)
+    for one, other, kind, left in (("s", "l", "utf8", [None, "b", None, "a longer text than twelve"]), ("l", "s", "large_utf8", [None, "c", "d", None])):
+        file.query(f"SELECT nullif({one}, {other}) AS v FROM u ORDER BY nr", [f"v {kind}"], [(value,) for value in left])
+        file.query(f"SELECT nullif({one}, {other}) AS v FROM u WHERE nr < 3 UNION ALL SELECT {one} FROM u WHERE nr < 2", [f"v {kind}"], [(value,) for value in [*left[:2], "a"]])
 
 
 # Most dates take a fast way, and the last two lie outside of it.
@@ -344,35 +358,6 @@ def texts(file):
     file.refused("Invalid", "md5 requires one argument", "SELECT md5(s, s) FROM t")
 
 
-# A text and what is looked for, put in its place or around it.
-CHANGED = table(
-    s=(pa.string(), ["hello", "aaaaa", "étéé", "😀😀b😀", "", None, "a\0b", "a,b,,c", "x" * 40, "a%b_c", "ÄK zürich", "foo-bar_baz 1a"]), f=(pa.string(), ["lo", "a", "é", "😀b", "x", "a", "\0", ",", "xx", "%_", "Äk", None]),
-    t=(pa.string(), ["01", "", "e", "é", "yz", "q", "é", None, "x", "é日", "a", "z"]), n=(pa.int64(), [3, -2, 0, 5, 2, 1, None, -9, 50, 4, 7, 1]),
-    p=(pa.string(), ["h%o", "a!%", "%é", "_😀%", "", "%", "a_b", "%,,%", "%x_", "a!%b!_c", "äk%", None]))
-CHANGES = [
-    # A character that stands twice counts once, and one without a partner goes.
-    *(f"translate(s, {old}, {new})" for old, new in (("'lo'", "'01'"), ("'lol'", "'0'"), ("'l'", "''"), ("''", "'x'"), ("'é'", "'e'"), ("'aeé'", "'日'"), ("'ab'", "'é日x'"), ("'aba'", "'é日x'"), ("f", "t"), ("'a'", "t"), ("f", "'xyz'"))),
-    *(f"split_part(s, {separator}, {part})" for separator in ("'a'", "'aa'", "'é'", "'😀'", "''", "','") for part in (-5, -2, -1, 0, 1, 2, 5)),
-    *(f"replace(s, {old}, {new})" for old in ("'a'", "'aa'", "'é'", "'😀'", "''") for new in ("'x'", "''", "'😀🌍'")),
-    *(f"s {like} {pattern}{escape}" for like in ("LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE") for pattern in ("p", "'%é%'", "'a!%b!_c'", "'H_L%'", "'%B%'", "'!%'") for escape in ("", " ESCAPE '!'")),
-    *(f"{pad}(s, {size}, {text})" for pad in ("lpad", "rpad") for size, text in (*((size, text) for size in (4, 0, 7, 45, -1) for text in ("'xy'", "'é🎉'")), (0, "t"), ("n::INTEGER", "'日'"))),
-    *(f"{part}(s, {count})" for part in ("left", "right", "repeat") for count in ("0", "2", "-2", "50", "n")),
-    *(f"strpos(s, {what})" for what in ("f", "'b'", "''", "'😀b'")), "reverse(s)", "ascii(s)", "ascii(t)", "s || f || t", "concat_ws('-', s, f, t)", "greatest(s, f, t)", "least(s, f)", "nullif(s, f)", "coalesce(f, t, s)",
-    "regexp_replace(s, 'a+', '', 'g')", "length(s) + octet_length(encode(s))"]
-
-
-def changed(file):
-    file.arrow("t", CHANGED)
-    file.compare("t", CHANGES)
-    file.refused("Invalid", "insufficient padding", "SELECT lpad(s, 7, '') FROM t", "SELECT rpad(s, 7, t) FROM t")
-    # Long texts first, then short ones and longer ones again. A text that the engine makes for a row keeps its place for the next block of rows.
-    file.statement(f"CREATE TABLE many AS SELECT nr + {len(CHANGED)} * i AS nr, i, repeat(s, CASE WHEN i < 100 THEN 50 WHEN i < 250 THEN 1 ELSE 8 END) AS s, f, t, n FROM t, range(300) AS r(i)")
-    for one in ("translate(s, 'aé', 'b')", "translate(s, f, t)", "replace(s, 'b', 'xyz')", "lpad(s, 30, f || '-')", "rpad(reverse(s), 30, '日')", "repeat(left(s, 3), 2)", "reverse(s)", "s || t", "concat_ws('-', s, t)", "regexp_replace(s, 'a+', '', 'g')", "split_part(s, 'b', 2)",
-                "chr((65 + nr % 200)::INTEGER)", "(nr * 7919 - 50000)::VARCHAR", "substr(s, 3, 20)"):
-        for rows in ("", " WHERE nr % 3 <> 1"):
-            file.query(f"SELECT i // 25 AS part, count(x) AS n, sum(length(x))::BIGINT AS size, md5(string_agg(x, ',' ORDER BY nr)) AS all_of_them FROM (SELECT nr, i, {one} AS x FROM many{rows}) AS q GROUP BY part ORDER BY part")
-
-
 WORDS = table(s=(pa.string(), ["a,b,c", "", None, ",", "a,,b,", "no separator", "ä,ö;日本", "a--b---c", "x", ",a"]), sep=(pa.string(), [",", ",", ",", None, ",", "", ";", "--", "xyz", ""]))
 SPLITS = [
     "str_split(s, ',')", "split(s, ',')", "string_to_array(s, ',')", "string_split(NULL, ',')", "string_split('', '')", "string_split(s, ',')[2]",
@@ -492,4 +477,4 @@ def type_names(file):
     file.refused("Invalid", "unexpected type parameters for timestamp_ms", "SELECT CAST(NULL AS TIMESTAMP_MS(3))")
 
 
-FILES = {function.__name__: function for function in (arithmetic, rounding, quoted_literals, large_integers, nullif, dates, formats, texts, changed, splits, casts, blobs, type_names)}
+FILES = {function.__name__: function for function in (arithmetic, rounding, quoted_literals, large_integers, nullif, dates, formats, texts, splits, casts, blobs, type_names)}

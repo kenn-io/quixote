@@ -64,6 +64,21 @@ def test_the_remainder_has_the_sign_of_the_number():
         assert pa.table(query.select(v.modulo(3).alias("a"), v.modulo(-3).alias("b")).collect()).to_pydict() == {"a": [-1, 1, None], "b": [-1, 1, None]}
 
 
+def test_rows_without_their_equals_and_in_time():
+    v = qe.col("v")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.table({"t": pa.array([10, 11, 13], pa.timestamp("s", "UTC")), "v": [1, 1, 2]}))
+        assert query.schema.fields[0].type.tz == "UTC"
+        assert sorted(pa.table(query.select("v").distinct().collect())["v"].to_pylist()) == [1, 2]
+        one = query.filter(v == 1).select("v").limit(1)
+        assert pa.table(query.select("v").except_(one, all=True).collect())["v"].to_pylist() == [1, 2]
+        assert pa.table(query.select(v.last(order_by="t").alias("x")).collect())["x"].to_pylist() == [2]
+        # One and a half units reach one unit.
+        for direction, found in (("backward", [None, 1, None]), ("forward", [1, 1, None])):
+            joined = query.select("t").asof_join(query.limit(1, offset=1), "t", within=(1500, "millisecond"), direction=direction)
+            assert pa.table(joined.collect())["v"].to_pylist() == found
+
+
 def test_python_frames():
     t = pa.table({"id": [1, 2, 3, 4, 5], "k": [1, 1, 2, 4, 7], "v": [10, None, 30, 40, 50],
                   "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1), date(2024, 3, 7), date(2024, 5, 1)],

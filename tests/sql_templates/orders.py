@@ -88,6 +88,13 @@ def sort(number, file):
         # The other columns go with their rows.
         for what, limit, offset in (("id", 1, 0), ("*", 10, 0), ("id", 200, 20)):
             file.answer(f"SELECT {what} FROM t{by(chosen_keys)} LIMIT {limit} OFFSET {offset}", *table.pick(what, rows[offset:offset + limit]))
+    # For most of the rows, the engine sorts them all and cuts the order, and it has another way for keys with few values.
+    for names in (["narrow"], ["flag", "narrow"], ["tiny", "flag"], ["word", "price"]) if number == 2 else ():
+        for order in ORDERS:
+            chosen_keys = [(name, order) for name in names]
+            rows = ordered(table.columns, range(SORTED), chosen_keys)
+            for limit in (SORTED // 2, SORTED - 1, SORTED + 1):
+                file.answer(f"SELECT id FROM t{by(chosen_keys)} LIMIT {limit}", *table.pick("id", rows[:limit]))
 
 
 ROWS, GROUP = 4096, 256
