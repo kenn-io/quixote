@@ -18,7 +18,13 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
+#if defined(__APPLE__)
+#include <sys/acl.h>
+#elif defined(__linux__)
+#include <sys/xattr.h>
+#endif
 #endif
 
 namespace quixote::detail::parquet_write {
@@ -132,6 +138,38 @@ class LocalWriteFile final : public WriteFile {
   std::function<bool()> cancel_check_;
 };
 #else
+template <class Call>
+int Retry(Call call) {
+  int result;
+  do result = call();
+  while (result < 0 && errno == EINTR);
+  return result;
+}
+bool IsUnsupported(int error) {
+  return error == EPERM || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS || error == EINVAL;
+}
+// Also true if nobody knows. The permissions alone do not say then who may read the file.
+bool HasAcl([[maybe_unused]] int file) {
+#if defined(__APPLE__)
+  const auto acl = ::acl_get_fd_np(file, ACL_TYPE_EXTENDED);
+  if (acl) ::acl_free(acl);
+  return acl || (errno != ENOENT && errno != ENOTSUP && errno != EOPNOTSUPP);
+#elif defined(__linux__)
+  return Retry([&] { return static_cast<int>(::fgetxattr(file, "system.posix_acl_access", nullptr, 0)); }) >= 0 ||
+         (errno != ENODATA && errno != ENOTSUP);
+#else
+  return false;
+#endif
+}
+// Fails if there is a file with the new name. Not every file system can do this.
+bool RenameToNew(const std::string& from, const std::string& to) {
+#if defined(__APPLE__)
+  return ::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
+#else
+  return ::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0;
+#endif
+}
+
 class LocalWriteFile final : public WriteFile {
  public:
   LocalWriteFile(std::string path, bool overwrite, std::function<bool()> cancel_check)
@@ -196,9 +234,16 @@ class LocalWriteFile final : public WriteFile {
     CheckCancelled();
     if (overwrite_) {
       if (::rename(temporary_.c_str(), path_.c_str())) FileFailed(path_);
-    } else {
-      if (::link(temporary_.c_str(), path_.c_str())) FileFailed(path_);
+    } else if (::link(temporary_.c_str(), path_.c_str()) == 0) {
       if (::unlink(temporary_.c_str())) FileFailed(temporary_);
+    } else {
+      // Not every file system has hard links.
+      if (!IsUnsupported(errno)) FileFailed(path_);
+      if (!RenameToNew(temporary_, path_)) {
+        if (!IsUnsupported(errno)) FileFailed(path_);
+        throw FileError(std::errc::operation_not_supported,
+                        "this file system cannot name a file without the risk of replacing another one; only a write with overwrite=True works here", path_);
+      }
     }
     temporary_.clear();
   }
@@ -212,10 +257,47 @@ class LocalWriteFile final : public WriteFile {
     CheckCancelled();
     if (finished_) throw EngineError(ErrorCode::Internal, "Parquet output is already finished");
     if (fd_ >= 0) return;
-    temporary_ = path_ + ".quixote-XXXXXX";
-    fd_ = ::mkstemp(temporary_.data());
-    if (fd_ < 0) { const int error = errno; temporary_.clear(); FileFailed(path_, error); }
-    if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0) FileFailed(path_);
+    // Only its owner could read a file of mkstemp(). A new file gets the usual permissions of the user, and one that replaces
+    // another keeps those of the old one.
+    struct stat old;
+    const bool replaces = overwrite_ && Retry([&] { return ::stat(path_.c_str(), &old); }) == 0;
+    // A link that leads nowhere is replaced as well.
+    if (overwrite_ && !replaces && errno != ENOENT && errno != ELOOP) FileFailed(path_);
+    static std::atomic<uint64_t> counter{};
+    int error = 0;
+    do {
+      auto number = (counter.fetch_add(1, std::memory_order_relaxed) << 32 ^ static_cast<uint64_t>(::getpid())) * 0x9e3779b97f4a7c15 >> 16;
+      auto name = path_ + ".quixote-";
+      for (int i = 0; i < 6; ++i, number /= 36) name += "0123456789abcdefghijklmnopqrstuvwxyz"[number % 36];
+      fd_ = ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, replaces ? 0600 : 0666);
+      error = errno;
+      // Only now is it ours, and may be deleted.
+      if (fd_ >= 0) temporary_ = std::move(name);
+    } while (fd_ < 0 && error == EEXIST);
+    if (fd_ < 0) FileFailed(path_, error);
+    if (replaces) KeepPermissions(old);
+  }
+  // Nobody may read the new file who could not read the old one. So only its owner may, unless the permissions of the old one say
+  // everything, and are those of the same file even if another writer replaces it meanwhile.
+  void KeepPermissions(struct stat old) {
+    bool plain = false;
+    if (S_ISREG(old.st_mode)) {  // It could have an effect to open a pipe or a device.
+      const int file = Retry([&] { return ::open(path_.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); });
+      if (file >= 0) {
+        plain = !Retry([&] { return ::fstat(file, &old); }) && S_ISREG(old.st_mode) && !HasAcl(file) && !HasAcl(fd_);
+        ::close(file);
+      }
+    }
+    auto mode = old.st_mode & (plain ? 0777 : 0700);
+    struct stat now;
+    if (Retry([&] { return ::fstat(fd_, &now); })) FileFailed(path_);
+    if (now.st_gid != old.st_gid && Retry([&] { return ::fchown(fd_, static_cast<uid_t>(-1), old.st_gid); })) {
+      // The members of the old group are among the others now. So these get only what both had.
+      const auto both = mode >> 3 & mode & 07;
+      mode = (mode & 0700) | both << 3 | both;
+    }
+    // Where a file system has the same permissions for all files, there is nothing to change.
+    if ((now.st_mode & 0777) != mode && Retry([&] { return ::fchmod(fd_, mode); })) FileFailed(path_);
   }
   std::string path_, temporary_;
   bool overwrite_, finished_ = false;

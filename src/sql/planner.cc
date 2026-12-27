@@ -2574,6 +2574,22 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
       .Sort({{rank}}).Select(std::move(output));
 }
 
+// Whether something in the arguments of an aggregate can fail for a row, other than a number that becomes too large. Not
+// asked of the plan of the grouping, where an aggregate such as count(DISTINCT x) has several steps.
+bool ArgumentsCanFail(const std::vector<ColumnRef>& columns, const AggBinding& aggregate) {
+  Schema schema;
+  for (const auto& c : columns) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto input = detail::BindInput(schema);
+  const auto can_fail = [&](const auto& part) {
+    if (!part) return false;
+    const auto plan = detail::BindSelect(input, {detail::ExprAccess::Share(part)});
+    return std::ranges::any_of(plan.values, [](const auto& value) { return detail::CanFailOnAnyRow(*value, detail::Overflow::Accepted); });
+  };
+  const auto& call = *detail::ExprAccess::Get(aggregate.agg_expr).left;  // beneath Alias
+  return can_fail(call.left) || can_fail(call.right) || can_fail(call.otherwise) ||
+         std::ranges::any_of(call.fields, [&](const auto& field) { return can_fail(field.second); });
+}
+
 // Groups below the joins that only look up what describes a group, and joins
 // those tables to the groups afterwards. `SELECT c.id, c.name, sum(o.amount)
 // FROM orders o JOIN customer c ON o.cust = c.id GROUP BY c.id, c.name` then
@@ -2588,7 +2604,11 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
 //     group finds the same row or none, and grouping by those columns and the
 //     keys that are left splits the rows exactly as before;
 //   - no key from the looked-up input is floating-point or nested: it now comes
-//     out as stored, and grouping would have folded -0.0 into 0.0.
+//     out as stored, and grouping would have folded -0.0 into 0.0;
+//   - nothing in the arguments of the aggregates can fail, as a cast of a text
+//     can: the grouping now also computes them for rows that the join drops. A
+//     product that becomes too large is an error there, although no row needs
+//     it. Else sum(a * b) would have to group every row of the join.
 // A group whose lookup finds nothing is dropped by the inner join, as its rows
 // were before. Joins are taken out from the top while that holds.
 //
@@ -2669,6 +2689,7 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
   // Group the rows that are left by the columns still needed from them.
   const std::vector<std::string> keys(needed.begin(), needed.end());
   if (!grouped) {
+    if (std::ranges::any_of(genv.aggs, [&](const auto& aggregate) { return ArgumentsCanFail(rel.columns, aggregate); })) return std::nullopt;
     const Relation& rows = lookups.back().join.fact;
     const auto determined = DeterminedColumns(rows, keys);
     std::vector<Expr> compared, values;
@@ -3090,8 +3111,21 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   // 3. Determine whether grouping/aggregation applies.
   std::vector<ExprAst> resolved_group_by;
   if (sel.group_by_all) {
+    // A subquery that reads a column of these rows is a key like that column. One that reads their groups is not.
+    const auto subquery_reads_row = [&](const ExprAst& expr) {
+      bool rows = false, groups = false;
+      ForEachSubquery(expr, [&](const ExprAst& ast) {
+        if (!ReadsOuter(st, ast.subquery, rel.columns)) return;
+        rows = true;
+        (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+          groups = groups || IsAggregateCall(part) || IsGroupingCall(part);
+          return std::nullopt;
+        });
+      });
+      return rows && !groups;
+    };
     for (const auto& it : items) {
-      if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr))) continue;
+      if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr) && !subquery_reads_row(it.expr))) continue;
       if (ContainsWindow(it.expr)) {
         Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
       }

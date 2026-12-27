@@ -10,7 +10,7 @@ namespace quixote::detail::parquet_scan {
 // and so on. Put the bytes of each value together again.
 inline void JoinStreams(const uint8_t* split, size_t count, size_t width, std::byte* out) {
   size_t i = 0;
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(QUIXOTE_MASKS_PORTABLE)
+#if __has_builtin(__builtin_shufflevector) && !defined(QUIXOTE_MASKS_PORTABLE)  // not in GCC 11
   // Interleaving stream k with stream k + width / 2 log2(width) times yields
   // whole values in order. The compiler picks SSE2 or NEON instructions.
   auto join = [&]<size_t Width>() {

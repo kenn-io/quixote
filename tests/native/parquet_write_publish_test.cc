@@ -7,14 +7,60 @@
 #include "quixote/parquet.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <latch>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#else
+#include <sys/syscall.h>
+#include <sys/xattr.h>
+#endif
+
+// These stand in for those of the system, so that a test can let them fail. A number is that of the error, or 0.
+#if defined(__APPLE__)
+#define REAL(name, ...) reinterpret_cast<decltype(&name)>(dlsym(RTLD_NEXT, #name))(__VA_ARGS__)
+#else
+#define REAL(name, ...) static_cast<int>(syscall(SYS_##name, __VA_ARGS__))
+#endif
+namespace {
+std::function<void()> before_acl;  // Runs once.
+int acl_fails = 0, link_fails = 0, new_name_fails = 0, group_fails = 0, mode_fails = 0, interrupts = 0;
+bool Fails(int error) {
+  if (interrupts > 0) return --interrupts, errno = EINTR, true;
+  return error && (errno = error, true);
+}
+}  // namespace
+extern "C" {
+int link(const char* from, const char* to) { return Fails(link_fails) ? -1 : linkat(AT_FDCWD, from, AT_FDCWD, to, 0); }
+int fchown(int file, uid_t user, gid_t group) { return Fails(group_fails) ? -1 : REAL(fchown, file, user, group); }
+int fchmod(int file, mode_t mode) { return Fails(mode_fails) ? -1 : REAL(fchmod, file, mode); }
+#if defined(__APPLE__)
+int renamex_np(const char* from, const char* to, unsigned flags) { return Fails(new_name_fails) ? -1 : REAL(renamex_np, from, to, flags); }
+#else
+ssize_t fgetxattr(int file, const char* name, void* value, size_t size) {
+  if (before_acl) std::exchange(before_acl, {})();
+  if (acl_fails) return errno = acl_fails, -1;
+  return syscall(SYS_fgetxattr, file, name, value, size);
+}
+int renameat2(int a, const char* from, int b, const char* to, unsigned flags) { return Fails(new_name_fails) ? -1 : REAL(renameat2, a, from, b, to, flags); }
+#endif
+}
+#endif
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -73,8 +119,152 @@ void WaitsForAReadAfterALimit() {
     CHECK(std::filesystem::remove(path) && std::filesystem::remove(other) && std::filesystem::is_empty(dir));
   }
 }
+
+#if !defined(_WIN32)
+struct Files {
+  ~Files() { std::filesystem::remove_all(dir); }
+  void Write(int64_t value, bool overwrite) const {
+    WriteParquet(session.FromTable(Table::FromBatches(x, {FixtureBatch(x, {{value}})})), path, {.overwrite = overwrite});
+  }
+  std::string Error(int64_t value, bool overwrite) const {
+    try { Write(value, overwrite); }
+    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::IO); return error.what(); }
+    return {};
+  }
+  // Whether the folder has this file and nothing else.
+  bool Holds(int64_t value) const {
+    const auto files = std::distance(std::filesystem::directory_iterator(dir), {});
+    return files == 1 && Values(ScanParquet(session, path).Collect()) == std::vector<Cell>{value};
+  }
+  struct stat Info() const { struct stat info; CHECK(::stat(path.c_str(), &info) == 0); return info; }
+  mode_t Mode() const { return Info().st_mode & 0777; }
+  const std::filesystem::path dir = MakeTestDirectory("quixote-publish");
+  const std::string path = (dir / "t.parquet").string();
+  const Schema x{{{"x", Type::Int64, false, {}}}, {}};
+  Session session{MakeTestRuntime({1, 1, 32 << 20}), 4 << 20};
+};
+
+// Others can read a new file if they can read what this user makes otherwise. One that takes the place of another keeps its
+// permissions, also if it is a private one.
+void Permissions() {
+  const Files files;
+  const auto before = ::umask(027);
+  for (const bool overwrite : {false, true}) {
+    files.Write(1, overwrite);
+    CHECK(files.Mode() == 0640 && std::filesystem::remove(files.path));
+  }
+  files.Write(1, false);
+  for (const mode_t old : {0600, 0604, 0666}) {
+    CHECK(::chmod(files.path.c_str(), old) == 0);
+    files.Write(2, true);
+    CHECK(files.Mode() == old);
+  }
+  interrupts = 2;
+  files.Write(2, true);
+  CHECK(files.Mode() == 0666 && !interrupts && ::chmod(files.path.c_str(), 0600) == 0);
+  // Without a way to change them, the old file stays. If they are right already, there is nothing to change.
+  mode_fails = EIO;
+  files.Write(3, true);
+  CHECK(files.Mode() == 0600 && files.Holds(3) && ::chmod(files.path.c_str(), 0644) == 0);
+  CHECK(!files.Error(4, true).empty() && files.Mode() == 0644 && files.Holds(3));
+  mode_fails = 0;
+  // A link that leads in a circle has no permissions.
+  CHECK(std::filesystem::remove(files.path));
+  std::filesystem::create_symlink(files.path, files.path);
+  files.Write(5, true);
+  CHECK(files.Mode() == 0640 && files.Holds(5));
+  ::umask(before);
+}
+
+// A file stays with its group. If it cannot, others may only do what the old group and everybody could.
+void Groups() {
+  const Files files;
+  files.Write(1, false);
+  const auto usual = files.Info().st_gid;
+  std::vector<gid_t> groups(static_cast<size_t>(std::max(0, ::getgroups(0, nullptr))));
+  CHECK(::getgroups(static_cast<int>(groups.size()), groups.data()) == std::ssize(groups));
+  if (::geteuid() == 0) groups.push_back(usual + 1);
+  const auto other = std::ranges::find_if(groups, [&](gid_t group) { return group != usual; });
+  if (other == groups.end()) return;  // This user has only one.
+  for (const auto& [old, without] : {std::pair{0640, 0600}, {0604, 0600}, {0644, 0644}, {0664, 0644}}) {
+    for (const bool may : {true, false}) {
+      CHECK(::chown(files.path.c_str(), static_cast<uid_t>(-1), *other) == 0 && ::chmod(files.path.c_str(), static_cast<mode_t>(old)) == 0);
+      group_fails = may ? 0 : EPERM;
+      files.Write(2, true);
+      CHECK(files.Info().st_gid == (may ? *other : usual) && files.Mode() == static_cast<mode_t>(may ? old : without));
+    }
+  }
+  group_fails = 0;
+}
+
+// If the permissions do not say everything about who may read the old file, only its owner may read the new one.
+void OnlyForTheOwner() {
+  const Files files;
+  const auto check = [&](int64_t value) {
+    files.Write(value, true);
+    CHECK(files.Mode() == 0600 && files.Holds(value));
+    CHECK(::chmod(files.path.c_str(), 0640) == 0);
+  };
+  CHECK(::mkfifo(files.path.c_str(), 0644) == 0);
+  check(1);
+  if (::geteuid() != 0) {  // Nobody keeps that user from reading.
+    CHECK(::chmod(files.path.c_str(), 0240) == 0);
+    files.Write(2, true);
+    CHECK(files.Mode() == 0200 && ::chmod(files.path.c_str(), 0640) == 0);
+  }
+#if defined(__APPLE__)
+  for (const std::string rule : {"everyone deny execute", "everyone deny read"}) {
+    CHECK(std::system(("/bin/chmod +a '" + rule + "' " + files.path).c_str()) == 0);
+    check(3);
+  }
+#else
+  acl_fails = EIO;  // Nobody knows whether it has one.
+  check(3);
+  acl_fails = ENOTSUP;
+  files.Write(3, true);
+  CHECK(files.Mode() == 0640);
+  acl_fails = 0;
+  // The user may read and write, and user 12345 may read. The group and all others may do nothing, but the bits are 0640.
+  struct Entry { uint16_t tag, rights; uint32_t id; };
+  struct { uint32_t version = 2; Entry entries[5]{{1, 6, UINT32_MAX}, {2, 4, 12345}, {4, 0, UINT32_MAX}, {16, 4, UINT32_MAX}, {32, 0, UINT32_MAX}}; } acl;
+  if (::setxattr(files.path.c_str(), "system.posix_acl_access", &acl, sizeof(acl), 0)) return;  // Not every file system has them.
+  CHECK(files.Mode() == 0640);
+  // Another writer replaces the file at that moment. Its own has no ACL.
+  const auto other = files.path + "-other";
+  { std::ofstream out(other); }
+  before_acl = [&] { std::filesystem::rename(other, files.path); };
+  check(4);
+  CHECK(!before_acl && !::setxattr(files.path.c_str(), "system.posix_acl_access", &acl, sizeof(acl), 0));
+  check(5);
+  // The folder gives one to each new file.
+  CHECK(::setxattr(files.dir.c_str(), "system.posix_acl_default", &acl, sizeof(acl), 0) == 0);
+  check(6);
+#endif
+}
+
+void WithoutHardLinks() {
+  const Files files;
+  link_fails = EPERM;
+  files.Write(1, false);
+  CHECK(files.Holds(1) && files.Error(2, false).find("exists") != std::string::npos && files.Holds(1));
+  // Nor a way to give a file its name only if nobody has it. Then nothing can be promised.
+  new_name_fails = EINVAL;
+  CHECK(files.Error(2, false).find("overwrite=True") != std::string::npos && files.Holds(1));
+  files.Write(3, true);
+  CHECK(files.Holds(3));
+  new_name_fails = EIO;
+  CHECK(files.Error(4, false).find("overwrite") == std::string::npos && files.Holds(3));
+  link_fails = new_name_fails = 0;
+}
+#endif
 }  // namespace
 
 int main() {
   WaitsForAReadAfterALimit();
+#if !defined(_WIN32)
+  Permissions();
+  Groups();
+  OnlyForTheOwner();
+  WithoutHardLinks();
+#endif
 }

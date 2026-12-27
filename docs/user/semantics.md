@@ -96,20 +96,27 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
-Four forms can fail all the same. A larger type avoids it for a sum that does not fit,
-`TRY_CAST` for a cast, and `a // nullif(b, 0)` for a division by zero:
+A value that fails is an error only if a row needs it. Within one `SELECT` you can rely on this:
 
-- A filter above a subquery with a `UNION`, `DISTINCT`, `GROUP BY` or `ORDER BY` can come too
-  late for what the subquery computes, such as a cast or a division. Put the filter inside of
-  the subquery. If `s` is a number only where `g = 0`, then
-  `SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
-  `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works.
-- A condition is tested as soon as the tables that it reads are joined. So it can fail on a
-  row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
-- A subquery that sorts, has a `UNION ALL` or gives `a + b > 0` can compute this for all its
-  rows, also for those that a join outside of it drops.
-- A `CASE` around a column that a subquery computes can come too late.
+- The select list, `GROUP BY` and `ORDER BY` compute nothing for a row that a join or `WHERE` drops.
+  There is one exception: with a declared primary key, a number that does not fit in an
+  aggregate can be an error also for a row that the join drops.
+- The conditions in `WHERE` on the same table can stand in any order.
+- A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
+  window or a subquery in it.
+
+Do not rely on it for anything else, even where it works:
+
+- a condition beside one that reads another table or has a subquery
+- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
+  or if nobody reads the column
+- a row or a group that only `HAVING` or `LIMIT` leaves out
+
+Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
+type. If `s` is a number only where `g = 0`, then
+`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
+`SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works. In Python and C++, call `filter`
+before the step that computes the value.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
@@ -713,6 +720,10 @@ types. Without rows a sum is null and a count zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
+For windows with many rows, sort the left rows by time first:
+`news.sort("ts").window_join(...)`. In any other order, or with missing times between
+the others, such a join can take more than a hundred times as long.
+
 ### Missing rows of a series
 
 `bars.fill_gaps("minute", by="sym", every=timedelta(minutes=1), carry="close", zero="volume")`
@@ -860,10 +871,10 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
 | A query never starts, and there is no message | Three or four streams or cursors have rows that you have not read, and each keeps the memory limit of its query. Read them to the end, close them, or lower the [limit of each query](adbc.md#several-open-cursors). |
-| "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Import it again, or `register()` it to keep the rows. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
+| "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
-| Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
+| Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, because Quixote does not wait until the disk has all of it. |
 
 ## Disk spilling
 

@@ -40,9 +40,6 @@ _native.cp314-win_amd64.pyd:	file format coff-x86-64
 Characteristics 0x2022
 The Import Tables:
     DLL Name: KERNEL32.dll
-    DLL Name: VCRUNTIME140.dll
-    DLL Name: VCRUNTIME140_1.dll
-    DLL Name: MSVCP140.dll
     DLL Name: api-ms-win-crt-runtime-l1-1-0.dll
     DLL Name: api-ms-win-crt-heap-l1-1-0.dll
     DLL Name: python314.dll
@@ -54,8 +51,6 @@ quixote_adbc.dll:	file format coff-x86-64
 Characteristics 0x2022
 The Import Tables:
     DLL Name: KERNEL32.dll
-    DLL Name: VCRUNTIME140.dll
-    DLL Name: MSVCP140.dll
     DLL Name: api-ms-win-crt-runtime-l1-1-0.dll
 """
 
@@ -74,6 +69,9 @@ def test_pe_dependency_check_accepts_system_crt_and_matching_python():
     (SAMPLE_NATIVE_OBJDUMP.replace("coff-x86-64", "coff-arm64"), True, "x86-64"),
     (SAMPLE_NATIVE_OBJDUMP + "    DLL Name: arrow.dll\n", True, "unexpected PE dependency"),
     (SAMPLE_NATIVE_OBJDUMP + "    DLL Name: MSVCP140D.dll\n", True, "unexpected PE dependency"),
+    # A Windows without the Visual C++ Redistributable does not have these.
+    (SAMPLE_NATIVE_OBJDUMP + "    DLL Name: MSVCP140.dll\n", True, "unexpected PE dependency"),
+    (SAMPLE_ADBC_OBJDUMP + "    DLL Name: VCRUNTIME140_1.dll\n", False, "unexpected PE dependency"),
     (SAMPLE_NATIVE_OBJDUMP.replace("python314.dll", "python313.dll"), True, "unexpected PE dependency"),
     (SAMPLE_ADBC_OBJDUMP + "    DLL Name: python314.dll\n", False, "unexpected PE dependency"),
     (SAMPLE_ADBC_OBJDUMP, True, "missing expected Python DLL"),
