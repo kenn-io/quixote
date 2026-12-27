@@ -382,10 +382,16 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
         for (const auto& spare : spare_) spare.give_back(spare.owner);
         continue;
       }
-      if (bytes - free > limit - reservation)
-        throw EngineError(ErrorCode::ResourceLimit,
-                          "query working memory limit exceeded (limit=" + std::to_string(limit) +
-                          " bytes; pass a larger memory_limit or use stream())");
+      if (bytes - free > limit - reservation) {
+        exact.reset();
+        lock.unlock();
+        auto message = "query working memory limit exceeded (limit=" + std::to_string(limit) +
+                       " bytes; pass a larger memory_limit or use stream())";
+        std::lock_guard reasons_lock(spare_mutex_);
+        for (const auto& reason : reasons_)
+          if (const auto text = reason.reason(reason.owner, limit); !text.empty()) message += "; " + text;
+        throw EngineError(ErrorCode::ResourceLimit, message);
+      }
       throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
     }
     usage = used_after(remaining.fetch_sub(bytes, std::memory_order_seq_cst));
@@ -413,6 +419,15 @@ void BudgetState::AddSpare(void* owner, void (*give_back)(void* owner) noexcept)
 void BudgetState::RemoveSpare(void* owner) noexcept {
   std::lock_guard lock(spare_mutex_);
   std::erase_if(spare_, [&](const Spare& spare) { return spare.owner == owner; });
+}
+
+void BudgetState::AddReason(const void* owner, std::string (*reason)(const void* owner, uint64_t limit)) {
+  std::lock_guard lock(spare_mutex_);
+  reasons_.push_back({owner, reason});
+}
+void BudgetState::RemoveReason(const void* owner) noexcept {
+  std::lock_guard lock(spare_mutex_);
+  std::erase_if(reasons_, [&](const Reason& reason) { return reason.owner == owner; });
 }
 
 std::optional<uint64_t> BudgetState::Reserve(uint64_t bytes, bool optional) {

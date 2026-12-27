@@ -79,10 +79,17 @@ seed, and each night has another one, which its log names.
 
 ```sh
 uv run --no-sync python tests/sql_templates/generate.py build/generated-sql
-build/dev/sqltest --stress build/generated-sql
+cmake --preset parquet && cmake --build --preset parquet --target sqltest
+build/parquet/sqltest --stress build/generated-sql
 ```
 
 A test here is an example that a person reads. A template is for combinations.
+
+Some templates write Parquet files that their tests read, so `sqltest` has to be built with Parquet. That is for what a file says about
+itself: statistics, pages and row groups. The check script with `quixote-parquet` is for the other thing: it reads the tables of every
+test in many small batches.
+
+A statement such as `COPY` can write to `${folder}`, an empty folder that each run of a file has for itself.
 
 ## What a file can say
 

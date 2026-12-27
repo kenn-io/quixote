@@ -1374,12 +1374,18 @@ class Writer final : public QuerySink {
     const auto& leaf = layout_.leaves[*encoder.column_index];
     if (!encoder.Encode(group.slices, group.rows, schema_, leaf, options_)) return InvokeResult::Ready;
     encoder.FinishBounds(leaf.type);
-    lock.lock(); encoder.ready = true; lock.unlock();
-    query.Wake(); return InvokeResult::Waiting;
+    lock.lock();
+    encoder.ready = true;
+    // Only the context that writes can go on with it, and only if it waits for this column.
+    const bool next = encoder.group_slot == front_ && encoder.column_index == next_write_;
+    lock.unlock();
+    if (next) query.Wake();
+    return InvokeResult::Waiting;
   }
   InvokeResult Write(QueryState& query, std::size_t index) override {
     if (written_) return InvokeResult::Finished;
     std::shared_ptr<Chunk> chunk;
+    bool work = false;  // Whether the encoder or the row group that this frees has something to do.
     {
       std::lock_guard lock(mutex_);
       if (footer_ready_) {
@@ -1420,7 +1426,9 @@ class Writer final : public QuerySink {
           group.rows = group.bytes = group.claimed = next_write_ = 0;
           --sealed_;
           if (groups_[1 - front_].rows) front_ = 1 - front_;
+          work = true;
         }
+        for (size_t i = 0; i < sealed_; ++i) work |= groups_[(front_ + i) % 2].claimed < layout_.leaves.size();
       } else return InvokeResult::Waiting;
     }
     // The next column can need the memory of these batches.
@@ -1440,16 +1448,16 @@ class Writer final : public QuerySink {
         written_ = true;
       }
       chunk.reset();
-      {
-        std::lock_guard lock(mutex_);
-        wait_for_chunk_ = false;
-      }
-      query.Wake();
+      std::unique_lock lock(mutex_);
+      const bool wake = std::exchange(wait_for_chunk_, false) || written_;
+      lock.unlock();
+      // This context goes on by itself.
+      if (wake) query.Wake();
     };
     // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
     if (last) query.StartPublish(index, std::move(write));
     else query.StartIO(index, std::move(write));
-    query.Wake();
+    if (work) query.Wake();
     return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
@@ -1476,7 +1484,8 @@ class Writer final : public QuerySink {
     std::lock_guard lock(budget_->ledger->mutex);
     const auto remaining = budget_->reservation - budget_->Used();
     const auto affordable = remaining / EncoderAllowance(schema_, options_);
-    if (remaining / 3 >= budget_->Used() && affordable >= preparations) return preparations;
+    // There are at most two row groups at a time.
+    if (remaining / 3 >= budget_->Used() && affordable >= preparations) return std::min(preparations, 2 * layout_.leaves.size());
     // Columns in one group can still encode in parallel at an intermediate grant.
     return std::clamp<uint64_t>(affordable, 1, std::min(preparations, layout_.leaves.size()));
   }

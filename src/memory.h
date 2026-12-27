@@ -114,6 +114,11 @@ struct BudgetState {
   void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
   // After this, nobody calls it any more.
   void RemoveSpare(void* owner) noexcept;
+  // Who keeps memory and cannot use temporary files says so here. If the query runs out of memory, the error has what
+  // `reason(owner, limit)` returns, whoever has asked for the last bytes. It returns nothing if the owner keeps too little
+  // to matter. It is called like `give_back`, so it takes no lock.
+  void AddReason(const void* owner, std::string (*reason)(const void* owner, uint64_t limit));
+  void RemoveReason(const void* owner) noexcept;
   // Returns the working memory of all queries for MakeRoom, or nothing if an optional request does not fit.
   virtual std::optional<uint64_t> Reserve(uint64_t bytes, bool optional = false);
   std::optional<uint64_t> Claim(uint64_t bytes, bool optional, uint64_t& usage);
@@ -173,8 +178,13 @@ struct BudgetState {
     void* owner;
     void (*give_back)(void* owner) noexcept;
   };
-  std::mutex spare_mutex_;
+  struct Reason {
+    const void* owner;
+    std::string (*reason)(const void* owner, uint64_t limit);
+  };
+  std::mutex spare_mutex_;  // For both.
   std::vector<Spare> spare_;
+  std::vector<Reason> reasons_;
 };
 
 class QueryBudget {

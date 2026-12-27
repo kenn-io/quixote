@@ -10,6 +10,8 @@
 #include <limits>
 
 #include "kernels_ext.h"
+#include "lane_status.h"
+#include "masked_reduce.h"
 #include "simd_filter.h"
 
 namespace quixote::detail {
@@ -149,10 +151,31 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
       return run(Quotient, [least, whole = type.is_unsigned_integer()](int64_t a, int64_t b) {
         return b == 0 || (!whole && b == -1 && a == least);
       });
-    case Op::Negate: return run([wrap](int64_t a, int64_t) { return wrap(-static_cast<uint64_t>(a)); });
-    case Op::Add: return run([wrap](uint64_t a, uint64_t b) { return wrap(a + b); });
-    case Op::Subtract: return run([wrap](uint64_t a, uint64_t b) { return wrap(a - b); });
-    case Op::Multiply: return run([wrap](uint64_t a, uint64_t b) { return wrap(a * b); });
+    case Op::Negate: {
+      const auto value = [wrap](int64_t a, int64_t) { return wrap(-static_cast<uint64_t>(a)); };
+      return expr.can_overflow ? run(value, [least](int64_t a, int64_t) { return a == least; }) : run(value);
+    }
+    case Op::Add: case Op::Subtract: case Op::Multiply: {
+      // Two numbers of up to 32 bits have an exact result in 64. Those of 64 bits are checked in FindOverflow. A null can
+      // have any 64 bits, so the result is computed without a sign.
+      const auto outside = [least, greatest](uint64_t result) {
+        const auto x = static_cast<int64_t>(result);
+        return (x < least) | (x > greatest);
+      };
+      const bool exact = expr.can_overflow && bits < 64;
+      if (expr.op == Op::Add) {
+        const auto value = [wrap](uint64_t a, uint64_t b) { return wrap(a + b); };
+        return exact ? run(value, [outside](uint64_t a, uint64_t b) { return outside(a + b); }) : run(value);
+      }
+      if (expr.op == Op::Subtract) {
+        const auto value = [wrap](uint64_t a, uint64_t b) { return wrap(a - b); };
+        return exact ? run(value, [outside](uint64_t a, uint64_t b) { return outside(a - b); }) : run(value);
+      }
+      const auto value = [wrap](uint64_t a, uint64_t b) { return wrap(a * b); };
+      if (exact && type == Type::UInt32)
+        return run(value, [](uint64_t a, uint64_t b) { return a * b > UINT32_MAX; });
+      return exact ? run(value, [outside](uint64_t a, uint64_t b) { return outside(a * b); }) : run(value);
+    }
     case Op::Less: return run([](int64_t a, int64_t b) { return int64_t{a < b}; });
     case Op::LessEqual: return run([](int64_t a, int64_t b) { return int64_t{a <= b}; });
     case Op::Equal: return run([](int64_t a, int64_t b) { return int64_t{a == b}; });
@@ -161,6 +184,21 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
       return run([](int64_t a, int64_t) { return a < 0 ? static_cast<int64_t>(-static_cast<uint64_t>(a)) : a; },
                  [least](int64_t a, int64_t) { return a < 0 && a == least; });
     case Op::Sign: return run([](int64_t a, int64_t) { return int64_t{a > 0} - int64_t{a < 0}; });
+    case Op::Round: case Op::Trunc: {  // to tens or more, see Bind()
+      if (expr.value < -19) return run([](int64_t, int64_t) { return int64_t{0}; });
+      const Reciprocal tens(static_cast<uint64_t>(DecimalPower(static_cast<int>(-expr.value))));
+      const auto magnitude = [tens, half = expr.op == Op::Round ? tens.divisor / 2 : tens.divisor](int64_t a) {
+        const auto sign = static_cast<uint64_t>(a >> 63), whole = (static_cast<uint64_t>(a) ^ sign) - sign;
+        const auto quotient = tens.Quotient(whole);
+        return (quotient + (whole - quotient * tens.divisor >= half)) * tens.divisor;
+      };
+      const auto value = [magnitude](int64_t a, int64_t) {
+        const auto sign = static_cast<uint64_t>(a >> 63);
+        return static_cast<int64_t>((magnitude(a) ^ sign) - sign);
+      };
+      if (expr.op == Op::Trunc) return run(value);
+      return run(value, [magnitude, greatest = static_cast<uint64_t>(greatest)](int64_t a, int64_t) { return magnitude(a) > greatest + (a < 0); });
+    }
     case Op::BitwiseAnd: return run([](int64_t a, int64_t b) { return a & b; });
     case Op::BitwiseOr: return run([](int64_t a, int64_t b) { return a | b; });
     case Op::BitwiseXor: return run([](int64_t a, int64_t b) { return a ^ b; });
@@ -364,5 +402,51 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   if (days) return VisitDays(expr, run);
   if (type == Type::Float32) return VisitFloatOperator<float>(expr, run);
   return type == Type::Float64 ? VisitFloatOperator<double>(expr, run) : VisitOperator(expr, run);
+}
+
+std::optional<uint64_t> FindOverflow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count,
+                                     Selection selection, uint8_t* errors) {
+  const auto total = selection ? selection->size() : count;
+  const bool is_unsigned = expr.type == Type::UInt64, product = expr.op == Op::Multiply, subtract = expr.op == Op::Subtract;
+  const auto exact = [&](int64_t lane) { return is_unsigned ? Int128(static_cast<uint64_t>(lane)) : Int128(lane); };
+  const auto fails = [&](int64_t a, int64_t b) {
+    Int128 result;
+    if (product && __builtin_mul_overflow(exact(a), exact(b), &result)) return true;
+    if (!product) result = subtract ? exact(a) - exact(b) : exact(a) + exact(b);
+    return is_unsigned ? result < 0 || result > UINT64_MAX : result < INT64_MIN || result > INT64_MAX;
+  };
+  LaneBlock space_a, space_b;
+  const auto lanes = [&](const Vector& from, const LaneRows& rows, LaneBlock& space) -> const int64_t* {
+    if (from.kind == Vector::Scalar) {
+      if (!rows.begin) space.fill(from.scalar);  // A constant is written once.
+      return space.data();
+    }
+    if (from.kind != Vector::UInt64) return LanesOf(from, rows, space);
+    for (uint64_t i = 0; i < rows.count; ++i) space[i] = LoadLane<int64_t>(from, rows[i]);
+    return space.data();
+  };
+  std::optional<uint64_t> first;
+  for (uint64_t at = 0; at < total; at += kLaneBlock) {
+    const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
+    const auto* const a = lanes(left, rows, space_a);
+    const auto* const b = lanes(right, rows, space_b);
+    const auto *x = reinterpret_cast<const std::byte*>(a), *y = reinterpret_cast<const std::byte*>(b);
+    if (product) {
+      // Most numbers are small. Then it is enough to know how many bits they have.
+      const auto [bits_a, bits_b] = Magnitudes(is_unsigned, x, y, rows.count);
+      if (std::bit_width(bits_a) + std::bit_width(bits_b) < 63) continue;
+    } else if (!AnyOverflow(subtract, is_unsigned, x, y, rows.count)) {
+      continue;
+    }
+    // A null can have any number.
+    for (uint64_t i = 0; i < rows.count; ++i) {
+      const auto row = rows[i];
+      if (!fails(a[i], b[i]) || !IsValid(left, row) || !IsValid(right, row)) continue;
+      if (!first) first = row;
+      if (!errors) return first;
+      bits::SetBitTo(errors, row, true);
+    }
+  }
+  return first;
 }
 }  // namespace quixote::detail

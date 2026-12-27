@@ -388,7 +388,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     uint64_t offset = 0;
     // The subtotal of a batch is exact if the column is narrow. A literal near the limit could take single rows over it.
     constexpr int64_t kSmallOffset = int64_t{1} << 62;
-    if (ExtractIntegerTotal(expr, rows, col_idx, col_type, sign, offset) &&
+    if (!(expr.left && expr.left->can_overflow) && ExtractIntegerTotal(expr, rows, col_idx, col_type, sign, offset) &&
         (!expr.exact_sum || (col_type.integer_bits() <= 32 && rows <= UINT32_MAX && std::bit_cast<int64_t>(offset) < kSmallOffset &&
                              std::bit_cast<int64_t>(offset) > -kSmallOffset))) {
       uint64_t col_sum = 0, col_count = 0;

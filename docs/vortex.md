@@ -17,7 +17,7 @@ not in the default wheel.
 
 ```python
 query = session.scan_vortex("data.vortex", columns=["x", "y"])
-query.filter(qe.col("x") < 512).sink_vortex("out.vortex")
+query.filter(qe.col("x") < 512).write_vortex("out.vortex")
 ```
 
 C++ uses `ScanVortex`, `WriteVortex`, `EnableVortexSql`, and `RegisterVortex`

@@ -195,6 +195,8 @@ void TestLoops() {
   Fails(query, 2, "no loop sets ${x}");
   Fails("foreach y 1 2\n\n" + query + "endloop\n", 4, "no loop sets ${x}");
   Fails("foreach x 1 2\n\n" + query + "endloop\n\n" + query, 12, "no loop sets ${x}");
+  Passes("query\nSELECT '${folder}/x' LIKE '%quixote sqltest%/x' AS x\n----\nx boolean\ntrue\n");
+  Fails("foreach folder 1 2\n\nquery\nSELECT ${folder} AS x\n----\nx int64\n1\n\nendloop\n", 1, "${folder} is the folder of the run");
   Fails("foreach x 1 2\n\nforeach x 3 4\n\n" + query + "endloop\n\nendloop\n", 3, "an outer loop has the name x");
 }
 
@@ -435,6 +437,7 @@ void TestArguments() {
   const auto good = Write("folder/a/one.test", "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n"), folder = (kFolder / "folder").generic_string();
   Write("folder/two.test", "statement ok\nCREATE TABLE t (x BIGINT)\n");
   Write("folder/README.md", "Not a test.\n");
+  Write("folder/two.t.0.parquet", "Data of a test.\n");
   fs::create_directories(kFolder / "empty");
   for (const Words& words : {Words{folder}, {"-j", "1", folder}, {"-j", "8", folder}}) {
     const auto outcome = Call(words);
@@ -496,6 +499,18 @@ void TestPage() {
 }
 
 #ifndef _WIN32
+// The folder of a run, where the path of temporary files has an apostrophe.
+void TestFolder() {
+  const auto root = kFolder / "it's";
+  fs::create_directories(root);
+  const char* const set = std::getenv("TMPDIR");
+  const std::string before = set ? set : "";
+  setenv("TMPDIR", root.c_str(), 1);
+  Passes("query\nSELECT '${folder}/x' LIKE '%/it''s/quixote sqltest%/x' AS x\n----\nx boolean\ntrue\n");
+  if (set) setenv("TMPDIR", before.c_str(), 1);
+  else unsetenv("TMPDIR");
+}
+
 // Runs `body` in a process of its own and reads what it writes. `end` gets each new piece and can end the process.
 template <class Body, class End>
 std::string InProcess(const Body& body, const End& end, int signal) {
@@ -597,6 +612,9 @@ int main() {
   TestStatements();
   TestMistakes();
   TestLoops();
+#ifndef _WIN32
+  TestFolder();
+#endif
   TestValues();
   TestPicture();
   TestOneLine();

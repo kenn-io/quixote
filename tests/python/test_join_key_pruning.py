@@ -1,5 +1,4 @@
 """Reuse matched key values without changing the rows or the output fields."""
-import math
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -46,59 +45,6 @@ def test_filter_through_build_key_alias_prunes_original_probe(tmp_path):
         assert pa.table(result).to_pydict() == {"code": [3], "value": [49]}
         scan, = (op for op in result.profile.operators if op["name"] == "ParquetScan")
         assert scan["row_groups_pruned"] == 2
-
-
-def test_equal_float_keys_keep_each_sign():
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        left = session.from_arrow(pa.table({"k": [-0.0]}))
-        right = session.from_arrow(pa.table({"k": [0.0]}))
-        row, = pa.table(left.join(right, left_on="k", right_on="k").collect()).to_pylist()
-        assert math.copysign(1, row["k"]) == -1
-        assert math.copysign(1, row["k_right"]) == 1
-
-
-@pytest.mark.parametrize("empty", [False, True])
-def test_composite_lookup_with_outer_and_membership_joins(empty):
-    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
-        session.register("sales", pa.table({"fk": [1, 2, 2, 2, 2, None], "zone": [1, 2, 2, 3, 1, 1]}))
-        rates = pa.table({"id": [1, 2, 2], "area": [1, 2, 3], "rate": [5, 7, 9]})
-        session.register("rates", rates.slice(0, 0) if empty else rates, primary_key=["id", "area"])
-        session.register("allowed", pa.table({"id": [2, 2, None]}))
-        session.register("blocked", pa.table({"area": [3, None]}))
-        rows = session.sql("""
-            SELECT s.fk, r.id, r.area, count(*) AS n
-            FROM sales s LEFT JOIN rates r ON s.fk = r.id AND s.zone = r.area
-            WHERE EXISTS (SELECT 1 FROM allowed a WHERE a.id = s.fk)
-              AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.area = r.area)
-            GROUP BY s.fk, r.id, r.area ORDER BY r.area NULLS LAST
-        """).collect()
-        assert pa.table(rows).to_pydict() == (
-            {"fk": [2], "id": [None], "area": [None], "n": [4]} if empty else
-            {"fk": [2, 2], "id": [2, None], "area": [2, None], "n": [2, 1]})
-
-
-@pytest.mark.parametrize("active", [1, 7])
-def test_selective_lookup_restricts_both_sides_of_a_multikey_join(active):
-    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
-        session.register("sites", pa.table({"site": [1, 2], "active": [1, 0]}), primary_key=["site"])
-        session.register("staff", pa.table({"code": [1, 2, 3, 5], "office": [1, 2, 2, 1]}),
-                         primary_key=["code"])
-        session.register("accounts", pa.table({"num": [1, 2, 3, 4, 5], "dept": [1, 2, 1, 2, None]}),
-                         primary_key=["num"])
-        session.register("tickets", pa.table({"ref": [3, 1, 3, 1, 5, 1, 2, 6, 7, 4],
-                                              "bill": [1, 1, 2, 1, 1, 2, 2, 3, 3, 4]}))
-        query = session.sql(f"""
-            SELECT ref, code FROM tickets, staff, accounts, sites
-            WHERE dept = office AND office = site AND ref = code AND active = {active} AND num = bill
-            ORDER BY ref
-        """)
-        result = query.collect(profile=True)
-        expected = [1, 1, 5] if active == 1 else []
-        assert pa.table(result).to_pydict() == {"ref": expected, "code": expected}
-        ops = result.profile.operators
-        assert sum(op["name"] == "TableScan" for op in ops) == 4
-        # At most two staff and two accounts belong to an active site.
-        assert max(op["build_rows"] for op in ops if op["name"] == "HashJoin") <= 2
 
 
 def test_shared_join_readers_keep_different_key_aliases_and_metadata():

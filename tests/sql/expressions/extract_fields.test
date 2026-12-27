@@ -1,0 +1,18 @@
+# The field of extract() can stand in quotes, in letters of either case, and in the plural.
+
+query
+SELECT extract('year' FROM d) AS a, extract('YEAR' FROM d) AS b, extract('years' FROM d) AS c, extract("year" FROM d) AS d, extract(month FROM d) = 2 AS e,
+       extract('dow' FROM d) AS f, extract('week' FROM d) AS g, extract('epoch' FROM d) = 1709164800 AS h
+FROM (SELECT DATE '2024-02-29' AS d) t
+----
+a int64  b int64  c int64  d int64  e boolean  f int64  g int64  h boolean
+2024     2024     2024     2024     true       4        9        true
+
+foreach field nope yearly
+
+statement error Invalid
+SELECT extract('${field}' FROM DATE '2024-02-29')
+----
+unsupported DATE_PART/EXTRACT unit: ${field}
+
+endloop

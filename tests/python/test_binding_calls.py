@@ -49,6 +49,21 @@ def test_parquet_columns_by_name(tmp_path):
         assert pa.table(query.collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
 
 
+def test_statistics_of_pairs():
+    y, x = qe.col("y"), qe.col("x")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.table({"y": [1.0, 2.0, 6.0, None], "x": [0.0, 1.0, 2.0, 9.0]}))
+        result = pa.table(query.select(y.corr(x).alias("r"), y.covar_pop(x).alias("c")).collect()).to_pylist()
+    assert result == [{"r": pytest.approx(5 / 28**0.5), "c": pytest.approx(5 / 3)}]
+
+
+def test_the_remainder_has_the_sign_of_the_number():
+    v = qe.col("v")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.table({"v": [-7, 7, None]}))
+        assert pa.table(query.select(v.modulo(3).alias("a"), v.modulo(-3).alias("b")).collect()).to_pydict() == {"a": [-1, 1, None], "b": [-1, 1, None]}
+
+
 def test_python_frames():
     t = pa.table({"id": [1, 2, 3, 4, 5], "k": [1, 1, 2, 4, 7], "v": [10, None, 30, 40, 50],
                   "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1), date(2024, 3, 7), date(2024, 5, 1)],

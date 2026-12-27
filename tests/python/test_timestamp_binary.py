@@ -1,4 +1,5 @@
 """Microsecond timestamps and opaque bytes across Arrow, query operators and Parquet."""
+import itertools
 import os
 from collections import Counter
 from datetime import UTC, datetime
@@ -64,34 +65,29 @@ def test_query(tz):
 
 
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("encoding", ["PLAIN", "dictionary", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"])
-@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "gzip", "lz4", "zstd"])
-def test_parquet(tmp_path, version, encoding, codec):
+def test_parquet(tmp_path):
+    """From files of PyArrow with each encoding of the bytes into files that PyArrow and DuckDB read, with bounds."""
+    encodings = ["PLAIN", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"]
     table = data().append_column("utc", data("UTC")["t"])
+    for name in encodings:
+        table = table.append_column(name, table["b"])
     path, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
-    pq.write_table(table, path, data_page_version=version, row_group_size=2,
-                   use_dictionary=encoding == "dictionary", compression="none" if codec == "uncompressed" else codec,
-                   column_encoding=None if encoding == "dictionary" else {"b": encoding})
     with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1, "TimeZone": "UTC"}) as db:
-        q = s.scan_parquet(path)
-        assert pa.table(q.collect()).equals(table)
-        q.write_parquet(out, compression=codec, row_group_rows=3, page_rows=1)
-        assert pa.table(s.scan_parquet(out).collect()).equals(table)
-        assert pq.read_table(out).equals(table)
-        assert db.read_parquet(str(out)).to_arrow_table().to_pylist() == table.to_pylist()
-        metadata = pq.read_metadata(out)
-        start = 0
-        for group in range(metadata.num_row_groups):
-            rg = metadata.row_group(group)
-            for i, name in enumerate(table.column_names):
-                chunk = table[name].slice(start, rg.num_rows)
-                values = [v for v in chunk.to_pylist() if v is not None]
-                stats = rg.column(i).statistics
-                assert stats.null_count == chunk.null_count
-                assert stats.min == min(values)
-                assert stats.max == max(values)
-            start += rg.num_rows
+        for version, codec in itertools.product(["1.0", "2.0"], ["uncompressed", "snappy", "gzip", "lz4", "zstd"]):
+            pq.write_table(table, path, data_page_version=version, row_group_size=2, use_dictionary=["b"], column_encoding={e: e for e in encodings},
+                           compression="none" if codec == "uncompressed" else codec)
+            q = s.scan_parquet(path)
+            assert pa.table(q.collect()).equals(table)
+            q.write_parquet(out, compression=codec, row_group_rows=3, page_rows=1, overwrite=True)
+            assert pa.table(s.scan_parquet(out).collect()).equals(table)
+            assert pq.read_table(out).equals(table)
+            assert db.read_parquet(str(out)).to_arrow_table().to_pylist() == table.to_pylist()
+            metadata = pq.read_metadata(out)
+            for group, rows in enumerate([table.slice(0, 3), table.slice(3)]):
+                for i, name in enumerate(table.column_names):
+                    values = [v for v in rows[name].to_pylist() if v is not None]
+                    stats = metadata.row_group(group).column(i).statistics
+                    assert (stats.null_count, stats.min, stats.max) == (rows.num_rows - len(values), min(values), max(values))
 
 
 def test_type_errors():
@@ -167,10 +163,7 @@ def test_calendar_truncation_and_extraction(dtype):
             result = pa.table(q.select(getattr(t, unit)().alias("part"), t.date_trunc(unit).alias("start")).collect())
             expected = db.sql(f"select {unit}(t), date_trunc('{unit}', t) from dates").fetchall()
             assert result[1].type == dtype
-            if unit in ("hour", "minute", "second"):
-                assert result[0].type == pa.int32()
-            elif unit in ("quarter", "week"):
-                assert result[0].type == pa.int64()
+            assert result[0].type == pa.int64()
             for row, (part, start) in zip(result.to_pylist(), expected, strict=True):
                 assert row["part"] == part
                 assert row["start"] == (start.date() if is_date and isinstance(start, datetime) else start)

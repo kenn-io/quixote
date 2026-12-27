@@ -35,38 +35,36 @@ def test_sql_cast_after_a_filter_reads_only_what_it_left():
             small.sql("SELECT l::VARCHAR[] AS l FROM big").collect()
 
 
-@pytest.mark.parametrize("rows", [0, 3])
-@pytest.mark.parametrize(
-    ("inner", "kind", "wide"),
-    [
-        (pa.list_(pa.int32()), "BIGINT[][]", pa.list_(pa.int64())),
-        (pa.large_list(pa.int32()), "BIGINT[][]", pa.list_(pa.int64())),
-        (pa.list_(pa.list_(pa.int32())), "BIGINT[][][]", pa.list_(pa.list_(pa.int64()))),
-        (pa.map_(pa.string(), pa.int32()), "MAP(VARCHAR, BIGINT)[]", pa.map_(pa.string(), pa.int64())),
-        (pa.struct([("a", pa.list_(pa.int32()))]), "STRUCT(a BIGINT[])[]", pa.struct([("a", pa.list_(pa.int64()))])),
-        (pa.string(), "BLOB[]", pa.binary()),
-    ],
-)
-def test_a_list_without_elements_needs_no_offsets_inside(rows, inner, kind, wide):
+def test_a_list_without_elements_needs_no_offsets_inside(subtests):
     """Arrow lets the offsets of an array without rows be absent, and the elements of empty lists are such an array."""
+    for inner, kind, wide in [
+            (pa.list_(pa.int32()), "BIGINT[][]", pa.list_(pa.int64())),
+            (pa.large_list(pa.int32()), "BIGINT[][]", pa.list_(pa.int64())),
+            (pa.list_(pa.list_(pa.int32())), "BIGINT[][][]", pa.list_(pa.list_(pa.int64()))),
+            (pa.map_(pa.string(), pa.int32()), "MAP(VARCHAR, BIGINT)[]", pa.map_(pa.string(), pa.int64())),
+            (pa.struct([("a", pa.list_(pa.int32()))]), "STRUCT(a BIGINT[])[]", pa.struct([("a", pa.list_(pa.int64()))])),
+            (pa.string(), "BLOB[]", pa.binary()),
+        ]:
+        for rows in [0, 3]:
+            with subtests.test(inner=str(inner), kind=str(kind), wide=str(wide), rows=str(rows)):
 
-    def empty(t):
-        if pa.types.is_struct(t):
-            return pa.Array.from_buffers(t, 0, [None], children=[empty(f.type) for f in t])
-        if pa.types.is_map(t):
-            entries = pa.StructArray.from_arrays([pa.array([], t.key_type), pa.array([], t.item_type)], fields=[t.key_field, t.item_field])
-            return pa.Array.from_buffers(t, 0, [None, None], children=[entries])
-        if pa.types.is_list(t) or pa.types.is_large_list(t):
-            return pa.Array.from_buffers(t, 0, [None, None], children=[empty(t.value_type)])
-        return pa.Array.from_buffers(t, 0, [None, None, pa.py_buffer(b"")]) if pa.types.is_string(t) else pa.array([], t)
+                def empty(t):
+                    if pa.types.is_struct(t):
+                        return pa.Array.from_buffers(t, 0, [None], children=[empty(f.type) for f in t])
+                    if pa.types.is_map(t):
+                        entries = pa.StructArray.from_arrays([pa.array([], t.key_type), pa.array([], t.item_type)], fields=[t.key_field, t.item_field])
+                        return pa.Array.from_buffers(t, 0, [None, None], children=[entries])
+                    if pa.types.is_list(t) or pa.types.is_large_list(t):
+                        return pa.Array.from_buffers(t, 0, [None, None], children=[empty(t.value_type)])
+                    return pa.Array.from_buffers(t, 0, [None, None, pa.py_buffer(b"")]) if pa.types.is_string(t) else pa.array([], t)
 
-    lists = pa.Array.from_buffers(pa.list_(inner), rows, [None, pa.py_buffer(bytes(4 * (rows + 1)))], children=[empty(inner)])
-    with qe.Session(qe.Runtime(cpu_threads=1)) as session:
-        session.register("t", pa.table({"k": pa.array(range(rows), pa.int64()), "c": lists}))
-        for cast in ("CAST", "TRY_CAST"):
-            for where, left in (("", rows), (" WHERE k > 0", max(rows - 1, 0))):
-                out = pa.table(session.sql(f"SELECT {cast}(c AS {kind}) AS x FROM t{where}").collect())["x"]
-                assert out.type == pa.list_(wide) and out.to_pylist() == [[]] * left
+                lists = pa.Array.from_buffers(pa.list_(inner), rows, [None, pa.py_buffer(bytes(4 * (rows + 1)))], children=[empty(inner)])
+                with qe.Session(qe.Runtime(cpu_threads=1)) as session:
+                    session.register("t", pa.table({"k": pa.array(range(rows), pa.int64()), "c": lists}))
+                    for cast in ("CAST", "TRY_CAST"):
+                        for where, left in (("", rows), (" WHERE k > 0", max(rows - 1, 0))):
+                            out = pa.table(session.sql(f"SELECT {cast}(c AS {kind}) AS x FROM t{where}").collect())["x"]
+                            assert out.type == pa.list_(wide) and out.to_pylist() == [[]] * left
 
 
 def test_a_value_under_a_null_is_not_cast():

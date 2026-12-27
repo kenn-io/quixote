@@ -205,12 +205,18 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";
   if (expr.type.is_nested()) return "nested expression overflow";
+  if (expr.op == Op::Round) return "round overflow: a result does not fit " + expr.type.ToString();
   if (expr.op == Op::LPad || expr.op == Op::RPad)
     return "insufficient padding or string expression overflow";
   if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.op == Op::ShiftLeft)
     return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.can_overflow) {
+    const auto* const name = expr.op == Op::Add ? "+" : expr.op == Op::Multiply ? "*" : "-";
+    return std::string("integer overflow: a result of ") + name + " does not fit into " + expr.type.ToString() +
+           "; cast the operands to a larger type or a decimal first";
+  }
   if (expr.op == Op::Gcd || expr.op == Op::Lcm) return "gcd or lcm out of the range of int64";
   if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
   if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
@@ -625,7 +631,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (decimal) output.decimals.resize(count); else output.values.resize(count);
   const bool checked = decimal && (expr.op == Op::Add || expr.op == Op::Subtract || expr.op == Op::Multiply);
   ArithmeticErrors errors;
-  if (ExtendedOp(expr) || checked || left.errors || right.errors) {
+  if (ExtendedOp(expr) || checked || expr.can_overflow || left.errors || right.errors) {
     output.errors.assign((count + 7) / 8, 0);
     errors.rows = output.errors.data();
   }
@@ -679,6 +685,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
         });
       });
     } else {
+      if (expr.can_overflow) errors.failed |= FindOverflow(expr, left, right, count, selection, errors.rows).has_value();
       VisitIntegerBinary(expr, left, right, [&](auto get) {
         for (uint64_t row = 0; row < count; ++row) output.values[row] = get(row);
       });
@@ -691,13 +698,18 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   }
   bool failed = errors.failed;
   if (left.errors || right.errors) {
-    const bool eager = null_test || expr.op == Op::And || expr.op == Op::Or;
+    const bool eager = null_test || connects;
+    // An error in one operand of AND or OR does not count if the other operand decides alone.
+    const bool conjunction = expr.op == Op::And;
+    const auto decides = [&](const Vector& other, uint64_t row) {
+      return connects && !HasError(other, row) && IsValid(other, row) && (ReadLane(other, row) != 0) != conjunction;
+    };
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
       const auto rows = selection ? selection->size() : count;
       for (uint64_t i = 0; i < rows; ++i) {
         const auto row = index(i);
         if ((eager || !validity || bits::GetBit(validity, row)) &&
-            (HasError(left, row) || HasError(right, row))) {
+            ((HasError(left, row) && !decides(right, row)) || (HasError(right, row) && !decides(left, row)))) {
           bits::SetBitTo(output.errors.data(), row, true);
           // Poison is never null: an arbitrary failed value must not hide its
           // own error through three-valued logic in a parent expression.

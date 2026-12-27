@@ -2,6 +2,7 @@
 """sql() and execute() with params=. What a statement does with a value is the same as for ADBC, see test_adbc_*.py."""
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
+import re
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -69,6 +70,15 @@ def test_none_takes_the_type_that_the_statement_expects(session, tmp_path):
     # A reader of the caller is opened once, not for the types and again for the plan.
     reader = pa.table({"x": ["a", "b"]}).to_reader()  # noqa: F841
     assert rows(session.sql("SELECT coalesce(?, x) AS x FROM reader", params=[None], python_tables=True).collect()) == [{"x": "a"}, {"x": "b"}]
+
+
+def test_a_mistake_beside_a_none_is_what_the_error_names(session):
+    for sql, message in [("SELECT k FROM t WHERE s = ? AND nope = 1", "column 33: unknown column: nope"), ("SELECT nope FROM (VALUES (1, 'a'), (2, ?)) AS v(x, y)", "column 8: unknown column: nope"),
+                         ("SELECT k FROM t WHERE d < ? AND k = 'x'", "'x' cannot be converted to int64"), ("INSERT INTO nope SELECT s || ? FROM t", "nope")]:
+        with pytest.raises(ValueError, match=re.escape(message)):
+            session.execute(sql, params=[None])
+    # The date that this cast gives says nothing about the None in it, which has to be a number.
+    assert rows(session.sql("SELECT (-?)::DATE64 AS x", params=[None]).collect()) == [{"x": None}]
 
 
 def test_pages_of_rows(session):

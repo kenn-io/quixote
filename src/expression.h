@@ -294,6 +294,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::MakeDate:
     case Op::MakeTime:
     case Op::Abs:
+    case Op::Round:
     case Op::Gcd:
     case Op::Lcm:
     case Op::ShiftLeft:
@@ -462,7 +463,13 @@ struct BoundExpr {
   std::vector<TreePtr<const BoundExpr>> part_casts;
   // Of a sum of integers: the operand is so wide that 64 bits may not hold every total, so it is kept in 128. See AddExact.
   bool exact_sum = false;
+  // Of +, -, * and unary minus on integers: a result can leave the type, by the types and literals below it. Then it fails.
+  bool can_overflow = false;
 };
+// An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
+// computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
+// Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
+enum class Overflow { Fails, MayHide };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   CheckStack();
@@ -500,6 +507,9 @@ std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundE
   ExprCopies copies;
   return RemapColumns(expr, map, copies);
 }
+// The expression with others in the place of its columns. `nullable` says that these can be null where the columns were not.
+std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const BoundExpr>& expr,
+    const std::vector<std::shared_ptr<const BoundExpr>>& columns, bool nullable, ExprCopies& copies);
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;
   if (literal.type == Type::UInt64) return static_cast<uint64_t>(literal.value);
@@ -576,7 +586,10 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // Whether computing the expression can fail on a row. It does not tell that Concat and Replace refuse a text of more than
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
-bool CanFailOnAnyRow(const BoundExpr&);
+bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
+// Whether an integer can overflow in the expression, and whether that is all that can go wrong.
+bool MayOverflow(const BoundExpr&);
+inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }
 // Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
 // computed only for the rows that take it.
 bool MakesSeries(const BoundExpr&);
@@ -589,7 +602,7 @@ bool CanMakeLongText(const BoundExpr&);
 bool GroupingCanFail(const BoundPlan& grouping);
 // Whether the operator can fail on a row although its operands did not, or could if its result
 // were stored: text can outgrow the offsets of a batch.
-bool OperatorCanFail(const BoundExpr& expr);
+bool OperatorCanFail(const BoundExpr& expr, Overflow overflow = Overflow::Fails);
 class TopKCutoff;
 // What an aggregate without groups needs to know of a column.
 struct SummaryNeed {

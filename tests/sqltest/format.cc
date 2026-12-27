@@ -202,11 +202,15 @@ class Parser {
       out += text.substr(from, end == text.npos ? text.npos : start - from);
       if (end == text.npos) return out;
       const auto name = text.substr(start + 2, end - start - 2);
+      from = end + 1;
+      if (name == "folder") {
+        out += kRunFolder;
+        continue;
+      }
       const auto value = variables_.find(name);
       if (value == variables_.end()) throw FormatError(line + 1, "no loop sets ${" + name + "}");
       out += value->second;
       used_.insert(name);
-      from = end + 1;
     }
   }
 
@@ -272,6 +276,7 @@ class Parser {
     const auto& name = words[1];
     if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyz_") != name.npos) Fail("the name of a loop has small letters only");
     if (std::set<std::string>(words.begin() + 2, words.end()).size() != words.size() - 2) Fail("a value is there twice");
+    if (name == "folder") Fail("${folder} is the folder of the run, so a loop needs another name");
     if (variables_.count(name)) Fail("an outer loop has the name " + name + ", too");
     const auto start = line_, body = at_, records = out.size();
     for (std::size_t i = 2; i < words.size(); ++i) {

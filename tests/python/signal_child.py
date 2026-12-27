@@ -23,7 +23,7 @@ def interrupt(operation, cancel_first, contexts, path):
     def pull():
         if ready_sent.is_set():
             # Stay open until cancellation unwinds; returning EOF here lets
-            # sink_parquet finish and publish if settlement beats Wait()'s Close().
+            # write_parquet finish and publish if settlement beats Wait()'s Close().
             return empty
         ready_sent.set()
         print("READY", operation, cancel_first, contexts, flush=True)

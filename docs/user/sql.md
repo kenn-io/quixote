@@ -380,8 +380,8 @@ customer, Quixote groups the rows first and looks the table up once for each
 group. The aggregates must not read the looked-up table, and the query must
 not filter it; a filtered table is joined before the grouping as written.
 Rows whose lookup finds nothing are grouped too, and then dropped. If one of
-them fails, for example with a modulo by zero, a failed cast or a decimal
-overflow, the query reports that error. A `WHERE` clause on one table of a
+them fails, for example with a modulo by zero, a failed cast or an overflow,
+the query reports that error. A `WHERE` clause on one table of a
 join has always behaved this way.
 
 A subquery that compares a row with the other rows of its group uses the key
@@ -448,6 +448,9 @@ is special about some of them.
   on integers (raising on zero or signed-minimum overflow) and floating-point
   division with a zero check on floats and decimals, matching DuckDB. `//` and `%`
   of a `UBIGINT` and a signed number, such as `id // 10`, return a `DECIMAL(20, 0)`.
+- `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
+  gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
+  `floor` and `ceil`, and a wider type for `round` of an unsigned integer.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
@@ -463,7 +466,7 @@ is special about some of them.
   `~(1 + 1)`.
 - `sum` of signed integers returns `BIGINT` and that of unsigned ones `UBIGINT`, also with
   `OVER`. DuckDB returns `HUGEINT`. A total that does not fit is an error. To get it, add up
-  decimals: `sum(CAST(x AS DECIMAL(38, 0)))`.
+  decimals: `sum(CAST(x AS DECIMAL(38, 0)))`. `sum` of a `BOOLEAN` counts the rows where it is true.
 - `CAST` and `::` round as in DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
   ties away from zero. `cast()` in Python and `Cast()` in C++ do the same.

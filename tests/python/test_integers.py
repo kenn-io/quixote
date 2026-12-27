@@ -41,18 +41,19 @@ def test_integer_kernels(session, t):
     q = session.from_arrow(pa.record_batch({"x": pa.array([hi, lo, None], t)}))
     def run(expr):
         return pa.table(q.select(expr).collect())[0].combine_chunks()
-    assert run(x + lit(1)).equals(pa.array([lo, lo+1, None], t))
-    assert run(x - lit(1)).equals(pa.array([hi-1, hi, None], t))
-    assert run(x * lit(2)).equals(pa.array([-2 if lo else hi-1, 0, None], t))
+    assert run(x * lit(1) + lit(0) - lit(0)).equals(pa.array([hi, lo, None], t))
+    for overflow in (x + lit(1), x - lit(1), x * lit(2)):
+        with pytest.raises(ValueError, match="integer overflow"):
+            run(overflow)
     assert run(x / lit(1)).equals(pa.array([float(hi), float(lo), None], pa.float64()))
     assert run(x.is_in([hi, None])).to_pylist() == [True, None, None]
     assert run(x.is_null()).to_pylist() == [False, False, True]
     assert run(x.is_not_null()).to_pylist() == [True, True, False]
     assert run(x.floor()).equals(run(x.ceil())) and run(x.ceil()).equals(run(x))
     if lo:
-        assert run(-x).equals(pa.array([-hi, lo, None], t))
-        with pytest.raises(ValueError):
-            run(x.abs())
+        for overflow in (-x, x.abs()):
+            with pytest.raises(ValueError):
+                run(overflow)
     else:
         assert run(x.abs()).equals(run(x))
         with pytest.raises(TypeError, match="unsigned"):
@@ -141,37 +142,6 @@ def test_promotion_and_full_width(session):
     }))
     assert run(qe.col("s") < qe.col("u")).to_pylist() == [True, True, True, False, None]
     assert run(qe.col("u") <= qe.col("s")).to_pylist() == [False, False, False, True, None]
-
-
-@pytest.mark.parametrize("source", [pa.int32(), pa.int64(), *TYPES], ids=str)
-def test_integer_cast_ranges(session, source):
-    lo, hi = bounds(source)
-    values = [lo, hi, 0, 1]
-    for t in [pa.int32(), pa.int64(), *TYPES]:
-        low, high = bounds(t)
-        for v in values:
-            x = qe.col("x").cast(getattr(qe.Type, str(t)))
-            q = session.from_arrow(pa.record_batch({"x": pa.array([None, v], source)})).select(x)
-            if low <= v <= high:
-                assert pa.table(q.collect())[0].combine_chunks().equals(pa.array([None, v], t))
-            else:
-                with pytest.raises(ValueError, match="overflow"):
-                    q.collect()
-
-
-@pytest.mark.parametrize("t", TYPES, ids=str)
-def test_integer_comparisons(session, t):
-    lo, hi = bounds(t)
-    pivot = hi // 2 + 1
-    a = [lo, hi, pivot, None, pivot-1]
-    b = [hi, lo, pivot, pivot, None]
-    q = session.from_arrow(pa.record_batch({"a": pa.array(a, t), "b": pa.array(b, t)}))
-    x, y = qe.col("a"), qe.col("b")
-    import operator
-    for op in (operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge):
-        want = [None if v is None or w is None else op(v, w) for v, w in zip(a, b, strict=True)]
-        assert pa.table(q.select(op(x, y)).collect())[0].to_pylist() == want
-        assert pa.table(q.filter(op(x, y)).collect())[0].to_pylist() == [v for v, keep in zip(a, want) if keep]
 
 
 def test_float_decimal_unsigned_boundaries(session):

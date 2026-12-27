@@ -4637,7 +4637,28 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
   std::filesystem::remove_all(spill_dir);
 }
 
+// More rows than a sort hands on in one piece, with ties, NULLs, long and short texts, and decimals of three widths. The keys
+// of these orders fit into one word beside the place of the row.
+void ManyRowsKeepTheirColumns() {
+  Session session(MakeTestRuntime({4, 1, 1 << 30}), 512 << 20);
+  session.Execute("CREATE TABLE t AS SELECT range AS id, CASE WHEN range % 19 <> 0 THEN range * 7919 % 1009 - 500 END AS k,"
+              " CASE WHEN range % 13 <> 0 THEN repeat('z', range % 5 * 50) || range % 97 END AS s, CASE WHEN range % 17 <> 0 THEN (range % 50000 * 0.01)::DECIMAL(9,2) END AS small,"
+              " CASE WHEN range % 23 <> 0 THEN (range * 100000.01)::DECIMAL(15,2) END AS medium, (range * 12345678901234.5678)::DECIMAL(30,4) AS large, CASE WHEN range % 7 <> 0 THEN range::INTEGER END AS i,"
+              " CASE WHEN range % 5 <> 0 THEN range % 3 = 0 END AS flag, CASE WHEN range % 11 <> 0 THEN encode('b' || range) END AS b FROM range(100000)");
+  for (const std::string keys : {"k NULLS LAST", "k DESC NULLS FIRST", "small NULLS LAST", "s NULLS LAST"}) {
+    session.RegisterQuery("sorted", session.FromTable(session.Sql("SELECT * FROM t ORDER BY " + keys).Collect()));
+    // The place of each row in the table, by its keys, and by its columns.
+    CHECK(Values(session.Sql("SELECT count(*) FROM (SELECT row_number() OVER () AS place, row_number() OVER (ORDER BY " + keys + ", id) AS wanted FROM sorted)"
+                             " WHERE place = wanted").Collect()) == (std::vector<Cell>{100000}));
+    CHECK(Values(session.Sql("SELECT count(*) FROM t JOIN sorted USING (id) WHERE t.k IS NOT DISTINCT FROM sorted.k AND t.s IS NOT DISTINCT FROM sorted.s"
+                             " AND t.small IS NOT DISTINCT FROM sorted.small AND t.medium IS NOT DISTINCT FROM sorted.medium AND t.large = sorted.large"
+                             " AND t.i IS NOT DISTINCT FROM sorted.i AND t.flag IS NOT DISTINCT FROM sorted.flag AND t.b IS NOT DISTINCT FROM sorted.b").Collect()) ==
+          (std::vector<Cell>{100000}));
+  }
+}
+
 void SortsWithParallelOutput() {
+  ManyRowsKeepTheirColumns();
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
   ParallelSortMaterializeCollectAndStream();

@@ -4104,7 +4104,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             Fail(ast.args[1].pos, "ROUND digits out of range");
           digits = static_cast<int32_t>(d64);
         }
-        if (v.type.integer_bits()) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
         const Type out_t = (v.type.id() == TypeId::Decimal128)
                                ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
                                : v.type;
@@ -4196,11 +4195,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (def_t == Type::TimestampUs() && v.type.is_date())
           v = CoerceTo(st, std::move(v), Type::Timestamp(TimeUnit::Milli), ast.pos);
         if (fn == "year") return {v.expr.Year(), Type::Int64, false, nullptr};
-        if (fn == "month") return {v.expr.Month(), Type::Int32, false, nullptr};
-        if (fn == "day") return {v.expr.Day(), Type::Int32, false, nullptr};
-        if (fn == "hour") return {v.expr.Hour(), Type::Int32, false, nullptr};
-        if (fn == "minute") return {v.expr.Minute(), Type::Int32, false, nullptr};
-        return {v.expr.Second(), Type::Int32, false, nullptr};
+        if (fn == "month") return {v.expr.Month(), Type::Int64, false, nullptr};
+        if (fn == "day") return {v.expr.Day(), Type::Int64, false, nullptr};
+        if (fn == "hour") return {v.expr.Hour(), Type::Int64, false, nullptr};
+        if (fn == "minute") return {v.expr.Minute(), Type::Int64, false, nullptr};
+        return {v.expr.Second(), Type::Int64, false, nullptr};
       }();
       if (fn == "dow" || fn == "dayofweek" || fn == "weekday" || fn == "isodow" ||
           fn == "doy" || fn == "dayofyear" || fn == "week" || fn == "weekofyear" ||
@@ -5426,7 +5425,7 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   std::vector<ColumnRef> combined_scope;
   if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
   const bool flip = !st.inferred_params &&
-                    (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                    (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
                     EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
   rel.query = flip
       ? inner.query.Join(rel.query, inner_key_names, outer_key_names, FlipJoinType(jtype), residual)
@@ -5626,7 +5625,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
     auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, bound_res.pos);
-    non_throwing = IsNonThrowingBound(combined_scope, rb.expr);
+    non_throwing = IsNonThrowingBound(combined_scope, rb.expr, detail::Overflow::MayHide);
     residual = std::move(rb.expr);
   }
 
@@ -5775,7 +5774,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
       residual = std::move(rb.expr);
     }
     const bool flip = !st.inferred_params &&
-                      (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                      (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
                       EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
     rel.query = flip
         ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, JoinType::RightSemi, residual)
@@ -5904,7 +5903,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     std::vector<ColumnRef> combined_scope;
     if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
     const bool flip = !st.inferred_params &&
-                      (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                      (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
                       EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
     const JoinType type = negated ? JoinType::LeftAnti : JoinType::LeftSemi;
     rel.query = flip
@@ -6053,7 +6052,7 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
 
   // Correlated EXISTS / NOT EXISTS with non-equality residual: single-pass outer row-id
   // Left/Right join collapsed by row_id so multiple marks scale linearly in plan size.
-  const bool non_throwing = IsNonThrowingBound(combined_scope, *residual);
+  const bool non_throwing = IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide);
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__exh");
   const std::string cnt_p = st.FreshCol("__exc");
@@ -6282,7 +6281,7 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
   auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                      Type::Boolean, bound_res.pos);
   const Expr residual = std::move(rb.expr);
-  const bool non_throwing = IsNonThrowingBound(combined_scope, residual);
+  const bool non_throwing = IsNonThrowingBound(combined_scope, residual, detail::Overflow::MayHide);
 
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__inh");
@@ -6624,7 +6623,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
   auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                      Type::Boolean, bound_res.pos);
   const Expr residual = std::move(rb.expr);
-  const bool non_throwing = IsNonThrowingBound(combined_scope, residual);
+  const bool non_throwing = IsNonThrowingBound(combined_scope, residual, detail::Overflow::MayHide);
 
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__qtag");
@@ -6804,8 +6803,8 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
   auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), pos);
   // Reject pushdown if UnifyPair wrapped the probe in a potentially throwing cast
   // (e.g. timestamp[s] -> timestamp[ns] or integer -> decimal narrowing) that would
-  // now execute on rows the downstream join discards.
-  if (!IsNonThrowingScalarBound(rel.columns, pu.expr)) {
+  // now execute on rows the downstream join discards. An integer overflow fails there, as in any condition on one table.
+  if (!IsNonThrowingScalarBound(rel.columns, pu.expr, detail::Overflow::MayHide)) {
     return false;
   }
   const Query before = rel.query;

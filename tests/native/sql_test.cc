@@ -2788,7 +2788,7 @@ void JoinOrderingAndBuildFlipTests() {
     CHECK(max_join_build_rows(fold_prof) == 2);
 
     // A constant that cannot be evaluated stays in the join's filter, so it fails only
-    // when some pair of rows joins. Filtering th_c by `z = CAST(300 AS TINYINT) OR z = 1`
+    // when some pair of rows joins and has the flag of that arm. Filtering th_c by `z = CAST(300 AS TINYINT) OR z = 1`
     // would fail although no keys match.
     s.RegisterTable("th_c", TwoIntTable("k", "z", {1}, {0}));
     s.RegisterTable("th_d", TwoIntTable("k", "flag", {2}, {1}));
@@ -2797,6 +2797,8 @@ void JoinOrderingAndBuildFlipTests() {
         "(th_c.k = d.k AND d.flag = 1 AND th_c.z = 1)";
     CHECK(s.Sql("SELECT th_c.k FROM th_c, th_d d" + unfoldable).Collect().num_rows() == 0);
     s.RegisterTable("th_d_match", TwoIntTable("k", "flag", {1}, {1}));
+    CHECK(s.Sql("SELECT th_c.k FROM th_c, th_d_match d" + unfoldable).Collect().num_rows() == 0);
+    s.RegisterTable("th_d_match", TwoIntTable("k", "flag", {1}, {99}));
     ExpectThrows([&] {
       (void)s.Sql("SELECT th_c.k FROM th_c, th_d_match d" + unfoldable).Collect();
     }, ErrorCode::Invalid);
@@ -2828,16 +2830,16 @@ void JoinOrderingAndBuildFlipTests() {
         "(th_a.k = th_b.k AND th_b.flag = 1 AND th_a.z = 1)").Collect();
     CHECK(IntValues(th_res, 0) == (std::vector<std::optional<int64_t>>{2}));
 
-    // 2. Must NOT suppress a modulo-by-zero error on a matching join pair (k=1) by
-    //    discarding it via an extracted leaf filter on th_b2.flag.
+    // 2. A modulo by zero on a matching pair (k=1) counts only if the flag does not decide alone.
     s.RegisterTable("th_a2", TwoIntTable("k", "z", {1}, {0}));
+    const std::string modulo =
+        "SELECT th_a2.k FROM th_a2, th_b2 WHERE "
+        "(th_a2.k = th_b2.k AND 10 % th_a2.z = 1 AND th_b2.flag = 99) OR "
+        "(th_a2.k = th_b2.k AND th_b2.flag = 1 AND th_a2.z = 1)";
     s.RegisterTable("th_b2", TwoIntTable("k", "flag", {1}, {0}));
-    ExpectThrows([&] {
-      (void)s.Sql(
-          "SELECT th_a2.k FROM th_a2, th_b2 WHERE "
-          "(th_a2.k = th_b2.k AND 10 % th_a2.z = 1 AND th_b2.flag = 99) OR "
-          "(th_a2.k = th_b2.k AND th_b2.flag = 1 AND th_a2.z = 1)").Collect();
-    }, ErrorCode::Invalid);
+    CHECK(s.Sql(modulo).Collect().num_rows() == 0);
+    s.RegisterTable("th_b2", TwoIntTable("k", "flag", {1}, {99}));
+    ExpectThrows([&] { (void)s.Sql(modulo).Collect(); }, ErrorCode::Invalid);
 
     // Checked join key must preserve FROM-clause join order so row k=2 (z=0) is
     // discarded by a.k = b.k before 10 % a.z = c.k executes.
@@ -2934,7 +2936,7 @@ void JoinOrderingAndBuildFlipTests() {
   }
 
   // 11. Adversarial regression guards:
-  //     (a) Extracted OR filter must NOT suppress an error in a separate join condition.
+  //     (a) Extracted OR filter must NOT suppress an error in a separate join condition, which is a key here.
   //     (b) Selective IN after EXISTS must NOT jump ahead and hide an EXISTS error.
   //     (c) Disconnected 3-way cross join (500 x 30 x 30) must stream 500 and build 30, not 900.
   //     (d) 28-level diamond CTE chain must plan in linear time via cardinality memoization.

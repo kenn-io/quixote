@@ -84,10 +84,12 @@ def test_empty_and_all_null_sum(values):
 
 def test_overflow_boolean_and_sliced_input():
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        batch = pa.record_batch({"x": pa.array([9, 2**63-1, None], type=pa.int64()),
+        batch = pa.record_batch({"x": pa.array([9, 2**63-2, None], type=pa.int64()),
                                  "b": pa.array([False, True, None])}).slice(1)
         result = session.from_arrow(batch).select((qe.col("x") + 1).alias("x"), (qe.col("b") == True).alias("b")).collect()
-        assert pa.table(result).to_pydict() == {"x": [-2**63, None], "b": [True, None]}
+        assert pa.table(result).to_pydict() == {"x": [2**63-1, None], "b": [True, None]}
+        with pytest.raises(ValueError, match=r"integer overflow: a result of \+"):
+            session.from_arrow(batch).select(qe.col("x") + 2).collect()
         with pytest.raises(TypeError):
             bool(qe.col("x") < 1)
 
@@ -267,10 +269,10 @@ def test_boolean_comparisons_of_composed_expressions():
         assert pa.table(query.filter(b == comparison).select(x).collect()).to_pydict() == {"x": [-2]}
 
 
-def test_multiplication_and_modular_overflow():
+def test_multiplication_and_overflow():
     batch = pa.record_batch({
-        "x": pa.array([99, 2, None, -3, 4, -(2**63), 2**63 - 1, 2**32], type=pa.int64()),
-        "y": pa.array([99, 5, 9, -7, None, -1, 2, 2**32], type=pa.int64()),
+        "x": pa.array([99, 2, None, -3, 4, -(2**62), 2**62 - 1, 2**32], type=pa.int64()),
+        "y": pa.array([99, 5, 9, -7, None, 2, 2, -(2**31)], type=pa.int64()),
         "b": [True] * 8,
     }).slice(1)
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
@@ -278,15 +280,17 @@ def test_multiplication_and_modular_overflow():
         product = qe.col("x") * qe.col("y")
         result = query.select(product.alias("product"), (2 * qe.col("x")).alias("twice")).collect()
         assert pa.table(result).to_pydict() == {
-            "product": [10, None, 21, None, -9223372036854775808, -2, 0],
-            "twice": [4, None, -6, 8, 0, -2, 8589934592],
+            "product": [10, None, 21, None, -(2**63), 2**63 - 2, -(2**63)],
+            "twice": [4, None, -6, 8, -(2**63), 2**63 - 2, 2**33],
         }
         assert pa.table(query.select(product.sum().alias("sum")).collect()).to_pydict() == {
-            "sum": [-9223372036854775779]}
+            "sum": [29 - 2**63]}
+        with pytest.raises(ValueError, match=r"integer overflow: a result of \* does not fit into int64"):
+            query.select(product * qe.col("y")).collect()
         with pytest.raises(TypeError):
             query.select(qe.col("b") * qe.col("b"))
     assert pa.table(result).column("product").to_pylist() == [
-        10, None, 21, None, -9223372036854775808, -2, 0]
+        10, None, 21, None, -(2**63), 2**63 - 2, -(2**63)]
 
 
 def test_stream_iteration_and_retained_batches():

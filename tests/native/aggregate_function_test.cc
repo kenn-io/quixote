@@ -692,16 +692,21 @@ void ALimitWaitsForTheLastThread() {
 
 void MemoryLimit() {
   Fixture f(1 << 20);
-  f.session.RegisterAggregate("acme_big", Aggregate<std::pmr::vector<char>>{
-      .arguments = {Type::Int64},
-      .result = Type::Int64,
-      .create = [](const AggregateRequest& request) { return std::pmr::vector<char>(4000, request.memory); },
-      .update = [](const Batch&, AggregateStates<std::pmr::vector<char>>) {},
-      .merge = [](auto, auto) {},
-      .finish = [](AggregateStates<const std::pmr::vector<char>> states) {
-        return FixtureBatch(kResult, {Cells(states.size(), 1)});
-      },
-  });
+  const auto keeps = [](size_t bytes, const Type& argument) {
+    return Aggregate<std::pmr::vector<char>>{
+        .arguments = {argument},
+        .result = Type::Int64,
+        .create = [bytes](const AggregateRequest& request) { return std::pmr::vector<char>(bytes, request.memory); },
+        .update = [](const Batch&, AggregateStates<std::pmr::vector<char>>) {},
+        .merge = [](auto, auto) {},
+        .finish = [](AggregateStates<const std::pmr::vector<char>> states) {
+          return FixtureBatch(kResult, {Cells(states.size(), 1)});
+        },
+    };
+  };
+  f.session.RegisterAggregate("acme_big", keeps(4000, Type::Int64));
+  f.session.RegisterAggregate("acme_big_text", keeps(4000, Type::Utf8));
+  f.session.RegisterAggregate("acme_small_text", keeps(4, Type::Utf8));
   // There is room for one state of this size, but not for a few.
   struct Large { char bytes[300000]; };
   f.session.RegisterAggregate("acme_large", Aggregate<Large>{
@@ -716,7 +721,15 @@ void MemoryLimit() {
   // Ten groups fit, and six thousand do not.
   CHECK(f.Run("SELECT id % 10, acme_big(x) FROM t GROUP BY 1").num_rows() == 10);
   const auto error = ErrorOf([&] { (void)f.Run("SELECT id, acme_big(x) FROM t GROUP BY id"); }, ErrorCode::ResourceLimit);
-  CHECK(Has(error, "an aggregate function of the host ('acme_big') cannot use temporary files"));
+  CHECK(Has(error, "; a GROUP BY with an aggregate function of the host ('acme_big') cannot use temporary files"));
+  // The same if something else asks for the last bytes, here for one long text, which fits beside small states but not beside
+  // large ones. If it is too long for both, the small states are not the reason.
+  const auto text = [&](const std::string& name, int letters) {
+    return f.Run("SELECT " + name + "(repeat('x', CASE id WHEN 5999 THEN " + std::to_string(letters) + " ELSE 1 END)) FROM t GROUP BY id % 200", 1);
+  };
+  CHECK(text("acme_big_text", 1).num_rows() == 200 && text("acme_small_text", 400'000).num_rows() == 200);
+  CHECK(Has(ErrorOf([&] { (void)text("acme_big_text", 400'000); }, ErrorCode::ResourceLimit), "('acme_big_text') cannot use temporary files"));
+  CHECK(!Has(ErrorOf([&] { (void)text("acme_small_text", 2'000'000); }, ErrorCode::ResourceLimit), "temporary files"));
   CHECK(f.runtime->stats().working_live_bytes == 0);
 }
 

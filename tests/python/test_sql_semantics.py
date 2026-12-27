@@ -172,11 +172,12 @@ def test_between_enables_parquet_pruning_page_index_and_fused_q6(tmp_path):
             assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1, sql
             assert scan["pages_pruned"] > 0, sql
 
-        # Checked errors before or inside BETWEEN (or in an unsplit AND) must not be pruned away.
+        # An error counts unless another condition drops all rows. Pruning must not hide that of BETWEEN itself.
+        assert s.sql("SELECT i32 FROM bt WHERE 1 % 0 = 0 AND i32 BETWEEN 702 AND 700").collect().num_rows == 0
         for bad_sql in [
-            "SELECT i32 FROM bt WHERE 1 % 0 = 0 AND i32 BETWEEN 702 AND 700",
+            "SELECT i32 FROM bt WHERE 1 % 0 = 0 AND i32 BETWEEN 700 AND 702",
             "SELECT i32 FROM bt WHERE i32 BETWEEN 702 AND (1 % 0)",
-            "SELECT i32 FROM bt WHERE (i32 BETWEEN 702 AND 700 AND 1 % 0 = 0) OR FALSE",
+            "SELECT i32 FROM bt WHERE (i32 BETWEEN 700 AND 702 AND 1 % 0 = 0) OR i32 = 5",
         ]:
             with pytest.raises(ValueError):
                 s.sql(bad_sql).collect()

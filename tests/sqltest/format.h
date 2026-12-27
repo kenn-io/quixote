@@ -52,6 +52,9 @@ Lines AlignRows(const std::vector<Row>& rows);
 std::string Quote(std::string_view text, bool always = false);
 std::size_t Width(std::string_view text);  // In characters.
 
+// In a statement, an empty folder that each run of a file has for itself, and that is gone afterwards.
+inline constexpr std::string_view kRunFolder = "${folder}";
+
 inline constexpr const char* kNoOrder =
     "the query has several rows and no ORDER BY. Write `query rowsort` if they can come in any order, or `query nosort` if this order is promised";
 
