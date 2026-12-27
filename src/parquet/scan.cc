@@ -2141,6 +2141,8 @@ void State::Measure(QueryState& query, Context& context) {
   auto before = measured_.load(std::memory_order_relaxed);
   Measured all;
   do {
+    // A later round has begun, and those that it has counted do not count again.
+    if (static_cast<int16_t>(before.round - now.round) > 0) return;
     all = before.round == now.round ? before : Measured{context.kib, 0, now.round};
     all.kib = std::min(all.kib, context.kib);
     ++all.contexts;
