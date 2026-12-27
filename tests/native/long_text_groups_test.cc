@@ -82,16 +82,18 @@ class Texts {
 };
 
 // How many KiB a grouping by texts needs, with one and with three threads, and the same with a disk. These are about a quarter
-// more. With a copy of the text for each row, the first would need 13 MiB.
+// more. With a copy of the text for each row, the first would need 13 MiB. With so little memory only one thread reads at a
+// time. Mostly it is always the same one, but another one can go on. Then both have a table and buffers of 130 KiB. So the
+// limits for three threads are what they need if each has read a part. That is rare: two of them read in one of 2,000 runs.
 void Keys() {
   const auto number = [](const std::string& of, int digits, int times) {
     return "repeat(lpad(CAST(" + of + " AS VARCHAR), " + std::to_string(digits) + ", '0'), " + std::to_string(times) + ")";
   };
   const std::string few = " FROM range(20000)", many = " FROM range(60000)", different = "'key ' || " + number("range * 7919 % 1000003", 7, 1) + " || range % 10 AS s";
   const struct { std::string columns; uint32_t row_group_rows; std::string query; uint64_t one, three, one_disk, three_disk; } all[]{
-      {number("range % 20", 4, 500) + " AS s" + few, 7000, "s", 420, 420, 420, 420},
-      {"'value ' || range % 7 AS s" + many, 20000, "s", 200, 200, 180, 180},
-      {number("range % 30", 3, 100) + " AS s, " + number("range % 11", 2, 200) + " AS u" + few, 7000, "s, u", 640, 640, 520, 520},
+      {number("range % 20", 4, 500) + " AS s" + few, 7000, "s", 420, 840, 420, 640},
+      {"'value ' || range % 7 AS s" + many, 20000, "s", 200, 560, 180, 450},
+      {number("range % 30", 3, 100) + " AS s, " + number("range % 11", 2, 200) + " AS u" + few, 7000, "s, u", 640, 850, 520, 780},
       {different + many, 20000, "s", 8000, 16000, 2300, 2600},
       // Few rows of a dictionary with many texts.
       {"range AS i, " + different + many, 60000, "s FROM t WHERE i % 6000 = 7 GROUP BY s", 880, 880, 710, 710},
