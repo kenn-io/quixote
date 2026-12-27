@@ -2177,6 +2177,50 @@ void ParquetSqlTests() {
   // Unmatched glob reports ErrorCode::IO
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "nope-*.parquet").string() + "'"); }, ErrorCode::IO);
 
+  // Alternating **/*/** patterns deduplicate visited (dir, segment) states instead of expanding combinatorially.
+  {
+    auto deep = root / "chain";
+    for (int i = 0; i < 8; ++i) deep /= "d";
+    std::filesystem::create_directories(deep);
+    s.Execute("COPY (SELECT id, v FROM p0) TO '" + (deep / "leaf.parquet").string() + "' (FORMAT PARQUET)");
+    auto pattern = root / "chain";
+    for (int i = 0; i < 4; ++i) pattern = pattern / "**" / "*";
+    pattern = pattern / "**" / "leaf.parquet";
+    auto g_chain = s.Sql("SELECT SUM(v) FROM '" + pattern.string() + "'").Collect();
+    CHECK(IntValues(g_chain, 0) == (std::vector<std::optional<int64_t>>{10}));
+  }
+
+  // Glob entry limit, match limit, and cancellation callback stop runaway or cancelled expansions.
+  {
+    struct GlobCapGuard {
+      size_t saved_entries = detail::CatalogAccess::max_glob_entries;
+      size_t saved_matches = detail::CatalogAccess::max_glob_matches;
+      GlobCapGuard(size_t entries, size_t matches) {
+        detail::CatalogAccess::max_glob_entries = entries;
+        detail::CatalogAccess::max_glob_matches = matches;
+      }
+      ~GlobCapGuard() {
+        detail::CatalogAccess::max_glob_entries = saved_entries;
+        detail::CatalogAccess::max_glob_matches = saved_matches;
+      }
+    };
+    {
+      GlobCapGuard cap(3, detail::CatalogAccess::kMaxGlobMatches);
+      ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "**" / "part-*.parquet").string() + "'"); },
+                   ErrorCode::ResourceLimit, "directory entries");
+    }
+    {
+      GlobCapGuard cap(detail::CatalogAccess::kMaxGlobEntries, 2);
+      ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "**" / "part-*.parquet").string() + "'"); },
+                   ErrorCode::ResourceLimit, "matched more than 2 files");
+    }
+    ExpectThrows([&] {
+      (void)detail::CatalogAccess::ExpandFilePath(
+          (root / "**" / "part-*.parquet").string(), "parquet",
+          [] { throw EngineError(ErrorCode::Cancelled, "cancelled"); });
+    }, ErrorCode::Cancelled);
+  }
+
   std::filesystem::remove_all(root);
 
   // Direct Parquet FetchPositions scan tests + native SQL late-topk tests.

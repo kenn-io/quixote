@@ -415,7 +415,7 @@ std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& r
   std::vector<std::string> expanded;
   for (const auto& p : raw) {
     auto& files = st.statement.file_lists[{std::string(format), p}];
-    if (files.empty()) files = detail::CatalogAccess::ExpandFilePath(p, format);
+    if (files.empty()) files = detail::CatalogAccess::ExpandFilePath(p, format, [&] { st.statement.Check(); });
     expanded.insert(expanded.end(), files.begin(), files.end());
   }
   if (expanded.empty()) Fail(ref.pos, fn + " matched no files");
