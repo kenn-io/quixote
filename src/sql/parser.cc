@@ -1710,7 +1710,20 @@ class Parser {
       for (size_t i = 0; i < lhs.args.size(); ++i) {
         terms.push_back(ExpandTupleEquality(std::move(lhs.args[i]), std::move(rhs.args[i]), p));
       }
-      return CombineTerms("and", std::move(terms));
+      // Always in halves. CombineTerms() chains a few terms, which adds a level for each of them to a first value that
+      // may be deep already.
+      auto build = [&](auto& self, size_t lo, size_t hi) -> ExprAst {
+        if (lo + 1 == hi) return std::move(terms[lo]);
+        const size_t mid = lo + (hi - lo) / 2;
+        ExprAst both;
+        both.kind = ExprKind::Binary;
+        both.pos = p;
+        both.text = "and";
+        SetArgs(both, self(self, lo, mid), self(self, mid, hi));
+        FinalizeExpr(both);
+        return both;
+      };
+      return build(build, 0, terms.size());
     }
     ExprAst eq;
     eq.kind = ExprKind::Binary;

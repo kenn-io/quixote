@@ -1290,6 +1290,12 @@ void ReviewRegressionTests() {
     }
     ExpectThrows([&] { (void)s.Sql("SELECT " + composed); }, ErrorCode::Invalid, "depth limit");
 
+    // Comparing tuples adds few levels to a value that is nearly as deep as is allowed, however many values they have.
+    std::string deep = "0", ones;
+    for (int i = 0; i < 980; ++i) deep += " + 1";
+    for (int i = 0; i < 31; ++i) ones += ", 1";
+    CHECK(Values(s.Sql("SELECT (" + deep + ones + ") = (980" + ones + ")").Collect()) == (std::vector<Cell>{true}));
+
     std::string from_composed = "t a0";
     for (int wrap = 0; wrap < 3; ++wrap) {
       std::string next = "(" + from_composed;
