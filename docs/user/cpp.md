@@ -13,11 +13,12 @@ with the SDK prefix:
 
 ```sh
 cmake -S examples/cpp -B build/quickstart -G Ninja -DCMAKE_PREFIX_PATH=/path/to/sdk
-cmake --build build/quickstart
+cmake --build build/quickstart --target quixote_quickstart
 ./build/quickstart/quixote_quickstart
 ```
 
-The program prints `total=36 rows=3`. Its CMake file links
+The program prints `total=36 rows=3`. Without `--target`, CMake builds all examples of this
+page. The CMake file links
 `Quixote::interchange`, which also links the core query engine.
 
 ```cmake
@@ -90,6 +91,97 @@ the query uses them.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
   cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
+- **Casts.** `Cast(type)` and `TryCast(type)` round as a SQL `CAST` does, so 2.7 becomes 3.
+  Pass `Rounding::Truncate` to drop the digits.
+- **Views.** `Table::batches()`, `Type::fields()`, `Type::timezone()` and `Value::as_string()`
+  show what their object holds, so they do not compile on a temporary one, as in
+  `session.Sql(text).Collect().batches()`. Keep the table in a variable.
+
+## Profile and memory stats
+
+Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.
+Print `profile->Summary()` for operator timings and row counts, or export data
+with `ToJson()`, `ToOtelJson()` and `ToChromeTraceJson()` (for Perfetto).
+A profiled stream exposes its profile after EOF or `Close()`. Use
+`WriteParquetWithProfile` to include writing in the profile. Trace storage uses
+the query budget, `spans_dropped` counts omitted phases, and retained profiles
+count toward caller-held memory. See [Profile a query](profiling.md) for
+operator details.
+
+Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
+`peak_working_bytes` is the most working memory in use at once,
+`peak_reserved_bytes` is the largest total of active query reservations, and
+`peak_held_bytes` is the most memory held by callers. Each peak covers the
+lifetime of the runtime. `kept_bytes` is the freed memory that the runtime keeps
+now for its next queries. Set `RuntimeOptions::kept_memory_limit` to change how
+much it may keep, or to zero to keep none. See
+[memory between queries](python.md#memory-between-queries) for the default and
+for when the memory goes back.
+
+## Exchange Arrow data
+
+Link `Quixote::interchange` and include `<quixote/interchange.h>` for the functions below. They
+use only the structs of the Arrow C Data Interface, so your program needs no Arrow library. If it
+uses Arrow's own C++ classes, link [`Quixote::arrow`](installation.md#optional-cmake-components) as
+well. `FromArrow` and `ToArrow` in `<quixote/arrow.h>` then convert record batches and readers.
+
+On success, `ImportArray` and `ImportStream` take ownership of the C structs
+and clear their release callbacks. On failure the caller retains ownership.
+Keep imported buffers immutable until release.
+
+Pass empty output structs to `ExportArray`, `ExportTable` and `ExportStream`.
+Each export stays valid after the runtime closes. Call each release callback
+when finished. Serialize all calls on a C Stream, including release. Check the
+return status of `get_schema` and `get_next`. At end of stream, `get_next`
+succeeds with a null array release callback.
+
+For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
+failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
+Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
+the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
+`RequestCancel()`, and the destructors of sources and functions.
+
+Such code can own a stream, a session or a runtime, and can be the last to give it up.
+The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
+their sources is called on another thread meanwhile, or when your code returns. Memory
+and sources stay until the queries have ended. The threads of a runtime end in the
+background in that case. If your program must know that all is over before it exits, keep
+the runtime in your own code and close it there.
+
+If the stream or session belongs to another runtime, its destructor waits as usual. Two
+runtimes whose sources wait for each other in this way hang.
+
+## Window functions
+
+Call `query.Window({"region"}, {{"sales", true}}, {Rank().Alias("place")})`
+to rank sales within each region, highest first. Use an empty vector for
+either set of keys. Each expression needs a unique output alias. Add
+`Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
+to read the preceding Int64 sale, with zero for the first sale in each region.
+Pass a frame last to choose the rows that aggregates read:
+`{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
+and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+Add `WindowFrame::Exclude::Following` to leave out later rows with the same key.
+See [window functions](semantics.md#window-functions) for the rules.
+
+## Disk spilling
+
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+
+## Nested Arrow columns
+
+`Type::Struct({{"id", Type::Int64}, {"items", Type::List(Type::Utf8)}})`
+describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
+Pass a `Field` to either list constructor to preserve the item name, nullability
+and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
+on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
+constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
+makes a list of these values in each row. They need a common type.
+
+Build a map with `Type::Map(key_type, item_type)`. The overload taking two
+fields preserves their names, nullability and metadata. The key field must
+be required. Pass `true` as the third argument for sorted keys. Use
+`MapKeys()`, `MapValues()`, `MapGet(key)` or `ListLength()` on a map expression.
 
 ## Read your own data source
 
@@ -742,89 +834,3 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   256 times before that.
 - **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
   function and an aggregate.
-
-## Profile and memory stats
-
-Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.
-Print `profile->Summary()` for operator timings and row counts, or export data
-with `ToJson()`, `ToOtelJson()` and `ToChromeTraceJson()` (for Perfetto).
-A profiled stream exposes its profile after EOF or `Close()`. Use
-`WriteParquetWithProfile` to include writing in the profile. Trace storage uses
-the query budget, `spans_dropped` counts omitted phases, and retained profiles
-count toward caller-held memory. See [Profile a query](profiling.md) for
-operator details.
-
-Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
-`peak_working_bytes` is the most working memory in use at once,
-`peak_reserved_bytes` is the largest total of active query reservations, and
-`peak_held_bytes` is the most memory held by callers. Each peak covers the
-lifetime of the runtime. `kept_bytes` is the freed memory that the runtime keeps
-now for its next queries. Set `RuntimeOptions::kept_memory_limit` to change how
-much it may keep, or to zero to keep none. See
-[memory between queries](python.md#memory-between-queries) for the default and
-for when the memory goes back.
-
-## Exchange Arrow data
-
-Link `Quixote::interchange` and include `<quixote/interchange.h>` for the functions below. They
-use only the structs of the Arrow C Data Interface, so your program needs no Arrow library. If it
-uses Arrow's own C++ classes, link [`Quixote::arrow`](installation.md#optional-cmake-components) as
-well. `FromArrow` and `ToArrow` in `<quixote/arrow.h>` then convert record batches and readers.
-
-On success, `ImportArray` and `ImportStream` take ownership of the C structs
-and clear their release callbacks. On failure the caller retains ownership.
-Keep imported buffers immutable until release.
-
-Pass empty output structs to `ExportArray`, `ExportTable` and `ExportStream`.
-Each export stays valid after the runtime closes. Call each release callback
-when finished. Serialize all calls on a C Stream, including release. Check the
-return status of `get_schema` and `get_next`. At end of stream, `get_next`
-succeeds with a null array release callback.
-
-For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
-failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
-Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
-the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
-`RequestCancel()`, and the destructors of sources and functions.
-
-Such code can own a stream, a session or a runtime, and can be the last to give it up.
-The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
-their sources is called on another thread meanwhile, or when your code returns. Memory
-and sources stay until the queries have ended. The threads of a runtime end in the
-background in that case. If your program must know that all is over before it exits, keep
-the runtime in your own code and close it there.
-
-If the stream or session belongs to another runtime, its destructor waits as usual. Two
-runtimes whose sources wait for each other in this way hang.
-
-## Window functions
-
-Call `query.Window({"region"}, {{"sales", true}}, {Rank().Alias("place")})`
-to rank sales within each region, highest first. Use an empty vector for
-either set of keys. Each expression needs a unique output alias. Add
-`Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
-to read the preceding Int64 sale, with zero for the first sale in each region.
-Pass a frame last to choose the rows that aggregates read:
-`{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
-and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
-Add `WindowFrame::Exclude::Following` to leave out later rows with the same key.
-See [window functions](semantics.md#window-functions) for the rules.
-
-## Disk spilling
-
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
-
-## Nested Arrow columns
-
-`Type::Struct({{"id", Type::Int64}, {"items", Type::List(Type::Utf8)}})`
-describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
-Pass a `Field` to either list constructor to preserve the item name, nullability
-and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
-on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
-constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
-makes a list of these values in each row. They need a common type.
-
-Build a map with `Type::Map(key_type, item_type)`. The overload taking two
-fields preserves their names, nullability and metadata. The key field must
-be required. Pass `true` as the third argument for sorted keys. Use
-`MapKeys()`, `MapValues()`, `MapGet(key)` or `ListLength()` on a map expression.

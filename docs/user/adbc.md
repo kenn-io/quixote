@@ -127,7 +127,8 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
   opens a new one every time.
 - Connections to one database share its tables and views. Temporary objects
   belong to one connection. In Python, `connection.adbc_clone()` opens a second
-  connection to the same database.
+  connection to the same database. The driver manager warns there that it cannot disable
+  autocommit, which does no harm.
 - Quixote runs in autocommit mode only. Each statement takes effect when it
   finishes.
 - Bulk ingest (`adbc_ingest`) supports `create`, `append`, `replace`, and
