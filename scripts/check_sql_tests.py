@@ -4,6 +4,7 @@
     uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
+    uv run --no-sync python scripts/check_sql_tests.py quixote-arrow build/dev/sqltest tests/sql
 
 The second argument is the test program, which reads the files. The names, types and values of a result have to be the same,
 and a statement that fails in the file has to fail. Where DuckDB has another answer, a comment above `skipif duckdb` says why.
@@ -13,6 +14,7 @@ INTEGER in DuckDB.
 import argparse
 from decimal import Decimal
 import functools
+import itertools
 import json
 import math
 import re
@@ -140,7 +142,7 @@ class DuckDB:
     def same_names(self, ours, theirs):
         """It has no types with 64-bit offsets. And a number such as 1 is an INTEGER. The names of columns and fields have to be the same."""
         def words(kind):
-            return re.findall(r"\w+(?:: )?|\W", re.sub(r"\blarge_(utf8|binary|list)\b(?!: )", r"\1", kind))
+            return re.findall(r"\w+(?:: )?|\W", short(kind))
         def same(ours, name, kind):
             a, b = words(ours.removeprefix(name + " ")), words(kind)
             return ours.startswith(name + " ") and len(a) == len(b) and all(x == y or (x, y) == ("int64", "int32") for x, y in zip(a, b))
@@ -180,22 +182,14 @@ class Quixote:
         return ours == [" ".join(column) for column in theirs]
 
 
-class QuixoteFiles(Quixote):
-    """The package again, but each query reads copies of the tables from Parquet files that PyArrow wrote. A row group has one
-    row or a few, so the rows come in many batches, and in forms that Quixote reads but does not write."""
-    FORMS = {
-        "one row in a group": {"row_group_size": 1},
-        "decimals as integers": {"row_group_size": 1, "store_decimal_as_integer": True, "data_page_version": "2.0"},
-        "dictionaries that end early": {"row_group_size": 5, "store_decimal_as_integer": True, "dictionary_pagesize_limit": 8, "write_batch_size": 1},
-    }
-
+class QuixoteCopies(Quixote):
+    """The package again, but each query reads copies of the tables."""
     def __init__(self, form):
         super().__init__()
-        self.name, self.form = f"The package with Parquet files, {form},", self.FORMS[form]
-        self.folder, self.files, self.copies = tempfile.TemporaryDirectory(), 0, None
+        self.form, self.copies = form, None
 
     def copy(self):
-        """A session that has a view of a file in the place of each table and view."""
+        """A session that has a copy in the place of each table and view."""
         if self.copies is None:
             self.copies = self.make_session()
             for name in sorted(set(self.session.tables())):
@@ -205,11 +199,7 @@ class QuixoteFiles(Quixote):
                         table = super().query(f"SELECT * FROM {schema}.{quoted}")
                     except ValueError:
                         continue  # Only the other schema has it.
-                    self.files += 1
-                    path = f"{self.folder.name}/{self.files}.parquet"
-                    pq.write_table(table, path, **self.form)
-                    path = path.replace("'", "''")
-                    self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {quoted} AS SELECT * FROM read_parquet('{path}')")
+                    self.add(schema, quoted, table)
         return self.copies
 
     def query(self, sql):
@@ -221,6 +211,90 @@ class QuixoteFiles(Quixote):
             return
         self.copies = None
         super().execute(sql)
+
+
+class QuixoteFiles(QuixoteCopies):
+    """Copies in Parquet files that PyArrow wrote. A row group has one row or a few, so the rows come in many batches, and in
+    forms that Quixote reads but does not write."""
+    FORMS = {
+        "one row in a group": {"row_group_size": 1},
+        "decimals as integers": {"row_group_size": 1, "store_decimal_as_integer": True, "data_page_version": "2.0"},
+        "dictionaries that end early": {"row_group_size": 5, "store_decimal_as_integer": True, "dictionary_pagesize_limit": 8, "write_batch_size": 1},
+    }
+
+    def __init__(self, form):
+        super().__init__(self.FORMS[form])
+        self.name = f"The package with Parquet files, {form},"
+        self.folder, self.files = tempfile.TemporaryDirectory(), 0
+
+    def add(self, schema, name, table):
+        self.files += 1
+        path = f"{self.folder.name}/{self.files}.parquet"
+        pq.write_table(table, path, **self.form)
+        path = path.replace("'", "''")
+        self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {name} AS SELECT * FROM read_parquet('{path}')")
+
+
+def short(text):
+    """Without the difference between types with 32-bit and with 64-bit offsets."""
+    return re.sub(r"\blarge_(utf8|binary|list)\b(?!: )", r"\1", text)
+
+
+def later(array):
+    """The same values from the fourth place on, in buffers that begin at odd addresses."""
+    if len(array):
+        array = pa.concat_arrays([array[:1], array[:1], array[:1], array])[3:]
+    if pa.types.is_nested(array.type):
+        return array
+    return pa.Array.from_buffers(array.type, len(array), [b and pa.py_buffer(b"\xff" + b.to_pybytes()).slice(1) for b in array.buffers()], offset=array.offset)
+
+
+def wide(t):
+    """The type with 64-bit offsets."""
+    if pa.types.is_list(t):
+        return pa.large_list(t.value_field.with_type(wide(t.value_type)))
+    if pa.types.is_struct(t):
+        return pa.struct([field.with_type(wide(field.type)) for field in t])
+    return {pa.string(): pa.large_string(), pa.binary(): pa.large_binary()}.get(t, t)
+
+
+def coded(array):
+    """Texts as places in a dictionary, which has a NULL inside, a value twice and one that no row has."""
+    if not pa.types.is_string(array.type):
+        return array
+    known = array.dictionary_encode()
+    values = pa.concat_arrays([pa.array(["no row has this", None], array.type), known.dictionary, known.dictionary])
+    size = len(known.dictionary)
+    places = [1 if place is None and i % 2 else place if place is None else place + 2 + size * (i % 2) for i, place in enumerate(known.indices.to_pylist())]
+    return pa.DictionaryArray.from_arrays(pa.array(places, pa.int32()), values)
+
+
+class QuixoteArrow(QuixoteCopies):
+    """Copies in Arrow tables with batches of 1, 0, 2, 7 and 500 rows, in layouts that Quixote reads but does not make."""
+    FORMS = {"which begin later in their buffers": later, "with 64-bit offsets": lambda array: array.cast(wide(array.type)),
+             "with texts in dictionaries": coded}
+
+    def __init__(self, form):
+        super().__init__(self.FORMS[form])
+        self.name, self.tables = f"The package with Arrow tables {form}", 0
+
+    def add(self, schema, name, table):
+        batches, at = [], 0
+        for size in itertools.cycle((1, 0, 2, 7, 500)):
+            columns = [self.form(column.combine_chunks() if column.num_chunks else pa.array([], column.type)) for column in table.slice(at, size).columns]
+            batches.append(pa.record_batch(columns, schema=pa.schema([field.with_type(column.type) for field, column in zip(table.schema, columns)])))
+            at += size
+            if at >= len(table):
+                break
+        self.tables += 1
+        self.copies.register(f"copy {self.tables}", pa.Table.from_batches(batches))
+        self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {name} AS SELECT * FROM \"copy {self.tables}\"")
+
+    def same_names(self, ours, theirs):
+        return [short(name) for name in ours] == [short(" ".join(column)) for column in theirs]
+
+    def differs(self, test, error):
+        return super().differs(test | {"error": short(test["error"])}, type(error)(short(str(error))))
 
 
 def difference(engine, test):
@@ -253,7 +327,8 @@ def difference(engine, test):
 
 
 # What makes a new engine for each file. All files run with one after the other.
-ENGINES = {"duckdb": [DuckDB], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS]}
+ENGINES = {"duckdb": [DuckDB], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS],
+           "quixote-arrow": [functools.partial(QuixoteArrow, form) for form in QuixoteArrow.FORMS]}
 
 
 def compare(make, files):

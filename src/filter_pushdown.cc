@@ -198,7 +198,8 @@ class Pusher {
   }
 
   // Every row that a condition drops may be left out of this part. Nothing in the part that such a row could
-  // make fail may be skipped, so that a query fails with and without the copies.
+  // make fail may be skipped, so that a query fails with and without the copies. Except for a sum of integers:
+  // if one is too large in a group that is dropped anyway, no error comes, as nobody needs it.
   JoinChild Place(const JoinChild& part, Conditions conditions, bool below_join) {
     CheckStack();
     std::vector<std::shared_ptr<const BoundPlan>> stages;
@@ -245,8 +246,9 @@ class Pusher {
     return !stage.keys.empty() && !GroupingCanFail(stage) && std::ranges::none_of(stage.values, SumCanOverflow);
   }
 
-  // Whether a sum fails if it gets too large. Whole numbers wrap instead, and doubles become infinite. For a decimal
-  // it takes a trillion rows of the largest values, unless its type has more digits than that leaves.
+  // Whether the groups must all be there because a sum of decimals could fail. If all values fit their type, that takes a
+  // trillion rows of the largest ones, unless the type has more digits than that leaves. Doubles become infinite instead.
+  // A sum of integers can fail too, see Place().
   static bool SumCanOverflow(const std::shared_ptr<const BoundExpr>& value) {
     const auto op = BaseAggregateOp(value->op);
     return op == Op::Sum && value->type.id() == TypeId::Decimal128 &&

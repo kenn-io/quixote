@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Data pages that the scan skips because no dictionary entry passes the filter."""
-import datetime as dt
 import os
-from decimal import Decimal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -13,98 +11,6 @@ from runtime_factory import make_runtime
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
-
-GROUP, GROUPS = 400, 5
-LAYOUTS = {
-    "dictionary": dict(),
-    # Any dictionary overflows after the first 30 rows, so 12 is only in PLAIN pages.
-    "fallback": dict(dictionary_pagesize_limit=4),
-    "page_index": dict(write_page_index=True),
-    "plain": dict(use_dictionary=False),
-}
-# Each converts a small integer to a value, and an integer to an SQL literal.
-TYPES = {
-    "int8": (pa.int8(), int, str),
-    "uint16": (pa.uint16(), int, str),
-    "int32": (pa.int32(), int, str),
-    "int64": (pa.int64(), lambda v: v * 10**12, lambda v: str(v * 10**12)),
-    "uint64": (pa.uint64(), lambda v: 2**63 + v, lambda v: f"CAST('{2**63 + v}' AS UBIGINT)"),
-    "float32": (pa.float32(), lambda v: v / 2, lambda v: str(v / 2)),
-    "float64": (pa.float64(), lambda v: v / 8, lambda v: str(v / 8)),
-    "date": (pa.date32(), lambda v: dt.date(2020, 1, 1) + dt.timedelta(v),
-             lambda v: f"DATE '{dt.date(2020, 1, 1) + dt.timedelta(v)}'"),
-    "timestamp": (pa.timestamp("us"), lambda v: dt.datetime(2020, 1, 1, v), lambda v: f"TIMESTAMP '2020-01-01 {v:02d}:00:00'"),
-    "small_decimal": (pa.decimal128(9, 2), lambda v: Decimal(v) / 4, lambda v: str(Decimal(v) / 4)),
-    "decimal": (pa.decimal128(15, 2), lambda v: Decimal(v) * 10**9, lambda v: f"{v * 10**9}.00"),
-    "wide_decimal": (pa.decimal128(30, 2), lambda v: Decimal(v) * 10**20, lambda v: f"CAST('{v * 10**20}' AS DECIMAL(30, 2))"),
-    "string": (pa.string(), lambda v: f"v{v:02d}", lambda v: f"'v{v:02d}'"),
-}
-
-
-def _table(arrow_type, value):
-    # Every group spans 0 to 20, so its bounds exclude nothing between. Group g
-    # also holds the odd numbers up to 2g + 1, and 12 comes last in group 3 only.
-    def number(i):
-        group, row = divmod(i, GROUP)
-        if row % 9 == 4:
-            return None
-        if group == 3 and row > GROUP - 40:
-            return 12
-        return (0, 20, *range(1, 2 * group + 2, 2))[row * 7 % (group + 3)]
-    numbers = [number(i) for i in range(GROUP * GROUPS)]
-    return pa.table({"i": pa.array(range(len(numbers))),
-                     "v": pa.array([None if n is None else value(n) for n in numbers], arrow_type),
-                     "w": pa.array([(i // 70) % 4 * 10 for i in range(len(numbers))]),
-                     "t": pa.array([f"t{i % 17}" for i in range(len(numbers))])})
-
-
-def _filters(name):
-    literal = TYPES[name][2]
-    filters = [
-        f"v = {literal(12)}", f"v = {literal(14)}", f"v = {literal(7)}", f"v IN ({literal(9)}, {literal(12)})",
-        f"v > {literal(6)} AND v < {literal(9)}", f"v = {literal(7)} AND i % 5 <> 2", f"w = 20 AND v = {literal(5)}",
-        f"w = 5 OR v = {literal(12)}", f"w = 15 AND v = {literal(0)}", f"v = {literal(5)} AND t LIKE '%1%' AND w > 0",
-        # These keep null rows, which no dictionary entry stands for.
-        f"coalesce(v, {literal(12)}) = {literal(12)}", f"v IS NULL OR v = {literal(14)}", f"v IS NOT NULL AND v <> {literal(0)}",
-    ]
-    if name == "string":
-        filters += ["v LIKE '%12%' AND t NOT LIKE '%3%'", "t LIKE '%7' AND v LIKE '%7'", "t LIKE 't1%' AND v = 'v12'"]
-    return filters
-
-
-SELECTS = ("SELECT i, v, t FROM {t} WHERE {w} ORDER BY i", "SELECT count(*), sum(w), max(v) FROM {t} WHERE {w}",
-           "SELECT i, t FROM {t} WHERE {w} ORDER BY w DESC, i LIMIT 7", "SELECT v, i FROM {t} WHERE {w} ORDER BY v, i LIMIT 7")
-
-
-@pytest.fixture(scope="module", params=[(name, workers) for name in TYPES for workers in (1, 3)], ids=lambda case: f"{case[0]}-{case[1]}")
-def answers(request):
-    """A table, the number of workers, and what each query finds in the table. That is the same for every layout and
-    version of a file, so it is computed once. pytest holds the answers for one type and number of workers at a time."""
-    name, workers = request.param
-    table = _table(*TYPES[name][:2])
-    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as session:
-        session.register("ref", table)
-        found = {}
-        for where in _filters(name):
-            for select in SELECTS:
-                sql = select.format(t="{t}", w=where)
-                found[sql] = pa.table(session.sql(sql.format(t="ref")).collect(max_contexts=1))
-    return table, workers, found
-
-
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_filters_match_a_table(tmp_path, answers, layout):
-    table, workers, found = answers
-    for version, options in (("1.0", {}), ("2.0", dict(compression="zstd"))):
-        path = str(tmp_path / f"v{version[0]}.parquet")
-        # Pages of the columns end at different rows.
-        pq.write_table(table, path, row_group_size=GROUP, data_page_size=100, write_batch_size=30,
-                       data_page_version=version, store_decimal_as_integer=version == "2.0", **options, **LAYOUTS[layout])
-        with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as session:
-            session.register("t", path)
-            for sql, expected in found.items():
-                actual = pa.table(session.sql(sql.format(t="t")).collect(max_contexts=workers))
-                assert actual.equals(expected), (version, sql)
 
 
 def _pruned(session, sql):

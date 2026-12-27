@@ -45,7 +45,7 @@ def compare(session, duck, query):
         "SELECT id FROM t ORDER BY g DESC, {k} DESC NULLS FIRST, id",
         "SELECT id FROM t ORDER BY {k} NULLS FIRST, id DESC LIMIT 20 OFFSET 7",
         "SELECT id, rank() OVER (ORDER BY {k}) AS r, dense_rank() OVER (ORDER BY {k} DESC) AS d FROM t ORDER BY id",
-        "SELECT id, sum(id) OVER (PARTITION BY {k} ORDER BY id) AS s, count(*) OVER (PARTITION BY g, {k}) AS c FROM t ORDER BY id",
+        "SELECT id, CAST(sum(id) OVER (PARTITION BY {k} ORDER BY id) AS BIGINT) AS s, count(*) OVER (PARTITION BY g, {k}) AS c FROM t ORDER BY id",
         "SELECT id, lag({k}) OVER (PARTITION BY g ORDER BY {k}, id) AS p FROM t ORDER BY id",
         "SELECT DISTINCT ON ({k}) id FROM t ORDER BY {k}, id",
         "SELECT min({k}) AS a, max({k}) AS b, count({k}) AS c FROM t",

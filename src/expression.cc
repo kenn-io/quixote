@@ -970,6 +970,16 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   return bound;
 }
 
+// Whether 2^40 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
+static bool SumAlwaysFits(const BoundExpr& e, int depth = 0) {
+  if (e.type.integer_bits() && e.type.integer_bits() <= 16) return true;
+  if (depth < 4 && e.op == Op::Cast && e.left->type.integer_bits()) return SumAlwaysFits(*e.left, depth + 1);
+  if (depth < 4 && e.op == Op::IfElse) return SumAlwaysFits(*e.right, depth + 1) && SumAlwaysFits(*e.otherwise, depth + 1);
+  constexpr int64_t kMost = int64_t{1} << 23;
+  if (e.op == Op::Literal && e.type.integer_bits()) return e.value <= kMost && e.value >= (e.type.is_unsigned_integer() ? 0 : -kMost);
+  return false;
+}
+
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   CheckStack();
@@ -1046,6 +1056,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue || IsBitwiseAggregate(node.op)) result->type = binding.field.type = child.field.type;
       if (KeepsKey(node.op) && node.type.is_nested()) result->type = binding.field.type = node.type;  // reads keys
       result->left = child.expr;
+      result->exact_sum = node.op == Op::Sum && result->type.integer_bits() && !SumAlwaysFits(*child.expr);
       if (IsQuantile(node.op)) {
         result->value = node.value;
         result->decimal = node.decimal;
@@ -3295,14 +3306,13 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         if (IsDistinctAggregate(node.op) && value.field.type.is_nested())
           throw EngineError(ErrorCode::Type, "nested distinct values are unsupported");
         if (base.op == Op::Sum && value.field.type == Type::Boolean) {
-          field.type = Type::Decimal128(38, 0);
+          field.type = Type::Int64;
           field.nullable = true;
         } else {
           if (keys) base.left = ExprAccess::Node(ExprAccess::ColumnAt(fn.column));
           auto aggregate = Bind(base, keys ? projected : source, true);
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;
-          if (base.op == Op::Sum && field.type.integer_bits()) field.type = Type::Decimal128(38, 0);
           fn.aggregate = std::move(aggregate.expr);
         }
       }

@@ -1,6 +1,5 @@
 """Distances that are finer than the unit of the time column, in as-of joins and RANGE frames."""
 import pyarrow as pa
-import pytest
 
 import quixote as qe
 

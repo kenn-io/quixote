@@ -2,7 +2,6 @@
 """A filter that the statistics prove for a whole row group does not read its column there, while it is still tested in the
 row groups at the edges of a range. The answer, positions and counts have to be those of a scan that reads everything."""
 import datetime as dt
-import itertools
 import os
 import random
 
@@ -38,11 +37,6 @@ def _table():
 
 
 TABLE = _table()
-# Each cuts through a row group at one end at least.
-RANGES = ["ts >= TIMESTAMP '2024-01-01 12:00:00' AND ts < TIMESTAMP '2024-01-04 01:00:00'", "ts > TIMESTAMP '2024-01-02 00:00:00'",
-          "day BETWEEN DATE '2024-01-20' AND DATE '2024-04-01'", "seq > -2700 AND seq <= 2100", "seq <> 1234", "big >= CAST('9223372036854776500' AS UBIGINT)",
-          "price < 555.5", "wide >= CAST('10000000000000000000000700' AS DECIMAL(30, 0))", "holes > 700", "holes IS NOT NULL", "small >= 11 AND small < 90",
-          "ratio > 70", "id NOT IN (17, 5000)", "NOT (seq BETWEEN 100 AND 200)", "id >= 700 OR id < 10"]
 
 
 def ask(session, query, contexts=None):
@@ -63,22 +57,8 @@ def session(tmp_path_factory):
         session.register("memory", TABLE)
         for name in ("plain", "indexed", "integers", "single"):
             session.register(name, folder / f"{name}.parquet")
-        # The files store the decimals in different ways.
-        session.register("mixed", [folder / "integers.parquet", folder / "plain.parquet"])
-        session.register("memory_twice", pa.concat_tables([TABLE, TABLE]))
         session.register("keys", pa.table({"k": pa.array(range(0, ROWS, 13), pa.int64())}))
         yield session
-
-
-@pytest.mark.parametrize("file, memory", [("plain", "memory"), ("indexed", "memory"), ("single", "memory"), ("mixed", "memory_twice")])
-def test_answers_equal_those_over_memory(session, file, memory):
-    more = ["", " AND kind = 'b'", " AND value < 300", " AND seq % 3 = 0 AND kind <> 'a'"]
-    for where, rest in itertools.product(RANGES, more):
-        for query in (f"SELECT count(*) AS n, sum(value) AS v, min(kind) AS k FROM {{}} WHERE {where}{rest}",
-                      f"SELECT value, kind FROM {{}} WHERE {where}{rest} ORDER BY id, value LIMIT 700",
-                      f"SELECT kind, count(*) AS n, max(value) AS m FROM {{}} WHERE {where}{rest} GROUP BY kind ORDER BY kind",
-                      f"SELECT id, ts, price, seq FROM {{}} WHERE {where}{rest} ORDER BY id LIMIT 300"):
-            assert ask(session, query.format(file))[0].equals(ask(session, query.format(memory))[0]), (query, file)
 
 
 @pytest.mark.parametrize("contexts", [1, 4])

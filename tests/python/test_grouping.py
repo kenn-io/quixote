@@ -46,10 +46,10 @@ def test_dirty_null_keys_and_overflow():
     key = pa.Array.from_buffers(pa.int64(), 3,
                                 [pa.py_buffer(b"\x04"), pa.py_buffer(struct.pack("<qqq", 111, -222, 0))])
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        q = session.from_arrow(pa.record_batch({"k": key, "v": [2**63 - 1, 1, None]}))
+        q = session.from_arrow(pa.record_batch({"k": key, "v": [2**63 - 2, 1, None]}))
         result = q.group_by("k").agg(qe.col("v").sum().alias("s"),
                                     qe.col("v").count().alias("n"), qe.count_rows().alias("rows")).collect()
-        assert rows(pa.table(result)) == Counter({(None, -(2**63), 2, 2): 1, (0, None, 0, 1): 1})
+        assert rows(pa.table(result)) == Counter({(None, 2**63 - 1, 2, 2): 1, (0, None, 0, 1): 1})
         assert rows(pa.table(q.group_by("k").agg().collect())) == Counter({(None,): 1, (0,): 1})
         empty = q.filter(qe.lit(False)).group_by("k").agg(qe.count_rows())
         assert pa.table(empty.collect()).num_rows == 0

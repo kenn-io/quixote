@@ -4,7 +4,6 @@
 import struct
 
 import pyarrow as pa
-import pytest
 import quixote as qe
 
 

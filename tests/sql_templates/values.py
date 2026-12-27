@@ -18,7 +18,7 @@ ROWS = [
     "(struct_pack(a := 1, b := 'x')), (NULL), (struct_pack(a := 2, b := ''))", "(1, NULL::BIGINT[]), (2, NULL)"]
 FORMS = ["VALUES {}", "SELECT * FROM (VALUES {}) v", "WITH x AS (VALUES {}) SELECT * FROM x UNION ALL SELECT * FROM x", "VALUES {} LIMIT 2 OFFSET 1"]
 IN_QUERIES = [
-    "SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) v(n, s) WHERE n > 1", "SELECT sum(n)::BIGINT AS s, max(s) AS m FROM (VALUES (1, 'a'), (2, 'b')) v(n, s)",
+    "SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) v(n, s) WHERE n > 1", "SELECT sum(n) AS s, max(s) AS m FROM (VALUES (1, 'a'), (2, 'b')) v(n, s)",
     "SELECT * FROM (VALUES (1), (2), (1)) v(n) JOIN (VALUES (1, 'x'), (2, 'y')) w(n, s) USING (n)",
     "SELECT * FROM (VALUES (1), (2)) v(n) WHERE n IN (VALUES (2), (3), (NULL))", "SELECT * FROM (VALUES (3, 'c'), (1, 'a'), (2, 'b')) v(n, s) ORDER BY 1 DESC",
     "WITH RECURSIVE r(n) AS (VALUES (1), (2), (5) UNION ALL SELECT n + 3 FROM r WHERE n < 9) SELECT * FROM r",
@@ -64,7 +64,7 @@ def untyped_nulls(file):
     for sql in PLACES:
         file.query(sql)
     # Where nothing else gives it a type, it is an INTEGER.
-    for expression, kind in {"h": "int32", "max(h)": "int32", "sum(h)": "int64", "max(h) OVER ()": "int32", "sum(h) OVER ()": "decimal128(38, 0)", "abs(h)": "int32", "CASE WHEN true THEN h END": "int32"}.items():
+    for expression, kind in {"h": "int32", "max(h)": "int32", "sum(h)": "int64", "max(h) OVER ()": "int32", "sum(h) OVER ()": "int64", "abs(h)": "int32", "CASE WHEN true THEN h END": "int32"}.items():
         file.query(f"SELECT {expression} AS r FROM (SELECT NULL AS h) q", [f"r {kind}"], [[None]])
 
 

@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of, type_name, value_text  # noqa: E402
 
-TEMPLATES = ["functions", "times", "values", "integers", "set_operations", "orders", "outer_joins"]
+TEMPLATES = ["functions", "times", "values", "integers", "set_operations", "orders", "outer_joins", "outer_values", "list_search"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
@@ -137,7 +137,11 @@ class File:
         makes them of those. With `nosort` the rows have an order without ORDER BY."""
         ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
         if rows is None and self.duckdb:
-            theirs, rows = rows_of(self.duckdb.sql(sql).to_arrow_table())
+            answer = self.duckdb.sql(sql)
+            wide = [kind == "HUGEINT" for kind in answer.types]
+            theirs, rows = rows_of(answer.to_arrow_table())
+            # DuckDB adds up whole numbers in 128 bits.
+            theirs = [(name, "int64" if sums else kind) for (name, kind), sums in zip(theirs, wide)]
             names = differ(names(theirs) if callable(names) else theirs) if names is None or callable(names) else names
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:

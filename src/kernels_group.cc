@@ -577,6 +577,12 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
             }
           }
           if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+        } else if (expr.exact_sum) {
+          const bool is_unsigned = expr.type == Type::UInt64;
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            if (valid(row)) AddExactLane(state[std::size_t(ids[r]) * aggregates + c], static_cast<int64_t>(get(row)), is_unsigned);
+          }
         } else {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
@@ -648,6 +654,8 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const bool sum = plan.values[c]->op == Op::Sum;
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
+    if (expr.exact_sum)
+      for (size_t r = 0; r < count; ++r) if (!FitsResult(state[r * aggregates], expr.type)) ThrowSumOverflow();
     if (field.type.is_nested() && KeepsKey(expr.op)) {
       columns.push_back(DecodeKeys(budget, field.type, count, [&](size_t r) -> StringValue {
         const auto& a = state[r*aggregates];

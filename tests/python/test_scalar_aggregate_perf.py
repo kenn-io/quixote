@@ -37,23 +37,23 @@ def test_sliced_integer_reductions(session, dtype, filtered):
         query = query.filter(qe.col("keep"))
         values = values[1:]
     x = qe.col("x")
-    result = pa.table(query.select(x.avg(), x.sum(), x.max(), x.min(), x.count(), qe.count_rows()).collect())
     present = [v for v in values if v is not None]
     total = sum(present)
-    wrapped = total % (1 << 64)
-    if not unsigned and wrapped >= 1 << 63:
-        wrapped -= 1 << 64
+    if (0 if unsigned else -(1 << 63)) <= total < 1 << (64 if unsigned else 63):
+        assert pa.table(query.select(x.sum()).collect())[0][0].as_py() == total
+    else:
+        with pytest.raises(ValueError, match="does not fit into 64 bits"):
+            query.select(x.sum()).collect()
+    result = pa.table(query.select(x.avg(), x.max(), x.min(), x.count(), qe.count_rows()).collect())
     assert [col[0].as_py() for col in result.columns] == [
-        float(total) / len(present), wrapped, high, low, len(present), len(values)
+        float(total) / len(present), high, low, len(present), len(values)
     ]
 
 
 @pytest.mark.parametrize("value", [-(1 << 63), (1 << 63) - 1, -1, 1 << 32])
-def test_average_keeps_high_word_when_sum_wraps(session, value):
+def test_average_of_a_total_beyond_64_bits(session, value):
     session.register("t", pa.table({"x": pa.array([value] * 19, pa.int64())}))
-    result = pa.table(session.sql("SELECT AVG(x) AS a, SUM(x) AS s FROM t").collect())
-    assert result["a"][0].as_py() == float(value)
-    assert result["s"][0].as_py() == (19 * value + 2**63) % 2**64 - 2**63
+    assert pa.table(session.sql("SELECT AVG(x) AS a FROM t").collect())["a"][0].as_py() == float(value)
 
 
 def test_shifted_sum_does_not_change_average_or_mix_extrema(session):

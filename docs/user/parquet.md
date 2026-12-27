@@ -203,6 +203,21 @@ is an error. A condition on such a column, such as `country = 'PT'`, skips the o
 without reading their rows. A text can have up to 1 MiB. A struct, list or map cannot be
 missing yet.
 
+To change or delete single rows, a catalog has to know where they are. Name two more columns for
+that:
+
+```cpp
+session.RegisterQuery("places", quixote::ScanParquet(session, files, {
+    .columns = {{.name = "id", .type = quixote::Type::Int64}},
+    .file_number_column = "file", .row_number_column = "row"}));
+```
+
+`file` is the place of the file in the list, and `row` that of the row in its file. Both count from
+0, as in `hidden`, and hidden rows count too. So the numbers stay the same whatever a query leaves
+out. They never come from a file, even if it has a column with that name. They need no reads, and a
+condition on them skips the files and row groups that cannot match. The
+[guide for C++](cpp.md#let-update-and-delete-change-your-tables) has a whole example.
+
 A column can also have got a wider type. An older file may have a narrower one if every value
 fits without a decision:
 

@@ -17,6 +17,7 @@
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "show_row.h"
 #include "spill.h"
 #include "test_platform.h"
 #include "utf8.h"
@@ -32,36 +33,6 @@ struct Directory {
   const std::filesystem::path path = MakeTestDirectory("quixote-spill-values");
 };
 
-bool Bit(const Buffer& bits, uint64_t index) { return std::to_integer<unsigned>(bits.data()[index / 8]) >> (index % 8) & 1; }
-
-// One value as text.
-std::string Show(const Column& column, const Type& type, uint64_t row) {
-  const auto index = column.offset + row;
-  if (column.validity.size() && !Bit(column.validity, index)) return "NULL";
-  if (type.has_byte_offsets()) return "'" + std::string(*StringAt(column, row)) + "'";
-  if (type.id() == TypeId::kStruct || type.has_list_offsets()) {
-    const bool list = type.has_list_offsets();
-    std::string text = list ? "[" : "{";
-    const auto add = [&](size_t child, uint64_t at) {
-      text += (text.size() > 1 ? ", " : "") + Show(column.children->columns[child], type.fields()[child].type, at);
-    };
-    if (list) for (auto at = StringOffset(column, index); at < StringOffset(column, index + 1); ++at) add(0, at);
-    else for (size_t child = 0; child < type.fields().size(); ++child) add(child, index);
-    return text + (list ? "]" : "}");
-  }
-  if (type == Type::Boolean) return Bit(column.values, index) ? "true" : "false";
-  const size_t width = column.value_width ? column.value_width : ValueBitWidth(type) / 8;
-  int64_t value = 0;  // The test has no larger ones.
-  std::memcpy(&value, column.values.data() + index * width, std::min<size_t>(width, 8));
-  return std::to_string(value);
-}
-
-std::string ShowRow(const Batch& batch, uint64_t row) {
-  std::string text;
-  for (size_t c = 0; c < batch.schema().fields.size(); ++c)
-    text += (c ? " | " : "") + Show(Columns(batch)[c], batch.schema().fields[c].type, row);
-  return text;
-}
 std::vector<std::string> ShowRows(const Table& table) {
   std::vector<std::string> rows;
   for (const auto& batch : table.batches())
@@ -79,13 +50,13 @@ void CheckRows(const std::vector<std::string>& rows, const std::vector<std::stri
 
 // The columns of the test. Some rows are NULL and some empty. In `t` the first row has a text, so that each later one has
 // bytes before it. The first rows of `b` are empty, so that a later one can still have none.
-const std::string kColumns = "i, t, b, f, d, l, s, m, x";
+const std::string kColumns = "i, t, g, b, f, d, l, s, m, x";
 Batch MakeRows() {
   Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
   const auto table = session.Sql(
       "WITH r AS (SELECT range AS i, CASE WHEN range % 7 = 3 THEN NULL WHEN range % 5 = 1 THEN ''"
       " ELSE repeat(chr(97 + range % 26), range % 4 + 1) || range END AS t FROM range(" + std::to_string(kRows) + "))"
-      " SELECT i, t, CASE WHEN i < 3 THEN CAST('' AS BLOB) WHEN i % 6 <> 5 THEN CAST('b' || i AS BLOB) END AS b,"
+      " SELECT i, t, CAST(t AS LARGE_VARCHAR) AS g, CASE WHEN i < 3 THEN CAST('' AS BLOB) WHEN i % 6 <> 5 THEN CAST('b' || i AS BLOB) END AS b,"
       " CASE WHEN i % 11 <> 4 THEN i % 3 = 0 END AS f, CASE WHEN i % 9 <> 2 THEN CAST(i AS DECIMAL(9, 0)) END AS d,"
       " CASE WHEN i % 6 = 2 THEN NULL WHEN i % 6 = 4 THEN list_slice([t], 2, 1) ELSE [t, NULL, 'l' || i] END AS l,"
       " CASE WHEN i % 8 <> 6 THEN struct_pack(t := t, f := i % 2 = 0, n := i) END AS s,"
@@ -122,9 +93,9 @@ Column Moved(const std::shared_ptr<QueryBudget>& budget, Column column, const Ty
 }
 
 void EveryBatchComesBack(const Batch& rows) {
-  CHECK(ShowRow(rows, 0) == "0 | 'a0' | '' | true | 0 | ['a0', NULL, 'l0'] | {'a0', true, 0} | [{'k0', [0, NULL]}, {'z', [1]}] | "
+  CHECK(ShowRow(rows, 0) == "0 | 'a0' | 'a0' | '' | true | 0 | ['a0', NULL, 'l0'] | {'a0', true, 0} | [{'k0', [0, NULL]}, {'z', [1]}] | "
                             "[{['a0', 'x0'], true}, NULL]");
-  CHECK(ShowRow(rows, 10) == "10 | NULL | 'b10' | false | 10 | [] | {NULL, true, 10} | [{'k10', [10, NULL]}, {'z', [11]}] | "
+  CHECK(ShowRow(rows, 10) == "10 | NULL | NULL | 'b10' | false | 10 | [] | {NULL, true, 10} | [{'k10', [10, NULL]}, {'z', [11]}] | "
                              "[{[NULL, 'x10'], true}, NULL]");
   const Directory directory;
   auto ledger = std::make_shared<MemoryLedger>();
@@ -166,7 +137,7 @@ void EveryStepGetsItsRowsBack(const Batch& rows) {
     for (uint64_t row = 0; row < batch.num_rows(); ++row)
       groups.push_back(ShowRow(batch, row) + " | 2 | " + Show(Columns(batch)[1], Type::Utf8, row));
 
-  const std::string right = "z.i AS i2, z.t AS t2, z.b AS b2, z.f AS f2, z.d AS d2, z.l AS l2, z.s AS s2, z.m AS m2, z.x AS x2";
+  const std::string right = "z.i AS i2, z.t AS t2, z.g AS g2, z.b AS b2, z.f AS f2, z.d AS d2, z.l AS l2, z.s AS s2, z.m AS m2, z.x AS x2";
   // With much more memory a step keeps its rows, and with much less it fails.
   const struct { std::string name, sql; uint64_t limit; const std::vector<std::string>& rows; } steps[]{
       {"join", "SELECT a.*, " + right + " FROM t a JOIN t z ON a.i = z.i", 250 << 10, twice},

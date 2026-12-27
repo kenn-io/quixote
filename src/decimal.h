@@ -108,6 +108,7 @@ struct DecimalSum {
     AddWords(~other.low, ~other.high);
     AddWords(1, 0);
   }
+  // The sum as a decimal or an integer of that type. False if it does not fit.
   bool Get(Type, Int128&) const noexcept;
   // The nearest DOUBLE to the average of `count` decimals with this sum.
   double Average(uint64_t count, int scale) const noexcept;
