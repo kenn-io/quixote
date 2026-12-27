@@ -13,18 +13,32 @@ unnest(l) int32  x utf8
 1                a
 NULL             b
 
-foreach source "unnest([1])" "unnest([1]) AS u" "unnest([1]) AS u(x)" "unnest([1]) WITH ORDINALITY" "unnest([1]) WITH ORDINALITY AS u"
-
 query
-SELECT count(*) AS n FROM (SELECT * FROM ${source}) AS q
+SELECT * FROM unnest([1])
 ----
-n int64
+unnest int64
 1
 
-endloop
+query
+SELECT * FROM unnest([1]) AS u
+----
+u int64
+1
 
 query
-SELECT u, ordinality FROM unnest([1]) WITH ORDINALITY AS u
+SELECT * FROM unnest([1]) AS u(x)
+----
+x int64
+1
+
+query
+SELECT * FROM unnest([1]) WITH ORDINALITY
+----
+unnest int64  ordinality int64
+1             1
+
+query
+SELECT * FROM unnest([1]) WITH ORDINALITY AS u
 ----
 u int64  ordinality int64
 1        1
