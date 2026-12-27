@@ -11,9 +11,12 @@ The right answer of a query is one that the template computes, or that of DuckDB
 """
 import argparse
 import collections
+from concurrent.futures import ProcessPoolExecutor
 import importlib
 import itertools
 import math
+import multiprocessing
+import os
 from pathlib import Path
 import random
 import re
@@ -172,29 +175,39 @@ class File:
         return [dict(zip(dimensions, values)) for values in whole]
 
 
+def write_file(module, name, seed, with_duckdb, folder):
+    """Writes one file, in any process: nothing in it depends on the files before it. Gives the number of its queries."""
+    path = folder / module / name
+    file = File(f"{module}/{name}", seed, importlib.import_module("duckdb") if with_duckdb else None, path)
+    importlib.import_module(module).FILES[name](file)
+    path.with_suffix(".test").write_text("\n".join(file.parts), encoding="utf-8")
+    return sum(part.startswith("query") for part in file.parts)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--seed", default="1", help="another one draws other combinations")
     parser.add_argument("--no-duckdb", action="store_true", help="for a machine without it")
+    parser.add_argument("--processes", type=int, default=min(8, os.cpu_count() or 1), help="how many write files at the same time (default: %(default)s)")
     arguments = parser.parse_args()
-    duckdb = None if arguments.no_duckdb else importlib.import_module("duckdb")
     for old in arguments.folder.rglob("*.test"):
         if not old.read_text(encoding="utf-8").startswith(MARK):
             sys.exit(f"{old} is not from a template, so this folder is for something else")
     for old in [*arguments.folder.rglob("*.test")]:
         for file in [*old.parent.glob(f"{old.stem}.*.parquet"), old]:
             file.unlink()
-    queries = files = 0
+    folder, files = arguments.folder.resolve(), [(module, name) for module in TEMPLATES for name in importlib.import_module(module).FILES]
     for module in TEMPLATES:
-        for name, write in importlib.import_module(module).FILES.items():
-            path = arguments.folder.resolve() / module / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            file = File(f"{module}/{name}", arguments.seed, duckdb, path)
-            write(file)
-            path.with_suffix(".test").write_text("\n".join(file.parts), encoding="utf-8")
-            queries, files = queries + sum(part.startswith("query") for part in file.parts), files + 1
-    print(f"{queries} queries in {files} files")
+        (folder / module).mkdir(parents=True, exist_ok=True)
+    tasks = zip(*((module, name, arguments.seed, not arguments.no_duckdb, folder) for module, name in files))
+    if arguments.processes == 1:
+        queries = [*map(write_file, *tasks)]
+    else:
+        # Not by a fork, as DuckDB and PyArrow have threads.
+        with ProcessPoolExecutor(arguments.processes, multiprocessing.get_context("spawn")) as processes:
+            queries = [*processes.map(write_file, *tasks)]
+    print(f"{sum(queries)} queries in {len(files)} files")
 
 
 if __name__ == "__main__":
