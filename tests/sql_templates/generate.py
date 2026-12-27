@@ -45,12 +45,6 @@ def literal(value):
     return "'" + value.replace("'", "''") + "'" if isinstance(value, str) else text(value)
 
 
-def without_parentheses(sql):
-    while (shorter := re.sub(r"\([^()]*\)", "", sql)) != sql:
-        sql = shorter
-    return sql
-
-
 def differ(names):
     """Quixote gives the second column with a name another one, and DuckDB does not."""
     seen, out = collections.Counter(), []
@@ -67,6 +61,8 @@ class File:
         self.random = random.Random(f"{name} {seed}")
         self.parts = [f"{MARK}{name}, seed {seed}.\n"]
         self.duckdb = duckdb and duckdb.connect(config={"threads": 1})
+        if self.duckdb:
+            self.duckdb.execute("SET TimeZone = 'UTC'")  # The files are the same on every machine.
 
     def statement(self, sql):
         self.parts.append(f"statement ok\n{sql}\n")
@@ -89,15 +85,19 @@ class File:
         """A query with this answer, in the form of rows_of()."""
         self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
-    def query(self, sql, names=None, rows=None):
-        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
-        ordered = "ORDER BY" in without_parentheses(sql)
+    def query(self, sql, names=None, rows=None, whole="int32"):
+        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others. A number such as 1
+        is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own has `whole` = "int64"."""
+        outside = sql
+        while outside != (outside := re.sub(r"\([^()]*\)", "", outside)):
+            pass
+        ordered = "ORDER BY" in outside
         if rows is None and self.duckdb:
             answer = self.duckdb.sql(sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
             # DuckDB adds up whole numbers in 128 bits.
-            names = names or differ((name, "int64" if sums else kind) for (name, kind), sums in zip(theirs, wide))
+            names = names or differ((name, "int64" if sums else whole if kind == "int32" else kind) for (name, kind), sums in zip(theirs, wide))
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
             rows = ["  ".join(map(text, row)) for row in rows]
@@ -105,6 +105,11 @@ class File:
             self.parts.append(f"query same\n{sql}\n")
         else:
             self.parts.append("\n".join([f"query{'' if ordered else ' rowsort'}", sql, "----", "  ".join(names), *rows]) + "\n")
+
+    def refused(self, kind, message, *statements, form="{}"):
+        """Statements that all have to fail in this way, or the parts of them that stand in the {} of `form`."""
+        for one in statements:
+            self.parts.append(f"statement error {kind}\n{form.replace('{}', one)}\n----\n{message}\n")
 
     def all(self, **dimensions):
         """Every combination of the values."""
