@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "expression.h"
+#include "plan_work.h"
 #include "time_format.h"
 #include "regex_engine.h"
 #include "window_frame.h"
@@ -972,6 +973,10 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
 
 std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
 bool CanOverflow(const BoundExpr& e);
+// The number of nodes a non-memoizing pass visits in a bound expression, counting a shared subexpression
+// once per use, saturating. A BETWEEN of nested types binds its probe once but puts it in several
+// comparisons, so this can be far above the physical node count; see the Op::Between case in Bind.
+uint64_t SaturatingNodes(const BoundExpr& e);
 // Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 bool SumAlwaysFits(const BoundExpr& e) {
   if (!e.type.integer_bits()) return false;
@@ -982,6 +987,7 @@ bool SumAlwaysFits(const BoundExpr& e) {
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   CheckStack();
+  ChargePlanWork();
   if (extract && IsAggregate(node.op)) return (*extract)(node);
   if (IsDistinctAggregate(node.op))
     throw EngineError(ErrorCode::Invalid, "distinct aggregates require a group_by aggregate");
@@ -1361,8 +1367,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         NestedCommonType(from.field.type, left.field.type);
         return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
       };
-      // The second is for SYMMETRIC.
-      return {node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high), inside};
+      // The second is for SYMMETRIC. The probe is bound once and shared into two comparisons (four for
+      // SYMMETRIC), so Bind's work stays linear but the tree a later non-memoizing pass walks need not.
+      // Charge that size, so a probe that is itself a large such tree (nested types wrapped in a list,
+      // say, nested in turn) is capped here rather than exploding in a downstream walk.
+      auto between = node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high);
+      ChargePlanWork(SaturatingNodes(*between));
+      return {std::move(between), inside};
     }
     auto unify = [&](Binding& a, Binding& b) {
       Promote(a, b, true);
@@ -2194,6 +2205,7 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   std::vector<Binding> terms;
   auto collect = [&](auto& self, const ExprNode& node) -> void {
     CheckStack();
+    ChargePlanWork();
     if (node.op != op) {
       terms.push_back(Bind(node, input, false, extract));
       return;
@@ -2206,6 +2218,7 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
     CheckStack();
+    ChargePlanWork();
     if (node.op != op) return std::move(*next++);
     auto left = self(self, *node.left);
     auto right = self(self, *node.right);
@@ -2275,6 +2288,7 @@ struct SpecialAggregates {
 };
 void FindSpecial(const ExprNode& node, SpecialAggregates& found) {
   CheckStack();
+  ChargePlanWork();
   found.collected |= ReadsCollected(node.op);
   found.distinct |= IsDistinctAggregate(node.op);
   found.extreme |= KeepsKey(node.op);
@@ -2416,7 +2430,10 @@ bool DecimalCanFail(const BoundExpr& e) {
 
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
-  if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
+  if (e.type.id() == TypeId::Decimal128) {
+    const bool arithmetic = e.op == Op::Add || e.op == Op::Subtract || e.op == Op::Multiply || e.op == Op::Negate;
+    return !(arithmetic && overflow == Overflow::Accepted) && DecimalCanFail(e);
+  }
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
@@ -2492,6 +2509,7 @@ bool MakesSeries(const BoundExpr& e) {
 }
 bool MakesSeries(const ExprNode& e) {
   CheckStack();
+  ChargePlanWork();
   return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
          std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field.second); });
 }
@@ -2545,9 +2563,14 @@ struct ExprWalk {
     return seen.emplace(&e, all).first->second;
   }
 };
+uint64_t SaturatingNodes(const BoundExpr& e) {
+  ExprWalk walk;
+  return walk.Of(e).nodes;
+}
 // How often the expression uses a column that `input` computes.
 size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   CheckStack();
+  ChargePlanWork();
   if (node.op == Op::Column) {
     const auto field = std::ranges::find(input.schema.fields, node.name, &Field::name);
     return field != input.schema.fields.end() && IsComputed(*input.values[field - input.schema.fields.begin()]);
@@ -2858,6 +2881,7 @@ std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const
 namespace {
 bool ContainsDistinct(const ExprNode& node) {
   CheckStack();
+  ChargePlanWork();
   return IsDistinctAggregate(node.op) || (node.left && ContainsDistinct(*node.left)) ||
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
@@ -2865,6 +2889,7 @@ bool ContainsDistinct(const ExprNode& node) {
 
 bool ContainsReduction(const ExprNode& node) {
   CheckStack();
+  ChargePlanWork();
   return IsAggregate(node.op) || (node.left && ContainsReduction(*node.left)) ||
          (node.right && ContainsReduction(*node.right)) || (node.otherwise && ContainsReduction(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsReduction(*field.second); });
@@ -2878,6 +2903,7 @@ void CheckReductions(const std::vector<Expr>& aggregates) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
+  ChargePlanWork();
   if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::MapPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
@@ -2888,6 +2914,7 @@ bool MakesNested(const ExprNode& node) {
 // this can take long, as for a regular expression.
 void FindNestedExtremes(const ExprNode& node, const BoundPlan& input, std::vector<const ExprNode*>& found) {
   CheckStack();
+  ChargePlanWork();
   if (KeepsKey(node.op)) {
     const auto nested = [](const Field& field) { return field.type.is_nested(); };
     if (!node.type.is_nested() && (MakesNested(*node.left) || std::ranges::any_of(input.schema.fields, nested)) &&
@@ -2903,6 +2930,7 @@ void FindNestedExtremes(const ExprNode& node, const BoundPlan& input, std::vecto
 TreePtr<const ExprNode> Replace(const TreePtr<const ExprNode>& node, const std::vector<const ExprNode*>& found,
                                 const std::vector<Expr>& with) {
   CheckStack();
+  ChargePlanWork();
   if (!node) return node;
   if (const auto at = std::ranges::find(found, node.get()); at != found.end()) return ExprAccess::Node(with[at - found.begin()]);
   auto copy = *node;
@@ -2943,6 +2971,7 @@ std::optional<std::pair<BoundPlan, std::vector<Expr>>> AddExtremeKeys(const Boun
 
 void FindDistinct(const ExprNode& node, std::vector<const ExprNode*>& found) {
   CheckStack();
+  ChargePlanWork();
   if (IsDistinctAggregate(node.op)) found.push_back(&node);
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child) FindDistinct(*child, found);

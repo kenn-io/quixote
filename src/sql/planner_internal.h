@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "active_statement.h"
+#include "plan_work.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #include "sql/host_write.h"
@@ -318,6 +319,13 @@ struct PlannerState {
   const std::map<std::string, Query>& per_call_tables;
   const std::vector<BoundParam>& params;
   detail::CatalogSnapshot catalog = statement.catalog;
+  // A budget for the work of planning this pass, installed while this state lives (see plan_work.h). Every
+  // expression walk the pass makes is charged against it, so a tiny statement cannot build an enormous
+  // expression tree, and a long pass still answers a cancel. Nested passes (type inference) save and
+  // restore the budget around their own. These come after every member that a construction can set by
+  // position, so positional initialization still reaches `catalog`.
+  detail::PlanWork plan_work{detail::max_plan_work, [this] { statement.Check(); }};
+  detail::PlanWorkScope plan_work_scope{plan_work};
   const TableResolver* table_resolver = nullptr;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;

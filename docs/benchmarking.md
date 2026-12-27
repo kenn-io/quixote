@@ -58,8 +58,10 @@ the causes apart:
 
 We measure DuckDB, ClickHouse, chDB, DataFusion and Polars beside Quixote. Before a set of
 measurements we choose a day. Every engine runs in the newest stable release that was out by
-then, and no version changes until the set is complete. Quixote runs twice: the last release
-and one commit of `main`, so you can read before and after.
+then, and no version changes until the set is complete. A development build of DuckDB's next
+release has rows of its own beside the release, marked as what it is: many of its changes concern
+what we measure. Quixote runs twice: the last release and one commit of `main`, so you can read
+before and after.
 
 We use the Python packages, because that is what most people install. ClickHouse runs as
 `clickhouse-local`. All engines run the same SQL, except Polars: it runs only TPC-H, with
@@ -90,7 +92,7 @@ DataFusion's own clients and compare. If our script is more than 5% slower, or m
 faster, we find out why before we publish. If we know the cause and it is not our script, the
 page shows both numbers and the cause. That is the case for DataFusion: its client and its
 Python package contain different versions of a memory allocator. `clickhouse-local` is
-ClickHouse's own client, and Polars has none.
+ClickHouse's own client. Polars has none, and we compare no client with a development build.
 
 ## Files
 
@@ -208,8 +210,9 @@ DuckDB writes a reference answer for every query. Each engine must match it, dec
 and floating-point numbers within 0.001%. In a first run we check the answer that was timed.
 In a warm session we check the one of the untimed run. A wrong answer is a failure.
 
-If an engine cannot run a query, we record the query and the error and go on. The table shows
-the failure and gives that engine no total.
+If an engine cannot run a query, we record the query and the error and go on with its next one. The
+table shows the failure and the times of the other queries, and gives that engine no total. To compare it
+with the others, the table per query has a second total, over the queries that every engine ran.
 
 ## From a run to the page
 

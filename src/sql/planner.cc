@@ -62,6 +62,8 @@ struct JoinInputs {
   Position pos{};
   bool was_full = false;  // written as FULL JOIN; WHERE needs fewer of its rows
   std::optional<Query> joined;
+  // The columns as the join made them. PlanUnnestJoin gives those of the relation other names and another order.
+  std::vector<ColumnRef> columns;
 };
 
 // ============================================================================
@@ -1311,12 +1313,13 @@ std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation
 }
 
 // Join the two inputs of an outer join (LEFT / RIGHT / FULL) or of a USING or NATURAL join. When it is
-// planned `again`, its columns keep their physical names.
-Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnRef>* again = nullptr) {
+// planned again, its columns keep their physical names.
+Relation PlanJoin(PlannerState& st, JoinInputs source) {
   Relation left = source.inputs[0], right = source.inputs[1];
   const struct { JoinType join_type; Position pos; } ref{*source.type, source.pos};
   const auto remember = [&](Relation out) {
     source.joined = out.query;
+    source.columns = out.columns;
     out.inputs = std::make_shared<const JoinInputs>(std::move(source));
     return out;
   };
@@ -1385,7 +1388,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
     for (const auto& up : pairs) {
       const auto& lc = left.columns[up.l_idx];
       const auto& rc = right.columns[up.r_idx];
-      std::string merged_p = again ? (*again)[out_cols.size()].physical : st.FreshCol("__c");
+      std::string merged_p = source.columns.empty() ? st.FreshCol("__c") : source.columns[out_cols.size()].physical;
       Expr l_cast = lc.untyped_null ? LitNull(up.common) : SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
       Expr r_cast = rc.untyped_null ? LitNull(up.common) : SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
       const bool merged_untyped = lc.untyped_null && rc.untyped_null;
@@ -1626,6 +1629,28 @@ struct PlacedConditions {
   std::vector<ExprAst> above;
 };
 
+// The names and the order of `known` for columns that are among them. A join that is planned again from its inputs has
+// those that it had before PlanUnnestJoin changed them.
+void KeepNames(std::vector<ColumnRef>& columns, const std::vector<ColumnRef>& known) {
+  const auto take = [](ColumnRef& c, const ColumnRef& from) {
+    c.folded_name = from.folded_name;
+    c.folded_qualifier = from.folded_qualifier;
+  };
+  if (std::ranges::equal(columns, known, {}, &ColumnRef::physical, &ColumnRef::physical)) {
+    for (size_t i = 0; i < columns.size(); ++i) take(columns[i], known[i]);
+    return;
+  }
+  std::unordered_map<std::string_view, size_t> places;
+  for (size_t i = 0; i < known.size(); ++i) places.emplace(known[i].physical, i);
+  const auto place = [&](const ColumnRef& c) {
+    const auto found = places.find(c.physical);
+    return found == places.end() ? known.size() : found->second;
+  };
+  std::ranges::stable_sort(columns, {}, place);
+  for (auto& c : columns)
+    if (const auto at = place(c); at < known.size()) take(c, known[at]);
+}
+
 // A condition goes below the join `rel` where that gives the same rows and no new error. Those in `later`
 // still have to hold further up, so they only tell which rows the join need not keep. An outer join
 // that keeps none becomes inner joins, which hold the conditions themselves.
@@ -1670,8 +1695,8 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     const auto& side = source.inputs[keeps[1] ? 1 : 0].columns;
     for (size_t i = 0; i < source.using_columns.size(); ++i) {
       const auto* c = ResolveColumn(side, "", source.using_columns[i], source.pos);
-      if (c->type == rel.columns[i].type && !c->untyped_null && !c->type.is_floating())
-        merged.emplace(rel.columns[i].physical, c->physical);
+      if (c->type == source.columns[i].type && !c->untyped_null && !c->type.is_floating())
+        merged.emplace(source.columns[i].physical, c->physical);
     }
   }
 
@@ -1719,6 +1744,7 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
       conditions->clear();
     }
     source = std::move(inner);
+    for (auto& input : source.inputs) KeepNames(input.columns, rel.columns);
   }
   return out;
 }
@@ -1742,8 +1768,9 @@ Relation PlanPlaced(PlannerState& st, const Relation& rel, PlacedConditions plac
   auto& [source, below, above] = placed;
   for (size_t side = 0; side < 2; ++side)
     if (!below[side].empty()) source.inputs[side] = FilterRelation(st, std::move(source.inputs[side]), std::move(below[side]));
-  Relation out = source.type ? PlanJoin(st, std::move(source), &rel.columns)
+  Relation out = source.type ? PlanJoin(st, std::move(source))
                              : PlanInnerJoins(st, std::move(source.inputs), std::move(source.on));
+  KeepNames(out.columns, rel.columns);
   for (const auto& p : above) out.query = out.query.Filter(BindCondition(st, p, out.columns));
   return out;
 }
@@ -1758,7 +1785,11 @@ Relation FilterRelation(PlannerState& st, Relation rel, std::vector<ExprAst> pre
     std::vector<ExprAst> above;
     for (auto& p : preds)
       (IsNonThrowingBound(rel.columns, BindCondition(st, p, rel.columns)) ? conditions : above).push_back(std::move(p));
-    if (above.size() < preds.size()) rel = PlanInnerJoins(st, joins->inputs, std::move(conditions));
+    if (above.size() < preds.size()) {
+      Relation again = PlanInnerJoins(st, joins->inputs, std::move(conditions));
+      KeepNames(again.columns, rel.columns);
+      rel = std::move(again);
+    }
     preds = std::move(above);
   }
   for (const auto& p : preds) rel.query = rel.query.Filter(BindCondition(st, p, rel.columns));
@@ -2574,6 +2605,22 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
       .Sort({{rank}}).Select(std::move(output));
 }
 
+// Whether something in the arguments of an aggregate can fail for a row, other than a number that becomes too large. Not
+// asked of the plan of the grouping, where an aggregate such as count(DISTINCT x) has several steps.
+bool ArgumentsCanFail(const std::vector<ColumnRef>& columns, const AggBinding& aggregate) {
+  Schema schema;
+  for (const auto& c : columns) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto input = detail::BindInput(schema);
+  const auto can_fail = [&](const auto& part) {
+    if (!part) return false;
+    const auto plan = detail::BindSelect(input, {detail::ExprAccess::Share(part)});
+    return std::ranges::any_of(plan.values, [](const auto& value) { return detail::CanFailOnAnyRow(*value, detail::Overflow::Accepted); });
+  };
+  const auto& call = *detail::ExprAccess::Get(aggregate.agg_expr).left;  // beneath Alias
+  return can_fail(call.left) || can_fail(call.right) || can_fail(call.otherwise) ||
+         std::ranges::any_of(call.fields, [&](const auto& field) { return can_fail(field.second); });
+}
+
 // Groups below the joins that only look up what describes a group, and joins
 // those tables to the groups afterwards. `SELECT c.id, c.name, sum(o.amount)
 // FROM orders o JOIN customer c ON o.cust = c.id GROUP BY c.id, c.name` then
@@ -2588,7 +2635,11 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
 //     group finds the same row or none, and grouping by those columns and the
 //     keys that are left splits the rows exactly as before;
 //   - no key from the looked-up input is floating-point or nested: it now comes
-//     out as stored, and grouping would have folded -0.0 into 0.0.
+//     out as stored, and grouping would have folded -0.0 into 0.0;
+//   - nothing in the arguments of the aggregates can fail, as a cast of a text
+//     can: the grouping now also computes them for rows that the join drops. A
+//     product that becomes too large is an error there, although no row needs
+//     it. Else sum(a * b) would have to group every row of the join.
 // A group whose lookup finds nothing is dropped by the inner join, as its rows
 // were before. Joins are taken out from the top while that holds.
 //
@@ -2669,6 +2720,7 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
   // Group the rows that are left by the columns still needed from them.
   const std::vector<std::string> keys(needed.begin(), needed.end());
   if (!grouped) {
+    if (std::ranges::any_of(genv.aggs, [&](const auto& aggregate) { return ArgumentsCanFail(rel.columns, aggregate); })) return std::nullopt;
     const Relation& rows = lookups.back().join.fact;
     const auto determined = DeterminedColumns(rows, keys);
     std::vector<Expr> compared, values;
@@ -3090,8 +3142,34 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   // 3. Determine whether grouping/aggregation applies.
   std::vector<ExprAst> resolved_group_by;
   if (sel.group_by_all) {
+    // A subquery that reads a column of these rows is a key like that column. One that reads their groups is not.
+    const auto subquery_reads_row = [&](ExprAst expr) {
+      // Inside of a subquery, `rel` also has columns of the query around it. They have one value for each group and make no
+      // key, so NULL stands for them here. `rel.columns` stays whole, because the planner remembers what a FROM reads.
+      const bool reads_around = rows && MapColumnsFurtherIn(expr, [&](const ExprAst& c) -> std::optional<ExprAst> {
+        const auto& around = rows->domain.rel.columns;
+        const auto found = std::ranges::find(around, c.physical, &ColumnRef::physical);
+        if (found == around.end()) return std::nullopt;
+        ExprAst null;
+        null.kind = ExprKind::Null;
+        null.pos = c.pos;
+        return CastTo(std::move(null), found->type, c.pos);
+      });
+      bool reads_row = false, groups = false;
+      ForEachSubquery(expr, [&](const ExprAst& ast) {
+        const bool reads = ReadsOuter(st, ast.subquery, rel.columns);
+        reads_row = reads_row || reads;
+        if (!reads && !reads_around) return;
+        (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+          reads_row = true;  // further in, where ReadsOuter does not look
+          groups = groups || IsAggregateCall(part) || IsGroupingCall(part);
+          return std::nullopt;
+        });
+      });
+      return reads_row && !groups;
+    };
     for (const auto& it : items) {
-      if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr))) continue;
+      if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr) && !subquery_reads_row(it.expr))) continue;
       if (ContainsWindow(it.expr)) {
         Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
       }

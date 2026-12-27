@@ -512,8 +512,9 @@ is special about some of them.
   such as `&` need `18446744073709551615::UBIGINT`.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
-  `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
-  before it runs. Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
+  `CASE`, `VALUES` and arithmetic, but in a division it is a `DOUBLE`, or a `FLOAT` beside a
+  `FLOAT`: `1 / '2.5'` is 0.4. If it cannot be converted, the statement fails before it runs.
+  Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
 - Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
@@ -705,7 +706,9 @@ specification under `QUALIFY`.
 ### Grouping and aggregates
 
 - `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list
-  that references an input column outside subqueries. Unlike DuckDB, an
+  that references an input column, also from inside a subquery. If you list the
+  keys yourself, give a subquery by its position or alias, as in `GROUP BY 1`. A
+  repeated subquery does not count as the same key. Unlike DuckDB, an
   expression that combines a grouped key with an aggregate (such as
   `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
   selected.
@@ -806,6 +809,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   product of their row counts. Comparisons of numbers, dates and times are much
   faster there than functions and texts. The join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.
+  A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
+  condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
+  same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in
+  place of an `ANTI JOIN`.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
@@ -822,7 +829,9 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
-  without the word.
+  without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
+  a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
+  made.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
@@ -887,7 +896,10 @@ order of the list says nothing about the order in which they happen:
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
   join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
-  joins, aggregates, and subqueries.
+  joins, aggregates, and subqueries. A column that can fail, such as a cast from
+  text or a division, can stay: `SELECT id, row_number() OVER (ORDER BY id)
+  FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` fails for a text that is no
+  number, although nobody reads `v`. Leave such a column out of the subquery.
 - **Predicate pushdown and constant folding.** Folds constant scalar expressions
   during binding (sizing bare integer literals by their significant digits in
   decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into

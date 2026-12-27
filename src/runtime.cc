@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "runtime.h"
+#include "made_once.h"
 #include "profile.h"
 #include "active_statement.h"
 #include "query.h"
@@ -55,8 +56,7 @@ bool IsCancellation(const std::exception_ptr& error) noexcept {
 // Copies share the text, so a query can fail with one when no memory is left. Never destroyed: a thread can
 // cancel until the end.
 const EngineError& QueryCancelled() {
-  static const auto& error = *new EngineError(ErrorCode::Cancelled, "query cancelled");
-  return error;
+  return MadeOnce([] { return EngineError(ErrorCode::Cancelled, "query cancelled"); });
 }
 }  // namespace
 

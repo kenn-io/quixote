@@ -2,7 +2,7 @@
 type: Guide
 title: "Vortex"
 description: "Read and write Vortex files with a source build that enables Vortex."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T09:42:53Z" }
 ---
 
 # Vortex
@@ -58,6 +58,9 @@ with SQL, returning two rows: west with 200 and east with 120.
   files and a pattern such as `sales/*.vortex` for the files that match, both in
   sorted path order. Quixote rejects a file whose resolved path has one of
   `*?[]{}` in it. Keep files unchanged while any query refers to them.
+- **Damaged files.** Damaged data in a file can end the whole process, because Vortex
+  then stops it and does not report an error. Read a file that may be damaged in a process
+  of its own.
 - **Schemas.** Each selected column must have the same name and type in every
   file, and selecting all columns requires the same column set. If a file has an
   unsupported column such as a decimal of 256 bits, select the other columns

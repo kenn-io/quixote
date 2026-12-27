@@ -1654,6 +1654,7 @@ std::pair<Type, Expr> CastField(const detail::ExprNode& node, const Type& from, 
 // start. An INTEGER that is NULL could not become a DATE.
 Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
   detail::CheckStack();
+  detail::ChargePlanWork();
   if (HasNoType(untyped)) return RewriteUntypedNullExpr(expr, type);
   const auto cast = [&](const Expr& value) { return detail::ExprAccess::SqlCast(value, type, try_cast); };
   if (!untyped) return cast(expr);
@@ -1804,6 +1805,7 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
 
 Expr RewriteUntypedNullExpr(Expr expr, Type target) {
   detail::CheckStack();
+  detail::ChargePlanWork();
   const auto& node = detail::ExprAccess::Get(expr);
   switch (node.op) {
     case detail::Op::TypedNull:
@@ -2120,7 +2122,12 @@ static std::optional<Expr> LookUpConstantKey(const BoundVal& map, const BoundVal
 }
 
 // The item that a map has for a key.
-static BoundVal MapItem(PlannerState& st, const BoundVal& map, BoundVal key, Position pos) {
+static BoundVal MapItem(PlannerState& st, BoundVal map, BoundVal key, Position pos) {
+  // Beside a number, true is 1 and false is 0. As a BOOLEAN, the number 2 would be true.
+  if (map.type.key_field().type == Type::Boolean && IsNumeric(key.type) && !key.is_untyped_null) {
+    const auto numbers = Type::Map(Type::Int8, map.type.item_field().type);
+    map = CastTo(st, std::move(map), numbers, pos, false);
+  }
   const auto &type = map.type.key_field().type, &item = map.type.item_field().type;
   if (!key.is_untyped_null) {
     // Keys that are written as numbers are BIGINT, which has all smaller integers.
@@ -2180,6 +2187,11 @@ static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, 
 
 // Whether a list contains a value.
 Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  // As in MapItem().
+  if (list.type.is_list() && list.type.value_field().type == Type::Boolean && IsNumeric(value.type) && !value.is_untyped_null) {
+    const auto numbers = list.type.offset_width() == 8 ? Type::LargeList(Type::Int8) : Type::List(Type::Int8);
+    list = CastTo(st, std::move(list), numbers, pos, false);
+  }
   // IN does not know the answer if there is a NULL, but a list does not contain it.
   if (auto in = InConstants(st, value, list, true, pos)) return std::move(*in);
   const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
@@ -3498,9 +3510,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
-        // The rules below go by the types. So a quoted number gets the type of the other one first.
-        if (IsQuotedStringLiteral(l) && IsNumeric(r.type)) l = CoerceTo(st, std::move(l), r.type, ast.pos);
-        if (IsQuotedStringLiteral(r) && IsNumeric(l.type)) r = CoerceTo(st, std::move(r), l.type, ast.pos);
+        // The rules below go by the types. So a quoted number gets the type of the other one first, or the one that a
+        // division computes in: 1 / '2.5' is not 1 / 3.
+        const auto quoted_as = [&](const Type& other) { return op != "/" || other == Type::Float32 ? other : Type::Float64; };
+        if (IsQuotedStringLiteral(l) && IsNumeric(r.type)) l = CoerceTo(st, std::move(l), quoted_as(r.type), ast.pos);
+        if (IsQuotedStringLiteral(r) && IsNumeric(l.type)) r = CoerceTo(st, std::move(r), quoted_as(l.type), ast.pos);
         // DATE - DATE is a number of days. DATE plus or minus an integer is the
         // date that many days away; an integer minus a date has no meaning.
         if ((op == "+" || op == "-") && (l.type.is_date() || r.type.is_date())) {

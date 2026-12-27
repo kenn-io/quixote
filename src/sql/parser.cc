@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/ast.h"
 #include "cast_text.h"
+#include "made_once.h"
 #include "parquet/compression.h"
 #include "stack_guard.h"
 #include "sql/catalog.h"
@@ -398,13 +399,13 @@ class Parser {
   }
 
   static bool IsAliasStopKeyword(std::string_view kw) {
-    static const std::unordered_set<std::string_view> stops = {
+    const auto& stops = detail::MadeOnce([] { return std::unordered_set<std::string_view>{
         "select", "from", "where", "group", "having", "order", "limit", "offset", "fetch",
         "union", "intersect", "except", "join", "inner", "left", "right", "full",
         "cross", "semi", "anti", "natural", "on", "using", "into", "values", "set",
         "when", "then", "else", "end", "and", "or", "window", "qualify", "as",
         "asc", "desc", "nulls", "over", "filter", "to", "format",
-    };
+    }; });
     return stops.count(kw) > 0;
   }
 
@@ -1623,10 +1624,10 @@ class Parser {
   // Whether token k is an operator or starts a join or alias, so that the word before it
   // is a column or table called "from" or "table".
   bool AtContinuation(size_t k) const {
-    static const std::unordered_set<std::string_view> words = {
+    const auto& words = detail::MadeOnce([] { return std::unordered_set<std::string_view>{
         "and", "or", "not", "is", "isnull", "notnull", "in", "like", "ilike", "between", "similar", "as",
         "join", "inner", "left", "right", "full", "cross", "semi", "anti", "natural",
-    };
+    }; });
     return Peek(k).kind == TokKind::Ident && words.count(Peek(k).folded) > 0;
   }
 

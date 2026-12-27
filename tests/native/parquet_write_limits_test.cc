@@ -4,14 +4,17 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "array_fixture.h"
+#include "parquet/write.h"
 #include "parquet_compare.h"
 #include "run_test.h"
 #include "runtime_factory.h"
@@ -23,6 +26,7 @@
 
 using namespace quixote;
 using namespace std::string_literals;
+using quixote::detail::parquet_write::PageBytes;
 
 namespace {
 namespace format = quixote::detail::parquet_format;
@@ -38,6 +42,10 @@ struct Limits {
   }
   const format::ColumnChunk& chunk(size_t group = 0, size_t column = 0) const { return footer.row_groups.at(group).columns.at(column); }
   const format::Statistics& group(size_t group = 0, size_t column = 0) const { return chunk(group, column).meta_data.statistics; }
+  // How many pages a column has.
+  size_t CountPages(size_t column) const {
+    return Read<format::OffsetIndex>(static_cast<size_t>(chunk(0, column).offset_index_offset)).page_locations.size();
+  }
   format::ColumnIndex pages() const { return Read<format::ColumnIndex>(static_cast<size_t>(chunk().column_index_offset)); }
 
   template <class T>
@@ -245,6 +253,47 @@ void Pages(Files& files) {
     CHECK(files.Write(texts, Type::Utf8, {.page_rows = 1}).pages().boundary_order == order);
 }
 
+// Rows of about 4 KiB, with a limit of 64 KiB for each page. In the file, all 20 would fit on one page. A short column beside them keeps its
+// single page, also inside of the same struct.
+void PagesOfLongValues(Files& files) {
+  struct Limit { const uint64_t before = PageBytes().exchange(64 << 10); ~Limit() { PageBytes() = before; } } limit;
+  CHECK(limit.before == 16 << 20);
+  for (const auto& [value, right, want] : std::vector<std::tuple<std::string, std::string, std::vector<size_t>>>{
+           {"repeat('a', 4096) || i", "x = repeat('a', 4096) || i", {1, 2}},
+           {"struct_pack(n := i, long := repeat('b', 4096) || i)", "x.n = i AND x.long = repeat('b', 4096) || i", {1, 1, 2}},
+           {"range(i, i + 400)", "len(x) = 400 AND x[1] = i AND x[400] = i + 399", {1, 2}},
+           // Empty texts and lists have no bytes of their own, but each has a length or its levels.
+           {"string_split(repeat(',', 799), ',')", "len(x) = 800 AND x[800] = ''", {1, 2}},
+           {"CAST([" + Times(3999, "[], ") + "[]] AS BIGINT[][])", "len(x) = 4000 AND len(x[4000]) = 0", {1, 2}}}) {
+    // The writer gets the rows in two batches, and the first has only one.
+    const auto rows = [&](const std::string& range) { return "SELECT i, " + value + " AS x FROM range(" + range + ") AS r(i)"; };
+    const auto limits = files.Write(files.session.Sql(rows("1") + " UNION ALL " + rows("1, 20")), {});
+    std::vector<size_t> pages;
+    for (size_t column = 0; column < want.size(); ++column) pages.push_back(limits.CountPages(column));
+    CHECK(pages == want && limits.footer.row_groups.size() == 1);
+    CHECK(files.Ask("SELECT count(*) AS n FROM t WHERE " + right).rows == std::vector<std::string>{"20"});
+  }
+}
+
+// If all lists are empty, what is inside of them can have no buffer at all, as in an array of Arrow without elements.
+void ListsWithoutValues(Files& files) {
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1 << 20);
+  for (const auto& inner : {Type::Utf8, Type::List({"item", Type::Utf8, true, {}}), Type::Struct({{"a", Type::List({"item", Type::Utf8, true, {}}), true, {}}})}) {
+    const Schema schema{{{"x", Type::List({"item", inner, true, {}}), true, {}}}, {}};
+    auto offsets = detail::MutableBuffer::Allocate(budget, 3 * sizeof(int32_t));
+    std::memset(offsets.data(), 0, offsets.size());
+    detail::Column lists({}, {}, 0, 0, std::move(offsets).Freeze());
+    const std::function<detail::Column(const Type&)> without = [&](const Type& type) {
+      detail::Column column;
+      if (type.is_nested()) column.children = detail::NestedColumns::Make(budget, type, 0, [&](size_t i) { return without(type.fields()[i].type); });
+      return column;
+    };
+    lists.children = detail::NestedColumns::Make(budget, schema.fields[0].type, 0, [&](size_t) { return without(inner); });
+    files.Write(files.session.FromTable(Table::FromBatches(schema, {detail::MakeBatch(budget, schema, 2, std::span(&lists, 1))})), {});
+    CHECK(RowsOf(files.Scan().Collect()) == (std::vector<std::string>{"[]", "[]"}));
+  }
+}
+
 // With a sorted key, the limits tell a grouping which keys end inside of a row group. One that goes on in the next has to wait. The
 // engine only looks at this if the sum in the condition is the only aggregate.
 void SortedKeys(Files& files) {
@@ -275,6 +324,8 @@ int main() {
     RUN(LongValues(files));
     RUN(NoUpperLimit(files));
     RUN(Pages(files));
+    RUN(PagesOfLongValues(files));
+    RUN(ListsWithoutValues(files));
     RUN(SortedKeys(files));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

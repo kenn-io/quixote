@@ -693,13 +693,13 @@ void PartialPushdown(const Session& s, const TempDir& dir) {
     (void)Scan(s, {a}, 2, std::nullopt, vx::Pushdown::Always).Filter(mixed).Collect();
   }, ErrorCode::NotImplemented, "Vortex cannot evaluate");
 
-  // An AND evaluates both arms, but separate filters run in order. Moving a
-  // later condition past checked arithmetic would hide the error on id 0.
+  // A division by zero counts only in a row that all conditions keep, whatever their order. Alone it fails.
   const auto positive = id.Greater(Lit(int64_t{0}));
   const auto checked = Lit(int64_t{4}).IntDivide(id).Greater(Lit(int64_t{1}));
   const auto scan = Scan(s, {a}, 2);
-  ExpectThrows([&] { (void)scan.Filter(positive.And(checked)).Collect(); }, ErrorCode::Invalid, "division by zero");
-  ExpectThrows([&] { (void)scan.Filter(checked).Filter(positive).Collect(); }, ErrorCode::Invalid, "division by zero");
+  CHECK(Int64s(scan.Filter(positive.And(checked)).Select({id}).Collect(), 0) == (std::vector<Cell>{1, 2}));
+  CHECK(Int64s(scan.Filter(checked).Filter(positive).Select({id}).Collect(), 0) == (std::vector<Cell>{1, 2}));
+  ExpectThrows([&] { (void)scan.Filter(checked).Collect(); }, ErrorCode::Invalid, "division by zero");
   const auto computed = scan.Filter(positive).Filter(checked).Select({id}).Collect({.profile = true});
   CHECK(Int64s(computed, 0) == (std::vector<Cell>{1, 2}));
   const auto profile = computed.profile();

@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks import clients, conditions, first_run, kept_queries
+from benchmarks.engines import DUCKDB_DEV
 from benchmarks.tpch import cpus
 
 FIRST, WARM = conditions.FIRST_RUN, conditions.WARM_SESSION
@@ -286,7 +287,7 @@ def test_a_suite_starts_first_runs_through_the_driver(benchmark: str, tmp_path: 
     args = argparse.Namespace(condition=FIRST, data_dir=tmp_path, runs=3, io_threads="default", memory_limit="default",
                               query_memory_limit="default", max_spill_bytes="none", build_dir=tmp_path, queries=None)
     count = {"tpch": 22, "clickbench": 43}[benchmark]
-    for engine in ("duckdb", "quixote-sql-open"):
+    for engine in ("duckdb", "duckdb-dev", "quixote-sql-open"):
         cmd, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
         driver, runner = cmd[:cmd.index("--")], cmd[cmd.index("--") + 1:]
         assert "benchmarks/first_run.py" in driver and driver[driver.index("--runs") + 1] == "3"
@@ -295,7 +296,10 @@ def test_a_suite_starts_first_runs_through_the_driver(benchmark: str, tmp_path: 
         assert not {"--runs", "--queries", "--out", "--one-runtime"} & set(runner)
         args.condition = WARM
         warm, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
-        assert "benchmarks/first_run.py" not in warm and ("--one-runtime" in warm) == (engine != "duckdb")
+        assert "benchmarks/first_run.py" not in warm and ("--one-runtime" in warm) == (engine == "quixote-sql-open")
+        # Only the development build replaces the version that the script pins.
+        for command in (runner, warm):
+            assert [word for word in command if word.startswith("duckdb==")] == ([DUCKDB_DEV] if engine == "duckdb-dev" else [])
         args.condition = FIRST
 
 
