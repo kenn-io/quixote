@@ -9,7 +9,7 @@ from pathlib import Path
 import statistics
 import sys
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 from benchmarks.dbops.spec import ALL_DATA_SETS, Query, queries_of
 
@@ -53,7 +53,7 @@ def chosen_queries(dataset: str, names: str | None) -> Sequence[Query]:
     return [q for q in queries if q.id in wanted]
 
 
-def measure(engine: Engine, name: str, version: str, args: argparse.Namespace, settings: dict[str, object]) -> None:
+def measure(engine: Engine, name: str, version: str, args: argparse.Namespace, settings: dict[str, Any]) -> None:
     manifest = json.loads((args.data_dir / "manifest.json").read_text())
     data = ALL_DATA_SETS[manifest["dataset"]]
     loaded, answers = {}, []
@@ -62,7 +62,7 @@ def measure(engine: Engine, name: str, version: str, args: argparse.Namespace, s
         engine.load(table, args.data_dir / f"{table}.parquet")
         loaded[table] = (time.perf_counter() - began) * 1e3
     for query in chosen_queries(data.name, args.queries):
-        entry: dict[str, object] = {"query": query.id}
+        entry: dict[str, Any] = {"query": query.id}
         times = []
         try:
             for _ in range(args.runs + 1):
@@ -73,18 +73,30 @@ def measure(engine: Engine, name: str, version: str, args: argparse.Namespace, s
                 times.append((time.perf_counter() - began) * 1e3)
                 if entry.setdefault("rows", rows) != rows:
                     raise RuntimeError(f"{entry['rows']} rows at first and {rows} later")
-            entry |= {"first_ms": times[0], "runs_ms": times[1:], "median_ms": statistics.median(times[1:] or times)}
+            entry |= times_of(times, rows)
             if args.answers:
                 args.answers.mkdir(parents=True, exist_ok=True)
                 engine.save(args.answers / f"{query.id}.parquet")
         except Exception as error:  # One query that fails leaves the others their times.
             entry["error"] = f"{type(error).__name__}: {str(error).splitlines()[0][:300]}"
         answers.append(entry)
+    write_report(args, name, version, settings, loaded, answers)
+
+
+def times_of(times: list[float], rows: int) -> dict[str, Any]:
+    """The first run of a query, and the later ones, in milliseconds."""
+    return {"rows": rows, "first_ms": times[0], "runs_ms": times[1:], "median_ms": statistics.median(times[1:] or times)}
+
+
+def write_report(args: argparse.Namespace, name: str, version: str, settings: dict[str, Any],
+                 loaded: dict[str, float], answers: list[dict[str, Any]]) -> None:
+    manifest = json.loads((args.data_dir / "manifest.json").read_text())
+    for entry in answers:
         shown = entry.get("error") or f"{entry['median_ms']:9.1f} ms, first {entry['first_ms']:9.1f} ms, {entry['rows']:,} rows"
-        print(f"{query.id:>4} {shown}", file=sys.stderr, flush=True)
+        print(f"{entry['query']:>4} {shown}", file=sys.stderr, flush=True)
     failed = [entry["query"] for entry in answers if "error" in entry]
     report = {
-        "benchmark": "dbops", "dataset": data.name, "tables": manifest["tables"], "engine": name, "version": version,
+        "benchmark": "dbops", "dataset": manifest["dataset"], "tables": manifest["tables"], "engine": name, "version": version,
         "threads": args.threads, "types": args.types, "runs": args.runs, "settings": settings,
         "load_ms": loaded, "queries": answers, "failed": failed,
         "total_median_ms": None if failed else sum(entry["median_ms"] for entry in answers),

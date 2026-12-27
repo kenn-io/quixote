@@ -21,6 +21,7 @@ import math
 from pathlib import Path
 import re
 import sys
+from typing import Any
 
 import duckdb
 
@@ -35,7 +36,7 @@ FRACTIONS = {"FLOAT", "DOUBLE"}
 TOLERANCE = 1e-9  # Relative. The order in which threads add up fractions changes the last digits.
 
 
-def fingerprint(con: duckdb.DuckDBPyConnection, source: str, columns: list[tuple[str, bool]]) -> list[object]:
+def fingerprint(con: duckdb.DuckDBPyConnection, source: str, columns: list[tuple[str, bool]]) -> list[Any]:
     """`columns` are the names on this side and whether each is a fraction, by place."""
     exact = [f'"{name}"' for name, fraction in columns if not fraction]
     row = f"hash({', '.join(f'{name}::VARCHAR' for name in exact)})" if exact else "0::UBIGINT"

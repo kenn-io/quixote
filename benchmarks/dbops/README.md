@@ -39,16 +39,29 @@ There are eight sets for each number of rows:
 
 ## Run it
 
-```bash
+Make the data, and ask every engine in three rounds. The first round also checks all answers:
+
+```sh
 uv run --no-project benchmarks/dbops/generate.py --out-dir /dev/shm/dbops --rows 1e7
+uv run --no-sync python benchmarks/dbops/suite.py --data-dir /dev/shm/dbops --rows 1e7 \
+  --out-dir build/dbops-results --threads 8 --rounds 3
+```
+
+The tables are then in `build/dbops-results/tables.md`. The folder with the data should be in memory
+too, because the answers go there while they are checked. ClickHouse needs its own client;
+[Query measurements](../README.md) says how to get it.
+
+One engine and one data set, with the check:
+
+```sh
 uv run --no-sync python benchmarks/dbops/bench_quixote.py \
   --data-dir /dev/shm/dbops/grouping-1e7-k100 --threads 8 --answers /dev/shm/answers --out quixote-8t.json
 uv run --no-sync python benchmarks/dbops/check.py \
   --data-dir /dev/shm/dbops/grouping-1e7-k100 --answers /dev/shm/answers
 ```
 
-`bench_duckdb.py`, `bench_datafusion.py`, `bench_polars.py` and `bench_chdb.py` take the same options
-and run with `uv run --no-project`.
+The scripts of the other engines take the same options. All but the one for ClickHouse run with
+`uv run --no-project`.
 
 `check.py` lets DuckDB answer each query again and compares. DuckDB's own answers count as checked
 when another engine agrees with them.
@@ -56,7 +69,7 @@ when another engine agrees with them.
 ## What we do as the original does
 
 - Loading is not part of the time of a query. The report has it as a number of its own.
-- An engine keeps the whole answer in memory. DuckDB and chDB write it into a table, and Quixote,
+- An engine keeps the whole answer in memory. DuckDB, chDB and ClickHouse write it into a table, and Quixote,
   DataFusion and Polars keep it as they made it. The joins have about as many rows in the answer as
   in `x`, so fetching them in one common format would mostly measure the conversion.
 - The report has the first run of each query and the later ones.
@@ -68,14 +81,15 @@ when another engine agrees with them.
   as in our warm sessions, and show the first run beside it.
 - **Types.** It lets each engine choose. Here every engine gets the same plain types first. With
   `--types own` it gets those that its makers chose for db-benchmark, and we compare with the faster of
-  the two: ENUM for texts with few values in DuckDB, LowCardinality in chDB, Categorical in Polars,
+  the two: ENUM for texts with few values in DuckDB, LowCardinality in chDB and ClickHouse, Categorical in Polars,
   dictionaries in DataFusion. We leave out one choice, 32-bit fractions for `v3` in DuckDB, because
   they cannot hold its digits.
 - **The same function for all.** For the standard deviation, some scripts of the original use the
   formula for a sample and others the one for a whole population. We use the one for a sample
   everywhere, and an exact median.
 - **Tables in memory.** Polars reads a mapped file in the original, and chDB uses MergeTree tables,
-  which are files. Here all tables are in memory. chDB has `--storage merge-tree` for comparison.
+  which are files. Here all tables are in memory. The scripts of chDB and ClickHouse have
+  `--storage merge-tree` for comparison.
 
 ## A billion rows
 

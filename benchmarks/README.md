@@ -277,6 +277,13 @@ build/duckdb-dev/bin/python benchmarks/tpch/bench_duckdb.py \
   --data-dir build/tpch-data/sf10-v2 --out duckdb-dev-v2.json
 ```
 
+## Grouping and joining tables in memory
+
+[`dbops/`](dbops/README.md) asks every engine the questions of db-benchmark, ten about grouping and
+five about joins, on data of our own. Its tables are in the memory of the engines, so it shows what
+the two suites above cannot: what an engine does with rows that it holds itself. It has a generator,
+a suite that runs in rounds, and a check of every answer.
+
 ## Numeric grouping
 
 `group_probe ENGINE ROWS CARDINALITY WORKERS CONTEXTS ITERATIONS SKEW` compares

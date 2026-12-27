@@ -23,6 +23,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -226,7 +227,7 @@ def generate(data: DataSet, out_dir: Path, threads: int) -> None:
             write_grouping(data, folder / "g.parquet", pool, threads)
         else:
             write_join(data, folder, pool, threads)
-    files = {}
+    files: dict[str, dict[str, Any]] = {}
     for name in data.tables:
         path = folder / f"{name}.parquet"
         with path.open("rb") as file:

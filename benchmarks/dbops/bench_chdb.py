@@ -28,42 +28,31 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.dbops import harness
+from benchmarks.dbops import clickhouse, harness
+from benchmarks.dbops.clickhouse import MEMORY, MERGE_TREE
 from benchmarks.dbops.spec import Query
-
-# The exact functions of ClickHouse for what the SQL of the others means.
-DIALECT = (("median(v3)", "quantileExactInclusive(0.5)(v3)"), ("stddev_samp(v3)", "stddevSamp(v3)"))
-MEMORY, MERGE_TREE = "memory", "merge-tree"
 
 
 class ChDB:
     def __init__(self, threads: int, types: str, storage: str, folder: str) -> None:
         self.types, self.storage = types, storage
         self.session = session.Session(folder)
-        for setting in (f"max_threads = {threads}", f"max_insert_threads = {threads}", "join_use_nulls = 1"):
-            self.session.query(f"SET {setting}")
+        for setting in clickhouse.settings(threads):
+            self.session.query(setting)
 
     def load(self, table: str, path: Path) -> None:
-        columns = "*"
-        if self.types == harness.OWN:
-            casts = ", ".join(f"CAST({name}, 'LowCardinality(Nullable(String))') AS {name}" for name in harness.key_columns(table))
-            columns = f"* REPLACE ({casts})"
-        engine = "Memory" if self.storage == MEMORY else "MergeTree ORDER BY tuple()"
-        self.session.query(f"CREATE TABLE {table} ENGINE = {engine} AS SELECT {columns} FROM file('{path}', Parquet)")
+        self.session.query(clickhouse.load(table, path, self.types, self.storage))
 
     def run(self, query: Query) -> int:
-        sql = query.sql
-        for theirs, ours in DIALECT:
-            sql = sql.replace(theirs, ours)
-        self.session.query(f"CREATE TABLE answer ENGINE = Memory AS {sql}")
+        self.session.query(clickhouse.answer(query))
         # The engine knows this number without reading the table.
         return int(str(self.session.query("SELECT count() FROM answer")).strip())
 
     def forget(self) -> None:
-        self.session.query("DROP TABLE IF EXISTS answer SYNC")
+        self.session.query(clickhouse.FORGET)
 
     def save(self, path: Path) -> None:
-        self.session.query(f"SELECT * FROM answer INTO OUTFILE '{path}' TRUNCATE FORMAT Parquet")
+        self.session.query(clickhouse.save(path))
 
 
 def main() -> None:
