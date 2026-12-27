@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "array_fixture.h"
 #include "kernels_ext.h"
@@ -1028,7 +1029,8 @@ void ReviewRegressionTests() {
     std::vector<std::optional<int64_t>> expected(40);
     std::iota(expected.begin(), expected.end(), 0);
     CHECK(catalog->Ingest(*shared, "main", "t", IntTable("x", expected), Mode::Create) == detail::DatabaseCatalog::IngestStatus::Ok);
-    const auto* first = detail::Columns(stored().batches()[0])[0].values.data();
+    const auto stored_batches = [&] { const auto table = stored(); return table.batches().size(); };
+    const auto* first = detail::Columns(FirstBatch(stored()))[0].values.data();
     std::optional<Table> older;
     for (int64_t x = 40; x < 62; ++x) {
       if (x == 50) older = stored();
@@ -1036,13 +1038,13 @@ void ReviewRegressionTests() {
       expected.emplace_back(x);
     }
     CHECK(numbers(stored()) == expected);
-    CHECK(stored().batches().size() <= 6);  // One for the first rows, and one for each bit of 22.
-    CHECK(detail::Columns(stored().batches()[0])[0].values.data() == first);
+    CHECK(stored_batches() <= 6);  // One for the first rows, and one for each bit of 22.
+    CHECK(detail::Columns(FirstBatch(stored()))[0].values.data() == first);
     CHECK(numbers(*older) == std::vector(expected.begin(), expected.begin() + 50));
     CHECK(append_rt->stats().working_live_bytes == 0 && append_rt->stats().active_reserved_bytes == 0);
     // An INSERT without rows adds no batch.
     session.Execute("INSERT INTO t SELECT x FROM t WHERE x < 0");
-    CHECK(numbers(stored()) == expected && stored().batches().size() <= 6);
+    CHECK(numbers(stored()) == expected && stored_batches() <= 6);
     // What was made from an older version of the table does not replace a newer one.
     const detail::DatabaseCatalog::Appended stale{shared->Lookup("main", "t")->version, IntTable("x", {1})};
     session.Execute("INSERT INTO t VALUES (-1)");
@@ -1059,7 +1061,7 @@ void ReviewRegressionTests() {
     session.Execute("CREATE OR REPLACE TABLE t (s VARCHAR)");
     for (const auto* text : {"'a text of 24 characters'", "'another of 24 characters'", "'x'", "'y'"})
       session.Execute(std::string("INSERT INTO t VALUES (") + text + ")");
-    CHECK(stored().num_rows() == 4 && stored().batches().size() == 3);
+    CHECK(stored().num_rows() == 4 && stored_batches() == 3);
   }
 
   // Sessions that append to one table at the same time lose no row, and each keeps its order.
@@ -2786,7 +2788,7 @@ void JoinOrderingAndBuildFlipTests() {
     CHECK(max_join_build_rows(fold_prof) == 2);
 
     // A constant that cannot be evaluated stays in the join's filter, so it fails only
-    // when some pair of rows joins. Filtering th_c by `z = CAST(300 AS TINYINT) OR z = 1`
+    // when some pair of rows joins and has the flag of that arm. Filtering th_c by `z = CAST(300 AS TINYINT) OR z = 1`
     // would fail although no keys match.
     s.RegisterTable("th_c", TwoIntTable("k", "z", {1}, {0}));
     s.RegisterTable("th_d", TwoIntTable("k", "flag", {2}, {1}));
@@ -2795,6 +2797,8 @@ void JoinOrderingAndBuildFlipTests() {
         "(th_c.k = d.k AND d.flag = 1 AND th_c.z = 1)";
     CHECK(s.Sql("SELECT th_c.k FROM th_c, th_d d" + unfoldable).Collect().num_rows() == 0);
     s.RegisterTable("th_d_match", TwoIntTable("k", "flag", {1}, {1}));
+    CHECK(s.Sql("SELECT th_c.k FROM th_c, th_d_match d" + unfoldable).Collect().num_rows() == 0);
+    s.RegisterTable("th_d_match", TwoIntTable("k", "flag", {1}, {99}));
     ExpectThrows([&] {
       (void)s.Sql("SELECT th_c.k FROM th_c, th_d_match d" + unfoldable).Collect();
     }, ErrorCode::Invalid);
@@ -2826,16 +2830,16 @@ void JoinOrderingAndBuildFlipTests() {
         "(th_a.k = th_b.k AND th_b.flag = 1 AND th_a.z = 1)").Collect();
     CHECK(IntValues(th_res, 0) == (std::vector<std::optional<int64_t>>{2}));
 
-    // 2. Must NOT suppress a modulo-by-zero error on a matching join pair (k=1) by
-    //    discarding it via an extracted leaf filter on th_b2.flag.
+    // 2. A modulo by zero on a matching pair (k=1) counts only if the flag does not decide alone.
     s.RegisterTable("th_a2", TwoIntTable("k", "z", {1}, {0}));
+    const std::string modulo =
+        "SELECT th_a2.k FROM th_a2, th_b2 WHERE "
+        "(th_a2.k = th_b2.k AND 10 % th_a2.z = 1 AND th_b2.flag = 99) OR "
+        "(th_a2.k = th_b2.k AND th_b2.flag = 1 AND th_a2.z = 1)";
     s.RegisterTable("th_b2", TwoIntTable("k", "flag", {1}, {0}));
-    ExpectThrows([&] {
-      (void)s.Sql(
-          "SELECT th_a2.k FROM th_a2, th_b2 WHERE "
-          "(th_a2.k = th_b2.k AND 10 % th_a2.z = 1 AND th_b2.flag = 99) OR "
-          "(th_a2.k = th_b2.k AND th_b2.flag = 1 AND th_a2.z = 1)").Collect();
-    }, ErrorCode::Invalid);
+    CHECK(s.Sql(modulo).Collect().num_rows() == 0);
+    s.RegisterTable("th_b2", TwoIntTable("k", "flag", {1}, {99}));
+    ExpectThrows([&] { (void)s.Sql(modulo).Collect(); }, ErrorCode::Invalid);
 
     // Checked join key must preserve FROM-clause join order so row k=2 (z=0) is
     // discarded by a.k = b.k before 10 % a.z = c.k executes.
@@ -2932,7 +2936,7 @@ void JoinOrderingAndBuildFlipTests() {
   }
 
   // 11. Adversarial regression guards:
-  //     (a) Extracted OR filter must NOT suppress an error in a separate join condition.
+  //     (a) Extracted OR filter must NOT suppress an error in a separate join condition, which is a key here.
   //     (b) Selective IN after EXISTS must NOT jump ahead and hide an EXISTS error.
   //     (c) Disconnected 3-way cross join (500 x 30 x 30) must stream 500 and build 30, not 900.
   //     (d) 28-level diamond CTE chain must plan in linear time via cardinality memoization.
@@ -3477,31 +3481,31 @@ void LiteralRowsFillBatches() {
 }  // namespace
 
 int main() {
-  Utf8ResultColumnFitsInt32Offsets();
-  LiteralRowsFillBatches();
-  IntervalsAndDateDiffSqlTests();
-  DeclaredPrimaryKeyTests();
-  TemporalCastAndComparisonTests();
-  CurrentDateAndTimestampTests();
-  ExtractAndDateTruncTests();
-  ParserAndDepthTests();
-  GroupingLimitTests();
-  ExpressionsAndTypedNullTests();
-  MapLiteralTests();
-  DecorrelationEdgeCaseTests();
-  JoinsPushdownAndCteTests();
-  SeriesTests();
-  SharedCatalogAndDdlTests();
-  CatalogConsistencyTests();
-  FailedRegistrationTests();
-  ReviewRegressionTests();
-  ConstantFoldingAndDecimalLiteralTests();
-  TopKUnselectedSortKeyTests();
-  EstimatesAskForTheColumnsTheyUseTests();
-  JoinOrderingAndBuildFlipTests();
-  CorrelatedAggregateDemandTests();
+  RUN(Utf8ResultColumnFitsInt32Offsets());
+  RUN(LiteralRowsFillBatches());
+  RUN(IntervalsAndDateDiffSqlTests());
+  RUN(DeclaredPrimaryKeyTests());
+  RUN(TemporalCastAndComparisonTests());
+  RUN(CurrentDateAndTimestampTests());
+  RUN(ExtractAndDateTruncTests());
+  RUN(ParserAndDepthTests());
+  RUN(GroupingLimitTests());
+  RUN(ExpressionsAndTypedNullTests());
+  RUN(MapLiteralTests());
+  RUN(DecorrelationEdgeCaseTests());
+  RUN(JoinsPushdownAndCteTests());
+  RUN(SeriesTests());
+  RUN(SharedCatalogAndDdlTests());
+  RUN(CatalogConsistencyTests());
+  RUN(FailedRegistrationTests());
+  RUN(ReviewRegressionTests());
+  RUN(ConstantFoldingAndDecimalLiteralTests());
+  RUN(TopKUnselectedSortKeyTests());
+  RUN(EstimatesAskForTheColumnsTheyUseTests());
+  RUN(JoinOrderingAndBuildFlipTests());
+  RUN(CorrelatedAggregateDemandTests());
 #ifdef QUIXOTE_TEST_PARQUET
-  ParquetSqlTests();
+  RUN(ParquetSqlTests());
 #endif
   std::cout << "sql_test passed\n";
   return 0;

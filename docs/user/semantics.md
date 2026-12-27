@@ -73,19 +73,40 @@ fit the query budget together with its result, or the query raises
 
 | Type | Operations and limits |
 | --- | --- |
-| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
-| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Scalar and grouped sums return UInt64, modulo 2⁶⁴. Unsigned negation requires a cast. |
+| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation raise an error if the result does not fit into its type. Sums return Int64. |
+| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication raise an error if the result does not fit into its type. Sums return UInt64. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output is naive or in UTC, not in another zone. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
-| Boolean | Equality, null tests and three-valued logic. |
+| Boolean | Equality, null tests and three-valued logic. `sum()` counts the rows where it is true. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. Arrow decimals with a negative scale are rejected. |
 | Struct | Ordered named fields. Extracting a field from a null struct returns null regardless of the child's stored value. |
 | Map | Ordered key-value pairs with required keys. Values can be nullable. |
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
+
+The sum of two Int32 columns is an Int32, so a query that adds 1 to 2,147,483,647 there
+fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Type.int64) + qe.col("b")`,
+or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
+it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
+
+There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
+Three forms can fail all the same, and a larger type avoids it in each of them:
+
+- A condition is tested as soon as the tables that it reads are joined. So it can fail on a
+  row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
+- A subquery that sorts, has a `UNION ALL` or gives `a + b > 0` can compute this for all its
+  rows, also for those that a join outside of it drops.
+- A `CASE` around a column that a subquery computes can come too late.
+
+A sum of integers is added up exactly, also in a window. If the total does not fit
+into 64 bits, the query fails, whatever the order of the rows. To get such a total,
+cast the values first: `qe.col("x").cast(qe.Type.decimal128(38, 0)).sum()`. The error always comes if
+the answer depends on such a total: because it is in the result, decides which groups come
+first, or is read by `HAVING`. Any other total can cause it, but need not: that of a
+group that a later step drops, or one that no later step reads.
 
 A null list and an empty list are distinct. List length counts null elements.
 Python and C++ count the elements of a list in two ways, and SQL only from 1. A
@@ -146,7 +167,7 @@ Integer arithmetic uses the wider operand type when signedness matches. For mixe
 signedness it uses the smallest signed type that can hold both ranges. Combining
 UInt64 with a signed integer requires an explicit cast for arithmetic, conditional
 branches and coalesce. Integer comparisons are exact across all widths. Integer
-division returns Float64. Integer window sums return Decimal128(38, 0).
+division returns Float64.
 Integer remainder (`%` or `modulo`) truncates the quotient toward zero.
 What a zero divisor does depends on the operator, in SQL too:
 
@@ -164,9 +185,13 @@ divisions, floating-point sums and averages return Float64. A decimal becomes th
 Float64, in a cast, a comparison, a division and an average. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
-between numeric types; reducing a decimal's scale truncates toward zero, and so
-does a cast from a floating-point number to a decimal: 0.29 is stored as a little
-less, and becomes 0.28 with two digits. Use
+between numeric types. If the type keeps fewer digits, the number is rounded as in
+a SQL `CAST`: a floating-point number becomes the nearest integer, and a half the
+even one, while a cast to a decimal or from one takes a half away from zero. So
+2.7 becomes 3 as an Int64, 2.5 becomes 2, and 0.125 becomes 0.13 with two digits.
+NumPy, pandas and Polars drop the digits instead, and 2.7 becomes 2 there. For that,
+use `cast(type, rounding="truncate")`, or `Rounding::Truncate` in C++. It cuts the
+number as it is stored: 0.29 is stored as a little less, and becomes 0.28. Use
 `try_cast(type)` to return null instead of raising when a conversion or
 overflow fails; errors from the input expression still propagate.
 
@@ -175,16 +200,16 @@ digits as its type allows. A value with more digits is taken as it is, and a que
 that cannot compute with it exactly raises an error. This can happen even for a
 row that a join would leave out. Cast such a column to a type with 38 digits first.
 
-Quixote chooses the order of the conditions of a filter. If one of them leaves a row
-out, an error of another one for that row may not appear. For example,
-`length(s || s) > 0` fails for a text of more than 1 GiB, unless a condition such as
-`id < 5` has left out its row.
+An error in one condition of a filter does not count for a row that another one drops,
+wherever they stand. So `10 // x > 2 AND x <> 0` never fails. In the same way, an error in one
+argument of `&` or `|` (`AND` or `OR` in SQL) does not count if the other decides alone, as in
+`CASE WHEN x <> 0 AND 10 // x > 2 THEN 1 END`. An error that is not about one value, such as too
+little memory, always counts.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
 `false & null` is false and `true | null` is true. Other combinations with null
-return null. Boolean operations evaluate both arguments, so an error in either
-argument can fail the query.
+return null.
 
 `if_else(condition, yes, no)` selects `yes` for true and `no` for false or null.
 Decimal branches use a common scale and can include integer literals. A selected
@@ -206,15 +231,16 @@ values.
 
 `abs()` accepts integers, floating-point values and Decimal128. The minimum signed integer
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave
-integers unchanged. `round(digits=0)` accepts floating-point values and Decimal128 and rounds
-ties away from zero. Negative digits round to the left of the decimal point.
+integers unchanged. `round(digits=0)` accepts them too and rounds
+ties away from zero. Negative digits round to the left of the decimal point, so `round(-2)`
+gives hundreds. An integer keeps its type, and it is an error if the result does not fit:
+255 as a UInt8 cannot become 260.
 Both floating-point types round the stored binary value. For example, the Float64 value written
 as `2.675` is just below the halfway point and rounds to `2.67` at two places.
 Decimal results retain their precision. Floor and ceil use scale zero. Round
 clamps the output scale to the range between zero and the input scale.
 A result outside the decimal precision raises an overflow error.
-`trunc(digits=0)` accepts integers, floating-point values and Decimal128 and
-truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
+`trunc(digits=0)` accepts the same types and truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
 `exp()` accept numeric inputs and return Float64, following IEEE 754 for domain
 edges (`NaN`, `-inf`, `inf`). `sign()` accepts numeric inputs and returns Int8
 (`-1`, `0`, or `1`, with `0` for `NaN`). `int_divide()` truncates integer
@@ -237,8 +263,8 @@ than the width of the type gives zero. All of these preserve nulls.
 
 Text casts to a number, and numbers cast to text. Text may have a sign, a
 decimal point, an exponent and space around it. For an integer, `cast()` accepts
-only a sign and digits, while a SQL `CAST` accepts and rounds the rest. `cast()`
-drops the digits beyond a decimal's scale, while a SQL `CAST` rounds them. A floating-point number
+only a sign and digits, while a SQL `CAST` accepts and rounds the rest. For a
+decimal, both round the digits beyond its scale. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
@@ -258,21 +284,24 @@ millisecond.
 Casting Timestamp to Date32 floors to the start of the UTC day, casting Date32
 to Timestamp yields midnight UTC in the destination unit, and casting Timestamp
 to Time32 or Time64 extracts the UTC time of day. All of these casts check the
-destination range. Casting Date32, Date64, Timestamp, Time32, or Time64 to Utf8
+destination range. A cast to Date64 gives whole days too, as Arrow requires: from
+a Timestamp or an Int64 it floors to the start of the UTC day. A Date64 column
+from outside keeps the milliseconds that it has, and so does a cast of it to Date64.
+Casting Date32, Date64, Timestamp, Time32, or Time64 to Utf8
 or LargeUtf8 formats ISO text (UTC with a `+00` suffix for zoned timestamps,
 trailing fractional zeros omitted, and `(BC)` for years before 1 CE). Casting
 Utf8 or LargeUtf8 back parses ISO dates, timestamps, and times; naive
 timestamps ignore any written UTC offset, while zoned timestamps apply it.
 
-For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
-`d.month()` (1 to 12) and `d.day()` (1 to 31) return Int32.
+For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year,
+`d.month()` 1 to 12 and `d.day()` 1 to 31.
 `d.day_of_week()` (0 for Sunday to 6 for Saturday), `d.iso_day_of_week()` (1 for
 Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
-1 to 53), and `d.quarter()` (1 to 4) return Int64. `d.epoch()` returns seconds
+1 to 53), and `d.quarter()` (1 to 4) are the others. `hour()`, `minute()` and `second()` take a Timestamp,
+Time32 or Time64 column. All of them return Int64. `d.epoch()` returns seconds
 since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
 (seconds since midnight).
-`hour()`, `minute()` and `second()` take a Timestamp, Time32 or Time64 column and
-return Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
+Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
 on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
@@ -494,9 +523,8 @@ with a null shows the mean so far. Rows with equal order keys count one after th
 other. An infinity or NaN stays in all later results of its partition. The function takes
 no notice of the frame.
 
-Integer window sums use Decimal128(38, 0). Integer and decimal totals over a
-moving frame are exact. A floating-point sum, average or variance adds up only
-the values in its frame, so a NaN, an infinity or a much larger number leaves
+Integer and decimal totals over a moving frame are exact. A floating-point sum,
+average or variance adds up only the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
@@ -648,7 +676,7 @@ takes the five minutes before the news and leaves out trades at its own time.
 
 It takes the aggregates of [window functions](#window-functions), and also
 `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
-types: a sum of integers is a decimal, and null without rows. A count is then zero.
+types. Without rows a sum is null and a count zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 

@@ -9,6 +9,7 @@
 #include <numeric>
 #include <semaphore>
 #include <thread>
+#include "run_test.h"
 #include "test_platform.h"
 #include <utility>
 #include "array_fixture.h"
@@ -1397,43 +1398,43 @@ void ColumnPruningTests() {
 }  // namespace
 
 int main() {
-  OverlappingFilterWords();
-  CollidingIntegerKeys();
-  GatherAcrossBuildBatchBoundaries();
-  ConsecutiveBuildWithinBudget();
-  RepeatedStringOffsets();
-  CancelDuringBuild();
-  ConcurrentNestedBuilds();
-  ABatchIsPassedOnWhileTheScanLooksForRoom();
-  SparseBuildRejectsBloomCollision();
-  SharedLeafKeepsProbeFilters();
-  SharedInput(1);
-  SharedInput(8);
-  RepeatedSubplanEvaluatedOnce(1);
-  RepeatedSubplanEvaluatedOnce(8);
-  LimitedBuildWithOutstandingIO();
-  DuplicateChainBeforeLeftEOF(1, 1, 2, 12000);
+  RUN(OverlappingFilterWords());
+  RUN(CollidingIntegerKeys());
+  RUN(GatherAcrossBuildBatchBoundaries());
+  RUN(ConsecutiveBuildWithinBudget());
+  RUN(RepeatedStringOffsets());
+  RUN(CancelDuringBuild());
+  RUN(ConcurrentNestedBuilds());
+  RUN(ABatchIsPassedOnWhileTheScanLooksForRoom());
+  RUN(SparseBuildRejectsBloomCollision());
+  RUN(SharedLeafKeepsProbeFilters());
+  RUN(SharedInput(1));
+  RUN(SharedInput(8));
+  RUN(RepeatedSubplanEvaluatedOnce(1));
+  RUN(RepeatedSubplanEvaluatedOnce(8));
+  RUN(LimitedBuildWithOutstandingIO());
+  RUN(DuplicateChainBeforeLeftEOF(1, 1, 2, 12000));
   // Two contexts take turns on the worker. The later range must wait while
   // the earlier range emits several batches of matches.
-  DuplicateChainBeforeLeftEOF(1, 2, 65536, 8);
-  DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
-  DuplicateChainAcrossBatches();
-  BufferedSmallBatchesJoin();
-  NestedSpilledJoinFeedsCrossJoinBuild();
-  SpillSmallBatchesWithinQuota(false);
-  SpillSmallBatchesWithinQuota(true);
-  SpillWritersLeaveAContextFree(2);
-  SpillWritersLeaveAContextFree(4);
-  SpillSkewedFullJoin();
-  SpillEmitsBuildRowsInOrder(JoinType::Full);
-  SpillEmitsBuildRowsInOrder(JoinType::RightSemi);
+  RUN(DuplicateChainBeforeLeftEOF(1, 2, 65536, 8));
+  RUN(DuplicateChainBeforeLeftEOF(2, 2, 65536, 8));
+  RUN(DuplicateChainAcrossBatches());
+  RUN(BufferedSmallBatchesJoin());
+  RUN(NestedSpilledJoinFeedsCrossJoinBuild());
+  RUN(SpillSmallBatchesWithinQuota(false));
+  RUN(SpillSmallBatchesWithinQuota(true));
+  RUN(SpillWritersLeaveAContextFree(2));
+  RUN(SpillWritersLeaveAContextFree(4));
+  RUN(SpillSkewedFullJoin());
+  RUN(SpillEmitsBuildRowsInOrder(JoinType::Full));
+  RUN(SpillEmitsBuildRowsInOrder(JoinType::RightSemi));
   for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
-    for (bool filtered : {false, true}) LimitedJoinTakesFewerContexts(type, filtered);
-  SemiJoinHandsOnABatchWhoseRowsAllStay();
-  LeavesRoomForBatchesOfTheNextStep();
-  LeavesRoomBehindAJoinOnDisk();
-  RightSemiAndRightAntiTests();
-  ColumnPruningTests();
+    for (bool filtered : {false, true}) RUN(LimitedJoinTakesFewerContexts(type, filtered));
+  RUN(SemiJoinHandsOnABatchWhoseRowsAllStay());
+  RUN(LeavesRoomForBatchesOfTheNextStep());
+  RUN(LeavesRoomBehindAJoinOnDisk());
+  RUN(RightSemiAndRightAntiTests());
+  RUN(ColumnPruningTests());
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 8}) {
     auto runtime = MakeTestRuntime({workers, 1, 32 << 20});

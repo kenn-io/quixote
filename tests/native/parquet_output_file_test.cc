@@ -25,6 +25,7 @@
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include "nested_copy.h"
@@ -602,22 +603,22 @@ int main() {
   auto runtime = MakeTestRuntime({4, 1, 256 << 20});
   {
     Session session(runtime);
-    SameFileAndLimits(session, dir);
-    LimitsOfLongTexts(session);
-    LimitsOfBytes(session);
-    LimitsOfFloats(session);
-    LimitsOfNothing(session);
-    LimitsOfDecimals(session);
-    LimitsOfConvertedTypes(session);
-    PartsOfColumns(session);
-    WrongOptions(session);
-    FailingCalls(session);
+    RUN(SameFileAndLimits(session, dir));
+    RUN(LimitsOfLongTexts(session));
+    RUN(LimitsOfBytes(session));
+    RUN(LimitsOfFloats(session));
+    RUN(LimitsOfNothing(session));
+    RUN(LimitsOfDecimals(session));
+    RUN(LimitsOfConvertedTypes(session));
+    RUN(PartsOfColumns(session));
+    RUN(WrongOptions(session));
+    RUN(FailingCalls(session));
   }
-  FailingRows(MakeTestRuntime({4, 2, 64 << 20}));
-  FinishComesAfterEverythingElse();
-  Cancels(runtime);
-  FromAThreadOfTheRuntime();
-  for (const size_t threads : {1, 4}) SlowFile(threads);
+  RUN(FailingRows(MakeTestRuntime({4, 2, 64 << 20})));
+  RUN(FinishComesAfterEverythingElse());
+  RUN(Cancels(runtime));
+  RUN(FromAThreadOfTheRuntime());
+  for (const size_t threads : {1, 4}) RUN(SlowFile(threads));
   const auto stats = runtime->stats();
   CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
 }

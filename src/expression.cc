@@ -128,7 +128,7 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
 }
 Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
-  return Make({Op::NullIf, {}, only_nulls ? 1 | kOnlyNulls : 1, std::move(type), a.node_, b.node_});
+  return Make({Op::NullIf, {}, only_nulls ? kCastOfSql | kCastOnlyNulls : kCastOfSql, std::move(type), a.node_, b.node_});
 }
 Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
   auto node = Get(expr);
@@ -262,10 +262,15 @@ Expr Expr::IntDivide(Expr other) const {
 }
 Expr Expr::Greater(Expr other) const { return other.Less(*this); }
 Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
-Expr Expr::Cast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 0, type, node_}); }
-Expr Expr::TryCast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 2, type, node_}); }
-Expr detail::ExprAccess::RoundingCast(Expr expr, Type type, bool try_cast) {
-  return Make({detail::Op::Cast, {}, try_cast ? 3 : 1, type, std::move(expr.node_)});
+Expr Expr::Cast(Type type, Rounding rounding) const {
+  return detail::ExprAccess::Make({detail::Op::Cast, {}, rounding == Rounding::Truncate ? detail::kCastTruncates : 0, type, node_});
+}
+Expr Expr::TryCast(Type type, Rounding rounding) const {
+  const auto truncates = rounding == Rounding::Truncate ? detail::kCastTruncates : 0;
+  return detail::ExprAccess::Make({detail::Op::Cast, {}, detail::kCastTries | truncates, type, node_});
+}
+Expr detail::ExprAccess::SqlCast(Expr expr, Type type, bool try_cast) {
+  return Make({detail::Op::Cast, {}, detail::kCastOfSql | (try_cast ? detail::kCastTries : 0), type, std::move(expr.node_)});
 }
 Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
 Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
@@ -374,9 +379,9 @@ Expr Expr::ShiftLeft(Expr count) const {
 Expr Expr::ShiftRight(Expr count) const {
   return detail::ExprAccess::Make({detail::Op::ShiftRight, {}, 0, Type::Int64, node_, count.node_});
 }
-Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int32, node_}); }
-Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int32, node_}); }
-Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int32, node_}); }
+Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int64, node_}); }
+Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int64, node_}); }
+Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int64, node_}); }
 Expr Expr::DateTrunc(std::string unit) const {
   constexpr std::string_view units[]{"year", "quarter", "month", "week", "day", "hour", "minute", "second"};
   auto it = std::ranges::find(units, unit);
@@ -471,10 +476,10 @@ Expr Least(std::vector<Expr> expressions) {
   return expressions.front();
 }
 Expr Expr::Month() const {
-  return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int32, node_});
+  return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int64, node_});
 }
 Expr Expr::Day() const {
-  return detail::ExprAccess::Make({detail::Op::Day, {}, 0, Type::Int32, node_});
+  return detail::ExprAccess::Make({detail::Op::Day, {}, 0, Type::Int64, node_});
 }
 Expr Expr::DateAddDays(Expr days) const {
   return detail::ExprAccess::Make({detail::Op::DateAddDays, {}, 0, Type::Date32, node_, days.node_});
@@ -855,7 +860,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 const Field* SameField(std::span<const Field> fields, std::string_view name, int64_t mode) {
   const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
   auto same = std::ranges::find(fields, name, &Field::name);
-  if (same == fields.end() && (mode & 1))
+  if (same == fields.end() && (mode & kCastOfSql))
     same = std::ranges::find_if(fields, [&](const Field& f) { return std::ranges::equal(f.name, name, {}, lower, lower); });
   return same == fields.end() ? nullptr : &*same;
 }
@@ -865,7 +870,7 @@ Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
 }
 
 // What becomes of the parts of a nested value in a cast to `to`: the elements of a list, the
-// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast. With kOnlyNulls it
+// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast. With kCastOnlyNulls it
 // allows parts of types that cannot be cast, since these are NULL in every row.
 std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to, int64_t mode) {
   CheckStack();
@@ -896,7 +901,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
       try {
         return bind(Col(part->name));
       } catch (const EngineError& error) {
-        if (!(mode & ExprAccess::kOnlyNulls) || error.code() != ErrorCode::Type) throw;
+        if (!(mode & kCastOnlyNulls) || error.code() != ErrorCode::Type) throw;
         return bind(LitNull(target[i].type));
       }
     };
@@ -965,6 +970,15 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   return bound;
 }
 
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
+bool CanOverflow(const BoundExpr& e);
+// Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
+bool SumAlwaysFits(const BoundExpr& e) {
+  if (!e.type.integer_bits()) return false;
+  const auto [least, most] = IntegerBounds(e);
+  return least >= -(Int128{1} << 16) && most <= Int128{1} << 16;
+}
+
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   CheckStack();
@@ -1028,6 +1042,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (child.field.type.is_nested() && node.op != Op::Count && node.op != Op::AnyValue &&
           !StoresBytes(node.op) && node.op != Op::KeepNumber && node.op != Op::ListAgg && node.op != Op::FirstKept)
         throw EngineError(ErrorCode::Type, "nested aggregation supports count, any_value, first, arg_min, arg_max and list");
+      if (node.op == Op::Sum && child.field.type == Type::Boolean) {  // the number of rows with true
+        BoundExpr number{Op::Cast, Type::Int8, child.field.nullable};
+        number.left = child.expr;
+        child.expr = std::make_shared<BoundExpr>(std::move(number));
+        child.field.type = Type::Int8;
+      }
       if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
       }
@@ -1041,6 +1061,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue || IsBitwiseAggregate(node.op)) result->type = binding.field.type = child.field.type;
       if (KeepsKey(node.op) && node.type.is_nested()) result->type = binding.field.type = node.type;  // reads keys
       result->left = child.expr;
+      result->exact_sum = node.op == Op::Sum && result->type.integer_bits() && !SumAlwaysFits(*child.expr);
       if (IsQuantile(node.op)) {
         result->value = node.value;
         result->decimal = node.decimal;
@@ -1637,8 +1658,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
           int scale = (node.op == Op::Round || node.op == Op::Trunc) ? std::clamp<int>(node.value, 0, type.scale()) : 0;
           result->type = Type::Decimal128(type.precision(), scale);
-        } else if (node.op == Op::Round && !type.is_floating())
-          throw EngineError(ErrorCode::Type, "round requires Float32, Float64 or Decimal128");
+        }
         break;
       }
       case Op::Sqrt: case Op::Power: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: case Op::Sign: {
@@ -1929,11 +1949,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->nullable |= other.field.nullable;
       arguments += ", " + other.field.name;
     }
+    // Whole numbers have no digits behind the point.
+    if (type.integer_bits() && (node.op == Op::Floor || node.op == Op::Ceil || ((node.op == Op::Round || node.op == Op::Trunc) && node.value >= 0)))
+      return {left.expr, {name + "(" + arguments + ")", type, left.field.nullable}};
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type == node.type) return left;
-    const bool try_cast = (node.value & 2) != 0;
+    const bool try_cast = (node.value & kCastTries) != 0;
     result->part_casts = PartCasts(left.field.type, node.type, node.value);
     result->left = left.expr;
     result->value = node.value;
@@ -1947,7 +1970,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
-    const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
+    const bool try_cast = node.op == Op::Cast && (node.value & kCastTries) != 0;
     const auto double_or_decimal = [](Type t) { return t == Type::Float64 || t.id() == TypeId::Decimal128; };
     const bool from_boolean = node.op == Op::Cast && left.field.type == Type::Boolean && double_or_decimal(node.type);
     const bool to_boolean = node.op == Op::Cast && node.type == Type::Boolean && double_or_decimal(left.field.type);
@@ -2006,7 +2029,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     // SQL writes the bytes of a BLOB as text. Expr::Cast takes them as they are, as Arrow does.
-    const bool sql_cast = (node.value & 1) != 0;
+    const bool sql_cast = (node.value & kCastOfSql) != 0;
     const bool bytes_cast = node.op == Op::Cast && ((from.is_text() && to.is_binary()) || (from.is_binary() && to.is_text()));
     if (bytes_cast && to.is_text()) result->op = sql_cast ? Op::FormatBlob : Op::DecodeUtf8;
     if (bytes_cast && to.is_binary() && sql_cast) result->op = Op::ParseBlob;
@@ -2026,6 +2049,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
     result->nullable = binding.field.nullable = left.field.nullable || try_cast;
     binding.field.name = (node.op == Op::Cast ? (try_cast ? "try_cast(" : "cast(") : "negate(") + left.field.name + ")";
+    result->can_overflow = CanOverflow(*result);
     return binding;
   }();
   if (node.op == Op::Not || node.op == Op::IsNull || node.op == Op::IsNotNull)
@@ -2053,7 +2077,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   // Both operands are bound: nothing below calls this function again.
   return [&]() QUIXOTE_OWN_FRAME -> Binding {
     const bool arithmetic = node.op == Op::Modulo || node.op == Op::IntDivide || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
-    if (node.op == Op::IntDivide && Numeric(left.field.type) && Numeric(right.field.type) &&
+    if (node.op == Op::IntDivide && node.type.id() != TypeId::Decimal128 && Numeric(left.field.type) && Numeric(right.field.type) &&
         (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
       Widen(left, Type::Float64);
       Widen(right, Type::Float64);
@@ -2100,14 +2124,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         (arithmetic && !Numeric(left.field.type)) ||
         (!arithmetic && !nested && node.op != Op::Equal && node.op != Op::NotEqual &&
          !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
-         !left.field.type.is_date() && !left.field.type.is_time()))) {
+         !left.field.type.is_date() && !left.field.type.is_time() && left.field.type != Type::Boolean))) {
       throw EngineError(ErrorCode::Type, "expression operand types do not match");
     }
     result->left = left.expr;
     result->right = right.expr;
     result->type = binding.field.type =
         node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
-    if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
+    if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo && node.op != Op::IntDivide) {
       const auto lhs = left.field.type, rhs = right.field.type;
       const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
       if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
@@ -2120,6 +2144,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                          node.op == Op::Modulo ? " % " : node.op == Op::IntDivide ? " // " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
                          node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
     binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
+    result->can_overflow = CanOverflow(*result);
     return binding;
   }();
 }
@@ -2243,15 +2268,29 @@ BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
 }
 
 namespace {
+// Which aggregates that are bound in a way of their own are in some expressions, found in one walk.
+struct SpecialAggregates {
+  bool collected = false, distinct = false;
+  bool extreme = false;  // MIN or MAX, which is only special for lists, structs and maps
+};
+void FindSpecial(const ExprNode& node, SpecialAggregates& found) {
+  CheckStack();
+  found.collected |= ReadsCollected(node.op);
+  found.distinct |= IsDistinctAggregate(node.op);
+  found.extreme |= KeepsKey(node.op);
+  for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+    if (child) FindSpecial(*child, found);
+  for (const auto& [name, field] : node.fields) FindSpecial(*field, found);
+}
+SpecialAggregates FindSpecial(const std::vector<Expr>& expressions) {
+  SpecialAggregates found;
+  for (const auto& expr : expressions) FindSpecial(ExprAccess::Get(expr), found);
+  return found;
+}
 bool ReadsCollected(const Expr& expr) {
-  const auto visit = [](auto& self, const ExprNode& node) -> bool {
-    CheckStack();
-    return ReadsCollected(node.op) || (node.left && self(self, *node.left)) || (node.right && self(self, *node.right)) ||
-           (node.otherwise && self(self, *node.otherwise)) || std::ranges::any_of(node.fields, [&](const auto& field) {
-             return self(self, *field.second);
-           });
-  };
-  return visit(visit, ExprAccess::Get(expr));
+  SpecialAggregates found;
+  FindSpecial(ExprAccess::Get(expr), found);
+  return found.collected;
 }
 BoundPlan BindCollected(const BoundPlan&, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 
@@ -2276,6 +2315,22 @@ std::pair<Int128, Int128> IntegerRange(const Type& type) {
   const auto half = Int128{1} << (type.integer_bits() - 1);
   return type.is_unsigned_integer() ? std::pair{Int128{0}, 2 * half - 1} : std::pair{-half, half - 1};
 }
+// What +, -, * and unary minus can give before the result has to fit its type.
+template <class BoundsOf>
+std::pair<Int128, Int128> ResultBounds(const BoundExpr& e, const BoundsOf& bounds) {
+  const auto a = bounds(*e.left);
+  if (e.op == Op::Negate) return {-a.second, -a.first};
+  const auto b = bounds(*e.right);
+  if (e.op == Op::Add) return {a.first + b.first, a.second + b.second};
+  if (e.op == Op::Subtract) return {a.first - b.second, a.second - b.first};
+  // The product of two UInt64 can be too large even for 128 bits with a sign.
+  const auto times = [](Int128 x, Int128 y) {
+    Int128 product;
+    return __builtin_mul_overflow(x, y, &product) ? ((x < 0) == (y < 0) ? Int128{1} : Int128{-1}) << 126 : product;
+  };
+  const auto products = {times(a.first, b.first), times(a.first, b.second), times(a.second, b.first), times(a.second, b.second)};
+  return {std::min(products), std::max(products)};
+}
 // What an integer can be. It looks at the last operator alone, because the caller visits all of them.
 std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
   if (const auto value = LiteralInteger(e)) return {*value, *value};
@@ -2284,6 +2339,40 @@ std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
     return {e.type.is_unsigned_integer() ? Int128{0} : -most, most};
   }
   return IntegerRange(e.type);
+}
+// The least and the greatest value that an integer expression can have, by its types and literals. Every operator below it
+// fails if it leaves its type. So this looks only a few operators deep, as the binding asks for each of them.
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
+  const auto type = IntegerRange(e.type);
+  if (const auto value = LiteralInteger(e)) return {*value, *value};
+  if (depth == 4) return type;
+  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1); };
+  const auto within = [&](Int128 least, Int128 most) { return std::pair{std::max(least, type.first), std::min(most, type.second)}; };
+  switch (e.op) {
+    case Op::Modulo: return PossibleRange(e);
+    case Op::Cast: {
+      if (!e.left->type.integer_bits()) return type;
+      const auto from = of(*e.left);
+      return within(from.first, from.second);
+    }
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: {
+      const auto [least, most] = ResultBounds(e, of);
+      return within(least, most);
+    }
+    case Op::IfElse: {
+      if (!e.right->type.integer_bits() || !e.otherwise->type.integer_bits()) return type;
+      const auto a = of(*e.right), b = of(*e.otherwise);
+      return {std::min(a.first, b.first), std::max(a.second, b.second)};
+    }
+    default: return type;
+  }
+}
+bool CanOverflow(const BoundExpr& e) {
+  if (e.op != Op::Add && e.op != Op::Subtract && e.op != Op::Multiply && e.op != Op::Negate) return false;
+  if (!e.type.integer_bits()) return false;
+  const auto [least, most] = ResultBounds(e, [](const BoundExpr& part) { return IntegerBounds(part); });
+  const auto type = IntegerRange(e.type);
+  return least < type.first || most > type.second;
 }
 bool NeverZero(const BoundExpr& expr) {
   const auto& e = WithoutIntegerCasts(expr);
@@ -2325,12 +2414,13 @@ bool DecimalCanFail(const BoundExpr& e) {
 }
 }  // namespace
 
-bool OperatorCanFail(const BoundExpr& e) {
+bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
   if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
-    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: case Op::Divide:
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
+    case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::IfElse: case Op::SimpleCase: case Op::NullIf: case Op::Between: case Op::InExprs:
@@ -2346,6 +2436,7 @@ bool OperatorCanFail(const BoundExpr& e) {
     case Op::Abs:
       return !e.type.is_floating() &&
              !(e.type.integer_bits() && PossibleRange(*e.left).first > IntegerRange(e.type).first);
+    case Op::Round: return !e.type.is_floating();  // of a whole number, to tens or more
     case Op::Cast: {
       const auto from = e.left->type;
       if (from.id() == TypeId::Decimal128) return !e.type.is_floating();
@@ -2360,16 +2451,38 @@ bool OperatorCanFail(const BoundExpr& e) {
   }
 }
 
-bool CanFailOnAnyRow(const BoundExpr& e) {
+bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
   // The operand of another operator, unlike a result, is not stored as text.
-  const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e) : IsComputed(e) &&
+  const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
        e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
        (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
-  return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
-         (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
-         std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+  return fails || (e.left && CanFailOnAnyRow(*e.left, overflow)) || (e.right && CanFailOnAnyRow(*e.right, overflow)) ||
+         (e.otherwise && CanFailOnAnyRow(*e.otherwise, overflow)) ||
+         std::ranges::any_of(e.fields, [&](const auto& field) { return CanFailOnAnyRow(*field, overflow); });
+}
+
+std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const BoundExpr>& expr,
+    const std::vector<std::shared_ptr<const BoundExpr>>& columns, bool nullable, ExprCopies& copies) {
+  CheckStack();
+  if (!expr) return {};
+  if (expr->op == Op::Column) return columns[expr->column];
+  if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
+  auto copy = std::make_shared<BoundExpr>(*expr);
+  copy->nullable = copy->nullable || nullable;
+  copy->left = ReplaceColumns(expr->left, columns, nullable, copies);
+  copy->right = ReplaceColumns(expr->right, columns, nullable, copies);
+  copy->otherwise = ReplaceColumns(expr->otherwise, columns, nullable, copies);
+  for (auto& field : copy->fields) field = ReplaceColumns(field, columns, nullable, copies);
+  copies.emplace(expr.get(), copy);
+  return copy;
+}
+
+bool MayOverflow(const BoundExpr& e) {
+  CheckStack();
+  return e.can_overflow || (e.left && MayOverflow(*e.left)) || (e.right && MayOverflow(*e.right)) ||
+         (e.otherwise && MayOverflow(*e.otherwise)) || std::ranges::any_of(e.fields, [](const auto& field) { return MayOverflow(*field); });
 }
 
 bool MakesSeries(const BoundExpr& e) {
@@ -2413,17 +2526,18 @@ namespace {
 // They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
 // of some nested selects uses a column twice, every level doubles the work.
 struct ExprWalk {
-  struct Seen { uint64_t nodes; bool can_fail; };
+  struct Seen { uint64_t nodes; bool can_fail, can_overflow; };
   std::unordered_map<const BoundExpr*, Seen> seen;
   Seen Of(const BoundExpr& e) {
     CheckStack();
     if (const auto known = seen.find(&e); known != seen.end()) return known->second;
-    Seen all{1, OperatorCanFail(e)};
+    Seen all{1, OperatorCanFail(e, Overflow::MayHide), e.can_overflow};
     const auto add = [&](const auto& part) {
       if (!part) return;
       const auto one = Of(*part);
       all.nodes = std::min(all.nodes + one.nodes, uint64_t{1} << 62);
       all.can_fail |= one.can_fail;
+      all.can_overflow |= one.can_overflow;
     };
     add(e.left); add(e.right); add(e.otherwise);
     for (const auto& field : e.fields) add(field);
@@ -2461,7 +2575,8 @@ constexpr uint64_t kRepeatedNodes = 256, kMostRepeated = uint64_t{1} << 18;
 // The same columns, but with what they compute in a stage of its own, so that expressions read the
 // results. The stage computes every row, also those that a CASE or a filter above it would skip.
 // So what can fail on a row stays an expression, and only the parts of it that cannot fail go into
-// the stage. Nothing if there are none.
+// the stage. An integer overflow alone is no reason for that if it is in a whole column: the query
+// says itself that it is computed for all rows here. Nothing if there is nothing to compute.
 std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
   ExprWalk walk;
   auto inner = input;
@@ -2477,7 +2592,7 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
     inner.schema.fields.push_back({std::to_string(slot), value->type, value->nullable});
     return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, value->type, value->nullable, slot});
   };
-  const auto read = [&](auto& self, const std::shared_ptr<const BoundExpr>& e) -> std::shared_ptr<const BoundExpr> {
+  const auto read = [&](auto& self, const std::shared_ptr<const BoundExpr>& e, bool whole) -> std::shared_ptr<const BoundExpr> {
     CheckStack();
     if (!e || e->op == Op::Literal || e->op == Op::TypedNull) return e;
     if (const auto known = above.find(e.get()); known != above.end()) return known->second;
@@ -2486,22 +2601,22 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
       auto& column = columns[e->column];
       if (!column) column = emit(e);
       result = column;
-    } else if (!walk.Of(*e).can_fail) {
+    } else if (const auto seen = walk.Of(*e); !seen.can_fail && (!seen.can_overflow || whole)) {
       result = emit(e);
       computes = true;
     } else {
       auto copy = std::make_shared<BoundExpr>(*e);
-      copy->left = self(self, e->left);
-      copy->right = self(self, e->right);
-      copy->otherwise = self(self, e->otherwise);
-      for (auto& field : copy->fields) field = self(self, field);
+      copy->left = self(self, e->left, false);
+      copy->right = self(self, e->right, false);
+      copy->otherwise = self(self, e->otherwise, false);
+      for (auto& field : copy->fields) field = self(self, field, false);
       result = std::move(copy);
     }
     above.emplace(e.get(), result);
     return result;
   };
   std::vector<std::shared_ptr<const BoundExpr>> values;
-  for (const auto& value : input.values) values.push_back(read(read, value));
+  for (const auto& value : input.values) values.push_back(read(read, value, true));
   if (!computes) return {};
   auto outer = StageInput(inner);
   outer.schema = input.schema;
@@ -2540,10 +2655,12 @@ BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
-  if (std::ranges::any_of(expressions, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, {}, expressions);
+  const auto special = FindSpecial(expressions);
+  if (special.collected) return BindCollected(input, {}, expressions);
   if (NeedsStage(input)) return BindSelect(StageInput(input), expressions);
-  if (const auto keyed = AddExtremeKeys(input, expressions)) return BindSelect(keyed->first, keyed->second);
-  if (std::ranges::any_of(expressions, [](const Expr& e) { return ContainsDistinct(ExprAccess::Get(e)); })) {
+  if (special.extreme)
+    if (const auto keyed = AddExtremeKeys(input, expressions)) return BindSelect(keyed->first, keyed->second);
+  if (special.distinct) {
     if (!std::ranges::all_of(expressions, [](const Expr& e) { return ContainsReduction(ExprAccess::Get(e)); }))
       throw EngineError(ErrorCode::Invalid, "cannot mix reductions and row expressions in select");
     return BindDistinctAggregates(input, {}, expressions);
@@ -3051,7 +3168,8 @@ static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std:
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
-  if (std::ranges::any_of(aggregates, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, keys, aggregates);
+  const auto special = FindSpecial(aggregates);
+  if (special.collected) return BindCollected(input, keys, aggregates);
   // Without keys all rows are one group, also if there are none, as in a select of reductions.
   if (keys.empty()) {
     if (aggregates.empty()) throw EngineError(ErrorCode::Invalid, "group_by needs a key or an aggregate");
@@ -3059,7 +3177,8 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
     return BindSelect(input, aggregates);
   }
   if (NeedsStage(input)) return BindGroupBy(StageInput(input), keys, aggregates);
-  if (const auto keyed = AddExtremeKeys(input, aggregates)) return BindGroupBy(keyed->first, keys, keyed->second);
+  if (special.extreme)
+    if (const auto keyed = AddExtremeKeys(input, aggregates)) return BindGroupBy(keyed->first, keys, keyed->second);
   {
     auto columns = keys;
     NestedKeys types;
@@ -3069,8 +3188,7 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
       return BindNestedValues(BindGroupBy(keyed, columns, aggregates), types);
     }
   }
-  if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))
-    return BindDistinctAggregates(input, keys, aggregates);
+  if (special.distinct) return BindDistinctAggregates(input, keys, aggregates);
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates, true};
   plan.upstream = input.upstream;
   for (const auto& key : keys) {
@@ -3273,14 +3391,13 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         if (IsDistinctAggregate(node.op) && value.field.type.is_nested())
           throw EngineError(ErrorCode::Type, "nested distinct values are unsupported");
         if (base.op == Op::Sum && value.field.type == Type::Boolean) {
-          field.type = Type::Decimal128(38, 0);
+          field.type = Type::Int64;
           field.nullable = true;
         } else {
           if (keys) base.left = ExprAccess::Node(ExprAccess::ColumnAt(fn.column));
           auto aggregate = Bind(base, keys ? projected : source, true);
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;
-          if (base.op == Op::Sum && field.type.integer_bits()) field.type = Type::Decimal128(38, 0);
           fn.aggregate = std::move(aggregate.expr);
         }
       }

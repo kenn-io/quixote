@@ -11,8 +11,12 @@
 namespace sqltest {
 struct Settings {
   std::size_t threads = 4;
-  // Even a few rows are divided among all threads and joins, as if there were millions of them.
+  // Even a few rows are divided among all threads and joins, as if there were millions of them, and there is a directory for
+  // what does not fit into memory.
   bool stress = false;
+  // For each query, in KiB, or 0 for no small limit. It gives the right answer or says that it needs more memory. Statements
+  // that change tables have no limit.
+  std::size_t memory = 0;
 };
 
 struct Failure {
@@ -24,10 +28,19 @@ struct Failure {
 
 struct Result {
   std::size_t queries = 0, statements = 0;  // Those that ran.
+  std::size_t spilled = 0, limited = 0;     // Queries that wrote to disk, and those that needed more memory.
   std::vector<Failure> failures{};
   std::vector<Record> unanswered{};  // Queries without an answer, now with the one of the engine. Each is a failure, too.
 };
 
-// With a line, only the test there runs, after all statements before it. `at` hears the line of each test before it runs.
-Result RunLines(const Lines& lines, std::size_t only, const Settings& settings, const std::function<void(std::size_t)>& at);
+// Hears the line of each test before it runs.
+using At = std::function<void(std::size_t)>;
+
+// The tests of a file. With a line only the one there, and all statements before it.
+std::vector<Record> Choose(const Lines& lines, std::size_t only);
+// Runs the file once in the plain way, with one thread and much memory, and gives each `query same` the answer of that. Returns
+// those that failed. Does nothing if the file has none.
+std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at);
+// `end` is the last line of the file.
+Result RunTests(std::vector<Record> records, std::size_t end, const Settings& settings, const At& at);
 }  // namespace sqltest

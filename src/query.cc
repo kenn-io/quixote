@@ -349,7 +349,7 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options, bool 
   };
   if (data.input->table) {
     const auto rows = MostRows(*data.plan, *data.input->table);
-    return rows ? enough(*rows, kRowsPerContext) : contexts;
+    return rows ? enough(*rows, RowsPerContext()) : contexts;
   }
   if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();
@@ -386,7 +386,7 @@ Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool col
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
-                                           bool collect) {
+                                           bool collect, std::function<void()> on_stop = {}) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
   const auto counts = QueryContexts(data, options, collect);
@@ -402,13 +402,14 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
                                RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
-  auto cancel = [output, sources = std::move(pipeline.cancel_sources)] {
+  auto cancel = [output, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {
     output->Fail();
+    if (on_stop) on_stop();
     if (sources) sources();
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual);
+      counts.usual, &execution->output->complete);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -670,7 +671,7 @@ Query Query::Sort(std::vector<SortKey> keys) const {
     return detail::BindSort(plan, keys);
   }));
 }
-const Schema& Query::schema() const noexcept { return data_->plan->schema; }
+const Schema& Query::schema() const& noexcept { return data_->plan->schema; }
 
 namespace {
 // Writes a plan as text. A part with several readers stands in the text once for each of them. If parts
@@ -828,7 +829,7 @@ ResultStream::ResultStream(std::unique_ptr<detail::StreamData> data) : data_(std
 ResultStream::~ResultStream() = default;
 ResultStream::ResultStream(ResultStream&&) noexcept = default;
 ResultStream& ResultStream::operator=(ResultStream&&) noexcept = default;
-const Schema& ResultStream::schema() const {
+const Schema& ResultStream::schema() const& {
   if (!data_) throw EngineError(ErrorCode::Invalid, "stream was moved");
   return data_->schema;
 }
@@ -898,8 +899,18 @@ Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions option
   RuntimeAccess::CheckExternal(query.data_->binding);
   return Collection(StartExecution(query.data_, options, true));
 }
-ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options) {
-  return ResultStream(StartExecution(query.data_, options, false));
+ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<void()> on_stop) {
+  return ResultStream(StartExecution(query.data_, options, false, std::move(on_stop)));
+}
+void QueryAccess::End(ResultStream& stream) {
+  struct NoMoreRows {};
+  auto& data = *stream.data_;
+  if (data.closed || data.eof) return;
+  data.query->Fail(std::make_exception_ptr(NoMoreRows{}));
+  try { data.query->Wait(); }
+  catch (const NoMoreRows&) {}
+  data.closed = true;
+  data.FinishProfile();
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }

@@ -154,13 +154,16 @@ def test_coalesce_borrowed_columns_and_fallback_errors(session):
 @pytest.mark.parametrize("matches", [[3, 17, 63, 64, 68], [*range(16), 35, 47, 65, 67, 68]])
 def test_masked_sum_projection_across_words(session, matches):
     # Whole empty nibbles between hits, a partial last word and a sliced input.
-    values = [2**63 - 1 if i == 3 else i for i in range(69)]
+    # The sum of row 20 does not fit, which counts only if the filter keeps the row.
+    values = [2**63 - 1 if i == 20 else i for i in range(69)]
     schema = pa.schema([pa.field(k, pa.int64(), nullable=False) for k in ("p", "a", "b")])
     table = pa.table([[0, *(int(i in matches) for i in range(69))],
                       [0, *values], [0, *([1] * 69)]], schema=schema).slice(1)
     q = session.from_arrow(table).filter(qe.col("p") == 1)
     out = pa.table(q.select(qe.col("a") + qe.col("b")).collect())
-    assert out[0].to_pylist() == [-(2**63) if i == 3 else i + 1 for i in matches]
+    assert out[0].to_pylist() == [i + 1 for i in matches]
+    with pytest.raises(ValueError, match=r"integer overflow: a result of \+ does not fit into int64"):
+        session.from_arrow(table).filter(qe.col("p") < 1).select(qe.col("a") + qe.col("b")).collect()
 
 
 def test_decimal_literal_alignment(session):

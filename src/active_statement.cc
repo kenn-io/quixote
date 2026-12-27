@@ -64,9 +64,9 @@ ActiveStatement::~ActiveStatement() {
 }
 
 void ActiveStatement::Leave() noexcept {
+  if (!listed_) return;  // Only this thread changes it.
   if (RuntimeAccess::IsForkedChild(context_.session())) return;  // see the constructor
   std::lock_guard lock(all_.mutex_);
-  if (!listed_) return;
   (previous_ ? previous_->next_ : all_.first_) = next_;
   if (next_) next_->previous_ = previous_;
   listed_ = false;
@@ -80,8 +80,10 @@ void ActiveStatement::Finish() {
 }
 
 StatementReads* ActiveStatement::Reads() const noexcept {
-  for (const auto* statement = this; statement; statement = statement->asked_by_)
+  for (const auto* statement = this; statement; statement = statement->asked_by_) {
     if (statement->session_ == session_ && statement->reads_) return statement->reads_;
+    if (statement->reads_alone_) return nullptr;  // also one of another session
+  }
   return nullptr;
 }
 
@@ -89,8 +91,8 @@ void ActiveStatement::Check() const {
   if (cancelled()) ThrowCancelled();
 }
 
-ActiveStatement::Asking::Asking(const ActiveStatement& statement) noexcept : previous_(asking_host) {
-  asking_host = &statement;
+ActiveStatement::Asking::Asking(const ActiveStatement* statement) noexcept : previous_(asking_host) {
+  asking_host = statement;
 }
 ActiveStatement::Asking::~Asking() { asking_host = previous_; }
 }  // namespace quixote::detail

@@ -4,6 +4,7 @@
 #include "array_fixture.h"
 #include "interchange/internal.h"
 #include "pipeline.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "c_producer.h"
 #include "failing_new.h"
@@ -1637,9 +1638,9 @@ int main() {
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
   converted::MapDictionaryKeyNullability();
-  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); ThreadsCheckTheRowsThatTheyHandOn(); EachPartOfAStreamIsReleasedOnce(); ReleaseOfABatchReadsTheStream(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
-        AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
-        CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
-        SortReleasesForeignInputOutsidePublication(); LimitReleasesForeignInputOutsidePublication(); }
+  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
+        RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
+        RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
+        RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

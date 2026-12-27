@@ -44,7 +44,7 @@ the query uses them.
   [ADBC](adbc.md#c-and-c) (`<quixote/adbc.h>`).
 - **Literals and types.** Use `Lit(int64_t{10})` for Int64, `LitInt8(-128)` for
   Int8, `LitUInt64(UINT64_MAX)` for UInt64, `LitFloat32(1.5f)` for
-  `Type::Float32`, `LitUtf8("west")` for text and `LitDecimal("0.05")` for an
+  `Type::Float32`, `Lit("west")` for text and `LitDecimal("0.05")` for an
   exact decimal. Pass a `std::string_view` to `LitBinary` for opaque bytes.
   Use `LitTimestamp({micros, true})` for UTC and `LitTimestamp({micros, false})`
   for a naive timestamp. For another unit or time zone, or a time of day, use
@@ -269,8 +269,11 @@ The program prints `lookup: eu.orders` and `total=55`.
   lookup".
 - **Views.** A temporary view looks its tables up again each time it is read. A
   persistent view cannot use the catalog.
-- **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
-  copy from it into tables of the session.
+- **Writes.** Such a catalog is read-only, but a class of your own can
+  [let `INSERT` write to it](#let-insert-write-to-your-catalog),
+  [change its rows](#let-update-and-delete-change-your-tables) and
+  [create and drop tables](#let-create-table-and-drop-table-change-your-catalog).
+  `CREATE TABLE ... AS SELECT` and `INSERT` can copy from a catalog into tables of the session.
 - **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
   session drop the function. Queries that are already planned keep working.
   `Session::Close()` drops it too. It also cancels the statements and queries of the
@@ -309,17 +312,179 @@ The program prints `now=140` and `change=20`.
   tables. So do not hold a lock that your lookup takes.
 - **How long it lives.** Until the statement is planned, or fails, and before it runs.
   So the queries that you return must keep what they need, for example a pin of the snapshot.
-  A plan can run several times or never.
+  A plan can run several times or never. Only a statement that writes to the catalog keeps the
+  object until its end.
 - **SQL that you run.** Return the query of a view without running it, if you can. If you call
   `Collect()` in a lookup, rows are read while your object still lives, and the statement can
   read the same tables again. So they need a source that can be opened several times, as in
   `FromSource(schema, open)`.
 - **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
-  **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression.
-  They can stand before the alias or, as in DuckDB, after it.
+  **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. You always get microseconds, and a
+  time with finer digits is an error. Both can be any constant expression. They can stand
+  before the alias or, as in DuckDB, after it.
 - **No such version.** Throw an exception that says why. Quixote never reads the current table
   instead. If your class does not override `ResolveTableAt`, `AT` is an error, and so it is
   for a table that is not in your catalog.
+
+### Let `INSERT` write to your catalog
+
+This feature is experimental and can still change.
+
+Override `ResolveWriteTarget` and `Commit` in the class that `BeginStatement` returns.
+`ResolveWriteTarget` gives the columns of the table and a function that opens a `TableWriter`.
+The writer takes the rows and keeps them where nobody sees them. `Commit` makes them visible.
+
+```cpp
+--8<-- "examples/cpp/catalog_insert.cc"
+```
+
+The program prints `copied=2` and `refused, orders=4`.
+
+- **The order of the calls.** `BeginStatement`, `ResolveWriteTarget`, `open`, one `Insert` for
+  each batch, `Finish`, `Commit`. They come one after another on the thread that called
+  `Execute`, and each may wait. Without rows, only `Insert` is left out. The number of rows that
+  `Execute` returns is what `Insert` got.
+- **Failures.** If the query, a call or a cancel ends the statement before `Commit`, Quixote
+  calls `Abandon`, unless there is no writer or it called `Finish` before, and then
+  `Rollback`. The caller of `Execute` gets the error that came first. An exception from
+  one of these calls arrives unchanged. An `EngineError` from your source or function in the query
+  can get the name of the table in front of its text.
+- **The commit.** What `Commit` does is the result, also if somebody cancels meanwhile. If it
+  throws, Quixote calls nothing more, and the caller gets your exception. The rows may be there
+  even so, for example if the answer of a server was lost. So say in your exception whether it
+  is safe to run the statement again.
+- **Tables that take no rows.** Return nothing from `ResolveWriteTarget` if there is no such
+  table. If there is one that takes no rows, throw an exception that says so. In both cases
+  there is nothing to roll back, and Quixote calls neither `Rollback` nor `Commit`.
+- **Only planned.** Finding the types of parameters or a mistake in the query also calls
+  `ResolveWriteTarget`. So open files in `open` or later. `Rollback` follows each target that is
+  not committed.
+- **Columns.** The rows have the columns that the statement names, in the order of the table,
+  whatever their order in the statement. `WriteRequest::columns` says which ones. Quixote
+  casts them to the types in `schema` and refuses a null in a column that is not nullable. To
+  leave out such a column is an error, unless you list it in `columns_with_default` and fill
+  it yourself. Fields inside of lists, maps and structs should be nullable in `schema`: a
+  required one only takes rows from a column that has it too.
+- **Staging.** When `Finish` returns, all rows have to be staged, also those that your writer
+  has collected. An error in `Finish` still rolls back, and one in `Commit` does not.
+- **Memory.** The input can be larger than memory, because the query waits while you are in
+  `Insert`. If you keep batches, their memory counts as held by you. This does not stop the
+  statement, so limit it yourself. But another query, such as one that you run in `Commit`,
+  fails at its start if the runtime has too little room beside them.
+- **Slow writers.** While you are in `Insert`, the query mostly keeps the memory that it has
+  reserved, and other queries of the runtime may have to wait for it. In `Finish` and `Commit`
+  it has given it back. So a long upload is better placed there than in `Insert`.
+- **Small batches.** Batches come as the query makes them, and one can have a single row. If
+  each of your calls to a server or each file has a cost, collect rows first.
+- **What `Insert` must not do.** The query is still running and keeps its memory. So no other
+  query can run on the same runtime in there: `Collect()`, `ResultStream::Next()` and an `Execute`
+  that reads rows fail with an error. Do not wait for another thread that calls them, or for something that a source of the
+  query holds, such as the last connection of a pool. In `open`, `Finish` and `Commit` you can
+  run queries. A statement in there has a `BeginStatement` of its own, so do not hold a lock that it
+  needs.
+- **Reading the same table.** `INSERT INTO t SELECT * FROM t` reads while it writes. Answer
+  `ResolveTable` with the table as it was at `BeginStatement`, without the new rows.
+- **Cancelling.** `WriteRequest::cancel` also says that the query has failed. An `Insert` that
+  waits should then return or throw.
+- **What is missing.** `RETURNING` and `MERGE` do not work with your tables yet.
+
+### Let `UPDATE` and `DELETE` change your tables
+
+This feature is experimental and can still change.
+
+Quixote finds the rows that a statement changes, but only you know where they are stored. So
+your catalog gives the rows with more columns behind those of the table, which say which row it
+is: a key, or a file and the place in it. For each row that changes, your writer gets these
+columns back.
+
+```cpp
+--8<-- "examples/cpp/catalog_change.cc"
+```
+
+The program prints `changed=10 deleted=11` and `left=9`. It keeps a table as a list of Parquet
+files that never change, as table formats do. A deleted row is hidden from then on, and a changed
+one is also written into a new file.
+
+- **What to return.** `ResolveWriteTarget` gets the kind of the statement. Refuse one that you do
+  not know, because others can come. For `UPDATE` and `DELETE`, put a query of the session into
+  `WriteTarget::rows`: the columns of `schema`, in the same order, and at least one more. If you leave
+  it out, the statement fails with "its catalog does not support this". So a catalog that only takes
+  `INSERT` needs no change.
+- **What the writer gets.** `Update` gets the columns that say which row it is and then the new
+  values of `WriteRequest::columns`, which are those that the statement sets. If you have to write the
+  whole row, set `whole_rows`: then all columns of the table come instead, with the old values where
+  nothing is set. `Delete` gets only the columns that say which row it is.
+- **Columns that nobody may change.** `WriteRequest::columns` always has only those that `SET` names.
+  If a key or the column of a partition is among them and you cannot take that, throw in `open`.
+- **Each row comes once,** in batches of any size and in any order. Rows that are the same in all
+  columns of the table are still different rows.
+- **Which rows you give.** Those that `ResolveTable` would give, as they were at `BeginStatement`. What
+  the writer has staged must not be among them, because the query still runs while it writes.
+- **Hidden names.** No statement can name the additional columns.
+- **Somebody else is faster.** If another program has changed the table since `BeginStatement`,
+  throw in `Commit`, as the example does. The caller can run the statement again.
+- **The rest** is as for `INSERT`: the order of the calls, failures, memory and what a writer must
+  not do. The number of rows that `Execute` returns is what `Update` or `Delete` got.
+
+### Let `CREATE TABLE` and `DROP TABLE` change your catalog
+
+This feature is experimental and can still change.
+
+Override `CreateTable` and `DropTable` in the same class. Like the writer, they only stage, and
+`Commit` makes the change visible.
+
+```cpp
+--8<-- "examples/cpp/catalog_create.cc"
+```
+
+The program prints `large=2` and `orders are gone`.
+
+- **There already, or not there.** Return false, and stage nothing. Quixote then reports the
+  error, or does nothing if the statement says `IF NOT EXISTS` or `IF EXISTS`. If something
+  else has the name, such as a view, throw an exception.
+- **`CREATE TABLE AS`** creates and fills the table in one transaction, so a failure before
+  `Commit` leaves nothing. Quixote calls `CreateTable` with the columns of the query, which can all hold
+  nulls, and then `ResolveWriteTarget` for the new table, which has to find what is staged. Its
+  `schema` may differ: the rows are cast to your types, and the columns go by name.
+- **Reading and writing in one statement.** `ResolveTable` answers with the tables as they were
+  at `BeginStatement`, and `ResolveWriteTarget` with what is staged. So `CREATE OR REPLACE TABLE
+  t AS SELECT ... FROM t` reads the old table.
+- **If somebody else is faster.** Another program can create or drop the table between your
+  answer and `Commit`. Then throw in `Commit`. The caller gets this error also with `IF NOT
+  EXISTS` or `IF EXISTS`, and can run the statement again.
+- **When they are called.** Only when the statement runs. `CREATE TABLE IF NOT EXISTS ... AS`
+  plans its query before it asks you, so an unknown column in the query is an error even if the
+  table exists.
+- **Names.** A name that begins with that of your catalog never means a table of the session. `CREATE
+  TEMP TABLE` cannot use your catalog, and views, schemas and `ALTER TABLE` cannot either.
+
+### Keep a transaction open over several statements
+
+Quixote has no `BEGIN` and `COMMIT` in SQL. If several statements belong together, such as new
+orders and the number of the import that brought them, keep the transaction in your catalog.
+The object that `BeginStatement` returns for each statement then works on top of it: its `Commit` only
+stages the rows, and `ResolveTable` answers with what is staged.
+
+```cpp
+--8<-- "examples/cpp/catalog_transaction.cc"
+```
+
+The program prints the number of orders and the last import, as each session sees them:
+
+```text
+open: mine=2/42 other=0/0
+rolled back: mine=0/0 other=0/0
+committed: mine=2/42 other=2/42
+```
+
+- **One catalog object for each session.** So the statements of one session see its open
+  transaction, and those of another do not.
+- **One statement after another.** While a transaction is open, do not run two statements of
+  its session at the same time. Quixote does not put them in an order.
+- **A statement that fails** has staged nothing. Your application decides whether to go on or
+  to roll back all of it.
+- **The end.** Quixote does not know about your transaction. If your application ends or
+  closes the session, roll back what is still open.
 
 ### Cancel a lookup that waits
 

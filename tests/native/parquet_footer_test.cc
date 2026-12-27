@@ -5,6 +5,7 @@
 #include "quixote/error.h"
 #include "array_fixture.h"
 #include "check.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "parquet/compact_reader.h"
 #include "parquet/file.h"
@@ -949,28 +950,28 @@ int main(int argc, char** argv) {
   CHECK(argc == 2);
   const auto scratch = MakeTestDirectory("quixote-footer");
   const auto groups = ManyGroups(scratch.string());
-  EstimatesPrunedGroups(scratch.string());
+  RUN(EstimatesPrunedGroups(scratch.string()));
   std::filesystem::remove_all(scratch);
   const auto reference = Reference(groups);
   CHECK(reference && reference->row_groups.size() == 16);
   // The generated file and the fixtures listed as readable must decode and
   // agree with the generated reader. Which files those are comes from
   // cases.txt, not from whether the reader under test accepts them.
-  IntegersOfEveryLength();
-  EveryCheckIsMade();
-  MatchesGeneratedReader(groups);
-  EndsAtEveryByte(groups);
-  ColumnsOnDemand(groups);
-  StatisticsThatLookLikeRowGroups(groups);
-  CountEndsTheList(groups);
-  DataSets(groups);
-  PiecesAreOfUse(groups);
-  WrongGuessesEndSoon(groups);
-  OddFilesCostLittle(groups);
-  OffsetsCanBeAnything(groups);
-  FieldOrderDoesNotChangeTheResult(groups);
-  ColumnCountMustFitTheSchema(groups);
-  LongNamesAreNotCopiedForEachLeaf(groups);
+  RUN(IntegersOfEveryLength());
+  RUN(EveryCheckIsMade());
+  RUN(MatchesGeneratedReader(groups));
+  RUN(EndsAtEveryByte(groups));
+  RUN(ColumnsOnDemand(groups));
+  RUN(StatisticsThatLookLikeRowGroups(groups));
+  RUN(CountEndsTheList(groups));
+  RUN(DataSets(groups));
+  RUN(PiecesAreOfUse(groups));
+  RUN(WrongGuessesEndSoon(groups));
+  RUN(OddFilesCostLittle(groups));
+  RUN(OffsetsCanBeAnything(groups));
+  RUN(FieldOrderDoesNotChangeTheResult(groups));
+  RUN(ColumnCountMustFitTheSchema(groups));
+  RUN(LongNamesAreNotCopiedForEachLeaf(groups));
   std::vector<std::vector<std::byte>> files{groups};
   std::ifstream cases(std::filesystem::path(argv[1]) / "cases.txt");
   std::string name, kind;
@@ -979,8 +980,8 @@ int main(int argc, char** argv) {
     auto bytes = ReadAll((std::filesystem::path(argv[1]) / (name + ".parquet")).string());
     CHECK(kind == "values" || kind == "invalid");
     if (kind == "values") {
-      MatchesGeneratedReader(bytes);
-      if (name.starts_with("polars")) PiecesAreOfUse(bytes);
+      RUN(MatchesGeneratedReader(bytes));
+      if (name.starts_with("polars")) RUN(PiecesAreOfUse(bytes));
       ++readable;
     }
     files.push_back(std::move(bytes));
@@ -988,7 +989,7 @@ int main(int argc, char** argv) {
   CHECK(readable >= 8 && files.size() > readable + 1);
   int accepted = 0, rejected = 0;
   std::mt19937 random(20261204);
-  for (const auto& bytes : files) SurvivesDamage(bytes, random, 300, accepted, rejected);
+  for (const auto& bytes : files) RUN(SurvivesDamage(bytes, random, 300, accepted, rejected));
   CHECK(accepted > 500 && rejected > 500);
   std::cout << "footers=" << files.size() << " accepted=" << accepted << " rejected=" << rejected << "\n";
   return 0;

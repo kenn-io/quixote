@@ -18,6 +18,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "run_test.h"
 #include "failing_resource.h"
 #include "large_pages.h"
 #include "memory.h"
@@ -1073,40 +1074,40 @@ void TableInputLeaseOwnsOriginalBuffers() {
 
 int main() {
   try {
-    VectorFailureAndRollback();
-    SharedAllocationHandoff();
-    OwnerOutlivesRuntime();
-    WaitingBufferOutlivesItsQuery();
-    ReclaimExclusiveAllocation();
-    CopyMutableScratch();
-    ResourceHandoff();
-    FreeLargeBlocksOfANode();
-    LargePagesAreAskedForOnce();
-    LargeResourceHandoff();
-    ExternalOwnership();
-    ConcurrentAliasExport();
-    InvalidRequests();
-    OwnedFailureAndMetadataLifetime();
-    ReservationFailureAndClose();
-    LedgerLifetimeDuringForeignRelease();
-    BatchValidation();
-    BatchOwnership();
-    TableInputLeaseOwnsOriginalBuffers();
-    IndependentAllocationsWhileLedgerIsBusy();
-    ConcurrentWorkingCeilings();
-    ContextsShareOneResource();
-    ExportWhileOtherThreadsFree();
-    ClaimsThatFitSucceedBesideClaimsThatDoNot();
-  ManyThreadsNearTheLimit();
-  AnnouncementsKeepUpWithClaims();
-  AClaimIsAnnouncedWhenItReturns();
-  PeakOfOneQueryIsExact();
-  ClaimsAndReleasesSeeAGrantThatShrinks();
+    RUN(VectorFailureAndRollback());
+    RUN(SharedAllocationHandoff());
+    RUN(OwnerOutlivesRuntime());
+    RUN(WaitingBufferOutlivesItsQuery());
+    RUN(ReclaimExclusiveAllocation());
+    RUN(CopyMutableScratch());
+    RUN(ResourceHandoff());
+    RUN(FreeLargeBlocksOfANode());
+    RUN(LargePagesAreAskedForOnce());
+    RUN(LargeResourceHandoff());
+    RUN(ExternalOwnership());
+    RUN(ConcurrentAliasExport());
+    RUN(InvalidRequests());
+    RUN(OwnedFailureAndMetadataLifetime());
+    RUN(ReservationFailureAndClose());
+    RUN(LedgerLifetimeDuringForeignRelease());
+    RUN(BatchValidation());
+    RUN(BatchOwnership());
+    RUN(TableInputLeaseOwnsOriginalBuffers());
+    RUN(IndependentAllocationsWhileLedgerIsBusy());
+    RUN(ConcurrentWorkingCeilings());
+    RUN(ContextsShareOneResource());
+    RUN(ExportWhileOtherThreadsFree());
+    RUN(ClaimsThatFitSucceedBesideClaimsThatDoNot());
+  RUN(ManyThreadsNearTheLimit());
+  RUN(AnnouncementsKeepUpWithClaims());
+  RUN(AClaimIsAnnouncedWhenItReturns());
+  RUN(PeakOfOneQueryIsExact());
+  RUN(ClaimsAndReleasesSeeAGrantThatShrinks());
 #ifndef _WIN32
-  AForkedChildLetsGoOfItsMemory();
+  RUN(AForkedChildLetsGoOfItsMemory());
 #endif
-    AvailableNeverExposesWrappedOverdraw();
-    CloseDuringAllocation();
+    RUN(AvailableNeverExposesWrappedOverdraw());
+    RUN(CloseDuringAllocation());
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

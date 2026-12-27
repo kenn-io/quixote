@@ -72,6 +72,7 @@ struct OutputState {
   void Notify() noexcept {
     if (internal_sink) has_batch.store(batch.has_value(), std::memory_order_release);
     else if (batch) caller_waits.store(false, std::memory_order_seq_cst);
+    if (table) complete.store(true, std::memory_order_release);
     sink_wake = true;
     if (!internal_sink) changed.notify_all();
   }
@@ -173,6 +174,8 @@ struct OutputState {
   bool has_places = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
+  // All rows are in `table`, or were until somebody took it.
+  std::atomic<bool> complete{false};
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
   // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch

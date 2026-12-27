@@ -7,8 +7,9 @@
 
 int main() {
   try {
-    auto runtime = quixote::Runtime::Make({2, 1, 4096, std::filesystem::canonical(std::filesystem::temp_directory_path()), 1024});
-    quixote::Session session(runtime, 2048);
+    // Small limits, but far above what the query needs. That is about 2 KiB, more or less with each standard library.
+    auto runtime = quixote::Runtime::Make({2, 1, 64 << 10, std::filesystem::canonical(std::filesystem::temp_directory_path()), 1024});
+    quixote::Session session(runtime, 32 << 10);
     const quixote::Schema schema{{{"x", quixote::Type::Int64, true, {}}}, {{"source", "consumer"}}};
     auto result = session.FromTable(quixote::Table::FromBatches(schema, {}))
         .Select({quixote::CountRows().Alias("rows")}).Collect();

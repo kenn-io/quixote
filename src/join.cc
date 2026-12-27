@@ -2694,6 +2694,7 @@ class GraceJoin {
         chunk_->Build(task, lookup, q);
       }
       lock.lock();
+      if (q.IsTerminal()) return InvokeResult::Cancelled;
       if (++built_ == building_) {
         next_build_ = built_ = building_ = 0;
         q.Wake();
@@ -3044,7 +3045,9 @@ class GraceJoin {
       part.different_hashes |= different[i] || *part.first_hash != first_hash[i];
     }
     --assigning_;
-    return flush_due_ && !assigning_ ? Flush(q, index) : InvokeResult::Ready;
+    // The next step does a flush that is due. Another thread begins to write at once then, and needs the memory that this
+    // step still holds.
+    return InvokeResult::Ready;
   }
 
   Column GatherSpillColumn(std::span<const Batch> frames, size_t c, std::span<const SpillRow> rows) const {
@@ -3224,6 +3227,9 @@ class GraceJoin {
       matches_.build_largest = std::max(matches_.build_largest, MaxRowBytes(*frame_, matches_.right, 0, frame_->num_rows()));
       matches_.build_bytes += BatchBytes(*frame_, matches_.right, 0, frame_->num_rows());
       chunk_->Append(*frame_, p.lookup, q);
+      // Each step on the index stops where it is if the query ends, by a LIMIT or an error in another thread. After that
+      // the index can have keys outside the range that it knows, so nothing may use it.
+      if (q.IsTerminal()) return InvokeResult::Cancelled;
       part.build_rows -= frame_->num_rows();
       chunk_rows_ += frame_->num_rows();
       frame_.reset();
@@ -3236,8 +3242,10 @@ class GraceJoin {
     }
     if (!part.build_rows) part.build.reset();
     const auto count = chunk_->Prepare(contexts_, nullptr, {}, q);
+    if (q.IsTerminal()) return InvokeResult::Cancelled;
     if (count == 1) chunk_->Build(0, p.lookup, q);
     else building_ = count;
+    if (q.IsTerminal()) return InvokeResult::Cancelled;
     if (building_) q.Wake();
     if (TrackMatchedRight(plan_.type)) right_hits_.Resize(chunk_->row_count());
     if (part.build_rows && TrackMatchedLeft(plan_.type))

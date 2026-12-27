@@ -2,6 +2,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "query.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "runtime.h"
 #include "spill.h"
@@ -604,22 +605,22 @@ void ACancelLeavesTheRestOfABatch() {
 }  // namespace
 
 int main() {
-  AFailedWriteKeepsTheFile();
-  RowsGoToDisk();
-  AFullDiskIsNoError();
-  HalfOfTheRoomIsForOthers();
-  RowsOfAHostFunctionCount();
-  RowsThatFitStayInMemory();
-  ALargeBatchDoesNotWait();
-  RowsOfTheApplicationDoNotPileUp();
-  ACopyThatDoesNotFitIsMadeInParts();
-  AMissedContextIsMadeUpFor();
-  AReaderLetsGoOfItsLastRows();
-  TheLastReaderFreesTheRows();
-  AStoppedReaderFreesTheRows();
-  APieceKnowsItsSizeInMemory();
-  ACancelLeavesTheRestOfABatch();
-  ManySmallBatches();
-  CancelledWhileTheRowsAreOnDisk();
-  AReaderCanStopEarly();
+  RUN(AFailedWriteKeepsTheFile());
+  RUN(RowsGoToDisk());
+  RUN(AFullDiskIsNoError());
+  RUN(HalfOfTheRoomIsForOthers());
+  RUN(RowsOfAHostFunctionCount());
+  RUN(RowsThatFitStayInMemory());
+  RUN(ALargeBatchDoesNotWait());
+  RUN(RowsOfTheApplicationDoNotPileUp());
+  RUN(ACopyThatDoesNotFitIsMadeInParts());
+  RUN(AMissedContextIsMadeUpFor());
+  RUN(AReaderLetsGoOfItsLastRows());
+  RUN(TheLastReaderFreesTheRows());
+  RUN(AStoppedReaderFreesTheRows());
+  RUN(APieceKnowsItsSizeInMemory());
+  RUN(ACancelLeavesTheRestOfABatch());
+  RUN(ManySmallBatches());
+  RUN(CancelledWhileTheRowsAreOnDisk());
+  RUN(AReaderCanStopEarly());
 }

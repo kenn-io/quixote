@@ -1,80 +1,10 @@
-"""INTERSECT and EXCEPT between a small and a large table, where one side only has to look for the rows of the other."""
-import collections
-import random
-from decimal import Decimal
-
-import duckdb
+"""The plans of set operations: one side can be enough to look for the rows of the other, and a chain removes duplicates once. The answers are in
+tests/sql_templates/set_operations.py."""
 import pyarrow as pa
 import pytest
 
 import quixote as qe
 from runtime_factory import make_runtime
-
-LARGE, SMALL = 30_000, 700
-KINDS = {
-    "integer": (pa.int64(), lambda i: i),
-    "small integer": (pa.int32(), lambda i: i % 9000),
-    "text": (pa.string(), lambda i: f"text {i % 9000}"),
-    "decimal": (pa.decimal128(12, 2), lambda i: Decimal(i % 9000) / 4),
-    "number": (pa.float64(), lambda i: i % 9000 / 8),
-    "flag": (pa.bool_(), lambda i: i % 3 == 0),
-}
-
-
-def table(names, rows, nulls, seed):
-    """Rows of these kinds of columns. Some values are null, and in some rows all of them."""
-    draw = random.Random(seed)
-    values = [draw.randrange(20_000) for _ in range(rows)]
-    empty = [nulls and draw.random() < 0.02 for _ in range(rows)]
-    columns, fields = [], []
-    for n, name in enumerate(names):
-        kind, value = KINDS[name]
-        columns.append(pa.array([None if e or nulls and draw.random() < 0.1 else value(v) for v, e in zip(values, empty)],
-                                kind))
-        fields.append(pa.field(f"c{n}", kind, nullable=bool(nulls)))
-    return pa.table(columns, schema=pa.schema(fields))
-
-
-@pytest.mark.parametrize("nulls", ["", "large", "small", "both"])
-@pytest.mark.parametrize("names", [("integer",), ("text",), ("integer", "small integer"), ("integer", "text", "flag"),
-                                   ("decimal",), ("number", "integer")], ids=" and ".join)
-def test_same_rows_as_duckdb(names, nulls):
-    large = table(names, LARGE, nulls in ("large", "both"), 1)
-    small = table(names, SMALL, nulls in ("small", "both"), 2)
-    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session, duckdb.connect() as duck:
-        for connection in (session, duck):
-            connection.register("large", large)
-            connection.register("small", small)
-        for operation in ("INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL"):
-            for sides in (("large", "small"), ("small", "large")):
-                query = f"SELECT * FROM {sides[0]} {operation} SELECT * FROM {sides[1]}"
-                order = " ORDER BY " + ", ".join(f"{i + 1} NULLS LAST" for i in range(len(names)))
-                expected = duck.execute(query + order).to_arrow_table().to_pylist()
-                assert pa.table(session.sql(query + order).collect()).to_pylist() == expected, query
-                with session.sql(query).stream() as stream:
-                    assert sum(batch.num_rows for batch in stream) == len(expected), query
-
-
-def test_null_equals_null():
-    with qe.Session() as session:
-        session.register("large", pa.table({"a": [None, 1, 2, None] * 5000, "b": [None, None, 5, 6] * 5000}))
-        session.register("small", pa.table({"a": [None, 1, None, 7], "b": [None, None, 6, None]}))
-        rows = lambda query: sorted(pa.table(session.sql(query).collect()).to_pylist(), key=str)
-        assert rows("SELECT * FROM small INTERSECT SELECT * FROM large") == [
-            {"a": 1, "b": None}, {"a": None, "b": 6}, {"a": None, "b": None}]
-        assert rows("SELECT * FROM small EXCEPT SELECT * FROM large") == [{"a": 7, "b": None}]
-        assert rows("SELECT * FROM large EXCEPT SELECT * FROM small") == [{"a": 2, "b": 5}]
-
-
-def test_names_and_types_come_from_the_left_side():
-    with qe.Session() as session:
-        session.register("large", pa.table({"x": pa.array(range(20_000), pa.int64())}))
-        session.register("small", pa.table({"y": pa.array([5, 5, -1], pa.int32())}))
-        for query, name, rows in (("SELECT x FROM large INTERSECT SELECT y FROM small", "x", [5]),
-                                  ("SELECT y FROM small INTERSECT SELECT x FROM large", "y", [5]),
-                                  ("SELECT y FROM small EXCEPT SELECT x FROM large", "y", [-1])):
-            result = pa.table(session.sql(query).collect())
-            assert result.to_pydict() == {name: rows} and result.schema.types == [pa.int64()]
 
 
 def test_a_stream_can_be_the_large_side():
@@ -124,25 +54,12 @@ CHAINS = {
 }
 
 
-@pytest.mark.parametrize("statement", CHAINS)
-def test_a_chain_of_unions_removes_duplicates_once(statement):
-    tables = {"a": pa.table({"x": [1, 2, 2, None]}), "b": pa.table({"x": [2, 3, 3, None]}), "c": pa.table({"x": [3, 5, 4, 4]}),
-              "d": pa.table({"x": [3.0, 1.5, 4.0, 4.0]})}
-    session, duck = qe.Session(), duckdb.connect()
-    for name, table in tables.items():
-        session.register(name, table)
-        duck.register(name, table)
-    sql = statement.format(**{name: f"SELECT x FROM {name}" for name in tables})
-    assert session.sql(sql).explain().count("-> distinct") == CHAINS[statement]
-    rows = zip(*session.sql(sql).to_arrow().to_pydict().values())
-    assert collections.Counter(rows) == collections.Counter(duck.execute(sql).fetchall())
-
-
-def test_a_cast_between_two_unions_stays():
-    # 0.1 and 0.10000000149 are equal as FLOAT, the type of the first two parts.
-    sql = "SELECT 0.1::FLOAT AS x UNION SELECT 0.10000000149::FLOAT UNION SELECT 0.5::DOUBLE"
-    rows = qe.Session().sql(sql).to_arrow()["x"].to_pylist()
-    assert sorted(rows) == [0.10000000149011612, 0.5]
+def test_a_chain_of_unions_removes_duplicates_once():
+    with qe.Session() as session:
+        for name, kind in (("a", "BIGINT"), ("b", "BIGINT"), ("c", "BIGINT"), ("d", "DOUBLE")):
+            session.execute(f"CREATE TABLE {name} (x {kind})")
+        found = {statement: session.sql(statement.format(**{name: f"SELECT x FROM {name}" for name in "abcd"})).explain().count("-> distinct") for statement in CHAINS}
+    assert found == CHAINS
 
 
 @pytest.mark.parametrize("nullable", [(False, False), (True, False), (False, True), (True, True)])

@@ -1,0 +1,115 @@
+# The names and the order of the columns of a result.
+
+# SELECT * follows the tables of FROM, also if the joins run in another order.
+query
+SELECT * FROM (VALUES (1)) a(x), (VALUES (2)) b(y), (VALUES (1)) c(z) WHERE a.x = c.z
+----
+x int64  y int64  z int64
+1        2        1
+
+# An inner join can follow an outer one.
+query
+SELECT * FROM (VALUES (1)) a(x) LEFT JOIN (VALUES (1)) b(y) ON a.x = b.y CROSS JOIN (VALUES (3)) c(z)
+----
+x int64  y int64  z int64
+1        1        3
+
+# a.* keeps the key of USING.
+query
+SELECT a.* FROM (VALUES (1, 2)) a(x, y) JOIN (VALUES (1)) b(x) USING (x)
+----
+x int64  y int64
+1        2
+
+query
+SELECT * FROM (VALUES (1)) t(x) GROUP BY x
+----
+x int64
+1
+
+# A name that is there again gets a number. DuckDB leaves the names as they are.
+skipif duckdb
+query
+SELECT 1 AS x, 2 AS x, 3 AS x
+----
+x int64  x_1 int64  x_2 int64
+1        2          3
+
+# No other column has the new name, without regard to upper and lower case. DuckDB leaves the names as they are.
+skipif duckdb
+query
+SELECT 1 AS x, 2 AS x, 3 AS x_1
+----
+x int64  x_2 int64  x_1 int64
+1        2          3
+
+# DuckDB leaves the names as they are.
+skipif duckdb
+query
+SELECT 1 AS x, 2 AS x, 3 AS X_1
+----
+x int64  x_2 int64  X_1 int64
+1        2          3
+
+# DuckDB leaves the names as they are.
+skipif duckdb
+query
+SELECT 1 AS X, 2 AS X, 3 AS x_1
+----
+X int64  X_2 int64  x_1 int64
+1        2          3
+
+# ORDER BY takes the name of a result before that of a column.
+query
+SELECT x AS y, count(*) AS n FROM (VALUES (1, 1), (2, 0)) t(x, y) GROUP BY x, y ORDER BY y
+----
+y int64  n int64
+1        1
+2        1
+
+query
+SELECT 1 AS __ord1 ORDER BY 2 + 0
+----
+__ord1 int64
+1
+
+# Two windows that differ only in their order are two windows.
+query
+SELECT x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (1), (2)) t(x) ORDER BY row_number() OVER (ORDER BY x DESC)
+----
+x int64  rn int64
+2        2
+1        1
+
+# A query in parentheses keeps its own LIMIT and WITH.
+query
+(SELECT x FROM (VALUES (1), (2)) t(x) ORDER BY x LIMIT 1) LIMIT 2
+----
+x int64
+1
+
+query
+(WITH a AS (SELECT 1 AS x) SELECT * FROM a)
+----
+x int64
+1
+
+# A field of a struct can be used without the name of its table.
+statement ok
+CREATE TABLE sb AS SELECT struct_pack(v := 9) AS payload
+
+query
+SELECT sb.payload.v AS v FROM (SELECT 1 AS k) AS sa CROSS JOIN sb WHERE payload.v > 0
+----
+v int64
+9
+
+statement error Invalid
+SELECT 1 WHERE missing_identifier > 0
+----
+missing_identifier
+
+statement error Invalid
+SELECT c.k FROM (VALUES (1)) a(k) LEFT JOIN (VALUES (1)) b(k) ON a.k = b.k CROSS JOIN (VALUES (2)) c(k) WHERE k = 2
+----
+ambiguous

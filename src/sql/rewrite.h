@@ -21,7 +21,7 @@ namespace quixote::sql {
 struct DdlTarget {
   std::shared_ptr<detail::DatabaseCatalog> db;
   std::string schema;
-  bool temporary;
+  bool temporary = false;
 };
 
 struct StoredTable {
@@ -103,6 +103,11 @@ PreparedChanges PrepareChanges(const detail::SessionCatalog& cat, const detail::
 // The rows of TableChanges. PlannerState::rewrite_source is the table, with places if it needs them. Nothing if the
 // statement cannot change anything.
 std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared);
+// The rows of TableWriter::Update() or Delete(). PlannerState::rewrite_source is WriteTarget::rows. `columns` are
+// those of WriteRequest.
+Query PlanChangesOfHost(PlannerState& st, const StatementAst& stmt, const Schema& schema, const std::vector<size_t>& columns);
+// The columns that an UPDATE sets, in the order of the table.
+std::vector<size_t> ColumnsOf(const UpdateAst& update, const Schema& schema);
 // Records the types of parameters in a statement that cannot be planned yet, because a table depends on one.
 using RecordTypes = std::function<void(const ExprAst&, std::optional<Type>)>;
 void ForEachValue(const StatementAst& stmt, const Schema& schema, const RecordTypes& record);
@@ -115,12 +120,13 @@ std::vector<const ExprAst*> ValuesOf(const std::vector<std::pair<std::string, Ex
                                      Position pos);
 std::vector<const ExprAst*> ValuesOf(const MergeClauseAst& clause, const Schema& schema);
 
-// The table that a statement changes, by the name that it has there. No name finds the place of a row.
+// The table that a statement changes, by the name that it has there. No name finds its last `hidden` columns, which say
+// which row it is.
 struct TargetRows {
   Relation rows;
-  std::string place;  // a physical name, empty without places
+  std::vector<std::string> hidden;  // physical names
 };
-TargetRows ReadTarget(PlannerState& st, const std::string& name, bool places);
+TargetRows ReadTarget(PlannerState& st, const std::string& name, size_t hidden);
 ExprAst PhysicalColumn(const std::string& physical, Position pos);
 // One change for each of `rows`: at `place`, or a new row without one. `values` are those of the changed columns.
 Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, bool removes, std::vector<ExprAst> values,

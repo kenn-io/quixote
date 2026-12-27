@@ -88,9 +88,30 @@ class Numbering {
   std::unordered_map<size_t, uint32_t> by_hash_;
   std::unordered_map<const InList*, uint64_t> list_hashes_;
 };
+
+// Most stages have so few operators that none can stand there twice. This looks at no more than two of them.
+bool CanRepeat(const BoundPlan& plan) {
+  size_t operators = 0;
+  const auto count = [&](const auto& self, const auto& e) -> void {
+    if (!e || operators > 1 || IsLeaf(*e)) return;
+    ++operators;
+    self(self, e->left);
+    self(self, e->right);
+    self(self, e->otherwise);
+    for (const auto& field : e->fields) self(self, field);
+  };
+  for (const auto& key : plan.keys) count(count, key);
+  for (const auto& value : plan.values) {
+    if (plan.aggregate) count(count, value->left);
+    else count(count, value);
+  }
+  for (const auto& predicate : plan.predicates) count(count, predicate);
+  return operators > 1;
+}
 }  // namespace
 
 std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) {
+  if (!CanRepeat(plan)) return {};
   Numbering numbering;
   std::vector<uint32_t> outputs, predicates;
   std::vector<std::shared_ptr<const BoundExpr>> roots;

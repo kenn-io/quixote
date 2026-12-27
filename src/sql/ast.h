@@ -13,6 +13,7 @@
 
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "quixote/value.h"
 #include "stack_guard.h"
 
 namespace quixote::sql {
@@ -89,6 +90,9 @@ struct ExprList : std::vector<ExprAst> {
   ExprList& operator=(const ExprList&);
   ExprList& operator=(ExprList&&) noexcept;
   ~ExprList();
+
+ private:
+  void ReleaseDeep() noexcept;  // the arguments of its elements that are deep trees
 };
 
 struct ExprAst {
@@ -131,6 +135,9 @@ inline ExprList::ExprList(const ExprList&) = default;
 inline ExprList::ExprList(ExprList&&) noexcept = default;
 inline ExprList& ExprList::operator=(const ExprList&) = default;
 inline ExprList& ExprList::operator=(ExprList&&) noexcept = default;
+inline ExprList::~ExprList() {
+  if (!empty()) ReleaseDeep();
+}
 
 struct OrderAst {
   ExprAst expr;  // a Star is ORDER BY ALL, always the only entry
@@ -410,16 +417,28 @@ using StatementBody = std::variant<
     UpdateAst,
     MergeAst>;
 
+// A parameter after LIMIT, OFFSET or FETCH, from 1.
+struct LimitParam {
+  int64_t index = 0;
+  Position pos{};
+  const char* clause = "";
+};
+// The numbers for them, by the index of the parameter minus 1. None is NULL, which means no limit.
+using LimitValues = std::vector<std::optional<uint64_t>>;
+
 struct StatementAst {
   StatementBody body;
   size_t param_count = 0;
   bool numbered_params = false;
   std::string source_text;
+  Position source_pos{1, 1};  // where that begins in the whole text
+  // If there are any, the queries of `body` lack these limits. The planner parses the text again with the values.
+  std::vector<LimitParam> limit_params;
 };
 
 // Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.
 using HostAggregateNames = std::function<bool(const std::string&)>;
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {});
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {}, const LimitValues* limits = nullptr);
 std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates = {});
 
 // The most expression nodes a GROUP BY may expand to before ParseStatement
@@ -453,9 +472,13 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver = {},
                     std::optional<int64_t> statement_time_us = std::nullopt);
 
+// The values that a caller gives for the parameters of one statement, in the order of `?` or by the numbers of `$1`. None
+// is a NULL without a type: it gets the one that the statement expects.
+using ParamValues = std::vector<std::optional<Value>>;
+
 // The same for the text of a statement. Parsing is part of the statement, for a cancel.
 Query PlanText(const Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-               const TableResolver& resolver = {});
+               const TableResolver& resolver = {}, const ParamValues& params = {});
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
@@ -465,9 +488,10 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const TableResolver& resolver = {},
                                     std::optional<int64_t> statement_time_us = std::nullopt);
 
-// Runs the statements one after the other, each of which commits on its own. Returns the result of the last.
+// Runs the statements one after the other, each of which commits on its own. Returns the result of the last. Only a
+// single statement can have parameters.
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver = {});
+                                 ExecutionOptions options, const TableResolver& resolver = {}, const ParamValues& params = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"
@@ -484,6 +508,9 @@ std::vector<std::optional<Type>> InferParameterTypes(
     const Session& session, const StatementAst& stmt,
     const std::map<std::string, Query>& tables = {},
     const std::vector<std::optional<BoundParam>>* known_params = nullptr);
+// Gives each NULL of `params` that has no type yet the one that the statement expects, or INTEGER if it says nothing.
+void InferNullTypes(const Session& session, const StatementAst& stmt, const std::vector<bool>& untyped,
+                    std::vector<BoundParam>& params);
 // Plans a statement without running it, so errors such as a missing table or column
 // surface; DDL and DML do not take effect.
 // With bound values, plans with them; otherwise infers parameter types from their uses.
