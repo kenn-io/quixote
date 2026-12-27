@@ -1,6 +1,7 @@
 """WHERE above an outer join: which conditions go below it, and which make it an inner join. A condition that can fail is not here, as
 either engine may leave out the row before it does."""
 import functools
+import math
 
 # Each table has NULLs, a key twice, and keys that no other table has.
 TABLES = {
@@ -37,7 +38,7 @@ JOINS = {
 def write(tables, conditions, file):
     for name, (columns, rows) in TABLES.items():
         file.table(name, columns, rows)
-    for one in file.some(1000, tables=tables, kind=["LEFT", "RIGHT", "FULL"], condition=conditions):
+    for one in file.some(math.inf, tables=tables, kind=["LEFT", "RIGHT", "FULL"], condition=conditions):
         file.query(f"SELECT * FROM {one['tables'].format(one['kind'])} WHERE {one['condition']}")
 
 
