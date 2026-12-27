@@ -66,14 +66,14 @@ SELECT count(*) AS n, sum(v * (length(s) + 1))::BIGINT AS h FROM (SELECT s, max(
 n int64  h int64
 1500     632865
 
-answers with 78 KiB
+answers with 108 KiB
 query
 SELECT count(*) AS n, sum(v * (few + 1))::BIGINT AS h FROM (SELECT few, count(DISTINCT t) AS v FROM a GROUP BY few)
 ----
 n int64  h int64
 40       40711
 
-answers with 60 KiB
+answers with 78 KiB
 query
 SELECT count(*) AS n, sum(length(s) * (k % 7 + 1))::BIGINT AS h FROM (SELECT s, k FROM a EXCEPT SELECT s, k FROM b WHERE few < 30)
 ----
