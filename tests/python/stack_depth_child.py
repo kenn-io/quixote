@@ -1,5 +1,5 @@
 """Deep SQL on a thread with a small stack; the caller checks that this process does not crash."""
-import sys
+import importlib.util
 import threading
 
 import pyarrow as pa
@@ -39,20 +39,25 @@ FORMS = {  # name: (SQL of a size, a size that has to run, its answer)
     "fused": (lambda n: "WITH c0 AS (SELECT k FROM t)" + "".join(
         f", c{i + 1} AS (SELECT k + 1 AS k FROM c{i})" for i in range(n)) + f" SELECT max(k) AS x FROM c{n}", 1500, 1503),
 }
-SIZES = (5, 20, 30, 45, 90, 128, 200, 400, 1000, 2000)
 
 
 def run(query):
+    # tests/native/stack_depth_test.cc tries many sizes of many more forms. Here the frames of Python and of the module
+    # are on the stack as well.
     for name, (sql, works, answer) in FORMS.items():
-        for size in SIZES:
+        assert query(sql(works)) == answer, name
+    for name in "add", "subqueries":
+        failed = False
+        for size in 200, 400, 900, 2000:
             try:
-                query(sql(size))
+                query(FORMS[name][0](size))
             except Exception as error:
                 assert "deep" in str(error) or "depth" in str(error), f"{name} {size}: {error}"
-        assert query(sql(works)) == answer, name
+                failed = True
+        assert failed, name
 
 
-def on_a_small_stack(work, kib):
+def on_a_small_stack(work):
     failure = []
 
     def target():
@@ -61,7 +66,8 @@ def on_a_small_stack(work, kib):
         except BaseException as error:
             failure.append(error)
 
-    threading.stack_size(kib * 1024)
+    # What macOS gives a thread that a program starts. Windows gives 1 MiB.
+    threading.stack_size(512 * 1024)
     thread = threading.Thread(target=target)
     thread.start()
     thread.join()
@@ -71,25 +77,27 @@ def on_a_small_stack(work, kib):
 
 
 table = pa.table({"k": [1, 2, 3]})
-if sys.argv[1] == "session":
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        session.register("t", table)
+print("session", flush=True)
+with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+    session.register("t", table)
 
-        def query(sql):
-            planned = session.sql(sql)
-            planned.explain()
-            return pa.table(planned.collect())["x"][0].as_py()
+    def planned(sql):
+        query = session.sql(sql)
+        query.explain()
+        return pa.table(query.collect())["x"][0].as_py()
 
-        on_a_small_stack(lambda: run(query), int(sys.argv[2]))
-else:
+    on_a_small_stack(lambda: run(planned))
+
+if importlib.util.find_spec("adbc_driver_manager"):
     import quixote.adbc
 
+    print("adbc", flush=True)
     with quixote.adbc.connect(db_kwargs={"quixote.cpu_threads": "2"}) as connection, connection.cursor() as cursor:
         cursor.adbc_ingest("t", table, mode="create")
 
-        def query(sql):
+        def fetched(sql):
             cursor.execute(sql)
             return cursor.fetchone()[0]
 
-        on_a_small_stack(lambda: run(query), int(sys.argv[2]))
+        on_a_small_stack(lambda: run(fetched))
 print("done")
