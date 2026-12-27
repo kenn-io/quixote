@@ -1719,6 +1719,15 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
       conditions->clear();
     }
     source = std::move(inner);
+    // PlanUnnestJoin puts the names of the tables before it back into the finished join only.
+    for (auto& input : source.inputs)
+      for (auto& c : input.columns) {
+        if (!c.folded_name.empty()) continue;
+        const auto named = std::ranges::find(rel.columns, c.physical, &ColumnRef::physical);
+        if (named == rel.columns.end()) continue;
+        c.folded_name = named->folded_name;
+        c.folded_qualifier = named->folded_qualifier;
+      }
   }
   return out;
 }
