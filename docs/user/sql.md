@@ -820,8 +820,7 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
   a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
-  made. After a comma or `CROSS JOIN`, and if the subquery has only `SELECT`, `FROM`
-  and `WHERE`, write the condition inside of it.
+  made.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
