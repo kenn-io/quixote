@@ -1970,8 +1970,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op == Op::Negate || node.op == Op::Cast) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
-    // A DATE64 from outside can have a time of day, and a cast to that type gives whole days.
-    if (node.op == Op::Cast && left.field.type == node.type && node.type != Type::Date64()) return left;
+    if (node.op == Op::Cast && left.field.type == node.type) return left;
     const bool try_cast = node.op == Op::Cast && (node.value & kCastTries) != 0;
     const auto double_or_decimal = [](Type t) { return t == Type::Float64 || t.id() == TypeId::Decimal128; };
     const bool from_boolean = node.op == Op::Cast && left.field.type == Type::Boolean && double_or_decimal(node.type);
@@ -2026,7 +2025,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool temporal_text_cast = node.op == Op::Cast &&
         ((is_temporal(from) && to.is_text()) || (from.is_text() && is_temporal(to)));
     if (temporal_text_cast) result->op = to.is_text() ? Op::FormatTemporal : Op::ParseTemporal;
-    const auto date_peer = [&](Type t) { return time_storage(t) || t.is_date(); };
+    const auto date_peer = [&](Type t) { return time_storage(t) || t == Type::Date32; };
     const bool date_cast = (from == Type::Date64() && date_peer(to)) || (to == Type::Date64() && date_peer(from)) ||
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));

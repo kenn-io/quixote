@@ -271,7 +271,7 @@ to Timestamp yields midnight UTC in the destination unit, and casting Timestamp
 to Time32 or Time64 extracts the UTC time of day. All of these casts check the
 destination range. A cast to Date64 gives whole days too, as Arrow requires: from
 a Timestamp or an Int64 it floors to the start of the UTC day. A Date64 column
-from outside keeps the milliseconds that it has, until you cast it to Date64 too.
+from outside keeps the milliseconds that it has.
 Casting Date32, Date64, Timestamp, Time32, or Time64 to Utf8
 or LargeUtf8 formats ISO text (UTC with a `+00` suffix for zoned timestamps,
 trailing fractional zeros omitted, and `(BC)` for years before 1 CE). Casting
