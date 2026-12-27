@@ -30,6 +30,15 @@ def session():
         yield opened
 
 
+def test_nullif_inside_of_nullif_plans_in_steps(session):
+    # Each level with an argument of a wider type. If the first one stood twice in the plan, 40 levels would never end.
+    # In DuckDB they do not end, so this cannot stand in a file that DuckDB runs too.
+    value = "i"
+    for level in range(40):
+        value = f"nullif({value}, {('b', 'd', 'f', 'wide')[level % 4]})"
+    assert pa.table(session.sql(f"SELECT {value} AS v FROM t ORDER BY id").collect())["v"].to_pylist() == [1, None, None]
+
+
 def test_nullif_with_a_decimal_that_is_larger_than_its_type(session):
     # Arrow columns are taken without a look at every value.
     def decimals(numbers, type_):

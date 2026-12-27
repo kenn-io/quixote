@@ -2,7 +2,7 @@ name: Nightly
 
 # Faults that need two threads to meet in the wrong moment show once in hundreds or thousands of runs. A pull request runs
 # each file of tests/sql once with small limits. This runs them for half an hour, and once other generated files than a pull
-# request does.
+# request does. Then ThreadSanitizer looks for threads that touch the same memory without a common lock.
 on:
   workflow_dispatch:
   schedule:
@@ -21,9 +21,10 @@ env:
 jobs:
   sql:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: "4"
+      TSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/qualification/tsan.supp
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -76,3 +77,25 @@ jobs:
           repeat --stress 20 || failed=1
           repeat --little-memory 10 || failed=1
           exit $failed
+      - name: Build with ThreadSanitizer
+        id: tsan
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
+            -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
+          cmake --build build/tsan --target sqltest query_test sort_test window_frame_test window_join_test topk_cutoff_test \
+            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test
+          # The limits of the tests are for a build that is many times faster.
+          sed -i -E 's/TIMEOUT "[0-9]+"/TIMEOUT "1200"/' build/tsan/CTestTestfile.cmake
+          # ThreadSanitizer cannot place its own memory if the system spreads addresses more than this.
+          sudo sysctl vm.mmap_rnd_bits=28
+      - name: Look for races in queries, groupings, sorts, windows and joins
+        if: always() && steps.tsan.outcome == 'success'
+        run: |
+          ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 \
+            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows)$'
+      - name: Look for races in the SQL tests
+        # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
+        if: always() && steps.tsan.outcome == 'success'
+        run: build/tsan/sqltest --stress tests/sql build/generated-sql

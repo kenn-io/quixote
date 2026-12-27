@@ -1,0 +1,189 @@
+# Numbers at the ends of their types, NaN and the two zeros.
+
+# NaN is greater than any number, and the two zeros are equal. Which of these is the answer depends on the order of the rows, so 0 is added.
+foreach type REAL DOUBLE
+
+statement ok
+CREATE TABLE t (g INTEGER, v ${type})
+
+statement ok
+INSERT INTO t VALUES (0, 'nan'), (0, 1), (0, -2), (1, 1), (1, 'nan'), (1, -2), (1, 'inf'), (2, 'nan'), (2, NULL), (2, 'nan'), (3, '-0.0'), (3, 0),
+  (4, 0), (4, '-0.0'), (5, NULL), (5, 3), (5, '-inf'), (6, NULL), (6, NULL)
+
+foreach value "v" "CASE WHEN g >= 0 THEN v END"
+
+query
+SELECT g, min(${value}) + 0e0 AS a, max(${value}) + 0e0 AS b FROM t GROUP BY g ORDER BY g
+----
+g int32  a float64  b float64
+0        -2.0       nan
+1        -2.0       nan
+2        nan        nan
+3        0.0        0.0
+4        0.0        0.0
+5        -inf       3.0
+6        NULL       NULL
+
+endloop
+
+# The same without groups.
+query
+SELECT 0 AS g, min(v) + 0e0 AS a, max(v) + 0e0 AS b FROM t WHERE g = 0
+  UNION ALL SELECT 1 AS g, min(v) + 0e0 AS a, max(v) + 0e0 AS b FROM t WHERE g = 1
+  UNION ALL SELECT 2 AS g, min(v) + 0e0 AS a, max(v) + 0e0 AS b FROM t WHERE g = 2
+  UNION ALL SELECT 3 AS g, min(v) + 0e0 AS a, max(v) + 0e0 AS b FROM t WHERE g = 3
+  UNION ALL SELECT 4 AS g, min(v) + 0e0 AS a, max(v) + 0e0 AS b FROM t WHERE g = 4
+  UNION ALL SELECT 5 AS g, min(v) + 0e0 AS a, max(v) + 0e0 AS b FROM t WHERE g = 5
+  UNION ALL SELECT 6 AS g, min(v) + 0e0 AS a, max(v) + 0e0 AS b FROM t WHERE g = 6 ORDER BY g
+----
+g int64  a float64  b float64
+0        -2.0       nan
+1        -2.0       nan
+2        nan        nan
+3        0.0        0.0
+4        0.0        0.0
+5        -inf       3.0
+6        NULL       NULL
+
+statement ok
+DROP TABLE t
+
+endloop
+
+# 0.55 of 100 values is 55 of them, although 0.55 * 100 is above 55 in floating point.
+query
+SELECT quantile_disc(v, 0.55) AS a, quantile_disc(v, CAST(0.55 AS DOUBLE)) AS b, quantile_disc(v, 0.551) AS c FROM range(1, 101) AS t(v)
+----
+a int64  b int64  c int64
+55       55       56
+
+query
+SELECT quantile_disc(v, 0.550000000000000001) AS a, quantile_disc(v, 0.55000000000000000000000000001) AS b, quantile_disc(v, 0.55000000000000000000000000) AS c,
+  quantile_disc(v, 0.549999999999999999) AS d FROM range(1, 101) AS t(v)
+----
+a int64  b int64  c int64  d int64
+56       56       55       55
+
+# A small weight of a large value counts.
+# DuckDB loses it.
+skipif duckdb
+query
+SELECT round(quantile_cont(x, 0.99999999999999999), 6) AS a, round(quantile_cont(x, 0.9999999999999999), 6) AS b, round(quantile_cont(x, -0.00000000000000001), 6) AS c
+FROM (VALUES (-1e20), (0e0)) AS t(x)
+----
+a float64  b float64  c float64
+-1000.0    -10000.0   -1000.0
+
+# The rounded weights add up to more than one here.
+query
+SELECT quantile_cont(x, 0.0000000000000029) AS a, quantile_cont(y, 0.0000000000000029) AS b FROM (VALUES (1e0, 1.7976931348623157e308), (1e0, 1.7976931348623157e308)) AS t(x, y)
+----
+a float64  b float64
+1.0        1.7976931348623157e+308
+
+# Between two times it is exact, and a unit of seconds drops the rest.
+# DuckDB returns microseconds.
+skipif duckdb
+query
+SELECT median(s) AS a, quantile_cont(s, 0.6) AS b, quantile_cont(s, 0.5) AS c FROM (SELECT CAST('2024-01-01 00:00:0' || i AS TIMESTAMP_S) AS s FROM range(0, 7) AS r(i)) AS t
+----
+a timestamp(s)       b timestamp(s)       c timestamp(s)
+2024-01-01 00:00:03  2024-01-01 00:00:03  2024-01-01 00:00:03
+
+# The middle of two days is a TIMESTAMP, and the last days have none.
+query
+SELECT quantile_disc(d, 0) AS first FROM (VALUES (DATE '5881580-07-10'), (DATE '5881580-07-09')) AS t(d)
+----
+first date32
+5881580-07-09
+
+statement error Invalid
+SELECT median(d) FROM (VALUES (DATE '5881580-07-10'), (DATE '5881580-07-09')) AS t(d)
+----
+out of range
+
+# Squares of these numbers are infinite, but not those of their differences.
+query
+SELECT round(covar_pop(y, x) / 1e289, 6) AS a, round(covar_samp(y, x) / 1e289, 6) AS b, round(corr(y, x), 6) AS c, round(regr_slope(y, x), 6) AS d
+FROM (VALUES (1e160, 1e160), (1.000000000000001e160, 1.000000000000001e160)) AS p(y, x)
+----
+a float64  b float64  c float64  d float64
+2.192696   4.385391   1.0        1.0
+
+# So are the products of these differences, but not their share of the total.
+query
+SELECT round(covar_pop(y, x) / 1e307, 6) AS a, round(covar_samp(y, x) / 1e307, 6) AS b, round(corr(y, x), 6) AS c, round(regr_slope(y, x), 6) AS d
+FROM (VALUES (0e0, 0e0), (1.5e154, 1.5e154)) AS p(y, x)
+----
+a float64  b float64  c float64  d float64
+5.625      11.25      1.0        1.0
+
+# One number that is not finite makes all four undefined, wherever it stands.
+foreach rows "('1', '2'), ('inf', '1'), ('3', '4')" "('inf', '1'), ('1', '2'), ('3', '4')" "('1', 'nan'), ('2', '3')"
+
+query
+SELECT covar_pop(y, x) AS a, covar_samp(y, x) AS b, corr(y, x) AS c, regr_slope(y, x) AS d FROM (SELECT CAST(a AS DOUBLE) AS y, CAST(b AS DOUBLE) AS x FROM (VALUES ${rows}) AS q(a, b)) AS p
+----
+a float64  b float64  c float64  d float64
+nan        nan        nan        nan
+
+endloop
+
+# DuckDB gives -inf for the covariances.
+skipif duckdb
+query
+SELECT covar_pop(y, x) AS a, covar_samp(y, x) AS b, corr(y, x) AS c, regr_slope(y, x) AS d FROM (VALUES (1e0, 2e0), (2e0, CAST('-inf' AS DOUBLE))) AS p(y, x)
+----
+a float64  b float64  c float64  d float64
+nan        nan        nan        nan
+
+# A single pair has no sample covariance.
+query
+SELECT covar_pop(y, x) AS a, covar_samp(y, x) AS b, corr(y, x) AS c, regr_slope(y, x) AS d FROM (VALUES (CAST('inf' AS DOUBLE), 1e0)) AS p(y, x)
+----
+a float64  b float64  c float64  d float64
+nan        NULL       nan        nan
+
+# A scan of a file keeps decimals of up to 18 digits in four or eight bytes.
+foreach digits 9 18 38
+
+statement ok
+CREATE TABLE t (g INTEGER, v DECIMAL(${digits}, 2))
+
+statement ok
+INSERT INTO t VALUES (0, 9999999.99), (0, -9999999.99), (0, 0.01), (1, -0.01), (1, NULL), (1, -5), (2, NULL), (0, NULL), (NULL, 3), (1, -9999999.98)
+
+foreach value "v" "CASE WHEN g IS NULL OR g >= 0 THEN v END"
+
+query
+SELECT g, CAST(min(${value}) AS VARCHAR) AS a, CAST(max(${value}) AS VARCHAR) AS b, CAST(sum(${value}) AS VARCHAR) AS c, count(${value}) AS n FROM t GROUP BY g ORDER BY g
+----
+g int32  a utf8       b utf8      c utf8        n int64
+0        -9999999.99  9999999.99  0.01          3
+1        -9999999.98  -0.01       -10000004.99  3
+2        NULL         NULL        NULL          0
+NULL     3.00         3.00        3.00          1
+
+query
+SELECT CAST(min(${value}) AS VARCHAR) AS a, CAST(max(${value}) AS VARCHAR) AS b, CAST(sum(${value}) AS VARCHAR) AS c, count(${value}) AS n FROM t
+----
+a utf8       b utf8      c utf8        n int64
+-9999999.99  9999999.99  -10000001.98  7
+
+endloop
+
+statement ok
+DROP TABLE t
+
+endloop
+
+# One infinite value leaves no variance, wherever it stands in a block of rows.
+foreach place 0 5 299
+
+query
+SELECT var_pop(v) AS a, corr(v, w) AS b, corr(w, v) AS c FROM (SELECT CASE WHEN i = ${place} THEN CAST('inf' AS DOUBLE) ELSE CAST(i % 7 AS DOUBLE) END AS v, CAST(i AS DOUBLE) AS w FROM range(300) AS r(i)) AS q
+----
+a float64  b float64  c float64
+nan        nan        nan
+
+endloop

@@ -25,20 +25,3 @@ FROM (VALUES (TIMESTAMP_NS '2024-01-01 00:00:00'), (TIMESTAMP_NS '2024-01-02 12:
 a boolean  b boolean
 true       true
 true       false
-
-# If the first argument stood twice in the plan, forty levels would never end. Each has an argument of a wider type.
-statement ok
-CREATE TABLE deep (i INTEGER, b BIGINT, d DECIMAL(3, 1), f DOUBLE, w DECIMAL(38, 20))
-
-statement ok
-INSERT INTO deep VALUES (1, 9007199254740993, 1.5, 9007199254740992, 1.5), (10, 10, 10.0, 10, 10), (NULL, 3, NULL, 0.5, NULL)
-
-# In DuckDB it does stand there twice.
-skipif duckdb
-query
-SELECT i, nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(i, b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w), b), d), f), w) AS v FROM deep ORDER BY i
-----
-i int32  v int32
-1        1
-10       NULL
-NULL     NULL
