@@ -176,7 +176,7 @@ void Permissions() {
   ::umask(before);
 }
 
-// A file stays with its group. If it cannot, its new group may do no more than everybody.
+// A file stays with its group. If it cannot, others may only do what the old group and everybody could.
 void Groups() {
   const Files files;
   files.Write(1, false);
@@ -186,7 +186,7 @@ void Groups() {
   if (::geteuid() == 0) groups.push_back(usual + 1);
   const auto other = std::ranges::find_if(groups, [&](gid_t group) { return group != usual; });
   if (other == groups.end()) return;  // This user has only one.
-  for (const auto& [old, without] : {std::pair{0640, 0600}, {0664, 0644}, {0604, 0644}}) {
+  for (const auto& [old, without] : {std::pair{0640, 0600}, {0604, 0600}, {0644, 0644}, {0664, 0644}}) {
     for (const bool may : {true, false}) {
       CHECK(::chown(files.path.c_str(), static_cast<uid_t>(-1), *other) == 0 && ::chmod(files.path.c_str(), static_cast<mode_t>(old)) == 0);
       group_fails = may ? 0 : EPERM;

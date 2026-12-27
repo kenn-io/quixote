@@ -291,8 +291,11 @@ class LocalWriteFile final : public WriteFile {
     auto mode = old.st_mode & (plain ? 0777 : 0700);
     struct stat now;
     if (Retry([&] { return ::fstat(fd_, &now); })) FileFailed(path_);
-    // If the file cannot stay with its group, another group gets no more than everybody has.
-    if (now.st_gid != old.st_gid && Retry([&] { return ::fchown(fd_, static_cast<uid_t>(-1), old.st_gid); })) mode = (mode & 0707) | (mode & 07) << 3;
+    if (now.st_gid != old.st_gid && Retry([&] { return ::fchown(fd_, static_cast<uid_t>(-1), old.st_gid); })) {
+      // The members of the old group are among the others now. So these get only what both had.
+      const auto both = mode >> 3 & mode & 07;
+      mode = (mode & 0700) | both << 3 | both;
+    }
     // Where a file system has the same permissions for all files, there is nothing to change.
     if ((now.st_mode & 0777) != mode && Retry([&] { return ::fchmod(fd_, mode); })) FileFailed(path_);
   }
