@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: MIT
+"""sql() and execute() with params=. What a statement does with a value is the same as for ADBC, see test_adbc_*.py."""
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+@pytest.fixture
+def session():
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as opened:
+        opened.register("t", pa.table({"k": [1, 2, 3], "s": ["a", "b", None], "d": [date(2024, 1, day) for day in (1, 2, 3)]}))
+        yield opened
+
+
+def rows(result):
+    return pa.table(result).to_pylist()
+
+
+@pytest.mark.parametrize("value, kind", [
+    (True, pa.bool_()), (-(2**63), pa.int64()), (2**63 - 1, pa.int64()), (2**63, pa.uint64()), (2**64 - 1, pa.uint64()), (0.1, pa.float64()),
+    ("it's ? $1", pa.string()), (b"a\0b", pa.binary()), (date(1969, 12, 31), pa.date32()), (datetime(2024, 1, 2, 3, 4, 5, 6), pa.timestamp("us")),
+    (datetime(1960, 1, 1, tzinfo=timezone.utc), pa.timestamp("us", "UTC")), (time(23, 59, 59, 999999), pa.time64("us")),
+    (Decimal("-1.50"), pa.decimal128(3, 2)), (qe.lit_int8(-8), pa.int8()), (qe.lit_null(qe.Type.date32), pa.date32()),
+], ids=repr)
+def test_a_value_has_the_type_of_its_literal(session, value, kind):
+    result = pa.table(session.sql("SELECT ? AS x", params=[value]).collect())
+    assert result.schema.field("x").type == kind
+    if isinstance(value, qe.Expr):
+        return
+    assert result["x"].to_pylist() == [value]
+    if kind != pa.uint64():  # which lit() does not give
+        literal = session.sql("SELECT 1 AS one").select(qe.lit(value).alias("x"))
+        assert pa.table(literal.collect()).schema.field("x").type == kind
+
+
+def test_values_take_the_places_of_the_parameters(session):
+    assert rows(session.sql("SELECT k FROM t WHERE k > ? AND d < ?", params=(1, date(2024, 1, 3))).collect()) == [{"k": 2}]
+    assert rows(session.execute("SELECT $2 AS b, $1 AS a, $2 || 'x' AS c", params=["one", "two"])) == [{"b": "two", "a": "one", "c": "twox"}]
+    # Beside tables of the call, and as often as the query runs.
+    query = session.sql("SELECT x FROM extra WHERE x >= ?", params=[2], tables={"extra": pa.record_batch({"x": [1, 2, 3]})})
+    assert [rows(query.collect()) for _ in range(2)] == [[{"x": 2}, {"x": 3}]] * 2
+    session.execute("CREATE TABLE made (k BIGINT, s VARCHAR)")
+    session.execute("INSERT INTO made VALUES (?, ?)", params=(1, "x'); DROP TABLE made; --"))
+    assert rows(session.execute("SELECT * FROM made")) == [{"k": 1, "s": "x'); DROP TABLE made; --"}]
+    assert rows(session.sql("SELECT 1 AS x", params=()).collect()) == [{"x": 1}]
+
+
+def test_none_takes_the_type_that_the_statement_expects(session, tmp_path):
+    session.execute("CREATE TABLE made (k BIGINT, s VARCHAR, d DATE)")
+    session.execute("INSERT INTO made VALUES (?, ?, ?)", params=[None, None, None])
+    assert rows(session.execute("SELECT * FROM made")) == [{"k": None, "s": None, "d": None}]
+    got = pa.table(session.sql("SELECT coalesce(?, s) AS s, coalesce(?, d) AS d, ? AS x FROM t WHERE k = ?", params=[None, None, None, 2]).collect())
+    assert got.to_pylist() == [{"s": "b", "d": date(2024, 1, 2), "x": None}]
+    assert got.schema.field("x").type == pa.int32()  # as in SELECT NULL
+    # The path is known when the type of the other one is looked for.
+    pq.write_table(pa.table({"name": ["n"]}), tmp_path / "names.parquet")
+    query = session.sql("SELECT coalesce(?, name) AS x FROM read_parquet(?)", params=[None, str(tmp_path / "names.parquet")])
+    assert rows(query.collect()) == [{"x": "n"}]
+    # A reader of the caller is opened once, not for the types and again for the plan.
+    reader = pa.table({"x": ["a", "b"]}).to_reader()  # noqa: F841
+    assert rows(session.sql("SELECT coalesce(?, x) AS x FROM reader", params=[None], python_tables=True).collect()) == [{"x": "a"}, {"x": "b"}]
+
+
+def test_wrong_values_are_errors(session):
+    for values in (10, "ab", b"ab", {"k": 1}, {1}, iter([1])):
+        with pytest.raises(TypeError, match=r"params must be a list or tuple .* params=\(10,\)"):
+            session.sql("SELECT ? AS x", params=values)
+    with pytest.raises(ValueError, match="number of parameters in the statement is 1, but the number of values for them is 2"):
+        session.sql("SELECT ? AS x", params=[1, 2])
+    with pytest.raises(ValueError, match=r"unbound SQL parameter \$1"):
+        session.sql("SELECT ? AS x")
+    with pytest.raises(TypeError, match="a parameter must be a value or a literal"):
+        session.sql("SELECT ? AS x", params=[qe.col("k")])
+    with pytest.raises(TypeError, match="literal must be int, float"):
+        session.sql("SELECT ? AS x", params=[object()])
+    for number in (2**64, -(2**63) - 1):
+        with pytest.raises(OverflowError):
+            session.sql("SELECT ? AS x", params=[number])
+    with pytest.raises(ValueError, match="a script of 2 statements cannot have parameters"):
+        session.execute("CREATE TABLE early (x INTEGER); INSERT INTO early VALUES (?)", params=[1])
+    assert "early" not in session.tables()
+    with pytest.raises(ValueError, match="view"):
+        session.execute("CREATE VIEW v AS SELECT * FROM t WHERE k = ?", params=[1])
+
+
+def test_the_functions_of_the_module_take_values_too():
+    assert rows(qe.sql("SELECT ? + 1 AS x", params=[1]).collect()) == [{"x": 2}]
+    assert rows(qe.execute("SELECT ? + 1 AS x", params=[2])) == [{"x": 3}]

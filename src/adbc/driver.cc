@@ -1100,9 +1100,7 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   if (columns != stmt.param_count)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "statement has " + std::to_string(stmt.param_count) + " parameters but " +
                                            std::to_string(columns) + " values are bound");
-  // Only Arrow null columns need the statement's expected types. Supply already-bound
-  // non-null columns so table functions such as read_parquet(?) can resolve schemas and
-  // infer types for remaining null columns (e.g. filters or COALESCE fallbacks).
+  // Only Arrow null columns need the statement's expected types.
   std::vector<bool> is_na(columns, false);
   bool any_na = false;
   for (size_t c = 0; c < columns; ++c) {
@@ -1117,19 +1115,7 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   for (auto& row : rows) {
     // Each row plans the statement, and the bound data can have many.
     if (cancelled && cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-    std::vector<std::optional<sql::BoundParam>> known(columns);
-    for (size_t c = 0; c < columns; ++c) {
-      if (!is_na[c]) known[c] = row[c];
-    }
-    std::vector<std::optional<Type>> inferred;
-    try {
-      inferred = sql::InferParameterTypes(*st.connection->session, stmt, {}, &known);
-    } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) throw;
-    }
-    for (size_t c = 0; c < columns; ++c) {
-      if (is_na[c] && c < inferred.size() && inferred[c]) row[c].type = *inferred[c];
-    }
+    sql::InferNullTypes(*st.connection->session, stmt, is_na, row);
   }
   return rows;
 }

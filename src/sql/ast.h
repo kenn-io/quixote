@@ -13,6 +13,7 @@
 
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "quixote/value.h"
 #include "stack_guard.h"
 
 namespace quixote::sql {
@@ -459,9 +460,13 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver = {},
                     std::optional<int64_t> statement_time_us = std::nullopt);
 
+// The values that a caller gives for the parameters of one statement, in the order of `?` or by the numbers of `$1`. None
+// is a NULL without a type: it gets the one that the statement expects.
+using ParamValues = std::vector<std::optional<Value>>;
+
 // The same for the text of a statement. Parsing is part of the statement, for a cancel.
 Query PlanText(const Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-               const TableResolver& resolver = {});
+               const TableResolver& resolver = {}, const ParamValues& params = {});
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
@@ -471,9 +476,10 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const TableResolver& resolver = {},
                                     std::optional<int64_t> statement_time_us = std::nullopt);
 
-// Runs the statements one after the other, each of which commits on its own. Returns the result of the last.
+// Runs the statements one after the other, each of which commits on its own. Returns the result of the last. Only a
+// single statement can have parameters.
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver = {});
+                                 ExecutionOptions options, const TableResolver& resolver = {}, const ParamValues& params = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"
@@ -490,6 +496,9 @@ std::vector<std::optional<Type>> InferParameterTypes(
     const Session& session, const StatementAst& stmt,
     const std::map<std::string, Query>& tables = {},
     const std::vector<std::optional<BoundParam>>* known_params = nullptr);
+// Gives each NULL of `params` that has no type yet the one that the statement expects, or INTEGER if it says nothing.
+void InferNullTypes(const Session& session, const StatementAst& stmt, const std::vector<bool>& untyped,
+                    std::vector<BoundParam>& params);
 // Plans a statement without running it, so errors such as a missing table or column
 // surface; DDL and DML do not take effect.
 // With bound values, plans with them; otherwise infers parameter types from their uses.
