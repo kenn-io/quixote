@@ -13,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "decimal.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "test_platform.h"
 #include "utf8.h"
 
 namespace quixote::test {
@@ -33,6 +35,20 @@ inline std::shared_ptr<const Bytes> Load(const std::filesystem::path& path) {
   std::memcpy(bytes->data(), text.data(), text.size());
   return bytes;
 }
+inline void Save(const std::filesystem::path& path, std::span<const std::byte> bytes) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  CHECK(out);
+}
+// A directory that is removed at the end.
+struct Directory {
+  ~Directory() {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  }
+  const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-files");
+};
 inline ParquetFile InMemory(const std::shared_ptr<const Bytes>& bytes, std::string name = {}) {
   return {.file = MemoryFile(*bytes, bytes, std::move(name))};
 }

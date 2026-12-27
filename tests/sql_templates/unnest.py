@@ -233,7 +233,7 @@ MORE = [
     "SELECT coalesce(unnest([]), DATE '2024-01-01') AS x", "SELECT CASE WHEN n > 7 THEN unnest([NULL]) ELSE 2.5 END AS x FROM t",
     "SELECT unnest([NULL]) AS x, count(*) AS c FROM t GROUP BY unnest([NULL])"]
 
-# `id` is a key of t, and not one of the rows behind unnest(). tests/python/test_sql_unnest.py declares it.
+# `id` is a key of t, and not one of the rows behind unnest().
 KEYED = [
     "SELECT id, x, (SELECT sum(v) FROM s WHERE s.k = t.id) AS v FROM t, unnest(m) AS u(x)", "SELECT v, x FROM t CROSS JOIN unnest(m) AS u(x) JOIN s ON s.k = t.id",
     "SELECT id, n, count(*) AS c FROM t, unnest(m) GROUP BY id, n", "SELECT k, count(*) AS c FROM (SELECT k, unnest(list(v)) FROM s GROUP BY k) GROUP BY k",
@@ -245,6 +245,10 @@ KEYED = [
 def answers(queries, file):
     for statement in SETUP:
         file.statement(statement)
+    for query in queries:
+        file.query(query, whole="int64")
+    # A declared key changes no answer. unnest() can repeat a row, and then the key is not unique any more.
+    file.statement("ALTER TABLE t ADD PRIMARY KEY (id) NOT ENFORCED", duckdb=False)
     for query in queries:
         file.query(query, whole="int64")
 

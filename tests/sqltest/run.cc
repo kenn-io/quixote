@@ -35,18 +35,18 @@ const char* KindName(quixote::ErrorCode code) {
   return "unknown";
 }
 
-// A new directory for what a run writes to disk.
-class SpillDirectory {
+// A new directory, which lasts as long as this. One is for what a run writes to disk, and one for the files of its statements.
+class Directory {
  public:
-  SpillDirectory() : path_(fs::canonical(fs::temp_directory_path()) / ("quixote sqltest spill " + std::to_string(std::random_device{}()))) {
+  Directory() : path_(fs::canonical(fs::temp_directory_path()) / ("quixote sqltest " + std::to_string(std::random_device{}()))) {
     fs::create_directory(path_);
   }
-  ~SpillDirectory() {
+  ~Directory() {
     std::error_code ignored;
     fs::remove_all(path_, ignored);
   }
-  SpillDirectory(const SpillDirectory&) = delete;
-  SpillDirectory& operator=(const SpillDirectory&) = delete;
+  Directory(const Directory&) = delete;
+  Directory& operator=(const Directory&) = delete;
   const fs::path& path() const { return path_; }
 
  private:
@@ -54,7 +54,7 @@ class SpillDirectory {
 };
 
 // The same on every machine, so not the defaults for a host, which has more threads or fewer.
-std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const std::optional<SpillDirectory>& spill) {
+std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const std::optional<Directory>& spill) {
   quixote::RuntimeOptions options{.cpu_threads = settings.threads, .memory_limit = uint64_t{1} << 30};
   if (spill) options.spill_directory = spill->path(), options.max_spill_bytes = uint64_t{1} << 30;
   return settings.stress ? MakeTestRuntime(options) : quixote::Runtime::Make(options);
@@ -83,8 +83,16 @@ struct Answer {
   std::string error_kind{}, error{};
 };
 
-Answer Execute(quixote::Session& session, const std::string& sql, std::size_t memory) {
+// Makes the folder for the first statement that names it. The name stands in a text, where an apostrophe is written twice.
+Answer Execute(quixote::Session& session, std::string sql, std::optional<Directory>& folder, std::size_t memory) {
   Answer answer;
+  for (std::size_t at = 0; (at = sql.find(kRunFolder, at)) != sql.npos;) {
+    if (!folder) folder.emplace();
+    std::string path;
+    for (const char c : folder->path().generic_string()) path += c == '\'' ? "''" : std::string(1, c);
+    sql.replace(at, kRunFolder.size(), path);
+    at += path.size();
+  }
   try {
     quixote::ExecutionOptions options;
     if (memory) options.memory_limit = uint64_t{memory} << 10;
@@ -153,11 +161,12 @@ std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at) {
   std::vector<Failure> failures;
   if (std::ranges::none_of(records, &Record::same)) return failures;
   // One thread takes all rows, also after another file has set the small limits of --stress, which are those of the process.
+  std::optional<Directory> folder;
   const auto session = MakeSession(quixote::Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 30}));
   for (auto& record : records) {
     if (record.query && !record.same) continue;
     at(record.line);
-    auto answer = Execute(*session, record.sql, 0);
+    auto answer = Execute(*session, record.sql, folder, 0);
     if (!record.same) continue;  // If a statement goes wrong, the next run says so.
     if (answer.rows.empty())
       failures.push_back({.line = record.line, .message = answer.error_kind.empty() ? "this has no rows. Use `statement` for it" : "this failed in a plain run",
@@ -169,7 +178,7 @@ std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at) {
 
 Result RunTests(std::vector<Record> records, std::size_t end, const Settings& settings, const At& at) {
   Result result;
-  std::optional<SpillDirectory> spill;
+  std::optional<Directory> spill, folder;
   if (settings.stress || settings.memory) spill.emplace();
   const auto runtime = MakeRuntime(settings, spill);
   auto session = MakeSession(runtime);
@@ -178,7 +187,7 @@ Result RunTests(std::vector<Record> records, std::size_t end, const Settings& se
     at(record.line);
     const auto written = runtime->stats().total_spilled_bytes;
     const std::size_t memory = Reads(record) ? settings.memory : 0;
-    auto answer = Execute(*session, record.sql, memory);
+    auto answer = Execute(*session, record.sql, folder, memory);
     ++(record.query ? result.queries : result.statements);
     result.spilled += runtime->stats().total_spilled_bytes > written;
     if (memory && answer.error_kind == "ResourceLimit") {

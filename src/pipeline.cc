@@ -1728,7 +1728,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               NumericPartitionHooks().headroom_per_context.load(std::memory_order_relaxed);
           const uint64_t numeric_headroom = headroom_override ? headroom_override : (128ULL << 20);
           const bool mostly_new = g.size() >= seen - seen / 16;
-          const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom);
+          auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom);
+          // How many there will be if they go on to repeat as they did here.
+          const auto groups = static_cast<double>(input_rows_) * static_cast<double>(g.size()) / static_cast<double>(std::max<uint64_t>(seen, g.size()));
+          if (cfg && input_rows_known_ && RadixGroupState::TablesNeedLess(*plan_, g, groups_.size(), *cfg, static_cast<uint64_t>(groups),
+                                                                         GroupRowBytes(), headroom)) cfg.reset();
           // Rows that start a group wait for the end if the query keeps few of them. With a spill directory that is so
           // only if there is memory for all of them. Else they wait in the form in which they go to disk.
           const bool rows_wait = mostly_new && GroupLimit() && cfg && (!spillable || RowsCanWait(cfg->first));

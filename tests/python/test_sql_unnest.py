@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""unnest: a declared key, the order of elements over threads, plans and parameters. The answers are in tests/sql_templates/unnest.py and
+"""unnest: the order of elements over threads, plans and parameters. The answers are in tests/sql_templates/unnest.py and
 tests/sql/lists/unnest.test."""
 
 import datetime
-import importlib.util
-from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -13,25 +11,6 @@ from runtime_factory import make_runtime
 
 INTS = pa.list_(pa.int32())
 T = pa.table({"id": pa.array([1, 2], pa.int32()), "l": pa.array([[1, 2], []], INTS)})
-
-
-def test_a_declared_key_changes_no_answer():
-    """SQL has no way to declare one, so each query of the template runs with and without it. unnest() can repeat a row, and then the key is
-    not unique any more."""
-    path = Path(__file__).parents[1] / "sql_templates/unnest.py"
-    spec = importlib.util.spec_from_file_location("unnest_queries", path)
-    template = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(template)
-    with qe.Session() as session:
-        for statement in template.SETUP:
-            session.execute(statement)
-        rows = pa.table(session.sql("SELECT * FROM t").collect())
-        for query in [*template.ITEMS, *template.FROM, *template.OUTER, *template.ROWS, *template.GROUPED, *template.KEYED]:
-            answers = []
-            for key in ("id", None):
-                session.register("t", rows, primary_key=key)
-                answers.append(sorted(map(repr, pa.table(session.sql(query).collect()).to_pylist())))
-            assert answers[0] == answers[1], query
 
 
 @pytest.mark.parametrize("threads", [1, 8])

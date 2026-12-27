@@ -397,6 +397,8 @@ class GroupState {
   void ReserveMore(size_t groups);
   // The memory of those arrays.
   size_t ReservedBytes() const;
+  // How many bytes the texts in the keys of a group have, as the average of the latest few.
+  size_t KeyTextBytes() const;
   // Gives back the room of the groups that KeepTopK dropped.
   void ShrinkToFit();
   // With an empty lookup, reserve only if every partial and any retained
