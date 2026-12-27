@@ -3590,19 +3590,28 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  // How many keys a batch from the arrays may get, except that a step of 512 words is always allowed. With more, a small
-  // result would give fewer batches than there are threads. All contexts together take an eighth of the free memory for it.
+  // How many keys a batch from the arrays may get, except that a step of DenseStep() words is always allowed. With more,
+  // a small result would give fewer batches than there are threads. All contexts together take an eighth of the free
+  // memory for it.
+  static constexpr size_t kDenseBatchRows = 16384;
   size_t DenseBatchRows(size_t publishers) const {
     constexpr size_t kRowBytes = sizeof(int64_t) + sizeof(uint64_t);  // a key and its count
-    return std::min<uint64_t>(16384, GroupHeadroom() / (publishers * 8 * kRowBytes));
+    return std::min<uint64_t>(kDenseBatchRows, GroupHeadroom() / (publishers * 8 * kRowBytes));
   }
 
-  // Takes the words of the next batch: half a block if it has too many keys, or else as many blocks as fit.
+  // The words of the smallest batch, which can all be full. Where so many keys would take too much of the free memory,
+  // the batches get smaller: the arrays leave little to the next stage as it is.
+  static size_t DenseStep(size_t most) {
+    constexpr size_t kStep = GroupState::kDenseBlockWords / 2;
+    return most == kDenseBatchRows ? kStep : std::clamp<size_t>(most / 64, 1, kStep);
+  }
+
+  // Takes the words of the next batch: a step of a block if it has too many keys, or else as many blocks as fit.
   GroupSlice TakeDenseSlice() {
-    const auto most = DenseBatchRows(locals_.size());
+    const auto most = DenseBatchRows(locals_.size()), step = DenseStep(most);
     auto slice = group_slices_.back();
-    if (slice.dense_rows > most && slice.end - slice.begin == GroupState::kDenseBlockWords) {
-      slice.end = group_slices_.back().begin += GroupState::kDenseBlockWords / 2;
+    if (slice.dense_rows > most && slice.end - slice.begin > step) {
+      slice.end = group_slices_.back().begin += step;
       return slice;
     }
     group_slices_.pop_back();
@@ -4867,10 +4876,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       end = target.DistinctWords();
       // As in TakeDenseSlice, but nobody has counted the keys before.
       const auto last = std::min(end, group_output_ + GroupState::kDenseStepWords);
-      const auto most = DenseBatchRows(1);
+      const auto most = DenseBatchRows(1), step = DenseStep(most);
       size_t words = 0, rows = 0;
       while (group_output_ + words < last) {
-        const auto more = std::min<size_t>(512, last - group_output_ - words);
+        const auto more = std::min(step, last - group_output_ - words);
         const auto keys = target.DistinctRows(group_output_ + words, more);
         if (words && rows + keys > most) break;
         words += more;
