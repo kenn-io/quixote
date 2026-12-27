@@ -1218,6 +1218,11 @@ if(BUILD_TESTING)
   set_tests_properties(sql_recursive PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
   add_subdirectory(tests/sqltest)
   add_subdirectory(tests/consumer)
+  if(QUIXOTE_BUILD_PARQUET AND NOT WIN32)
+    # The examples of the guide find an SDK. Here they get the targets of this build, which bring along the same libraries.
+    file(WRITE "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/QuixoteConfig.cmake" "")
+    add_subdirectory(examples/cpp)
+  endif()
 endif()
 
 option(QUIXOTE_BUILD_BENCHMARKS "Build query comparisons against Acero" OFF)
