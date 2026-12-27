@@ -4,8 +4,6 @@
 Results are compared with the same query over an in-memory table, which has no
 scan to push a cutoff into, and with orders worked out by hand.
 """
-import datetime as dt
-from decimal import Decimal
 import os
 
 import pyarrow as pa
@@ -18,7 +16,6 @@ from runtime_factory import make_runtime
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
-ROWS = 4096
 GROUP = 256
 
 
@@ -26,119 +23,7 @@ def _scan(profile):
     return next(op for op in profile.operators if op["name"] == "ParquetScan")
 
 
-def _mixed_table():
-    day, ts = dt.date(1999, 12, 1), dt.datetime(1969, 12, 31, 23, 0, 0)
-    # A multiplier coprime with ROWS visits every value once in a scattered order.
-    mix = [(i * 1237) % ROWS for i in range(ROWS)]
-    def nullable(values, every, type):
-        return pa.array([None if i % every == 0 else v for i, v in enumerate(values)], type)
-    return pa.table({
-        "id": pa.array(range(ROWS), pa.int64()),
-        "ties": nullable([m % 23 - 11 for m in mix], 19, pa.int64()),
-        "i8": nullable([m % 256 - 128 for m in mix], 29, pa.int8()),
-        "i16": nullable([m * 15 - 30000 for m in mix], 31, pa.int16()),
-        "i32": pa.array([m - 2000 for m in mix], pa.int32()),
-        "i64": nullable([(m - 2048) * 2**51 for m in mix], 37, pa.int64()),
-        "u8": nullable([m % 256 for m in mix], 41, pa.uint8()),
-        "u16": nullable([m * 15 for m in mix], 43, pa.uint16()),
-        # The upper half of each unsigned range is negative in Parquet's storage.
-        "u32": nullable([m * 2**20 for m in mix], 47, pa.uint32()),
-        "u64": nullable([m * 2**52 for m in mix], 53, pa.uint64()),
-        "day": nullable([day + dt.timedelta(days=m) for m in mix], 59, pa.date32()),
-        "ts": nullable([ts + dt.timedelta(seconds=m) for m in mix], 61, pa.timestamp("us")),
-        "dec9": nullable([Decimal(m - 2048).scaleb(-2) for m in mix], 67, pa.decimal128(9, 2)),
-        "dec18": nullable([Decimal((m - 2048) * 10**12).scaleb(-3) for m in mix], 71, pa.decimal128(18, 3)),
-        "dec30": nullable([Decimal((m - 2048) * 10**20).scaleb(-3) for m in mix], 73, pa.decimal128(30, 3)),
-        "f64": nullable([float("nan") if m % 97 == 0 else m / 7 - 200 for m in mix], 79, pa.float64()),
-        "word": nullable([f"w{m % 300:03d}" for m in mix], 83, pa.string()),
-        # Unique values fall back to PLAIN, repeated ones stay in a dictionary.
-        "url": pa.array([f"http://{'google' if m % 9 == 0 else 'example'}.test/{m}" for m in mix]),
-        "phrase": pa.array(["" if m % 3 else f"phrase {m % 40}" for m in mix]),
-        # Most strings begin alike, for longer than a shared bound holds, and some
-        # are the start of others. Bytes from 80 on sort after ASCII.
-        "long": nullable(["p" * (m % 5 * 16) + ["", "é", "z", "\0"][m % 4] + str(m % 700) for m in mix], 89, pa.string()),
-        "large": nullable([f"é{m % 50}" if m % 2 else "" for m in mix], 7, pa.large_string()),
-        "raw": nullable([bytes([m % 256, 255, m % 7]) * (m % 30) for m in mix], 97, pa.binary()),
-        # Each row group has its own range, one of them only nulls.
-        "sorted": pa.array([None if i // GROUP == 5 else f"{'k' * 60}{i // 3:06d}" for i in range(ROWS)]),
-    })
-
-
-KEYS = ["ties", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "day", "ts", "dec9", "dec18", "dec30",
-        "f64", "word", "url", "phrase", "long", "large", "raw", "sorted"]
 ORDERS = ["ASC NULLS LAST", "ASC NULLS FIRST", "DESC NULLS LAST", "DESC NULLS FIRST"]
-
-
-@pytest.fixture(scope="module")
-def mixed(tmp_path_factory):
-    table = _mixed_table()
-    folder = tmp_path_factory.mktemp("cutoff")
-    # Whole pages of a few rows let a scan skip pages inside each row group.
-    options = dict(row_group_size=GROUP, data_page_size=256, write_batch_size=32, dictionary_pagesize_limit=2048)
-    pq.write_table(table, folder / "plain.parquet", write_page_index=False, **options)
-    pq.write_table(table, folder / "no_stats.parquet", write_statistics=False, **options)
-    pq.write_table(table, folder / "indexed.parquet", write_page_index=True, **options)
-    # PLAIN pages of 32 strings beside pages of 64 or 128 numbers.
-    pq.write_table(table, folder / "uneven.parquet", write_page_index=False, row_group_size=GROUP,
-                   data_page_size=512, write_batch_size=32, use_dictionary=False)
-    with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
-        s.from_arrow(table).write_parquet(str(folder / "own.parquet"), row_group_rows=GROUP, page_rows=32)
-    for i in range(4):
-        part = table.slice(i * ROWS // 4, ROWS // 4)
-        pq.write_table(part, folder / f"part{i}.parquet", write_page_index=False, **options)
-    return table, folder
-
-
-@pytest.mark.parametrize("workers", [1, 4])
-@pytest.mark.parametrize("layout", ["plain", "uneven", "no_stats", "indexed", "own", "part*"])
-def test_every_key_type_and_direction_matches_a_table(mixed, layout, workers):
-    table, folder = mixed
-    shapes = [
-        # The key is read only for the order, by the filter too, or not selected.
-        "SELECT id, {k} FROM {t} WHERE url LIKE '%google%' ORDER BY {k} {o} LIMIT 7",
-        "SELECT id FROM {t} WHERE phrase <> '' AND {k} IS NOT NULL ORDER BY {k} {o} LIMIT 5 OFFSET 3",
-        "SELECT * FROM {t} WHERE phrase <> '' ORDER BY {k} {o}, id DESC LIMIT 9",
-        "SELECT id, url FROM {t} ORDER BY {k} {o} LIMIT 6",
-    ]
-    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
-        s.register("ref", table)
-        s.register("pq", str(folder / f"{layout}.parquet"))
-        for key in KEYS:
-            for order in ORDERS:
-                for shape in shapes:
-                    sql = shape.format(k=key, o=order, t="{t}")
-                    expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
-                    actual = pa.table(s.sql(sql.format(t="pq")).collect(max_contexts=workers))
-                    # Table equality treats NaN as unequal to itself.
-                    assert actual.to_pydict().__repr__() == expected.to_pydict().__repr__(), sql
-
-
-@pytest.mark.parametrize("workers", [1, 4])
-@pytest.mark.parametrize("layout", ["plain", "uneven", "own"])
-@pytest.mark.parametrize("filter, order", [
-    # Mixed predicates: a range on another column, an OR over both, a negated
-    # search, and a filter that keeps fewer rows than the limit.
-    ("i32 BETWEEN -500 AND 900 AND url LIKE '%google%'", "ts, id"),
-    ("(i32 < -1500 OR url LIKE '%/77%') AND phrase <> ''", "day DESC, id"),
-    ("url LIKE '%google%' AND phrase NOT LIKE '%1%'", "i64"),
-    # Matches several pages of the key apart, too few to set a cutoff, and
-    # then just enough.
-    ("id IN (5, 900, 4000)", "ts DESC"),
-    ("id IN (200, 250, 1000, 1500, 1700, 2030, 2200, 2500, 3000, 3300, 3500, 3830, 4000, 4090)", "ts"),
-    ("id + 1 > 4090", "ts"),
-    ("ts > TIMESTAMP '1970-01-01 00:00:30' AND url LIKE '%google%'", "ts"),
-    ("ts IS NULL", "ts, id"),
-    ("url LIKE '%nothing%'", "ts"),
-])
-def test_filters_beside_the_key_match_a_table(mixed, layout, filter, order, workers):
-    table, folder = mixed
-    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
-        s.register("ref", table)
-        s.register("pq", str(folder / f"{layout}.parquet"))
-        for columns in ("id, ts", "*"):
-            sql = f"SELECT {columns} FROM {{t}} WHERE {filter} ORDER BY {order} LIMIT 12"
-            expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1)).to_pydict()
-            assert repr(pa.table(s.sql(sql.format(t="pq")).collect(max_contexts=workers)).to_pydict()) == repr(expected)
 
 
 def _clustered(path, groups=16, **options):

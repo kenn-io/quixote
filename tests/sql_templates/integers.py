@@ -38,8 +38,11 @@ def operators(kind):
     fails = {
         "a % b": lambda a, b: a - b * quotient(a, b) if b else None, "a // b": lambda a, b: fits(quotient(a, b)) if b else None,
         "a << b": lambda a, b: None if a < 0 or b < 0 or a and b >= bits else fits(a << (b if a else 0))}
-    alone = {"~a": lambda a, b: around(~a), "sign(a)": lambda a, b: (a > 0) - (a < 0)} | ({"-a": lambda a, b: around(-a)} if low else {})
-    return always, fails, alone, {"abs(a)": lambda a, b: fits(abs(a))}
+    alone = {"~a": lambda a, b: around(~a), "sign(a)": lambda a, b: (a > 0) - (a < 0), "round(a)": lambda a, b: a, "floor(a)": lambda a, b: a}
+    alone |= {f"trunc(a, {-n})": lambda a, b, tens=10**n: tens * quotient(a, tens) for n in (1, 3, 18, 19, 20)} | ({"-a": lambda a, b: around(-a)} if low else {})
+    # A half goes away from zero.
+    rounds = {f"round(a, {-n})": lambda a, b, tens=10**n: fits(tens * quotient(a + (tens // 2 if a > 0 else -tens // 2), tens)) for n in (1, 2, 4, 9, 18, 19, 20)}
+    return always, fails, alone, {"abs(a)": lambda a, b: fits(abs(a))} | rounds
 
 
 def result(expression, kind):
@@ -51,6 +54,8 @@ def result(expression, kind):
 def numbers(file, kind):
     low, high = limits(kind)
     known = {low, low + 1, high - 1, high, 0, 1, 2, 7, BITS[kind] - 1, BITS[kind]} | ({-1, -2, -7} if low else set())
+    if BITS[kind] == 64:  # The engine divides in 32 bits if both numbers fit.
+        known |= {2**31, 2**32, 2**32 + 5}
     return [*sorted(known), *(file.random.randint(low, high) for _ in range(3)), None]
 
 
@@ -74,8 +79,15 @@ def ask_all(file, table, expressions, rows):
                    names, [(i, *(value(f, a, b) for f, _ in expressions.values())) for i, a, b in rows if i % 10 < keep])
 
 
+MESSAGES = {"a % b": "invalid modulo", "a // b": "invalid integer division", "a << b": "left shift out of range"}
+
+
 def ask_one(file, table, expression, f, kind, works, rows):
-    """An operator that fails for some rows, which a filter or a NULL hides. The second filter drops so many that the others are picked one by one."""
+    """An operator that fails for some rows, which a filter or a NULL hides. The second filter drops so many that the others are picked one by one.
+    All rows together fail, where some are beside a NULL, and each of these rows alone."""
+    bad = [i for i, a, b in rows if None not in (a, b) and f(a, b) is None]
+    for where in ["", *(f" WHERE i = {i}" for i in file.random.sample(bad, min(6, len(bad))))] if bad else []:
+        file.error(f"SELECT {expression} AS x FROM {table}{where}", MESSAGES.get(expression, "overflow"))
     good = [(i, a, b) for i, a, b in rows if None in (a, b) or f(a, b) is not None]
     for some, keep in (("", 10), (" AND i % 10 < 7", 7)):
         file.query(f"SELECT i, {expression} AS x FROM {table} WHERE {works}{some} ORDER BY i", ["i int64", f"x {kind}"], [(i, value(f, a, b)) for i, a, b in good if i % 10 < keep])

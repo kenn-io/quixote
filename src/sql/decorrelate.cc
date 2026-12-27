@@ -4109,7 +4109,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             Fail(ast.args[1].pos, "ROUND digits out of range");
           digits = static_cast<int32_t>(d64);
         }
-        if (v.type.integer_bits()) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
         const Type out_t = (v.type.id() == TypeId::Decimal128)
                                ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
                                : v.type;
