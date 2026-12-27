@@ -2979,14 +2979,6 @@ constexpr std::size_t kInsertionRows = 64;
 constexpr uint64_t kSignBit = uint64_t{1} << 63;
 // The low byte of a string's word when the string goes on past the word's seven bytes.
 constexpr uint64_t kTextContinues = 8;
-
-// NaN is the largest value and equals itself; -0.0 equals 0.0 (see FloatCompare).
-uint64_t FloatWord(double value) {
-  if (std::isnan(value)) return UINT64_MAX;
-  if (value == 0) return kSignBit;
-  const auto bits = std::bit_cast<uint64_t>(value);
-  return bits & kSignBit ? ~bits : bits | kSignBit;
-}
 }  // namespace
 
 bool KeyOrder::Supports(std::span<const Key> keys) {

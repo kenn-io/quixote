@@ -122,12 +122,11 @@ std::string Check(Record& record, Answer& answer) {
     record.expected = Columns(record.expected), answer.rows = Columns(answer.rows);
     return "the names or types of the columns differ";
   }
-  return record.expected == answer.rows ? "" : "the rows differ";
+  return record.expected == answer.rows ? "" : record.same ? "the rows differ from those of a plain run" : "the rows differ";
 }
 }  // namespace
 
-Result RunLines(const Lines& lines, std::size_t only, const Settings& settings, const std::function<void(std::size_t)>& at) {
-  Result result;
+std::vector<Record> Choose(const Lines& lines, std::size_t only) {
   auto records = Parse(lines);
   if (only) {
     const auto chosen = [&](const Record& record) { return record.first <= only && only <= record.end; };
@@ -136,6 +135,29 @@ Result RunLines(const Lines& lines, std::size_t only, const Settings& settings, 
     records.erase(last, records.end());
     std::erase_if(records, [&](const Record& record) { return record.query && !chosen(record); });
   }
+  return records;
+}
+
+std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at) {
+  std::vector<Failure> failures;
+  if (std::ranges::none_of(records, &Record::same)) return failures;
+  // One thread takes all rows, also after another file has set the small limits of --stress, which are those of the process.
+  quixote::Session session(quixote::Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 30}));
+  for (auto& record : records) {
+    if (record.query && !record.same) continue;
+    at(record.line);
+    auto answer = Execute(session, record.sql, 0);
+    if (!record.same) continue;  // If a statement goes wrong, the next run says so.
+    if (answer.rows.empty())
+      failures.push_back({.line = record.line, .message = answer.error_kind.empty() ? "this has no rows. Use `statement` for it" : "this failed in a plain run",
+                          .sql = record.sql, .loop = record.loop, .engine_says = answer.error_kind.empty() ? "" : answer.error_kind + ": " + answer.error});
+    record.expected = std::move(answer.rows);
+  }
+  return failures;
+}
+
+Result RunTests(std::vector<Record> records, std::size_t end, const Settings& settings, const At& at) {
+  Result result;
   std::optional<SpillDirectory> spill;
   if (settings.stress || settings.memory) spill.emplace();
   const auto runtime = MakeRuntime(settings, spill);
@@ -169,9 +191,9 @@ Result RunLines(const Lines& lines, std::size_t only, const Settings& settings, 
   }
   session.reset();
   if (const auto stats = runtime->stats(); stats.working_live_bytes || stats.active_reserved_bytes || stats.held_bytes)
-    result.failures.push_back({.line = lines.size(), .message = "memory is still in use after the last test"});
+    result.failures.push_back({.line = end, .message = "memory is still in use after the last test"});
   if (spill && (runtime->stats().spilled_bytes || !fs::is_empty(spill->path())))
-    result.failures.push_back({.line = lines.size(), .message = "there are still files on disk after the last test"});
+    result.failures.push_back({.line = end, .message = "there are still files on disk after the last test"});
   return result;
 }
 }  // namespace sqltest

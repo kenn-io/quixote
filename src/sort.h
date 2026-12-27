@@ -2,6 +2,8 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
@@ -12,6 +14,15 @@
 
 namespace quixote::detail {
 struct SortRow { std::size_t batch; uint64_t row; };
+
+// NaN is the largest value and equals itself; -0.0 equals 0.0 (see FloatCompare).
+inline uint64_t FloatWord(double value) {
+  constexpr uint64_t kSignBit = uint64_t{1} << 63;
+  if (std::isnan(value)) return UINT64_MAX;
+  if (value == 0) return kSignBit;
+  const auto bits = std::bit_cast<uint64_t>(value);
+  return bits & kSignBit ? ~bits : bits | kSignBit;
+}
 
 // MakeSortPipeline snapshots these sizes on the submitting thread. Tests can
 // shrink the steps for one submission without changing any worker's state.
