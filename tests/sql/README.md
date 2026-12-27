@@ -53,6 +53,7 @@ A query has to give the same answer under all of them, and a file needs nothing 
 | `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
 | `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
 | Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. | `check_sql_tests.py quixote-parquet` in CI |
+| Arrow layouts | Reads each table from Arrow batches of 0 to 500 rows: from values that begin later in their buffers and at odd addresses, from types with 64-bit offsets, and from texts in a dictionary that has a NULL. | `check_sql_tests.py quixote-arrow` in CI |
 
 `--little-memory` can hang in a build with the thread sanitizer, which does not support a `std::call_once` that throws.
 AddressSanitizer is fine.
@@ -66,6 +67,7 @@ result is valid:
 uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
 uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
 uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
+uv run --no-sync python scripts/check_sql_tests.py quixote-arrow build/dev/sqltest tests/sql
 ```
 
 ## Tests that a program writes
@@ -77,10 +79,15 @@ seed, and each night has another one, which its log names.
 
 ```sh
 uv run --no-sync python tests/sql_templates/generate.py build/generated-sql
-build/dev/sqltest --stress build/generated-sql
+cmake --preset parquet && cmake --build --preset parquet --target sqltest
+build/parquet/sqltest --stress build/generated-sql
 ```
 
 A test here is an example that a person reads. A template is for combinations.
+
+Some templates write Parquet files that their tests read, so `sqltest` has to be built with Parquet. That is for what a file says about
+itself: statistics, pages and row groups. The check script with `quixote-parquet` is for the other thing: it reads the tables of every
+test in many small batches.
 
 ## What a file can say
 

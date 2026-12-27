@@ -14,6 +14,9 @@
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#if defined(QUIXOTE_SQLTEST_PARQUET)
+#include "quixote/parquet.h"
+#endif
 
 namespace sqltest {
 namespace {
@@ -55,6 +58,14 @@ std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const st
   quixote::RuntimeOptions options{.cpu_threads = settings.threads, .memory_limit = uint64_t{1} << 30};
   if (spill) options.spill_directory = spill->path(), options.max_spill_bytes = uint64_t{1} << 30;
   return settings.stress ? MakeTestRuntime(options) : quixote::Runtime::Make(options);
+}
+
+std::unique_ptr<quixote::Session> MakeSession(std::shared_ptr<quixote::Runtime> runtime) {
+  auto session = std::make_unique<quixote::Session>(std::move(runtime));
+#if defined(QUIXOTE_SQLTEST_PARQUET)
+  quixote::EnableParquetSql(*session);
+#endif
+  return session;
 }
 
 // Whether a record only reads: a query, or one that has to fail.
@@ -142,11 +153,11 @@ std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at) {
   std::vector<Failure> failures;
   if (std::ranges::none_of(records, &Record::same)) return failures;
   // One thread takes all rows, also after another file has set the small limits of --stress, which are those of the process.
-  quixote::Session session(quixote::Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 30}));
+  const auto session = MakeSession(quixote::Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 30}));
   for (auto& record : records) {
     if (record.query && !record.same) continue;
     at(record.line);
-    auto answer = Execute(session, record.sql, 0);
+    auto answer = Execute(*session, record.sql, 0);
     if (!record.same) continue;  // If a statement goes wrong, the next run says so.
     if (answer.rows.empty())
       failures.push_back({.line = record.line, .message = answer.error_kind.empty() ? "this has no rows. Use `statement` for it" : "this failed in a plain run",
@@ -161,7 +172,7 @@ Result RunTests(std::vector<Record> records, std::size_t end, const Settings& se
   std::optional<SpillDirectory> spill;
   if (settings.stress || settings.memory) spill.emplace();
   const auto runtime = MakeRuntime(settings, spill);
-  auto session = std::make_unique<quixote::Session>(runtime);
+  auto session = MakeSession(runtime);
   for (std::size_t i = 0; i < records.size(); ++i) {
     auto& record = records[i];
     at(record.line);

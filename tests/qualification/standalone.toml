@@ -8,12 +8,19 @@ build_timeout = 1200
 timeout = 300
 retain_images = ["typed_catch", "dynamic_typed_catch"]
 
+# The time limit is for all tests of a target. Those of a program that runs in parts go side by side, if each needs less
+# than all processors.
+[ctest.environment]
+CTEST_PARALLEL_LEVEL = "4"
+
 [ctest.targets]
 simd_kernels_native_test = ["simd_kernels_native"]
 simd_kernels_portable_test = ["simd_kernels_portable"]
 parquet_pack_native_test = ["parquet_pack_native"]
 parquet_pack_portable_test = ["parquet_pack_portable"]
 parquet_strings_test = ["parquet_strings"]
+parquet_layouts_test = ["parquet_layouts"]
+parquet_filters_test = ["parquet_filters"]
 parquet_late_dictionary_test = ["parquet_late_dictionary"]
 parquet_coded_text_test = ["parquet_coded_text"]
 parquet_rejected_pages_test = ["parquet_rejected_pages"]
@@ -63,6 +70,8 @@ time_slice_test = ["time_slice"]
 submission_test = ["submission"]
 completion_wait_test = ["completion_wait"]
 query_test = ["query"]
+expression_blocks_test = ["expression_blocks"]
+expression_blocks_parquet_test = ["expression_blocks_parquet"]
 join_test = ["join"]
 join_lookup_test = ["join_lookup"]
 join_end_test = ["join_end"]
@@ -118,8 +127,10 @@ grouping_test = [
 group_model_test = [
   "group_model_small_0", "group_model_small_1", "group_model_small_2", "group_model_small_3",
   "group_model_small_4", "group_model_small_5", "group_model_small_6", "group_model_small_7",
+  "group_model_small_8", "group_model_small_9", "group_model_small_10", "group_model_small_11",
   "group_model_large_0", "group_model_large_1", "group_model_large_2", "group_model_large_3",
   "group_model_large_4", "group_model_large_5", "group_model_large_6", "group_model_large_7",
+  "group_model_large_8", "group_model_large_9", "group_model_large_10", "group_model_large_11",
 ]
 distinct_group_test = ["distinct_group"]
 coded_text_test = ["coded_text"]
@@ -128,6 +139,10 @@ grouped_runs_test = ["grouped_runs"]
 small_keys_test = ["small_keys"]
 group_index_test = ["group_index"]
 group_choice_test = ["group_choice"]
+group_page_test = ["group_page_many", "group_page_few", "group_page_other"]
+long_text_groups_test = [
+  "long_text_groups_keys", "long_text_groups_values", "long_text_groups_batches", "long_text_groups_flushes", "long_text_groups_ties",
+]
 partitioned_join_test = ["partitioned_join"]
 join_rows_test = ["join_rows"]
 partitioned_keys_test = ["partitioned_keys"]
@@ -140,6 +155,7 @@ nested_key_test = ["nested_key"]
 page_heap_test = ["page_heap"]
 error_test = ["error"]
 value_test = ["value"]
+sql_parameters_test = ["sql_parameters"]
 sql_test = ["sql"]
 sql_merge_test = ["sql_merge"]
 sql_recursive_test = ["sql_recursive"]

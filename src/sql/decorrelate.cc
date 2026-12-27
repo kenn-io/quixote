@@ -2086,6 +2086,8 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
     return FoldConstantVal(st, std::move(same)).expr;
   };
   if (const auto same = equal_in(type); kind(same) == detail::Op::Literal) return find(same);
+  // A DATE64 from Arrow can have a time of day, which the cast of a constant does not give.
+  if (type == Type::Date64() || value.type == Type::Date64()) return detail::ExprAccess::FindValue(op, in, value.expr);
   // A decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
   if (type.id() == TypeId::Decimal128 && kind(equal_in(Type::Decimal128(38, type.scale()))) == detail::Op::Literal)
     return detail::ExprAccess::FindValue(op, in, value.expr);
@@ -4102,7 +4104,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             Fail(ast.args[1].pos, "ROUND digits out of range");
           digits = static_cast<int32_t>(d64);
         }
-        if (v.type.integer_bits()) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
         const Type out_t = (v.type.id() == TypeId::Decimal128)
                                ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
                                : v.type;

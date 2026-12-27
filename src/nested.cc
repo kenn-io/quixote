@@ -208,8 +208,11 @@ static bool ConvertExactly(Int128& value, const Type& from, const Type& to) {
     value = whole;
     return static_cast<double>(whole) == number && FitsInteger(whole, to);
   }
-  // A decimal from Arrow can have more digits than its type, on either side.
-  const auto widest = [](const Type& type) { return type.id() == TypeId::Decimal128 ? Type::Decimal128(38, type.scale()) : type; };
+  // What comes from Arrow, on either side, can be a decimal with more digits than its type, or a DATE64 with a time of day.
+  const auto widest = [](const Type& type) {
+    if (type == Type::Date64()) return Type::Timestamp(TimeUnit::Milli);
+    return type.id() == TypeId::Decimal128 ? Type::Decimal128(38, type.scale()) : type;
+  };
   const auto source = widest(from), target = widest(to);
   Int128 converted = 0, back = 0;
   if (!ConvertNumeric(value, source, target, converted, true) || !ConvertNumeric(converted, target, source, back, true)) return false;

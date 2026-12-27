@@ -46,10 +46,10 @@ def test_dirty_null_keys_and_overflow():
     key = pa.Array.from_buffers(pa.int64(), 3,
                                 [pa.py_buffer(b"\x04"), pa.py_buffer(struct.pack("<qqq", 111, -222, 0))])
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        q = session.from_arrow(pa.record_batch({"k": key, "v": [2**63 - 1, 1, None]}))
+        q = session.from_arrow(pa.record_batch({"k": key, "v": [2**63 - 2, 1, None]}))
         result = q.group_by("k").agg(qe.col("v").sum().alias("s"),
                                     qe.col("v").count().alias("n"), qe.count_rows().alias("rows")).collect()
-        assert rows(pa.table(result)) == Counter({(None, -(2**63), 2, 2): 1, (0, None, 0, 1): 1})
+        assert rows(pa.table(result)) == Counter({(None, 2**63 - 1, 2, 2): 1, (0, None, 0, 1): 1})
         assert rows(pa.table(q.group_by("k").agg().collect())) == Counter({(None,): 1, (0,): 1})
         empty = q.filter(qe.lit(False)).group_by("k").agg(qe.count_rows())
         assert pa.table(empty.collect()).num_rows == 0
@@ -80,6 +80,17 @@ def test_grouped_stream_growth_budget_and_teardown():
             assert runtime.stats()["working_live_bytes"] == 0
     result = pa.Table.from_batches([pa.record_batch(b) for b in held]).sort_by("k")
     assert result.to_pydict() == {"k": list(range(98305)), "s": [1] * 98305}
+
+
+def test_sum_of_a_boolean_counts_where_it_is_true():
+    data = pa.table({"k": [1, 1, 2, 2, 1], "b": [True, False, None, None, True]})
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(data)
+        b = qe.col("b").sum().alias("s")
+        assert pa.table(q.select(b).collect()) == pa.table({"s": pa.array([2], pa.int64())})
+        assert pa.table(q.group_by("k").agg(b).sort("k").collect()) == pa.table({"k": [1, 2], "s": pa.array([2, None], pa.int64())})
+        with pytest.raises(TypeError, match="numeric input"):
+            q.select(qe.col("b").avg())
 
 
 @pytest.fixture

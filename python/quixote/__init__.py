@@ -237,27 +237,30 @@ def tables() -> list[str]:
     return default_session().tables()
 
 
-def sql(statement: str, *, tables: Mapping[str, object] | None = None,
+def sql(statement: str, *, params: Sequence[object] | None = None, tables: Mapping[str, object] | None = None,
         python_tables: bool = False) -> Query:
     """Plan one read-only SQL statement as a lazy Query on the default Session.
 
+    params has a value for each ? of the statement, or for $1, $2 and so on.
     Pass python_tables=True (when tables is omitted) to resolve missing
     unqualified names from the caller's Python locals and globals.
     """
-    return default_session().sql(statement, tables=tables, python_tables=python_tables)
+    return default_session().sql(statement, params=params, tables=tables, python_tables=python_tables)
 
 
-def execute(statement: str, *, tables: Mapping[str, object] | None = None,
+def execute(statement: str, *, params: Sequence[object] | None = None, tables: Mapping[str, object] | None = None,
             memory_limit: int | str | None = None, max_contexts: int | None = None,
             profile: bool = False, python_tables: bool = False) -> Result | None:
     """Run one or more semicolon-separated SQL statements on the default Session.
 
+    params has a value for each ? of a single statement, or for $1, $2 and so on.
     Pass python_tables=True (when tables is omitted) to resolve missing
     unqualified names from the caller's Python locals and globals (except
     inside CREATE VIEW).
     """
     return default_session().execute(
         statement,
+        params=params,
         tables=tables,
         memory_limit=memory_limit,
         max_contexts=max_contexts,

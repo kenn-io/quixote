@@ -315,3 +315,11 @@ i int32  u uint8  d decimal128(6, 1)
 3        1        178.4
 4        3        0.3
 18       0        0.3
+
+# The digits of a DOUBLE, also in a list. DuckDB rounds it to fewer digits.
+skipif duckdb
+query
+SELECT 0.75::DOUBLE::DECIMAL(38, 30) AS a, ([0.75::DOUBLE]::DECIMAL(38, 30)[])[1] AS b, 0.1::DOUBLE::DECIMAL(38, 25) AS c
+----
+a decimal128(38, 30)              b decimal128(38, 30)              c decimal128(38, 25)
+0.750000000000000000000000000000  0.750000000000000000000000000000  0.1000000000000000055511151

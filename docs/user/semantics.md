@@ -73,19 +73,25 @@ fit the query budget together with its result, or the query raises
 
 | Type | Operations and limits |
 | --- | --- |
-| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
-| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Scalar and grouped sums return UInt64, modulo 2⁶⁴. Unsigned negation requires a cast. |
+| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Sums return Int64. |
+| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Sums return UInt64. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output is naive or in UTC, not in another zone. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
-| Boolean | Equality, null tests and three-valued logic. |
+| Boolean | Equality, null tests and three-valued logic. `sum()` counts the rows where it is true. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. Arrow decimals with a negative scale are rejected. |
 | Struct | Ordered named fields. Extracting a field from a null struct returns null regardless of the child's stored value. |
 | Map | Ordered key-value pairs with required keys. Values can be nullable. |
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
+
+A sum of integers is added up exactly, also in a window. If the total does not fit
+into 64 bits, the query fails, whatever the order of the rows. To get such a total,
+cast the values first: `qe.col("x").cast(qe.Type.decimal128(38, 0)).sum()`. The error always comes if
+the answer depends on such a total: because it is in the result, decides which groups come
+first, or is read by `HAVING`. A total of any other group can cause it, but need not.
 
 A null list and an empty list are distinct. List length counts null elements.
 Python and C++ count the elements of a list in two ways, and SQL only from 1. A
@@ -146,7 +152,7 @@ Integer arithmetic uses the wider operand type when signedness matches. For mixe
 signedness it uses the smallest signed type that can hold both ranges. Combining
 UInt64 with a signed integer requires an explicit cast for arithmetic, conditional
 branches and coalesce. Integer comparisons are exact across all widths. Integer
-division returns Float64. Integer window sums return Decimal128(38, 0).
+division returns Float64.
 Integer remainder (`%` or `modulo`) truncates the quotient toward zero.
 What a zero divisor does depends on the operator, in SQL too:
 
@@ -210,15 +216,16 @@ values.
 
 `abs()` accepts integers, floating-point values and Decimal128. The minimum signed integer
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave
-integers unchanged. `round(digits=0)` accepts floating-point values and Decimal128 and rounds
-ties away from zero. Negative digits round to the left of the decimal point.
+integers unchanged. `round(digits=0)` accepts them too and rounds
+ties away from zero. Negative digits round to the left of the decimal point, so `round(-2)`
+gives hundreds. An integer keeps its type, and it is an error if the result does not fit:
+255 as a UInt8 cannot become 260.
 Both floating-point types round the stored binary value. For example, the Float64 value written
 as `2.675` is just below the halfway point and rounds to `2.67` at two places.
 Decimal results retain their precision. Floor and ceil use scale zero. Round
 clamps the output scale to the range between zero and the input scale.
 A result outside the decimal precision raises an overflow error.
-`trunc(digits=0)` accepts integers, floating-point values and Decimal128 and
-truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
+`trunc(digits=0)` accepts the same types and truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
 `exp()` accept numeric inputs and return Float64, following IEEE 754 for domain
 edges (`NaN`, `-inf`, `inf`). `sign()` accepts numeric inputs and returns Int8
 (`-1`, `0`, or `1`, with `0` for `NaN`). `int_divide()` truncates integer
@@ -501,9 +508,8 @@ with a null shows the mean so far. Rows with equal order keys count one after th
 other. An infinity or NaN stays in all later results of its partition. The function takes
 no notice of the frame.
 
-Integer window sums use Decimal128(38, 0). Integer and decimal totals over a
-moving frame are exact. A floating-point sum, average or variance adds up only
-the values in its frame, so a NaN, an infinity or a much larger number leaves
+Integer and decimal totals over a moving frame are exact. A floating-point sum,
+average or variance adds up only the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
@@ -655,7 +661,7 @@ takes the five minutes before the news and leaves out trades at its own time.
 
 It takes the aggregates of [window functions](#window-functions), and also
 `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
-types: a sum of integers is a decimal, and null without rows. A count is then zero.
+types. Without rows a sum is null and a count zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 

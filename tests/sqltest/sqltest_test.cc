@@ -435,6 +435,7 @@ void TestArguments() {
   const auto good = Write("folder/a/one.test", "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n"), folder = (kFolder / "folder").generic_string();
   Write("folder/two.test", "statement ok\nCREATE TABLE t (x BIGINT)\n");
   Write("folder/README.md", "Not a test.\n");
+  Write("folder/two.t.0.parquet", "Data of a test.\n");
   fs::create_directories(kFolder / "empty");
   for (const Words& words : {Words{folder}, {"-j", "1", folder}, {"-j", "8", folder}}) {
     const auto outcome = Call(words);
