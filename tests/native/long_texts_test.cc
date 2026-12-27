@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "nested.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -96,10 +97,13 @@ struct Result {
 using Tables = std::map<std::string, Table>;
 class Engine {
  public:
-  explicit Engine(size_t threads = kThreads) : session_(MakeTestRuntime({threads, 1, 4ULL << 30}), 1ULL << 30) {}
+  // The rows come from a table, or from a source that gives one batch after the other.
+  explicit Engine(bool from_source, size_t threads = kThreads)
+      : from_source_(from_source), session_(MakeTestRuntime({threads, 1, 4ULL << 30}), 1ULL << 30) {}
   Query Sql(const std::string& sql, const Tables& tables) {
     std::map<std::string, Query> sources;
-    for (const auto& [name, table] : tables) sources.emplace(name, session_.FromTable(table));
+    for (const auto& [name, table] : tables)
+      sources.emplace(name, from_source_ ? session_.FromSource(std::make_shared<BatchesSource>(table)) : session_.FromTable(table));
     return session_.Sql(sql, sources);
   }
   // The consumer keeps all batches.
@@ -132,6 +136,7 @@ class Engine {
   }
 
  private:
+  const bool from_source_;
   Session session_;
 };
 
@@ -195,8 +200,8 @@ void Stages(Engine& engine) {
   // They are read, but the results are short.
   CHECK(batches("SELECT i, concat(substr(s, 1, 1), 'x') AS x FROM t", table, 8 * M) < 4 * whole);
   const std::string most = "9223372036854775807";
-  const auto absurd = engine.Stream("SELECT i, CASE WHEN i < 0 THEN repeat(repeat(w, " + most + "), " + most + ") ELSE w END AS x FROM t", words,
-                                    1 << 30);
+  const auto absurd = engine.Stream("SELECT i, CASE WHEN i < 0 THEN repeat(repeat(w, " + most + "), " + most + ") ELSE w END AS x FROM t",
+                                    words, 1 << 30);
   CHECK(absurd.batches.size() < 300 && absurd.batches.back() > 10 && absurd.rows == Want(kRows, Word));
   const auto large = Make(Even(1 << 16, 1 << 15), {{"w", [](size_t i) { return "word number " + std::to_string(i); }}});
   CHECK(engine.Stream("SELECT i, concat(w, '" + std::string(40, '-') + "') AS x FROM t", large, 1 << 30).batches == std::vector<uint64_t>(2,
@@ -277,8 +282,8 @@ void SizesThatChange(Engine& engine) {
   CHECK(padded.rows == Want(12'288, [](size_t) { return "2048"; }) && padded.batches.size() < 100);
 }
 
-void OneOrManyThreads(size_t threads) {
-  Engine engine(threads);
+void OneOrManyThreads(bool from_source, size_t threads) {
+  Engine engine(from_source, threads);
   // One result of 512 KiB, and then 32,768 empty ones, again and again. The stage learns to go back to whole batches. Some 3
   // to 7 for each turn, as the threads happen to run. Without learning, it would be 11 and more.
   constexpr size_t turns = 60, many = 32'768;
@@ -359,7 +364,7 @@ void OneOrManyThreads(size_t threads) {
 
 // A row can take most of the limit, so whatever a batch before it needed must be free again.
 void RoomForOthers() {
-  Engine engine(1);
+  Engine engine(false, 1);
   const auto collect = [&](size_t rows, const Number& count, size_t contexts) {
     std::vector<std::string> all;
     for (const auto& [_, x] : engine.Collect("SELECT length(repeat('x', c)) AS x FROM t WHERE c > 0", Make({rows}, {}, {{"c", count}}),
@@ -374,15 +379,13 @@ void RoomForOthers() {
 }  // namespace
 
 int main() {
-  {
-    Engine engine;
+  for (const bool from_source : {false, true}) {
+    Engine engine(from_source);
     RUN(Stages(engine));
     RUN(BatchesWithoutRows(engine));
     RUN(RowsThatNeedTheMemory(engine));
     RUN(SizesThatChange(engine));
+    for (const size_t threads : {size_t{1}, size_t{3}, kThreads}) RUN(OneOrManyThreads(from_source, threads));
   }
-  RUN(OneOrManyThreads(1));
-  RUN(OneOrManyThreads(3));
-  RUN(OneOrManyThreads(kThreads));
   RUN(RoomForOthers());
 }
