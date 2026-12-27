@@ -172,12 +172,19 @@ void CostlyOperands() {
   cases.insert(cases.end(),
                {When({{Between(rest, 40, 41), bad}}), When({{rest == 3, bad}}), When({{rest != 3, 1}}, bad),
                 Coalesce({When({{rest != 3, 1}}), bad})});
-  // AND and OR report every error, also where the other side has decided.
-  for (const auto& [sql, a] : std::vector<std::pair<std::string,
-       Case>>{{"k < 0 AND # = 3", k < 0}, {"k >= 0 OR # = 3", k >= 0}, {"# = 3 AND k < 0", k < 0}}) {
+  // An error of one side of AND or OR counts only where the other side does not decide.
+  struct Guarded { std::string sql; Case guard; bool conjunction; };
+  for (const auto& [sql, guard, conjunction] : {Guarded{"# AND @", k < 0, true}, {"@ AND #", k < 0, true}, {"# OR @", k >= 0, false},
+                                                {"# AND @", rest > 9, true}, {"@ AND #", rest > 9, true}, {"@ OR #", rest < 10, false},
+                                                {"# AND @", modulo(2) == 0, true}, {"@ OR #", modulo(2) == 0, false}}) {
     auto text = sql;
-    text.replace(text.find('#'), 1, bad.sql());
-    cases.push_back({text, [=](size_t r) { const auto x = bad.value(r); return x.kind == Value::Fails ? x : a.value(r); }, bad.error});
+    text.replace(text.find('#'), 1, guard.sql());
+    text.replace(text.find('@'), 1, bad.sql() + " = 13");
+    cases.push_back({"(" + text + ")", [=, guard = guard, conjunction = conjunction](size_t r) {
+      const auto x = bad.value(r);
+      if (True(guard.value(r)) != conjunction) return N(!conjunction);
+      return x.kind == Value::Fails || !x.kind ? x : N(x.number == 13);
+    }, bad.error});
   }
   // Nothing can be said if one side of a comparison is null, so it hides the error of the other one.
   cases.push_back({"((" + bad.sql() + " = 3) = NULL::BOOLEAN)", none.value});

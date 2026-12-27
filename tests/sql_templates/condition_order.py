@@ -1,5 +1,5 @@
 """Simple conditions of a WHERE can run before a costly one, and the statistics of a file count for all of them. Neither the answer nor an error may depend
-on how they are written, except that a condition protects those after it from the rows that it drops."""
+on how they are written: an error counts only for a row that the other conditions keep."""
 import itertools
 
 import pyarrow as pa
@@ -13,10 +13,6 @@ NUMBER = "CAST(digits AS INTEGER) < 3"
 SAFE = {
     "digits <> 'none' AND {}": [1, 2], "regexp_matches(digits, '^[0-9]+$') AND {}": [1, 2], "length(digits) <> 4 AND {} AND id > 1": [2],
     "regexp_matches(digits, '^[0-9]+$') AND {} AND mode = 'SHIP' AND id > 1": [2], "regexp_matches(words, 'x') AND id < 0 AND {}": [], "id < 5 AND upper(mode) <> 'AIR' AND {}": [1, 2]}
-# A cheap condition after the one that fails does not keep them away.
-FAILS = ["{} AND digits <> 'none'", "{} AND id < 0", "id >= 0 AND {} AND id < 0 AND mode = 'AIR'", "length(mode) > 2 AND {} AND id < 0"]
-# The same for a condition so costly that a cheap one behind it runs first, if neither can fail.
-COSTLY = "regexp_matches(CAST(CAST(digits AS INTEGER) AS VARCHAR), '7')"
 
 
 def conditions(file):
@@ -35,17 +31,15 @@ def conditions(file):
         file.query(f"SELECT {a} AND {b} AS both, {a} OR {b} AS one, count(*) AS n, sum(id)::BIGINT AS s FROM {sources[number % len(sources)]} GROUP BY 1, 2")
     for source, (condition, rows) in itertools.product(sources, SAFE.items()):
         file.query(f"SELECT id FROM {source} WHERE {condition.format(NUMBER)} ORDER BY id", ["id int64"], [(row,) for row in rows])
-    for source in sources:
-        file.refused("Invalid", "a string cannot be converted to int32", *(condition.format(NUMBER) for condition in FAILS), form=f"SELECT id FROM {source} WHERE {{}}")
-        file.refused("Invalid", "a string cannot be converted to int32", f"{COSTLY} AND id < 0", f"{COSTLY} OR id >= 0", form=f"SELECT {{}} AS x FROM {source}")
-        file.refused("Invalid", "a string cannot be converted to int32", f"{COSTLY} AND id < 0", f"{COSTLY} OR id >= 0", form=f"SELECT id FROM {source} WHERE {{}}")
 
 
 # Conditions that fail for a row with g = 1, with values that do not fail, one that does, and the error.
 FORMS = {
     "CAST(v AS INTEGER) > 3": ("VARCHAR", ["1", "12"], "abc", "a string cannot be converted to int32"), "10 // v > 3": ("INTEGER", [1, 5], 0, "division by zero"),
     "strptime(v, '%Y-%m-%d') > TIMESTAMP '2020-06-01'": ("VARCHAR", ["2020-01-01", "2021-05-05"], "x", "strptime"), "9000000000000000000000000000000000000::DECIMAL(38, 0) * v > 3": ("DECIMAL(38, 0)", [0, 2], 10**30, "overflow"),
-    "v + v > 5": ("INTEGER", [1, 5], 2**31 - 1, "overflow")}
+    "v + v > 5": ("INTEGER", [1, 5], 2**31 - 1, "overflow"),
+    # So costly that a cheap condition behind it can run first.
+    "regexp_matches(CAST(CAST(v AS INTEGER) AS VARCHAR), '2')": ("VARCHAR", ["1", "12"], "abc", "a string cannot be converted to int32")}
 # {A} is written first. One of the two is g = 0, which rules out all rows that fail.
 PLACES = [
     "SELECT id AS x FROM {t} WHERE {A} AND {B} ORDER BY 1", "SELECT id AS x FROM {t} WHERE ({A} AND {B}) OR id = 1 ORDER BY 1", "SELECT id AS x FROM {t} WHERE NOT (NOT ({A}) OR NOT ({B})) ORDER BY 1",
