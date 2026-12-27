@@ -5,7 +5,8 @@
     build/dev/sqltest build/generated-sql
     build/dev/sqltest --stress build/generated-sql
 
-The same seed gives the same files. A template is a function that writes one file. Its module has a table FILES with the names.
+The same seed gives the same files. A template is a function that writes one file. Its module has a table FILES with the names,
+and every module in this folder counts.
 The right answer of a query is one that the template computes, or that of DuckDB, or with `--no-duckdb` that of a plain run.
 """
 import argparse
@@ -18,11 +19,14 @@ import random
 import re
 import sys
 
+import pyarrow.parquet as pq
+
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search", "pairs_of_types", "join_names", "names", "short_forms"]
+# Every module in this folder, so that a new one changes no line here. A helper that is no template has a name with an underscore in front.
+TEMPLATES = sorted(path.stem for path in HERE.glob("[!_]*.py") if path.stem != "generate")
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
@@ -51,7 +55,8 @@ def differ(names):
 
 
 class File:
-    def __init__(self, name, seed, duckdb):
+    def __init__(self, name, seed, duckdb, path):
+        self.path = path
         # Its own numbers, so that a new template changes no other file.
         self.random = random.Random(f"{name} {seed}")
         self.parts = [f"{MARK}{name}, seed {seed}.\n"]
@@ -68,6 +73,17 @@ class File:
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
         self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
+
+    def parquet(self, name, table, files=1, **options):
+        """A view of Parquet files with the rows of an Arrow table. The options are those of PyArrow's write_table."""
+        size = -(-len(table) // files)
+        for number in range(files):
+            pq.write_table(table.slice(number * size, size), f"{self.path}.{name}.{number}.parquet", **options)
+        self.statement(f"CREATE VIEW {name} AS SELECT * FROM read_parquet({literal(f'{self.path.as_posix()}.{name}.*.parquet')})")
+
+    def answer(self, sql, names, rows):
+        """A query with this answer, in the form of rows_of()."""
+        self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
     def query(self, sql, names=None, rows=None, whole="int32"):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others. A number such as 1
@@ -120,15 +136,17 @@ def main():
     for old in arguments.folder.rglob("*.test"):
         if not old.read_text(encoding="utf-8").startswith(MARK):
             sys.exit(f"{old} is not from a template, so this folder is for something else")
-        old.unlink()
+    for old in [*arguments.folder.rglob("*.test")]:
+        for file in [*old.parent.glob(f"{old.stem}.*.parquet"), old]:
+            file.unlink()
     queries = files = 0
     for module in TEMPLATES:
         for name, write in importlib.import_module(module).FILES.items():
-            file = File(f"{module}/{name}", arguments.seed, duckdb)
-            write(file)
-            path = arguments.folder / module / f"{name}.test"
+            path = arguments.folder.resolve() / module / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("\n".join(file.parts), encoding="utf-8")
+            file = File(f"{module}/{name}", arguments.seed, duckdb, path)
+            write(file)
+            path.with_suffix(".test").write_text("\n".join(file.parts), encoding="utf-8")
             queries, files = queries + sum(part.startswith("query") for part in file.parts), files + 1
     print(f"{queries} queries in {files} files")
 

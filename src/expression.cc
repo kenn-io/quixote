@@ -1653,8 +1653,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
           int scale = (node.op == Op::Round || node.op == Op::Trunc) ? std::clamp<int>(node.value, 0, type.scale()) : 0;
           result->type = Type::Decimal128(type.precision(), scale);
-        } else if (node.op == Op::Round && !type.is_floating())
-          throw EngineError(ErrorCode::Type, "round requires Float32, Float64 or Decimal128");
+        }
         break;
       }
       case Op::Sqrt: case Op::Power: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: case Op::Sign: {
@@ -1945,6 +1944,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->nullable |= other.field.nullable;
       arguments += ", " + other.field.name;
     }
+    // Whole numbers have no digits behind the point.
+    if (type.integer_bits() && (node.op == Op::Floor || node.op == Op::Ceil || ((node.op == Op::Round || node.op == Op::Trunc) && node.value >= 0)))
+      return {left.expr, {name + "(" + arguments + ")", type, left.field.nullable}};
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
@@ -2376,6 +2378,7 @@ bool OperatorCanFail(const BoundExpr& e) {
     case Op::Abs:
       return !e.type.is_floating() &&
              !(e.type.integer_bits() && PossibleRange(*e.left).first > IntegerRange(e.type).first);
+    case Op::Round: return !e.type.is_floating();  // of a whole number, to tens or more
     case Op::Cast: {
       const auto from = e.left->type;
       if (from.id() == TypeId::Decimal128) return !e.type.is_floating();
