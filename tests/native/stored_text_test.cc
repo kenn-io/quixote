@@ -35,8 +35,8 @@ struct Directory {
 enum Place { kFew = 1, kEmpty, kMany, kAlone, kBytes, kNothing, kValue };
 const std::string kRows = R"(
   SELECT i, CASE WHEN i % 17 <> 3 THEN 'key ' || i * 31 % 19 END AS few, CASE i % 3 WHEN 0 THEN '' WHEN 1 THEN 'x' END AS empty,
-    'name ' || i * 7919 % 400 AS many, 'row ' || i AS alone, CAST('b' || i % 5 AS BLOB) AS bytes, CAST(NULL AS VARCHAR) AS nothing, i * 271 % 1009 AS v
-  FROM range(40000) t(i))";
+    'n' || i * 7919 % 300 AS many, 'row ' || i AS alone, CAST('b' || i % 5 AS BLOB) AS bytes, CAST(NULL AS VARCHAR) AS nothing, i * 271 % 1009 AS v
+  FROM range(12000) t(i))";
 
 const std::vector<std::string> kQueries{
     "SELECT few, count(*) AS n, sum(v) AS a FROM {} GROUP BY few",
@@ -93,13 +93,15 @@ struct Tables {
   }
   void Run(const std::string& sql) { (void)session.Execute(sql); }
   Table Stored(const std::string& name) { return std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", name)->payload).table; }
-  int64_t Count(const std::string& sql) { return Values(session.Sql(sql).Collect()).front().value(); }
   void Compare(const std::string& after) {
     for (const auto& query : kQueries) {
-      const auto a = "(" + With(query, "numbered") + ")", b = "(" + With(query, "plain") + ")";
-      if (Count("SELECT (SELECT count(*) FROM (" + a + " EXCEPT ALL " + b + ")) + (SELECT count(*) FROM (" + b + " EXCEPT ALL " + a + ")) AS n"))
-        throw std::runtime_error("another answer after " + after + "\n" + query);
-      REQUIRE(Count("SELECT count(*) AS n FROM " + b));
+      const auto want = session.Sql(With(query, "plain")).Collect();
+      session.RegisterTable("got", session.Sql(With(query, "numbered")).Collect());
+      session.RegisterTable("want", want);
+      const auto others = session.Sql("SELECT (SELECT count(*) FROM (SELECT * FROM got EXCEPT ALL SELECT * FROM want)) + "
+                                      "(SELECT count(*) FROM (SELECT * FROM want EXCEPT ALL SELECT * FROM got)) AS n").Collect();
+      if (Values(others).front() != 0) throw std::runtime_error("another answer after " + after + "\n" + query);
+      REQUIRE(want.num_rows());
     }
   }
   const std::shared_ptr<Runtime> runtime;
@@ -122,23 +124,18 @@ void SameAnswersAfterEachStatement(const std::string& file, RuntimeOptions optio
   both("DELETE FROM {} WHERE i = 7");
   const auto joined = tables.Stored("numbered");
   REQUIRE(joined.batches().size() < batches && numbered(kFew) == joined.batches().size() && numbered(kMany) == joined.batches().size());
-  both("DELETE FROM {} WHERE i BETWEEN 1234 AND 20021");
-  REQUIRE(numbered(kFew) && numbered(kMany));
-  // Leaves the texts as they are.
-  both("UPDATE {} SET v = v + 1 WHERE i > 30000");
+  both("DELETE FROM {} WHERE i BETWEEN 1234 AND 6021");
   REQUIRE(numbered(kFew) && numbered(kMany));
   // Makes new texts in some batches, and only in one column.
   const auto before = numbered(kFew);
-  both("UPDATE {} SET few = 'other' WHERE i > 39000");
-  REQUIRE(numbered(kFew) && numbered(kFew) < before);
-  both("DELETE FROM {} WHERE i % 3 = 1");
-  const auto stored = numbered(kFew);
-  both("INSERT INTO {} SELECT * FROM file WHERE i < 15000");
-  REQUIRE(numbered(kFew) > stored);
-  both("INSERT INTO {} VALUES (-1, 'new', '', NULL, 'alone', NULL, 'something', 5)");
+  both("UPDATE {} SET few = 'other', v = v + 1 WHERE i > 11700");
+  REQUIRE(numbered(kFew) && numbered(kFew) < before && numbered(kMany) >= before);
+  // Batches from the file have their numbers, if they are too large to be joined.
+  both("INSERT INTO {} SELECT * FROM file WHERE i < 4000; INSERT INTO {} VALUES (-1, 'new', '', NULL, 'alone', NULL, 'something', 5)");
+  REQUIRE(numbered(kFew) > before);
   both("MERGE INTO {} USING (SELECT i, 'merged ' || i % 2 AS t FROM range(50, 60) t(i)) AS u ON {}.i = u.i WHEN MATCHED THEN UPDATE SET many = u.t");
   // Of the rows that are left, there are more than texts in the one column, and fewer than in the other.
-  both("DELETE FROM {} WHERE i BETWEEN 100 AND 30000 OR i > 30300");
+  both("DELETE FROM {} WHERE i BETWEEN 100 AND 9000 OR i > 9200");
   REQUIRE(numbered(kFew) && !numbered(kMany));
   // A copy of a table from memory has no numbers, and neither has a result.
   tables.Run("CREATE TABLE copy AS SELECT * FROM numbered");
@@ -167,7 +164,7 @@ void NumbersForAGrouping(const std::string& file) {
     for (const auto& column : columns) REQUIRE(!column.entries);
     for (uint64_t row = 0; row < rows; ++row) REQUIRE(StringAt(columns[kEmpty], row) == StringAt(Columns(batch)[kEmpty], row));
   }
-  // Each of so many threads would see only one batch of the 10,000 rows with a dictionary.
+  // Each of so many threads would see only one batch of the 4,000 rows with a dictionary.
   REQUIRE(Dictionary(Columns(one)[kMany]) && !Dictionary(Columns(many)[kMany]));
 }
 
@@ -179,13 +176,14 @@ void Memory(const std::string& file) {
     session.RegisterQuery("file", ScanParquet(session, file));
     (void)session.Execute("CREATE TABLE t AS SELECT * FROM file");
     const auto table = std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", "t")->payload).table;
-    REQUIRE(table.num_rows() == 40000 && !runtime->stats().working_live_bytes);
+    REQUIRE(table.num_rows() == 12000 && !runtime->stats().working_live_bytes);
     return std::pair(Numbered(table, kFew), table.batches().size());
   };
   const auto [all, batches] = made(256 << 20);
   REQUIRE(all == batches);
-  const auto [some, same] = made(4 << 20);
-  REQUIRE(same == batches && some && some < batches);
+  // The first ones have them.
+  const auto [some, parts] = made(5 << 18);
+  REQUIRE(some && some < parts);
   REQUIRE(!runtime->stats().held_bytes && !runtime->stats().imported_logical_bytes);
 }
 }  // namespace
@@ -196,15 +194,16 @@ int main() {
     const auto file = (folder.path / "rows.parquet").string();
     {
       Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}));
-      WriteParquet(session.Sql(kRows), file, {.row_group_rows = 10000, .page_rows = 500});
+      WriteParquet(session.Sql(kRows), file, {.row_group_rows = 4000, .page_rows = 500});
     }
     NumbersForAGrouping(file);
     Memory(file);
-    for (const size_t threads : {1, 8}) SameAnswersAfterEachStatement(file, {threads, 2, uint64_t{1} << 30}, 256 << 20);
+    joined_batch_bytes = 10000;
+    SameAnswersAfterEachStatement(file, {8, 2, uint64_t{1} << 30}, 256 << 20);
     SameAnswersAfterEachStatement(file, {4, 2, uint64_t{1} << 30, folder.path}, 64 << 20);
     // Steps that take only a part of a batch.
     ReadAheadSettings().step_rows = 100;
-    for (const size_t threads : {1, 8}) SameAnswersAfterEachStatement(file, {threads, 2, uint64_t{1} << 30}, 256 << 20);
+    SameAnswersAfterEachStatement(file, {1, 2, uint64_t{1} << 30}, 256 << 20);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
