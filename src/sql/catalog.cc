@@ -6,6 +6,7 @@
 #include "file_error.h"
 #include "host_aggregate.h"
 #include "host_function.h"
+#include "made_once.h"
 #include "table_function.h"
 #include "nested.h"
 #include "quixote/error.h"
@@ -28,8 +29,7 @@ std::string FoldAscii(std::string_view text) {
 
 namespace {
 const DatabaseCatalog::Version& EmptyVersion() {
-  static const DatabaseCatalog::Version empty = std::make_shared<const DatabaseCatalog::Entries>();
-  return empty;
+  return MadeOnce([] { return DatabaseCatalog::Version(std::make_shared<const DatabaseCatalog::Entries>()); });
 }
 }  // namespace
 

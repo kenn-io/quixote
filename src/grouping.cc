@@ -3,6 +3,7 @@
 #include "collected.h"
 #include "distinct_group.h"
 #include "group_keys.h"
+#include "made_once.h"
 #include "text_hash.h"
 #include "group_probe.h"
 #include "string_ops_view.h"
@@ -2144,14 +2145,13 @@ void NumericPartitions::Finish() {
 }
 
 const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
-  static const Schema wide{{{"partial", Type::LargeBinary(), false, {}}}, {}};
   const auto large = [](const auto& e) {
     return e->type.offset_width() == 8 || e->type.is_nested() ||
            (IsDistinctAggregate(e->op) && e->left->type.offset_width() == 8);
   };
-  if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large)) return wide;
-  static const Schema schema{{{"partial", Type::Binary(), false, {}}}, {}};
-  return schema;
+  if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large))
+    return MadeOnce([] { return Schema{{{"partial", Type::LargeBinary(), false, {}}}, {}}; });
+  return MadeOnce([] { return Schema{{{"partial", Type::Binary(), false, {}}}, {}}; });
 }
 
 size_t GroupState::SpillExtent() const {
