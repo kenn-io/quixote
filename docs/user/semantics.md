@@ -216,15 +216,16 @@ values.
 
 `abs()` accepts integers, floating-point values and Decimal128. The minimum signed integer
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave
-integers unchanged. `round(digits=0)` accepts floating-point values and Decimal128 and rounds
-ties away from zero. Negative digits round to the left of the decimal point.
+integers unchanged. `round(digits=0)` accepts them too and rounds
+ties away from zero. Negative digits round to the left of the decimal point, so `round(-2)`
+gives hundreds. An integer keeps its type, and it is an error if the result does not fit:
+255 as a UInt8 cannot become 260.
 Both floating-point types round the stored binary value. For example, the Float64 value written
 as `2.675` is just below the halfway point and rounds to `2.67` at two places.
 Decimal results retain their precision. Floor and ceil use scale zero. Round
 clamps the output scale to the range between zero and the input scale.
 A result outside the decimal precision raises an overflow error.
-`trunc(digits=0)` accepts integers, floating-point values and Decimal128 and
-truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
+`trunc(digits=0)` accepts the same types and truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
 `exp()` accept numeric inputs and return Float64, following IEEE 754 for domain
 edges (`NaN`, `-inf`, `inf`). `sign()` accepts numeric inputs and returns Int8
 (`-1`, `0`, or `1`, with `0` for `NaN`). `int_divide()` truncates integer

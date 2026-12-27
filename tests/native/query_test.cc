@@ -393,6 +393,11 @@ void MathKernelTests() {
   CHECK(std::bit_cast<double>(*Values(res, 10)[0]) == 2.0);
   CHECK(std::bit_cast<double>(*Values(res, 11)[0]) == 3.0);
   CHECK(std::bit_cast<double>(*Values(res, 12)[0]) == 1.0);
+  // An integer keeps its type, and rounds to tens or more.
+  const auto rounded = q.Select({Col("i").Round(), Col("i").Round(-1), Col("i").Cast(Type::Int8).Round(-2), Col("i").Floor()}).Collect();
+  CHECK(rounded.schema().fields[1] == (Field{"round(i, -1)", Type::Int64, true, {}}) && rounded.schema().fields[2].type == Type::Int8);
+  CHECK(Values(rounded, 0) == Values(q.Collect(), 0) && Values(rounded, 3) == Values(rounded, 0));
+  CHECK(Values(rounded, 1) == (std::vector<Cell>{20, -20, 0, {}}) && Values(rounded, 2) == (std::vector<Cell>{0, 0, 0, {}}));
   // Division by zero and INT64_MIN // -1 fail.
   Schema edge_s{{{"a", Type::Int64, false}, {"b", Type::Int64, false}}};
   auto div0 = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{7}, {0}})}));
@@ -402,6 +407,10 @@ void MathKernelTests() {
   auto ovf = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{INT64_MIN}, {-1}})}));
   threw = false;
   try { (void)ovf.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  // So does a rounded number that leaves its type.
+  threw = false;
+  try { (void)ovf.Select({Col("a").Round(-1)}).Collect(); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Invalid; }
   CHECK(threw);
 }
 

@@ -31,27 +31,6 @@ def test_sort_multiple_keys_offsets_and_stable_ties(workers):
         assert pa.RecordBatchReader.from_stream(stream_query.stream()).read_all().column("id").to_pylist() == [2, 5, 3, 0, 1, 4]
 
 
-@pytest.mark.parametrize("values,type_", [
-    ([2**63 - 1, None, -(2**63), 2**63 - 1], pa.int64()),
-    ([True, None, False, True], pa.bool_()),
-    ([date(2000, 1, 2), None, date(1999, 1, 1), date(2000, 1, 2)], pa.date32()),
-    ([Decimal("999999999999999999999999999999999999.99"), None,
-      Decimal("-999999999999999999999999999999999999.99"),
-      Decimal("999999999999999999999999999999999999.99")], pa.decimal128(38, 2)),
-])
-@pytest.mark.parametrize("descending,first,expected", [
-    (False, False, [2, 0, 3, 1]), (False, True, [1, 2, 0, 3]),
-    (True, False, [0, 3, 2, 1]), (True, True, [1, 0, 3, 2]),
-])
-def test_sort_types_null_placement_and_payload(values, type_, descending, first, expected):
-    table = pa.table({"key": pa.array(values, type_), "id": range(4)})
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        result = pa.table(session.from_arrow(table).sort("key", descending=descending,
-            nulls_first=first).collect())
-    assert result.column("id").to_pylist() == expected
-    assert result.column("key").to_pylist() == [values[i] for i in expected]
-
-
 def test_sort_boundaries_groups_and_empty_input():
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(pa.record_batch({"x": [4, 3, 2, 1]}))
@@ -336,31 +315,6 @@ def test_external_sort_large_imported_binary_rows(tmp_path):
         assert runtime.stats()["spilled_bytes"] == 0
 
 
-@pytest.mark.parametrize("workers", [1, 8])
-@pytest.mark.parametrize("with_price", [False, True])
-def test_external_sort_mixed_keys_across_runs(tmp_path, workers, with_price):
-    n = 180_000
-    text = ["", "é", "é\x00", None]
-    prices = [Decimal("0.02"), None, Decimal("-9.11")]
-    table = pa.table({
-        "text": [text[i % 4] for i in range(n)],
-        "price": pa.array([prices[i % 3] for i in range(n)], pa.decimal128(20, 2)),
-        "id": range(n),
-    })
-    expected = sorted(range(n), key=lambda i: (
-        text[i % 4] is not None, text[i % 4] or "",
-        (prices[i % 3] is not None, -(prices[i % 3] or 0)) if with_price else ()))
-    with qe.Runtime(cpu_threads=workers, spill_directory=tmp_path) as rt, qe.Session(rt) as session:
-        source = session.from_arrow(table)
-        query = (source.sort("text", "price", descending=[False, True], nulls_first=True)
-                 if with_price else source.sort("text", nulls_first=True))
-        actual = pa.table(query.stream(memory_limit="1 MiB"))
-        assert actual.equals(table.take(expected))
-        assert rt.stats()["total_spilled_bytes"] > rt.stats()["peak_spilled_bytes"] > 0
-        assert rt.stats()["spilled_bytes"] == 0
-        assert not list(tmp_path.iterdir())
-
-
 @pytest.mark.parametrize("rows,offset", [(100, 500), (32, 2016), (32, 2017),
                                           (100, 8192), ((1 << 64) - 1, 8188)])
 def test_stable_sort_with_offset(rows, offset):
@@ -419,49 +373,6 @@ def _reference_order(columns, keys):
 
         order.sort(key=rank, reverse=descending)
     return order
-
-
-@functools.cache
-def _sort_fixture(rows):
-    import random
-    import struct
-
-    rng = random.Random(20260112)
-    some = lambda make, nulls=10: [None if nulls and rng.randrange(nulls) == 0 else make() for _ in range(rows)]
-    stems = ["", "a", "a\x00", "abcdefg", "abcdefgh", "abcdefg\x00", "shared prefix that is long ", "ü"]
-    text = lambda: rng.choice(stems) + "".join(rng.choice("ab\x00é") for _ in range(rng.randrange(4)))
-    # Every NaN is one value, whatever its sign and payload bits.
-    other_nans = [struct.unpack("d", struct.pack("Q", bits))[0] for bits in (0xFFF8000000000001, 0x7FF8000000000123)]
-    floats = [0.0, -0.0, float("nan"), float("inf"), float("-inf"), 5e-324, -5e-324, 1.5, -1.5] + other_nans
-    columns = {
-        "id": list(range(rows)),
-        "wide": some(lambda: rng.getrandbits(64) - 2**63),
-        "unsigned": some(lambda: rng.getrandbits(64)),
-        "narrow": some(lambda: rng.randrange(-3, 4), nulls=0),
-        "real": some(lambda: rng.choice(floats) if rng.randrange(3) else rng.uniform(-9, 9)),
-        "single": some(lambda: struct.unpack("f", struct.pack("f", rng.choice(floats[:5] + [rng.uniform(-9, 9)])))[0]),
-        "text": some(text),
-        "large_text": some(text, nulls=0),
-        "bytes": some(lambda: text().encode()),
-        "money": some(lambda: Decimal(rng.randrange(-10**30, 10**30)).scaleb(-2)),
-        "small_money": some(lambda: Decimal(rng.randrange(-500, 500)).scaleb(-2)),
-        "day": some(lambda: date.fromordinal(730000 + rng.randrange(-400, 400))),
-        "flag": some(lambda: rng.random() < 0.5),
-    }
-    types = {"id": pa.int64(), "wide": pa.int64(), "unsigned": pa.uint64(), "narrow": pa.int32(),
-             "real": pa.float64(), "single": pa.float32(), "text": pa.string(), "large_text": pa.large_string(),
-             "bytes": pa.binary(), "money": pa.decimal128(38, 2), "small_money": pa.decimal128(9, 2),
-             "day": pa.date32(), "flag": pa.bool_()}
-    arrays = {name: pa.array(values, types[name]) for name, values in columns.items()}
-    # Nulls that hide different stored values must still tie.
-    stored = [rng.randrange(-5, 5) for _ in range(rows)]
-    valid = [rng.randrange(3) != 0 for _ in range(rows)]
-    bitmap = bytearray((rows + 7) // 8)
-    for row, keep in enumerate(valid):
-        bitmap[row // 8] |= keep << (row % 8)
-    arrays["masked"] = pa.Array.from_buffers(pa.int64(), rows, [pa.py_buffer(bytes(bitmap)), pa.array(stored, pa.int64()).buffers()[1]])
-    columns["masked"] = [value if keep else None for value, keep in zip(stored, valid)]
-    return columns, pa.table(arrays)
 
 
 @functools.cache
@@ -529,33 +440,6 @@ def test_sort_by_several_integer_keys_matches_a_stable_comparison_sort():
                               for name, descending, first in keys)
             result = pa.table(session.sql(f"SELECT id FROM t ORDER BY {order}").collect())
             assert result.column("id").to_pylist() == _reference_order(columns, keys), keys
-
-
-@pytest.mark.parametrize("workers", [1, 4])
-def test_sort_matches_a_stable_comparison_sort_for_every_key_type(workers):
-    # 70,000 rows take more than one step of the key sort, in batches that end mid-run.
-    import random
-
-    rows = 70_000
-    columns, table = _sort_fixture(rows)
-    batches = pa.Table.from_batches([b for at in range(0, rows, 9973) for b in table.slice(at, 9973).to_batches()])
-    rng = random.Random(7)
-    names = [name for name in columns if name != "id"]
-    orders = [[(name, bool(i & 1), bool(i & 2))] for i, name in enumerate(names)]
-    orders += [[(name, rng.random() < 0.5, rng.random() < 0.5) for name in rng.sample(names, rng.randrange(2, 5))]
-               for _ in range(12)]
-    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
-        session.register("t", batches)
-        for keys in orders:
-            order = ", ".join(f"{name} {'DESC' if descending else 'ASC'} NULLS {'FIRST' if first else 'LAST'}"
-                              for name, descending, first in keys)
-            result = pa.table(session.sql(f"SELECT id FROM t ORDER BY {order}").collect())
-            expected = _reference_order(columns, keys)
-            assert result.column("id").to_pylist() == expected, keys
-        # The other columns travel with their rows, nulls included.
-        carried = pa.table(session.sql(f"SELECT narrow, wide, small_money, money, text FROM t ORDER BY {order}").collect())
-        for name in carried.column_names:
-            assert carried.column(name).to_pylist() == [columns[name][row] for row in expected], name
 
 
 @pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component")

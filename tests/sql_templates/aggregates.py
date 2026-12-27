@@ -96,6 +96,8 @@ def computed(file):
     for number, kind in enumerate(kind for kind in WHOLE if kind != "UBIGINT"):
         wide = gaps(MAKE[kind])
         near = [v and max(limit, v) for v, limit in zip(gaps(lambda random: random.randrange(-40, 60)), [0 if kind[0] == "U" else -40] * rows)]
+        if kind == "BIGINT":
+            near = [v and v << 40 for v in near]
         file.table(f"t{number}", {"k": "BIGINT", "x": kind, "zero": kind, "w": kind}, [(k, x, 0, w) for k, (x, w) in enumerate(zip(wide, near))])
         # Each sum of a column and a constant comes from one sum and one count.
         sums = [("w", lambda w: w), *((f"w + {n}", lambda w, n=n: w + n) for n in range(1, 30)), ("w - 17", lambda w: w - 17), ("100 - w", lambda w: 100 - w), ("25 + w", lambda w: 25 + w)]
@@ -107,6 +109,13 @@ def computed(file):
                 file.query(f"SELECT avg({value}) AS a, min({value}) AS b, max({value}) AS c, count({value}) AS d FROM t{number}{where}", [f"{name} {one}" for name, one in zip("abcd", kinds)], [answer])
             file.query("SELECT " + ", ".join(f"sum({sql}) AS s{n}" for n, (sql, _) in enumerate(sums)) + f" FROM t{number}{where}",
                        [f"s{n} {'uint64' if kind[0] == 'U' and not n else 'int64'}" for n in range(len(sums))], [[sum(map(f, w)) if w else None for _, f in sums]])
+        # A row that takes ELSE counts as 0, and the sum is NULL only if every row takes a NULL. That is so in the second stretch of 500 rows.
+        file.statement(f"CREATE TABLE nulls{number} AS SELECT * FROM t{number} WHERE k BETWEEN 500 AND 999")
+        for name, all_rows in ((f"t{number}", range(rows)), (f"nulls{number}", range(500, 1000))):
+            limits = (0, 700, 1700, 9000)
+            taken = [[near[k] if k < limit else 0 for k in all_rows] for limit in limits]
+            file.query("SELECT " + ", ".join(f"sum(CASE WHEN k < {limit} THEN w ELSE 0 END) AS s{n}" for n, limit in enumerate(limits)) + f" FROM {name}", [f"s{n} int64" for n in range(len(limits))],
+                       [[sum(v for v in values if v is not None) if any(v is not None for v in values) else None for values in taken]])
     a, b = gaps(lambda random: random.randint(-700_000, 2_900_000)), gaps(lambda random: random.randint(-700_000, 2_900_000))
     file.table("numbers", {"k": "BIGINT", "a": "INTEGER", "b": "INTEGER"}, list(zip(range(rows), a, b)))
     file.statement("CREATE TABLE days AS SELECT k, DATE '1970-01-01' + a AS a, DATE '1970-01-01' + b AS b FROM numbers")
