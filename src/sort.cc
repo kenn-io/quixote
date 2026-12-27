@@ -1965,8 +1965,13 @@ class SortState {
     const auto fan_in = std::clamp<size_t>(budget_->state()->limit / 2 / ext.largest_frame,
                                             2, input_finished_ ? ExternalSort::max_fan_in : ext.fan_in);
     const auto n = ext.runs.size();
-    if (!input_finished_ && (n < fan_in || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
-    ext.merge_count = std::min(n, fan_in);
+    if (!input_finished_) {
+      // All of one level, or a run that is already merged would be written again with every few new ones.
+      const auto newest = std::span(ext.runs).last(std::min(n, fan_in));
+      if (n < fan_in || !std::ranges::all_of(newest, [&](const auto& run) { return run.level == newest.back().level; })) return;
+    }
+    // At the end only so many that the last merge can take the rest. The newest runs are the shortest.
+    ext.merge_count = input_finished_ && n > fan_in ? std::min(fan_in, n - fan_in + 1) : std::min(n, fan_in);
     ext.final_merge = input_finished_ && n <= fan_in;
   }
 

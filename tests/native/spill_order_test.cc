@@ -89,7 +89,7 @@ void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& lim
         throw std::runtime_error(where + error.what());
       }
       CHECK(got.rows == expected.rows && got.ordered == expected.ordered);
-      if (const auto written = runtime->stats().total_spilled_bytes; written > 6 * 2000 * got.rows)
+      if (const auto written = runtime->stats().total_spilled_bytes; written > 5 * 2000 * got.rows)
         throw std::runtime_error(where + std::to_string(written) + " bytes were written for " + std::to_string(got.rows) + " rows");
     }
   CHECK(std::filesystem::remove(path));
