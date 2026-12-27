@@ -76,8 +76,13 @@ std::optional<StepComparison> StepComparison::Find(PlannerState& st, const Bound
   const auto column = std::ranges::find(cols, node.left->name, &ColumnRef::physical);
   if (column == cols.end() || !IsDateOrTime(column->type) || (cast && column->type == Type::Date32)) return {};
   if (node.op == Op::DateTrunc && value.type != column->type) return {};
+  // TRY_CAST gives NULL for a day that DATE cannot have. Only a time in seconds or milliseconds reaches that far. For such a
+  // day an ordinary cast fails, and here it compares like every other.
+  if (cast && (node.value & detail::kCastTries) && detail::TicksPerSecond(column->type.unit()) <= 1000) return {};
+  // A quoted constant takes the common type of all.
+  const auto other = [&](const BoundVal& constant) { return !IsQuotedStringLiteral(constant) && constant.type != value.type; };
+  if (node.op != Op::Year && std::ranges::any_of(constants, IsQuotedStringLiteral) && std::ranges::any_of(constants, other)) return {};
   StepComparison found(detail::ExprAccess::Share(node.left), column->type);
-  bool quoted = false, other = false;
   for (const auto& constant : constants) {
     // An unbound parameter must still infer its type from all the operands.
     if (constant.has_param && st.inferred_params && st.params.empty()) return {};
@@ -85,19 +90,13 @@ std::optional<StepComparison> StepComparison::Find(PlannerState& st, const Bound
     if (node.op == Op::Year) {
       if (!constant.type.integer_bits()) return {};
       const auto year = detail::ExprAccess::Get(constant.expr).value;
-      if (year > kLastYear || year < -kLastYear) return {};
+      // A large UBIGINT looks like a negative number here.
+      if (year > kLastYear || year < (constant.type.is_unsigned_integer() ? 0 : -kLastYear)) return {};
       found.Add(MonthStart(year * 12) * kDay, MonthStart(year * 12 + 12) * kDay);
       continue;
     }
-    auto c = constant;
-    if (IsQuotedStringLiteral(constant)) {
-      c = CoerceTo(st, constant, value.type, pos);
-      if (detail::ExprAccess::Get(c.expr).op != Op::Literal) return {};
-      quoted = true;
-    } else {
-      other = other || c.type != value.type;
-    }
-    if (quoted && other) return {};  // The quoted one takes the common type of all.
+    const auto c = IsQuotedStringLiteral(constant) ? CoerceTo(st, constant, value.type, pos) : constant;
+    if (detail::ExprAccess::Get(c.expr).op != Op::Literal) return {};
     if (!IsDateOrTime(c.type)) return {};
     const auto nanos = Wide{detail::ExprAccess::Get(c.expr).value} * NanosPerTick(c.type);
     const auto step = StepOf(cast ? detail::DateUnit::Day : static_cast<detail::DateUnit>(node.value), nanos);

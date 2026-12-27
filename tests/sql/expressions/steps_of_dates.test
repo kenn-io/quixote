@@ -125,6 +125,22 @@ SELECT count(*) FILTER (WHERE date_trunc('month', d) = NULL) AS a, count(*) FILT
 a int64  b int64  c int64  e int64  f int64
 0        4        10       5        5
 
+# A constant that is larger than each BIGINT, and one of a small type.
+query
+SELECT count(*) FILTER (WHERE year(d) < 18446744073709551615::UBIGINT) AS a, count(*) FILTER (WHERE year(d) > 18446744073709551615::UBIGINT) AS b,
+  count(*) FILTER (WHERE year(d) > 100::TINYINT) AS c FROM t
+----
+a int64  b int64  c int64
+10       0        10
+
+# A DATE cannot have the day of the first time. TRY_CAST gives NULL, which no comparison takes. DuckDB has no such time.
+skipif duckdb
+query
+SELECT id FROM (SELECT id, CAST(x AS TIMESTAMP_S) AS s FROM (VALUES (1, 300000000000000), (2, 1583020800), (3, 0)) v(id, x)) q WHERE TRY_CAST(s AS DATE) >= DATE '2020-03-01' ORDER BY id
+----
+id int64
+2
+
 # The same expression as a key of the groups.
 query
 SELECT CAST(date_trunc('year', d) AS DATE) AS y, count(*) AS n FROM t GROUP BY date_trunc('year', d) HAVING date_trunc('year', d) >= DATE '1970-01-01' ORDER BY y
