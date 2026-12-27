@@ -687,9 +687,11 @@ void SmallBudgets(Files& files) {
   const auto fits = [&](size_t threads, uint64_t limit, const Table& table, const ParquetWriteOptions& options) {
     auto runtime = MakeTestRuntime({threads, 2, 4ULL << 30});
     const auto footer = files.WriteWithin(limit, table, options, runtime);
-    CHECK(footer);
     const auto stats = runtime->stats();
-    CHECK(stats.peak_working_bytes <= limit && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+    if (!footer || stats.peak_working_bytes > limit)
+      throw std::runtime_error(std::string(footer ? "a write took " : "a write did not fit, and had taken ") + std::to_string(stats.peak_working_bytes) +
+                               " bytes, with a limit of " + std::to_string(limit) + " and " + std::to_string(threads) + " threads");
+    CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
     return *footer;
   };
   // In a row group of the second one are 32 KiB of values, of which the query never has half. It needs 12 KiB, and more on Windows.
