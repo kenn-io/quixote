@@ -120,13 +120,7 @@ SELECT count(*) AS n FROM small WHERE a + b > 0 AND a - b > 0 AND i < 2
 n int64
 1
 
-# The same holds inside of an OR or a NOT, and beside a cast that could fail as well.
-query
-SELECT i, a + b AS sum FROM small WHERE CAST(CAST(a + b AS VARCHAR) AS INTEGER) > 0 AND k = 'fits'
-----
-i int32  sum int8
-1        127
-
+# The same holds inside of an OR or a NOT.
 foreach condition "(a + b > 0 AND k = 'fits') OR i = 9" "NOT (a + b <= 0 OR k <> 'fits')"
 
 # DuckDB computes both sides for all rows.
@@ -139,7 +133,7 @@ i int32  sum int8
 
 endloop
 
-# But a cast that fails is an error for each row that its condition sees.
+# But a condition with a cast that can fail is an error for each row that it sees.
 # DuckDB tests the second condition first.
 skipif duckdb
 statement error Invalid
@@ -162,6 +156,47 @@ SELECT max(sum) AS largest FROM (SELECT i, a + b AS sum FROM small) AS s WHERE i
 ----
 largest int8
 127
+
+# Nor do rows of a subquery that a later step drops: a condition above a UNION, a join, or a subquery in a condition.
+statement ok
+CREATE TABLE good AS SELECT i, k FROM small WHERE i IN (1, 3, 5)
+
+foreach query "SELECT i, sum FROM (SELECT i, k, a + b AS sum FROM small UNION ALL SELECT i, 'other', a FROM small) AS s WHERE k = 'fits'" "SELECT i, sum FROM (SELECT i, k, a + b AS sum FROM small UNION SELECT i, k, a + b FROM small) AS s WHERE length(k) = 4 AND i < 4" "SELECT g.i, s.sum FROM good AS g JOIN (SELECT i, a + b AS sum FROM small) AS s ON s.i = g.i WHERE g.k = 'fits'" "SELECT i, sum FROM (SELECT i, a + b AS sum FROM small) AS s WHERE i IN (SELECT i FROM good WHERE k = 'fits')" "SELECT i, sum FROM (SELECT i, a + b AS sum FROM small) AS s WHERE EXISTS (SELECT 1 FROM good WHERE good.i = s.i AND good.k = 'fits')"
+
+query rowsort
+${query}
+----
+i int32  sum int8
+1        127
+3        -72
+
+endloop
+
+# DuckDB computes the sum once for both readers.
+skipif duckdb
+query rowsort
+WITH s AS (SELECT i, k, a + b AS sum FROM small) SELECT x.i, y.sum FROM s AS x JOIN good AS g ON g.i = x.i JOIN s AS y ON y.i = g.i WHERE g.k = 'fits'
+----
+i int32  sum int8
+1        127
+3        -72
+
+# A row without a partner has no sum.
+# DuckDB computes the sum before the join.
+skipif duckdb
+query
+SELECT g.i, s.sum, s.other FROM good AS g LEFT JOIN (SELECT i, a + b AS sum, a + 1 AS other FROM small WHERE k <> 'none') AS s ON s.i = g.i ORDER BY g.i
+----
+i int32  sum int8  other int64
+1        127       101
+3        -72       -99
+5        NULL      NULL
+
+# But a condition on one table is tested before the join.
+statement error Invalid
+SELECT i FROM small WHERE a + b > 0 AND i IN (SELECT i FROM good)
+----
+integer overflow: a result of + does not fit into int8
 
 # DuckDB computes the sums of all rows before the FILTER.
 skipif duckdb

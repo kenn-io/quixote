@@ -92,10 +92,14 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-There is no error for a row that a filter or the branches of a `CASE` leave out. Two forms
-can fail all the same, and a larger type avoids both. A `CASE` around a column that a
-subquery computes can come too late. And in a query with joins, a condition is tested as
-soon as the tables that it reads are joined, so also on a row that a later join would drop.
+There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
+A few forms can fail all the same, and a larger type avoids it in each of them:
+
+- A condition is tested as soon as the tables that it reads are joined. So it can fail on a
+  row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
+- A condition with a cast or a division that can fail as well is tested on every row that
+  it sees, whatever the conditions after it say.
+- A `CASE` around a column that a subquery computes can come too late.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,

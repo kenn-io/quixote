@@ -2463,15 +2463,6 @@ bool MayOverflow(const BoundExpr& e) {
          (e.otherwise && MayOverflow(*e.otherwise)) || std::ranges::any_of(e.fields, [](const auto& field) { return MayOverflow(*field); });
 }
 
-std::shared_ptr<const BoundExpr> WithoutOverflow(const BoundExpr& e) {
-  CheckStack();
-  auto copy = std::make_shared<BoundExpr>(e);
-  copy->can_overflow = false;
-  for (auto* part : {&copy->left, &copy->right, &copy->otherwise}) if (*part) *part = WithoutOverflow(**part);
-  for (auto& field : copy->fields) field = WithoutOverflow(*field);
-  return copy;
-}
-
 bool MakesSeries(const BoundExpr& e) {
   CheckStack();
   return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
