@@ -55,10 +55,12 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 
 - Use `qe.from_arrow()` or `qe.from_polars()` (or the matching `Session`
   methods) with a Polars `DataFrame` or `Series`, a PyArrow `Table` or
-  `RecordBatch`, or any Arrow C Array / C Stream producer. A PyArrow
-  `RecordBatch` can run repeatedly; import a PyArrow `Table` or Polars
-  `DataFrame` again for a separate execution because it supplies a single-use
-  stream. Call `.collect()` before passing a `polars.LazyFrame`.
+  `RecordBatch`, or any Arrow C Array / C Stream producer. A query over a table, a
+  frame or a batch can run any number of times. One over a stream or a reader, such
+  as a PyArrow `RecordBatchReader`, runs once, because the rows are gone after that;
+  `register()` keeps them. Call `.collect()` before passing a `polars.LazyFrame`.
+  A pandas `DataFrame` works too, if PyArrow is there. Do not change it in place while you
+  use a query over it or its result, because they can share its numbers.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
@@ -101,6 +103,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `batch.to_arrow()` (or `pa.record_batch(batch)`). The context manager closes
   the stream even if you stop early. A query cannot read a stream of its own
   runtime: use the first query itself in the same session, or its `collect()`.
+  Each open stream keeps the memory limit of its query, a quarter of the runtime's
+  unless you set another one. So the fourth or fifth query, whether you stream or
+  collect it, waits until you close a stream. Do not open several and read only the
+  last one. If you need more at once, pass a smaller `memory_limit` to each.
 
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings

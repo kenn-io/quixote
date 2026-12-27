@@ -262,10 +262,15 @@ Expr Expr::IntDivide(Expr other) const {
 }
 Expr Expr::Greater(Expr other) const { return other.Less(*this); }
 Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
-Expr Expr::Cast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 0, type, node_}); }
-Expr Expr::TryCast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 2, type, node_}); }
-Expr detail::ExprAccess::RoundingCast(Expr expr, Type type, bool try_cast) {
-  return Make({detail::Op::Cast, {}, try_cast ? 3 : 1, type, std::move(expr.node_)});
+Expr Expr::Cast(Type type, Rounding rounding) const {
+  return detail::ExprAccess::Make({detail::Op::Cast, {}, rounding == Rounding::Truncate ? detail::kCastTruncates : 0, type, node_});
+}
+Expr Expr::TryCast(Type type, Rounding rounding) const {
+  const auto truncates = rounding == Rounding::Truncate ? detail::kCastTruncates : 0;
+  return detail::ExprAccess::Make({detail::Op::Cast, {}, detail::kCastTries | truncates, type, node_});
+}
+Expr detail::ExprAccess::SqlCast(Expr expr, Type type, bool try_cast) {
+  return Make({detail::Op::Cast, {}, detail::kCastOfSql | (try_cast ? detail::kCastTries : 0), type, std::move(expr.node_)});
 }
 Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
 Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
@@ -1933,7 +1938,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type == node.type) return left;
-    const bool try_cast = (node.value & 2) != 0;
+    const bool try_cast = (node.value & kCastTries) != 0;
     result->part_casts = PartCasts(left.field.type, node.type, node.value);
     result->left = left.expr;
     result->value = node.value;
@@ -1947,7 +1952,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
-    const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
+    const bool try_cast = node.op == Op::Cast && (node.value & kCastTries) != 0;
     const auto double_or_decimal = [](Type t) { return t == Type::Float64 || t.id() == TypeId::Decimal128; };
     const bool from_boolean = node.op == Op::Cast && left.field.type == Type::Boolean && double_or_decimal(node.type);
     const bool to_boolean = node.op == Op::Cast && node.type == Type::Boolean && double_or_decimal(left.field.type);
@@ -2006,7 +2011,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     // SQL writes the bytes of a BLOB as text. Expr::Cast takes them as they are, as Arrow does.
-    const bool sql_cast = (node.value & 1) != 0;
+    const bool sql_cast = (node.value & kCastOfSql) != 0;
     const bool bytes_cast = node.op == Op::Cast && ((from.is_text() && to.is_binary()) || (from.is_binary() && to.is_text()));
     if (bytes_cast && to.is_text()) result->op = sql_cast ? Op::FormatBlob : Op::DecodeUtf8;
     if (bytes_cast && to.is_binary() && sql_cast) result->op = Op::ParseBlob;

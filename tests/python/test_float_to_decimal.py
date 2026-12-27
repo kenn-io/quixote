@@ -21,11 +21,13 @@ def session():
 
 
 def cast(session, column, precision, scale):
-    """The digits that SQL gives and those that cast() gives, None where a number does not fit."""
+    """The digits that SQL and cast() give and those with rounding="truncate", None where a number does not fit."""
     table = pa.table({"x": column})
     session.register("numbers", table)
     rounded = session.sql(f"SELECT TRY_CAST(x AS DECIMAL({precision}, {scale})) AS d FROM numbers").collect()
-    cut = session.from_arrow(table).select(qe.col("x").try_cast(qe.Type.decimal128(precision, scale)).alias("d")).collect()
+    query, decimal = session.from_arrow(table), qe.Type.decimal128(precision, scale)
+    assert pa.table(query.select(qe.col("x").try_cast(decimal).alias("d")).collect()).equals(pa.table(rounded))
+    cut = query.select(qe.col("x").try_cast(decimal, rounding="truncate").alias("d")).collect()
     return [[None if d is None else int(d.scaleb(scale, DIGITS)) for d in pa.table(result)["d"].to_pylist()] for result in (rounded, cut)]
 
 

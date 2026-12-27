@@ -2,6 +2,7 @@
 #pragma once
 #include <chrono>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -29,6 +30,9 @@ struct SortKey {
   bool descending = false;
   bool nulls_first = false;
 };
+// What a cast does with digits that the type does not keep. To a decimal, Nearest takes a half away from zero. A
+// floating-point number becomes the nearest integer, and a half the even one.
+enum class Rounding : uint8_t { Nearest, Truncate };
 class QUIXOTE_EXPORT Expr {
  public:
   Expr Add(Expr other) const;
@@ -37,8 +41,9 @@ class QUIXOTE_EXPORT Expr {
   Expr IntDivide(Expr other) const;
   Expr Modulo(Expr other) const;
   Expr Negate() const;
-  Expr Cast(Type type) const;
-  Expr TryCast(Type type) const;
+  Expr Cast(Type type, Rounding rounding = Rounding::Nearest) const;
+  // Null in place of an error.
+  Expr TryCast(Type type, Rounding rounding = Rounding::Nearest) const;
   Expr Min() const;
   Expr Max() const;
   // Combine the bits of a group's non-null integers.
@@ -256,6 +261,12 @@ QUIXOTE_EXPORT Expr LitTimestamp(TimestampValue value);
 QUIXOTE_EXPORT Expr LitTicks(int64_t ticks, Type type);
 QUIXOTE_EXPORT Expr LitUtf8(std::string_view value);
 QUIXOTE_EXPORT Expr Lit(bool value);
+// Text, the same as LitUtf8. Any other pointer would turn into a bool, so it does not compile.
+inline Expr Lit(std::string_view value) { return LitUtf8(value); }
+inline Expr Lit(const std::string& value) { return LitUtf8(value); }
+inline Expr Lit(const char* value) { return LitUtf8(value); }
+Expr Lit(const volatile void*) = delete;
+Expr Lit(std::nullptr_t) = delete;
 QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);
 QUIXOTE_EXPORT Expr LitDecimal(std::string_view value);
 QUIXOTE_EXPORT Expr LitNull(Type type);

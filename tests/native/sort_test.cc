@@ -2200,7 +2200,7 @@ void SortWakesProducersOnceForHalfAQueue() {
   // The engine has made this batch. The runtime wakes all when a step lets go of memory of the application, and a heap
   // lets go of a batch in each step.
   Session maker(MakeTestRuntime({1, 1, 16 << 20}), 8 << 20);
-  const auto batch = maker.Sql("SELECT x + 0 AS x FROM (VALUES (5::BIGINT), (1), (4), (2), (3)) AS t(x)").Collect().batches().front();
+  const auto batch = FirstBatch(maker.Sql("SELECT x + 0 AS x FROM (VALUES (5::BIGINT), (1), (4), (2), (3)) AS t(x)").Collect());
   const auto& schema = batch.schema();
   // The queue is full at 8 batches, or at 20 rows, which are 4 batches. A top-K of 2 rows keeps a heap.
   struct Case { size_t batches; uint64_t max_rows; std::optional<uint64_t> limit; std::vector<bool> blocked; };

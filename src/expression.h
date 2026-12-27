@@ -208,6 +208,11 @@ enum class Op {
   MapGet,
 };
 
+// The value of an Op::Cast, any of these together.
+constexpr int64_t kCastOfSql = 1;      // reads and writes text and BLOBs as SQL does
+constexpr int64_t kCastTries = 2;      // gives null in place of an error
+constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
+
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
@@ -382,7 +387,8 @@ struct ExprAccess {
     return Make({Op::IntDivide, {}, 0, Type::Decimal128(20, 0), std::move(left.node_), std::move(right.node_)});
   }
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
-  static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
+  // A CAST of SQL. It also reads and writes text and BLOBs in the way of SQL.
+  static Expr SqlCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
   static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.

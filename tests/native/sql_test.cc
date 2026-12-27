@@ -1029,7 +1029,8 @@ void ReviewRegressionTests() {
     std::vector<std::optional<int64_t>> expected(40);
     std::iota(expected.begin(), expected.end(), 0);
     CHECK(catalog->Ingest(*shared, "main", "t", IntTable("x", expected), Mode::Create) == detail::DatabaseCatalog::IngestStatus::Ok);
-    const auto* first = detail::Columns(stored().batches()[0])[0].values.data();
+    const auto stored_batches = [&] { const auto table = stored(); return table.batches().size(); };
+    const auto* first = detail::Columns(FirstBatch(stored()))[0].values.data();
     std::optional<Table> older;
     for (int64_t x = 40; x < 62; ++x) {
       if (x == 50) older = stored();
@@ -1037,13 +1038,13 @@ void ReviewRegressionTests() {
       expected.emplace_back(x);
     }
     CHECK(numbers(stored()) == expected);
-    CHECK(stored().batches().size() <= 6);  // One for the first rows, and one for each bit of 22.
-    CHECK(detail::Columns(stored().batches()[0])[0].values.data() == first);
+    CHECK(stored_batches() <= 6);  // One for the first rows, and one for each bit of 22.
+    CHECK(detail::Columns(FirstBatch(stored()))[0].values.data() == first);
     CHECK(numbers(*older) == std::vector(expected.begin(), expected.begin() + 50));
     CHECK(append_rt->stats().working_live_bytes == 0 && append_rt->stats().active_reserved_bytes == 0);
     // An INSERT without rows adds no batch.
     session.Execute("INSERT INTO t SELECT x FROM t WHERE x < 0");
-    CHECK(numbers(stored()) == expected && stored().batches().size() <= 6);
+    CHECK(numbers(stored()) == expected && stored_batches() <= 6);
     // What was made from an older version of the table does not replace a newer one.
     const detail::DatabaseCatalog::Appended stale{shared->Lookup("main", "t")->version, IntTable("x", {1})};
     session.Execute("INSERT INTO t VALUES (-1)");
@@ -1060,7 +1061,7 @@ void ReviewRegressionTests() {
     session.Execute("CREATE OR REPLACE TABLE t (s VARCHAR)");
     for (const auto* text : {"'a text of 24 characters'", "'another of 24 characters'", "'x'", "'y'"})
       session.Execute(std::string("INSERT INTO t VALUES (") + text + ")");
-    CHECK(stored().num_rows() == 4 && stored().batches().size() == 3);
+    CHECK(stored().num_rows() == 4 && stored_batches() == 3);
   }
 
   // Sessions that append to one table at the same time lose no row, and each keeps its order.

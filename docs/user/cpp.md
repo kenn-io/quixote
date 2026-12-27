@@ -44,7 +44,7 @@ the query uses them.
   [ADBC](adbc.md#c-and-c) (`<quixote/adbc.h>`).
 - **Literals and types.** Use `Lit(int64_t{10})` for Int64, `LitInt8(-128)` for
   Int8, `LitUInt64(UINT64_MAX)` for UInt64, `LitFloat32(1.5f)` for
-  `Type::Float32`, `LitUtf8("west")` for text and `LitDecimal("0.05")` for an
+  `Type::Float32`, `Lit("west")` for text and `LitDecimal("0.05")` for an
   exact decimal. Pass a `std::string_view` to `LitBinary` for opaque bytes.
   Use `LitTimestamp({micros, true})` for UTC and `LitTimestamp({micros, false})`
   for a naive timestamp. For another unit or time zone, or a time of day, use

@@ -1655,7 +1655,7 @@ std::pair<Type, Expr> CastField(const detail::ExprNode& node, const Type& from, 
 Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
   detail::CheckStack();
   if (HasNoType(untyped)) return RewriteUntypedNullExpr(expr, type);
-  const auto cast = [&](const Expr& value) { return detail::ExprAccess::RoundingCast(value, type, try_cast); };
+  const auto cast = [&](const Expr& value) { return detail::ExprAccess::SqlCast(value, type, try_cast); };
   if (!untyped) return cast(expr);
   const auto& node = detail::ExprAccess::Get(expr);
   const auto same = [&](const Expr& value) { return CastUntyped(value, from, untyped, type, try_cast); };
@@ -1666,7 +1666,7 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       // Nobody wrote this one, since that would have given all parts a type. It gave the parts with a type their common
       // one with other values: 1 beside 2.5 is '1.0'. So these keep it until then.
       const auto known = ResolveUntyped(node.type, untyped, type);
-      const auto value = CastUntyped(detail::ExprAccess::Make(*node.left), node.type, untyped, known, (node.value & 2) != 0);
+      const auto value = CastUntyped(detail::ExprAccess::Make(*node.left), node.type, untyped, known, (node.value & detail::kCastTries) != 0);
       return known == type ? value : cast(value);
     }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});

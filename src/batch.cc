@@ -54,7 +54,7 @@ Type Type::Timestamp(TimeUnit unit, std::string_view timezone) {
   if (!timezone.empty() && timezone != "UTC") type.fields_ = new detail::TypeFields(std::string(timezone));
   return type;
 }
-std::string_view Type::timezone() const {
+std::string_view Type::timezone() const& {
   if (id_ != TypeId::Timestamp || !utc_) return {};
   return fields_ ? std::string_view(fields_->timezone) : std::string_view("UTC");
 }
@@ -71,21 +71,24 @@ Type Type::Map(Field key, Field item, bool sorted) {
 Type Type::Map(Type key, Type item, bool sorted) {
   return Map({"key", std::move(key), false}, {"value", std::move(item)}, sorted);
 }
-const Field& Type::key_field() const {
+const Field& Type::key_field() const& {
   if (id_ != TypeId::kMap) throw EngineError(ErrorCode::Type, "key_field requires a map");
   return fields().front().type.fields()[0];
 }
-const Field& Type::item_field() const {
+const Field& Type::item_field() const& {
   if (id_ != TypeId::kMap) throw EngineError(ErrorCode::Type, "item_field requires a map");
   return fields().front().type.fields()[1];
 }
-std::span<const Field> Type::fields() const {
+std::span<const Field> Type::fields() const& {
   return fields_ ? std::span<const Field>(fields_->fields) : std::span<const Field>{};
 }
-const Field& Type::value_field() const {
+const Field& Type::value_field() const& {
   if (!is_list()) throw EngineError(ErrorCode::Type, "value_field requires a list");
   return fields_->fields.front();
 }
+Field Type::key_field() && { return key_field(); }
+Field Type::item_field() && { return item_field(); }
+Field Type::value_field() && { return value_field(); }
 namespace {
 const char* UnitName(TimeUnit unit) {
   switch (unit) {
@@ -629,7 +632,7 @@ Batch Batch::WithoutColumns(Schema schema, uint64_t rows) {
   return detail::MakeBatch(budget, schema, rows, {});
 }
 uint64_t Batch::num_rows() const noexcept { return data_->rows; }
-const Schema& Batch::schema() const noexcept { return data_->schema; }
+const Schema& Batch::schema() const& noexcept { return data_->schema; }
 
 Table::Table(std::shared_ptr<const detail::TableData> data) : data_(std::move(data)) {}
 
@@ -643,7 +646,7 @@ std::optional<QueryProfile> Table::profile() const {
   return {};
 }
 uint64_t Table::num_rows() const noexcept { return data_->rows; }
-const Schema& Table::schema() const noexcept { return data_->schema; }
-std::span<const Batch> Table::batches() const noexcept { return data_->batches; }
+const Schema& Table::schema() const& noexcept { return data_->schema; }
+std::span<const Batch> Table::batches() const& noexcept { return data_->batches; }
 
 }  // namespace quixote
