@@ -32,10 +32,33 @@ void NothingIsHeld(const std::string& select, uint64_t limit, uint64_t rows) {
   }
   CHECK(std::filesystem::remove(path));
 }
+
+// Pairs that are distinct, counted for each first key. With a little more memory than where they need the disk, there is
+// room for the pairs and none for the counts. Then the pairs go on without them.
+void CountsNeedRoomToo() {
+  const auto path = MakeTestDirectory("quixote-counts");
+  size_t in_memory = 0, on_disk = 0;
+  for (uint64_t kib = 256; kib <= 1536; kib += 16)
+    for (uint64_t seed = 0; seed < 2; ++seed) {
+      auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, path});
+      Session session(runtime, kib << 10);
+      order->Seed(seed);
+      auto stream = session.Sql("SELECT k, count(*) AS n FROM (SELECT DISTINCT i * 1000000007 AS k, i AS j FROM range(3000) AS r(i)) t GROUP BY k").Stream();
+      try {
+        CHECK(order->TakeAll(stream) == 3000);
+      } catch (const EngineError& error) {
+        throw std::runtime_error(std::to_string(kib) + " KiB, seed " + std::to_string(seed) + ": " + error.what());
+      }
+      ++(runtime->stats().total_spilled_bytes ? on_disk : in_memory);
+    }
+  CHECK(in_memory && on_disk);
+  CHECK(std::filesystem::remove(path));
+}
 }  // namespace
 
 int main() {
   try {
+    CountsNeedRoomToo();
     NothingIsHeld("SELECT k FROM t GROUP BY k", 256 << 10, 3000);
     NothingIsHeld("SELECT s, max(i), sum(k), count(*) FROM t GROUP BY s", 256 << 10, 3000);
     NothingIsHeld("SELECT k, count(DISTINCT i) FROM t GROUP BY k", 256 << 10, 3000);

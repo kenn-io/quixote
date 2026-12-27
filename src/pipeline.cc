@@ -3302,7 +3302,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const size_t target_rows = budget_->state()->limit / groups_.size() >= (64u << 20) ? 49152 : 16384;
       const auto partitions = std::max(std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096}),
                                        std::min<size_t>(2048, 1 + rows / target_rows));
-      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get(), 2 * target_rows);
+      // The counts take a table beside that of the tuples. Without room for it the tuples go on as they are, as they can
+      // from RadixGroupState::CountPrefixes().
+      const uint64_t counted_bytes = GroupRowBytes() + 32 + 9 * prefix_->keys.size() + sizeof(Accumulator);
+      const bool counts = rows <= GroupHeadroom() / 2 / counted_bytes;
+      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, counts ? prefix_.get() : nullptr, 2 * target_rows);
       // A prefix with more tuples than a partition should hold would keep one
       // context busy while the others wait. Spread its tuples by all of their
       // keys. The next stage adds up its counts.
@@ -3316,7 +3320,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         while (i < sample.size() && sample[i] == sample[first]) ++i;
         if (i - first > 1 && (i - first) * rows > target_rows * sample.size()) heavy.push_back(sample[first]);
       }
-      output_->keys_once.store(heavy.empty(), std::memory_order_relaxed);
+      output_->keys_once.store(counts && heavy.empty(), std::memory_order_relaxed);
     } else if (to_merge >= 32768 || appended) {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (spillable && MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), true, largest)) {
