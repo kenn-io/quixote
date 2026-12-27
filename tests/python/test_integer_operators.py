@@ -55,9 +55,9 @@ def shift_right(a, b, name):
 
 # The expression, and its value in Python, where None is a failure.
 OPERATORS = {
-    "add": (lambda a, b: a + b, lambda a, b, t: wrap(a + b, t)),
-    "subtract": (lambda a, b: a - b, lambda a, b, t: wrap(a - b, t)),
-    "multiply": (lambda a, b: a * b, lambda a, b, t: wrap(a * b, t)),
+    "add": (lambda a, b: a + b, lambda a, b, t: fits(a + b, t)),
+    "subtract": (lambda a, b: a - b, lambda a, b, t: fits(a - b, t)),
+    "multiply": (lambda a, b: a * b, lambda a, b, t: fits(a * b, t)),
     "modulo": (lambda a, b: a % b, lambda a, b, t: a - b * quotient(a, b) if b else None),
     "int_divide": (lambda a, b: a.int_divide(b), lambda a, b, t: fits(quotient(a, b), t) if b else None),
     "less": (lambda a, b: a < b, lambda a, b, t: a < b),
@@ -74,7 +74,7 @@ OPERATORS = {
     "sign": (lambda a, b: a.sign(), lambda a, b, t: (a > 0) - (a < 0)),
 }
 UNARY = {"not", "abs", "sign", "negate"}
-SIGNED_ONLY = {"negate": (lambda a, b: -a, lambda a, b, t: wrap(-a, t))}
+SIGNED_ONLY = {"negate": (lambda a, b: -a, lambda a, b, t: fits(-a, t))}
 DIVIDE = {"divide": (lambda a, b: a / b, lambda a, b, t: a / b)}
 # Every operator with every type that has it: only signed numbers have a negative.
 PAIRS = [
@@ -165,6 +165,10 @@ FAILS = {
     "int_divide": "invalid integer division: division by zero or operand overflow",
     "shift_left": "left shift out of range",
     "abs": "overflow",
+    "add": r"integer overflow: a result of \+",
+    "subtract": "integer overflow: a result of -",
+    "multiply": r"integer overflow: a result of \*",
+    "negate": "integer overflow: a result of -",
 }
 
 
@@ -191,14 +195,12 @@ def test_the_smallest_value(session, name):
     assert one(session, name, "int_divide", least + 1, -1) == greatest
     assert one(session, name, "int_divide", least, 1) == least
     assert one(session, name, "abs", least + 1) == greatest
-    for operator in ("int_divide", "abs"):
+    for operator in ("int_divide", "abs", "negate", "multiply"):
         with pytest.raises(ValueError, match=FAILS[operator]):
             one(session, name, operator, least, -1)
-    # These keep the low bits.
-    assert one(session, name, "negate", least) == least
-    assert one(session, name, "add", greatest, 1) == least
-    assert one(session, name, "subtract", least, 1) == greatest
-    assert one(session, name, "multiply", least, -1) == least
+    for operator, value in (("add", greatest), ("subtract", least)):
+        with pytest.raises(ValueError, match=FAILS[operator]):
+            one(session, name, operator, value, 1)
 
 
 @pytest.mark.parametrize("name", TYPES)

@@ -22,13 +22,13 @@
 
 namespace quixote::sql {
 
-bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
+bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr, detail::Overflow overflow) {
   Schema sc;
   sc.fields.reserve(cols.size());
   for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
   auto plan = detail::BindFilter(detail::BindInput(sc), expr);
-  return std::ranges::all_of(plan.predicates, [](const auto& p) {
-    return p && detail::IsNonThrowingScanExpr(*p);
+  return std::ranges::all_of(plan.predicates, [&](const auto& p) {
+    return p && detail::IsNonThrowingScanExpr(*p, overflow);
   });
 }
 
@@ -46,12 +46,12 @@ bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr) {
   return std::ranges::any_of(plan.predicates, [&](const auto& p) { return computes(computes, *p); });
 }
 
-bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
+bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr, detail::Overflow overflow) {
   Schema sc;
   sc.fields.reserve(cols.size());
   for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
   auto plan = detail::BindSelect(detail::BindInput(sc), {expr});
-  return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0]);
+  return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0], overflow);
 }
 
 bool CanSafelyPushFilterOntoLeaf(const Query& query) {
@@ -63,7 +63,7 @@ bool CanSafelyPushFilterOntoLeaf(const Query& query) {
   if (plan.aggregate || plan.row_limit || !plan.order.empty() || plan.single_row) {
     return true;
   }
-  const auto safe = [](const auto& e) { return e && detail::IsNonThrowingScanExpr(*e); };
+  const auto safe = [](const auto& e) { return e && detail::IsNonThrowingScanExpr(*e, detail::Overflow::MayHide); };
   return std::ranges::all_of(plan.predicates, safe) && std::ranges::all_of(plan.values, safe);
 }
 
@@ -78,7 +78,7 @@ bool HasThrowingMultiLeafPred(PlannerState& st,
     if (pi.synthetic_key_only) continue;
     auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, pi.ast.pos);
-    if (!IsNonThrowingBound(combined, pb.expr)) return true;
+    if (!IsNonThrowingBound(combined, pb.expr, detail::Overflow::MayHide)) return true;
   }
   return false;
 }

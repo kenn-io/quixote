@@ -1020,25 +1020,31 @@ void Multiplication() {
                         {"b", Type::Boolean, false, {}}}, {}};
   auto runtime = MakeTestRuntime({2, 1, 16 << 20});
   Session session(runtime, 4 << 20);
-  auto input = FixtureBatch(schema, {{2, {}, -3, 4, INT64_MIN, INT64_MAX, 4294967296LL},
-      {5, 9, -7, {}, -1, 2, 4294967296LL}, {1, 1, 1, 1, 1, 1, 1}}, 7, true);
+  // The largest product and the smallest one fit.
+  constexpr auto quarter = int64_t{1} << 62;
+  auto input = FixtureBatch(schema, {{2, {}, -3, 4, INT64_MIN, quarter - 3, 4294967296LL},
+      {5, 9, -7, {}, 1, 2, -1073741824LL}, {1, 1, 1, 1, 1, 1, 1}}, 7, true);
   auto query = session.FromTable(Table::FromBatches(schema, {input}));
   auto product = Col("x").Multiply(Col("y"));
   CHECK(Values(query.Select({product}).Collect()) ==
-        (std::vector<Cell>{10, {}, 21, {}, INT64_MIN, -2, 0}));
+        (std::vector<Cell>{10, {}, 21, {}, INT64_MIN, INT64_MAX - 5, -quarter}));
   CHECK(Values(query.Filter(product.Less(Lit(int64_t{20}))).Select({product}).Collect()) ==
-        (std::vector<Cell>{10, INT64_MIN, -2, 0}));
+        (std::vector<Cell>{10, INT64_MIN, -quarter}));
   CHECK(Values(query.Select({Col("x").Add(Lit(int64_t{1})).Multiply(Col("y"))
       .Add(Lit(int64_t{3}))}).Collect()) ==
-        (std::vector<Cell>{18, {}, 17, {}, -9223372036854775806LL, 3, 4294967299LL}));
+        (std::vector<Cell>{18, {}, 17, {}, INT64_MIN + 4, INT64_MAX, -quarter - 1073741821LL}));
   CHECK(Values(query.Select({product.Sum()}).Collect()) ==
-        (std::vector<Cell>{-9223372036854775779LL}));
+        (std::vector<Cell>{25 - quarter}));
   CHECK(Values(query.GroupBy({Col("b")}, {product.Sum()}).Collect(), 1) ==
-        (std::vector<Cell>{-9223372036854775779LL}));
+        (std::vector<Cell>{25 - quarter}));
   bool rejected = false;
   try { query.Select({Col("b").Multiply(Col("b"))}); }
   catch (const EngineError& error) { rejected = error.code() == ErrorCode::Type; }
   CHECK(rejected);
+  bool overflow = false;
+  try { query.Select({product.Multiply(Col("y"))}).Collect(); }
+  catch (const EngineError& error) { overflow = error.code() == ErrorCode::Invalid; }
+  CHECK(overflow);
 
   const Schema dense{{{"x", Type::Int64, false, {}}}, {}};
   for (const std::size_t rows : {0, 32769}) {
@@ -1060,17 +1066,13 @@ void NullsOverflowAndBoundaries() {
     CHECK(Values(result, 0) == (std::vector<Cell>{{}}));
     CHECK(Values(result, 1) == (std::vector<Cell>{0}));
   }
-  auto overflow = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
-      {{std::numeric_limits<int64_t>::max()}})})).Select({Col("x").Add(Lit(int64_t{1}))}).Collect();
-  CHECK(Values(overflow) == (std::vector<Cell>{std::numeric_limits<int64_t>::min()}));
-  bool rejected = false;
-  try {
-    session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{std::numeric_limits<int64_t>::max(), 1}})}))
-        .Select({Col("x").Sum()}).Collect();
-  } catch (const EngineError& error) {
-    rejected = error.code() == ErrorCode::Invalid;
+  const auto most = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{INT64_MAX, 1}})}));
+  for (const auto& value : {Col("x").Add(Lit(int64_t{1})), Col("x").Sum()}) {
+    bool rejected = false;
+    try { most.Select({value}).Collect(); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
   }
-  CHECK(rejected);
   for (std::size_t rows : {0, 1, 32767, 32768, 32769}) {
     auto input = FixtureBatch(schema, {std::vector<Cell>(rows, 1)}, 1, true);
     auto query = session.FromTable(Table::FromBatches(schema, {input}))
@@ -1133,11 +1135,12 @@ void RequiredFilterProjection() {
   const auto high = std::numeric_limits<int64_t>::max();
   const Schema schema{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}},
                        {"p", Type::Int64, false, {}}}, {}};
+  // The sum of the fourth row does not fit, but the filter leaves it out.
   const std::vector<std::vector<Cell>> input{
-      {high, 10, -30, low, 5, -9, 42, 0, high, 10, -30, low, 5, -9, 42, 0, high},
+      {high - 1, 10, -30, low, 5, -9, 42, 0, high - 1, 10, -30, low, 5, -9, 42, 0, high - 1},
       {1, 3, 8, -1, 7, 9, -42, -5, 1, 3, 8, -1, 7, 9, -42, -5, 1},
       {-1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1}};
-  const std::vector<Cell> wanted{low, -22, 12, 0, low, -22, 12, 0, low};
+  const std::vector<Cell> wanted{high, -22, 12, 0, high, -22, 12, 0, high};
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
   Session session(runtime, 1 << 20);
   auto owner = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
@@ -2102,8 +2105,8 @@ void TypedProjectionBudgetAndCheckedNulls() {
 }
 
 void SubtractionAndInequality() {
-  const auto low = std::numeric_limits<int64_t>::min();
-  const auto high = std::numeric_limits<int64_t>::max();
+  const auto low = std::numeric_limits<int64_t>::min() + 1;
+  const auto high = std::numeric_limits<int64_t>::max() - 1;
   const Schema schema{{{"x", Type::Int64, true, {}}, {"y", Type::Int64, true, {}},
                        {"b", Type::Boolean, true, {}}, {"day", Type::Date32, true, {}}}, {}};
   auto runtime = MakeTestRuntime({2, 1, 16 << 20});
@@ -2115,13 +2118,13 @@ void SubtractionAndInequality() {
       Col("x").NotEqual(Col("y")).Alias("different"),
       Col("b").NotEqual(Lit(true)).Alias("flag"),
       Col("day").NotEqual(Lit(std::chrono::sys_days{})).Alias("day")}).Collect();
-  CHECK(Values(result) == (std::vector<Cell>{high, low, low, {}, {}}));
+  CHECK(Values(result) == (std::vector<Cell>{low - 1, high + 1, high + 1, {}, {}}));
   CHECK(Values(result, 1) == (std::vector<Cell>{1, 1, 1, {}, {}}));
   CHECK(Values(result, 2) == (std::vector<Cell>{0, 1, {}, 0, 1}));
   CHECK(Values(result, 3) == (std::vector<Cell>{1, 0, 1, {}, 1}));
   auto summary = input.Filter(Col("x").NotEqual(Col("y")))
       .Select({difference.Max().Alias("most"), difference.Count().Alias("n")}).Collect();
-  CHECK(Values(summary) == (std::vector<Cell>{high}));
+  CHECK(Values(summary) == (std::vector<Cell>{high + 1}));
   CHECK(Values(summary, 1) == (std::vector<Cell>{3}));
   CHECK(input.Select({difference}).schema().fields[0].name == "(x - y)");
   CHECK(input.Select({Col("x").NotEqual(Lit(int64_t{1}))}).schema().fields[0].name == "(x != 1)");
@@ -3154,23 +3157,22 @@ void FixedWidthIntegers() {
   auto q = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2}})}));
   const auto high = LitUInt64(UINT64_MAX);
   const auto match = high.IsIn({uint8_t{255}, uint16_t{65535}, uint32_t{0xffffffff}, UINT64_MAX});
-  const std::vector<Cell> yes{1, 1}, zero{0, 0};
+  const std::vector<Cell> yes{1, 1};
+  const auto overflows = [&](const Expr& value) {
+    try { q.Select({value}).Collect(); }
+    catch (const EngineError& e) { return e.code() == ErrorCode::Invalid; }
+    return false;
+  };
   CHECK(Values(q.Select({match}).Collect()) == yes);
   CHECK(Values(q.Select({high.Cast(Type::Utf8).Cast(Type::UInt64).Equal(high)}).Collect()) == yes);
   CHECK(Values(q.Select({high.Cast(Type::Decimal128(20, 0)).Cast(Type::UInt64).Equal(high)}).Collect()) == yes);
   CHECK(Values(q.Select({high.Greater(Lit(int64_t{-1}))}).Collect()) == yes);
-  CHECK(Values(q.Select({high.Add(LitUInt64(1)).Cast(Type::Int64)}).Collect()) == zero);
+  CHECK(overflows(high.Add(LitUInt64(1))));
   for (auto t : {Type::Int8, Type::Int16, Type::UInt8, Type::UInt16, Type::UInt32, Type::UInt64}) {
     const auto x = Col("n").Cast(t);
     CHECK(Values(q.Select({x.Multiply(x).Cast(Type::Int64)}).Collect()) == (std::vector<Cell>{1, 4}));
   }
-  for (auto low : {LitInt8(INT8_MIN), LitInt16(INT16_MIN)}) {
-    CHECK(Values(q.Select({low.Negate().Equal(low)}).Collect()) == yes);
-    bool overflow = false;
-    try { q.Select({low.Abs()}).Collect(); }
-    catch (const EngineError& e) { overflow = e.code() == ErrorCode::Invalid; }
-    CHECK(overflow);
-  }
+  for (auto low : {LitInt8(INT8_MIN), LitInt16(INT16_MIN)}) CHECK(overflows(low.Negate()) && overflows(low.Abs()));
 }
 
 void NonfiniteStatisticalPartials() {

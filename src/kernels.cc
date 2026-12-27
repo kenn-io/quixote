@@ -211,6 +211,11 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.op == Op::ShiftLeft)
     return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.can_overflow) {
+    const auto* const name = expr.op == Op::Add ? "+" : expr.op == Op::Multiply ? "*" : "-";
+    return std::string("integer overflow: a result of ") + name + " does not fit into " + expr.type.ToString() +
+           "; cast the operands to a larger type or a decimal first";
+  }
   if (expr.op == Op::Gcd || expr.op == Op::Lcm) return "gcd or lcm out of the range of int64";
   if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
   if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
@@ -625,7 +630,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (decimal) output.decimals.resize(count); else output.values.resize(count);
   const bool checked = decimal && (expr.op == Op::Add || expr.op == Op::Subtract || expr.op == Op::Multiply);
   ArithmeticErrors errors;
-  if (ExtendedOp(expr) || checked || left.errors || right.errors) {
+  if (ExtendedOp(expr) || checked || expr.can_overflow || left.errors || right.errors) {
     output.errors.assign((count + 7) / 8, 0);
     errors.rows = output.errors.data();
   }
@@ -679,6 +684,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
         });
       });
     } else {
+      if (expr.can_overflow) errors.failed |= FindOverflow(expr, left, right, count, selection, errors.rows).has_value();
       VisitIntegerBinary(expr, left, right, [&](auto get) {
         for (uint64_t row = 0; row < count; ++row) output.values[row] = get(row);
       });

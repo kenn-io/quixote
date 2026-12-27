@@ -1288,7 +1288,7 @@ const detail::BoundPlan* FilteredScan(const Query& query) {
   if ((!data.input->table && !data.input->scan) || plan.upstream || plan.aggregate || plan.row_limit ||
       plan.ExtendsRows() || plan.single_row || !plan.order.empty() || plan.distinct != detail::BoundPlan::Distinct::None ||
       !std::ranges::all_of(plan.values, [](const auto& v) { return v->op == detail::Op::Column; }) ||
-      !std::ranges::all_of(plan.predicates, [](const auto& p) { return detail::IsNonThrowingScanExpr(*p); }))
+      !std::ranges::all_of(plan.predicates, [](const auto& p) { return detail::IsNonThrowingScanExpr(*p, detail::Overflow::MayHide); }))
     return nullptr;
   return &plan;
 }
@@ -1489,7 +1489,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
   // does not depend on it. The order matters more there: the input kept in memory cannot spill.
   const bool semi = ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti ||
                     ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti;
-  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr);
+  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr, detail::Overflow::MayHide);
   const bool flip = !st.inferred_params && any_order &&
                     EstimateCardinality(left.query) < EstimateCardinality(right.query);
   Query joined = flip
@@ -1606,7 +1606,7 @@ bool CanFailBelow(PlannerState& st, const Relation& rel) {
   if (!joins) return !CanSafelyPushFilterOntoLeaf(rel.query);
   std::vector<ColumnRef> columns;
   for (const auto& input : joins->inputs) columns.insert(columns.end(), input.columns.begin(), input.columns.end());
-  return std::ranges::any_of(joins->on, [&](const ExprAst& c) { return !IsNonThrowingBound(columns, BindCondition(st, c, columns)); }) ||
+  return std::ranges::any_of(joins->on, [&](const ExprAst& c) { return !IsNonThrowingBound(columns, BindCondition(st, c, columns), detail::Overflow::MayHide); }) ||
          std::ranges::any_of(joins->using_columns, [&](const std::string& name) {
            return ResolveColumn(joins->inputs[0].columns, "", name, joins->pos)->type !=
                   ResolveColumn(joins->inputs[1].columns, "", name, joins->pos)->type;
@@ -1792,7 +1792,7 @@ std::vector<std::optional<WaitingConditions>> OpenOuterJoins(PlannerState& st, s
     if (placed.source.type || !placed.above.empty()) {
       auto& conditions = waiting.emplace_back();
       if (std::ranges::any_of(own, [&](const ExprAst& p) {
-            return !IsNonThrowingBound(leaves[i].columns, BindCondition(st, p, leaves[i].columns));
+            return !IsNonThrowingBound(leaves[i].columns, BindCondition(st, p, leaves[i].columns), detail::Overflow::MayHide);
           })) {
         // A condition that is found later must not hide its error.
         leaves[i] = PlanPlaced(st, leaves[i], std::move(placed));
@@ -2346,8 +2346,8 @@ std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<Exp
   return DeterminedColumns(rel, physical);
 }
 
-// Integer addition, subtraction and multiplication wrap at the result width.
-// Checked operations must still run on every input, even for a key that HAVING
+// An overflow in a key that nobody reads needs no error. Other checked
+// operations must still run on every input, even for a key that HAVING
 // discards. Floating-point keys also stay put: grouping canonicalizes zeros and
 // NaNs, which need not survive evaluating the expression on a grouped value.
 bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_t>& columns) {

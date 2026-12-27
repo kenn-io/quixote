@@ -71,8 +71,8 @@ def test_sql_quoted_literal_in_any_order(session):
 @pytest.mark.parametrize("kind", ["TINYINT", "INTEGER", "BIGINT", "UTINYINT", "FLOAT", "DOUBLE", "DECIMAL(9,2)", "DECIMAL(38,10)"])
 def test_sql_arithmetic_with_a_quoted_number(session, kind, operator):
     # The same as with a CAST, and of the type that the planner says. A comparison goes by that one.
-    for left, right in ((f"6::{kind}", "'4'"), ("'4'", f"6::{kind}")):
-        cast = f"{left} {operator} {right}".replace("'4'", f"'4'::{kind}")
+    for left, right, quoted in ((f"6::{kind}", "'4'", "'4'"), ("'9'", f"6::{kind}", "'9'")):
+        cast = f"{left} {operator} {right}".replace(quoted, f"{quoted}::{kind}")
         table = pa.table(session.sql(f"SELECT {left} {operator} {right} AS a, {cast} AS b, typeof({left} {operator} {right}) AS c, typeof({cast}) AS d").collect())
         assert table["a"].type == table["b"].type and table["a"].to_pylist() == table["b"].to_pylist()
         assert table["c"].to_pylist() == table["d"].to_pylist()

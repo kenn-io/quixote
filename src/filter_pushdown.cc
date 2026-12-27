@@ -28,7 +28,7 @@ struct Condition {
 using Conditions = std::vector<Condition>;
 
 bool CanSkip(const std::vector<ExprPtr>& exprs) {
-  return std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
+  return std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); });
 }
 
 ExprPtr Both(Op op, ExprPtr left, ExprPtr right) {

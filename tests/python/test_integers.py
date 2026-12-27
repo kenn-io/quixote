@@ -41,18 +41,19 @@ def test_integer_kernels(session, t):
     q = session.from_arrow(pa.record_batch({"x": pa.array([hi, lo, None], t)}))
     def run(expr):
         return pa.table(q.select(expr).collect())[0].combine_chunks()
-    assert run(x + lit(1)).equals(pa.array([lo, lo+1, None], t))
-    assert run(x - lit(1)).equals(pa.array([hi-1, hi, None], t))
-    assert run(x * lit(2)).equals(pa.array([-2 if lo else hi-1, 0, None], t))
+    assert run(x * lit(1) + lit(0) - lit(0)).equals(pa.array([hi, lo, None], t))
+    for overflow in (x + lit(1), x - lit(1), x * lit(2)):
+        with pytest.raises(ValueError, match="integer overflow"):
+            run(overflow)
     assert run(x / lit(1)).equals(pa.array([float(hi), float(lo), None], pa.float64()))
     assert run(x.is_in([hi, None])).to_pylist() == [True, None, None]
     assert run(x.is_null()).to_pylist() == [False, False, True]
     assert run(x.is_not_null()).to_pylist() == [True, True, False]
     assert run(x.floor()).equals(run(x.ceil())) and run(x.ceil()).equals(run(x))
     if lo:
-        assert run(-x).equals(pa.array([-hi, lo, None], t))
-        with pytest.raises(ValueError):
-            run(x.abs())
+        for overflow in (-x, x.abs()):
+            with pytest.raises(ValueError):
+                run(overflow)
     else:
         assert run(x.abs()).equals(run(x))
         with pytest.raises(TypeError, match="unsigned"):

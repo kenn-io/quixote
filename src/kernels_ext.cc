@@ -384,6 +384,11 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
       const uint64_t low = static_cast<uint64_t>(word) & mask;
       v = low;
       if (!type.is_unsigned_integer() && (low >> (width - 1))) v -= Int128{1} << width;
+      if (e.can_overflow) {
+        Int128 exact;
+        ok = !(e.op == Op::Multiply ? __builtin_mul_overflow(a, b, &exact) : e.op == Op::Add ? __builtin_add_overflow(a, b, &exact)
+               : e.op == Op::Subtract ? __builtin_sub_overflow(a, b, &exact) : __builtin_sub_overflow(Int128{0}, a, &exact)) && exact == v;
+      }
     }
     if (!ok) {
       failed = true;

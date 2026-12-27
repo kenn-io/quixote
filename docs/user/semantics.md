@@ -73,8 +73,8 @@ fit the query budget together with its result, or the query raises
 
 | Type | Operations and limits |
 | --- | --- |
-| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Sums return Int64. |
-| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Sums return UInt64. Unsigned negation requires a cast. |
+| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation raise an error if the result does not fit into its type. Sums return Int64. |
+| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication raise an error if the result does not fit into its type. Sums return UInt64. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
@@ -86,6 +86,12 @@ fit the query budget together with its result, or the query raises
 | Struct | Ordered named fields. Extracting a field from a null struct returns null regardless of the child's stored value. |
 | Map | Ordered key-value pairs with required keys. Values can be nullable. |
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
+
+The sum of two Int32 columns is an Int32, so a query that adds 1 to 2,147,483,647 there
+fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Type.int64) + qe.col("b")`,
+or `CAST(a AS BIGINT) + b` in SQL. There is no error for a row that a filter or the
+branches of a `CASE` leave out. But in a query with joins, a condition is tested as soon
+as the tables that it reads are joined, also on rows that a later join leaves out.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,

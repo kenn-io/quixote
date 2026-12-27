@@ -1842,7 +1842,7 @@ void State::BindDictionaryTests() {
   std::pmr::vector<uint32_t> selection(&resource_);
   for (size_t i = 0; i < predicates_.size(); ++i) {
     // Skipping a page must not hide an error of an earlier predicate.
-    if (i && !IsNonThrowingScanExpr(*predicates_[i - 1])) break;
+    if (i && !IsNonThrowingScanExpr(*predicates_[i - 1], Overflow::MayHide)) break;
     const auto& predicate = predicates_[i];
     std::optional<size_t> column;
     bool one = true;
@@ -3385,6 +3385,8 @@ void State::FilterSearch(Context& context, uint32_t count) {
 // can stay encoded only if no other predicate needs its text beside another column.
 void State::BindEntryFilters() {
   const auto first = string_filters_.size();
+  // An overflow can wait for the conditions behind it only if SelectRows() has them all.
+  if (std::ranges::any_of(predicates_, [](const auto& e) { return OnlyOverflows(*e); })) return;
   auto only_column = [&](const BoundExpr& expr) -> std::optional<size_t> {
     std::optional<size_t> only;
     bool one = true;

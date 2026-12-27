@@ -13,7 +13,7 @@ from runtime_factory import make_runtime
 
 @pytest.mark.parametrize("contexts", [1, 4])
 def test_subtraction_and_inequality_with_slices_tails_and_reductions(contexts):
-    low, high = -(2**63), 2**63 - 1
+    low, high = -(2**63) + 1, 2**63 - 2
     pattern = pa.record_batch({
         "x": pa.array([low, high, 0, None, 7], pa.int64()),
         "y": pa.array([1, -1, low, 5, None], pa.int64()),
@@ -28,15 +28,15 @@ def test_subtraction_and_inequality_with_slices_tails_and_reductions(contexts):
         query = session.from_arrow(batch)
         expressions = [
             (qe.col("x") - qe.col("y")).alias("difference"),
-            (10 - qe.col("x")).alias("reverse"),
+            (-1 - qe.col("x")).alias("reverse"),
             (qe.col("x") != qe.col("y")).alias("different"),
             (qe.col("b") != True).alias("flag"),
             (qe.col("d") != date(1970, 1, 1)).alias("day"),
         ]
         projected = query.select(*expressions)
         expected = {
-            "difference": ([high, low, low, None, None] * 6555)[3:],
-            "reverse": ([low + 10, 11 - 2**63, 10, None, 3] * 6555)[3:],
+            "difference": ([low - 1, high + 1, -low, None, None] * 6555)[3:],
+            "reverse": ([-1 - low, -1 - high, -1, None, -8] * 6555)[3:],
             "different": ([True, True, True, None, None] * 6555)[3:],
             "flag": ([False, True, None, False, True] * 6555)[3:],
             "day": ([True, False, True, None, True] * 6555)[3:],
