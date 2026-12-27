@@ -2119,8 +2119,10 @@ static std::optional<Expr> LookUpConstantKey(const BoundVal& map, const BoundVal
 // The item that a map has for a key.
 static BoundVal MapItem(PlannerState& st, BoundVal map, BoundVal key, Position pos) {
   // Beside a number, true is 1 and false is 0. As a BOOLEAN, the number 2 would be true.
-  if (map.type.key_field().type == Type::Boolean && IsNumeric(key.type) && !key.is_untyped_null)
-    map = CastTo(st, std::move(map), Type::Map(Type::Int8, map.type.item_field().type), pos, false);
+  if (map.type.key_field().type == Type::Boolean && IsNumeric(key.type) && !key.is_untyped_null) {
+    const auto numbers = Type::Map(Type::Int8, map.type.item_field().type);
+    map = CastTo(st, std::move(map), numbers, pos, false);
+  }
   const auto &type = map.type.key_field().type, &item = map.type.item_field().type;
   if (!key.is_untyped_null) {
     // Keys that are written as numbers are BIGINT, which has all smaller integers.
@@ -2181,8 +2183,10 @@ static std::optional<Expr> InConstants(PlannerState& st, const BoundVal& value, 
 // Whether a list contains a value.
 Expr FindInList(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
   // As in MapItem().
-  if (list.type.is_list() && list.type.value_field().type == Type::Boolean && IsNumeric(value.type) && !value.is_untyped_null)
-    list = CastTo(st, std::move(list), list.type.offset_width() == 8 ? Type::LargeList(Type::Int8) : Type::List(Type::Int8), pos, false);
+  if (list.type.is_list() && list.type.value_field().type == Type::Boolean && IsNumeric(value.type) && !value.is_untyped_null) {
+    const auto numbers = list.type.offset_width() == 8 ? Type::LargeList(Type::Int8) : Type::List(Type::Int8);
+    list = CastTo(st, std::move(list), numbers, pos, false);
+  }
   // IN does not know the answer if there is a NULL, but a list does not contain it.
   if (auto in = InConstants(st, value, list, true, pos)) return std::move(*in);
   const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
