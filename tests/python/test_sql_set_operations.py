@@ -1,34 +1,10 @@
-"""INTERSECT and EXCEPT between a small and a large table, where one side only has to look for the rows of the other."""
-import collections
-
-import duckdb
+"""The plans of set operations: one side can be enough to look for the rows of the other, and a chain removes duplicates once. The answers are in
+tests/sql_templates/set_operations.py."""
 import pyarrow as pa
 import pytest
 
 import quixote as qe
 from runtime_factory import make_runtime
-
-
-def test_null_equals_null():
-    with qe.Session() as session:
-        session.register("large", pa.table({"a": [None, 1, 2, None] * 5000, "b": [None, None, 5, 6] * 5000}))
-        session.register("small", pa.table({"a": [None, 1, None, 7], "b": [None, None, 6, None]}))
-        rows = lambda query: sorted(pa.table(session.sql(query).collect()).to_pylist(), key=str)
-        assert rows("SELECT * FROM small INTERSECT SELECT * FROM large") == [
-            {"a": 1, "b": None}, {"a": None, "b": 6}, {"a": None, "b": None}]
-        assert rows("SELECT * FROM small EXCEPT SELECT * FROM large") == [{"a": 7, "b": None}]
-        assert rows("SELECT * FROM large EXCEPT SELECT * FROM small") == [{"a": 2, "b": 5}]
-
-
-def test_names_and_types_come_from_the_left_side():
-    with qe.Session() as session:
-        session.register("large", pa.table({"x": pa.array(range(20_000), pa.int64())}))
-        session.register("small", pa.table({"y": pa.array([5, 5, -1], pa.int32())}))
-        for query, name, rows in (("SELECT x FROM large INTERSECT SELECT y FROM small", "x", [5]),
-                                  ("SELECT y FROM small INTERSECT SELECT x FROM large", "y", [5]),
-                                  ("SELECT y FROM small EXCEPT SELECT x FROM large", "y", [-1])):
-            result = pa.table(session.sql(query).collect())
-            assert result.to_pydict() == {name: rows} and result.schema.types == [pa.int64()]
 
 
 def test_a_stream_can_be_the_large_side():
@@ -78,25 +54,12 @@ CHAINS = {
 }
 
 
-@pytest.mark.parametrize("statement", CHAINS)
-def test_a_chain_of_unions_removes_duplicates_once(statement):
-    tables = {"a": pa.table({"x": [1, 2, 2, None]}), "b": pa.table({"x": [2, 3, 3, None]}), "c": pa.table({"x": [3, 5, 4, 4]}),
-              "d": pa.table({"x": [3.0, 1.5, 4.0, 4.0]})}
-    session, duck = qe.Session(), duckdb.connect()
-    for name, table in tables.items():
-        session.register(name, table)
-        duck.register(name, table)
-    sql = statement.format(**{name: f"SELECT x FROM {name}" for name in tables})
-    assert session.sql(sql).explain().count("-> distinct") == CHAINS[statement]
-    rows = zip(*session.sql(sql).to_arrow().to_pydict().values())
-    assert collections.Counter(rows) == collections.Counter(duck.execute(sql).fetchall())
-
-
-def test_a_cast_between_two_unions_stays():
-    # 0.1 and 0.10000000149 are equal as FLOAT, the type of the first two parts.
-    sql = "SELECT 0.1::FLOAT AS x UNION SELECT 0.10000000149::FLOAT UNION SELECT 0.5::DOUBLE"
-    rows = qe.Session().sql(sql).to_arrow()["x"].to_pylist()
-    assert sorted(rows) == [0.10000000149011612, 0.5]
+def test_a_chain_of_unions_removes_duplicates_once():
+    with qe.Session() as session:
+        for name, kind in (("a", "BIGINT"), ("b", "BIGINT"), ("c", "BIGINT"), ("d", "DOUBLE")):
+            session.execute(f"CREATE TABLE {name} (x {kind})")
+        found = {statement: session.sql(statement.format(**{name: f"SELECT x FROM {name}" for name in "abcd"})).explain().count("-> distinct") for statement in CHAINS}
+    assert found == CHAINS
 
 
 @pytest.mark.parametrize("nullable", [(False, False), (True, False), (False, True), (True, True)])

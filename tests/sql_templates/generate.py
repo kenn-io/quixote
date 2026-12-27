@@ -75,16 +75,23 @@ class File:
         self.duckdb = duckdb and duckdb.connect(config={"threads": 1})
         if self.duckdb:
             self.duckdb.execute("SET TimeZone = 'UTC'")  # The files are the same on every machine.
+        self.whole = "int32"  # For the queries that do not say it, see there.
 
-    def statement(self, sql):
+    def statement(self, sql, duckdb=None):
+        """`duckdb` is the same statement in its words, if it needs others."""
         self.parts.append(f"statement ok\n{sql}\n")
         if self.duckdb:
-            self.duckdb.execute(sql)
+            self.duckdb.execute(duckdb or sql)
 
     def table(self, name, columns, rows):
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
         self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
+
+    def key(self, table, *columns):
+        """Declares a primary key, with which the planner can do more. The rows have to be there: a change of the table takes the key away."""
+        sql = f"ALTER TABLE {table} ADD PRIMARY KEY ({', '.join(columns)})"
+        self.statement(sql + " NOT ENFORCED", duckdb=sql)
 
     def arrow(self, name, table):
         """A table with the rows of an Arrow table and their numbers, `nr`."""
@@ -126,20 +133,21 @@ class File:
         """A query whose answer is an Arrow table."""
         self.answer(sql, *rows_of(table))
 
-    def query(self, sql, names=None, rows=None, whole="int32", nosort=False):
+    def query(self, sql, names=None, rows=None, whole=None, nosort=False, duckdb=None):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others, or a function that
         makes them of those. A number such as 1 is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own
-        has `whole` = "int64". With `nosort` the rows have an order without ORDER BY."""
-        outside = sql
+        has `whole` = "int64". With `nosort` the rows have an order without ORDER BY. `duckdb` is the same query in its words, if it needs
+        others."""
+        outside = re.sub(r"'[^']*'", "''", sql)
         while outside != (outside := re.sub(r"\([^()]*\)", "", outside)):
             pass
         ordered = "ORDER BY" in outside
         if rows is None and self.duckdb:
-            answer = self.duckdb.sql(sql)
+            answer = self.duckdb.sql(duckdb or sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
             # DuckDB adds up whole numbers in 128 bits, and a column of NULLs has no type there and INTEGER here.
-            theirs = [(name, "int64" if sums else "int32" if kind == "null" else re.sub(r"\bint32\b", whole, kind)) for (name, kind), sums in zip(theirs, wide)]
+            theirs = [(name, "int64" if sums else "int32" if kind == "null" else re.sub(r"\bint32\b", whole or self.whole, kind)) for (name, kind), sums in zip(theirs, wide)]
             names = differ(names(theirs) if callable(names) else theirs) if names is None or callable(names) else names
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
