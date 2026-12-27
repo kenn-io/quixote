@@ -56,8 +56,9 @@ many wide columns, and so is `ORDER BY ... LIMIT`.
 A Lance table keeps its earlier versions. Quixote reads the latest one, or the one
 that you ask for with `scan_lance(path, version=3)`. A query stays with its
 version if somebody changes the table meanwhile. It fails if the files of that
-version are removed. A table that you have registered shows the latest version at
-each statement.
+version are removed. A table that you have registered by its path shows the latest
+version at each statement. To register one version, register its query:
+`session.register("docs_v3", session.scan_lance(path, version=3))`.
 
 Quixote reads tables with deleted rows and with columns that were added or changed
 later.

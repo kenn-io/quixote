@@ -54,7 +54,9 @@ def test_tables_of_sql(session):
     assert count(session.sql("SELECT count(*) AS n FROM read_lance(?)", params=[str(HISTORY)])) == [636]
     assert count(session.sql("SELECT count(*) AS n FROM t", tables={"t": HISTORY})) == [636]
     session.register("h", str(HISTORY) + "/")
+    session.register("first", session.scan_lance(HISTORY, version=1))
     assert count(session.sql("SELECT count(*) AS n FROM h")) == [636]
+    assert count(session.sql("SELECT count(*) AS n FROM first")) == [900]
 
 
 @requires_lance
