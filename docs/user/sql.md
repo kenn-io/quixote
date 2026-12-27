@@ -512,8 +512,9 @@ is special about some of them.
   such as `&` need `18446744073709551615::UBIGINT`.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
-  `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
-  before it runs. Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
+  `CASE`, `VALUES` and arithmetic, but in a division it is a `DOUBLE`: `1 / '2.5'` is 0.4. If it
+  cannot be converted, the statement fails before it runs. Other text needs a `CAST`, such as a
+  `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
 - Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
