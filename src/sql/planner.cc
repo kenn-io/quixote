@@ -3146,20 +3146,20 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     const auto subquery_reads_row = [&](ExprAst expr) {
       // Inside of a subquery, `rel` also has columns of the query around it. They have one value for each group and make no
       // key, so NULL stands for them here. `rel.columns` stays whole, because the planner remembers what a FROM reads.
-      const bool reads_around = rows && MapColumnsFurtherIn(expr, [&](const ExprAst& c) -> std::optional<ExprAst> {
-        const auto& around = rows->domain.rel.columns;
-        const auto found = std::ranges::find(around, c.physical, &ColumnRef::physical);
-        if (found == around.end()) return std::nullopt;
-        ExprAst null;
-        null.kind = ExprKind::Null;
-        null.pos = c.pos;
-        return CastTo(std::move(null), found->type, c.pos);
-      });
+      if (rows) {
+        (void)MapColumnsFurtherIn(expr, [&](const ExprAst& c) -> std::optional<ExprAst> {
+          const auto& around = rows->domain.rel.columns;
+          const auto found = std::ranges::find(around, c.physical, &ColumnRef::physical);
+          if (found == around.end()) return std::nullopt;
+          ExprAst null;
+          null.kind = ExprKind::Null;
+          null.pos = c.pos;
+          return CastTo(std::move(null), found->type, c.pos);
+        });
+      }
       bool reads_row = false, groups = false;
       ForEachSubquery(expr, [&](const ExprAst& ast) {
-        const bool reads = ReadsOuter(st, ast.subquery, rel.columns);
-        reads_row = reads_row || reads;
-        if (!reads && !reads_around) return;
+        reads_row = reads_row || ReadsOuter(st, ast.subquery, rel.columns);
         (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
           reads_row = true;  // further in, where ReadsOuter does not look
           groups = groups || IsAggregateCall(part) || IsGroupingCall(part);
