@@ -1,0 +1,159 @@
+# Aggregates of the different values of a group.
+
+statement ok
+CREATE TABLE t (k BIGINT NOT NULL, x BIGINT NOT NULL, v BIGINT NOT NULL, d DECIMAL(9, 2) NOT NULL)
+
+statement count 5
+INSERT INTO t VALUES (1, 10, 1, 1.50), (1, 10, 2, 1.50), (1, 20, 3, 2.25), (2, 7, 4, 1.00), (2, 7, 5, 1.00)
+
+# The outer query does not read m, so only the other aggregate is left. It still may not count a value twice.
+foreach other min(v) count(v)
+
+query
+SELECT k, a FROM (SELECT k, count(DISTINCT x) AS a, ${other} AS m FROM t GROUP BY k) q ORDER BY k
+----
+k int64  a int64
+1        2
+2        1
+
+query
+SELECT k, CAST(a AS BIGINT) AS a FROM (SELECT k, sum(DISTINCT x) AS a, ${other} AS m FROM t GROUP BY k) q ORDER BY k
+----
+k int64  a int64
+1        30
+2        7
+
+query
+SELECT k, a FROM (SELECT k, count(DISTINCT d) AS a, ${other} AS m FROM t GROUP BY k) q ORDER BY k
+----
+k int64  a int64
+1        2
+2        1
+
+query
+SELECT k, a FROM (SELECT k, sum(DISTINCT d) AS a, ${other} AS m FROM t GROUP BY k) q ORDER BY k
+----
+k int64  a decimal128(38, 2)
+1        3.75
+2        1.00
+
+query
+SELECT k, a FROM (SELECT k, avg(DISTINCT d) AS a, ${other} AS m FROM t GROUP BY k) q ORDER BY k
+----
+k int64  a float64
+1        1.875
+2        1.0
+
+endloop
+
+# NULL is not a value, but it is a key and a row.
+statement ok
+CREATE TABLE n (k VARCHAR, x BIGINT, y BIGINT)
+
+statement count 5
+INSERT INTO n VALUES (NULL, 1, 3), (NULL, 2, 3), (NULL, 1, 5), (NULL, NULL, 5), ('a', NULL, NULL)
+
+query
+SELECT k, count(DISTINCT x) + 1 AS next, count(DISTINCT y) AS ys, count(DISTINCT x + 1) AS more, CAST(sum(x) AS BIGINT) AS s, count(x) AS xs, count(*) AS n, avg(y) AS a
+FROM n GROUP BY k ORDER BY k NULLS LAST
+----
+k utf8  next int64  ys int64  more int64  s int64  xs int64  n int64  a float64
+a       1           0         0           NULL     0         1        NULL
+NULL    3           2         2           4        3         4        4.0
+
+query
+SELECT count(DISTINCT x) + 1 AS next, count(DISTINCT y) AS ys, count(DISTINCT x + 1) AS more, CAST(sum(x) AS BIGINT) AS s, count(x) AS xs, count(*) AS n, avg(y) AS a FROM n
+----
+next int64  ys int64  more int64  s int64  xs int64  n int64  a float64
+3           2         2           4        3         5        4.0
+
+query
+SELECT count(DISTINCT x) AS xs, count(*) AS n FROM n WHERE FALSE
+----
+xs int64  n int64
+0         0
+
+query
+SELECT k, count(x) AS xs, count(*) AS n FROM (SELECT DISTINCT k, x FROM n) q GROUP BY k ORDER BY k NULLS LAST
+----
+k utf8  xs int64  n int64
+a       0         1
+NULL    2         3
+
+query
+SELECT k, count(DISTINCT x) AS xs FROM n GROUP BY k HAVING count(DISTINCT x) > 1
+----
+k utf8  xs int64
+NULL    2
+
+query
+SELECT y, count(DISTINCT x) AS xs FROM n GROUP BY y ORDER BY xs DESC, y LIMIT 2
+----
+y int64  xs int64
+3        2
+5        1
+
+# The keys and the values are expressions.
+query
+SELECT lower(s) AS k, count(DISTINCT upper(t)) AS ts, count(DISTINCT t) AS all_ts, count(*) AS n
+FROM (VALUES ('A', 'x'), ('a', 'X'), ('a', NULL), ('b', 'x'), (NULL, 'y')) AS v(s, t) GROUP BY lower(s) ORDER BY k NULLS LAST
+----
+k utf8  ts int64  all_ts int64  n int64
+a       1         2             3
+b       1         1             1
+NULL    1         1             1
+
+# The average of the large numbers is exact, although their sum is more than 64 bits hold.
+query
+SELECT count(DISTINCT y) AS ys, avg(CAST('9223372036854775807' AS BIGINT) - x + x) AS a, avg(CAST(repeat('9', 30) AS DECIMAL(38, 0))) AS b FROM n
+----
+ys int64  a float64              b float64
+2         9.223372036854776e+18  1e+30
+
+# Values of every kind. There is one NaN and one zero.
+statement ok
+CREATE TABLE v (k BIGINT, i INTEGER, l BIGINT, f REAL, d DOUBLE, o BOOLEAN, a DATE, m DECIMAL(38, 2), s VARCHAR, b BLOB, t TIMESTAMP)
+
+statement count 5
+INSERT INTO v VALUES
+  (1, 1, 72057594037927936, 0, 0, FALSE, DATE '1970-01-01', 18446744073709551616.00, '', CAST('' AS BLOB), TIMESTAMP '1970-01-01 00:00:01'),
+  (1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (1, -1, 0, CAST('nan' AS REAL), CAST('nan' AS DOUBLE), TRUE, DATE '1969-12-31', 0, 'é', CAST(chr(0) || 'x' AS BLOB), TIMESTAMP '1969-12-31 23:59:59'),
+  (1, 1, 72057594037927936, CAST('-0.0' AS REAL), CAST('-0.0' AS DOUBLE), FALSE, DATE '1970-01-01', 18446744073709551616.00, '', CAST('' AS BLOB), TIMESTAMP '1970-01-01 00:00:01'),
+  (NULL, NULL, NULL, CAST('-nan' AS REAL), CAST('-nan' AS DOUBLE), NULL, NULL, NULL, NULL, NULL, NULL)
+
+foreach c i l o a m s b t
+
+query
+SELECT k, count(DISTINCT ${c}) AS different, count(*) AS n FROM v GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  different int64  n int64
+1        2                4
+NULL     0                1
+
+query
+SELECT count(*) AS n FROM (SELECT DISTINCT ${c} FROM v) x
+----
+n int64
+3
+
+endloop
+
+foreach c f d
+
+query
+SELECT count(DISTINCT ${c}) AS different FROM v
+----
+different int64
+2
+
+query
+SELECT k, ${c} = 0 AS zero, count(*) AS n FROM (SELECT DISTINCT k, ${c} FROM v) x GROUP BY k, ${c} ORDER BY k NULLS LAST, zero NULLS LAST
+----
+k int64  zero boolean  n int64
+1        false         1
+1        true          1
+1        NULL          1
+NULL     false         1
+
+endloop
