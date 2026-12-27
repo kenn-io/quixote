@@ -273,6 +273,7 @@ void Rejects() {
   CHECK(code([&] { return left.AsofJoin(right, {"sym"}, {}, "ts", "ts"); }) == ErrorCode::Invalid);
   CHECK(code([&] { return left.AsofJoin(floating, {}, {}, "ts", "ts"); }) == ErrorCode::Invalid);
   CHECK(code([&] { return floating.AsofJoin(floating, {}, {}, "ts", "ts"); }) == ErrorCode::Type);
+  CHECK(code([&] { return floating.AsofJoin(floating, {"ts"}, {"ts"}, "v", "v"); }) == ErrorCode::Type);
   CHECK(code([&] { return left.AsofJoin(right, {}, {}, "ts", "ts", {.within = -1}); }) == ErrorCode::Invalid);
   CHECK(code([&] { return left.AsofJoin(right, {}, {}, "ts", "ts", {.within = {1, "second"}}); }) == ErrorCode::Type);
   CHECK(code([&] { return floating.AsofJoin(floating, {}, {}, "sym", "sym", {.within = {1, "month"}}); }) == ErrorCode::Invalid);

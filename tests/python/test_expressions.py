@@ -17,7 +17,7 @@ def test_date32_calendar_across_two_gregorian_cycles():
     with duckdb.connect(config={"threads": 1}) as db:
         db.register("dates", dates)
         expected = db.sql("""
-            select year(d)::bigint, month(d)::integer, day(d)::integer,
+            select year(d), month(d), day(d),
                    date_trunc('year', d)::date, date_trunc('month', d)::date,
                    date_trunc('day', d)::date from dates
         """).to_arrow_table()

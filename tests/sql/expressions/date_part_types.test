@@ -1,0 +1,43 @@
+# Each part of a date or a time is a BIGINT, whatever its range is. Only epoch has a fraction.
+statement ok
+CREATE TABLE t (ts TIMESTAMP, d DATE, clock TIME)
+
+statement ok
+INSERT INTO t VALUES (TIMESTAMP '2024-05-06 07:08:09.123456', DATE '2024-05-06', TIME '07:08:09.5'), (NULL, NULL, NULL)
+
+foreach part year quarter month week day dow isodow doy
+
+query rowsort
+SELECT extract(${part} FROM ts) = extract(${part} FROM d) AS same, typeof(extract(${part} FROM ts)) AS a, typeof(extract(${part} FROM d)) AS b FROM t
+----
+same boolean  a utf8  b utf8
+true          BIGINT  BIGINT
+NULL          BIGINT  BIGINT
+
+endloop
+
+foreach part hour minute second millisecond microsecond
+
+query rowsort
+SELECT typeof(extract(${part} FROM ts)) AS a, typeof(extract(${part} FROM clock)) AS b, typeof(${part}(ts)) AS c FROM t
+----
+a utf8  b utf8  c utf8
+BIGINT  BIGINT  BIGINT
+BIGINT  BIGINT  BIGINT
+
+endloop
+
+query
+SELECT year(ts) AS y, month(ts) AS m, day(d) AS d, hour(ts) AS h, minute(clock) AS i, second(clock) AS s, dayofweek(d) AS w,
+  week(d) AS k, epoch(d) AS e FROM t ORDER BY y
+----
+y int64  m int64  d int64  h int64  i int64  s int64  w int64  k int64  e float64
+2024     5        6        7        8        9        1        19       1714953600.0
+NULL     NULL     NULL     NULL     NULL     NULL     NULL     NULL     NULL
+
+# They mix with other numbers as any BIGINT does.
+query
+SELECT hour(clock) * 3600000000 + second(clock) AS m, extract(day FROM d) + 1::SMALLINT AS n FROM t WHERE d IS NOT NULL
+----
+m int64      n int64
+25200000009  7
