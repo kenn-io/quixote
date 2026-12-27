@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 180
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: "4"
+      TSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/qualification/tsan.supp
     steps:
       - uses: actions/checkout@v7.0.1
         with:
