@@ -15,6 +15,19 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Stands in for that of the system, so that a test can do without hard links.
+namespace { bool no_hard_links = false; }
+extern "C" int link(const char* from, const char* to) {
+  if (no_hard_links) { errno = EPERM; return -1; }
+  return linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+}
+#endif
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -73,8 +86,55 @@ void WaitsForAReadAfterALimit() {
     CHECK(std::filesystem::remove(path) && std::filesystem::remove(other) && std::filesystem::is_empty(dir));
   }
 }
+
+#if !defined(_WIN32)
+// Other users can read a new file if they can read what this user makes otherwise. A file that is replaced keeps its permissions, also
+// if it is a private one.
+void Permissions() {
+  const auto dir = MakeTestDirectory("quixote-permissions");
+  const auto path = (dir / "t.parquet").string();
+  Session session(MakeTestRuntime({1, 1, 32 << 20}), 4 << 20);
+  const Schema x{{{"x", Type::Int64, false, {}}}, {}};
+  const auto mode = [&] { struct stat info; CHECK(::stat(path.c_str(), &info) == 0); return info.st_mode & 0777; };
+  const auto write = [&](bool overwrite) { WriteParquet(session.FromTable(Table::FromBatches(x, {FixtureBatch(x, {{1, 2, 3}})})), path, {.overwrite = overwrite}); };
+  const auto before = ::umask(027);
+  for (const bool overwrite : {false, true}) {
+    write(overwrite);
+    CHECK(mode() == 0640 && std::filesystem::remove(path));
+  }
+  write(false);
+  for (const mode_t old : {0666, 0604, 0600}) {
+    CHECK(::chmod(path.c_str(), old) == 0);
+    write(true);
+    CHECK(mode() == old);
+  }
+  ::umask(before);
+  std::filesystem::remove_all(dir);
+}
+
+void WithoutHardLinks() {
+  const auto dir = MakeTestDirectory("quixote-no-links");
+  const auto path = dir / "t.parquet";
+  Session session(MakeTestRuntime({1, 1, 32 << 20}), 4 << 20);
+  const Schema x{{{"x", Type::Int64, false, {}}}, {}};
+  const auto write = [&](int64_t value) { WriteParquet(session.FromTable(Table::FromBatches(x, {FixtureBatch(x, {{value}})})), path.string()); };
+  no_hard_links = true;
+  write(1);
+  bool failed = false;
+  try { write(2); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::IO && std::string(error.what()).find("exists") != std::string::npos; }
+  no_hard_links = false;
+  CHECK(failed && Values(ScanParquet(session, path.string()).Collect()) == std::vector<Cell>{1});
+  // Nothing else is left.
+  CHECK(std::filesystem::remove(path) && std::filesystem::remove(dir));
+}
+#endif
 }  // namespace
 
 int main() {
   WaitsForAReadAfterALimit();
+#if !defined(_WIN32)
+  Permissions();
+  WithoutHardLinks();
+#endif
 }

@@ -65,7 +65,9 @@ Set `row_group_rows` and `page_rows` to positive sizes with at least as many row
 per group as per page. A dictionary takes at most as much space as two pages without
 one, so larger pages allow dictionaries with more values. With little memory left, the
 writer does without one. The writer closes the temporary file before publishing
-it. To replace an existing destination, pass `overwrite=True`.
+it. To replace an existing destination, pass `overwrite=True`. The new file then has
+the permissions of the old one, but it belongs to you, and a link is replaced and not
+followed.
 
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
 `WriteParquet(query, path, write_options, execution_options)`.

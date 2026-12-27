@@ -18,6 +18,7 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #endif
 
@@ -196,9 +197,20 @@ class LocalWriteFile final : public WriteFile {
     CheckCancelled();
     if (overwrite_) {
       if (::rename(temporary_.c_str(), path_.c_str())) FileFailed(path_);
-    } else {
-      if (::link(temporary_.c_str(), path_.c_str())) FileFailed(path_);
+    } else if (::link(temporary_.c_str(), path_.c_str()) == 0) {
       if (::unlink(temporary_.c_str())) FileFailed(temporary_);
+    } else if (errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS) {
+      // Not every file system has hard links. This takes the name if nobody has it, and then only an empty file of our own is replaced.
+      const int taken = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      if (taken < 0) FileFailed(path_);
+      ::close(taken);
+      if (::rename(temporary_.c_str(), path_.c_str())) {
+        const int error = errno;
+        ::unlink(path_.c_str());
+        FileFailed(path_, error);
+      }
+    } else {
+      FileFailed(path_);
     }
     temporary_.clear();
   }
@@ -212,10 +224,20 @@ class LocalWriteFile final : public WriteFile {
     CheckCancelled();
     if (finished_) throw EngineError(ErrorCode::Internal, "Parquet output is already finished");
     if (fd_ >= 0) return;
-    temporary_ = path_ + ".quixote-XXXXXX";
-    fd_ = ::mkstemp(temporary_.data());
+    // Only its owner could read a file of mkstemp(). A new file gets the usual permissions of the user, and one that replaces
+    // another keeps those of the old one.
+    struct stat old;
+    const bool replaces = overwrite_ && ::stat(path_.c_str(), &old) == 0;
+    static std::atomic<uint64_t> counter{};
+    do {
+      auto number = (counter.fetch_add(1, std::memory_order_relaxed) << 32 ^ static_cast<uint64_t>(::getpid())) * 0x9e3779b97f4a7c15 >> 16;
+      temporary_ = path_ + ".quixote-";
+      for (int i = 0; i < 6; ++i, number /= 36) temporary_ += "0123456789abcdefghijklmnopqrstuvwxyz"[number % 36];
+      fd_ = ::open(temporary_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, replaces ? 0600 : 0666);
+    } while (fd_ < 0 && errno == EEXIST);
     if (fd_ < 0) { const int error = errno; temporary_.clear(); FileFailed(path_, error); }
-    if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0) FileFailed(path_);
+    // Some file systems have no permissions to change.
+    if (replaces) (void)::fchmod(fd_, old.st_mode & 0777);
   }
   std::string path_, temporary_;
   bool overwrite_, finished_ = false;
