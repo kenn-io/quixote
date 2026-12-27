@@ -316,8 +316,9 @@ class GroupState {
   void PruneOrderedRange(size_t begin, const SumFilter&);
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
+  // Arrays that start take `byte_limit` at most, and `wider_limit` when they become wider, if it is given.
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts, uint64_t input_rows = 0);
+                       size_t contexts, uint64_t input_rows = 0, std::optional<uint64_t> wider_limit = {});
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   // The keys of so many words of the bitmap, with their counts. `rows` is how many there are, if the caller has counted.

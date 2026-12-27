@@ -562,7 +562,8 @@ template <class Read>
 // Budget for a membership bit and, for COUNT, a full counter per key even
 // when the context can start with just the membership bitmap.
 bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, uint64_t count,
-                                 Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows) {
+                                 Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows,
+                                 std::optional<uint64_t> wider_limit) {
   if (key_count_ != 1 || aggregate_count_ > 1) return false;
   const auto rows = selection ? selection->size() : count;
   // The arrays were refused, for the few groups in the range of their keys or for want of memory. So the first batches
@@ -597,6 +598,7 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       // Keys that only grow need no arrays: each context appends its own.
       if (started && low >= distinct_base_ && std::ranges::is_sorted(std::views::iota(size_t{0}, rows), {},
                                             [&](size_t i) { return lanes.Read<T>(row(i)); })) return false;
+      if (started) byte_limit = wider_limit.value_or(byte_limit);
       if (!ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
             for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
           })) {

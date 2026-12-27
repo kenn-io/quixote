@@ -1564,13 +1564,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           spill_->AccumulateFloatingRows(group, local.scratch, columns, begin, count, selection);
         } else {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+          // Without wider arrays all groups need a hash table, which takes more than these. So they get more of the limit
+          // than arrays that start, but all contexts can need them at the same point.
+          const auto wider = std::min(budget_->state()->limit / 2, GroupHeadroom()) / groups_.size();
           // The stored plan shows a distinct aggregate as its plain reduction. The
           // shortcuts below read that plan and would add every row, where only the
           // sets may add: they are for a plan without distinct aggregates.
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
                                      std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                     groups_.size(), input_rows_ / groups_.size())) {
+                                     groups_.size(), input_rows_ / groups_.size(), wider)) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             // Other contexts can be at the same point, and each sees the same

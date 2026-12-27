@@ -1134,22 +1134,23 @@ void DenseCountsStayNarrow() {
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
     BudgetResource resource(budget);
     // Starts arrays for 8,000 keys from `from`, and says whether they take the others.
-    const auto takes = [&](int64_t from, const std::vector<Cell>& others, uint64_t byte_limit = 4 << 20, size_t held = 0) {
+    const auto takes = [&](int64_t from, const std::vector<Cell>& others, uint64_t wider_limit = 4 << 20, size_t held = 0) {
       GroupState groups(&resource, plan, &resource);
-      const auto add = [&](const std::vector<Cell>& keys, uint64_t limit) {
+      const auto add = [&](const std::vector<Cell>& keys, uint64_t limit, std::optional<uint64_t> wider = {}) {
         const auto batch = FixtureBatch(schema, {keys});
         auto column = Columns(batch)[0];
         column.validity = {};
-        return groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, limit, contexts);
+        return groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, limit, contexts, 0, wider);
       };
       std::vector<Cell> keys;
       for (int64_t i = 0; i < 8000; ++i) keys.push_back(from + i * 607 % 8000 * 25);
-      CHECK(add(keys, 4 << 20) && groups.size() == 8000);
+      // The limit for arrays that start is just enough for these.
+      CHECK(add(keys, 600 << 10) && groups.size() == 8000);
       const auto words = groups.DistinctWords();
       bool taken = false;
       {
         std::pmr::vector<std::byte> block(held, &resource);
-        try { taken = add(others, byte_limit); }
+        try { taken = add(others, 600 << 10, wider_limit); }
         catch (const EngineError& e) { CHECK(held && e.code() == ErrorCode::ResourceLimit); }
       }
       CHECK(taken ? groups.DistinctWords() > words : groups.DistinctWords() == words && groups.size() == 8000);
@@ -1163,7 +1164,7 @@ void DenseCountsStayNarrow() {
     // The keys only grow. Contexts that append them need no arrays and no merge.
     CHECK(!takes(0, {300'000, 300'000, 300'001}));
     // Too few keys for the range, or two of them far away, are not worth it, and neither is a range that takes too much memory.
-    CHECK(!takes(0, {1'200'001, 1'200'000}) && !takes(0, {100'000'000'000, 5}) && !takes(0, {INT64_MAX, INT64_MIN}) && !takes(INT64_MAX - 200'000, {5, 4}));
+    CHECK(!takes(0, {1'040'001, 1'040'000}) && !takes(0, {100'000'000'000, 5}) && !takes(0, {INT64_MAX, INT64_MIN}) && !takes(INT64_MAX - 200'000, {5, 4}));
     CHECK(!takes(0, {300'001, 300'000}, 1 << 20));
     // The memory can also be gone before the arrays get it.
     CHECK(!takes(0, {300'001, 300'000}, 4 << 20, budget->state()->Available() - (contexts == 1 ? 700 << 10 : 40 << 10)));
