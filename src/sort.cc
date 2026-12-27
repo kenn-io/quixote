@@ -2741,14 +2741,14 @@ class ParallelTopKState {
     if (position_ < output_rows) {
       auto& dst = locals_[merge_target_];
       const auto count = std::min<size_t>(emit_chunk_rows_, output_rows - position_);
-      std::pmr::vector<SortRow> rows(resource_.get());
-      rows.reserve(count);
-      for (size_t i = 0; i < count; ++i) {
-        const auto& e = dst.heap[position_ + i];
-        rows.push_back({e.batch, e.row});
-      }
       std::optional<Batch> batch;
       try {
+        std::pmr::vector<SortRow> rows(resource_.get());
+        rows.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+          const auto& e = dst.heap[position_ + i];
+          rows.push_back({e.batch, e.row});
+        }
         batch.emplace(MaterializeRows(budget_, resource_.get(), plan_->schema, dst.batches, rows));
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
