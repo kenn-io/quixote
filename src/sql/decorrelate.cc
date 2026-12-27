@@ -1464,10 +1464,13 @@ class TickComparison {
 };
 
 // Apart from BindExpr, whose frames add up in a deep expression.
-QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r, Position pos) {
+QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r,
+                                                   const std::vector<ColumnRef>& cols, Position pos) {
   constexpr std::pair<std::string_view, std::string_view> kTurned[] = {{"=", "="}, {"!=", "!="}, {"<", ">"}, {"<=", ">="}, {">", "<"}, {">=", "<="}};
   const auto turned = std::ranges::find(kTurned, op, &std::pair<std::string_view, std::string_view>::first);
   if (turned == std::end(kTurned)) return {};
+  if (const auto steps = StepComparison::Find(st, l, {&r, 1}, cols, pos)) return steps->Compare(op);
+  if (const auto steps = StepComparison::Find(st, r, {&l, 1}, cols, pos)) return steps->Compare(turned->second);
   if (const auto ticks = TickComparison::Find(st, l, {&r, 1}, pos)) return ticks->Compare(op);
   if (const auto ticks = TickComparison::Find(st, r, {&l, 1}, pos)) return ticks->Compare(turned->second);
   return {};
@@ -3607,7 +3610,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
       }();
       // Comparisons
-      if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
+      if (auto compared = CompareTicks(st, op, l, r, cols, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
       NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
@@ -3636,6 +3639,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
                                   BindExpr(st, ast.args[1], cols, group_env, windows),
                                   BindExpr(st, ast.args[2], cols, group_env, windows)};
+      if (const auto steps = ast.flag2 ? std::nullopt : StepComparison::Find(st, ops[0], std::span(ops).subspan(1), cols, ast.pos)) {
+        Expr res = steps->Between();
+        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
+      }
       if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1), ast.pos)) {
         Expr res = ticks->Between(ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
@@ -3786,6 +3793,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       items.reserve(ast.args.size() - 1);
       for (size_t i = 1; i < ast.args.size(); ++i) {
         items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
+      }
+      // A test of many ranges would cost more than the function and one look into a list.
+      if (const auto steps = items.size() > 4 ? std::nullopt : StepComparison::Find(st, probe, items, cols, ast.pos)) {
+        Expr res = steps->In();
+        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
       if (const auto ticks = TickComparison::Find(st, probe, items, ast.pos)) {
         Expr res = ticks->In();

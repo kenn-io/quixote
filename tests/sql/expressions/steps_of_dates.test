@@ -1,0 +1,135 @@
+# A comparison of date_trunc(), year() or a cast to DATE with a constant is tested as a range of the column. Here each row
+# is on the edge of a day, a week, a month, a quarter or a year, or one microsecond before it, also before 1970.
+
+statement ok
+CREATE TABLE t (id INTEGER, ts TIMESTAMP, d DATE)
+
+statement count 11
+INSERT INTO t SELECT id, CAST(x AS TIMESTAMP), CAST(CAST(x AS TIMESTAMP) AS DATE) FROM (VALUES (1, '1969-12-28 23:59:59.999999'), (2, '1969-12-29'), (3, '1969-12-31 23:59:59.999999'),
+  (4, '1970-01-01'), (5, '2020-02-29 23:59:59.999999'), (6, '2020-03-01'), (7, '2020-03-02 00:00:00.000001'), (8, '2020-03-31 23:59:59.999999'), (9, '2020-04-01'), (10, '2021-01-01'), (11, NULL)) v(id, x)
+
+query
+SELECT id FROM t WHERE date_trunc('month', d) = DATE '2020-03-01' AND date_trunc('month', ts) = DATE '2020-03-01' ORDER BY id
+----
+id int32
+6
+7
+8
+
+# No month starts there.
+query
+SELECT id FROM t WHERE date_trunc('month', d) = DATE '2020-03-02' OR date_trunc('month', ts) = TIMESTAMP '2020-03-01 00:00:01' ORDER BY id
+----
+id int32
+
+query
+SELECT id, date_trunc('month', d) < DATE '2020-03-02' AS lt, date_trunc('month', d) <= DATE '2020-03-02' AS le, date_trunc('month', d) > DATE '2020-03-02' AS gt,
+  date_trunc('month', d) >= DATE '2020-03-02' AS ge, date_trunc('month', d) <> DATE '2020-03-02' AS ne, date_trunc('month', d) = DATE '2020-03-02' AS eq FROM t WHERE id > 4 ORDER BY id
+----
+id int32  lt boolean  le boolean  gt boolean  ge boolean  ne boolean  eq boolean
+5         true        true        false       false       true        false
+6         true        true        false       false       true        false
+7         true        true        false       false       true        false
+8         true        true        false       false       true        false
+9         false       false       true        true        true        false
+10        false       false       true        true        true        false
+11        NULL        NULL        NULL        NULL        NULL        NULL
+
+query
+SELECT id, date_trunc('month', d) < DATE '2020-03-01' AS lt, date_trunc('month', d) <= DATE '2020-03-01' AS le, DATE '2020-03-01' < date_trunc('month', d) AS gt,
+  DATE '2020-03-01' <= date_trunc('month', d) AS ge, date_trunc('month', d) <> DATE '2020-03-01' AS ne FROM t WHERE id > 4 ORDER BY id
+----
+id int32  lt boolean  le boolean  gt boolean  ge boolean  ne boolean
+5         true        true        false       false       true
+6         false       true        false       true        false
+7         false       true        false       true        false
+8         false       true        false       true        false
+9         false       false       true        true        true
+10        false       false       true        true        true
+11        NULL        NULL        NULL        NULL        NULL
+
+query
+SELECT id FROM t WHERE date_trunc('week', ts) = DATE '1969-12-29' ORDER BY id
+----
+id int32
+2
+3
+4
+
+query
+SELECT id FROM t WHERE date_trunc('quarter', ts) = TIMESTAMP '2020-01-01' OR date_trunc('hour', ts) = '1969-12-31 23:00:00' ORDER BY id
+----
+id int32
+3
+5
+6
+7
+8
+
+query
+SELECT id FROM t WHERE CAST(ts AS DATE) = DATE '1969-12-31' OR CAST(ts AS DATE) >= DATE '2020-03-31' ORDER BY id
+----
+id int32
+3
+8
+9
+10
+
+# The day of the constant has begun, but the cast has no time of day.
+query
+SELECT id FROM t WHERE CAST(ts AS DATE) > TIMESTAMP '2020-02-29 12:00:00' ORDER BY id
+----
+id int32
+6
+7
+8
+9
+10
+
+query
+SELECT id FROM t WHERE year(ts) = 1969 OR year(d) > 2020 ORDER BY id
+----
+id int32
+1
+2
+3
+10
+
+query
+SELECT id FROM t WHERE extract(year FROM ts) BETWEEN 1970 AND 2020 AND date_trunc('month', d) NOT BETWEEN DATE '2020-02-02' AND DATE '2020-03-31' ORDER BY id
+----
+id int32
+4
+5
+9
+
+query
+SELECT id FROM t WHERE date_trunc('month', d) IN (DATE '2020-04-01', DATE '2020-02-01', DATE '2020-03-05') ORDER BY id
+----
+id int32
+5
+9
+
+query
+SELECT id FROM t WHERE year(ts) NOT IN (2020, 1969) ORDER BY id
+----
+id int32
+4
+10
+
+# NULL as a constant, no constant, and a constant that is far away.
+query
+SELECT count(*) FILTER (WHERE date_trunc('month', d) = NULL) AS a, count(*) FILTER (WHERE date_trunc('month', d) = d) AS b, count(*) FILTER (WHERE year(d) < 100000) AS c,
+  count(*) FILTER (WHERE year(d) IN (2020, NULL)) AS e, count(*) FILTER (WHERE year(ts) = 2020.0) AS f FROM t
+----
+a int64  b int64  c int64  e int64  f int64
+0        4        10       5        5
+
+# The same expression as a key of the groups.
+query
+SELECT CAST(date_trunc('year', d) AS DATE) AS y, count(*) AS n FROM t GROUP BY date_trunc('year', d) HAVING date_trunc('year', d) >= DATE '1970-01-01' ORDER BY y
+----
+y date32    n int64
+1970-01-01  1
+2020-01-01  5
+2021-01-01  1
