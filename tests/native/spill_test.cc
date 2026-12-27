@@ -1190,6 +1190,29 @@ void CheckMoveAssignment(const std::shared_ptr<MemoryLedger>& ledger, const std:
   }
   CHECK(ledger->stats().spilled_bytes == 0);
 }
+// Threads that write to one file take turns. After a failure of one, the others fail too, and any of them can be the first to
+// say so. All have to give the reason.
+void CheckReasonOfALostFile(const std::shared_ptr<MemoryLedger>& ledger, const std::shared_ptr<QueryBudget>& budget) {
+  const Schema schema{{{"value", Type::Int64}}};
+  const std::array<int64_t, 2> values{7, 8};
+  const std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(values)))}};
+  const auto batch = MakeBatch(budget, schema, values.size(), columns);
+  const auto failure = [&](SpillFile& file) {
+    try { SpillWriter::Write(file, batch, budget); }
+    catch (const EngineError& error) { return error.code() == ErrorCode::ResourceLimit ? std::string(error.what()) : ""; }
+    return std::string();
+  };
+  SpillFile file(ledger);
+  const auto most = std::exchange(ledger->max_spill_bytes, 1);
+  const auto reason = failure(file);
+  ledger->max_spill_bytes = most;
+  CHECK(!reason.empty());
+  CHECK(failure(file) == reason);
+  auto moved = std::move(file);
+  CHECK(failure(moved) == reason);
+  moved = SpillFile(ledger);
+  CHECK(failure(moved).empty() && moved.rows() == 2);
+}
 // One call returns the consecutive frames that cover the target, in order.
 void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"x", Type::Int64, false}}};
@@ -1284,6 +1307,7 @@ int main(int argc, char** argv) {
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     RUN(CheckFixedWidths(ledger, budget));
     RUN(CheckMoveAssignment(ledger, budget));
+    RUN(CheckReasonOfALostFile(ledger, budget));
     RUN(CheckNarrowOperands(ledger));
     RUN(CheckLargeAveragePartials(ledger));
     RUN(CheckNumericPartitions(ledger));
