@@ -4,6 +4,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <tuple>
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "expression.h"
@@ -226,6 +227,55 @@ void FinishedJoinHoldsNoRows() {
   CHECK(rows == kLeft);
 }
 
+// A distance can lie between two values of the time's unit, or be longer than any distance between two times.
+void DistancesOfOtherUnits() {
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const auto counted = [&](Type type, const V& left, const V& right, TimeRange range) {
+    const Schema schema{{{"t", type, true, {}}}, {}};
+    const auto side = [&](const V& times) { return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {times})})); };
+    const auto result = side(left).WindowJoin(side(right), {}, {}, "t", "t", {CountRows().Alias("n"), Col("t").Min().Alias("low"), Col("t").Max().Alias("high")}, std::move(range)).Collect();
+    return Rows{Values(result, 1), Values(result, 2), Values(result, 3)};
+  };
+  const V seconds{8, 9, 10, 11, 12};
+  const auto around = [&](FrameBound start, FrameBound end, bool from, bool to) { return counted(Type::Timestamp(TimeUnit::Second), {10}, seconds, {std::move(start), std::move(end), from, to}); };
+  // Half a second lies between two rows, so it does not matter whether it counts.
+  for (const bool counts : {false, true}) {
+    CHECK(around(0, {500, "millisecond"}, true, counts) == (Rows{{1}, {10}, {10}}));
+    CHECK(around({-1500, "millisecond"}, 0, counts, false) == (Rows{{1}, {9}, {9}}) && around({-1500, "millisecond"}, 0, counts, true) == (Rows{{2}, {9}, {10}}));
+    CHECK(around({-500, "millisecond"}, {1500, "millisecond"}, counts, counts) == (Rows{{2}, {10}, {11}}));
+  }
+  CHECK(around(0, {1, "second"}, true, false) == (Rows{{1}, {10}, {10}}) && around({-1, "second"}, {1, "second"}, false, false) == (Rows{{1}, {10}, {10}}));
+  CHECK(around({-1, "second"}, {1, "second"}, true, true) == (Rows{{3}, {9}, {11}}));
+  for (const auto& [from, to, n] : std::vector<std::tuple<bool, bool, int64_t>>{{true, true, 2}, {true, false, 1}, {false, true, 1}, {false, false, 0}})
+    CHECK(counted(Type::Date32, {20001}, {20000, 20001, 20002}, {{-1, "day"}, 0, from, to})[0] == V{n});
+  // The first and the last nanosecond of a timestamp lie 18,446,744,073.7 seconds apart.
+  const V ends{INT64_MIN, INT64_MAX};
+  const auto apart = [&](FrameBound start, FrameBound end) { return counted(Type::Timestamp(TimeUnit::Nano), ends, ends, {std::move(start), std::move(end)})[0]; };
+  CHECK(apart({18'446'744'073, "second"}, {}) == (V{1, 0}) && apart({18'446'744'074, "second"}, {}) == (V{0, 0}));
+  CHECK(apart({300'000, "day"}, {}) == (V{0, 0}) && apart({}, {-18'446'744'074, "second"}) == (V{0, 0}) && apart({}, {-18'446'744'073, "second"}) == (V{0, 1}));
+  std::optional<ErrorCode> code;
+  try { (void)around({-1, "month"}, 0, true, true); }
+  catch (const EngineError& error) { code = error.code(); }
+  CHECK(code == ErrorCode::Invalid);
+}
+
+// The join has columns of its own for the keys and the values, whose names can also be those of the user.
+void ColumnsMayHaveAnyName() {
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  Schema schema;
+  for (const auto* name : {"key0", "key0_right", "key1", "value0", "value0_right", "value0_right_"}) schema.fields.push_back({name, Type::Int64, true, {}});
+  const auto left = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, Rows(6, V{1}))}));
+  const auto result = left.WindowJoin(Source(session, {{1}, {1}, {5}}, 1), {"key0"}, {"sym"}, "key1", "ts", {Col("v").Sum().Alias("volume")}, {0, 0}).Collect();
+  CHECK(result.schema().fields.size() == 7 && Values(result, 6) == V{5});
+  for (size_t c = 0; c < 6; ++c) CHECK(result.schema().fields[c].name == schema.fields[c].name && Values(result, c) == V{1});
+  // The aggregates and what they read have names among the columns of the right input.
+  const Schema taken{{{"aggregate0", Type::Int64, true, {}}, {"input of aggregate0", Type::Int64, true, {}}, {"input of aggregate0_", Type::Int64, true, {}}}, {}};
+  const auto right = session.FromTable(Table::FromBatches(taken, {FixtureBatch(taken, {{1, 1}, {1, 1}, {5, 6}})}));
+  const auto same = Source(session, {{1}, {1}, {9}}, 1).WindowJoin(right, {"sym"}, {"aggregate0"}, "ts", "input of aggregate0",
+      {Col("input of aggregate0_").Multiply(Col("aggregate0")).Sum().Alias("sum"), Col("aggregate0").Count().Alias("count")}, {0, 0}).Collect();
+  CHECK(Values(same, 3) == V{11} && Values(same, 4) == V{2});
+}
+
 void Rejects() {
   Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
   const Rows rows{{1}, {1}, {1}};
@@ -254,5 +304,7 @@ int main() {
   PreparesFewRows();
   SharedInput();
   FinishedJoinHoldsNoRows();
+  DistancesOfOtherUnits();
+  ColumnsMayHaveAnyName();
   Rejects();
 }
