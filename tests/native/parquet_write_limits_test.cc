@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "parquet/write.h"
 #include "parquet_compare.h"
 #include "run_test.h"
 #include "runtime_factory.h"
@@ -25,6 +26,7 @@
 
 using namespace quixote;
 using namespace std::string_literals;
+using quixote::detail::parquet_write::PageBytes;
 
 namespace {
 namespace format = quixote::detail::parquet_format;
@@ -251,13 +253,18 @@ void Pages(Files& files) {
     CHECK(files.Write(texts, Type::Utf8, {.page_rows = 1}).pages().boundary_order == order);
 }
 
-// A page has 16 MiB of texts or list values at most, if the rows are about equally long. In the file, all 20 rows of 1 MiB would fit
-// on one page. A short column beside them keeps its single page, also inside of the same struct.
+// Rows of about 4 KiB, with a limit of 64 KiB for each page. In the file, all 20 would fit on one page. A short column beside them keeps its
+// single page, also inside of the same struct.
 void PagesOfLongValues(Files& files) {
+  struct Limit { const uint64_t before = PageBytes().exchange(64 << 10); ~Limit() { PageBytes() = before; } } limit;
+  CHECK(limit.before == 16 << 20);
   for (const auto& [value, right, want] : std::vector<std::tuple<std::string, std::string, std::vector<size_t>>>{
-           {"repeat('a', 1048576) || i", "x = repeat('a', 1048576) || i", {1, 2}},
-           {"struct_pack(n := i, long := repeat('b', 1048576) || i)", "x.n = i AND x.long = repeat('b', 1048576) || i", {1, 1, 2}},
-           {"range(i, i + 131073)", "len(x) = 131073 AND x[1] = i AND x[131073] = i + 131072", {1, 2}}}) {
+           {"repeat('a', 4096) || i", "x = repeat('a', 4096) || i", {1, 2}},
+           {"struct_pack(n := i, long := repeat('b', 4096) || i)", "x.n = i AND x.long = repeat('b', 4096) || i", {1, 1, 2}},
+           {"range(i, i + 400)", "len(x) = 400 AND x[1] = i AND x[400] = i + 399", {1, 2}},
+           // Empty texts and lists have no bytes of their own, but each has a length or its levels.
+           {"string_split(repeat(',', 799), ',')", "len(x) = 800 AND x[800] = ''", {1, 2}},
+           {"CAST([" + Times(3999, "[], ") + "[]] AS BIGINT[][])", "len(x) = 4000 AND len(x[4000]) = 0", {1, 2}}}) {
     const auto limits = files.Write(files.session.Sql("SELECT i, " + value + " AS x FROM range(20) AS r(i) ORDER BY i"), {});
     std::vector<size_t> pages;
     for (size_t column = 0; column < want.size(); ++column) pages.push_back(limits.CountPages(column));

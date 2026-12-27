@@ -259,29 +259,32 @@ void Shred(const Field& field, const Column& column, uint64_t row, std::span<con
   } else Shred(next, values, pos, path.subspan(1), def, rep_depth, rep, emit);
 }
 
-// The bytes of the values that a leaf has in these rows.
+// The bytes that a leaf takes for these rows on a page without compression, about: its values, four for the length of each text, and
+// one for the levels of each element of a list, which can be empty itself.
 uint64_t LeafBytes(const Slice& slice, const ParquetLeaf& leaf) {
   const auto* column = &Columns(slice.batch)[leaf.root];
   const auto* type = &slice.batch.schema().fields[leaf.root].type;
   auto begin = column->offset + slice.begin, end = begin + slice.count;
+  uint64_t bytes = 0;
   for (const auto child : leaf.children) {
-    if (type->has_list_offsets()) begin = StringOffset(*column, begin), end = StringOffset(*column, end);
-    if (begin == end) return 0;  // The columns inside can have no buffers then.
+    if (type->has_list_offsets()) {
+      begin = StringOffset(*column, begin), end = StringOffset(*column, end);
+      if (begin == end) return bytes;  // The columns inside can have no buffers then.
+      bytes += end - begin;
+    }
     type = &type->fields()[child].type;
     column = &column->children->columns[child];
     begin += column->offset, end += column->offset;
   }
-  if (leaf.type.has_byte_offsets()) return StringOffset(*column, end) - StringOffset(*column, begin);
-  return (end - begin) * std::max<uint64_t>(ValueBitWidth(leaf.type) / 8, 1);
+  if (leaf.type.has_byte_offsets()) return bytes + StringOffset(*column, end) - StringOffset(*column, begin) + 4 * (end - begin);
+  return bytes + (end - begin) * std::max<uint64_t>(ValueBitWidth(leaf.type) / 8, 1);
 }
-// How many rows a page gets. Long texts and lists have fewer: whoever writes or reads a page has all of it in memory, and
-// it can never be larger than 2 GiB.
+// How many rows a page gets. Long texts and lists have fewer, see PageBytes().
 uint32_t PageRows(std::span<const Slice> slices, uint64_t rows, const ParquetLeaf& leaf, uint32_t most) {
-  constexpr uint64_t kBytes = 16 << 20;
   if (leaf.children.empty() && !leaf.type.has_byte_offsets()) return most;
   uint64_t bytes = 0;
   for (const auto& slice : slices) bytes += LeafBytes(slice, leaf);
-  return bytes ? static_cast<uint32_t>(std::clamp<uint64_t>(rows * kBytes / bytes, 1, most)) : most;
+  return bytes ? static_cast<uint32_t>(std::clamp<uint64_t>(rows * PageBytes().load(std::memory_order_relaxed) / bytes, 1, most)) : most;
 }
 
 // The lowest `bits` bits of every `space` bits.
@@ -1591,6 +1594,11 @@ class Writer final : public QuerySink {
   std::atomic<bool> cancelled_{false};
   std::mutex mutex_;
 };
+}
+
+std::atomic<uint64_t>& PageBytes() {
+  static std::atomic<uint64_t> bytes{16 << 20};
+  return bytes;
 }
 
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
