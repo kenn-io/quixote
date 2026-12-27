@@ -648,7 +648,8 @@ ChangedRows PlanChangedRows(PlannerState& st, const StatementAst& stmt, const Sc
     SplitConjuncts(*where, conjuncts);
     std::vector<ExprAst> conditions;
     for (const auto* c : conjuncts) conditions.push_back(*c);
-    rows = PlanFromWithPredicates(st, *PlannedTable(std::move(rows), s.pos), std::move(conditions));
+    const auto table = PlannedTable(std::move(rows), s.pos);
+    rows = PlanWithSubqueries(st, SelectAst(), [&] { return PlanFromWithPredicates(st, *table, conditions); });
   }
   // A filter and a projection keep the order of the rows. The joins for a subquery do not, and nobody
   // promises it for a function of the host.
@@ -667,7 +668,8 @@ ChangedRows PlanChangedRows(PlannerState& st, const StatementAst& stmt, const Sc
 }  // namespace
 
 std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared) {
-  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) return PlanMerge(st, *merge, prepared);
+  if (const auto* merge = std::get_if<MergeAst>(&stmt.body))
+    return PlanWithSubqueries(st, SelectAst(), [&] { return PlanMerge(st, *merge, prepared); });
   auto [target, values, in_order] = PlanChangedRows(st, stmt, prepared.stored.table.schema(), 1);
   auto changes = SelectChanges(st, std::move(target.rows), target.hidden.front(), std::holds_alternative<DeleteAst>(stmt.body),
                                std::move(values), prepared, AsChanging(stmt)->pos);

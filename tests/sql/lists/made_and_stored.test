@@ -120,3 +120,36 @@ v list<item: utf8>                                c int64  w list<item: list<ite
 ["e", "f"]                                        1        [[], ["g", "h", "i"], ["fünf"]]
 ["g"]                                             1        [["last"], ["seven"]]
 [NULL, NULL]                                      1        [NULL, [NULL]]
+
+# The lists of a map meet a NULL without a type and other lists. Without ELSE, a CASE was refused once.
+statement ok
+CREATE TABLE maps AS SELECT * FROM (VALUES (1, MAP {'a': 1, 'b': 2}), (2, MAP {'c': NULL}), (3, NULL)) AS v(id, m)
+
+query
+SELECT id, CASE WHEN id < 3 THEN map_keys(m) END AS a, CASE WHEN id > 1 THEN map_values(m) END AS b, CASE id WHEN 1 THEN map_values(m) END AS c, if(id = 2, map_keys(m), NULL) AS d FROM maps ORDER BY id
+----
+id int64  a list<item: utf8>  b list<item: int64>  c list<item: int64>  d list<item: utf8>
+1         ["a", "b"]          NULL                 [1, 2]               NULL
+2         ["c"]               [NULL]               NULL                 ["c"]
+3         NULL                NULL                 NULL                 NULL
+
+query
+SELECT id, CASE WHEN id = 1 THEN map_values(m) WHEN id = 2 THEN [7] END AS a, CASE WHEN id = 1 THEN map_keys(m)[1:1] END AS b, coalesce(CASE WHEN id = 3 THEN map_keys(m) END, ['none']) AS c FROM maps ORDER BY id
+----
+id int64  a list<item: int64>  b list<item: utf8>  c list<item: utf8>
+1         [1, 2]               ["a"]               ["none"]
+2         [7]                  NULL                ["none"]
+3         NULL                 NULL                ["none"]
+
+query
+SELECT * FROM (SELECT id, map_keys(m) AS a, map_values(m) AS b FROM maps UNION ALL SELECT 4, NULL, NULL) UNION ALL (SELECT 0, NULL, NULL UNION ALL SELECT id + 4, map_keys(m), map_values(m) FROM maps) ORDER BY id
+----
+id int64  a list<item: utf8>  b list<item: int64>
+0         NULL                NULL
+1         ["a", "b"]          [1, 2]
+2         ["c"]               [NULL]
+3         NULL                NULL
+4         NULL                NULL
+5         ["a", "b"]          [1, 2]
+6         ["c"]               [NULL]
+7         NULL                NULL
