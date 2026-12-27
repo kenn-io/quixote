@@ -88,6 +88,10 @@ struct ParquetScanOptions {
   //   which a scan does not check.
   // - A column that is not nullable here is nullable in the query if a file could hold a null.
   std::vector<ParquetColumn> columns = {};
+  // The names of two more columns behind these, if not empty: the place of the file in the list, and that of the row in
+  // its file. So they say which row it is, whatever a query leaves out. Both count from 0, and hidden rows count too. They
+  // are Int64 and not nullable, and never come from a file, whatever its columns are called. Only with `columns`.
+  std::string file_number_column = {}, row_number_column = {};
 };
 // Scan the files of a table. If `columns` are given, `files` can be empty: a table without rows.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options);

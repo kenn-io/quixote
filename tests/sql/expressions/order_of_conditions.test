@@ -1,0 +1,131 @@
+# An error counts only for a row that no other condition drops, wherever they stand, and that no other operand of AND
+# or OR decides. Here only the row with g = 1 fails, in each of the conditions.
+statement ok
+CREATE TABLE t AS SELECT CAST(id AS INTEGER) AS id, CAST(g AS INTEGER) AS g, CAST(x AS INTEGER) AS x, CAST(a AS INTEGER) AS a, CAST(b AS INTEGER) AS b, s
+FROM (VALUES (1, 0, 2, 5, 1, '7'), (2, 1, 0, 2147483647, 2147483647, 'none'), (3, 0, 5, 7, 2, '8')) AS v(id, g, x, a, b, s)
+
+foreach condition "10 // x > 0" "CAST(s AS INTEGER) > 3" "abs(-a - 1) > 3" "abs(a + b) > 3" "[a + b][1] > 3" "repeat('x', a + b) <> ''" "DATE '2020-01-01' + (a + b) > DATE '2020-01-02'"
+
+query rowsort
+SELECT id FROM t WHERE ${condition} AND g = 0
+----
+id int32
+1
+3
+
+query rowsort
+SELECT id FROM t WHERE g = 0 AND ${condition}
+----
+id int32
+1
+3
+
+query rowsort
+SELECT id FROM t WHERE ${condition} AND 10 // x > 1 AND g + 1 = 1 AND id < 9
+----
+id int32
+1
+3
+
+# DuckDB computes both sides for all rows.
+skipif duckdb
+query
+SELECT id, ${condition} AND g = 0 AS both, g = 1 OR ${condition} AS one, CASE WHEN ${condition} AND g = 0 THEN 'yes' END AS chosen FROM t ORDER BY id
+----
+id int32  both boolean  one boolean  chosen utf8
+1         true          true         yes
+2         false         true         NULL
+3         true          true         yes
+
+# And here.
+skipif duckdb
+query
+SELECT count(*) FILTER (WHERE ${condition} AND g = 0) AS n FROM t WHERE (${condition} AND g = 0) OR id = 2
+----
+n int64
+2
+
+query rowsort
+SELECT id FROM (SELECT id, g FROM t WHERE ${condition}) AS inside WHERE g = 0
+----
+id int32
+1
+3
+
+endloop
+
+# The same for many rows with few texts, which a file can store as a dictionary. Each seventh row fails.
+statement ok
+CREATE TABLE many AS SELECT CAST(i AS INTEGER) AS id, CASE WHEN i % 7 = 3 THEN 'none' ELSE CAST(i % 50 AS VARCHAR) END AS s,
+  CASE WHEN i % 7 = 3 THEN 'yes' ELSE 'no' END AS bad, CAST(CASE WHEN i % 7 = 3 THEN 0 ELSE i % 50 + 1 END AS INTEGER) AS x,
+  CAST(CASE WHEN i % 7 = 3 THEN 2147483647 ELSE i % 50 END AS INTEGER) AS a, CAST(1 AS INTEGER) AS b
+FROM range(700) AS r(i)
+
+foreach condition "CAST(s AS INTEGER) < 10" "TRY_CAST(s AS INTEGER) + b < 11" "CAST(upper(s) AS INTEGER) + b < 11" "10 // x > 0" "abs(a + b) < 11" "a + b < 11"
+
+foreach safe "bad = 'no'" "upper(bad) = 'NO'" "s <> 'none'" "regexp_matches(s, '^[0-9]+$')" "x <> 0"
+
+query
+SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM many WHERE ${condition} AND ${safe}
+----
+n int64  first int32  last int32
+120      0            659
+
+query
+SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM many WHERE id >= 0 AND ${safe} AND ${condition} AND a < 100
+----
+n int64  first int32  last int32
+120      0            659
+
+endloop
+
+endloop
+
+# The same in the condition of a join, for those that read both tables.
+statement ok
+CREATE TABLE u AS SELECT id AS other, g AS h, b AS c, x AS y FROM t
+
+foreach condition "10 // (x + y) > 0" "abs(a + c) > 3" "CAST(s || CAST(h AS VARCHAR) AS INTEGER) > 3"
+
+# DuckDB adds the columns of rows that the other condition drops.
+skipif duckdb
+query rowsort
+SELECT id FROM t JOIN u ON id = other AND ${condition} AND g + h = 0
+----
+id int32
+1
+3
+
+query rowsort
+SELECT id FROM t JOIN u ON id = other AND g + h = 0 AND ${condition}
+----
+id int32
+1
+3
+
+# DuckDB adds the columns of rows that the other condition drops.
+skipif duckdb
+query rowsort
+SELECT id FROM t LEFT JOIN u ON id = other AND ${condition} AND g + h = 0 WHERE other > 0
+----
+id int32
+1
+3
+
+endloop
+
+# An error still comes if every other condition lets the row through, or is NULL in an expression.
+statement error Invalid
+SELECT CAST(s AS INTEGER) > 3 AND nullif(g, 1) = 0 AS x FROM t
+----
+a string cannot be converted to int32
+
+statement error Invalid
+SELECT id FROM t WHERE CAST(s AS INTEGER) > 3 AND g < 2
+----
+a string cannot be converted to int32
+
+statement error Invalid
+SELECT id FROM t WHERE abs(a + b) > 3 AND g < 2
+----
+integer overflow

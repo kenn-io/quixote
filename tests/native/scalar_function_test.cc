@@ -822,7 +822,7 @@ void AStepFreesBatchesWithoutItsLocks() {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
     const auto input = session.FromTable(Table::FromBatches(kStepInput, {FixtureBatch(kStepInput, {{1, 2}})}));
-    std::optional<Batch> given = session.Sql("SELECT x + 1 AS x FROM t", {{"t", input}}).Collect().batches().front();
+    std::optional<Batch> given = FirstBatch(session.Sql("SELECT x + 1 AS x FROM t", {{"t", input}}).Collect());
     std::latch ready{1}, go{1}, over{1};
     std::counting_semaphore<2> occupied{0};
     std::thread::id freed;

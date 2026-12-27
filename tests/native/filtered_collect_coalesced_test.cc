@@ -64,9 +64,10 @@ void ContextsPreserveInputOrder() {
   runtime->Close();
 }
 
-void AliasedAdditionWraps() {
+void AliasedAddition(bool fits) {
   std::vector<Cell> x(262151, -1);
-  for (std::size_t i = 0; i < x.size(); i += 2) x[i] = INT64_MIN;
+  for (std::size_t i = 0; i < x.size(); i += 2) x[i] = INT64_MIN / 2;
+  if (!fits) x[200000] = INT64_MIN / 2 - 1;
   auto input = FixtureBatch(schema, {x, x}, 5, true);
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
   const auto column = Columns(input)[0];
@@ -74,12 +75,20 @@ void AliasedAdditionWraps() {
   input = MakeBatch(budget, schema, x.size(), aliases);
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session session(runtime, 32 << 20);
-  auto result = session.FromTable(Table::FromBatches(schema, {input}))
-      .Filter(Col("x").Less(Lit(int64_t{0})))
-      .Select({Col("x").Add(Col("y"))}).Collect({.max_contexts = 1});
+  auto query = session.FromTable(Table::FromBatches(schema, {input}))
+      .Filter(Col("x").Less(Lit(int64_t{0}))).Select({Col("x").Add(Col("y"))});
+  if (!fits) {
+    std::string message;
+    try { (void)query.Collect({.max_contexts = 1}); }
+    catch (const EngineError& error) { message = error.what(); }
+    CHECK(message.starts_with("integer overflow: a result of + does not fit into int64"));
+    runtime->Close();
+    return;
+  }
+  auto result = query.Collect({.max_contexts = 1});
   CHECK(result.batches().size() == 3 && result.num_rows() == 262151);
   const auto values = Values(result);
-  for (std::size_t i = 0; i < values.size(); ++i) CHECK(values[i] == (i % 2 ? -2 : 0));
+  for (std::size_t i = 0; i < values.size(); ++i) CHECK(values[i] == (i % 2 ? -2 : INT64_MIN));
   CHECK(runtime->stats().held_bytes < 262151 * 8 + (64 << 10));
   runtime->Close();
 }
@@ -138,7 +147,8 @@ void CancellationDrainsMutableOutput(bool copying_tail) {
 int main() try {
   ScatteredOutputHasExactTail();
   ContextsPreserveInputOrder();
-  AliasedAdditionWraps();
+  AliasedAddition(true);
+  AliasedAddition(false);
   TightBudgetDoesNotReserveChunkSlack();
   CancellationDrainsMutableOutput(false);
   CancellationDrainsMutableOutput(true);

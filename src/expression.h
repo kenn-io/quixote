@@ -208,6 +208,12 @@ enum class Op {
   MapGet,
 };
 
+// The value of an Op::Cast, any of these together.
+constexpr int64_t kCastOfSql = 1;      // reads and writes text and BLOBs as SQL does
+constexpr int64_t kCastTries = 2;      // gives null in place of an error
+constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
+constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
+
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
@@ -277,6 +283,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::MakeDate:
     case Op::MakeTime:
     case Op::Abs:
+    case Op::Round:
     case Op::Gcd:
     case Op::Lcm:
     case Op::ShiftLeft:
@@ -349,8 +356,7 @@ struct ExprAccess {
   // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
   static Expr NullIfEqual(Expr a, Expr b);
   // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
-  // of `a` that has no cast to that one is NULL in every row.
-  static constexpr int64_t kOnlyNulls = 4;  // in the value of the node, beside the mode of the cast
+  // of `a` that has no cast to that one is NULL in every row: see kCastOnlyNulls.
   static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
   // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
   // or of the struct that a field is taken from.
@@ -382,7 +388,8 @@ struct ExprAccess {
     return Make({Op::IntDivide, {}, 0, Type::Decimal128(20, 0), std::move(left.node_), std::move(right.node_)});
   }
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
-  static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
+  // A CAST of SQL. It also reads and writes text and BLOBs in the way of SQL.
+  static Expr SqlCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
   static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
@@ -441,7 +448,15 @@ struct BoundExpr {
   // of a map, or what goes into each field of a struct. These read a part of the value
   // (CastPart) and no column, so they are not among the fields.
   std::vector<TreePtr<const BoundExpr>> part_casts;
+  // Of a sum of integers: the operand is so wide that 64 bits may not hold every total, so it is kept in 128. See AddExact.
+  bool exact_sum = false;
+  // Of +, -, * and unary minus on integers: a result can leave the type, by the types and literals below it. Then it fails.
+  bool can_overflow = false;
 };
+// An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
+// computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
+// Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
+enum class Overflow { Fails, MayHide };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   CheckStack();
@@ -479,6 +494,9 @@ std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundE
   ExprCopies copies;
   return RemapColumns(expr, map, copies);
 }
+// The expression with others in the place of its columns. `nullable` says that these can be null where the columns were not.
+std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const BoundExpr>& expr,
+    const std::vector<std::shared_ptr<const BoundExpr>>& columns, bool nullable, ExprCopies& copies);
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;
   if (literal.type == Type::UInt64) return static_cast<uint64_t>(literal.value);
@@ -555,7 +573,10 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // Whether computing the expression can fail on a row. It does not tell that Concat and Replace refuse a text of more than
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
-bool CanFailOnAnyRow(const BoundExpr&);
+bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
+// Whether an integer can overflow in the expression, and whether that is all that can go wrong.
+bool MayOverflow(const BoundExpr&);
+inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }
 // Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
 // computed only for the rows that take it.
 bool MakesSeries(const BoundExpr&);
@@ -568,7 +589,7 @@ bool CanMakeLongText(const BoundExpr&);
 bool GroupingCanFail(const BoundPlan& grouping);
 // Whether the operator can fail on a row although its operands did not, or could if its result
 // were stored: text can outgrow the offsets of a batch.
-bool OperatorCanFail(const BoundExpr& expr);
+bool OperatorCanFail(const BoundExpr& expr, Overflow overflow = Overflow::Fails);
 class TopKCutoff;
 // What an aggregate without groups needs to know of a column.
 struct SummaryNeed {

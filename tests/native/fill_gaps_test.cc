@@ -4,6 +4,7 @@
 #include "list_unnest.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "temporal.h"
 #include "utf8.h"
@@ -144,6 +145,28 @@ void EveryTypeOfTime() {
   CHECK(times(Type::UInt64, {INT64_MAX - 1, INT64_MIN + 1}, 1).first == (V{INT64_MAX - 1, INT64_MAX, INT64_MIN, INT64_MIN + 1}));
 }
 
+// Times that cannot be null, and a column that has the name of the one that the step adds for itself.
+void TimesWithoutNulls() {
+  Session session(MakeTestRuntime({2, 1, 64ULL << 20}), 32ULL << 20);
+  const auto query = session.Sql("SELECT i * 3 AS t, 7 + i AS \"next t\", 5 + i AS place, 1 + i AS v FROM range(2) AS r(i)").FillGaps("t", {}, 1, {.carry = {"v"}});
+  const auto all = query.Collect();
+  CHECK(all.schema().fields.size() == 4 && all.schema().fields[0].name == "t" && all.schema().fields[1].name == "next t");
+  CHECK(Values(all, 0) == (V{0, 1, 2, 3}) && Values(all, 1) == (V{7, kNull, kNull, 8}) && Values(all, 2) == (V{5, kNull, kNull, 6}) && Values(all, 3) == (V{1, 1, 1, 2}));
+  // Only the columns that somebody reads.
+  CHECK(Values(query.Select({Col("place")}).Collect()) == (V{5, kNull, kNull, 6}) && Values(query.Select({CountRows()}).Collect()) == V{4});
+  CHECK(Values(query.Filter(Col("t").GreaterEqual(Lit(int64_t{2}))).Select({Col("v")}).Collect()) == (V{1, 2}));
+}
+
+// The step before hands on its rows in parts of a batch. The first rows of a part do not stand for those of the batch.
+void NullTimesInEveryPart() {
+  Session session(MakeTestRuntime({2, 1, 64ULL << 20}), 32ULL << 20);
+  // Series with the times 0, 2 and 4, or in every fifth one 0, 2 and NULL.
+  const auto gaps = session.Sql("SELECT i // 3 AS k, CASE WHEN i % 15 <> 2 THEN i % 3 * 2 END AS t, i AS v FROM range(15000) AS r(i)").FillGaps("t", {"k"}, 1, {});
+  const auto sums = session.Sql("SELECT count(*), count(t), sum(t)::BIGINT, count(v), sum(v)::BIGINT FROM g", {{"g", gaps}}).Collect();
+  const V want{4000 * 5 + 1000 * 4, 4000 * 5 + 1000 * 3, 4000 * 10 + 1000 * 3, 15000, 112'492'500};
+  for (size_t c = 0; c < want.size(); ++c) CHECK(Values(sums, c) == V{want[c]});
+}
+
 // A limit above needs only a few of the rows that a long gap has.
 void LongGapsStopEarly() {
   auto runtime = MakeTestRuntime({4, 1, 64ULL << 20});
@@ -215,6 +238,8 @@ int main() {
   SeriesStayInOrder();
   ValuesAreCarriedOnlySoFar();
   EveryTypeOfTime();
+  TimesWithoutNulls();
+  NullTimesInEveryPart();
   LongGapsStopEarly();
   LongNamesEndABatch();
   Refusals();

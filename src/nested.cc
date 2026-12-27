@@ -208,8 +208,11 @@ static bool ConvertExactly(Int128& value, const Type& from, const Type& to) {
     value = whole;
     return static_cast<double>(whole) == number && FitsInteger(whole, to);
   }
-  // A decimal from Arrow can have more digits than its type, on either side.
-  const auto widest = [](const Type& type) { return type.id() == TypeId::Decimal128 ? Type::Decimal128(38, type.scale()) : type; };
+  // What comes from Arrow, on either side, can be a decimal with more digits than its type, or a DATE64 with a time of day.
+  const auto widest = [](const Type& type) {
+    if (type == Type::Date64()) return Type::Timestamp(TimeUnit::Milli);
+    return type.id() == TypeId::Decimal128 ? Type::Decimal128(38, type.scale()) : type;
+  };
   const auto source = widest(from), target = widest(to);
   Int128 converted = 0, back = 0;
   if (!ConvertNumeric(value, source, target, converted, true) || !ConvertNumeric(converted, target, source, back, true)) return false;
@@ -222,9 +225,10 @@ double EqualsSeveralFrom(const Type& type) {
   return type.id() == TypeId::Decimal128 ? 1e15 / static_cast<double>(DecimalPower(type.scale())) : 1e15;
 }
 
-bool CanBeAsLarge(const Type& type, double number) {
-  const double most = type.id() == TypeId::Decimal128 ? 0x1p128 / static_cast<double>(DecimalPower(type.scale())) : 0x1p64;
-  return std::abs(number) <= most;
+bool IsInRange(double number, const Type& type) {
+  if (type.id() == TypeId::Decimal128) return std::abs(number) <= 0x1p128 / static_cast<double>(DecimalPower(type.scale()));
+  const auto least = IntegerMinimum(type), most = least + (Int128{1} << type.integer_bits()) - 1;
+  return number >= static_cast<double>(least) && number <= static_cast<double>(most);
 }
 
 static bool EqualsAsDouble(Int128 value, const Type& type, double number) {
@@ -243,7 +247,7 @@ class Needle {
     if (from == Type::Float64 && !to.is_floating())
       if (const double number = FloatValue(cell.number, from); !(std::abs(number) < EqualsSeveralFrom(to))) {
         number_ = number;
-        possible_ = CanBeAsLarge(to, number);
+        possible_ = IsInRange(number, to);
         return;
       }
     possible_ = ConvertExactly(cell_.number, from, to);
@@ -456,7 +460,7 @@ void EvaluateParts(KernelScratch& scratch, const BoundExpr& expr, const Vector* 
 Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, const Vector& value,
                   uint64_t count, Selection selection) {
   const auto& from = expr.left->type;
-  const bool lists = from.has_list_offsets(), try_cast = (expr.value & 2) != 0;
+  const bool lists = from.has_list_offsets(), try_cast = (expr.value & kCastTries) != 0;
   auto& nested = NestedOf(scratch, slot);
   const auto each_row = [&](auto&& visit) {
     for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {
@@ -858,7 +862,7 @@ void FindPlaces(const Type& type, const Column& column, uint64_t start, const Ve
       find([&](uint64_t row) -> std::optional<Wanted> {
         auto value = ReadLane(wanted, row);
         const double number = FloatValue(value, wanted_type);
-        if (!(std::abs(number) < limit)) return CanBeAsLarge(type, number) ? std::optional(Wanted{{}, number, true}) : std::nullopt;
+        if (!(std::abs(number) < limit)) return IsInRange(number, type) ? std::optional(Wanted{{}, number, true}) : std::nullopt;
         if (!ConvertExactly(value, wanted_type, type)) return {};
         return Wanted{static_cast<Value>(value), number, false};
       }, [&](uint64_t place, const Wanted& value) {

@@ -399,6 +399,52 @@ void KeepsToTheLimit() {
   leave("a", 1);
   CHECK(Empty(catalog.TakeOpened()));
 }
+// All references to one file in a statement share its footer.
+void ReferencesShareOneFooter() {
+  Fixture f;
+  const auto path = fs::path(f.Path("t.parquet")).generic_string();
+  // One row in a row group makes the footer far larger than a planned query. Columns that no query names make it larger
+  // than what is decoded of the others.
+  std::vector<Field> fields;
+  std::vector<std::vector<Cell>> columns;
+  for (int c = 0; c < 15; ++c) {
+    fields.push_back({c == 0 ? "k" : c == 1 ? "g" : c == 2 ? "v" : "unused" + std::to_string(c), Type::Int64, false, {}});
+    auto& column = columns.emplace_back();
+    for (int64_t i = 0; i < 400; ++i) column.emplace_back(c == 1 ? i % 4 : i);
+  }
+  const Schema schema{fields, {}};
+  WriteParquet(f.session->FromTable(Table::FromBatches(schema, {FixtureBatch(schema, columns)})), path, {.row_group_rows = 1, .page_rows = 1});
+  std::ifstream in(path, std::ios::binary);
+  uint32_t footer = 0;
+  in.seekg(-8, std::ios::end);
+  in.read(reinterpret_cast<char*>(&footer), 4);
+  RegisterParquet(*f.session, "t", {path});
+  f.session->Execute("CREATE VIEW by_group AS SELECT g, sum(v) AS total FROM t GROUP BY g");
+  const std::string file = "read_parquet('" + path + "')";
+  const std::pair<std::string, int64_t> statements[] = {
+      {"SELECT count(*) FROM t AS a JOIN t AS b ON a.k = b.v WHERE a.g = 1 AND b.g < 3", 100},
+      {"SELECT count(*) FROM t WHERE v > (SELECT avg(v) FROM t)", 200},
+      {"SELECT count(*) FROM t AS a WHERE a.k < 10 AND NOT EXISTS (SELECT 1 FROM t AS b WHERE b.g = a.g AND b.k <> a.k AND b.v < 3)", 5},
+      {"SELECT count(*) FROM t WHERE g IN (SELECT g FROM t GROUP BY g HAVING sum(v) > 19900)", 200},
+      {"SELECT CAST(sum(v) AS BIGINT) FROM (SELECT v FROM t WHERE k < 2 UNION ALL SELECT g AS v FROM t WHERE k > 397)", 6},
+      {"SELECT count(*) FROM t JOIN by_group ON t.g = by_group.g WHERE t.v < 8 AND total > 19900", 4},
+      {"SELECT count(*) FROM " + file + " AS a JOIN " + file + " AS b ON a.k = b.k WHERE b.v < 5", 5},
+      {"SELECT count(*) FROM t JOIN " + file + " AS b ON t.k = b.k WHERE b.v < 5", 5},
+  };
+  const auto before = f.held();
+  const auto one = [&] {
+    const auto query = f.session->Sql("SELECT k, g, v FROM t");
+    return f.held() - before;
+  }();
+  CHECK(one >= footer);
+  for (const auto& [sql, expected] : statements) {
+    const auto query = f.session->Sql(sql);
+    const auto held = f.held() - before;
+    if (held > one + footer / 4 * 3) std::fprintf(stderr, "%s\n  holds %zu bytes, and one reference %zu\n", sql.c_str(), static_cast<size_t>(held), static_cast<size_t>(one));
+    CHECK(held >= footer && held <= one + footer / 4 * 3);  // Each reference keeps what it needs of the statistics.
+    CHECK(Values(query.Collect()) == std::vector<Cell>{expected});
+  }
+}
 }  // namespace
 
 int main() {
@@ -411,6 +457,7 @@ int main() {
     RUN(FollowsAFolderThatMoves(count));
 #endif
   }
+  RUN(ReferencesShareOneFooter());
   RUN(NothingStays());
   RUN(LongStatementsDropTheRest());
   RUN(PlansTwiceReadsOnce());

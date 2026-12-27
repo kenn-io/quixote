@@ -13,13 +13,16 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "batch.h"
 #include "check.h"
+#include "decimal.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "test_platform.h"
 #include "utf8.h"
 
 namespace quixote::test {
@@ -32,6 +35,20 @@ inline std::shared_ptr<const Bytes> Load(const std::filesystem::path& path) {
   std::memcpy(bytes->data(), text.data(), text.size());
   return bytes;
 }
+inline void Save(const std::filesystem::path& path, std::span<const std::byte> bytes) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  CHECK(out);
+}
+// A directory that is removed at the end.
+struct Directory {
+  ~Directory() {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  }
+  const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-files");
+};
 inline ParquetFile InMemory(const std::shared_ptr<const Bytes>& bytes, std::string name = {}) {
   return {.file = MemoryFile(*bytes, bytes, std::move(name))};
 }
@@ -57,7 +74,26 @@ class Remote : public RandomAccessFile {
   const std::string name_;
 };
 
-// The rows as text. Columns are BIGINT, DOUBLE or VARCHAR.
+inline std::string Digits(detail::Int128 value) {
+  std::string out;
+  for (auto rest = value < 0 ? -static_cast<unsigned __int128>(value) : static_cast<unsigned __int128>(value); rest || out.empty(); rest /= 10)
+    out.insert(out.begin(), static_cast<char>('0' + static_cast<int>(rest % 10)));
+  return value < 0 ? "-" + out : out;
+}
+
+inline std::string Hex(const std::string& bytes) {
+  std::string out;
+  for (const char byte : bytes)
+    for (const int half : {byte >> 4 & 15, byte & 15}) out += "0123456789abcdef"[half];
+  return out;
+}
+inline std::string UuidText(const std::string& bytes) {
+  auto out = Hex(bytes);
+  for (const size_t at : {20, 16, 12, 8}) out.insert(at, "-");
+  return out;
+}
+
+// The rows as text. Columns are BIGINT, DOUBLE, BOOLEAN, texts or their bytes, or DECIMAL without its point.
 inline std::vector<std::string> Rows(const Table& table) {
   std::vector<std::string> rows;
   for (const auto& batch : table.batches()) {
@@ -71,8 +107,14 @@ inline std::vector<std::string> Rows(const Table& table) {
         row += c ? "|" : "";
         if (column.validity.size() && !(std::to_integer<unsigned>(column.validity.data()[at / 8]) >> (at % 8) & 1)) {
           row += "null";
-        } else if (type.is_text()) {
+        } else if (type.has_byte_offsets()) {
           row += *detail::StringAt(column, r);
+        } else if (type == Type::Boolean) {
+          row += std::to_integer<unsigned>(column.values.data()[at / 8]) >> (at % 8) & 1 ? "true" : "false";
+        } else if (type.id() == TypeId::Decimal128) {
+          detail::Int128 value;
+          std::memcpy(&value, column.values.data() + 16 * at, 16);
+          row += Digits(value);
         } else {
           CHECK(type == Type::Int64 || type == Type::Float64);
           int64_t bits;

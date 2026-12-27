@@ -1,0 +1,38 @@
+# Among rows with equal keys, first takes the one that comes first in the table, and last the one that comes last, however
+# many threads read them. Here v grows with the place of a row, so the answer is that with v as one more key.
+
+statement ok
+CREATE TABLE t (g BIGINT, t BIGINT, v BIGINT, s VARCHAR, u BIGINT)
+
+statement count 240
+INSERT INTO t SELECT n * 7 % 5, CASE WHEN n % 11 <> 3 THEN n // 40 END, n, 'row ' || n, n % 3 FROM range(240) AS r(n)
+
+foreach rows t "(SELECT * FROM t WHERE v % 7 < 3)" "(SELECT g, t, v + 0 AS v, s, u FROM t WHERE u + 1 > 1)" "(SELECT * FROM t LIMIT 100 OFFSET 30)"
+
+# DuckDB takes any of the rows with equal keys.
+skipif duckdb
+query
+SELECT g, first(v ORDER BY t) = first(v ORDER BY t, v) AS a, last(v ORDER BY t) = last(v ORDER BY t, v) AS b,
+  first(s ORDER BY t) = first(s ORDER BY t, v) AS c, last(s ORDER BY t) = last(s ORDER BY t, v) AS d,
+  first(v ORDER BY t DESC NULLS FIRST) = first(v ORDER BY t DESC NULLS FIRST, v) AS e, last(v ORDER BY t NULLS FIRST) = last(v ORDER BY t NULLS FIRST, v) AS f,
+  last(v ORDER BY u, t) = last(v ORDER BY u, t, v) AS h, first(s ORDER BY u) = first(s ORDER BY u, v) AS i,
+  arg_max(v, t) = first(v ORDER BY t DESC NULLS LAST, v) AS j, arg_min(s, t) = first(s ORDER BY t, v) AS k,
+  last(v ORDER BY t) FILTER (WHERE v % 2 = 0) = last(v ORDER BY t, v) FILTER (WHERE v % 2 = 0) AS l
+FROM ${rows} x GROUP BY g ORDER BY g
+----
+g int64  a boolean  b boolean  c boolean  d boolean  e boolean  f boolean  h boolean  i boolean  j boolean  k boolean  l boolean
+0        true       true       true       true       true       true       true       true       true       true       true
+1        true       true       true       true       true       true       true       true       true       true       true
+2        true       true       true       true       true       true       true       true       true       true       true
+3        true       true       true       true       true       true       true       true       true       true       true
+4        true       true       true       true       true       true       true       true       true       true       true
+
+endloop
+
+# DuckDB takes any of the rows with equal keys.
+skipif duckdb
+query
+SELECT first(v ORDER BY u) AS a, last(v ORDER BY u) AS b, first(v ORDER BY t DESC NULLS LAST) AS c, last(s ORDER BY u) AS d FROM t
+----
+a int64  b int64  c int64  d utf8
+0        239      200      row 239

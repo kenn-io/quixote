@@ -58,8 +58,8 @@ inline double DecimalToFloat64(Int128 coefficient, int scale) noexcept {
   return WideDecimalToFloat64(coefficient, scale);
 }
 
-// The one conversion of a FLOAT or DOUBLE to a decimal; false if there is no result. cast() cuts the exact value off.
-// A SQL CAST rounds to the nearest decimal, and a half away from zero.
+// The one conversion of a FLOAT or DOUBLE to a decimal; false if there is no result. `round` gives the nearest decimal,
+// and a half goes away from zero. Without it the exact value is cut off.
 bool FloatToDecimal(double number, Type to, bool round, Int128& result) noexcept;
 
 inline int CompareDecimal(Int128 left, int left_scale, Int128 right, int right_scale) noexcept {
@@ -108,6 +108,7 @@ struct DecimalSum {
     AddWords(~other.low, ~other.high);
     AddWords(1, 0);
   }
+  // The sum as a decimal or an integer of that type. False if it does not fit.
   bool Get(Type, Int128&) const noexcept;
   // The nearest DOUBLE to the average of `count` decimals with this sum.
   double Average(uint64_t count, int scale) const noexcept;

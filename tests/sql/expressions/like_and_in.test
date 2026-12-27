@@ -1,0 +1,87 @@
+# Conditions on texts: patterns with several parts, lengths around those of a register, and lists of short texts.
+
+statement ok
+CREATE TABLE t (nr BIGINT, s VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (0, NULL), (1, ''), (2, 'aba'), (3, 'ababa'), (4, 'abaaba'), (5, '雪aba雪aba'), (6, 'aba\aba'), (7, 'aba%aba'), (8, 'PR'), (9, 'PROMO'), (10, 'PROMOTION'), (11, 'xxaba' || chr(0) || 'aba')
+
+query
+SELECT nr, s LIKE '' AS x0, s LIKE '%' AS x1, s LIKE '%aba%aba%' AS x2, s LIKE '%雪%aba%' AS x3, s LIKE '%aba%%aba%' AS x4, s LIKE '%aba%_%aba%' AS x5, s LIKE '%a%b%a%' AS x6, s LIKE 'aba%aba' AS x7, s LIKE '%aba%\%aba%' ESCAPE '\' AS x8, s LIKE '%' || chr(0) || '%aba%' AS x9,
+  CASE WHEN starts_with(s, 'PROMO') THEN 17 ELSE 2 END::BIGINT AS amount FROM t ORDER BY nr
+----
+nr int64  x0 boolean  x1 boolean  x2 boolean  x3 boolean  x4 boolean  x5 boolean  x6 boolean  x7 boolean  x8 boolean  x9 boolean  amount int64
+0         NULL        NULL        NULL        NULL        NULL        NULL        NULL        NULL        NULL        NULL        2
+1         true        true        false       false       false       false       false       false       false       false       2
+2         false       true        false       false       false       false       true        false       false       false       2
+3         false       true        false       false       false       false       true        false       false       false       2
+4         false       true        true        false       true        false       true        true        false       false       2
+5         false       true        true        true        true        true        true        false       false       false       2
+6         false       true        true        false       true        true        true        true        false       false       2
+7         false       true        true        false       true        true        true        true        true        false       2
+8         false       true        false       false       false       false       false       false       false       false       2
+9         false       true        false       false       false       false       false       false       false       false       17
+10        false       true        false       false       false       false       false       false       false       false       17
+11        false       true        true        false       true        true        true        false       false       true        2
+
+statement ok
+CREATE TABLE long AS SELECT range AS n, repeat('a', range::INTEGER) AS a, repeat('a', range::INTEGER - 1) || 'x' AS b, 'ax' || repeat('a', range::INTEGER) || 'xy' AS c FROM range(1, 129)
+
+query
+SELECT count(*) FILTER (WHERE starts_with(a, 'a')) AS a, count(*) FILTER (WHERE ends_with(a, 'xy')) AS b, count(*) FILTER (WHERE contains(a, 'xy')) AS c,
+  count(*) FILTER (WHERE a LIKE '%_x%y') AS d, count(*) FILTER (WHERE substr(a, 2, 2) = 'aa') AS e, count(*) FILTER (WHERE a LIKE '%x') AS f FROM long
+----
+a int64  b int64  c int64  d int64  e int64  f int64
+128      0        0        0        126      0
+
+query
+SELECT count(*) FILTER (WHERE starts_with(b, 'a')) AS a, count(*) FILTER (WHERE ends_with(b, 'xy')) AS b, count(*) FILTER (WHERE contains(b, 'xy')) AS c,
+  count(*) FILTER (WHERE b LIKE '%_x%y') AS d, count(*) FILTER (WHERE substr(b, 2, 2) = 'aa') AS e, count(*) FILTER (WHERE b LIKE '%x') AS f FROM long
+----
+a int64  b int64  c int64  d int64  e int64  f int64
+127      0        0        0        125      128
+
+query
+SELECT count(*) FILTER (WHERE starts_with(c, 'a')) AS a, count(*) FILTER (WHERE ends_with(c, 'xy')) AS b, count(*) FILTER (WHERE contains(c, 'xy')) AS c,
+  count(*) FILTER (WHERE c LIKE '%_x%y') AS d, count(*) FILTER (WHERE substr(c, 2, 2) = 'aa') AS e, count(*) FILTER (WHERE c LIKE '%x') AS f FROM long
+----
+a int64  b int64  c int64  d int64  e int64  f int64
+128      128      128      128      0        0
+
+statement ok
+CREATE TABLE short AS SELECT * FROM (VALUES (0, ''), (1, chr(0)), (2, 'x'), (3, 'xx'), (4, 'xxx'), (5, 'abcd'), (6, 'abcdd'), (7, 'abcddd'), (8, 'abcdddd'), (9, 'abcddddd'), (10, 'abcdddddd'), (11, 'abcdZZZZ'), (12, 'abcdZ'), (13, '雪'), (14, NULL)) AS v(nr, s)
+
+# The first letters or the lengths of many are equal.
+query
+SELECT nr, s IN ('', chr(0), 'x', 'xx') AS a, s IN ('xxx', 'abcd', 'abcdd', 'abcddd') AS b, s IN ('abcdd', 'abcddd', 'abcdddd', 'abcddddd') AS c,
+  s IN ('abcdddd', 'abcddddd', 'abcdddddd', 'abcdZZZZ') AS d, s IN ('abcddddd', 'abcdd', '雪', NULL) AS e FROM short ORDER BY nr
+----
+nr int64  a boolean  b boolean  c boolean  d boolean  e boolean
+0         true       false      false      false      NULL
+1         true       false      false      false      NULL
+2         true       false      false      false      NULL
+3         true       false      false      false      NULL
+4         false      true       false      false      NULL
+5         false      true       false      false      NULL
+6         false      true       true       false      true
+7         false      true       true       false      NULL
+8         false      false      true       true       NULL
+9         false      false      true       true       true
+10        false      false      false      true       NULL
+11        false      false      false      true       NULL
+12        false      false      false      false      NULL
+13        false      false      false      false      true
+14        NULL       NULL       NULL       NULL       NULL
+
+query
+SELECT nr FROM t WHERE s LIKE '%' AND substr(s, 2, 1) IN ('b', 'R') ORDER BY nr
+----
+nr int64
+2
+3
+4
+6
+7
+8
+9
+10

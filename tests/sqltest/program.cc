@@ -115,6 +115,7 @@ struct Command {
       for (const auto& entry : fs::recursive_directory_iterator(word))
         if (entry.is_regular_file() && entry.path().filename() != "README.md") files.insert(entry.path());
       for (const auto& file : files) {
+        if (file.extension() == ".parquet") continue;  // A test beside it reads it.
         if (file.extension() != ".test") throw Usage(file.generic_string() + " would never run: the name of a test ends in .test");
         targets.push_back({file.generic_string()});
       }
@@ -151,6 +152,7 @@ std::string List(const std::string& path, const std::vector<Record>& records) {
     if (!record.error_kind.empty()) out += ", \"kind\": " + Json(record.error_kind) + ", \"error\": " + Json(record.error_text);
     if (record.count) out += ", \"count\": " + std::to_string(*record.count);
     if (record.query) {
+      if (record.same) out += ", \"same\": true";
       out += std::string(", \"rowsort\": ") + (record.rowsort ? "true" : "false") + ", \"answer\": [";
       for (const auto& row : record.expected) {
         out += (&row == record.expected.data() ? "[" : ", [");
@@ -219,15 +221,18 @@ class Run {
     if (alone_ && !terminal_ && !command_.complete) out_ << target.path << ":" << std::flush;
     try {
       const auto lines = ReadLines(target.path);
+      auto records = Choose(lines, target.line);
+      const auto at = [&](std::size_t line) {
+        running->At(line);
+        At(line);
+      };
+      result.failures = AnswerPlainly(records, at);
       for (const auto& run : command_.runs) {
+        if (!result.failures.empty()) break;
         const auto spilled = result.spilled, limited = result.limited;
-        result = RunLines(lines, target.line, run, [&](std::size_t line) {
-          running->At(line);
-          At(line);
-        });
+        result = RunTests(records, lines.size(), run, at);
         result.spilled += spilled, result.limited += limited;
-        // The other runs would mostly show the same.
-        if (options = Command::Options(run); !result.failures.empty()) break;
+        options = Command::Options(run);  // After a failure, the other runs would mostly show the same.
       }
       if (command_.complete && result.failures.size() == result.unanswered.size()) {
         if (result.unanswered.empty()) throw FormatError(1, "no answer is missing");

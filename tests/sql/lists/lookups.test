@@ -142,21 +142,27 @@ i int64  none int64  half int64
 
 # The largest numbers of a type have an equal, and those that are larger than all of them, infinite or no number have none.
 query
-SELECT x, list_contains([-9223372036854775808, i], x) AS whole, list_contains([18446744073709551615::UBIGINT, i::UBIGINT], x) AS unsigned,
+SELECT x, list_contains([-2147483648, 2147483647]::INTEGER[], x) AS narrow, list_contains([-9223372036854775808, i], x) AS whole,
+       list_contains([9223372036854775807, i], x) AS largest, list_contains([18446744073709551615::UBIGINT, i::UBIGINT], x) AS unsigned,
        list_contains([99999999999999999999999999999999999999::DECIMAL(38, 0), i::DECIMAL(38, 0)], x) AS decimals,
        list_contains(['0.99999999999999999999999999999999999999'::DECIMAL(38, 38), 0::DECIMAL(38, 38)], x) AS fractions
-FROM (VALUES (1, -9223372036854775808e0), (1, 18446744073709551616e0), (1, 1e38), (1, 1e0), (1, 1e300), (1, -1e300), (1, 'infinity'::DOUBLE),
+FROM (VALUES (1, -9223372036854775808e0), (1, 18446744073709551616e0), (1, 9223372036854775808e0), (1, 1e19), (1, 1e18), (1, -2147483648e0),
+      (1, 1e38), (1, 1e0), (1, 1e300), (1, -1e300), (1, 'infinity'::DOUBLE),
       (1, 'nan'::DOUBLE)) AS t(i, x) ORDER BY x
 ----
-x float64               whole boolean  unsigned boolean  decimals boolean  fractions boolean
--1e+300                 false          false             false             false
--9.223372036854776e+18  true           false             false             false
-1.0                     true           true              true              true
-1.8446744073709552e+19  false          true              false             false
-1e+38                   false          false             true              false
-1e+300                  false          false             false             false
-inf                     false          false             false             false
-nan                     false          false             false             false
+x float64               narrow boolean  whole boolean  largest boolean  unsigned boolean  decimals boolean  fractions boolean
+-1e+300                 false           false          false            false             false             false
+-9.223372036854776e+18  false           true           false            false             false             false
+-2147483648.0           true            false          false            false             false             false
+1.0                     false           true           true             true              true              true
+1e+18                   false           false          false            false             false             false
+9.223372036854776e+18   false           false          true             false             false             false
+1e+19                   false           false          false            false             false             false
+1.8446744073709552e+19  false           false          false            true              false             false
+1e+38                   false           false          false            false             true              false
+1e+300                  false           false          false            false             false             false
+inf                     false           false          false            false             false             false
+nan                     false           false          false            false             false             false
 
 # A FLOAT is looked for as a FLOAT, so that 0.1 is found.
 query

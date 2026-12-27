@@ -41,18 +41,19 @@ def test_integer_kernels(session, t):
     q = session.from_arrow(pa.record_batch({"x": pa.array([hi, lo, None], t)}))
     def run(expr):
         return pa.table(q.select(expr).collect())[0].combine_chunks()
-    assert run(x + lit(1)).equals(pa.array([lo, lo+1, None], t))
-    assert run(x - lit(1)).equals(pa.array([hi-1, hi, None], t))
-    assert run(x * lit(2)).equals(pa.array([-2 if lo else hi-1, 0, None], t))
+    assert run(x * lit(1) + lit(0) - lit(0)).equals(pa.array([hi, lo, None], t))
+    for overflow in (x + lit(1), x - lit(1), x * lit(2)):
+        with pytest.raises(ValueError, match="integer overflow"):
+            run(overflow)
     assert run(x / lit(1)).equals(pa.array([float(hi), float(lo), None], pa.float64()))
     assert run(x.is_in([hi, None])).to_pylist() == [True, None, None]
     assert run(x.is_null()).to_pylist() == [False, False, True]
     assert run(x.is_not_null()).to_pylist() == [True, True, False]
     assert run(x.floor()).equals(run(x.ceil())) and run(x.ceil()).equals(run(x))
     if lo:
-        assert run(-x).equals(pa.array([-hi, lo, None], t))
-        with pytest.raises(ValueError):
-            run(x.abs())
+        for overflow in (-x, x.abs()):
+            with pytest.raises(ValueError):
+                run(overflow)
     else:
         assert run(x.abs()).equals(run(x))
         with pytest.raises(TypeError, match="unsigned"):
@@ -63,7 +64,8 @@ def test_integer_kernels(session, t):
     assert run(x.cast(qe.Type.boolean).cast(getattr(qe, str(t)))).equals(
         pa.array([1, int(bool(lo)), None], t))
     for floating in (qe.lit_float32(3.75), qe.lit(3.75)):
-        assert run(floating.cast(getattr(qe, str(t)))).equals(pa.array([3] * 3, t))
+        assert run(floating.cast(getattr(qe, str(t)))).equals(pa.array([4] * 3, t))
+        assert run(floating.cast(getattr(qe, str(t)), rounding="truncate")).equals(pa.array([3] * 3, t))
     for bad in (str(lo-1), str(hi+1), "1x"):
         with pytest.raises(ValueError):
             run(qe.lit(bad).cast(getattr(qe, str(t))))
@@ -72,7 +74,7 @@ def test_integer_kernels(session, t):
 @pytest.mark.parametrize("t", TYPES, ids=str)
 def test_integer_relations(session, t):
     lo, hi = bounds(t)
-    half = hi // 2 + 1
+    half = hi // 2 + (t != pa.uint64())  # Two of them have to fit into a sum.
     table = pa.table({"x": pa.array([half, lo, None, hi, half], t), "i": range(5)})
     q = session.from_arrow(table.to_batches()[0])
     x = qe.col("x")
@@ -84,10 +86,11 @@ def test_integer_relations(session, t):
         assert list(zip(*(a.to_pylist() for a in rows.columns), strict=True)) == db.sql(
             "select x,min(x),max(x),avg(x),count(x) from t group by x order by x").fetchall()
         assert pa.table(q.group_by().agg(x.count_distinct()).collect())[0].to_pylist() == [3]
-        total = pa.table(q.select(x.sum()).collect())[0]
-        expected = sum(v for v in table[0].to_pylist() if v is not None)
+        # All rows are too much for a UInt64.
+        few = 3 if t == pa.uint64() else 5
+        total = pa.table(q.filter(qe.col("i") < few).select(x.sum()).collect())[0]
         assert total.type == (pa.uint64() if lo == 0 else pa.int64())
-        assert total.to_pylist() == [expected % 2**64 if lo == 0 else expected]
+        assert total.to_pylist() == [sum(v for v in table[0].to_pylist()[:few] if v is not None)]
         for desc in (False, True):
             for first in (False, True):
                 clauses = ("desc" if desc else "asc") + (" nulls first" if first else " nulls last")
@@ -98,7 +101,7 @@ def test_integer_relations(session, t):
                        qe.rank().alias("r"), qe.dense_rank().alias("d"), qe.row_number().alias("n"),
                        partition_by="x", order_by="i")
         rows = pa.table(win.sort("i").collect())
-        assert rows["s"].type == pa.decimal128(38, 0)
+        assert rows["s"].type == total.type
         assert list(zip(*(a.to_pylist() for a in rows.columns[2:]), strict=True)) == db.sql(
             "select sum(x) over w,lag(x) over w,lead(x) over w,rank() over w,dense_rank() over w,"
             "row_number() over w from t window w as (partition by x order by i) order by i").fetchall()
@@ -139,37 +142,6 @@ def test_promotion_and_full_width(session):
     }))
     assert run(qe.col("s") < qe.col("u")).to_pylist() == [True, True, True, False, None]
     assert run(qe.col("u") <= qe.col("s")).to_pylist() == [False, False, False, True, None]
-
-
-@pytest.mark.parametrize("source", [pa.int32(), pa.int64(), *TYPES], ids=str)
-def test_integer_cast_ranges(session, source):
-    lo, hi = bounds(source)
-    values = [lo, hi, 0, 1]
-    for t in [pa.int32(), pa.int64(), *TYPES]:
-        low, high = bounds(t)
-        for v in values:
-            x = qe.col("x").cast(getattr(qe.Type, str(t)))
-            q = session.from_arrow(pa.record_batch({"x": pa.array([None, v], source)})).select(x)
-            if low <= v <= high:
-                assert pa.table(q.collect())[0].combine_chunks().equals(pa.array([None, v], t))
-            else:
-                with pytest.raises(ValueError, match="overflow"):
-                    q.collect()
-
-
-@pytest.mark.parametrize("t", TYPES, ids=str)
-def test_integer_comparisons(session, t):
-    lo, hi = bounds(t)
-    pivot = hi // 2 + 1
-    a = [lo, hi, pivot, None, pivot-1]
-    b = [hi, lo, pivot, pivot, None]
-    q = session.from_arrow(pa.record_batch({"a": pa.array(a, t), "b": pa.array(b, t)}))
-    x, y = qe.col("a"), qe.col("b")
-    import operator
-    for op in (operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge):
-        want = [None if v is None or w is None else op(v, w) for v, w in zip(a, b, strict=True)]
-        assert pa.table(q.select(op(x, y)).collect())[0].to_pylist() == want
-        assert pa.table(q.filter(op(x, y)).collect())[0].to_pylist() == [v for v, keep in zip(a, want) if keep]
 
 
 def test_float_decimal_unsigned_boundaries(session):

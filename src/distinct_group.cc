@@ -447,6 +447,8 @@ void AddDistinctValuesTo(const DistinctTable& table, std::span<const DistinctRed
         target.decimal(i, j).Add(value(i));
       }
       if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+    } else if (reduction.exact_sum) {
+      for (size_t i = 0; i < count; ++i) AddExactLane(target.accumulator(i, j), lane_at(i), type == Type::UInt64);
     } else {
       for (size_t i = 0; i < count; ++i) {
         auto& a = target.accumulator(i, j);

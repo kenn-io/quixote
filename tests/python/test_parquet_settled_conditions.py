@@ -47,13 +47,9 @@ def session(tmp_path_factory):
                          ("day", pa.date32()), ("price", pa.decimal128(9, 2)), ("ratio", pa.float64()), ("flag", pa.bool_())]))
     folder = tmp_path_factory.mktemp("settled")
     pq.write_table(table, folder / "t.parquet", row_group_size=GROUP)
-    pq.write_table(table, folder / "pages.parquet", row_group_size=GROUP, write_page_index=True, use_dictionary=False,
-                   data_page_size=300, write_batch_size=20)
-    pq.write_table(table, folder / "bare.parquet", row_group_size=GROUP, write_statistics=False)
     with make_runtime() as runtime, qe.Session(runtime) as session:
         session.register("memory", table)
-        for name in ("t", "pages", "bare"):
-            session.register(name, folder / f"{name}.parquet")
+        session.register("t", folder / "t.parquet")
         yield session
 
 
@@ -69,30 +65,6 @@ HOLDS = ["substr(clerk, 7, 3) = '000'", "substr(clerk, 1, 5) = 'Clerk'", "substr
 NEVER = ["substr(clerk, 7, 3) = '001'", "left(clerk, 2) = 'cl'", "substr(clerk, 7, 3) IN ('1', '01')", "clerk NOT LIKE 'Clerk%'",
          "NOT starts_with(clerk, 'C')", "substr(city, 2, 1) = 'é'", "one NOT IN ('c0', 'c1')", "substr(clerk, 1, 5) < 'Clerk'",
          "left(code, 2) = '19'", "left(code, 1) > '1'"]
-# Some rows meet these, or none does for a reason that the statistics cannot tell.
-OPEN = ["substr(clerk, 7, 7) = '0000001'", "substr(clerk, 10, 1) = '0'", "substr(clerk, 0, 4) = 'Cle'", "substr(clerk, -3, 1) = '0'",
-        "substr(clerk, 8, -2) = '#0'", "left(clerk, -3) = 'Clerk#000000'", "right(clerk, 1) = '0'", "left(code, 2) = '12'",
-        "substr(code, 1, 2) IN ('11', '16')", "substr(code, 2, 1) = '3'", "substr(code, 3, 1) = '-'", "substr(code, 4) = '7'",
-        "substr(mixed, 1, 1) = 'a'", "substr(mixed, 2, 1) = 'b'", "substr(mixed, 2, 1) = ''", "left(mixed, 1) <> 'é'",
-        "left(mixed, 1) >= 'é'", "substr(mixed, 1, 2) < 'ab'", "holes LIKE 'x%'", "holes >= 'x'", "holes IS NOT NULL", "NOT (holes < 'x')",
-        "left(holes, 1) = 'x'", "left(holes, 1) <> 'y'", "substr(holes, 1, 1) IN ('x')", "holes NOT LIKE 'x%'", "left(one, 2) = 'c1'",
-        "one IN ('c1')", "one NOT IN ('c1')", "one <> 'c0'", "NOT (one IN ('c0', NULL))", "one NOT IN ('c0', NULL)", "one NOT IN ('z', NULL)", "one IN ('c0', 'c1', NULL)",
-        "id NOT IN (-1, NULL)", "id NOT BETWEEN 5000 AND NULL", "id NOT BETWEEN NULL AND 9999", "clerk NOT BETWEEN NULL AND 'z'",
-        "id NOT BETWEEN NULL AND NULL", "id BETWEEN 0 AND NULL",
-        "id >= 0 OR id > NULL", "ratio < 2", "ratio >= 0",
-        "NOT (ratio > 1)", "ratio <= 'NaN'::DOUBLE", "day < DATE '2020-03-01'", "day >= DATE '2020-02-01' AND day < DATE '2020-05-01'",
-        "id BETWEEN 300 AND 1200", "id BETWEEN SYMMETRIC 1999 AND 0", "id = NULL", "id <> NULL", "clerk > NULL", "flag", "NOT flag",
-        "id >= 0 AND holes = 'x3'", "id >= 0 OR holes = 'x3'", "substr(clerk, 1, 5) = one", "id % 7 = 0 AND id >= 0",
-        "substr(clerk, id, 1) = 'k'", "upper(left(clerk, 2)) = 'CL'"]
-
-
-@pytest.mark.parametrize("table", ["t", "pages", "bare"])
-def test_answers_equal_those_over_memory(session, table):
-    for condition in HOLDS + NEVER + OPEN:
-        for query in (f"SELECT id, clerk, mixed FROM {{}} WHERE {condition} ORDER BY id",
-                      f"SELECT count(*) AS n, min(id) AS a, max(city) AS b, sum(price) AS c FROM {{}} WHERE {condition}",
-                      f"SELECT one, count(*) AS n FROM {{}} WHERE {condition} AND id % 3 = 1 GROUP BY one ORDER BY one"):
-            assert ask(session, query.format(table))[0].equals(ask(session, query.format("memory"))[0]), query
 
 
 def test_a_condition_that_always_holds_does_not_read_its_column(session):

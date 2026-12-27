@@ -76,7 +76,7 @@ def test_arithmetic_and_cast(session):
     for expr, expected in [(x < y, True), (x <= y, True), (x > y, False), (x >= y, False),
                            (x == y, False), (x != y, True)]:
         assert pa.table(q.select(expr).collect())[0].to_pylist() == [expected, expected, None]
-    for target, expected in [(qe.Type.int32, -1), (qe.Type.int64, -1), (qe.Type.boolean, True),
+    for target, expected in [(qe.Type.int32, -2), (qe.Type.int64, -2), (qe.Type.boolean, True),
                              (qe.Type.decimal128(6, 2), Decimal("-1.50")), (qe.Type.utf8, "-1.5")]:
         cast = x.cast(target)
         out = pa.table(q.select(cast.alias("v"), cast.cast(qe.float32).alias("f")).collect())

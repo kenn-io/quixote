@@ -393,6 +393,11 @@ void MathKernelTests() {
   CHECK(std::bit_cast<double>(*Values(res, 10)[0]) == 2.0);
   CHECK(std::bit_cast<double>(*Values(res, 11)[0]) == 3.0);
   CHECK(std::bit_cast<double>(*Values(res, 12)[0]) == 1.0);
+  // An integer keeps its type, and rounds to tens or more.
+  const auto rounded = q.Select({Col("i").Round(), Col("i").Round(-1), Col("i").Cast(Type::Int8).Round(-2), Col("i").Floor()}).Collect();
+  CHECK(rounded.schema().fields[1] == (Field{"round(i, -1)", Type::Int64, true, {}}) && rounded.schema().fields[2].type == Type::Int8);
+  CHECK(Values(rounded, 0) == Values(q.Collect(), 0) && Values(rounded, 3) == Values(rounded, 0));
+  CHECK(Values(rounded, 1) == (std::vector<Cell>{20, -20, 0, {}}) && Values(rounded, 2) == (std::vector<Cell>{0, 0, 0, {}}));
   // Division by zero and INT64_MIN // -1 fail.
   Schema edge_s{{{"a", Type::Int64, false}, {"b", Type::Int64, false}}};
   auto div0 = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{7}, {0}})}));
@@ -402,6 +407,10 @@ void MathKernelTests() {
   auto ovf = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{INT64_MIN}, {-1}})}));
   threw = false;
   try { (void)ovf.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  // So does a rounded number that leaves its type.
+  threw = false;
+  try { (void)ovf.Select({Col("a").Round(-1)}).Collect(); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Invalid; }
   CHECK(threw);
 }
 
@@ -581,6 +590,87 @@ void CastsBetweenTextAndBytes() {
     }
     CHECK(threw);
   }
+}
+
+// A text or its bytes with 64-bit offsets, cast to 32-bit ones. The values point into memory that is only reserved, and
+// what is too long is found from its offsets, so nobody reads or copies the 2 GiB.
+void CastsToNarrowOffsets(bool binary) {
+  const Type wide = binary ? Type::LargeBinary() : Type::LargeUtf8(), narrow = binary ? Type::Binary() : Type::Utf8;
+  const auto literal = [&](std::string_view text) { return binary ? LitBinary(text) : LitUtf8(text); };
+  constexpr int64_t kLong = int64_t{1} << 31;
+  constexpr size_t kReserved = size_t{kLong} + 1;
+  struct Reserved {
+    ~Reserved() { munmap(data, kReserved); }
+    void* data = mmap(nullptr, kReserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  };
+  const auto reserved = std::make_shared<Reserved>();
+  CHECK(reserved->data != MAP_FAILED);
+  static_cast<char*>(reserved->data)[kLong] = 'x';
+  // Long values get batches of their own unless there is far more memory. Nobody takes that much.
+  const auto runtime = Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 40, .kept_memory_limit = 0});
+  Session session(runtime, uint64_t{1} << 39);
+  // The rows from `first` on of a column with these offsets, beside whether each one is the last.
+  const auto rows = [&](std::vector<int64_t> ends, std::vector<uint8_t> valid = {}, size_t first = 0) {
+    const auto ledger = std::make_shared<MemoryLedger>();
+    const auto own = [&](auto values) {
+      const auto kept = std::make_shared<decltype(values)>(std::move(values));
+      return Buffer::Import(ledger, kept, std::as_bytes(std::span(*kept)));
+    };
+    const size_t count = ends.size() - 1 - first;
+    const Column texts{Buffer::Import(ledger, reserved, {static_cast<const std::byte*>(reserved->data), kReserved}),
+                       valid.empty() ? Buffer{} : own(std::move(valid)), first, 0, own(std::move(ends)), 8};
+    const Column last{own(std::vector<uint8_t>{static_cast<uint8_t>(1u << (count - 1))}), {}, 0};
+    const Schema schema{{{"v", wide, true}, {"last", Type::Boolean, false}}};
+    const auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+    return session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, count, std::vector{texts, last})}));
+  };
+  // The texts of a column with 32-bit offsets.
+  const auto texts = [&](const Table& table, size_t column = 0) {
+    CHECK(table.schema().fields[column].type == narrow);
+    std::vector<std::optional<std::string>> out;
+    for (const auto& batch : table.batches())
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto text = StringAt(Columns(batch)[column], r);
+        out.push_back(text ? std::optional<std::string>(*text) : std::nullopt);
+      }
+    return out;
+  };
+  using Texts = std::vector<std::optional<std::string>>;
+  const auto cast = Col("v").Cast(narrow), try_cast = Col("v").TryCast(narrow);
+  const auto error = [](const Query& query) -> std::string {
+    try { (void)query.Collect(); } catch (const EngineError& e) { return e.what(); }
+    return "none";
+  };
+
+  // A short value can lie behind 2 GiB.
+  const auto behind = rows({0, kLong, kLong + 1}, {}, 1);
+  CHECK(texts(behind.Select({cast}).Collect()) == Texts{"x"} && texts(behind.Select({try_cast}).Collect()) == Texts{"x"});
+  // One that is too long is an error where its row is read, and NULL for TryCast. Its neighbors stay as they are.
+  const auto both = rows({0, kLong, kLong + 1});
+  CHECK(error(both.Select({cast})) == "byte data exceeds 32-bit offsets");
+  CHECK(texts(both.Select({try_cast}).Collect()) == (Texts{{}, "x"}));
+  CHECK(texts(rows({0, 0, 0, 0, kLong, kLong + 1, kLong + 1}, {0b011011}, 1).Select({try_cast}).Collect()) == (Texts{"", {}, {}, "x", {}}));
+  const auto chosen = both.Select({IfElse(Col("last"), cast, literal("")).Alias("a"), Coalesce({literal("ok"), cast}).Alias("b")}).Collect();
+  CHECK(texts(chosen, 0) == (Texts{"", "x"}) && texts(chosen, 1) == (Texts{"ok", "ok"}));
+  // Also where nobody builds the narrow column.
+  CHECK(error(both.Select({IfElse(Lit(true), cast, literal("ok")).ByteLength()})) == "cast overflow: a value does not fit " + narrow.ToString());
+  // Each of these fits, and both together do not, whatever the memory.
+  const auto halves = rows({0, kLong / 2, kLong});
+  CHECK(texts(halves.Select({IfElse(Lit(false), cast, literal("ok"))}).Collect()) == (Texts{"ok", "ok"}));
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  std::string together;
+  try { (void)MakeStrings(budget, 2, 4, [&](size_t) -> StringValue { return std::string_view(static_cast<const char*>(reserved->data), kLong / 2); }); }
+  catch (const EngineError& e) { together = e.what(); }
+  CHECK(together == "byte data exceeds 32-bit offsets");
+  // A limit that gives each of two values a batch of its own avoids that. Here they are short.
+  const auto batches = [&](uint64_t limit) {
+    std::vector<uint64_t> out;
+    auto stream = rows({0, 1 << 16, 2 << 16}).Select({try_cast}).Stream({.memory_limit = limit});
+    while (const auto batch = stream.Next()) out.push_back(batch->num_rows());
+    return out;
+  };
+  CHECK(batches(32 << 20) == std::vector<uint64_t>{2});
+  CHECK(batches(1 << 20) == (std::vector<uint64_t>{1, 1}));
 }
 
 void CastsOfNestedValues() {
@@ -1020,25 +1110,31 @@ void Multiplication() {
                         {"b", Type::Boolean, false, {}}}, {}};
   auto runtime = MakeTestRuntime({2, 1, 16 << 20});
   Session session(runtime, 4 << 20);
-  auto input = FixtureBatch(schema, {{2, {}, -3, 4, INT64_MIN, INT64_MAX, 4294967296LL},
-      {5, 9, -7, {}, -1, 2, 4294967296LL}, {1, 1, 1, 1, 1, 1, 1}}, 7, true);
+  // The largest product and the smallest one fit.
+  constexpr auto quarter = int64_t{1} << 62;
+  auto input = FixtureBatch(schema, {{2, {}, -3, 4, INT64_MIN, quarter - 3, 4294967296LL},
+      {5, 9, -7, {}, 1, 2, -1073741824LL}, {1, 1, 1, 1, 1, 1, 1}}, 7, true);
   auto query = session.FromTable(Table::FromBatches(schema, {input}));
   auto product = Col("x").Multiply(Col("y"));
   CHECK(Values(query.Select({product}).Collect()) ==
-        (std::vector<Cell>{10, {}, 21, {}, INT64_MIN, -2, 0}));
+        (std::vector<Cell>{10, {}, 21, {}, INT64_MIN, INT64_MAX - 5, -quarter}));
   CHECK(Values(query.Filter(product.Less(Lit(int64_t{20}))).Select({product}).Collect()) ==
-        (std::vector<Cell>{10, INT64_MIN, -2, 0}));
+        (std::vector<Cell>{10, INT64_MIN, -quarter}));
   CHECK(Values(query.Select({Col("x").Add(Lit(int64_t{1})).Multiply(Col("y"))
       .Add(Lit(int64_t{3}))}).Collect()) ==
-        (std::vector<Cell>{18, {}, 17, {}, -9223372036854775806LL, 3, 4294967299LL}));
+        (std::vector<Cell>{18, {}, 17, {}, INT64_MIN + 4, INT64_MAX, -quarter - 1073741821LL}));
   CHECK(Values(query.Select({product.Sum()}).Collect()) ==
-        (std::vector<Cell>{-9223372036854775779LL}));
+        (std::vector<Cell>{25 - quarter}));
   CHECK(Values(query.GroupBy({Col("b")}, {product.Sum()}).Collect(), 1) ==
-        (std::vector<Cell>{-9223372036854775779LL}));
+        (std::vector<Cell>{25 - quarter}));
   bool rejected = false;
   try { query.Select({Col("b").Multiply(Col("b"))}); }
   catch (const EngineError& error) { rejected = error.code() == ErrorCode::Type; }
   CHECK(rejected);
+  bool overflow = false;
+  try { query.Select({product.Multiply(Col("y"))}).Collect(); }
+  catch (const EngineError& error) { overflow = error.code() == ErrorCode::Invalid; }
+  CHECK(overflow);
 
   const Schema dense{{{"x", Type::Int64, false, {}}}, {}};
   for (const std::size_t rows : {0, 32769}) {
@@ -1060,12 +1156,13 @@ void NullsOverflowAndBoundaries() {
     CHECK(Values(result, 0) == (std::vector<Cell>{{}}));
     CHECK(Values(result, 1) == (std::vector<Cell>{0}));
   }
-  auto overflow = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
-      {{std::numeric_limits<int64_t>::max()}})})).Select({Col("x").Add(Lit(int64_t{1}))}).Collect();
-  CHECK(Values(overflow) == (std::vector<Cell>{std::numeric_limits<int64_t>::min()}));
-  auto sum_overflow = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
-      {{std::numeric_limits<int64_t>::max(), 1}})})).Select({Col("x").Sum()}).Collect();
-  CHECK(Values(sum_overflow) == (std::vector<Cell>{std::numeric_limits<int64_t>::min()}));
+  const auto most = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{INT64_MAX, 1}})}));
+  for (const auto& value : {Col("x").Add(Lit(int64_t{1})), Col("x").Sum()}) {
+    bool rejected = false;
+    try { most.Select({value}).Collect(); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
+  }
   for (std::size_t rows : {0, 1, 32767, 32768, 32769}) {
     auto input = FixtureBatch(schema, {std::vector<Cell>(rows, 1)}, 1, true);
     auto query = session.FromTable(Table::FromBatches(schema, {input}))
@@ -1128,11 +1225,12 @@ void RequiredFilterProjection() {
   const auto high = std::numeric_limits<int64_t>::max();
   const Schema schema{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}},
                        {"p", Type::Int64, false, {}}}, {}};
+  // The sum of the fourth row does not fit, but the filter leaves it out.
   const std::vector<std::vector<Cell>> input{
-      {high, 10, -30, low, 5, -9, 42, 0, high, 10, -30, low, 5, -9, 42, 0, high},
+      {high - 1, 10, -30, low, 5, -9, 42, 0, high - 1, 10, -30, low, 5, -9, 42, 0, high - 1},
       {1, 3, 8, -1, 7, 9, -42, -5, 1, 3, 8, -1, 7, 9, -42, -5, 1},
       {-1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1}};
-  const std::vector<Cell> wanted{low, -22, 12, 0, low, -22, 12, 0, low};
+  const std::vector<Cell> wanted{high, -22, 12, 0, high, -22, 12, 0, high};
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
   Session session(runtime, 1 << 20);
   auto owner = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
@@ -2097,8 +2195,8 @@ void TypedProjectionBudgetAndCheckedNulls() {
 }
 
 void SubtractionAndInequality() {
-  const auto low = std::numeric_limits<int64_t>::min();
-  const auto high = std::numeric_limits<int64_t>::max();
+  const auto low = std::numeric_limits<int64_t>::min() + 1;
+  const auto high = std::numeric_limits<int64_t>::max() - 1;
   const Schema schema{{{"x", Type::Int64, true, {}}, {"y", Type::Int64, true, {}},
                        {"b", Type::Boolean, true, {}}, {"day", Type::Date32, true, {}}}, {}};
   auto runtime = MakeTestRuntime({2, 1, 16 << 20});
@@ -2110,13 +2208,13 @@ void SubtractionAndInequality() {
       Col("x").NotEqual(Col("y")).Alias("different"),
       Col("b").NotEqual(Lit(true)).Alias("flag"),
       Col("day").NotEqual(Lit(std::chrono::sys_days{})).Alias("day")}).Collect();
-  CHECK(Values(result) == (std::vector<Cell>{high, low, low, {}, {}}));
+  CHECK(Values(result) == (std::vector<Cell>{low - 1, high + 1, high + 1, {}, {}}));
   CHECK(Values(result, 1) == (std::vector<Cell>{1, 1, 1, {}, {}}));
   CHECK(Values(result, 2) == (std::vector<Cell>{0, 1, {}, 0, 1}));
   CHECK(Values(result, 3) == (std::vector<Cell>{1, 0, 1, {}, 1}));
   auto summary = input.Filter(Col("x").NotEqual(Col("y")))
-      .Select({difference.Sum().Alias("sum"), difference.Count().Alias("n")}).Collect();
-  CHECK(Values(summary) == (std::vector<Cell>{high}));
+      .Select({difference.Max().Alias("most"), difference.Count().Alias("n")}).Collect();
+  CHECK(Values(summary) == (std::vector<Cell>{high + 1}));
   CHECK(Values(summary, 1) == (std::vector<Cell>{3}));
   CHECK(input.Select({difference}).schema().fields[0].name == "(x - y)");
   CHECK(input.Select({Col("x").NotEqual(Lit(int64_t{1}))}).schema().fields[0].name == "(x != 1)");
@@ -2160,7 +2258,10 @@ void BooleanLogicAndCheckedErrors() {
   CHECK(Values(grouped, 1) == (std::vector<Cell>{9}));
   const auto overflow = LitDecimal("99999999999999999999999999999999999999").Add(LitDecimal("1"));
   const auto predicate = overflow.Less(LitDecimal("0"));
-  for (auto expression : {Lit(false).And(predicate), Lit(true).Or(predicate),
+  // An error does not count if the other side decides alone. NULL does not.
+  auto decided = input.Limit(1).Select({Lit(false).And(predicate).Alias("and"), predicate.Or(Lit(true)).Alias("or")}).Collect();
+  CHECK(Values(decided) == (std::vector<Cell>{0}) && Values(decided, 1) == (std::vector<Cell>{1}));
+  for (auto expression : {Lit(true).And(predicate), Lit(false).Or(predicate),
                          predicate.And(Col("n")).Not(), overflow.IsNull()}) {
     bool rejected = false;
     try { (void)input.Select({expression}).Collect(); }
@@ -2661,14 +2762,14 @@ void QuantileWithLittleScratch() {
   using namespace quixote::detail;
   const auto v = Col("v");
   alignas(int64_t) std::byte storage[128];
-  std::pmr::monotonic_buffer_resource small(storage, sizeof(storage), std::pmr::null_memory_resource());
-  const auto evaluate = [&](const auto& numbers, Type type, Expr aggregate, std::pmr::memory_resource* resource) {
-    small.release();
+  const auto evaluate = [&](const auto& numbers, Type type, Expr aggregate, bool little = true) {
+    // One for each call, because release() of the standard library of Windows does not give `storage` back.
+    std::pmr::monotonic_buffer_resource small(storage, sizeof(storage), std::pmr::null_memory_resource());
     const Schema schema{{{"v", type, false, {}}}, {}};
     const auto plan = BindSelect(BindInput(schema), {aggregate});
     Vector group;
     group.string_literal = {reinterpret_cast<const char*>(numbers.data()), sizeof(numbers)};
-    KernelScratch::Slot out(resource);
+    KernelScratch::Slot out(little ? &small : std::pmr::get_default_resource());
     out.values.resize(1);
     out.validity.resize(1);
     EvaluateQuantile(*plan.values.front(), group, 1, {}, out, nullptr, 2);
@@ -2680,33 +2781,33 @@ void QuantileWithLittleScratch() {
   const auto left = SampledRow(0, 16), right = SampledRow(1, 16);
   std::fill_n(numbers.begin(), 16, -2);
   std::fill_n(numbers.begin() + 16, 16, 9);
-  CHECK(evaluate(numbers, Type::Int64, v.Median(), &small) == 3.5);
+  CHECK(evaluate(numbers, Type::Int64, v.Median()) == 3.5);
   numbers[left ^ 1] = 5;
   numbers[right ^ 1] = 1;
-  CHECK(evaluate(numbers, Type::Int64, v.Median(), &small) == 3);
+  CHECK(evaluate(numbers, Type::Int64, v.Median()) == 3);
   std::array<double, 32> floating;
   std::fill_n(floating.begin(), 16, -0.0);
   std::fill_n(floating.begin() + 16, 16, std::numeric_limits<double>::quiet_NaN());
   floating[right ^ 1] = 8.5;
-  CHECK(evaluate(floating, Type::Float64, v.Median(), &small) == 4.25);
+  CHECK(evaluate(floating, Type::Float64, v.Median()) == 4.25);
   // Neither extreme occurs in the sample. The discrete result must be a value from the input.
   constexpr uint64_t nan = 0xfff8000000000421ULL;
   floating.fill(7);
   floating[left ^ 1] = -9;
   floating[right ^ 1] = std::bit_cast<double>(nan);
-  CHECK(evaluate(floating, Type::Float64, v.QuantileCont(0), &small) == -9);
-  CHECK(std::bit_cast<uint64_t>(evaluate(floating, Type::Float64, v.QuantileDisc(1), &small)) == nan);
+  CHECK(evaluate(floating, Type::Float64, v.QuantileCont(0)) == -9);
+  CHECK(std::bit_cast<uint64_t>(evaluate(floating, Type::Float64, v.QuantileDisc(1))) == nan);
 
   // Both samples are -1. Only the lower of the two middle values is in range.
   std::fill_n(numbers.begin(), 16, -1);
   std::fill_n(numbers.begin() + 16, 16, 17);
   std::swap(numbers[left ^ 1], numbers[right]);
-  CHECK(evaluate(numbers, Type::Int64, v.Median(), std::pmr::get_default_resource()) == 8);
+  CHECK(evaluate(numbers, Type::Int64, v.Median(), false) == 8);
   // All 30 other values lie between the samples, overflowing the candidate buffer.
   numbers.fill(17);
   numbers[left] = -1;
   numbers[right] = 80;
-  CHECK(evaluate(numbers, Type::Int64, v.Median(), std::pmr::get_default_resource()) == 17);
+  CHECK(evaluate(numbers, Type::Int64, v.Median(), false) == 17);
 }
 
 void KeptRowsAndPairStatistics() {
@@ -3208,23 +3309,22 @@ void FixedWidthIntegers() {
   auto q = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2}})}));
   const auto high = LitUInt64(UINT64_MAX);
   const auto match = high.IsIn({uint8_t{255}, uint16_t{65535}, uint32_t{0xffffffff}, UINT64_MAX});
-  const std::vector<Cell> yes{1, 1}, zero{0, 0};
+  const std::vector<Cell> yes{1, 1};
+  const auto overflows = [&](const Expr& value) {
+    try { q.Select({value}).Collect(); }
+    catch (const EngineError& e) { return e.code() == ErrorCode::Invalid; }
+    return false;
+  };
   CHECK(Values(q.Select({match}).Collect()) == yes);
   CHECK(Values(q.Select({high.Cast(Type::Utf8).Cast(Type::UInt64).Equal(high)}).Collect()) == yes);
   CHECK(Values(q.Select({high.Cast(Type::Decimal128(20, 0)).Cast(Type::UInt64).Equal(high)}).Collect()) == yes);
   CHECK(Values(q.Select({high.Greater(Lit(int64_t{-1}))}).Collect()) == yes);
-  CHECK(Values(q.Select({high.Add(LitUInt64(1)).Cast(Type::Int64)}).Collect()) == zero);
+  CHECK(overflows(high.Add(LitUInt64(1))));
   for (auto t : {Type::Int8, Type::Int16, Type::UInt8, Type::UInt16, Type::UInt32, Type::UInt64}) {
     const auto x = Col("n").Cast(t);
     CHECK(Values(q.Select({x.Multiply(x).Cast(Type::Int64)}).Collect()) == (std::vector<Cell>{1, 4}));
   }
-  for (auto low : {LitInt8(INT8_MIN), LitInt16(INT16_MIN)}) {
-    CHECK(Values(q.Select({low.Negate().Equal(low)}).Collect()) == yes);
-    bool overflow = false;
-    try { q.Select({low.Abs()}).Collect(); }
-    catch (const EngineError& e) { overflow = e.code() == ErrorCode::Invalid; }
-    CHECK(overflow);
-  }
+  for (auto low : {LitInt8(INT8_MIN), LitInt16(INT16_MIN)}) CHECK(overflows(low.Negate()) && overflows(low.Abs()));
 }
 
 void NonfiniteStatisticalPartials() {
@@ -3887,12 +3987,12 @@ void BetweenRangeSelectionTests() {
   check_eq(ExprAccess::Between(Col("dec"), LitDecimal("0.05"), LitDecimal("0.12")),
            Col("dec").GreaterEqual(LitDecimal("0.05")).And(Col("dec").LessEqual(LitDecimal("0.12"))));
 
-  // Checked AND sibling must still throw even when BETWEEN is asymmetrically empty.
+  // An empty BETWEEN leaves no row on which the other side of an AND could fail. A full one leaves them all.
+  const auto modulo = Col("i64").Modulo(Lit(int64_t{0})).Equal(Lit(int64_t{0}));
+  CHECK(q.Filter(modulo.And(ExprAccess::Between(Col("i64"), Lit(int64_t{10}), Lit(int64_t{5})))).Select({Col("i64")}).Collect().num_rows() == 0);
   bool threw = false;
   try {
-    (void)q.Filter(ExprAccess::Between(Col("i64"), Lit(int64_t{10}), Lit(int64_t{5}))
-                       .And(Col("i64").Modulo(Lit(int64_t{0})).Equal(Lit(int64_t{0}))))
-              .Select({Col("i64")}).Collect();
+    (void)q.Filter(ExprAccess::Between(Col("i64"), Lit(INT64_MIN), Lit(INT64_MAX)).And(modulo)).Select({Col("i64")}).Collect();
   } catch (const EngineError&) {
     threw = true;
   }
@@ -4101,6 +4201,8 @@ int main() {
     RUN(DateFunctionTests());
     RUN(TryCastTests());
     RUN(CastsBetweenTextAndBytes());
+    RUN(CastsToNarrowOffsets(false));
+    RUN(CastsToNarrowOffsets(true));
     RUN(CastsOfNestedValues());
     RUN(ListsOfValues());
   RUN(ComputedListsAreColumns());

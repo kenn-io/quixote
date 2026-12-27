@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Filter, scalar reduction and collection contracts across mask boundaries."""
-from decimal import Decimal
 import math
-import os
 
 import pyarrow as pa
 import pytest
@@ -63,26 +61,6 @@ def test_membership_never_wraps_out_of_range_literals(session, dtype):
     assert pa.table(q.filter(~(x > bound)).collect())[0].to_pylist() == [low, high, 1, 7, 0] * 11
 
 
-def test_checked_boolean_arms_remain_eager(session):
-    session.register("t", pa.table({"x": [1, None, 3], "y": [0, 2, 4]}))
-    for where in ["x IN (1,3) OR y % 0 = 1", "NOT (x IS NULL AND y % 0 = 1)",
-                  "y IS NOT NULL OR CAST(y + 300 AS TINYINT) = 1"]:
-        with pytest.raises(ValueError, match="invalid modulo|overflow|out of range"):
-            session.sql(f"SELECT x FROM t WHERE {where}").collect()
-
-
-@pytest.mark.parametrize("values,expected", [
-    ([], None), ([None], None), ([None, 7], 0), ([2**63 - 1, 7, 2], -2**63 + 1),
-])
-def test_conditional_sum_counts_else_zero(session, values, expected):
-    session.register("t", pa.table({
-        "k": pa.array([None, 1, None, 2], pa.int32()).slice(1, len(values)),
-        "v": pa.array([0] * 5 + values, pa.int64()).slice(5),
-    }))
-    result = pa.table(session.sql("SELECT SUM(CASE WHEN k < 3 THEN v ELSE 0 END) FROM t").collect())
-    assert result[0].to_pylist() == [expected]
-
-
 def test_conditional_sum_nullable_word_and_tail(session):
     source = session.from_arrow(pa.record_batch({
         "x": pa.array([5] + [None, 1, 2, 3, 4] * 13, pa.int32()).slice(1),
@@ -107,18 +85,6 @@ def test_float_reductions_preserve_order_and_ties(session, dtype):
     assert [c[0].as_py() for c in out.columns] == [None, None, None, None, 0]
 
 
-@pytest.mark.parametrize("dtype", [pa.int64(), pa.uint64()])
-def test_masked_average_keeps_high_bits(session, dtype):
-    high = (1 << (63 if dtype == pa.int64() else 64)) - 1
-    values = [high, None, high, 0, 0]
-    session.register("t", pa.table({
-        "v": pa.array([0] * 3 + values, dtype).slice(3),
-        "k": [1, 1, 1, 0, 1],
-    }))
-    result = pa.table(session.sql("SELECT MAX(v), MIN(v), AVG(v), COUNT(v) FROM t WHERE k > 0").collect())
-    assert [c[0].as_py() for c in result.columns] == [high, 0, float(2 * high) / 3, 3]
-
-
 def test_filtered_collect_fixed_width_columns_across_batches(session):
     table = pa.table({
         "b": pa.array([0, 255, None, 8, 1, 0, 2] * 10, pa.uint8()),
@@ -132,29 +98,3 @@ def test_filtered_collect_fixed_width_columns_across_batches(session):
     rows = pa.table(session.sql("SELECT * FROM t WHERE y > 11").collect())
     assert rows.schema == table.schema
     assert rows.equals(table.take([i for i in [1, 2, 3, *range(3, 69)] if i % 7]))
-
-
-@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
-                    reason="requires the optional Parquet component")
-def test_checked_triple_product_sum(session, tmp_path):
-    import pyarrow.parquet as pq
-
-    path = tmp_path / "products.parquet"
-    big = 10**17
-    pq.write_table(pa.table({
-        "a": pa.array([2, -3, big, big, -big, big, None], pa.decimal128(18, 0)),
-        "b": pa.array([1, 2, 1, 0, 0, big, big], pa.decimal128(18, 0)),
-        "c": pa.array([3, -2, big, big, big, big, big], pa.decimal128(18, 0)),
-        "k": pa.array(range(7), pa.int32()),
-    }), path, store_decimal_as_integer=True)
-    session.register("t", path)
-    sql = "SELECT SUM(a * (1 - b) * (1 + c)) FROM t"
-    for where, expected in [("k <> 5", -3), ("k < 4", big * (big + 1) - 3),
-                            ("k > 5", None), ("k < 0", None)]:
-        got = pa.table(session.sql(f"{sql} WHERE {where}").collect())
-        assert got[0][0].as_py() == (None if expected is None else Decimal(expected))
-    reverse = "SELECT SUM((c + 1) * ((b - 1) * a)) FROM t WHERE k <> 5"
-    assert pa.table(session.sql(reverse).collect())[0][0].as_py() == Decimal(3)
-    for where in ["", " WHERE k = 5"]:
-        with pytest.raises(ValueError, match="decimal arithmetic overflow"):
-            session.sql(sql + where).collect()

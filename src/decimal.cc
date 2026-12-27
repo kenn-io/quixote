@@ -196,6 +196,10 @@ bool DecimalSum::Get(Type type, Int128& value) const noexcept {
   const auto sign = low >> 127;
   if (high != (sign ? ~UInt128{0} : 0)) return false;
   value = std::bit_cast<Int128>(low);
+  if (const auto bits = type.integer_bits()) {
+    const auto half = Int128{1} << (bits - 1);
+    return type.is_unsigned_integer() ? value >= 0 && value < 2 * half : value >= -half && value < half;
+  }
   return FitsDecimal(value, type);
 }
 }  // namespace quixote::detail

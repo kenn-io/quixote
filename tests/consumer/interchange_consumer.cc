@@ -18,7 +18,8 @@ int main() {
            Type::LargeBinary().is_binary();
   }());
   auto list = Type::LargeList(Type::Int64);
-  CHECK(Type::Struct({{"xs", list}}).fields()[0].type.value_field().type == Type::Int64);
+  const auto item = Type::Struct({{"xs", list}});
+  CHECK(item.fields()[0].type.value_field().type == Type::Int64);
   int schemas = 0, arrays = 0;
   ArrowSchema schema{"l", "x", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr,
     [](ArrowSchema* p) { ++*static_cast<int*>(p->private_data); p->release = nullptr; }, &schemas};
