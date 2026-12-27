@@ -288,9 +288,15 @@ class GroupState {
     return slots_.empty() && distinct_bits_.empty() ? std::span<const int64_t>(keys_) : std::span<const int64_t>{};
   }
   bool CoversDistinct(const GroupState& other) const {
-    return !distinct_bits_.empty() && (other.size() == 0 ||
-        (!other.distinct_bits_.empty() && distinct_base_ == other.distinct_base_ &&
-         distinct_bits_.size() >= other.distinct_bits_.size()));
+    if (distinct_bits_.empty() || other.size() == 0) return !distinct_bits_.empty();
+    return !other.distinct_bits_.empty() && other.distinct_base_ >= distinct_base_ &&
+        WordsBefore(other) <= distinct_bits_.size() &&
+        other.distinct_bits_.size() <= distinct_bits_.size() - WordsBefore(other);
+  }
+  // How many words these arrays have before the first one of `other`, whose range they cover. Arrays with several blocks
+  // start at a multiple of a block, so their blocks lie on one another.
+  size_t WordsBefore(const GroupState& other) const {
+    return (uint64_t(other.distinct_base_) - uint64_t(distinct_base_)) / 64;
   }
   bool BufferDistinct(std::span<const Column>, uint64_t begin, uint64_t count, Selection, size_t row_limit);
   // Each context interns the texts of packed tuples and so does the merge.
@@ -310,8 +316,9 @@ class GroupState {
   void PruneOrderedRange(size_t begin, const SumFilter&);
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
+  // Arrays that start take `byte_limit` at most, and `wider_limit` when they become wider, if it is given.
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts, uint64_t input_rows = 0);
+                       size_t contexts, uint64_t input_rows = 0, std::optional<uint64_t> wider_limit = {});
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   // The keys of so many words of the bitmap, with their counts. `rows` is how many there are, if the caller has counted.
@@ -324,6 +331,7 @@ class GroupState {
   // goes on until it has enough keys. But it ends after so many words, so that others can help and a cancelled query stops
   // soon.
   static constexpr size_t kDenseStepWords = 64 * kDenseBlockWords;
+  // `begin` and `count` are words of these arrays. The arrays of the other can lack them.
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
@@ -523,6 +531,8 @@ class GroupState {
   bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit, size_t contexts, Read);
   // The arrays start with the groups that the hash table has.
   void StartDense(size_t words, bool blocks);
+  // Makes the arrays longer, and moves their first key down to `base`.
+  void WidenDense(int64_t base, size_t words, bool blocks);
   bool FitsCounters() const;
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;

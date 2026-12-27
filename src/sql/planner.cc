@@ -62,6 +62,8 @@ struct JoinInputs {
   Position pos{};
   bool was_full = false;  // written as FULL JOIN; WHERE needs fewer of its rows
   std::optional<Query> joined;
+  // The columns as the join made them. PlanUnnestJoin gives those of the relation other names and another order.
+  std::vector<ColumnRef> columns;
 };
 
 // ============================================================================
@@ -1311,12 +1313,13 @@ std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation
 }
 
 // Join the two inputs of an outer join (LEFT / RIGHT / FULL) or of a USING or NATURAL join. When it is
-// planned `again`, its columns keep their physical names.
-Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnRef>* again = nullptr) {
+// planned again, its columns keep their physical names.
+Relation PlanJoin(PlannerState& st, JoinInputs source) {
   Relation left = source.inputs[0], right = source.inputs[1];
   const struct { JoinType join_type; Position pos; } ref{*source.type, source.pos};
   const auto remember = [&](Relation out) {
     source.joined = out.query;
+    source.columns = out.columns;
     out.inputs = std::make_shared<const JoinInputs>(std::move(source));
     return out;
   };
@@ -1385,7 +1388,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
     for (const auto& up : pairs) {
       const auto& lc = left.columns[up.l_idx];
       const auto& rc = right.columns[up.r_idx];
-      std::string merged_p = again ? (*again)[out_cols.size()].physical : st.FreshCol("__c");
+      std::string merged_p = source.columns.empty() ? st.FreshCol("__c") : source.columns[out_cols.size()].physical;
       Expr l_cast = lc.untyped_null ? LitNull(up.common) : SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
       Expr r_cast = rc.untyped_null ? LitNull(up.common) : SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
       const bool merged_untyped = lc.untyped_null && rc.untyped_null;
@@ -1626,6 +1629,28 @@ struct PlacedConditions {
   std::vector<ExprAst> above;
 };
 
+// The names and the order of `known` for columns that are among them. A join that is planned again from its inputs has
+// those that it had before PlanUnnestJoin changed them.
+void KeepNames(std::vector<ColumnRef>& columns, const std::vector<ColumnRef>& known) {
+  const auto take = [](ColumnRef& c, const ColumnRef& from) {
+    c.folded_name = from.folded_name;
+    c.folded_qualifier = from.folded_qualifier;
+  };
+  if (std::ranges::equal(columns, known, {}, &ColumnRef::physical, &ColumnRef::physical)) {
+    for (size_t i = 0; i < columns.size(); ++i) take(columns[i], known[i]);
+    return;
+  }
+  std::unordered_map<std::string_view, size_t> places;
+  for (size_t i = 0; i < known.size(); ++i) places.emplace(known[i].physical, i);
+  const auto place = [&](const ColumnRef& c) {
+    const auto found = places.find(c.physical);
+    return found == places.end() ? known.size() : found->second;
+  };
+  std::ranges::stable_sort(columns, {}, place);
+  for (auto& c : columns)
+    if (const auto at = place(c); at < known.size()) take(c, known[at]);
+}
+
 // A condition goes below the join `rel` where that gives the same rows and no new error. Those in `later`
 // still have to hold further up, so they only tell which rows the join need not keep. An outer join
 // that keeps none becomes inner joins, which hold the conditions themselves.
@@ -1670,8 +1695,8 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     const auto& side = source.inputs[keeps[1] ? 1 : 0].columns;
     for (size_t i = 0; i < source.using_columns.size(); ++i) {
       const auto* c = ResolveColumn(side, "", source.using_columns[i], source.pos);
-      if (c->type == rel.columns[i].type && !c->untyped_null && !c->type.is_floating())
-        merged.emplace(rel.columns[i].physical, c->physical);
+      if (c->type == source.columns[i].type && !c->untyped_null && !c->type.is_floating())
+        merged.emplace(source.columns[i].physical, c->physical);
     }
   }
 
@@ -1719,6 +1744,7 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
       conditions->clear();
     }
     source = std::move(inner);
+    for (auto& input : source.inputs) KeepNames(input.columns, rel.columns);
   }
   return out;
 }
@@ -1742,8 +1768,9 @@ Relation PlanPlaced(PlannerState& st, const Relation& rel, PlacedConditions plac
   auto& [source, below, above] = placed;
   for (size_t side = 0; side < 2; ++side)
     if (!below[side].empty()) source.inputs[side] = FilterRelation(st, std::move(source.inputs[side]), std::move(below[side]));
-  Relation out = source.type ? PlanJoin(st, std::move(source), &rel.columns)
+  Relation out = source.type ? PlanJoin(st, std::move(source))
                              : PlanInnerJoins(st, std::move(source.inputs), std::move(source.on));
+  KeepNames(out.columns, rel.columns);
   for (const auto& p : above) out.query = out.query.Filter(BindCondition(st, p, out.columns));
   return out;
 }
@@ -1758,7 +1785,11 @@ Relation FilterRelation(PlannerState& st, Relation rel, std::vector<ExprAst> pre
     std::vector<ExprAst> above;
     for (auto& p : preds)
       (IsNonThrowingBound(rel.columns, BindCondition(st, p, rel.columns)) ? conditions : above).push_back(std::move(p));
-    if (above.size() < preds.size()) rel = PlanInnerJoins(st, joins->inputs, std::move(conditions));
+    if (above.size() < preds.size()) {
+      Relation again = PlanInnerJoins(st, joins->inputs, std::move(conditions));
+      KeepNames(again.columns, rel.columns);
+      rel = std::move(again);
+    }
     preds = std::move(above);
   }
   for (const auto& p : preds) rel.query = rel.query.Filter(BindCondition(st, p, rel.columns));

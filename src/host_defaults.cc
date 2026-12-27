@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "host_defaults.h"
+#include "made_once.h"
 #include "page_heap.h"
 #include "quixote/runtime.h"
 
@@ -272,7 +273,7 @@ uint64_t DetectHostPhysicalMemory() {
 }  // namespace
 
 std::size_t ThreadCacheBytes() {
-  static const std::size_t known = [] {
+  return MadeOnce([] {
     uint64_t bytes = 0;
 #if defined(__APPLE__)
     // Of the fast cores.
@@ -285,8 +286,7 @@ std::size_t ThreadCacheBytes() {
     if (const long found = sysconf(_SC_LEVEL2_CACHE_SIZE); found > 0) bytes = static_cast<uint64_t>(found);
 #endif
     return bytes ? static_cast<std::size_t>(std::clamp<uint64_t>(bytes, 256 << 10, 4 << 20)) : std::size_t{1} << 20;
-  }();
-  return known;
+  });
 }
 
 std::vector<std::size_t> ParseCpuList(std::string_view text) {
@@ -320,7 +320,7 @@ std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> cac
 }
 
 std::size_t LastCacheBytes(std::size_t threads) {
-  static const std::vector<std::size_t> caches = [] {
+  return LastCacheBytes(threads, MadeOnce([] {
 #ifdef __linux__
     return DetectLastCaches();
 #else
@@ -338,8 +338,7 @@ std::size_t LastCacheBytes(std::size_t threads) {
 #endif
     return found;
 #endif
-  }();
-  return LastCacheBytes(threads, caches);
+  }));
 }
 
 CgroupPaths ParseProcSelfCgroup(std::string_view content) {

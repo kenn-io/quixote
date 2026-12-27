@@ -1070,6 +1070,108 @@ void DenseCountsAfterASmallBatch() {
   }
 }
 
+// Later keys can lie outside of the arrays. These become wider at either end, as long as there are enough groups for the
+// new range, and lose no row. Then they still take the narrow arrays of another context.
+void DenseCountsGrowWithTheRange() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}}};
+  struct Step { int64_t first, step, keys; };
+  // The first range is small, and its keys lie in one block of 65,536 or across two, or it already has several blocks.
+  for (const Step first : {Step{1'000'074'000, 1, 8000}, {1'000'074'000, 25, 8000}, {60, 1, 8000}, {60, 25, 8000}}) {
+    for (const size_t contexts : {1, 64}) for (const int aggregates : {0, 1, 2}) {
+      const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, aggregates == 0 ? std::vector<Expr>{} :
+          std::vector<Expr>{aggregates == 1 ? CountRows() : Col("v").Count()});
+      const auto ledger = std::make_shared<MemoryLedger>();
+      auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
+      BudgetResource resource(budget);
+      {
+        GroupState groups(&resource, plan, &resource), narrow(&resource, plan, &resource);
+        std::map<int64_t, int64_t> expected;
+        // The keys come in no order. Each third value is NULL.
+        const auto add = [&](GroupState& to, const Step& s, int times = 1) {
+          std::vector<Cell> keys, values;
+          for (int64_t i = 0; i < s.keys; ++i) {
+            keys.push_back(s.first + i * 607 % s.keys * s.step);
+            values.push_back(i % 3 == 2 ? Cell{} : Cell{1});
+            expected[*keys.back()] += aggregates == 2 && i % 3 == 2 ? 0 : times;
+          }
+          const auto batch = FixtureBatch(schema, {std::move(keys), std::move(values)});
+          auto columns = std::vector<Column>(Columns(batch).begin(), Columns(batch).end());
+          columns[0].validity = {};
+          for (int i = 0; i < times; ++i)
+            CHECK(to.AccumulateDense(columns, 0, s.keys, {}, 16 << 20, contexts));
+        };
+        for (auto* to : {&groups, &narrow}) {
+          add(*to, first);
+          // One key has more rows than 16 bits can count.
+          add(*to, {first.first, 0, 100}, 1500);
+        }
+        const auto words = groups.DistinctWords();
+        add(groups, {first.first + 200'000, 20, 8009});
+        const auto wider = groups.DistinctWords();
+        add(groups, {first.first - 150'000, 16, 7993});
+        add(groups, first);
+        CHECK(words < wider && wider < groups.DistinctWords() && groups.size() == expected.size());
+        CHECK(groups.CoversDistinct(narrow) && !narrow.CoversDistinct(groups));
+        groups.MergeDistinctWords(narrow, 0, 3000);
+        groups.MergeDistinctWords(narrow, 3000, groups.DistinctWords() - 3000);
+        const auto batch = groups.EmitDistinct(budget, 0, groups.DistinctWords());
+        Rows rows;
+        for (const auto& [key, count] : expected) rows.push_back(aggregates ? std::vector<Cell>{key, count} : std::vector<Cell>{key});
+        CHECK(SortedRows(Table::FromBatches(batch.schema(), {batch})) == rows);
+      }
+      CHECK(ledger->stats().working_live_bytes == 0);
+    }
+  }
+}
+
+// Wider arrays must be worth their memory, and there must be room for them. Without them every group is still there.
+void DenseCountsStayNarrow() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  for (const size_t contexts : {1, 64}) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+    BudgetResource resource(budget);
+    // Starts arrays for 8,000 keys from `from`, and says whether they take the others.
+    const auto takes = [&](int64_t from, const std::vector<Cell>& others, uint64_t wider_limit = 4 << 20, size_t held = 0) {
+      GroupState groups(&resource, plan, &resource);
+      const auto add = [&](const std::vector<Cell>& keys, uint64_t limit, std::optional<uint64_t> wider = {}) {
+        const auto batch = FixtureBatch(schema, {keys});
+        auto column = Columns(batch)[0];
+        column.validity = {};
+        return groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, limit, contexts, 0, wider);
+      };
+      std::vector<Cell> keys;
+      for (int64_t i = 0; i < 8000; ++i) keys.push_back(from + i * 607 % 8000 * 25);
+      // The limit for arrays that start is just enough for these.
+      CHECK(add(keys, 600 << 10) && groups.size() == 8000);
+      const auto words = groups.DistinctWords();
+      bool taken = false;
+      {
+        std::pmr::vector<std::byte> block(held, &resource);
+        try { taken = add(others, 600 << 10, wider_limit); }
+        catch (const EngineError& e) { CHECK(held && e.code() == ErrorCode::ResourceLimit); }
+      }
+      CHECK(taken ? groups.DistinctWords() > words : groups.DistinctWords() == words && groups.size() == 8000);
+      if (!taken) {
+        const auto batch = groups.EmitDistinct(budget, 0, words);
+        CHECK(batch.num_rows() == 8000);
+      }
+      return taken;
+    };
+    CHECK(takes(0, {300'001, 300'000}) && takes(0, {-1, 5}));
+    // The keys only grow. Contexts that append them need no arrays and no merge.
+    CHECK(!takes(0, {300'000, 300'000, 300'001}));
+    // Too few keys for the range are not worth it, and neither are two of them far away.
+    CHECK(!takes(0, {1'040'001, 1'040'000}) && !takes(0, {100'000'000'000, 5}));
+    CHECK(!takes(0, {INT64_MAX, INT64_MIN}) && !takes(INT64_MAX - 200'000, {5, 4}));
+    CHECK(!takes(0, {300'001, 300'000}, 1 << 20));
+    // The memory can also be gone before the arrays get it.
+    CHECK(!takes(0, {300'001, 300'000}, 4 << 20, budget->state()->Available() - (contexts == 1 ? 700 << 10 : 40 << 10)));
+  }
+}
+
 // Arrays take memory for every key in the range. Two keys far apart must not get any, however many rows they have. Keys
 // that go on filling a range get them as soon as there are enough.
 void DenseCountsNeedEnoughGroups() {
@@ -5139,6 +5241,8 @@ int main(int argc, char** argv) {
     RUN(CountsStayWithoutMemoryForATable());
     RUN(DenseCountPartials());
     RUN(DenseCountsAfterASmallBatch());
+    RUN(DenseCountsGrowWithTheRange());
+    RUN(DenseCountsStayNarrow());
     RUN(DenseCountsNeedEnoughGroups());
     RUN(DenseCountsNeverTakeANullKey());
     RUN(DenseCountsNeverTakeALargeCount());
