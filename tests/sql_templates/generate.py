@@ -15,13 +15,14 @@ import itertools
 import math
 from pathlib import Path
 import random
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search", "pairs_of_types", "join_names"]
+TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search", "pairs_of_types", "join_names", "names"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
@@ -68,15 +69,19 @@ class File:
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
         self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
 
-    def query(self, sql, names=None, rows=None):
-        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
-        ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
+    def query(self, sql, names=None, rows=None, whole="int32"):
+        """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others. A number such as 1
+        is an INTEGER there and a BIGINT here, so a query with such numbers and no INTEGER of its own has `whole` = "int64"."""
+        outside = sql
+        while outside != (outside := re.sub(r"\([^()]*\)", "", outside)):
+            pass
+        ordered = "ORDER BY" in outside
         if rows is None and self.duckdb:
             answer = self.duckdb.sql(sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
             # DuckDB adds up whole numbers in 128 bits.
-            names = names or differ((name, "int64" if sums else kind) for (name, kind), sums in zip(theirs, wide))
+            names = names or differ((name, "int64" if sums else whole if kind == "int32" else kind) for (name, kind), sums in zip(theirs, wide))
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
             rows = ["  ".join(map(text, row)) for row in rows]
