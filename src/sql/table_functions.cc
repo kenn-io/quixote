@@ -86,7 +86,8 @@ Digits DigitsOf(std::string_view number) {
   return out.digits.empty() ? Digits{} : out;
 }
 
-// The value of a literal or a typed NULL.
+}  // namespace
+
 Value ValueOf(const Expr& literal) {
   const auto& node = detail::ExprAccess::Get(literal);
   if (node.op == detail::Op::TypedNull) return Value::Null(node.type);
@@ -94,6 +95,7 @@ Value ValueOf(const Expr& literal) {
   return detail::ValueAccess::Make(node.type, node.value, node.type.has_byte_offsets() ? node.name : std::string());
 }
 
+namespace {
 // A constant as a literal, or as a typed NULL.
 Expr Evaluate(const PlannerState& st, const std::string& what, const BoundVal& value, Position pos) {
   try {
