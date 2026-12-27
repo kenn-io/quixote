@@ -96,19 +96,22 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
-Four forms can fail all the same. A larger type avoids it for a sum that does not fit,
-`TRY_CAST` for a cast, and `a // nullif(b, 0)` for a division by zero:
+There is no error for a row that a filter or the branches of a `CASE` leave out, as long as only
+plain nested selects lie between them and the value. In these forms there can be one. A larger
+type avoids it for a sum that does not fit, `TRY_CAST` for a cast, and `a // nullif(b, 0)` for a
+division by zero:
 
 - A filter above a subquery with a `UNION`, `DISTINCT`, `GROUP BY` or `ORDER BY` can come too
   late for what the subquery computes, such as a cast or a division. Put the filter inside of
   the subquery. If `s` is a number only where `g = 0`, then
   `SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
-  `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works.
-- A condition is tested as soon as the tables that it reads are joined. So it can fail on a
-  row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
-- A subquery that sorts, has a `UNION ALL` or gives `a + b > 0` can compute this for all its
-  rows, also for those that a join outside of it drops.
+  `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works. An integer that does not fit after
+  `+`, `-` or `*` is rarely an error there. It can be one with `DISTINCT`, or if a key of the
+  grouping or the filter reads a text that the subquery computes, such as `upper(s)`.
+- A join, or an `IN` or `EXISTS` with a subquery, can come too late for all that a subquery
+  computes, also for a plain one. In a plain subquery, an integer that does not fit after `+`,
+  `-` or `*` is no error, unless a condition reads it. A condition is tested as soon as the
+  tables that it reads are joined, so it can fail on a row that a later join would drop.
 - A `CASE` around a column that a subquery computes can come too late.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
