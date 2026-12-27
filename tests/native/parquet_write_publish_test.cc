@@ -242,6 +242,18 @@ void OnlyForTheOwner() {
 #endif
 }
 
+// A link into a folder that this user may not enter. Only the link is replaced.
+void ALinkIntoAPrivateFolder() {
+  if (::geteuid() == 0) return;  // Nobody keeps that user out.
+  const Files files, other;
+  other.Write(1, false);
+  std::filesystem::create_symlink(other.path, files.path);
+  CHECK(::chmod(other.dir.c_str(), 0) == 0);
+  const auto error = files.Error(2, true);
+  CHECK(::chmod(other.dir.c_str(), 0700) == 0 && error.empty());
+  CHECK(files.Mode() == 0600 && files.Holds(2) && other.Holds(1));
+}
+
 void WithoutHardLinks() {
   const Files files;
   link_fails = EPERM;
@@ -265,6 +277,7 @@ int main() {
   Permissions();
   Groups();
   OnlyForTheOwner();
+  ALinkIntoAPrivateFolder();
   WithoutHardLinks();
 #endif
 }
