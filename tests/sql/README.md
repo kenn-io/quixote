@@ -68,6 +68,19 @@ uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tes
 uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
 ```
 
+## Tests that a program writes
+
+A test for each of twenty types or for two hundred conditions would be a long file of copies. Such tests come from templates in
+`tests/sql_templates`. Python writes the files, with the answers of its own arithmetic or of DuckDB, and `sqltest` runs them like
+the files here. They are not in the repository, and the same seed gives the same files.
+
+```sh
+uv run --no-sync python tests/sql_templates/generate.py build/generated-sql
+build/dev/sqltest --stress build/generated-sql
+```
+
+A test here is an example that a person reads. A template is for combinations.
+
 ## What a file can say
 
 Each file starts with an empty database. A line that begins with `#` is a comment.
@@ -121,6 +134,15 @@ SELECT s IS NULL AS missing, count(*) AS n FROM t GROUP BY 1
 missing boolean  n int64
 false            1
 true             1
+```
+
+**`query same`** has no answer. `sqltest` runs the query once in a plain way, with one thread and much memory, and all other runs
+have to agree with that. It finds what goes wrong between threads and on disk, and not an answer that is always wrong. So it is
+for tests that a program writes, and not for a file in this folder.
+
+```text
+query same
+SELECT s, sum(i) AS total FROM t GROUP BY s
 ```
 
 **`foreach`** repeats the tests up to `endloop`, once with each value in the place of `${name}`. A value with spaces stands in
