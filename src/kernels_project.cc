@@ -182,6 +182,44 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
   });
   return selected;
 }
+
+using Conditions = std::pmr::vector<const BoundExpr*>;
+
+// Narrow() for several conditions after one has failed. That matters only for a row that all the others let through. So
+// such a row stays until they are tested, and then the condition fails after all.
+uint64_t NarrowAgain(KernelScratch& scratch, const Conditions& conditions, std::span<const Column> input,
+                     uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active) {
+  for (const auto* condition : conditions) {
+    if (!active) return 0;
+    if (!CanFailOnAnyRow(*condition)) {
+      active = Narrow(scratch, *condition, input, begin, count, rows, active, false);
+      continue;
+    }
+    scratch.next = 0;
+    const auto passes = Evaluate(scratch, *condition, input, begin, count, Selection{std::span<const uint32_t>(rows, active)});
+    uint64_t kept = 0;
+    for (uint64_t i = 0; i < active; ++i) {
+      const auto row = rows[i];
+      rows[kept] = row;
+      kept += (passes.errors && bits::GetBit(passes.errors, row)) || (IsValid(passes, row) && ReadLane(passes, row) != 0);
+    }
+    active = kept;
+  }
+  for (const auto* condition : conditions)
+    if (active && CanFailOnAnyRow(*condition)) active = Narrow(scratch, *condition, input, begin, count, rows, active, false);
+  return active;
+}
+
+// The parts of the condition that can fail on a row, or those that cannot.
+void AddConditions(const BoundExpr& condition, bool can_fail, Conditions& conditions) {
+  CheckStack();
+  if (condition.op == Op::And) {
+    AddConditions(*condition.left, can_fail, conditions);
+    AddConditions(*condition.right, can_fail, conditions);
+  } else if (CanFailOnAnyRow(condition) == can_fail) {
+    conditions.push_back(&condition);
+  }
+}
 }  // namespace
 
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
@@ -207,9 +245,25 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
     if (!active) return {};
     all = active == count;
   }
-  for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
-    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), active, all);
-    if (!active) break;
+  auto rest = predicates.subspan(prefix ? prefix->predicates : ranges.predicates);
+  for (; active && !rest.empty(); rest = rest.subspan(1)) {
+    const auto& predicate = *rest.front();
+    // Whether another condition can still drop a row on which this one fails.
+    const bool others = rest.size() > 1 || predicate.op == Op::And;
+    Conditions conditions(scratch.slots.get_allocator().resource());
+    std::pmr::vector<uint32_t> before(conditions.get_allocator().resource());
+    if (others && !all && CanFailOnAnyRow(predicate)) before.assign(selection.begin(), selection.begin() + active);
+    try {
+      active = Narrow(scratch, predicate, input, begin, count, selection.data(), active, all);
+    } catch (const EngineError& error) {
+      // Only an error about a value depends on the row. Those that cannot fail go first now, as they are quicker.
+      if (error.code() != ErrorCode::Invalid || !others || (!all && before.empty())) throw;
+      if (all) std::iota(selection.begin(), selection.begin() + active, uint32_t{0});
+      else std::ranges::copy(before, selection.begin());
+      for (const bool can_fail : {false, true})
+        for (const auto& condition : rest) AddConditions(*condition, can_fail, conditions);
+      return {selection.data(), NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active)};
+    }
     all = active == count;
   }
   return {selection.data(), active};

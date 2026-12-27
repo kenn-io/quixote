@@ -160,6 +160,25 @@ void EveryStepGetsItsRowsBack(const Batch& rows) {
     CheckRows(got, step.rows, step.name);
     if (!runtime->stats().total_spilled_bytes) throw std::runtime_error(step.name + ": nothing went to disk");
   }
+
+  // Where the values decide themselves which row is first. With much memory, tests/sql_templates/nested_keys.py compares such
+  // queries with DuckDB. These limits are between too little and enough without a disk: 116 to 225, 266 to 437 and 225 to 1180 KiB.
+  const struct { std::string sql; uint64_t limit; } ordered[]{
+      {"SELECT i, l FROM t ORDER BY l, i", 160 << 10}, {"SELECT i, s, x FROM t ORDER BY s DESC, x, i", 340 << 10},
+      {"SELECT i % 700 AS k, min(l) AS a, max(l) AS b, min(s) AS c, max(s) AS d FROM t GROUP BY 1", 500 << 10}};
+  for (const auto& [sql, limit] : ordered) {
+    const auto answer = [&](uint64_t memory, bool spills) {
+      const auto runtime = MakeTestRuntime({3, 1, 64 << 20, directory.path});
+      Session session(runtime, memory);
+      session.RegisterTable("t", table);
+      const auto rows = ShowRows(session.Sql(sql).Collect());
+      if ((runtime->stats().total_spilled_bytes > 0) != spills) throw std::runtime_error(sql + ": it went to disk, or did not");
+      return rows;
+    };
+    auto usual = answer(32 << 20, false), got = answer(limit, true);
+    if (sql.find("ORDER BY") == std::string::npos) std::ranges::sort(usual), std::ranges::sort(got);
+    CheckRows(got, usual, sql);
+  }
 }
 }  // namespace
 

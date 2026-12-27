@@ -970,14 +970,13 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   return bound;
 }
 
-// Whether 2^40 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
-static bool SumAlwaysFits(const BoundExpr& e, int depth = 0) {
-  if (e.type.integer_bits() && e.type.integer_bits() <= 16) return true;
-  if (depth < 4 && e.op == Op::Cast && e.left->type.integer_bits()) return SumAlwaysFits(*e.left, depth + 1);
-  if (depth < 4 && e.op == Op::IfElse) return SumAlwaysFits(*e.right, depth + 1) && SumAlwaysFits(*e.otherwise, depth + 1);
-  constexpr int64_t kMost = int64_t{1} << 23;
-  if (e.op == Op::Literal && e.type.integer_bits()) return e.value <= kMost && e.value >= (e.type.is_unsigned_integer() ? 0 : -kMost);
-  return false;
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
+bool CanOverflow(const BoundExpr& e);
+// Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
+bool SumAlwaysFits(const BoundExpr& e) {
+  if (!e.type.integer_bits()) return false;
+  const auto [least, most] = IntegerBounds(e);
+  return least >= -(Int128{1} << 16) && most <= Int128{1} << 16;
 }
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
@@ -2050,6 +2049,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
     result->nullable = binding.field.nullable = left.field.nullable || try_cast;
     binding.field.name = (node.op == Op::Cast ? (try_cast ? "try_cast(" : "cast(") : "negate(") + left.field.name + ")";
+    result->can_overflow = CanOverflow(*result);
     return binding;
   }();
   if (node.op == Op::Not || node.op == Op::IsNull || node.op == Op::IsNotNull)
@@ -2144,6 +2144,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                          node.op == Op::Modulo ? " % " : node.op == Op::IntDivide ? " // " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
                          node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
     binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
+    result->can_overflow = CanOverflow(*result);
     return binding;
   }();
 }
@@ -2314,6 +2315,22 @@ std::pair<Int128, Int128> IntegerRange(const Type& type) {
   const auto half = Int128{1} << (type.integer_bits() - 1);
   return type.is_unsigned_integer() ? std::pair{Int128{0}, 2 * half - 1} : std::pair{-half, half - 1};
 }
+// What +, -, * and unary minus can give before the result has to fit its type.
+template <class BoundsOf>
+std::pair<Int128, Int128> ResultBounds(const BoundExpr& e, const BoundsOf& bounds) {
+  const auto a = bounds(*e.left);
+  if (e.op == Op::Negate) return {-a.second, -a.first};
+  const auto b = bounds(*e.right);
+  if (e.op == Op::Add) return {a.first + b.first, a.second + b.second};
+  if (e.op == Op::Subtract) return {a.first - b.second, a.second - b.first};
+  // The product of two UInt64 can be too large even for 128 bits with a sign.
+  const auto times = [](Int128 x, Int128 y) {
+    Int128 product;
+    return __builtin_mul_overflow(x, y, &product) ? ((x < 0) == (y < 0) ? Int128{1} : Int128{-1}) << 126 : product;
+  };
+  const auto products = {times(a.first, b.first), times(a.first, b.second), times(a.second, b.first), times(a.second, b.second)};
+  return {std::min(products), std::max(products)};
+}
 // What an integer can be. It looks at the last operator alone, because the caller visits all of them.
 std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
   if (const auto value = LiteralInteger(e)) return {*value, *value};
@@ -2322,6 +2339,40 @@ std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
     return {e.type.is_unsigned_integer() ? Int128{0} : -most, most};
   }
   return IntegerRange(e.type);
+}
+// The least and the greatest value that an integer expression can have, by its types and literals. Every operator below it
+// fails if it leaves its type. So this looks only a few operators deep, as the binding asks for each of them.
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
+  const auto type = IntegerRange(e.type);
+  if (const auto value = LiteralInteger(e)) return {*value, *value};
+  if (depth == 4) return type;
+  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1); };
+  const auto within = [&](Int128 least, Int128 most) { return std::pair{std::max(least, type.first), std::min(most, type.second)}; };
+  switch (e.op) {
+    case Op::Modulo: return PossibleRange(e);
+    case Op::Cast: {
+      if (!e.left->type.integer_bits()) return type;
+      const auto from = of(*e.left);
+      return within(from.first, from.second);
+    }
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: {
+      const auto [least, most] = ResultBounds(e, of);
+      return within(least, most);
+    }
+    case Op::IfElse: {
+      if (!e.right->type.integer_bits() || !e.otherwise->type.integer_bits()) return type;
+      const auto a = of(*e.right), b = of(*e.otherwise);
+      return {std::min(a.first, b.first), std::max(a.second, b.second)};
+    }
+    default: return type;
+  }
+}
+bool CanOverflow(const BoundExpr& e) {
+  if (e.op != Op::Add && e.op != Op::Subtract && e.op != Op::Multiply && e.op != Op::Negate) return false;
+  if (!e.type.integer_bits()) return false;
+  const auto [least, most] = ResultBounds(e, [](const BoundExpr& part) { return IntegerBounds(part); });
+  const auto type = IntegerRange(e.type);
+  return least < type.first || most > type.second;
 }
 bool NeverZero(const BoundExpr& expr) {
   const auto& e = WithoutIntegerCasts(expr);
@@ -2363,12 +2414,13 @@ bool DecimalCanFail(const BoundExpr& e) {
 }
 }  // namespace
 
-bool OperatorCanFail(const BoundExpr& e) {
+bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
   if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
-    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: case Op::Divide:
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
+    case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::IfElse: case Op::SimpleCase: case Op::NullIf: case Op::Between: case Op::InExprs:
@@ -2399,16 +2451,38 @@ bool OperatorCanFail(const BoundExpr& e) {
   }
 }
 
-bool CanFailOnAnyRow(const BoundExpr& e) {
+bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
   // The operand of another operator, unlike a result, is not stored as text.
-  const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e) : IsComputed(e) &&
+  const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
        e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
        (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
-  return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
-         (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
-         std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+  return fails || (e.left && CanFailOnAnyRow(*e.left, overflow)) || (e.right && CanFailOnAnyRow(*e.right, overflow)) ||
+         (e.otherwise && CanFailOnAnyRow(*e.otherwise, overflow)) ||
+         std::ranges::any_of(e.fields, [&](const auto& field) { return CanFailOnAnyRow(*field, overflow); });
+}
+
+std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const BoundExpr>& expr,
+    const std::vector<std::shared_ptr<const BoundExpr>>& columns, bool nullable, ExprCopies& copies) {
+  CheckStack();
+  if (!expr) return {};
+  if (expr->op == Op::Column) return columns[expr->column];
+  if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
+  auto copy = std::make_shared<BoundExpr>(*expr);
+  copy->nullable = copy->nullable || nullable;
+  copy->left = ReplaceColumns(expr->left, columns, nullable, copies);
+  copy->right = ReplaceColumns(expr->right, columns, nullable, copies);
+  copy->otherwise = ReplaceColumns(expr->otherwise, columns, nullable, copies);
+  for (auto& field : copy->fields) field = ReplaceColumns(field, columns, nullable, copies);
+  copies.emplace(expr.get(), copy);
+  return copy;
+}
+
+bool MayOverflow(const BoundExpr& e) {
+  CheckStack();
+  return e.can_overflow || (e.left && MayOverflow(*e.left)) || (e.right && MayOverflow(*e.right)) ||
+         (e.otherwise && MayOverflow(*e.otherwise)) || std::ranges::any_of(e.fields, [](const auto& field) { return MayOverflow(*field); });
 }
 
 bool MakesSeries(const BoundExpr& e) {
@@ -2452,17 +2526,18 @@ namespace {
 // They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
 // of some nested selects uses a column twice, every level doubles the work.
 struct ExprWalk {
-  struct Seen { uint64_t nodes; bool can_fail; };
+  struct Seen { uint64_t nodes; bool can_fail, can_overflow; };
   std::unordered_map<const BoundExpr*, Seen> seen;
   Seen Of(const BoundExpr& e) {
     CheckStack();
     if (const auto known = seen.find(&e); known != seen.end()) return known->second;
-    Seen all{1, OperatorCanFail(e)};
+    Seen all{1, OperatorCanFail(e, Overflow::MayHide), e.can_overflow};
     const auto add = [&](const auto& part) {
       if (!part) return;
       const auto one = Of(*part);
       all.nodes = std::min(all.nodes + one.nodes, uint64_t{1} << 62);
       all.can_fail |= one.can_fail;
+      all.can_overflow |= one.can_overflow;
     };
     add(e.left); add(e.right); add(e.otherwise);
     for (const auto& field : e.fields) add(field);
@@ -2500,7 +2575,8 @@ constexpr uint64_t kRepeatedNodes = 256, kMostRepeated = uint64_t{1} << 18;
 // The same columns, but with what they compute in a stage of its own, so that expressions read the
 // results. The stage computes every row, also those that a CASE or a filter above it would skip.
 // So what can fail on a row stays an expression, and only the parts of it that cannot fail go into
-// the stage. Nothing if there are none.
+// the stage. An integer overflow alone is no reason for that if it is in a whole column: the query
+// says itself that it is computed for all rows here. Nothing if there is nothing to compute.
 std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
   ExprWalk walk;
   auto inner = input;
@@ -2516,7 +2592,7 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
     inner.schema.fields.push_back({std::to_string(slot), value->type, value->nullable});
     return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, value->type, value->nullable, slot});
   };
-  const auto read = [&](auto& self, const std::shared_ptr<const BoundExpr>& e) -> std::shared_ptr<const BoundExpr> {
+  const auto read = [&](auto& self, const std::shared_ptr<const BoundExpr>& e, bool whole) -> std::shared_ptr<const BoundExpr> {
     CheckStack();
     if (!e || e->op == Op::Literal || e->op == Op::TypedNull) return e;
     if (const auto known = above.find(e.get()); known != above.end()) return known->second;
@@ -2525,22 +2601,22 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
       auto& column = columns[e->column];
       if (!column) column = emit(e);
       result = column;
-    } else if (!walk.Of(*e).can_fail) {
+    } else if (const auto seen = walk.Of(*e); !seen.can_fail && (!seen.can_overflow || whole)) {
       result = emit(e);
       computes = true;
     } else {
       auto copy = std::make_shared<BoundExpr>(*e);
-      copy->left = self(self, e->left);
-      copy->right = self(self, e->right);
-      copy->otherwise = self(self, e->otherwise);
-      for (auto& field : copy->fields) field = self(self, field);
+      copy->left = self(self, e->left, false);
+      copy->right = self(self, e->right, false);
+      copy->otherwise = self(self, e->otherwise, false);
+      for (auto& field : copy->fields) field = self(self, field, false);
       result = std::move(copy);
     }
     above.emplace(e.get(), result);
     return result;
   };
   std::vector<std::shared_ptr<const BoundExpr>> values;
-  for (const auto& value : input.values) values.push_back(read(read, value));
+  for (const auto& value : input.values) values.push_back(read(read, value, true));
   if (!computes) return {};
   auto outer = StageInput(inner);
   outer.schema = input.schema;

@@ -19,6 +19,8 @@ STEPS = [
     ("abs((k + k) % 1000) // 3 + CAST(k % 100 AS TINYINT) + k % nullif(k % 7, 0)", after(lambda k: 2 * k % 1000 // 3 + k % 100 + k % (k % 7) if k % 7 else None)),
     # These give NaN or infinity where they have no result.
     ("k + sign(sqrt(k) + ln(k) + log10(k) + log2(k) + exp(k) + power(k, 2))", [1 + LEVELS, 2 + LEVELS, 3 + LEVELS])]
+# With another step between the selects: the sum can overflow, so it moves above the join, and a condition goes below the UNION ALL.
+BETWEEN = ["SELECT a.k + a.k AS k, a.x FROM ({}) AS a JOIN t AS b ON b.x = a.x", "SELECT a.k + a.k AS k, a.x FROM ({}) AS a UNION ALL SELECT k, x FROM t WHERE x > 5"]
 # After 12 levels of k + k. That is enough to give the column a stage of its own.
 OPERATORS = [
     ("SELECT sum(k) AS a, max(k + k) AS b FROM c12", [(6 * 2**12, 6 * 2**12)]),
@@ -44,6 +46,9 @@ def columns(from_file, file):
     for step, numbers in STEPS:
         for query in (nested(f"SELECT {step} AS k FROM {{}}", "t", f"SELECT k FROM c{LEVELS}"), f"SELECT {step} AS k FROM (" * LEVELS + "SELECT k FROM t" + ") t" * LEVELS):
             file.query(query, ["k int64"], [(k,) for k in numbers])
+    for level in BETWEEN:
+        query = functools.reduce(lambda below, _: level.format(below), range(40), "SELECT k, x FROM t")
+        file.query(f"SELECT k FROM ({query}) AS q WHERE k > 0 AND x < 3", ["k int64"], [(k * 2**40,) for k in (1, 2, 3)])
     for last, rows in OPERATORS:
         file.query(nested("SELECT k + k AS k, x FROM {}", "t", last, 12), ["a int64", "b int64"], rows)
     can_fail = "(SELECT k, x, 10 % x AS r FROM t)"

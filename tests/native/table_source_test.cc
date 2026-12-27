@@ -1602,10 +1602,11 @@ void SkippingRowsKeepsTheAnswer() {
       if (Values(session.Sql(page).Collect()) != Values(memory.Sql(page).Collect()))
         throw std::runtime_error("differs: " + page);
     }
-    // Rows 0 to 94 have text that is no number. The filter on it comes first, so
-    // the query fails, however few rows the source would like to send.
+    // Rows 0 to 94 have text that is no number. That counts only if no other
+    // condition drops them, whether the source sends them or not.
+    CHECK(Values(session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 95").Collect()) == std::vector<Cell>{5});
     Fails(ErrorCode::Invalid, [&] {
-      (void)session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 95").Collect();
+      (void)session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 94").Collect();
     });
     // What the source sent, so that the answers above are not those of a source that ignores every hint.
     const auto sent = [&](const std::string& where) {

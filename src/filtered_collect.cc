@@ -253,6 +253,7 @@ class FilteredCollect {
     const auto& right = input[expr.right->column];
     const auto* x = left.values.data() + (left.offset + local.begin) * 8;
     const auto* y = right.values.data() + (right.offset + local.begin) * 8;
+    CheckMaskedSums(expr, x, y, count, local.masks.data());
     const auto free = kOutputRows - local.filled;
     if (selected > free) {
       uint64_t needed = free;

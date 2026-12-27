@@ -19,6 +19,11 @@ def column(session, sql):
     return pa.table(session.sql(sql).collect()).column(0).to_pylist()
 
 
+def test_sql_text_that_is_written_out_has_no_limit(session):
+    # Nothing has to be computed for it.
+    assert column(session, LAG.format("'" + "x" * 17_000_000 + "'")) == [17_000_000, 1]
+
+
 def test_sql_constant_beyond_a_lower_limit_of_the_session():
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit=4 << 20) as small:
         small.register("t", T)

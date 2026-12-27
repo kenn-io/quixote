@@ -133,6 +133,8 @@ class ColumnReader {
   // number of rows is that of the whole chunk, some of which may be PLAIN.
   bool MostlyDistinct() const { return entry_filters_ && dictionary_size_ > filter_rows_ / 4 * 3; }
   Column DictionaryEntries(std::span<const uint32_t> ids) const;
+  // The texts of `count` rows that were read as IDs. The rows that are not in `selection` have no bytes.
+  Column EntriesOfRows(const Column& ids, std::span<const uint32_t> selection, uint32_t count) const;
   bool CanFilterStrings() const {
     if (entry_filters_) return dictionary_indices_ && !MostlyDistinct();
     return !string_filters_.empty() && (dictionary_indices_ || plain_strings_ || delta_strings_);
