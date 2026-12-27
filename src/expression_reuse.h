@@ -19,8 +19,8 @@ namespace quixote::detail {
 // Nothing is computed that would not be computed otherwise, and a kept result carries the errors of
 // its rows as any other does. So every row and every error stay the same.
 //
-// A filter and the outputs of its stage share nothing, because the outputs see only the rows that
-// pass the filter.
+// The outputs of a stage see only the rows that pass its filter. If a predicate was evaluated for all rows of a batch, they
+// can read its parts all the same. See KeptResults::StartBatch.
 class RepeatedParts {
  public:
   // Nothing if no part repeats that is worth keeping.
@@ -38,7 +38,9 @@ class RepeatedParts {
   size_t size() const noexcept { return count_; }
   // The keys and values of the plan.
   const Reads& outputs() const noexcept { return outputs_; }
-  // Nothing if no part repeats inside this predicate of the plan.
+  // Whether the part is in a predicate and in the outputs.
+  bool Carried(uint32_t id) const { return carried_[id]; }
+  // Nothing if no part repeats inside this predicate of the plan, or is in the outputs as well.
   const Reads* Predicate(const BoundExpr& e) const {
     const auto known = predicates_.find(&e);
     return known == predicates_.end() ? nullptr : &known->second;
@@ -48,6 +50,7 @@ class RepeatedParts {
   std::unordered_map<const BoundExpr*, uint32_t> ids_;
   Reads outputs_;
   std::unordered_map<const BoundExpr*, Reads> predicates_;
+  std::vector<bool> carried_;
   size_t count_ = 0;
   // An address stands for its expression only while that lives.
   std::vector<std::shared_ptr<const BoundExpr>> alive_;
@@ -128,6 +131,12 @@ class KeptResults {
     return Read(scratch, entry);
   }
 
+  // From here to the next outputs, what a predicate computes for all rows stays for these outputs. The columns must be the
+  // same for both, and must live until then: a text can lie in them.
+  void StartBatch() noexcept {
+    DropCarried();
+    carries_ = true;
+  }
   void Begin(const RepeatedParts::Reads& reads, const Rows& rows);
   // Afterwards every part is computed anew.
   void End() noexcept;
@@ -147,7 +156,10 @@ class KeptResults {
     std::shared_ptr<Held> held;
     Vector result;
     uint32_t left = 0;  // Reads to come.
+    std::shared_ptr<Held> carried;  // From a predicate to the outputs, with its result.
+    Vector carried_result;
   };
+  void DropCarried() noexcept;
   static constexpr size_t kMostResults = 256;  // Every new one looks through all.
   // Lets the next evaluation write into the buffers of a result that is no longer used.
   void LendBuffers(KernelScratch& scratch);
@@ -170,7 +182,8 @@ class KeptResults {
   std::pmr::vector<Entry> entries_;
   std::pmr::vector<std::shared_ptr<Held>> pool_;
   const RepeatedParts::Reads* reads_ = nullptr;  // Nothing outside a ReuseScope.
-  Rows rows_{0, 0, {}, false};
+  Rows rows_{0, 0, {}, false}, carried_rows_{0, 0, {}, false};
+  bool carries_ = false, any_carried_ = false;
   const uint32_t* some_ = nullptr;
 };
 

@@ -1513,9 +1513,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index, reduction_rows);
       else if (masked_reduction_) reduced = ReduceMasked(local, columns, columns, begin, count, reduction_rows);
       if (!reduced) {
+        if (local.scratch.reuse) local.scratch.reuse->StartBatch();
         const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection,
                                          output_->filter_op);
-        if (!plan_->predicates.empty()) selection = selected;
+        // A list of all rows is no list: what follows is faster without.
+        if (!plan_->predicates.empty() && selected.size() != count) selection = selected;
       }
     }
     if (output_->op) {

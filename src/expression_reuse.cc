@@ -130,7 +130,15 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
   std::unordered_map<uint32_t, uint32_t> kept;  // From numbers to ids.
   std::vector<uint64_t> readers(kinds.size());
   std::vector<uint32_t> reached;
-  const auto count = [&](std::span<const uint32_t> of) {
+  // The parts of the predicates, and those of them that the outputs read.
+  std::vector<bool> tested(kinds.size()), carried(kinds.size());
+  const auto test = [&](const auto& self, uint32_t n) -> void {
+    if (tested[n]) return;
+    tested[n] = true;
+    kinds[n].ForEachPart([&](uint32_t part) { self(self, part); });
+  };
+  for (const auto root : predicates) test(test, root);
+  const auto count = [&](std::span<const uint32_t> of, bool is_output) {
     const auto reach = [&](uint32_t n) { if (!std::exchange(readers[n], 1)) reached.push_back(n); };
     for (const auto root : of) reach(root);
     for (size_t i = 0; i < reached.size(); ++i) kinds[reached[i]].ForEachPart(reach);
@@ -143,7 +151,9 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
       const auto& kind = kinds[n];
       const auto reads = std::exchange(readers[n], 0);
       if (IsLeaf(*kind.node)) continue;
-      const bool keep = reads > 1 && kind.work >= kWorthKeeping && !kind.node->type.is_nested() && !MakesSeries(*kind.node);
+      const bool worth = kind.work >= kWorthKeeping && !kind.node->type.is_nested() && !MakesSeries(*kind.node);
+      if (is_output && worth && tested[n]) carried[n] = true;
+      const bool keep = worth && (reads > 1 || carried[n]);
       if (keep)
         found.emplace_back(kept.try_emplace(n, static_cast<uint32_t>(kept.size())).first->second,
                            static_cast<uint32_t>(std::min<uint64_t>(reads, kNone)));
@@ -154,10 +164,10 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
     reached.clear();
     return found;
   };
-  auto shared_outputs = count(outputs);
+  auto shared_outputs = count(outputs, true);
   std::unordered_map<const BoundExpr*, Reads> shared_predicates;
   for (size_t i = 0; i < predicates.size(); ++i)
-    if (auto found = count({&predicates[i], 1}); !found.empty()) shared_predicates.emplace(plan.predicates[i].get(), std::move(found));
+    if (auto found = count({&predicates[i], 1}, false); !found.empty()) shared_predicates.emplace(plan.predicates[i].get(), std::move(found));
   if (kept.empty()) return {};
 
   auto result = std::make_unique<RepeatedParts>();
@@ -166,6 +176,8 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
   for (const auto& [node, n] : numbering.numbers)
     if (const auto id = kept.find(n); id != kept.end()) result->ids_.emplace(node, id->second);
   result->count_ = kept.size();
+  result->carried_.resize(kept.size());
+  for (const auto& [n, id] : kept) result->carried_[id] = carried[n];
   result->alive_ = std::move(roots);
   return result;
 }
@@ -190,13 +202,41 @@ void KeptResults::Begin(const RepeatedParts::Reads& reads, const Rows& rows) {
   for (const auto& [id, times] : reads) entries_[id].left = times;
   reads_ = &reads;
   rows_ = rows;
+  if (!carries_) return;
+  if (&reads != &parts_.outputs()) {
+    // The outputs come as one more reader.
+    if (!rows.filtered) for (const auto& [id, times] : reads) entries_[id].left += parts_.Carried(id);
+    return;
+  }
+  carries_ = false;
+  if (!any_carried_) return;
+  const bool same = rows.begin == carried_rows_.begin && rows.count == carried_rows_.count && rows.narrow_decimals == carried_rows_.narrow_decimals;
+  if (same) for (const auto& [id, times] : reads) if (auto& entry = entries_[id]; entry.carried) {
+    entry.held = std::move(entry.carried);
+    entry.result = entry.carried_result;
+  }
+  DropCarried();
+}
+
+void KeptResults::DropCarried() noexcept {
+  if (!std::exchange(any_carried_, false)) return;
+  for (auto& entry : entries_) entry.carried.reset();
 }
 
 void KeptResults::End() noexcept {
   if (!reads_) return;
-  for (const auto& [id, times] : *std::exchange(reads_, nullptr)) {
-    entries_[id].held.reset();
-    entries_[id].left = 0;
+  const auto& reads = *std::exchange(reads_, nullptr);
+  const bool carry = carries_ && !rows_.filtered && &reads != &parts_.outputs();
+  for (const auto& [id, times] : reads) {
+    auto& entry = entries_[id];
+    if (carry && entry.held && parts_.Carried(id)) {
+      entry.carried = std::move(entry.held);
+      entry.carried_result = entry.result;
+      carried_rows_ = rows_;
+      any_carried_ = true;
+    }
+    entry.held.reset();
+    entry.left = 0;
   }
 }
 
@@ -209,6 +249,7 @@ void KeptResults::Trim(KernelScratch& scratch) noexcept {
 
 void KeptResults::Release() {
   for (auto& entry : entries_) entry.held.reset();
+  DropCarried();
   DropUnused();
 }
 
