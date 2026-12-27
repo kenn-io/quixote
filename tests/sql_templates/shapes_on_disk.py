@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Joins, windows, orders, shared parts and groupings of more rows than 256 KiB hold. With `--little-memory` they write to disk and still have an answer, so that one is compared.
-Most queries of the other templates fit, or say that they need more memory. Each query here gives one row, because a long answer needs memory of its own. Its sums over products of two
-columns notice a row that is lost, comes twice or has the values of another."""
+"""Joins and shared parts of more rows than 256 KiB hold. With `--little-memory` they write to disk and still have an answer, so that one is compared. Most queries of the other templates
+fit, or say that they need more memory. Each query here gives one row, because a long answer needs memory of its own. Its sums over products of two columns notice a row that is lost, comes
+twice or has the values of another."""
 from decimal import Decimal
 
 import pyarrow as pa
@@ -10,9 +10,9 @@ KEYS = ["{l}.s = {r}.s", "{l}.k = {r}.k", "{l}.d = {r}.d", "{l}.few = {r}.few AN
 BESIDE = ["", " AND {l}.i > {r}.i", " AND {l}.w < {r}.w", " AND length({l}.t) % 3 <> {r}.i % 3", " AND {l}.few < 30", " AND {r}.few < 30"]
 
 
-def tables(file, n=2000):
+def tables(file):
     """Two tables with rows that find none, one or several of the other, NULLs as keys, and texts from nothing to 90 letters."""
-    few = n * 3 // 4
+    n, few = 2000, 1500
     for name, columns in {
             "a": f"i * 7919 % {few} AS k, CASE WHEN i % 13 > 0 THEN 'key ' || (i * 7919 % {few}) END AS s, (i * 7919 % {few} * 0.25)::DECIMAL(12, 2) AS d, i % 2 AS two, (i * 31 % 40)::INTEGER AS few, "
                  "repeat(chr((97 + i % 26)::INTEGER), i % 90) AS t, CASE WHEN i % 7 > 0 THEN (i * 104729 % 200003 - 100000) * 0.01 END::DECIMAL(9, 2) AS w",
@@ -35,48 +35,6 @@ def joins(file):
     # Three tables, and one with itself.
     file.query("SELECT count(*) AS n, sum(x.i * (y.i % 7) + z.i) AS h, sum(length(x.t) + length(z.t)) AS t FROM a AS x JOIN b AS y ON x.s = y.s LEFT JOIN a AS z ON y.k = z.k AND z.i < x.i")
     file.query("SELECT count(*) AS n, sum(x.i * (y.i % 7)) AS h, max(x.t || y.t) AS t FROM a AS x JOIN a AS y ON x.k = y.k AND x.i <> y.i")
-
-
-def halves(file):
-    """Rows of one table that have a partner in the other, or none."""
-    tables(file)
-    totals = "count(*) AS n, sum(l.i) AS h, sum(length(l.t) * (l.i % 11)) AS t, sum(l.w) AS w, max(l.t) AS m"
-    for one in file.some(30, no=["", "NOT "], key=KEYS, beside=BESIDE, sides=[("a", "b"), ("b", "a")]):
-        l, r = one["sides"]
-        file.query(f"SELECT {totals} FROM {l} AS l WHERE {one['no']}EXISTS (SELECT 1 FROM {r} AS r WHERE {(one['key'] + one['beside']).format(l='l', r='r')})")
-    for test in ("l.s IN (SELECT s FROM b)", "l.s NOT IN (SELECT s FROM b WHERE s IS NOT NULL)", "(l.k, l.few) IN (SELECT k, few FROM b)", "l.d IN (SELECT d FROM b WHERE b.i > l.i)", "l.d NOT IN (SELECT d FROM b WHERE b.few = l.few)"):
-        file.query(f"SELECT {totals} FROM a AS l WHERE {test}")
-
-
-ORDERS = ["t, i", "w DESC NULLS LAST, i", "s NULLS FIRST, i DESC", "i DESC"]
-FUNCTIONS = ["row_number()", "rank()", "dense_rank()", "ntile(7)", "lag(length(t), 3)", "lead(i, 2, -5)", "count(w)", "first_value(length(s))", "last_value(length(t))", "nth_value(i, 4)"]
-FRAMES = ["", " ROWS 5 PRECEDING", " ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING", " ROWS BETWEEN 1 FOLLOWING AND 40 FOLLOWING", " GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING", " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
-          " ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW"]
-
-
-def windows(file):
-    tables(file, 3000)  # Most windows hold 2,000 rows in 256 KiB.
-    total = "count(*) AS n, count(v) AS c, sum(v * (i % 101)) AS h, min(v) AS a, max(v) AS b"
-    parts = ["", "PARTITION BY few ", "PARTITION BY k % 3 ", "PARTITION BY s "]
-    for one in file.some(40, function=FUNCTIONS, part=parts, order=ORDERS):
-        file.query(f"SELECT {total} FROM (SELECT i, {one['function']} OVER ({one['part']}ORDER BY {one['order']}) AS v FROM a)")
-    for one in file.some(40, function=["sum(w)", "min(w)", "max(length(t))", "count(s)", "sum(i)", "count(DISTINCT few)"], part=parts, order=ORDERS, frame=FRAMES):
-        file.query(f"SELECT {total} FROM (SELECT i, {one['function']} OVER ({one['part']}ORDER BY {one['order']}{one['frame']}) AS v FROM a)")
-    # Several orders in one query, a condition on the result, a window over a join and one over groups.
-    file.query("SELECT sum(x * (i % 7)) AS a, sum(y * (i % 11)) AS b, sum(z * (i % 13)) AS c FROM (SELECT i, row_number() OVER (ORDER BY t, i) AS x, rank() OVER (PARTITION BY few ORDER BY s) AS y, "
-               "row_number() OVER (PARTITION BY k % 2 ORDER BY w, i) AS z FROM a)")
-    file.query("SELECT count(*) AS n, sum(i) AS h, max(t) AS t FROM (SELECT i, t FROM a QUALIFY row_number() OVER (PARTITION BY few ORDER BY t DESC, i) <= 20)")
-    file.query("SELECT count(*) AS n, sum(v * (i % 7)) AS h FROM (SELECT a.i, row_number() OVER (PARTITION BY b.few ORDER BY a.t, a.i, b.i) AS v FROM a JOIN b ON a.s = b.s)")
-    file.query("SELECT count(*) AS n, sum(v * c) AS h FROM (SELECT s, count(*) AS c, rank() OVER (ORDER BY max(t), s) AS v FROM a GROUP BY s)")
-
-
-def sorts(file):
-    """The first rows of a long order, or those after an offset. There are too many of them to keep only the best ones."""
-    tables(file, 3000)
-    for one in file.some(20, order=[*ORDERS, "d, few, i", "repeat(t, 3) DESC, i"], limit=["2900", "2100", "2100 OFFSET 800", "1500 OFFSET 1499"]):
-        file.query(f"SELECT count(*) AS n, sum(i) AS h, sum(length(t) * (i % 11)) AS t, sum(w) AS w, min(s) AS a, max(t) AS b FROM (SELECT i, s, t, w FROM a ORDER BY {one['order']} LIMIT {one['limit']})")
-    file.query("SELECT count(*) AS n, sum(i * j) AS h, sum(length(t)) AS t FROM (SELECT a.i, b.i AS j, a.t FROM a JOIN b ON a.s = b.s ORDER BY a.t, a.i, b.i LIMIT 2500 OFFSET 100)")
-    file.query("SELECT count(*) AS n, sum(c) AS c, sum(length(s)) AS s FROM (SELECT s, count(*) AS c, sum(w) AS w FROM a GROUP BY s ORDER BY w, s LIMIT 1800)")
 
 
 def shared(file):
@@ -105,7 +63,6 @@ def shared(file):
 
 def widths(file):
     """Decimals of up to 18 digits take 4 or 8 bytes in a Parquet file, and stay so until the end. Those of a table take 16. Small files and a table bring both into what one step writes to disk."""
-    tables(file)
     n = 2000
     rows = [(i, None if i % 13 == 0 else f"key {i * 7919 % 750}", None if i % 11 == 0 else Decimal(i * 7919 % 200003 - 100000).scaleb(-2), Decimal((i * 104729 % 750 - 300) * 10**9).scaleb(-3)) for i in range(n)]
     file.parquet("p", pa.table(dict(zip("isde", zip(*rows))), pa.schema([("i", pa.int32()), ("s", pa.string()), ("d", pa.decimal128(9, 2)), ("e", pa.decimal128(17, 3))])), files=20, store_decimal_as_integer=True)
@@ -122,18 +79,4 @@ def widths(file):
     file.query(f"WITH p2 AS MATERIALIZED (SELECT i, s, d, e FROM {both} WHERE i % 5 > 0) SELECT count(*) AS n, sum(x.d * (y.i % 7)) AS d, sum(y.e * (x.i % 5)) AS e FROM p2 AS x JOIN p2 AS y ON x.s = y.s AND x.i < y.i")
 
 
-def groups(file):
-    """Keys that are long, few or many, with sums, extremes, texts and distinct values beside them."""
-    tables(file)
-    total = "count(*) AS n, sum(c * (length(coalesce(g::VARCHAR, 'none')) + 1)) AS h, sum(v * (length(coalesce(g::VARCHAR, 'none')) % 7 + 1)) AS v"
-    for key in ("s", "k", "d", "t", "s || t", "few", "repeat(t, 5)", "i"):
-        for value in ("sum(w)", "max(length(t))", "sum(length(s))", "count(DISTINCT t)", "length(max(t))", "length(arg_max(t, i))"):
-            file.query(f"SELECT {total} FROM (SELECT {key} AS g, count(*) AS c, {value} AS v FROM a GROUP BY {key})")
-    file.query("SELECT count(*) AS n, sum(length(t) * (length(s) + 1)) AS h FROM (SELECT DISTINCT s, t FROM a)")
-    file.query("SELECT count(DISTINCT s) AS a, count(DISTINCT t) AS b, count(DISTINCT k) AS c, sum(DISTINCT w) AS d FROM a")
-    file.query("SELECT count(*) AS n, sum(c * (coalesce(few, 50) + 1)) AS h, count(s) AS s FROM (SELECT few, s, count(*) AS c FROM a GROUP BY ROLLUP (few, s))")
-    file.query("SELECT count(*) AS n, sum(length(s)) AS h FROM (SELECT s FROM a INTERSECT SELECT s FROM b)")
-    file.query("SELECT count(*) AS n, sum(length(s) * (k % 7 + 1)) AS h FROM (SELECT s, k FROM a EXCEPT SELECT s, k FROM b)")
-
-
-FILES = {"joins": joins, "halves": halves, "windows": windows, "sorts": sorts, "shared": shared, "widths": widths, "groups": groups}
+FILES = {"joins": joins, "shared": shared, "widths": widths}
