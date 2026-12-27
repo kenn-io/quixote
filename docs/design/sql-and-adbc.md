@@ -531,9 +531,13 @@ correlated subquery is not checked for the rows they remove.
     For `LATERAL` the outer rows are the tables to the left. In
     `t, LATERAL (...) l LEFT JOIN x`, the comma binds last: `l` is planned for `t`,
     joins `x`, and the result joins `t`. A condition that only reads the left tables
-    applies before the subquery is planned for them. The names of both sides are
-    known only afterwards, so `PlanLateralJoin` then checks it, and plans again
-    without it if it meant something else.
+    applies before the subquery is planned for them. One that only reads plain
+    columns of the subquery moves into its `WHERE` (`src/sql/lateral_conditions.cc`),
+    unless it can fail, or the subquery has a `LIMIT`, a window or a total. The names
+    of both sides are known only afterwards, so `PlanLateralJoin` then checks both,
+    and plans again without them if a name meant something else. A condition that
+    compares the subquery with the left tables stays above the join. In the subquery
+    it would add a column to the domain, which can then have far more rows.
 
     `PlannerState::subquery_facts` keeps that answer, and the column names of the
     `FROM` of every subquery, for the rest of the statement. The names decide how a

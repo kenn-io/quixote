@@ -88,6 +88,20 @@ void OnlyTheBestGroupsAreLookedUp(const std::shared_ptr<Runtime>& runtime) {
        " GROUP BY boss.id, boss.name, boss.office, worker.shift ORDER BY n DESC, boss.id DESC, worker.shift LIMIT 3", {}, {{3, 256}}}});
 }
 
+// A condition on the columns of a LATERAL subquery is tested on the rows of its table, before they are paired with others.
+void ConditionsMoveIntoLateral(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (a INTEGER, b INTEGER)", "INSERT INTO t VALUES (1, 1), (2, 2)", "CREATE TABLE u (a INTEGER, b INTEGER)", "INSERT INTO u VALUES (1, 1), (2, 2), (3, 2)"});
+  const std::string plain = "SELECT u.a, u.b FROM u WHERE u.a < t.a", scan = "table -> filter";
+  for (const std::string& query : std::vector<std::string>{plain, "SELECT DISTINCT u.a, u.b FROM u WHERE u.a < t.a", "SELECT u.b, count(*) FROM u WHERE u.a < t.a GROUP BY 1"})
+    Check(session, {{"SELECT * FROM t, LATERAL (" + query + ") l WHERE l.b = 2", {{scan, 1}}}, {"SELECT * FROM t LEFT JOIN LATERAL (" + query + ") l ON l.b = 2", {{scan, 1}}}});
+  Check(session, {{"SELECT * FROM t, LATERAL (" + plain + " UNION ALL " + plain + ") l WHERE l.b = 2", {{scan, 2}}},
+                  {"SELECT * FROM t LEFT JOIN LATERAL (" + plain + ") l ON true WHERE l.b = 2 OR l.b IS NULL", {{scan, 0}}},
+                  {"SELECT * FROM t, LATERAL (" + plain + " ORDER BY u.a LIMIT 1) l WHERE l.b = 2", {{scan, 0}}},
+                  // With one more column of t, the subquery would be planned for more values.
+                  {"SELECT * FROM t, LATERAL (" + plain + ") l WHERE l.b = t.b", {{scan, 0}}}});
+}
+
 // Two staff and two accounts belong to the active site, and only they get into the joins. Each table is read once.
 void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -186,6 +200,7 @@ int main() {
   RUN(SumsOfASubqueryAreReused(runtime));
   RUN(SettledConditionsLeaveNoFilter(runtime));
   RUN(OnlyTheBestGroupsAreLookedUp(runtime));
+  RUN(ConditionsMoveIntoLateral(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));

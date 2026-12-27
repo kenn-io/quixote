@@ -95,7 +95,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc)
+  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc src/sql/lateral_conditions.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS

@@ -830,8 +830,8 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
-  a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
-  made.
+  write a condition such as `l.b = t.b`, or one on a computed column, inside of the
+  subquery. Outside, it is tested only after every pair is made.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.

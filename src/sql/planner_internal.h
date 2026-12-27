@@ -991,6 +991,18 @@ bool IsLateralJoin(const TableRefAst& ref);
 bool HasLateral(const TableRefAst& ref);  // anywhere in this FROM clause
 // The conjuncts of WHERE, given the columns that FROM provides.
 using WhereConjuncts = std::function<std::vector<ExprAst>(const std::vector<ColumnRef>&)>;
+// A LATERAL subquery that tests some of the conditions `where` on its columns itself. Each one that moved comes with the
+// numbers of the columns that it reads, in their order. The tables to its left have the columns `left`. A name can still
+// turn out to mean the column of another table once all of them are known. Then the condition must not move.
+struct LateralConditions {
+  struct Moved {
+    ExprAst condition;
+    std::vector<size_t> reads;
+  };
+  std::shared_ptr<QueryAst> subquery;
+  std::vector<Moved> moved;
+};
+LateralConditions MoveConditionsInto(PlannerState& st, const TableRefAst& lateral, const std::vector<ColumnRef>& left, const WhereConjuncts& where);
 // Plans such a join. A part of `where` that only reads `left` applies before the subquery is planned.
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
 // Plans FROM and its WHERE.
