@@ -87,8 +87,12 @@ void ExportLocked(BudgetState& state, uint64_t bytes) {
 
 uint64_t CurrentForkEpoch() noexcept {
 #ifndef _WIN32
-  static const bool registered = (pthread_atfork(nullptr, nullptr, OnForkChild), true);
-  (void)registered;
+  // Two threads can both come first. Then a fork counts twice, which does no harm.
+  static constinit std::atomic<bool> registered{false};
+  if (!registered.load(std::memory_order_acquire)) {
+    (void)pthread_atfork(nullptr, nullptr, OnForkChild);
+    registered.store(true, std::memory_order_release);
+  }
   return g_fork_epoch.load(std::memory_order_relaxed);
 #else
   return 0;
@@ -546,11 +550,13 @@ uintptr_t NextLargePage(const void* data) noexcept {
 }
 
 bool SystemGivesLargePagesOnRequest() noexcept {
-  static const bool on_request = [] {
-    char text[64];
-    const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
-    return enabled.empty() || LargePagesOnRequest(enabled);
-  }();
+  // Two threads may both ask the system at first. See MadeOnce() for why none waits for the other.
+  static constinit std::atomic<int> known{-1};
+  if (const int on_request = known.load(std::memory_order_relaxed); on_request >= 0) return on_request;
+  char text[64];
+  const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
+  const bool on_request = enabled.empty() || LargePagesOnRequest(enabled);
+  known.store(on_request, std::memory_order_relaxed);
   return on_request;
 }
 #endif

@@ -10,13 +10,15 @@
 #include <xlocale.h>
 #endif
 
+#include "made_once.h"
+
 namespace quixote::detail {
 // strtod and strtof in the "C" locale, so decimal punctuation does not follow the
 // process locale.
 class CNumericLocale {
  public:
   static const CNumericLocale& Get() {
-    static const CNumericLocale locale;
+    const auto& locale = MadeOnce([] { return CNumericLocale(); });
     if (!locale.locale_) throw std::bad_alloc();
     return locale;
   }
@@ -26,6 +28,14 @@ class CNumericLocale {
   float ToFloat(const char* text, char** end) const { return Canonical(Parse<float>(text, end)); }
   CNumericLocale(const CNumericLocale&) = delete;
   CNumericLocale& operator=(const CNumericLocale&) = delete;
+  ~CNumericLocale() {
+    if (!locale_) return;
+#if defined(_WIN32)
+    _free_locale(locale_);
+#else
+    freelocale(locale_);
+#endif
+  }
 
  private:
   template <typename Float>
@@ -44,11 +54,9 @@ class CNumericLocale {
   }
 #if defined(_WIN32)
   CNumericLocale() : locale_(_create_locale(LC_NUMERIC, "C")) {}
-  ~CNumericLocale() { if (locale_) _free_locale(locale_); }
   _locale_t locale_;
 #else
   CNumericLocale() : locale_(newlocale(LC_NUMERIC_MASK, "C", nullptr)) {}
-  ~CNumericLocale() { if (locale_) freelocale(locale_); }
   locale_t locale_;
 #endif
 };
