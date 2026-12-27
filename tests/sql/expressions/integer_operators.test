@@ -1,0 +1,57 @@
+# Operators on whole numbers. A number that is written in SQL is a BIGINT, so the result has room.
+statement ok
+CREATE TABLE n AS SELECT i, i::TINYINT AS tiny, i::UTINYINT AS small, (i * 100000000)::INTEGER AS large
+FROM (VALUES (0), (1), (4), (7), (11)) AS t(i)
+
+query
+SELECT i, (i & 6) | (i << 3) AS a, ~(-i) AS b, i // 7 * 7 + i % 7 AS c, abs(3 - i) AS d, -i // 2 AS e, -i % 4 AS f, -i >> 2 AS g, xor(i, 256) AS h, NULL & i AS j, i | NULL AS k,
+       CAST(i AS SMALLINT) % CAST(5 AS TINYINT) AS l
+FROM n ORDER BY i
+----
+i int64  a int64  b int64  c int64  d int64  e int64  f int64  g int64  h int64  j int64  k int64  l int16
+0        0        -1       0        3        0        0        0        256      NULL     NULL     0
+1        8        0        1        2        0        -1       -1       257      NULL     NULL     1
+4        36       3        4        1        -2       0        -1       260      NULL     NULL     4
+7        62       6        7        4        -3       -3       -2       263      NULL     NULL     2
+11       90       10       11       8        -5       -3       -3       267      NULL     NULL     1
+
+# In DuckDB such a number has the type of the other side, if it fits.
+skipif duckdb
+query
+SELECT i, small << 5 AS a, small << 8 AS b, large << 4 AS c, -large >> 32 AS d, -tiny >> 8 AS e, tiny * 1000 AS f, tiny % 300 AS g, tiny & 511 AS h, tiny // -1 AS j
+FROM n ORDER BY i
+----
+i int64  a int64  b int64  c int64      d int64  e int64  f int64  g int64  h int64  j int64
+0        0        0        0            0        0        0        0        0        0
+1        32       256      1600000000   -1       -1       1000     1        1        -1
+4        128      1024     6400000000   -1       -1       4000     4        4        -4
+7        224      1792     11200000000  -1       -1       7000     7        7        -7
+11       352      2816     17600000000  -1       -1       11000    11       11       -11
+
+# The same, where the result does not fit the smaller type.
+skipif duckdb
+query
+SELECT (-128)::TINYINT // -1 AS a, (-128)::TINYINT * 1000 AS b, (-1)::TINYINT & 511 AS c, 200::UTINYINT << 5 AS d, (-128)::TINYINT % 300 AS e
+----
+a int64  b int64  c int64  d int64  e int64
+128      -128000  511      6400     -128
+
+statement error Invalid
+SELECT 1 << 63
+----
+left shift out of range
+
+statement error Invalid
+SELECT i % (i - 4) FROM n
+----
+division by zero
+
+statement error Type
+SELECT ~1.5
+----
+operator ~ requires an integer
+
+statement error Type
+SELECT 1.5 & 1
+----
+operator & requires integers
