@@ -96,9 +96,11 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-A value that fails is an error only if a row needs it. Within one `SELECT` this always holds:
+A value that fails is an error only if a row needs it. Within one `SELECT` you can rely on this:
 
 - The select list, `GROUP BY` and `ORDER BY` compute nothing for a row that a join or `WHERE` drops.
+  There is one exception: with a declared primary key, a number that does not fit in an
+  aggregate can be an error also for a row that the join drops.
 - The conditions in `WHERE` on the same table can stand in any order.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
   window or a subquery in it.
@@ -109,8 +111,6 @@ Do not rely on it for anything else, even where it works:
 - what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
   or if nobody reads the column
 - a row or a group that only `HAVING` or `LIMIT` leaves out
-- an aggregate above a join on a declared primary key: a number that does not fit there can
-  be an error also for a row that the join drops
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
 type. If `s` is a number only where `g = 0`, then
