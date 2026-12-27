@@ -132,7 +132,7 @@ def now(file):
     file.query("SELECT count(DISTINCT ts) AS n FROM log")
     file.statement("UPDATE log SET d = current_date, ts = now() WHERE id = 2")
     file.statement("DELETE FROM log WHERE d > current_date", 0)
-    file.query("SELECT id, d = CAST(ts AS DATE) AS a, ts <= now() AS b, ts >= (SELECT min(ts) FROM log) AS c FROM log ORDER BY id")
+    file.query("SELECT id, d = CAST(ts AS DATE) AS a, ts <= now() AS b, ts >= (SELECT ts FROM log WHERE id = 1) AS c FROM log ORDER BY id")
     file.statement("CREATE TABLE snap AS SELECT current_date AS d, now() AS ts FROM nums")
     file.query("SELECT count(DISTINCT ts) AS n, count(*) AS c FROM snap")
     refuse(file, {("Invalid", "unknown column: current_date"): ['"current_date" FROM o'], ("Invalid", "now takes no arguments"): ["now(1)"], ("Invalid", "today takes no arguments"): ["today(1)"],

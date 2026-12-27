@@ -34,6 +34,7 @@ def functions(file):
         "i32", "i32, -1", "i32, 1", "u64, -1", "f32", "f32, 1", "f32, -1", "f64", "f64, 2", "f64, -1", "f64, 25", "f64, 310", "f64, 330", "special", "dec", "dec, 1", "dec, 0", "dec, -1", "dec, 5")]
     file.compare("t", of_columns)
     file.compare("(SELECT * FROM t WHERE false) e", [*of_columns, "7::BIGINT // 0::BIGINT", "mod(7::BIGINT, 0::BIGINT)"], rows="")
+    # One of the slashes in 10//*c*/2 begins the comment, so this is 10 / 2, a DOUBLE.
     file.compare("one", [
         *(f"log({arguments})" for arguments in ("2, 8", "10, 1000", "0.5, 0.25", "1, 10", "1, 1", "0, 10", "-2, 8", "2, 0", "2, NULL")), "power(0, 0)", "power(0, -1)", "power(-2, 0.5)", "power(10, 400)", "power(NULL, 2)",
         "pi()", "pi() * 2", "trunc(-1.23456789e-20::DOUBLE, 25)", *(f"{function}({value})" for function in ("trunc", "floor", "ceil", "round", "sign", "abs") for value in ("-2.7::DOUBLE", "-2.7::FLOAT", "2.7::DOUBLE", "-2.75::DECIMAL(4,2)")), "mod(7::BIGINT, 3::BIGINT)", "mod(-7::BIGINT, 3::BIGINT)", "mod(7::BIGINT, -3::BIGINT)", "mod(-7::BIGINT, -3::BIGINT)", "mod(7.5::FLOAT, 2.0::FLOAT)", "mod(7.0::DOUBLE, 0.0::DOUBLE)", "mod(NULL, 2::BIGINT)",
