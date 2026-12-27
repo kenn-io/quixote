@@ -236,6 +236,22 @@ def test_python_casts_between_boolean_and_numbers(session, number):
             assert nulls.type == pa.table(query.select(qe.lit_null(target).alias("x")).collect())["x"].type
 
 
+def test_a_cast_to_date64_gives_whole_days_from_date64_too(session):
+    """Arrow allows no time of day in a DATE64, but data from outside can have one."""
+    day = 86_400_000
+    raw = pa.table({"d": pa.array([1, day + 1, -1, 3 * day, None], pa.date64())})
+    session.register("raw", raw)
+    column = qe.col("d")
+    rows = session.sql("FROM raw")
+    for query in (session.sql("SELECT d::DATE64 AS d FROM raw"), session.sql("SELECT TRY_CAST(d AS DATE64) AS d FROM raw"),
+                  rows.select(column.cast(qe.Type.date64()).alias("d")), rows.select(column.try_cast(qe.Type.date64()).alias("d"))):
+        got = pa.table(query.collect())
+        got.validate(full=True)
+        assert got["d"].cast(pa.int64()).to_pylist() == [0, day, -day, 3 * day, None]
+    assert pa.table(session.sql("SELECT count(*) AS n FROM raw WHERE d::DATE64 = DATE '1970-01-02'").collect())["n"].to_pylist() == [1]
+    assert pa.table(rows.collect()).equals(raw)  # Without a cast they stay as they are.
+
+
 def test_cast_binds_its_operand_once(session):
     # Twice at each level would be 2^60 times here.
     expression = qe.col("b")

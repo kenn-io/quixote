@@ -3835,6 +3835,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto c = std::ranges::find(cols, node.name, &ColumnRef::physical);
         if (c != cols.end() && c->untyped_null) inner = {LitNull(target), target, false, nullptr};
       }
+      // CastTo() leaves a value of this type as it is. But a DATE64 from outside can have a time of day.
+      if (inner.type == target && target == Type::Date64() && !inner.is_untyped_null) {
+        inner.expr = detail::ExprAccess::SqlCast(std::move(inner.expr), target, ast.flag);
+        inner = FoldConstantVal(st, std::move(inner));
+      }
       auto out = CastTo(st, std::move(inner), target, ast.pos, ast.flag);
       // An explicit CAST fixes the value's SQL type, even when it matches the literal's
       // default type (e.g. CAST(1 AS BIGINT) or CAST('1' AS VARCHAR)).
