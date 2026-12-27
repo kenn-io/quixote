@@ -383,9 +383,10 @@ struct ExprAccess {
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
-  // IntDivide() for whole numbers that only DECIMAL(20, 0) can both hold, as a UBIGINT and a BIGINT. Other decimals divide as Float64.
+  // IntDivide() for whole numbers in decimals of one type without a scale. SQL has them where 64 bits do not hold a
+  // number, or both of a UBIGINT and a BIGINT. Other decimals divide as Float64.
   static Expr WholeQuotient(Expr left, Expr right) {
-    return Make({Op::IntDivide, {}, 0, Type::Decimal128(20, 0), std::move(left.node_), std::move(right.node_)});
+    return Make({Op::IntDivide, {}, 0, Type::Decimal128(38, 0), std::move(left.node_), std::move(right.node_)});
   }
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   // A CAST of SQL. It also reads and writes text and BLOBs in the way of SQL.

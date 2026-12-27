@@ -167,6 +167,7 @@ BINDING_TESTS = (
     "test_package",
     "test_pair_aggregates",
     "test_parquet_brotli",
+    "test_parquet_compression_level",
     "test_parquet_write",
     "test_paths",
     "test_polars",

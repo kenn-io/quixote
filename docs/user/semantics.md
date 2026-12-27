@@ -9,6 +9,8 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:36:10Z" }
 
 ## Values and reductions
 
+### Aggregates
+
 On empty input, a scalar aggregate returns one row and a grouped aggregate
 returns no groups. Sum, average, minimum and maximum ignore nulls and return
 null when there are no non-null values. `count()` counts non-null values,
@@ -71,6 +73,8 @@ need until the end. Groups can spill to disk, but the values of each one must
 fit the query budget together with its result, or the query raises
 `ResourceLimitError`.
 
+### Types and overflow
+
 | Type | Operations and limits |
 | --- | --- |
 | Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation raise an error if the result does not fit into its type. Sums return Int64. |
@@ -80,7 +84,7 @@ fit the query budget together with its result, or the query raises
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output is naive or in UTC, not in another zone. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
-| Boolean | Equality, null tests and three-valued logic. `sum()` counts the rows where it is true. |
+| Boolean | Comparisons, where false is less than true, sorting, grouping, null tests and three-valued logic. `sum()` counts the rows where it is true. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. Arrow decimals with a negative scale are rejected. |
 | Struct | Ordered named fields. Extracting a field from a null struct returns null regardless of the child's stored value. |
@@ -93,8 +97,14 @@ or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
 There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
-Three forms can fail all the same, and a larger type avoids it in each of them:
+Four forms can fail all the same. A larger type avoids it for a sum that does not fit,
+`TRY_CAST` for a cast, and `a // nullif(b, 0)` for a division by zero:
 
+- A filter above a subquery with a `UNION`, `DISTINCT`, `GROUP BY` or `ORDER BY` can come too
+  late for what the subquery computes, such as a cast or a division. Put the filter inside of
+  the subquery. If `s` is a number only where `g = 0`, then
+  `SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
+  `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works.
 - A condition is tested as soon as the tables that it reads are joined. So it can fail on a
   row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
 - A subquery that sorts, has a `UNION ALL` or gives `a + b > 0` can compute this for all its
@@ -107,6 +117,8 @@ cast the values first: `qe.col("x").cast(qe.Type.decimal128(38, 0)).sum()`. The 
 the answer depends on such a total: because it is in the result, decides which groups come
 first, or is read by `HAVING`. Any other total can cause it, but need not: that of a
 group that a later step drops, or one that no later step reads.
+
+### Lists, structs and maps
 
 A null list and an empty list are distinct. List length counts null elements.
 Python and C++ count the elements of a list in two ways, and SQL only from 1. A
@@ -153,6 +165,8 @@ return 0.0 for -0.0 inside such a value.
 
 Nested types support up to 32 levels, including the entries struct in a map.
 Join by a scalar key to carry nested data through a query.
+
+### Arithmetic and conversions
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
@@ -203,7 +217,9 @@ row that a join would leave out. Cast such a column to a type with 38 digits fir
 An error in one condition of a filter does not count for a row that another one drops,
 wherever they stand. So `10 // x > 2 AND x <> 0` never fails. In the same way, an error in one
 argument of `&` or `|` (`AND` or `OR` in SQL) does not count if the other decides alone, as in
-`CASE WHEN x <> 0 AND 10 // x > 2 THEN 1 END`. An error that is not about one value, such as too
+`CASE WHEN x <> 0 AND 10 // x > 2 THEN 1 END`. A null does not decide: if `x` is null,
+`x > 0 AND 10 // 0 > 1` is an error in a `CASE` or a `FILTER`, but not in a `WHERE`, which drops
+the row. An error that is not about one value, such as too
 little memory, always counts.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
@@ -217,7 +233,8 @@ value that needs more than 38 digits at that scale raises an overflow error.
 
 `null_if(a, b)` returns null when the operands compare equal, including two
 NaNs. Otherwise it returns `a`, including when `b` is null. Its operands
-follow the type rules for conditional branches.
+follow the type rules for conditional branches. `nullif(a, b)` in SQL returns the type
+of `a` instead.
 
 `coalesce(a, b, ...)` returns the first non-null value per row. Supply at least
 two arguments. Mixing Float32 with another numeric type promotes both to Float64.
@@ -259,11 +276,14 @@ integers and return Int64; a larger result raises an overflow error.
 and `shift_right()` accept integers and return their common type. `shift_left()`
 raises an error for a negative value or count, and when a set bit would leave the
 type. `shift_right()` keeps the sign, and a count that is negative or not smaller
-than the width of the type gives zero. All of these preserve nulls.
+than the width of the type gives zero. In SQL a plain number is a `BIGINT`, so `i >> 32` of an
+`INTEGER` column has 64 bits. All of these preserve nulls.
+
+### Casts of texts, dates and times
 
 Text casts to a number, and numbers cast to text. Text may have a sign, a
 decimal point, an exponent and space around it. For an integer, `cast()` accepts
-only a sign and digits, while a SQL `CAST` accepts and rounds the rest. For a
+only a sign, digits and space around them, while a SQL `CAST` accepts and rounds the rest. For a
 decimal, both round the digits beyond its scale. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
@@ -293,17 +313,19 @@ trailing fractional zeros omitted, and `(BC)` for years before 1 CE). Casting
 Utf8 or LargeUtf8 back parses ISO dates, timestamps, and times; naive
 timestamps ignore any written UTC offset, while zoned timestamps apply it.
 
+### Dates and times
+
 For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year,
 `d.month()` 1 to 12 and `d.day()` 1 to 31.
 `d.day_of_week()` (0 for Sunday to 6 for Saturday), `d.iso_day_of_week()` (1 for
 Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
 1 to 53), and `d.quarter()` (1 to 4) are the others. `hour()`, `minute()` and `second()` take a Timestamp,
-Time32 or Time64 column. All of them return Int64. `d.epoch()` returns seconds
+Time32 or Time64 column, and in SQL also a date, where they are 0. All of them return Int64. `d.epoch()` returns seconds
 since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
 (seconds since midnight).
 Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
 on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
-also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
+also accept `"hour"`, `"minute"` and `"second"`, and so does a date in SQL, which stays as it is. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
 unrepresentable start raises an overflow error.
 
@@ -312,7 +334,8 @@ timestamp lies in. The width can also be a pair such as `(3, "month")`, with the
 `date_add_interval`. As in SQL and DuckDB, buckets of months count from January 2000 and all
 others from Monday, 3 January 2000, in UTC. A day is always 24 hours. The result has the
 type of the input. Only if a column of whole seconds or milliseconds cannot hold the starts, as with
-a width of 1.5 seconds, they come in microseconds. On a date, a width that divides a day gives the date.
+a width of 1.5 seconds, they come in microseconds. A date gives the
+day in which its bucket starts, so with a width that divides a day it stays the same.
 
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
@@ -330,6 +353,8 @@ end as Int64, and `end.date_diff(unit, start)` counts unit boundary crossings
 flooring to the target unit) across dates, timestamps, or compatible times.
 Calendar interval shifts and `date_diff` compute calendar fields in UTC while
 keeping the input timezone. These date operations propagate nulls and check overflow.
+
+### Date formats
 
 `d.strftime(format)` formats a Date32, Date64 or Timestamp in UTC as Utf8, and
 `s.strptime(format)` parses text into a microsecond Timestamp. Both take the
@@ -362,6 +387,8 @@ null part is null, and one with a part out of range is an error, as is a time of
 
 For integer, string, binary, date and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.
+
+### Strings
 
 String expressions support `starts_with`, `ends_with`, and `contains`.
 `like(pattern, escape="")` and `ilike(pattern, escape="")` match the whole
@@ -397,6 +424,8 @@ does not group combining marks or multi-code-point emoji into grapheme clusters)
 These functions preserve nulls and `Utf8`/`LargeUtf8` offset width (`lpad` and
 `rpad` widen to `LargeUtf8` if either string operand is `LargeUtf8`).
 
+### Regular expressions
+
 `regexp_like(pattern)` searches anywhere in a string. `regexp_extract(pattern, group=0)`
 returns the first match. Group 0 selects the whole match and groups 1 through 9
 select captures. A missing match or capture returns `""`. Indices outside 0 through 9
@@ -423,6 +452,8 @@ Unicode classes such as `\pL`, `\x` and octal escapes, `\Q...\E`, classes such a
 `[[:alpha:]]`, named groups, the flag `U`, flags that are turned off as in `(?-i)`,
 and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
 
+### Length, case and other text functions
+
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
 `lower()` and `upper()` change ASCII letters only. For example, uppercasing
@@ -446,6 +477,8 @@ integer without leading zeros; a negative integer has the 16 digits of its
 `s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
+
+### Grouping and sorting
 
 Group keys may be of any type, also lists, structs and maps. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
@@ -735,9 +768,11 @@ their stream, session or runtime. Keep borrowed input storage immutable until
 released. A `Result` has repeatable batch cursors/exports; a `Stream` is one
 single-consumer cursor, so choose iteration or an Arrow consumer for that cursor.
 
-A query over an Arrow stream, such as a table that it gets with `tables=`, imports
-and checks only the columns that it reads. Damaged data in another column, like
-offsets that descend, is not an error then. Registering a table checks all of it.
+A query that reads an Arrow table or stream directly, with `from_arrow()` or `tables=`,
+takes and checks only the data of the columns that it needs. So damaged data in another
+column, like offsets that descend, is not an error then. The types of all columns are
+checked, and one that Quixote cannot read is an error even if no query needs that column.
+Registering a table checks all of its data.
 
 The first execution failure is preserved; unpublished output is discarded and
 accepted work drains. Already delivered batches remain valid. `Session.cancel()`
@@ -824,7 +859,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | Import has no `Runtime` or `Session` | Check `quixote.__file__` in the interpreter you run. Use an isolated environment with `quixote-engine`; the unrelated `quixote` distribution shares the import name. |
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
-| An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
+| "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Import it again, or `register()` it to keep the rows. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |

@@ -1,0 +1,400 @@
+# `//` of two whole numbers is a whole number, whatever their types are and wherever they come from. One that needs more than 64
+# bits is a DECIMAL without a scale here and a HUGEINT in DuckDB. So most queries convert their answers to VARCHAR, which also
+# shows a fraction. Quixote once divided such numbers as DOUBLE, and 5 // 9223372036854775808 was 5.4e-19.
+statement ok
+CREATE TABLE n (id INTEGER, u UBIGINT, b BIGINT, i INTEGER)
+
+statement count 4
+INSERT INTO n VALUES (1, 18446744073709551615, 9223372036854775807, 7), (2, 5, -7, -7), (3, 9223372036854775808, -9223372036854775808, 1), (4, NULL, 3, NULL)
+
+# With a number that somebody wrote.
+query
+SELECT (18446744073709551616 // 10)::VARCHAR AS a, (-18446744073709551616 // 10)::VARCHAR AS b, (18446744073709551616 // -10)::VARCHAR AS c, (9223372036854775808 // 3)::VARCHAR AS d, (-9223372036854775809 // 10)::VARCHAR AS e, (7 // 18446744073709551616)::VARCHAR AS f, (99999999999999999999999999999999999999 // 7)::VARCHAR AS g, (99999999999999999999999999999999999999 // -1)::VARCHAR AS h
+----
+a utf8               b utf8                c utf8                d utf8               e utf8               f utf8  g utf8                                  h utf8
+1844674407370955161  -1844674407370955161  -1844674407370955161  3074457345618258602  -922337203685477580  0       14285714285714285714285714285714285714  -99999999999999999999999999999999999999
+
+query
+SELECT id, (u // 9223372036854775808)::VARCHAR AS a, (b // 9223372036854775808)::VARCHAR AS b, (i // -9223372036854775809)::VARCHAR AS c, (9223372036854775808 // b)::VARCHAR AS d, (18446744073709551616 // i)::VARCHAR AS e, (18446744073709551616 // u)::VARCHAR AS f FROM n ORDER BY id
+----
+id int32  a utf8  b utf8  c utf8  d utf8                e utf8                f utf8
+1         1       0       0       1                     2635249153387078802   1
+2         0       0       0       -1317624576693539401  -2635249153387078802  3689348814741910323
+3         1       -1      0       -1                    18446744073709551616  2
+4         NULL    0       NULL    3074457345618258602   NULL                  NULL
+
+# The type is that of `%`.
+skipif duckdb
+query
+SELECT u // 9223372036854775808 AS a, u % 9223372036854775808 AS b, i // 99999999999999999999999999999999999999 AS c, u // b AS d FROM n WHERE id = 1
+----
+a decimal128(20, 0)  b decimal128(20, 0)  c decimal128(38, 0)  d decimal128(20, 0)
+1                    9223372036854775807  0                    2
+
+# With an expression or a function of such numbers. DuckDB fails where a sum or product of two UBIGINT needs more bits.
+query
+SELECT id, ((u - b) // 10)::VARCHAR AS a, ((b - u) // 10)::VARCHAR AS b, (-(u - b) // 10)::VARCHAR AS c, ((u % b) // 2)::VARCHAR AS d, (u // b // 2)::VARCHAR AS e, ((18446744073709551616 + i) // 10)::VARCHAR AS f, ((18446744073709551616 * i) // 10)::VARCHAR AS g FROM n ORDER BY id
+----
+id int32  a utf8               b utf8                c utf8                d utf8  e utf8  f utf8               g utf8
+1         922337203685477580   -922337203685477580   -922337203685477580   0       1       1844674407370955162  12912720851596686131
+2         1                    -1                    -1                    2       0       1844674407370955160  -12912720851596686131
+3         1844674407370955161  -1844674407370955161  -1844674407370955161  0       0       1844674407370955161  1844674407370955161
+4         NULL                 NULL                  NULL                  NULL    NULL    NULL                 NULL
+
+query
+SELECT id, (abs(u - b) // 10)::VARCHAR AS a, (round(u - b, -1) // 7)::VARCHAR AS b, (greatest(u, b) // 10)::VARCHAR AS c, (coalesce(u, b) // 10)::VARCHAR AS d, (CASE WHEN i > 1.5 THEN u ELSE b END // 10)::VARCHAR AS e, (CASE i / 2 WHEN 3.5 THEN u ELSE b END // 10)::VARCHAR AS f, (nullif(u - b, 12.0) // 10)::VARCHAR AS g, (if(i > 1, u - b, 5) // 10)::VARCHAR AS h FROM n ORDER BY id
+----
+id int32  a utf8               b utf8               c utf8               d utf8               e utf8               f utf8               g utf8               h utf8
+1         922337203685477580   1317624576693539401  1844674407370955161  1844674407370955161  1844674407370955161  1844674407370955161  922337203685477580   922337203685477580
+2         1                    1                    0                    0                    0                    0                    NULL                 0
+3         1844674407370955161  2635249153387078802  922337203685477580   922337203685477580   -922337203685477580  -922337203685477580  1844674407370955161  0
+4         NULL                 NULL                 0                    0                    0                    0                    NULL                 0
+
+query
+SELECT id, ([18446744073709551616, i][2] // 2)::VARCHAR AS a, ({'x': u - b, 'y': 'one'}.x // 10)::VARCHAR AS b, (MAP {'x': u - b}['x'] // 10)::VARCHAR AS c, ('15' // 18446744073709551616)::VARCHAR AS d FROM n ORDER BY id
+----
+id int32  a utf8  b utf8               c utf8               d utf8
+1         3       922337203685477580   922337203685477580   0
+2         -3      1                    1                    0
+3         0       1844674407370955161  1844674407370955161  0
+4         NULL    NULL                 NULL                 0
+
+query
+SELECT (max(u - b) // 10)::VARCHAR AS a, (sum(u - b) // 10)::VARCHAR AS b, (max(u - b) FILTER (WHERE i < 1.5) // 10)::VARCHAR AS c, (arg_max(u - b, i / 2) // 10)::VARCHAR AS d, (first(u - b ORDER BY i * 1.5) // 10)::VARCHAR AS e, (min(18446744073709551616) // 10)::VARCHAR AS f, max((u - b) // 10)::VARCHAR AS g FROM n
+----
+a utf8               b utf8               c utf8               d utf8              e utf8  f utf8               g utf8
+1844674407370955161  2767011611056432743  1844674407370955161  922337203685477580  1       1844674407370955161  1844674407370955161
+
+query
+SELECT id, (max(u - b) OVER (PARTITION BY id // 3 ORDER BY id * 1.5) // 10)::VARCHAR AS a, (lag(u - b) OVER (ORDER BY id) // 10)::VARCHAR AS b, (sum(u - b) OVER () // 10)::VARCHAR AS c FROM n ORDER BY id
+----
+id int32  a utf8               b utf8               c utf8
+1         922337203685477580   NULL                 2767011611056432743
+2         922337203685477580   922337203685477580   2767011611056432743
+3         1844674407370955161  1                    2767011611056432743
+4         1844674407370955161  1844674407370955161  2767011611056432743
+
+# Only the value counts that the result comes from. What it is compared with, or which part it is, can have a fraction.
+query
+SELECT id, (CASE WHEN d.x THEN u - b ELSE 25 END // 10)::VARCHAR AS a, (if(i / 2, u - b, 25) // 10)::VARCHAR AS b, (lag(u - b, 1, 25.0) OVER (ORDER BY id) // 10)::VARCHAR AS c, (lag(NULL, 0, 1.5) OVER (ORDER BY id) // 10)::VARCHAR AS d, (nth_value(u - b, 2) OVER (ORDER BY id * 1.5) // 10)::VARCHAR AS e, (MAP {1: u - b}[1.0] // 10)::VARCHAR AS f FROM n, (SELECT 0.5 AS x) AS d ORDER BY id
+----
+id int32  a utf8               b utf8               c utf8               d utf8  e utf8  f utf8
+1         922337203685477580   922337203685477580   2                    NULL    NULL    922337203685477580
+2         1                    1                    922337203685477580   NULL    1       1
+3         1844674407370955161  1844674407370955161  1                    NULL    1       1844674407370955161
+4         NULL                 2                    1844674407370955161  NULL    1       NULL
+
+# DuckDB's map_extract gives a list.
+skipif duckdb
+query
+SELECT map_extract(MAP {1: 18446744073709551616}, 1.0) // 10 AS a
+----
+a decimal128(20, 0)
+1844674407370955161
+
+query
+SELECT (percentile_disc(0.5) WITHIN GROUP (ORDER BY u - b) // 10)::VARCHAR AS a, (quantile_disc(u - b, 0.5) // 10)::VARCHAR AS b, (arg_min(u - b, id * 1.5) // 10)::VARCHAR AS c, (list(u - b ORDER BY id * 1.5)[2] // 10)::VARCHAR AS d FROM n
+----
+a utf8              b utf8              c utf8              d utf8
+922337203685477580  922337203685477580  922337203685477580  1
+
+# A median can lie between two values. So it is a DOUBLE, unless somebody declared a DECIMAL.
+query
+SELECT median(x) AS a, quantile_cont(x, 0.5) AS b, percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS c, median(x) // 2 AS d, median(x) FILTER (WHERE x > 5) AS e FROM (SELECT u - b AS x FROM (VALUES (5::UBIGINT, 0::BIGINT), (12, 2)) v(u, b))
+----
+a float64  b float64  c float64  d float64  e float64
+7.5        7.5        7.5        3.75       10.0
+
+query
+SELECT median(x)::DECIMAL(9, 1) AS a, quantile_cont(x, 0.25)::DECIMAL(9, 1) AS b FROM (VALUES (5::DECIMAL(5, 0)), (10)) v(x)
+----
+a decimal128(9, 1)  b decimal128(9, 1)
+7.0                 6.0
+
+# Large numbers that are one DOUBLE stay apart until the median is known.
+query
+SELECT median(DISTINCT x) AS a, median(x) AS b, quantile_cont(DISTINCT x, 0.25) AS c, percentile_cont(0.75) WITHIN GROUP (ORDER BY x DESC) AS d FROM (SELECT u - 0::BIGINT AS x FROM (VALUES (9007199254740992::UBIGINT), (9007199254740993), (9007199254740994), (5), (6)) v(u))
+----
+a float64           b float64           c float64  d float64
+9007199254740992.0  9007199254740992.0  6.0        6.0
+
+# A list of integers is whole, also if somebody declared its type.
+query
+SELECT (list_concat([5]::INTEGER[], [18446744073709551616])[1] // 2)::VARCHAR AS a, (list_append(l, 18446744073709551616)[1] // 2)::VARCHAR AS b, (s.a // 18446744073709551616)::VARCHAR AS c, (list_concat([5]::DECIMAL(5, 0)[], [18446744073709551616])[1] // 2)::VARCHAR AS d FROM (SELECT [7]::BIGINT[] AS l, {'a': 5}::STRUCT(a INTEGER) AS s)
+----
+a utf8  b utf8  c utf8  d utf8
+2       3       0       2.5
+
+# A NULL without a type takes that of the other value, and an empty list takes any.
+query
+SELECT (coalesce(18446744073709551616 // NULL, 25) // 10)::VARCHAR AS a, (coalesce(NULL // 18446744073709551616, 25) // 10)::VARCHAR AS b, (coalesce(NULL, 18446744073709551616) // 10)::VARCHAR AS c, (list_concat([], [18446744073709551616])[1] // 10)::VARCHAR AS d, ([NULL, 18446744073709551616][2] // 10)::VARCHAR AS e
+----
+a utf8  b utf8  c utf8               d utf8               e utf8
+2       2       1844674407370955161  1844674407370955161  1844674407370955161
+
+query rowsort
+SELECT (x // 10)::VARCHAR AS a FROM (SELECT u - b AS x FROM n UNION ALL BY NAME SELECT 1 AS y)
+----
+a utf8
+1
+1844674407370955161
+922337203685477580
+NULL
+NULL
+
+# With a column of a query.
+query rowsort
+SELECT (x // 10)::VARCHAR AS a FROM (VALUES (18446744073709551616), (25), (NULL)) v(x)
+----
+a utf8
+1844674407370955161
+2
+NULL
+
+query
+SELECT id, (x // 10)::VARCHAR AS a FROM (SELECT id, u - b AS x FROM n) ORDER BY id
+----
+id int32  a utf8
+1         922337203685477580
+2         1
+3         1844674407370955161
+4         NULL
+
+query
+WITH q AS (SELECT id, u - b AS x FROM n), r(id, x) AS (SELECT id, x // 10 FROM q) SELECT id, (x // 7)::VARCHAR AS a FROM r ORDER BY id
+----
+id int32  a utf8
+1         131762457669353940
+2         0
+3         263524915338707880
+4         NULL
+
+statement ok
+CREATE VIEW differences AS SELECT id, u - b AS x FROM n
+
+# CI also runs this file with a copy in the place of each view, whose columns are declared.
+statement ok
+CREATE VIEW tenths AS SELECT id, (x // 10)::VARCHAR AS a FROM differences
+
+query
+SELECT id, a FROM tenths ORDER BY id
+----
+id int32  a utf8
+1         922337203685477580
+2         1
+3         1844674407370955161
+4         NULL
+
+query rowsort
+SELECT (x // 10)::VARCHAR AS a FROM (SELECT b AS x FROM n UNION ALL SELECT 18446744073709551616 UNION ALL SELECT i FROM n)
+----
+a utf8
+-922337203685477580
+0
+0
+0
+0
+0
+1844674407370955161
+922337203685477580
+NULL
+
+query
+WITH RECURSIVE r(k, x) AS (SELECT 1, 18446744073709551616 UNION ALL SELECT k + 1, x // 10 FROM r WHERE k < 4) SELECT k, (x // 10)::VARCHAR AS a FROM r ORDER BY k
+----
+k int64  a utf8
+1        1844674407370955161
+2        184467440737095516
+3        18446744073709551
+4        1844674407370955
+
+# A column that starts as NULL takes its values, and what they are, from the last part.
+foreach start "SELECT 1, NULL, NULL" "VALUES (1, NULL, NULL)"
+
+# DuckDB makes an INTEGER of the NULL.
+skipif duckdb
+query
+WITH RECURSIVE r(k, x, y) AS (${start} UNION ALL SELECT k + 1, 18446744073709551616 + k, x // 10 FROM r WHERE k < 4) SELECT k, (x // 10)::VARCHAR AS a, y::VARCHAR AS y FROM r ORDER BY k
+----
+k int64  a utf8               y utf8
+1        NULL                 NULL
+2        1844674407370955161  NULL
+3        1844674407370955161  1844674407370955161
+4        1844674407370955161  1844674407370955161
+
+# DuckDB makes an INTEGER of the NULL.
+skipif duckdb
+query
+WITH RECURSIVE r(k, x, y) AS (${start} UNION ALL SELECT k + 1, 5::DECIMAL(5, 0), x // 2 FROM r WHERE k < 4) SELECT k, x // 2 AS a, y FROM r ORDER BY k
+----
+k int64  a float64  y float64
+1        NULL       NULL
+2        2.5        NULL
+3        2.5        2.5
+4        2.5        2.5
+
+# DuckDB makes an INTEGER of the NULL.
+skipif duckdb
+query
+WITH RECURSIVE r(k, x, y) AS (${start} UNION ALL SELECT k + 1, y, 5::DECIMAL(5, 0) FROM r WHERE k < 4) SELECT k, x // 2 AS a, y // 2 AS b FROM r ORDER BY k
+----
+k int64  a float64  b float64
+1        NULL       NULL
+2        NULL       2.5
+3        2.5        2.5
+4        2.5        2.5
+
+endloop
+
+query
+SELECT ((SELECT max(u - b) FROM n) // 10)::VARCHAR AS a, ((SELECT 18446744073709551616) // 10)::VARCHAR AS b
+----
+a utf8               b utf8
+1844674407370955161  1844674407370955161
+
+query
+SELECT id, ((SELECT max(u - b) FROM n AS other WHERE other.id = n.id) // 10)::VARCHAR AS a, ((SELECT u - b FROM n AS other WHERE other.id = n.id) // 10)::VARCHAR AS b FROM n ORDER BY id
+----
+id int32  a utf8               b utf8
+1         922337203685477580   922337203685477580
+2         1                    1
+3         1844674407370955161  1844674407370955161
+4         NULL                 NULL
+
+query rowsort
+SELECT (unnest([18446744073709551616, 25]) // 10)::VARCHAR AS a
+----
+a utf8
+1844674407370955161
+2
+
+query rowsort
+SELECT (x // 10)::VARCHAR AS a FROM unnest([18446744073709551616, 25]) AS t(x)
+----
+a utf8
+1844674407370955161
+2
+
+query rowsort
+SELECT (x // 10)::VARCHAR AS a FROM (SELECT u - b AS x FROM n) AS l JOIN (SELECT u - (b + 0) AS x FROM n) AS r USING (x)
+----
+a utf8
+1
+1844674407370955161
+922337203685477580
+
+# As a key, a condition and a part of a window.
+query
+SELECT (u // 9223372036854775808)::VARCHAR AS k, count(*) AS c FROM n GROUP BY u // 9223372036854775808 ORDER BY k
+----
+k utf8  c int64
+0       1
+1       2
+NULL    1
+
+query
+SELECT (x // 10)::VARCHAR AS a, count(*) AS c FROM (SELECT u - b AS x FROM n) GROUP BY x HAVING x // 10 > 1 ORDER BY a
+----
+a utf8               c int64
+1844674407370955161  1
+922337203685477580   1
+
+query
+SELECT id FROM n WHERE u // 9223372036854775808 = 1 ORDER BY id
+----
+id int32
+1
+3
+
+query
+SELECT id FROM n WHERE u // 9223372036854775808 IN (0, 2) OR b // 9223372036854775808 = -1 ORDER BY id
+----
+id int32
+2
+3
+
+query
+SELECT l.id, r.id AS other FROM n AS l JOIN n AS r ON l.u // 9223372036854775808 = r.i // 7 ORDER BY l.id, r.id
+----
+id int32  other int32
+1         1
+2         3
+3         1
+
+query
+SELECT id, count(*) OVER (PARTITION BY u // 9223372036854775808) AS c FROM n ORDER BY id
+----
+id int32  c int64
+1         2
+2         1
+3         2
+4         1
+
+query
+SELECT id FROM n ORDER BY (u - b) // 10 DESC NULLS LAST
+----
+id int32
+3
+1
+2
+4
+
+# A DECIMAL that somebody declared or a number with a fraction gives a DOUBLE.
+statement ok
+CREATE TABLE d (d DECIMAL(20, 0), s DECIMAL(5, 0))
+
+statement count 2
+INSERT INTO d VALUES (18446744073709551616, 7), (5, 2)
+
+query
+SELECT d // 10 AS a, s // 2 AS b, d // s AS c, 18446744073709551616 // s AS d, s // 18446744073709551616 AS e, (s + 1) // 2 AS f, max(s) OVER () // 2 AS g, coalesce(s, 1) // 2 AS h, [s][1] // 2 AS i, (d - 18446744073709551616) // 2 AS j FROM d ORDER BY s
+----
+a float64               b float64  c float64               d float64               e float64               f float64  g float64  h float64  i float64  j float64
+0.5                     1.0        2.5                     9.223372036854776e+18   1.0842021724855044e-19  1.5        3.5        1.0        1.0        -9.223372036854776e+18
+1.8446744073709553e+18  3.5        2.6352491533870787e+18  2.6352491533870787e+18  3.7947076036992655e-19  4.0        3.5        3.5        3.5        0.0
+
+query
+SELECT 18446744073709551616 // 2.0 AS a, 18446744073709551616::DECIMAL(20, 0) // 10 AS b, 5. // 2 AS c, -5. // 2 AS cc, -(5.) // 2 AS ccc, DECIMAL '5' // 2 AS d, 18446744073709551616::DOUBLE // 10 AS e, round(18446744073709551616 / 1.5) // 10 AS f, CASE WHEN true THEN 18446744073709551616 ELSE 5.5 END // 10 AS g
+----
+a float64              b float64               c float64  cc float64  ccc float64  d float64  e float64               f float64               g float64
+9.223372036854776e+18  1.8446744073709553e+18  2.5        -2.5        -2.5         2.5        1.8446744073709553e+18  1.2297829382473034e+18  1.8446744073709553e+18
+
+query rowsort
+SELECT x // 2 AS a FROM (SELECT s AS x FROM d UNION ALL SELECT 18446744073709551616)
+----
+a float64
+1.0
+3.5
+9.223372036854776e+18
+
+query
+SELECT sum(s) // 2 AS a, max(s) // 2 AS b, (SELECT max(s) FROM d) // 2 AS c FROM d
+----
+a float64  b float64  c float64
+4.5        3.5        3.5
+
+query
+SELECT s // 2 AS a, count(*) AS c FROM d GROUP BY s ORDER BY s
+----
+a float64  c int64
+1.0        1
+3.5        1
+
+# `%`, `/` and comparisons.
+query
+SELECT id, (u % 9223372036854775808)::VARCHAR AS a, (b % 9223372036854775808)::VARCHAR AS b, (-18446744073709551616 % b)::VARCHAR AS c, u / 9223372036854775808 AS d, -18446744073709551616 / b AS e, u >= 9223372036854775808 AS f, b < -9223372036854775809 AS g, u IN (9223372036854775808, 5) AS h, u BETWEEN 6 AND 9223372036854775808 AS i, b IS DISTINCT FROM 9223372036854775808 AS j FROM n ORDER BY id
+----
+id int32  a utf8               b utf8               c utf8  d float64              e float64               f boolean  g boolean  h boolean  i boolean  j boolean
+1         9223372036854775807  9223372036854775807  -2      2.0                    -2.0                    true       false      false      false      true
+2         5                    -7                   -2      5.421010862427522e-19  2.6352491533870787e+18  false      false      true       false      true
+3         0                    0                    0       1.0                    2.0                     true       false      true       true       true
+4         NULL                 3                    -1      NULL                   -6.148914691236517e+18  NULL       false      NULL       NULL       true
+
+foreach zero "0" "(9223372036854775808 - 9223372036854775808)" "(u - u)"
+
+statement error Invalid
+SELECT 18446744073709551616 // ${zero} FROM n WHERE id = 1
+----
+division
+
+endloop

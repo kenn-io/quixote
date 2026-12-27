@@ -109,6 +109,49 @@ void PartsOfRows(const Type& type, unsigned nulls) {
   }
 }
 
+// The keys and values of a map can be required and have metadata. A CASE around them has to work all the same.
+void SidesOfAnnotatedMaps(const Type& type) {
+  const Metadata note{{"note", "x"}};
+  const auto side = [&](const char* name) { return quixote::Field{name, type, false, note}; };
+  const Schema schema{{{"id", Type::Int64, false}, {"m", Type::Map(quixote::Field{"key", Type::Utf8, false, note}, side("value"))},
+                       {"l", Type::List(type)}, {"r", Type::List(side("item"))}}, {}};
+  Maker maker(static_cast<unsigned>(type.id()));
+  maker.plain = true;
+  constexpr int64_t kRows = 60;
+  std::vector<Items> values(schema.fields.size());
+  for (int64_t id = 0; id < kRows; ++id) {
+    values[0].push_back(Number(id));
+    for (size_t c = 1; c < values.size(); ++c) values[c].push_back(Random(maker.random, schema.fields[c].type, 0));
+  }
+  const auto table = maker.Batches(schema, values, {23, 1, 36});
+  const auto session = Threads();
+  for (const auto& [side_sql, part] : {std::pair{"map_keys(m)", size_t{0}}, std::pair{"map_values(m)", size_t{1}}})
+    for (const auto& [other, of] : std::vector<std::pair<std::string, std::function<Item(const Items&)>>>{
+             {"", [](const Items&) { return Null(); }},
+             {" ELSE " + std::string(side_sql) + "[1:1]", [part](const Items& r) { auto all = Side(r[1], part); if (all.parts.size() > 1) all.parts.resize(1); return all; }},
+             {" ELSE l", [](const Items& r) { return r[2]; }},
+             {" ELSE r", [](const Items& r) { return r[3]; }}}) {
+      const auto item = part ? type : Type::Utf8;
+      if (other.size() == 7 && item != type) continue;  // The lists have the type of the values.
+      const auto sql = std::string("SELECT CASE WHEN id % 2 = 0 THEN ") + side_sql + other + " END AS c FROM t";
+      std::vector<std::string> want;
+      for (size_t id = 0; id < kRows; ++id) {
+        const Items row{values[0][id], values[1][id], values[2][id], values[3][id]};
+        want.push_back(Show(Type::List(item), id % 2 ? of(row) : Side(row[1], part)));
+      }
+      CheckRows(session.Sql(sql, {{"t", session.FromTable(table)}}).Collect(), want, type.ToString() + ": " + sql);
+    }
+  // A UNION with a NULL that has no type, on both sides.
+  std::vector<std::string> want;
+  const auto row = [&](size_t id) { return Show(Type::List(Type::Utf8), Side(values[1][id], 0)) + " | " + Show(Type::List(type), Side(values[1][id], 1)); };
+  for (const size_t id : {0, 1}) want.push_back(row(id));
+  want.insert(want.end(), 2, "NULL | NULL");
+  want.push_back(row(2));
+  const std::string sql = "SELECT k, v FROM (SELECT id, map_keys(m) AS k, map_values(m) AS v FROM t WHERE id < 2 UNION ALL SELECT 10, NULL, NULL) "
+                          "UNION ALL (SELECT NULL, NULL UNION ALL SELECT map_keys(m), map_values(m) FROM t WHERE id = 2)";
+  CheckRows(session.Sql(sql, {{"t", session.FromTable(table)}}).Collect(), want, type.ToString() + ": " + sql);
+}
+
 Table Run(const Session& session, const std::string& sql, const Table& t, std::optional<uint64_t> memory = {}) {
   return session.Sql(sql, {{"t", session.FromTable(t)}}).Collect({.memory_limit = memory});
 }
@@ -275,6 +318,7 @@ int main() {
   try {
     for (const auto& type : kTypes)
       for (const unsigned nulls : {0, 1, 5}) PartsOfRows(type, nulls), RowsOfElements(type, nulls);
+    for (const auto& type : kTypes) SidesOfAnnotatedMaps(type);
     RUN(LengthsOfManyRows());
     RUN(OneBitmapForTwo());
     RUN(CastsLeaveOutWhatANullHides());

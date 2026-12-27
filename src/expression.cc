@@ -1066,7 +1066,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->value = node.value;
         result->decimal = node.decimal;
         result->length = node.length;
-        auto type = node.op == Op::QuantileCont ? InterpolatedType(child.field.type) : child.field.type;
+        auto type = node.op == Op::QuantileCont ? InterpolatedType(child.field.type, node.value) : child.field.type;
         if (!type && node.value & QuantileFlags::kMedian) {
           result->op = Op::QuantileDisc;
           type = child.field.type;
