@@ -129,7 +129,7 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
   `CAST(a AS BIGINT) + b` or `sum(CAST(x AS DECIMAL(38, 0)))`, and in Python `a.cast(qe.Type.int64) + b`. A `TRY_CAST` around the
   sum comes too late. `a + 1` of an `INTEGER` column is a `BIGINT`, as before. Differences of unsigned columns and formulas for
   hashes are the most likely ones to fail. For `sum`, only the total counts. The check makes
-  `sum(a + b)` take 1.5 to 1.9 times as long as in 0.5.1, with one thread. [Types and overflow](semantics.md#types-and-overflow) has the details.
+  `sum(a + b)` take 1.5 to 2 times as long as in 0.5.1, with one thread. [Types and overflow](semantics.md#types-and-overflow) has the details.
 - **`sum(x) OVER (...)` of integers is a `BIGINT`,** or a `UBIGINT` for unsigned ones, like `sum` without `OVER`. It was a
   `DECIMAL(38, 0)`, so Python got a `Decimal` and now gets an `int` (#940).
 - **`round` of an integer returns its own type** in SQL, not `DOUBLE`. `round(x, -2)` gives hundreds, and is an error if the result does
@@ -166,7 +166,7 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
   if the query uses it (#744).
 - On Linux, a runtime with a memory limit of 8 GiB or more keeps up to a quarter of it, and at most 8 GiB, for its next
   queries. The process looks larger from outside. `kept_memory_limit=0` turns that off (#450).
-- **The wheels are larger**, because there is much more in them: 14 instead of 8 MB for Linux, 9.5 instead of 5.3 MB for macOS,
+- **The wheels are larger**, because there is much more in them: 14 instead of 8 MB for Linux, 9.6 instead of 5.3 MB for macOS,
   and 11 instead of 6 MB for Windows. `import quixote` takes as long as before. The wheel for Linux needs glibc 2.28, as the
   guide says. The one of 0.5.1 also ran with 2.27.
 - **`GROUP BY ALL` groups by a subquery that reads the row.** `SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop)
@@ -269,14 +269,14 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 - **With a spill directory**, a part of a query that is read more than once goes to disk too. A window over 3 million rows,
   read twice, failed with 32 MiB and now works with 0.5 MiB (#627). A sort behind a join goes to disk only if its own rows
   need that (#868), and it no longer fails when the join has taken the memory (#1039).
-- <!-- To measure again on the release commit. --> **What needs more:**
-    - Grouping a table in memory by many whole numbers can take up to about twice the memory, and is several times as fast.
-    - Grouping a few million ids of which a few later ones are very far away from the others can take about twice the memory
-      and also longer.
-    - With 16 threads, `count(*)` for each of a few million ids can take up to twice the memory if later ids lie outside the
-      range of the first. It is faster.
-    - `INTERSECT` and `EXCEPT` of millions of numbers need about a tenth more.
-    - A sort by one whole-number column uses more than before if the limit allows it, and no more if the limit is tight (#1070).
+- **What needs more,** over tables in memory:
+    - Grouping by tens of millions of growing whole numbers takes up to about 1.9 times the memory, and is four to five times as
+      fast. A `sum` and a `count(*)` for each of 30 million ids took 2.8 to 3.1 instead of 1.7 GiB, and about 200 instead of
+      835 ms with 8 threads.
+    - `count(*)` or `DISTINCT` for a few million whole numbers in no order, of which a few later ones are very far away from the
+      others, takes up to three times the memory and up to about 1.6 times as long.
+    - With 16 threads, `count(*)` for each of a few million ids in no order can take up to twice the memory, in half the time.
+    - `INTERSECT` and `EXCEPT` of millions of numbers take about a tenth more.
 
     With a tight limit and no spill directory, such a query can fail although it worked in 0.5.1. A spill directory or a larger
     limit helps.
@@ -290,7 +290,6 @@ factor 100 take 29.07 instead of 30.55 s. The ClickBench queries with many group
 ClickBench are slower, by 1.4 to 6.6 %, and five of TPC-H, by at most 2.1 %. This compares two versions of Quixote. We have
 [withdrawn](benchmarks.md) the times for DuckDB that came with 0.5.0 and 0.5.1 (#404).
 
-<!-- To measure again on the release commit. -->
 Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
 of six rounds, these were:
 
@@ -308,8 +307,9 @@ calendar that is much longer than the sales. This needs Parquet files, and a few
 Also faster:
 
 - registering an Arrow table with strings (#898);
-- groupings with many groups (#737, #749, #887, #1069), `DISTINCT` over whole numbers that lie far apart (#895), and joins that
-  carry strings (#854);
+- groupings with many groups (#737, #749, #887), also by ids in no order to which newer ones were added: `count(*)` for each of 3
+  million took about 17 instead of 67 ms with 8 threads (#1069);
+- `DISTINCT` over whole numbers that lie far apart (#895), and joins that carry strings (#854);
 - queries that only select columns of a table in memory, with 32 threads or more. With 8 threads, a few take a little longer (#911);
 - windows in which one value of `PARTITION BY` has most of the rows (#915), and `lag` (#613), both with many threads;
 - Snappy and LZ4 files (#598, #681), files with a few large row groups, as PyArrow writes them by default (#501, #503, #542,
