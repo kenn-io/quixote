@@ -1511,7 +1511,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!reduced) {
         const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection,
                                          output_->filter_op);
-        if (!plan_->predicates.empty()) selection = selected;
+        // Without a list for a batch that keeps every row, the loops over its values are quicker.
+        if (!plan_->predicates.empty() && selected.size() != count) selection = selected;
       }
     }
     if (output_->op) {
