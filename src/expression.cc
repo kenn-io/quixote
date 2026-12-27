@@ -3267,7 +3267,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     const auto& alias = ExprAccess::Get(*expression);
     if (alias.op != Op::Alias || alias.name.empty())
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
-    const auto& node = *alias.left;
+    // Any row will do for this one, null or not, so take the first one in the frame.
+    const bool any_row = alias.left->op == Op::FirstKept && alias.left->fields.empty();
+    const auto call = any_row ? ExprAccess::Node(ExprAccess::Make(*alias.left->left).FirstValue()) : alias.left;
+    const auto& node = *call;
     if (ReadsCollected(node.op))
       throw EngineError(ErrorCode::NotImplemented,
                         "quantiles and aggregates that order or pair their rows are not supported as window functions");

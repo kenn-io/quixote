@@ -106,6 +106,16 @@ def test_first_needs_an_order_and_any_value_none(session):
         value.first(order_by=[])
 
 
+def test_any_value_keeps_nulls_in_windows_too(session):
+    rows = session.from_arrow(pa.table({"k": [1, 1, 2, 2], "t": [1, 2, 1, 2], "v": [None, 5, 7, None], "l": [None, [5], [7], None]}))
+    calls = [qe.col(name).any_value(ignore_nulls=ignore).alias(f"{name}{int(ignore)}") for name in ("v", "l") for ignore in (True, False)]
+    windowed = pa.table(rows.window(*calls, partition_by="k", order_by="t").sort("k", "t").select("v1", "v0", "l1", "l0").collect())
+    assert windowed.to_pydict() == {"v1": [None, 5, 7, 7], "v0": [None, None, 7, 7], "l1": [None, [5], [7], [7]], "l0": [None, None, [7], [7]]}
+    times = session.from_arrow(pa.table({"k": [1, 2, 3], "t": [2, 2, 2]}))
+    joined = pa.table(times.window_join(rows, *calls[:2], on="t", by="k", start=None, end=0).sort("k").select("v1", "v0").collect())
+    assert joined.to_pydict() == {"v1": [5, 7, None], "v0": [None, 7, None]}
+
+
 def test_a_name_is_not_the_second_value_of_a_statistic():
     for function in (qe.col("v").corr, qe.col("v").covar_pop, qe.col("v").covar_samp, qe.col("v").regr_slope):
         with pytest.raises(TypeError, match=r"quixote.col\('x'\)"):
