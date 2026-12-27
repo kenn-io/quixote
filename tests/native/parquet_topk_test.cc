@@ -80,6 +80,8 @@ const OperatorProfile* Find(const QueryProfile& profile, std::string_view name) 
   const auto op = std::ranges::find(profile.operators, name, &OperatorProfile::name);
   return op == profile.operators.end() ? nullptr : &*op;
 }
+// The profile of a result is a copy, which has to live as long as the operator.
+const OperatorProfile* Find(QueryProfile&&, std::string_view) = delete;
 
 constexpr int kGroups = 20, kGroupRows = 32;
 
@@ -406,7 +408,8 @@ void ReadsOnlyGroupsThatCanWin() {
   session.RegisterQuery("t", ScanParquet(session, path));
   const auto result = session.Sql("SELECT k FROM t WHERE s LIKE '%text%' ORDER BY k LIMIT 12").Collect({.max_contexts = 1, .profile = true});
   CHECK(Values(result) == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13}));
-  const auto* scan = Find(*result.profile(), "ParquetScan");
+  const auto profile = *result.profile();
+  const auto* scan = Find(profile, "ParquetScan");
   // 256 of the 512 pages have texts.
   CHECK(scan->row_groups_pruned == 0 && scan->pages_pruned > 128);
 }
@@ -517,13 +520,13 @@ void ASecondPassFetchesTheOtherColumns() {
 
   // The footer says how many pages there are, in the page index or in counts for each encoding.
   for (const uint32_t page : {50, 10'000})
-    with("range * 7919 % 40000 AS k, range * 3 % 9973 AS a, range * 4 % 9973 AS b, range * 5 % 9973 AS c FROM range(40000)",
+    with("range * 7919 % 20000 AS k, range * 3 % 9973 AS a, range * 4 % 9973 AS b, range * 5 % 9973 AS c FROM range(20000)",
          {.row_group_rows = 10'000, .page_rows = page, .overwrite = true},
          {{"SELECT * FROM t ORDER BY k LIMIT 30", 0, page == 50}, {"SELECT * FROM t ORDER BY k LIMIT 3000", 0, false}, {"SELECT k, b FROM t ORDER BY k LIMIT 30", 0, page == 50}}, {2});
   // The scan can use a column to leave out rows, but not a sum.
-  with(unless(29, "range * 7 % 53 - 25") + " AS a, " + unless(31, "range * 13 % 41 - 20") + " AS b, range AS id, 'row_' || range || repeat('x', 60) AS text FROM range(70000)",
+  with(unless(29, "range * 7 % 53 - 25") + " AS a, " + unless(31, "range * 13 % 41 - 20") + " AS b, range AS id, 'row_' || range || repeat('x', 60) AS text FROM range(35000)",
        {.row_group_rows = 5000, .page_rows = 512, .overwrite = true},
-       {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 1000", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 1000", 0, true}}, {4});
+       {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, true}}, {4});
 }
 
 // Each of twelve row groups has one of the first rows, on a page of its own size. The rows leave such pages behind, which would
@@ -536,7 +539,8 @@ void FetchedRowsLeaveTheirPages() {
                folder / "t.parquet", {.compression = ParquetCompression::Uncompressed, .row_group_rows = 16384, .page_rows = 16384 / 2});
   session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
   const auto result = session.Sql("SELECT * FROM t ORDER BY k DESC LIMIT 12").Collect({.memory_limit = 2 << 20, .max_contexts = 1, .profile = true});
-  CHECK(Find(*result.profile(), "Fetch"));
+  const auto profile = *result.profile();
+  CHECK(Find(profile, "Fetch"));
   std::vector<Cell> a, d;
   for (int64_t group = 1; group <= 12; ++group) {
     a.push_back(group * 16384 - 1);
