@@ -86,12 +86,15 @@ void CopiedRows(unsigned seed) {
     return rows;
   };
   std::vector<int64_t> wanted;
+  struct Answer { Table rows; std::vector<std::string> want; std::string what; };
+  std::vector<Answer> answers;
   const auto check = [&](const std::string& sql, const std::vector<std::string>& want) {
     const Schema ids{{{"pos", Type::Int64}, {"id", Type::Int64}}, {}};
     std::vector<Items> p(2);
     for (size_t i = 0; i < wanted.size(); ++i) p[0].push_back(Number(static_cast<Int128>(i))), p[1].push_back(Number(wanted[i]));
     const auto got = session.Sql(sql, {{"t", session.FromTable(table)}, {"p", session.FromTable(maker.Batches(ids, p, {wanted.size()}))}}).Collect();
-    CheckRows(got, want, "seed " + std::to_string(seed) + ": " + sql);
+    answers.push_back({got, want, "seed " + std::to_string(seed) + ": " + sql});
+    CheckRows(got, want, answers.back().what);
     for (const auto& batch : got.batches())
       for (size_t c = 0; c < kTypes.size(); ++c) CheckNothingHidden(detail::Columns(batch)[c], kTypes[c], batch.num_rows(), true, [](uint64_t) { return false; });
   };
@@ -145,7 +148,8 @@ void CopiedRows(unsigned seed) {
     }
   }
   check("SELECT " + calls("arg_max(#, id)") + " FROM t GROUP BY id % 9 ORDER BY id % 9", last);
-  // None of this has changed the source.
+  // None of this has changed the source, or the answer to an earlier query.
+  for (const auto& answer : answers) CheckRows(answer.rows, answer.want, "later, " + answer.what);
   CheckRows(session.Sql("SELECT " + names + " FROM t", {{"t", session.FromTable(table)}}).Collect(), pick(all), "the source");
 }
 
