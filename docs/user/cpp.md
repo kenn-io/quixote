@@ -92,9 +92,9 @@ the query uses them.
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
   cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
   Without a limit of its own, a query gets that of its session, which is 128 MiB for
-  `Session(runtime)`. With 32 threads or more, this is too little for all of them to read
-  a Parquet file at the same time, so the query gets slower. Give the session a larger
-  limit then, for example the one that Python takes: see
+  `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
+  read a Parquet file at the same time, and the query is slower than it could be. Give the
+  session a larger limit then, for example the one that Python takes: see
   [Memory budgets](semantics.md#memory-budgets).
 - **Casts.** `Cast(type)` and `TryCast(type)` round as a SQL `CAST` does, so 2.7 becomes 3.
   Pass `Rounding::Truncate` to drop the digits.
