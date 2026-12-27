@@ -791,9 +791,17 @@ void Promote(Binding& left, Binding& right, bool comparison = false) {
 // C Data field names are NUL-terminated. Keep literal bytes intact in the
 // bound expression and escape embedded NUL only in its display name.
 std::string LiteralName(std::string name) {
-  for (auto pos = name.find('\0'); pos != name.npos; pos = name.find('\0', pos + 2))
-    name.replace(pos, 1, "\\0");
-  return name;
+  const auto first = name.find('\0');
+  if (first == name.npos) return name;
+  const auto nuls = static_cast<size_t>(std::count(name.begin() + static_cast<std::ptrdiff_t>(first), name.end(), '\0'));
+  std::string out;
+  out.reserve(name.size() + nuls);
+  out.append(name, 0, first);
+  for (size_t i = first; i < name.size(); ++i) {
+    if (name[i] == '\0') out.append("\\0", 2);
+    else out.push_back(name[i]);
+  }
+  return out;
 }
 
 // Conditional branches can disagree about child nullability. Names, metadata,

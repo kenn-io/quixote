@@ -2211,10 +2211,11 @@ class Parser {
   // STRUCT(name type, ...) or MAP(key, value), after the bracket.
   QUIXOTE_OWN_FRAME Type ParseNestedType(bool map, Position pos) {
     std::vector<Field> fields;
+    std::unordered_set<std::string> seen;
     do {
       const auto place = Peek().pos;
       std::string name = map ? (fields.size() ? "value" : "key") : ParseIdent();
-      if (!map && std::ranges::any_of(fields, [&](const Field& f) { return detail::FoldAscii(f.name) == detail::FoldAscii(name); }))
+      if (!map && !seen.insert(detail::FoldAscii(name)).second)
         Fail(place, "two fields of the struct have the name '" + name + "'");
       fields.push_back({std::move(name), ParseType(), !map || !fields.empty(), {}});
     } while (MatchSym(","));
