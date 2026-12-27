@@ -120,10 +120,12 @@ void PagesWithoutAMatch(const Kind& kind) {
   // 12 comes last in group 3 only.
   const auto rows = Make(std::string("SELECT i, ") + kind.value + " AS v, (i // 70) % 4 * 10 AS w, 't' || i % 17 AS t FROM (SELECT i, CASE WHEN r % 9 = 4 THEN NULL WHEN g = 3 AND r > 360 "
                          "THEN 12 WHEN k = 0 THEN 0 WHEN k = 1 THEN 20 ELSE 2 * k - 3 END AS n FROM (SELECT i, i // 400 AS g, i % 400 AS r, "
-                         "i % 400 * 7 % (i // 400 + 3) AS k FROM range(2000) AS q(i)) AS a) AS b ORDER BY i");
+                         "i % 400 * 11 % (i // 400 + 3) AS k FROM range(2000) AS q(i)) AS a) AS b ORDER BY i");
   const auto v = kind.literal;
   Lines filters = {
-      "v = " + v(12), "v = " + v(14), "v = " + v(7), "v IN (" + v(9) + ", " + v(12) + ")", "v > " + v(6) + " AND v < " + v(9), "v = " + v(7) + " AND i % 5 <> 2",
+      "v = " + v(12), "v = " + v(14), "v = " + v(7), "v IN (" + v(9) + ", " + v(12) + ")",
+      // Few rows are left when the list is tested, so it is tested for each of them.
+      "v IN (" + v(9) + ", " + v(12) + ") AND i BETWEEN 1590 AND 1595", "v > " + v(6) + " AND v < " + v(9), "v = " + v(7) + " AND i % 5 <> 2",
       "w = 20 AND v = " + v(5), "w = 5 OR v = " + v(12), "w = 15 AND v = " + v(0), "v = " + v(5) + " AND t LIKE '%1%' AND w > 0",
       // These keep rows with NULL, which no entry of a dictionary stands for.
       "coalesce(v, " + v(12) + ") = " + v(12), "v IS NULL OR v = " + v(14), "v IS NOT NULL AND v <> " + v(0)};
