@@ -155,6 +155,7 @@ void CostlyOperands() {
   const auto bad = of(s, "CAST(substr(", ", 6, 2) AS INTEGER)",
                       [](const std::string& text) { return text[6] == '?' ? fails : N(std::stoi(text.substr(5, 2))); },
                       "cannot be converted to int32");
+  const auto two = of(s, "regexp_matches(", ", '/[0-9][0-9]')", [](const std::string& text) { return N(text[6] != '?'); });
   std::vector<Case> cases;
   for (const int64_t divisor : {1, 2, 3, 10, 1000, 100'000}) {
     const auto taken = modulo(divisor) == divisor - 1;
@@ -176,14 +177,18 @@ void CostlyOperands() {
   struct Guarded { std::string sql; Case guard; bool conjunction; };
   for (const auto& [sql, guard, conjunction] : {Guarded{"# AND @", k < 0, true}, {"@ AND #", k < 0, true}, {"# OR @", k >= 0, false},
                                                 {"# AND @", rest > 9, true}, {"@ AND #", rest > 9, true}, {"@ OR #", rest < 10, false},
-                                                {"# AND @", modulo(2) == 0, true}, {"@ OR #", modulo(2) == 0, false}}) {
+                                                {"# AND @", modulo(2) == 0, true}, {"@ OR #", modulo(2) == 0, false},
+                                                // These cost as much as the side that fails.
+                                                {"@ AND #", two, true}, {"# AND @", two, true}, {"@ OR #", !two, false}, {"@ AND #", seven, true}}) {
     auto text = sql;
     text.replace(text.find('#'), 1, guard.sql());
     text.replace(text.find('@'), 1, bad.sql() + " = 13");
     cases.push_back({"(" + text + ")", [=, guard = guard, conjunction = conjunction](size_t r) {
-      const auto x = bad.value(r);
-      if (True(guard.value(r)) != conjunction) return N(!conjunction);
-      return x.kind == Value::Fails || !x.kind ? x : N(x.number == 13);
+      const auto x = bad.value(r), y = guard.value(r);
+      if (y.kind && True(y) != conjunction) return N(!conjunction);
+      if (x.kind == Value::Fails) return x;
+      if (x.kind && (x.number == 13) != conjunction) return N(!conjunction);
+      return x.kind && y.kind ? N(conjunction) : null;
     }, bad.error});
   }
   // Nothing can be said if one side of a comparison is null, so it hides the error of the other one.
