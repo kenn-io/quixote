@@ -59,7 +59,7 @@ def test_places(connections, query):
 
 # Where nothing else gives it a type, the column is an INTEGER, as it is in a result.
 @pytest.mark.parametrize("expression, kind", [
-    ("h", pa.int32()), ("max(h)", pa.int32()), ("sum(h)", pa.int64()), ("max(h) OVER ()", pa.int32()), ("sum(h) OVER ()", pa.decimal128(38, 0)),
+    ("h", pa.int32()), ("max(h)", pa.int32()), ("sum(h)", pa.int64()), ("max(h) OVER ()", pa.int32()), ("sum(h) OVER ()", pa.int64()),
     ("abs(h)", pa.int32()), ("CASE WHEN true THEN h END", pa.int32()),
 ])
 def test_type_of_its_own(connections, expression, kind):

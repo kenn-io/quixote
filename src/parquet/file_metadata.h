@@ -12,7 +12,7 @@
 #include "dremel.h"
 
 namespace quixote::detail::parquet_scan {
-class ConstantColumn;
+class MadeUpColumn;
 class HiddenRows;
 class TableColumns;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
@@ -89,13 +89,13 @@ class FooterColumns {
   };
   using Sources = std::vector<Source>;
 
-  // The values of the columns that the file does not have, and null for the others. Empty if it has all.
-  using Constants = std::vector<std::shared_ptr<const ConstantColumn>>;
+  // The columns that the file does not have, and null for the others. Empty if it has all.
+  using MadeUpColumns = std::vector<std::shared_ptr<const MadeUpColumn>>;
 
   // `positions` holds, for each row group, where the chunk of each leaf begins in `footer`.
   // Every chunk has been checked.
   FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
-                std::vector<int64_t> rows, std::vector<uint32_t> positions, Constants,
+                std::vector<int64_t> rows, std::vector<uint32_t> positions, MadeUpColumns,
                 std::shared_ptr<MemoryLedger>);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
@@ -104,7 +104,7 @@ class FooterColumns {
   size_t footer_bytes() const { return footer_bytes_; }
   // Whether the file ends with this footer, byte for byte.
   bool IsFooterOf(const File&) const;
-  const ConstantColumn* Constant(size_t column) const { return constants_.empty() ? nullptr : constants_[column].get(); }
+  const MadeUpColumn* MadeUp(size_t column) const { return made_up_.empty() ? nullptr : made_up_[column].get(); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
     const auto* kept = columns_[column].load(std::memory_order_acquire);
@@ -139,7 +139,7 @@ class FooterColumns {
   std::shared_ptr<const Sources> sources_;
   std::vector<int64_t> rows_;
   std::vector<uint32_t> positions_;
-  Constants constants_;
+  MadeUpColumns made_up_;
   // For each column whose values are not as in the file: both bounds of each row group, side by side.
   std::vector<std::vector<char>> converted_bounds_;
   size_t slots_;
@@ -158,8 +158,8 @@ struct RowGroup {
   ColumnRange Column(size_t c) const { return footer->Range(c, index); }
   ColumnIndexes Indexes(size_t c) const { return footer->Indexes(c, index); }
   std::vector<ColumnRange> Nested(size_t c) const { return footer->Nested(c, index); }
-  // The value of a column that the file does not have, or null. No bytes of the file belong to such a column.
-  const ConstantColumn* Constant(size_t c) const { return footer->Constant(c); }
+  // For a column that the file does not have, or null. No bytes of the file belong to such a column.
+  const MadeUpColumn* MadeUp(size_t c) const { return footer->MadeUp(c); }
 };
 struct NestedLeaf { ParquetLeaf path; ValueEncoding encoding; };
 struct FileLayout {
@@ -202,6 +202,7 @@ struct TableFile {
   std::string_view name;  // for errors, also without a `table`
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
   const ParquetFieldIds* field_ids = nullptr;  // there too
+  size_t number = 0;  // its place in the list
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},

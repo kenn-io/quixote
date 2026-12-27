@@ -24,10 +24,14 @@ def test_a_seed_gives_the_same_files(tmp_path):
 
 def test_duckdb_answers(tmp_path):
     pytest.importorskip("duckdb")
-    (tmp_path / "mine.parquet").touch()
+    # The files of an earlier run go away, and nothing else in the folder does.
+    (tmp_path / "old.test").write_text("# Written by tests/sql_templates/generate.py from the template old\n", encoding="utf-8")
+    for name in ("old.t0.0.parquet", "older.t0.0.parquet", "mine.parquet"):
+        (tmp_path / name).touch()
     result, files = generate(tmp_path)
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "mine.parquet").exists() and (tmp_path / "orders/peers.t0.0.parquet").exists()
+    assert "old.test" not in files and sorted(path.name for path in tmp_path.glob("*.parquet")) == ["mine.parquet", "older.t0.0.parquet"]
+    assert (tmp_path / "orders/peers.t0.0.parquet").exists()
     assert not any("query same\n" in text for text in files.values())
 
 

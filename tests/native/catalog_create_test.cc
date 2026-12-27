@@ -334,8 +334,8 @@ void CatalogsThatCannot() {
     CHECK(Has(Fails([&] { f.Run(in("function")); }, ErrorCode::Invalid), "cannot " + what + " function.s.t: its catalog is read-only"));
     CHECK(Has(Fails([&] { f.Run(in("nowhere")); }), "unknown catalog: nowhere"));
   }
-  for (const std::string sql : {"CREATE VIEW store.s.v AS SELECT 1 AS a", "DROP VIEW store.s.v", "UPDATE store.s.t SET id = 1", "DELETE FROM store.s.t"})
-    CHECK(Has(Fails([&] { f.Run(sql); }), "only INSERT, CREATE TABLE and DROP TABLE can write to a catalog of the application: store"));
+  for (const std::string sql : {"CREATE VIEW store.s.v AS SELECT 1 AS a", "DROP VIEW store.s.v", "ALTER TABLE store.s.t ADD PRIMARY KEY (id) NOT ENFORCED"})
+    CHECK(Has(Fails([&] { f.Run(sql); }), "only INSERT, UPDATE, DELETE, CREATE TABLE and DROP TABLE can write to a catalog of the application: store"));
   CHECK(Values(f.session.Sql("SELECT * FROM t").Collect()) == Cells{1});
 }
 
