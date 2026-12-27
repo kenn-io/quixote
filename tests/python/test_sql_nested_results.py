@@ -1,13 +1,33 @@
 # SPDX-License-Identifier: MIT
 """Structs, lists of lists, and mixes of stored and made values, as a query gives them back."""
 
+import datetime as dt
+from decimal import Decimal
+
 import pyarrow as pa
 import pytest
 import quixote as qe
 from runtime_factory import make_runtime
-from test_sql_computed_lists import VALUES
 
 ROWS = 240
+EPOCH = dt.datetime(2024, 1, 2, 3, 4, 5)
+VALUES = {
+    "int8": (pa.int8(), lambda i: i % 100 - 50),
+    "uint16": (pa.uint16(), lambda i: 65535 - i),
+    "int32": (pa.int32(), lambda i: i * 1000003 % 2**31),
+    "int64": (pa.int64(), lambda i: 2**62 - i),
+    "uint64": (pa.uint64(), lambda i: 2**64 - 1 - i),
+    "float32": (pa.float32(), lambda i: i / 4),
+    "float64": (pa.float64(), lambda i: i / 7),
+    "bool": (pa.bool_(), lambda i: i % 3 == 0),
+    "small_decimal": (pa.decimal128(9, 2), lambda i: Decimal(i) / 4),
+    "decimal": (pa.decimal128(38, 3), lambda i: Decimal(10**30 + i)),
+    "date": (pa.date32(), lambda i: dt.date(2024, 1, 1) + dt.timedelta(days=i)),
+    "timestamp": (pa.timestamp("us"), lambda i: EPOCH + dt.timedelta(seconds=i)),
+    "text": (pa.string(), lambda i: "" if i % 5 == 0 else "text " * (i % 4) + str(i)),
+    "large_text": (pa.large_string(), lambda i: "ä" * (i % 20)),
+    "bytes": (pa.binary(), lambda i: bytes([i % 256, 0])),
+}
 
 
 @pytest.fixture(scope="module")
