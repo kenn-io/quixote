@@ -99,8 +99,8 @@ class File:
             answer = self.duckdb.sql(sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
             theirs, rows = rows_of(answer.to_arrow_table())
-            # DuckDB adds up whole numbers in 128 bits.
-            names = names or differ((name, "int64" if sums else whole if kind == "int32" else kind) for (name, kind), sums in zip(theirs, wide))
+            # DuckDB adds up whole numbers in 128 bits, and a column of NULLs has no type there and INTEGER here.
+            names = names or differ((name, "int64" if sums else "int32" if kind == "null" else re.sub(r"\bint32\b", whole, kind)) for (name, kind), sums in zip(theirs, wide))
             rows = ["  ".join(row) for row in rows]
         elif rows is not None:
             rows = ["  ".join(map(text, row)) for row in rows]
