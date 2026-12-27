@@ -51,8 +51,8 @@ commands.
 
 ## Python from source
 
-Requires `uv` and a C11/C++20 toolchain. Run these commands in a checkout of the
-repository:
+Requires `uv` and a C11/C++20 toolchain, for example GCC 11 or later on
+Linux. Run these commands in a checkout of the repository:
 
 ```sh
 git clone https://github.com/kenn-io/quixote.git
@@ -79,10 +79,10 @@ Any ADBC driver manager can then load `quixote` without Python. See
 
 ## C++20 SDK
 
-Requires CMake 3.28 or later, Ninja and a C++20 toolchain. Standalone SDKs are
-qualified for Linux and macOS. The Windows SDK is not yet qualified. The SDK
-installs static libraries, and its C++ ABI may change between revisions. Run
-these commands in a checkout of the repository:
+Requires CMake 3.28 or later, Ninja and a C++20 toolchain, for example GCC 11 or
+later on Linux. Standalone SDKs are qualified for Linux and macOS. The Windows
+SDK is not yet qualified. The SDK installs static libraries, and its C++ ABI may
+change between revisions. Run these commands in a checkout of the repository:
 
 ```sh
 cmake -S . -B build/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \

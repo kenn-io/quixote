@@ -2209,7 +2209,7 @@ uint8_t* FooterReader::Place(size_t bytes) {
     // up to a few megabytes. The kernel provides only the pages that are used.
     constexpr size_t kMostAhead = 4 << 20;
     const auto footers = 1 + std::min(kMostAhead / bytes, std::max<size_t>(files_, 1) - 1);
-    block_ = std::make_shared_for_overwrite<uint8_t[]>(footers * bytes);
+    block_.reset(new uint8_t[footers * bytes]);  // not zeroed; GCC 11 has no make_shared_for_overwrite()
     size_ = footers * bytes;
     used_ = 0;
   }
