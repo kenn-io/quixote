@@ -324,7 +324,7 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   };
   if (data.input->table) {
     const auto rows = MostRows(*data.plan, *data.input->table);
-    return rows ? enough(*rows, kRowsPerContext) : contexts;
+    return rows ? enough(*rows, RowsPerContext()) : contexts;
   }
   if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();

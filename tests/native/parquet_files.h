@@ -65,7 +65,7 @@ inline std::string Digits(detail::Int128 value) {
   return value < 0 ? "-" + out : out;
 }
 
-// The rows as text. Columns are BIGINT, DOUBLE, texts or their bytes, or decimals, of which this gives the digits.
+// The rows as text. Columns are BIGINT, DOUBLE, BOOLEAN, texts or their bytes, or DECIMAL without its point.
 inline std::vector<std::string> Rows(const Table& table) {
   std::vector<std::string> rows;
   for (const auto& batch : table.batches()) {
@@ -81,6 +81,8 @@ inline std::vector<std::string> Rows(const Table& table) {
           row += "null";
         } else if (type.has_byte_offsets()) {
           row += *detail::StringAt(column, r);
+        } else if (type == Type::Boolean) {
+          row += std::to_integer<unsigned>(column.values.data()[at / 8]) >> (at % 8) & 1 ? "true" : "false";
         } else if (type.id() == TypeId::Decimal128) {
           detail::Int128 value;
           std::memcpy(&value, column.values.data() + 16 * at, 16);

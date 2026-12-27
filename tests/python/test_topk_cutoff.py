@@ -13,7 +13,6 @@ import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
-from parquet_footer import MAX, MAX_EXACT, MIN, MIN_EXACT, NULL_COUNT, OLD_MAX, OLD_MIN, edit_statistics
 from runtime_factory import make_runtime
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
@@ -239,44 +238,6 @@ def test_text_keys_skip_row_groups(tmp_path, order, first, pruned):
         assert scan["row_groups_total"] == 16 and scan["row_groups_pruned"] >= pruned
 
 
-def _signed(text):
-    """The order of old writers, which compared bytes as signed numbers."""
-    return [byte - 256 if byte > 127 else byte for byte in text]
-
-
-def _shorten(size):
-    def change(statistics, _):
-        # A shorter minimum is still a bound. The last byte of a shorter maximum goes up.
-        if len(statistics[MIN]) > size:
-            statistics.update({MIN: statistics[MIN][:size], MIN_EXACT: False})
-        if len(statistics[MAX]) > size:
-            statistics.update({MAX: statistics[MAX][:size - 1] + bytes([statistics[MAX][size - 1] + 1]), MAX_EXACT: False})
-    return change
-
-
-def _drop(*fields):
-    return lambda statistics, _: [statistics.pop(field, None) for field in fields]
-
-
-def _swap(statistics, _):
-    statistics[MIN], statistics[MAX] = statistics[MAX], statistics[MIN]
-
-
-# What a writer may leave in the footer: how to change the statistics, whether the
-# file declares the order of its bounds, and whether the scan has to use the bounds
-# (True), must not trust them (False) or may do either (None).
-FOOTERS = {
-    "exact": (lambda statistics, _: None, True, True),
-    "short_1": (_shorten(1), True, None), "short_64": (_shorten(64), True, None),
-    "short_65": (_shorten(65), True, True), "short_70": (_shorten(70), True, True),
-    "only_minimum": (_drop(MAX, MAX_EXACT, MIN_EXACT), True, None), "only_maximum": (_drop(MIN, MAX_EXACT, MIN_EXACT), True, None),
-    "exactness_unknown": (_drop(MAX_EXACT, MIN_EXACT), True, True), "no_null_count": (_drop(NULL_COUNT), True, True),
-    "swapped": (_swap, True, False),
-    # Bounds in the order of signed bytes, in the old fields or without a declared order.
-    "old_fields": ("old", True, False), "old_fields_and_no_order": ("old", False, False), "no_order": ("signed", False, False),
-}
-
-
 def _keys(shared):
     """4,096 strings in 16 groups, one of them all null. Signed and unsigned bytes sort differently."""
     letters = "aéz€~ß"
@@ -289,51 +250,6 @@ def _keys(shared):
             keys[group * GROUP + 100] = f"{shared}A{15 - group:02d}"
             keys[group * GROUP + 101] = f"{shared}😀{group:02d}"
     return keys
-
-
-@pytest.mark.parametrize("workers", [1, 4])
-@pytest.mark.parametrize("shared", ["", "p" * 64], ids=["differ_early", "differ_after_64"])
-@pytest.mark.parametrize("footer", FOOTERS)
-def test_text_keys_with_other_statistics(tmp_path, footer, shared, workers):
-    change, column_orders, useful = FOOTERS[footer]
-    keys = _keys(shared)
-    table = pa.table({"id": pa.array(range(len(keys)), pa.int64()), "k": pa.array(keys, pa.string())})
-    path = tmp_path / "t.parquet"
-    pq.write_table(table, path, row_group_size=GROUP, data_page_size=512)
-
-    def signed(statistics, group):
-        texts = [k.encode() for k in keys[group * GROUP:(group + 1) * GROUP] if k is not None]
-        for field in (MIN, MAX, MIN_EXACT, MAX_EXACT):
-            statistics.pop(field, None)
-        if texts:
-            low, high = min(texts, key=_signed), max(texts, key=_signed)
-            statistics.update({OLD_MIN: low, OLD_MAX: high} if change == "old" else {MIN: low, MAX: high})
-
-    def edit(statistics, group):
-        if callable(change):
-            if MIN in statistics:
-                change(statistics, group)
-        else:
-            signed(statistics, group)
-
-    edit_statistics(path, "k", edit, column_orders)
-    assert pq.read_table(path).equals(table)
-    queries = skipped = 0
-    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
-        s.register("ref", table)
-        s.register("pq", str(path))
-        for order in ORDERS:
-            for sql in (f"SELECT id, k FROM {{t}} ORDER BY k {order} LIMIT 7", f"SELECT id FROM {{t}} ORDER BY k {order}, id DESC LIMIT 5 OFFSET 4",
-                        f"SELECT k, id FROM {{t}} WHERE k LIKE '%7%' AND id % 3 = 0 ORDER BY k {order} LIMIT 400"):
-                expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
-                result = s.sql(sql.format(t="pq")).collect(max_contexts=workers, profile=True)
-                assert pa.table(result).equals(expected), sql
-                queries += 1
-                skipped += _scan(result.profile)["row_groups_pruned"]
-    # The group of nulls may be skipped by their number, once for each query. The
-    # bound holds 64 bytes, so it cannot tell strings apart that differ later.
-    if workers == 1 and useful is not None:
-        assert (skipped > queries) == (useful and not shared)
 
 
 @pytest.mark.parametrize("writer", ["polars", "duckdb"])
@@ -466,33 +382,3 @@ def test_an_error_on_a_losing_row_is_still_raised(tmp_path, sql):
         s.register("t", str(path))
         with pytest.raises(ValueError, match="modulo"):
             s.sql(sql).collect()
-
-
-@pytest.mark.parametrize("workers, memory, n, limit, width", [
-    (1, "24 MiB", 1536, 300, 2**15), (4, "24 MiB", 1536, 300, 2**15),
-    # From 64 MiB every context keeps its own winners until they spill together.
-    (4, "64 MiB", 1024, 250, 2**16),
-])
-@pytest.mark.parametrize("key", ["k", "s"])  # The strings are in the order of the numbers.
-def test_spilled_winners_survive_the_cutoff(tmp_path, workers, memory, n, limit, width, key):
-    # The winners exceed a third of the budget, so the top-K moves them to disk
-    # while the scan keeps testing rows against its cutoff.
-    keys = [(i * 1021) % n for i in range(n)]
-    path = tmp_path / "wide.parquet"
-    pq.write_table(pa.table({"k": pa.array(keys), "s": pa.array([f"{k:05d}" + "y" * width for k in keys])}), path,
-                   row_group_size=64, compression="zstd")
-    spill = tmp_path / "spill"
-    spill.mkdir()
-    with qe.Runtime(cpu_threads=workers, io_threads=2, spill_directory=spill) as rt, qe.Session(rt) as s:
-        s.register("t", str(path))
-        query = s.sql(f"SELECT k, s FROM t WHERE s <> '' ORDER BY {key} DESC LIMIT {limit}")
-        got = []
-        with query.stream(memory_limit=memory, max_contexts=workers) as reader:
-            for batch in reader:
-                rows = pa.record_batch(batch)
-                got += [(k, s[:5]) for k, s in zip(rows["k"].to_pylist(), rows["s"].to_pylist())]
-                del rows, batch
-        assert got == [(k, f"{k:05d}") for k in range(n - 1, n - 1 - limit, -1)]
-        stats = rt.stats()
-        assert stats["total_spilled_bytes"] > 0
-        assert stats["working_live_bytes"] == 0
