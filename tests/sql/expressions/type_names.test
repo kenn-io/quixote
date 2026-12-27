@@ -1,0 +1,26 @@
+# More digits than a unit holds are cut off, as in TIMESTAMP(0). DuckDB rounds to the nearest.
+skipif duckdb
+query
+SELECT TIMESTAMP_S '2024-02-29 13:45:07.9' AS a, CAST('2024-02-29 13:45:07.9' AS TIMESTAMP(0)) AS b, CAST(TIMESTAMP '1969-12-31 23:59:59.9999' AS TIMESTAMP_MS) AS c
+----
+a timestamp(s)       b timestamp(s)       c timestamp(ms)
+2024-02-29 13:45:07  2024-02-29 13:45:07  1969-12-31 23:59:59.999
+
+query
+SELECT typeof(NULL::TIMESTAMP_S) AS s, typeof(NULL::TIMESTAMP_MS) AS ms, typeof(NULL::TIMESTAMP_US) AS us, typeof(NULL::TIMESTAMP_NS) AS ns, typeof(NULL::TIME_NS) AS t
+----
+s utf8       ms utf8       us utf8    ns utf8       t utf8
+TIMESTAMP_S  TIMESTAMP_MS  TIMESTAMP  TIMESTAMP_NS  TIME_NS
+
+# They are types of columns, and stay names of columns. A Parquet file has no seconds, so the first one gets its type back.
+statement ok
+CREATE TABLE u (timestamp_s TIMESTAMP_S, timestamp_ms TIMESTAMP_MS, timestamp_us TIMESTAMP_US, timestamp_ns TIMESTAMP_NS, time_ns TIME_NS)
+
+statement count 1
+INSERT INTO u (timestamp_s) VALUES ('2024-01-01')
+
+query
+SELECT timestamp_s::TIMESTAMP_S AS timestamp_s, timestamp_ms, u.timestamp_us, timestamp_ns, u.time_ns FROM u
+----
+timestamp_s timestamp(s)  timestamp_ms timestamp(ms)  timestamp_us timestamp(us)  timestamp_ns timestamp(ns)  time_ns time64(ns)
+2024-01-01 00:00:00       NULL                        NULL                        NULL                        NULL

@@ -4195,11 +4195,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (def_t == Type::TimestampUs() && v.type.is_date())
           v = CoerceTo(st, std::move(v), Type::Timestamp(TimeUnit::Milli), ast.pos);
         if (fn == "year") return {v.expr.Year(), Type::Int64, false, nullptr};
-        if (fn == "month") return {v.expr.Month(), Type::Int32, false, nullptr};
-        if (fn == "day") return {v.expr.Day(), Type::Int32, false, nullptr};
-        if (fn == "hour") return {v.expr.Hour(), Type::Int32, false, nullptr};
-        if (fn == "minute") return {v.expr.Minute(), Type::Int32, false, nullptr};
-        return {v.expr.Second(), Type::Int32, false, nullptr};
+        if (fn == "month") return {v.expr.Month(), Type::Int64, false, nullptr};
+        if (fn == "day") return {v.expr.Day(), Type::Int64, false, nullptr};
+        if (fn == "hour") return {v.expr.Hour(), Type::Int64, false, nullptr};
+        if (fn == "minute") return {v.expr.Minute(), Type::Int64, false, nullptr};
+        return {v.expr.Second(), Type::Int64, false, nullptr};
       }();
       if (fn == "dow" || fn == "dayofweek" || fn == "weekday" || fn == "isodow" ||
           fn == "doy" || fn == "dayofyear" || fn == "week" || fn == "weekofyear" ||

@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: MIT
+// Lists, maps and structs in Parquet, where levels say which items belong together. Pages can end in the middle of a list, hold no item
+// at all, or have levels that say something wrong. The files are built here, value by value.
+#include <functional>
+
+#include "parquet_kinds.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+
+using namespace quixote;
+using namespace quixote::test;
+
+namespace {
+// A value of any type: NULL, the bytes of a number or a text, or the parts of a list or a struct.
+struct Value {
+  bool null = true;
+  std::string bytes = {};
+  std::vector<Value> parts = {};
+};
+Value Leaf(std::string bytes) { return {false, std::move(bytes)}; }
+Value Number(int64_t value) { return Leaf(std::string(reinterpret_cast<const char*>(&value), 8)); }
+Value Of(std::vector<Value> parts) { return {false, {}, std::move(parts)}; }
+
+// What is in a row of a leaf, or that nothing is there. The levels are those of the format.
+struct Event {
+  uint64_t repetition, definition;
+  std::string value = {};
+};
+using Events = std::vector<Event>;
+struct LeafPath {
+  std::vector<size_t> children;
+  std::vector<std::string> names;  // In the file.
+  Type type;
+  uint64_t definition, repetition;
+};
+void FindLeaves(const Field& field, std::vector<LeafPath>& out, const LeafPath& above) {
+  auto here = above;
+  here.type = field.type;
+  here.definition += field.nullable;
+  if (!field.type.is_nested()) return out.push_back(here);
+  const bool list = field.type.has_list_offsets();
+  here.definition += list, here.repetition += list;
+  // The entries of a map are a repeated group with a key and a value.
+  const bool map = field.type.id() == TypeId::kMap;
+  if (list) here.names.push_back(map ? "key_value" : "list");
+  for (size_t i = 0; i < field.type.fields().size(); ++i) {
+    auto child = here;
+    child.children.push_back(i);
+    if (!map) child.names.push_back(list ? "element" : field.type.fields()[i].name);
+    FindLeaves(field.type.fields()[i], out, child);
+  }
+}
+std::vector<LeafPath> LeavesOf(const Field& field) {
+  std::vector<LeafPath> out;
+  FindLeaves(field, out, {{}, {field.name}, field.type, 0, 0});
+  return out;
+}
+void Shred(const Field& field, const Value& value, std::span<const size_t> path, Events& out, uint64_t repetition = 0, uint64_t definition = 0, uint64_t depth = 0) {
+  CHECK(field.nullable || !value.null);
+  if (value.null) return out.push_back({repetition, definition});
+  definition += field.nullable;
+  if (!field.type.is_nested()) return out.push_back({repetition, definition, value.bytes});
+  const auto& child = field.type.fields()[path[0]];
+  if (!field.type.has_list_offsets()) return Shred(child, value.parts[path[0]], path.subspan(1), out, repetition, definition, depth);
+  if (value.parts.empty()) return out.push_back({repetition, definition});
+  for (size_t i = 0; i < value.parts.size(); ++i) Shred(child, value.parts[i], path.subspan(1), out, i ? depth + 1 : repetition, definition + 1, depth + 1);
+}
+
+// A field with the name of a kind is stored like it. Other fields are integers, decimals, texts and BOOLEAN.
+const Kind* StoredAs(const std::string& name) {
+  const auto kind = std::ranges::find(Kinds(), name, &Kind::name);
+  return kind == Kinds().end() ? nullptr : &*kind;
+}
+format::Type::type PhysicalOf(const Type& type, const std::string& name = "") {
+  if (const auto* kind = StoredAs(name)) return kind->type.type;
+  return type == Type::Boolean ? format::Type::BOOLEAN : type == Type::Utf8 ? format::Type::BYTE_ARRAY : format::Type::INT64;
+}
+void Describe(const Field& field, const std::string& name, std::vector<format::SchemaElement>& out) {
+  if (const auto* kind = StoredAs(name)) {
+    out.push_back(kind->type);
+    out.back().__set_repetition_type(field.nullable ? format::FieldRepetitionType::OPTIONAL : format::FieldRepetitionType::REQUIRED);
+    return;
+  }
+  auto element = PageType(name, PhysicalOf(field.type), field.nullable);
+  const bool list = field.type.has_list_offsets(), map = field.type.id() == TypeId::kMap;
+  if (field.type.is_nested()) {
+    element.__isset.type = false;
+    element.__set_num_children(static_cast<int32_t>(list ? 1 : field.type.fields().size()));
+    if (list) element.__set_converted_type(map ? format::ConvertedType::MAP : format::ConvertedType::LIST);
+  } else if (field.type == Type::Utf8) {
+    element.__set_converted_type(format::ConvertedType::UTF8);
+  } else if (field.type.id() == TypeId::Decimal128) {
+    element.__set_converted_type(format::ConvertedType::DECIMAL);
+    element.__set_precision(field.type.precision());
+    element.__set_scale(field.type.scale());
+  }
+  out.push_back(element);
+  if (list) {
+    format::SchemaElement repeated;
+    repeated.__set_name(map ? "key_value" : "list");
+    repeated.__set_repetition_type(format::FieldRepetitionType::REPEATED);
+    repeated.__set_num_children(map ? 2 : 1);
+    out.push_back(repeated);
+    if (!map) return Describe(field.type.fields()[0], "element", out);
+  }
+  if (field.type.is_nested())
+    for (const auto& child : (map ? field.type.fields()[0].type : field.type).fields()) Describe(child, child.name, out);
+}
+
+// The pages of one leaf, one behind the other, and how many values and missing ones they have together.
+struct Chunk {
+  std::string bytes;
+  size_t count = 0;
+  void Add(const std::string& page, size_t values = 0) { bytes += page, count += values; }
+};
+// A file with one column and one row group.
+std::shared_ptr<const Bytes> FileOf(const Field& field, size_t rows, const std::vector<Chunk>& chunks, Codec codec = Codec::UNCOMPRESSED) {
+  format::SchemaElement root;
+  root.__set_name("schema");
+  root.__set_num_children(1);
+  std::vector schema{root};
+  Describe(field, field.name, schema);
+  std::string file = "PAR1";
+  format::RowGroup group;
+  group.__set_num_rows(static_cast<int64_t>(rows));
+  const auto leaves = LeavesOf(field);
+  CHECK(leaves.size() == chunks.size());
+  for (size_t i = 0; i < leaves.size(); ++i) {
+    format::ColumnMetaData meta;
+    meta.__set_type(PhysicalOf(leaves[i].type, leaves[i].names.back()));
+    meta.__set_path_in_schema(leaves[i].names);
+    meta.__set_codec(codec);
+    meta.__set_num_values(static_cast<int64_t>(chunks[i].count));
+    meta.__set_total_uncompressed_size(static_cast<int64_t>(chunks[i].bytes.size()));
+    meta.__set_total_compressed_size(static_cast<int64_t>(chunks[i].bytes.size()));
+    meta.__set_data_page_offset(static_cast<int64_t>(file.size()));
+    file += chunks[i].bytes;
+    format::ColumnChunk chunk;
+    chunk.__set_file_offset(0);
+    chunk.__set_meta_data(meta);
+    group.columns.push_back(chunk);
+  }
+  return Finish(std::move(file), std::move(schema), leaves.size(), {group});
+}
+
+format::Encoding::type EncodingOf(Coding coding) {
+  switch (coding) {
+    case Coding::Deltas: return format::Encoding::DELTA_BINARY_PACKED;
+    case Coding::DeltaLength: return format::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    case Coding::DeltaBytes: return format::Encoding::DELTA_BYTE_ARRAY;
+    case Coding::Split: return format::Encoding::BYTE_STREAM_SPLIT;
+    case Coding::Runs: return format::Encoding::RLE;
+    case Coding::Dictionary: return format::Encoding::RLE_DICTIONARY;
+    default: return format::Encoding::PLAIN;
+  }
+}
+std::vector<Coding> CodingsOf(const Type& type, const std::string& name = "") {
+  if (const auto* kind = StoredAs(name)) {
+    std::vector<Coding> out;
+    for (const auto coding : {Coding::Plain, Coding::Deltas, Coding::Split, Coding::DeltaBytes, Coding::DeltaLength})
+      if (CodingFor(kind->type, coding) == coding) out.push_back(coding);
+    return out;
+  }
+  if (type == Type::Boolean) return {Coding::Plain, Coding::Runs};
+  if (type == Type::Utf8) return {Coding::Plain, Coding::DeltaLength, Coding::DeltaBytes};
+  return {Coding::Plain, Coding::Deltas, Coding::Split};
+}
+enum class LevelCoding { Runs, Packed, Old };  // The old one is packed from the highest bit on, and only in version 1.
+std::optional<std::string> EncodeLevels(const std::vector<uint64_t>& levels, uint64_t most, LevelCoding coding) {
+  if (!most) return {};
+  const auto width = static_cast<unsigned>(std::bit_width(most));
+  if (coding != LevelCoding::Old) return coding == LevelCoding::Runs || levels.empty() ? pages::Hybrid(levels, width) : pages::Packed(levels, width);
+  std::string out((levels.size() * width + 7) / 8, '\0');
+  for (size_t bit = 0; bit < levels.size() * width; ++bit)
+    if (levels[bit / width] >> (width - 1 - bit % width) & 1) out[bit / 8] |= static_cast<char>(128 >> bit % 8);
+  return out;
+}
+PageParts PageOf(const Events& events, const LeafPath& leaf, Coding coding = Coding::Plain, LevelCoding levels = LevelCoding::Runs) {
+  PageParts page;
+  std::vector<uint64_t> repetitions, definitions;
+  std::vector<std::string> values;
+  for (const auto& event : events) {
+    repetitions.push_back(event.repetition), definitions.push_back(event.definition);
+    page.rows += event.repetition == 0;
+    if (event.definition == leaf.definition) values.push_back(event.value);
+    else ++page.nulls;
+  }
+  page.count = static_cast<int32_t>(events.size());
+  page.repetition = EncodeLevels(repetitions, leaf.repetition, levels);
+  page.definition = EncodeLevels(definitions, leaf.definition, levels);
+  page.packed_levels = levels == LevelCoding::Old;
+  page.encoding = EncodingOf(coding);
+  page.values = pages::Encode(values, coding, PhysicalOf(leaf.type, leaf.names.back()));
+  return page;
+}
+
+// The rows of a result and those that a file has, as texts that say which list or struct a value is in.
+std::string Show(const Field& field, const Value& value, bool stored) {
+  if (value.null) return "null";
+  const auto& type = field.type;
+  if (const auto* kind = StoredAs(field.name)) return "x" + Hex(stored ? kind->result(value.bytes) : value.bytes);
+  if (type.has_byte_offsets()) return "'" + value.bytes + "'";
+  if (!type.is_nested()) return type == Type::Boolean ? (value.bytes[0] ? "true" : "false") : std::to_string(pages::As<int64_t>(value.bytes.substr(0, 8)));  // Also a small decimal.
+  const bool list = type.has_list_offsets();
+  std::string out;
+  for (size_t i = 0; i < value.parts.size(); ++i) out += (i ? ", " : "") + Show(type.fields()[list ? 0 : i], value.parts[i], stored);
+  return (list ? "[" : "{") + out + (list ? "]" : "}");
+}
+Value At(const detail::Column& column, const Type& type, uint64_t row) {
+  const auto at = column.offset + row;
+  const auto bit = [&](const detail::Buffer& bits) { return std::to_integer<unsigned>(bits.data()[at / 8]) >> (at % 8) & 1; };
+  if (column.validity.size() && !bit(column.validity)) return {};
+  if (type.has_byte_offsets()) return Leaf(std::string(*detail::StringAt(column, row)));
+  if (type == Type::Boolean) return Leaf(std::string(1, static_cast<char>(bit(column.values))));
+  if (!type.is_nested()) return Leaf(std::string(reinterpret_cast<const char*>(column.values.data()) + detail::ValueBitWidth(type) / 8 * at, detail::ValueBitWidth(type) / 8));
+  Value out = Of({});
+  if (type.has_list_offsets()) {
+    const auto* ends = reinterpret_cast<const int32_t*>(column.offsets.data()) + at;
+    for (int32_t i = ends[0]; i < ends[1]; ++i) out.parts.push_back(At(column.children->columns[0], type.fields()[0].type, static_cast<uint64_t>(i)));
+  } else {
+    for (size_t i = 0; i < type.fields().size(); ++i) out.parts.push_back(At(column.children->columns[i], type.fields()[i].type, at));
+  }
+  return out;
+}
+std::vector<std::string> Read(const std::shared_ptr<const Bytes>& file, const Field& field) {
+  Session session(MakeTestRuntime({.cpu_threads = 2}));
+  const auto table = ScanParquet(session, {InMemory(file)}).Collect();
+  CHECK(table.schema().fields.size() == 1 && table.schema().fields[0].type == field.type && table.schema().fields[0].nullable == field.nullable);
+  std::vector<std::string> out;
+  for (const auto& batch : table.batches())
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) out.push_back(Show(field, At(detail::Columns(batch)[0], field.type, r), false));
+  return out;
+}
+void CheckRead(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<Value>& rows, const std::string& what) {
+  std::vector<std::string> expected;
+  for (const auto& row : rows) expected.push_back(Show(field, row, true));
+  const auto got = Read(file, field);
+  if (got == expected) return;
+  const auto at = static_cast<size_t>(std::ranges::mismatch(got, expected).in1 - got.begin());
+  std::fprintf(stderr, "%s: %zu rows, and %zu expected. Row %zu is %s and not %s\n", what.c_str(), got.size(), expected.size(), at, at < got.size() ? got[at].c_str() : "missing",
+               at < expected.size() ? expected[at].c_str() : "nothing");
+  CHECK(false);
+}
+
+Field ListOf(Type item) { return {"l", Type::List(Field{"element", std::move(item), true, {}}), true, {}}; }
+Field PairOf(Type a, Type b, std::optional<Type> c = {}) {
+  std::vector<Field> fields{{"a", std::move(a), true, {}}, {"b", std::move(b), true, {}}};
+  if (c) fields.push_back({"c", *c, true, {}});
+  return ListOf(Type::Struct(std::move(fields)));
+}
+const Field kIntegers = ListOf(Type::Int64), kDeep = ListOf(Type::List(Field{"element", Type::Utf8, true, {}}));
+
+// --- Pages that end anywhere. ---
+
+Value AnyValue(const Field& field, Random& random) {
+  if (field.nullable && random() % 5 == 0) return {};
+  if (const auto* kind = StoredAs(field.name)) return Leaf(kind->any(random));
+  if (field.type == Type::Int64) return Number(static_cast<int64_t>(random() % 100));
+  if (field.type == Type::Boolean) return Leaf(std::string(1, static_cast<char>(random() % 2)));
+  if (field.type == Type::Utf8) {
+    std::string text;
+    for (auto count = random() % 4; count; --count) text += "é";
+    return Leaf(text);
+  }
+  std::vector<Value> parts;
+  if (field.type.has_list_offsets())
+    for (auto count = std::array{0, 0, 1, 2, 9}[random() % 5]; count; --count) parts.push_back(AnyValue(field.type.fields()[0], random));
+  else
+    for (const auto& child : field.type.fields()) parts.push_back(AnyValue(child, random));
+  return Of(std::move(parts));
+}
+void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels) {
+  for (unsigned seed = 0; seed < 25; ++seed) {
+    Random random(seed);
+    std::vector<Value> rows;
+    for (auto count = std::array{1, 7, 90}[seed % 3]; count; --count) rows.push_back(AnyValue(field, random));
+    const auto codec = std::array{Codec::UNCOMPRESSED, Codec::SNAPPY, Codec::ZSTD}[random() % 3];
+    std::vector<Chunk> chunks;
+    for (const auto& leaf : LeavesOf(field)) {
+      Events events;
+      for (const auto& row : rows) Shred(field, row, leaf.children, events);
+      const auto codings = CodingsOf(leaf.type, leaf.names.back());
+      auto& chunk = chunks.emplace_back();
+      for (size_t start = 0, stop; start < events.size(); start = stop) {
+        stop = std::min<size_t>(events.size(), start + std::array{0, 1, 2, 5, 40, 300}[random() % 6]);
+        while (version_2 && stop < events.size() && events[stop].repetition) ++stop;  // A page of version 2 starts with a row.
+        const Events part(events.begin() + static_cast<std::ptrdiff_t>(start), events.begin() + static_cast<std::ptrdiff_t>(stop));
+        const auto levels = old_levels ? LevelCoding::Old : random() % 2 ? LevelCoding::Runs : LevelCoding::Packed;
+        chunk.Add(DataPage(PageOf(part, leaf, codings[random() % codings.size()], levels), version_2, codec), part.size());
+      }
+    }
+    CheckRead(FileOf(field, rows.size(), chunks, codec), field, rows, "seed " + std::to_string(seed));
+  }
+}
+
+// --- Pages without an element or without a value. ---
+
+struct Item {
+  const char* name;
+  Type type;
+  std::string values[2];
+};
+const Item kItems[] = {{"BIGINT", Type::Int64, {Number(7).bytes, Number(8).bytes}}, {"DECIMAL as an integer", Type::Decimal128(18, 2), {Number(7).bytes, Number(8).bytes}},
+                       {"VARCHAR", Type::Utf8, {"seven", "eight"}}, {"BOOLEAN", Type::Boolean, {std::string(1, '\0'), "\x01"}}};
+const Codec kCodecs[] = {Codec::UNCOMPRESSED, Codec::SNAPPY, Codec::ZSTD};
+
+void PagesWithoutAnyElement(const Item& item) {
+  const auto field = ListOf(item.type);
+  const auto leaf = LeavesOf(field)[0];
+  const std::vector<Value> empty{{}, Of({}), Of({})}, full{Of({Leaf(item.values[1])}), Of({{}, Leaf(item.values[1])})};
+  const std::vector<std::vector<Value>> files[] = {{empty}, {empty, full}, {full, empty}, {empty, empty, full, empty, empty, full}, {empty, empty, empty}};
+  for (const auto& parts : files) {
+    for (const auto codec : kCodecs) {
+      for (const bool version_2 : {false, true}) {
+        Chunk chunk;
+        std::vector<Value> rows;
+        for (const auto& part : parts) {
+          Events events;
+          for (const auto& row : part) Shred(field, row, leaf.children, events), rows.push_back(row);
+          chunk.Add(DataPage(PageOf(events, leaf), version_2, codec), events.size());
+        }
+        CheckRead(FileOf(field, rows.size(), {chunk}, codec), field, rows, item.name);
+      }
+    }
+  }
+}
+
+void Refused(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<std::string>& messages) {
+  const auto message = Fails(ErrorCode::Invalid, [&] { Read(file, field); });
+  if (std::ranges::any_of(messages, [&](const auto& part) { return message.find(part) != message.npos; })) return;
+  std::fprintf(stderr, "The error is \"%s\" and not \"%s\"\n", message.c_str(), messages[0].c_str());
+  CHECK(false);
+}
+
+void ValuesBehindAPageWithoutElements(const Item& item) {
+  const auto field = ListOf(item.type);
+  const auto leaf = LeavesOf(field)[0];
+  const std::map<Coding, std::string> errors{{Coding::Deltas, "delta count disagrees"}, {Coding::Split, "BYTE_STREAM_SPLIT size disagrees"}, {Coding::DeltaLength, "count disagrees"},
+                                             {Coding::DeltaBytes, "count disagrees"}, {Coding::Runs, "excess Parquet Boolean values"},
+                                             {Coding::Plain, item.type == Type::Boolean ? "excess Parquet Boolean values" : "trailing PLAIN string data"}};
+  for (const auto coding : CodingsOf(item.type)) {
+    // Nobody looks behind PLAIN numbers, because their number is known.
+    if (coding == Coding::Plain && PhysicalOf(item.type) == format::Type::INT64) continue;
+    for (const bool version_2 : {false, true}) {
+      const auto full = PageOf({{0, leaf.definition, item.values[1]}}, leaf, coding);
+      auto empty = PageOf({{0, 0}, {0, 1}}, leaf);
+      Chunk right, wrong;
+      right.Add(DataPage(full, version_2), 1), wrong.Add(DataPage(full, version_2), 1);
+      right.Add(DataPage(empty, version_2), 2);
+      CheckRead(FileOf(field, 3, {right}), field, {Of({Leaf(item.values[1])}), {}, Of({})}, item.name);
+      empty.encoding = full.encoding, empty.values = full.values;
+      wrong.Add(DataPage(empty, version_2), 2);
+      Refused(FileOf(field, 3, {wrong}), field, {errors.at(coding)});
+    }
+  }
+}
+
+// A page has nothing for its value, but the page before has more than it needs.
+void NoReadingOnInThePageBefore(const Item& item, bool list) {
+  // Without optional fields a page has no levels, so it can be empty.
+  const std::vector<Field> only{{"a", item.type, false, {}}};
+  const Field field = list ? ListOf(item.type) : Field{"v", Type::Struct(only), false, {}};
+  const auto leaf = LeavesOf(field)[0];
+  const auto physical = PhysicalOf(item.type);
+  const std::vector<std::string> missing{"truncated Parquet", "delta read count", "PLAIN string count", "count disagrees", "SPLIT size disagrees"};
+  for (const auto codec : kCodecs) {
+    for (const bool version_2 : {false, true}) {
+      auto page = PageOf({{0, leaf.definition, item.values[1]}}, leaf);
+      auto before = page;
+      Chunk start;
+      if (item.type == Type::Boolean) {  // Eight packed values, of which the page needs one.
+        before.encoding = format::Encoding::RLE;
+        before.values = std::string("\2\0\0\0\x03\xff", 6);
+      } else {  // The entry 1, 2048 times. The page needs one of them.
+        start.Add(DictionaryPage(pages::Encode({item.values[0], item.values[1]}, Coding::Plain, physical), 2, codec));
+        before.encoding = format::Encoding::RLE_DICTIONARY;
+        before.values = "\x01\x80\x20\x01";
+      }
+      start.Add(DataPage(before, version_2, codec), 1);
+      const auto then = [&](const PageParts& last) {
+        auto chunk = start;
+        chunk.Add(DataPage(last, version_2, codec), 1);
+        return FileOf(field, 2, {chunk}, codec);
+      };
+      page.values = pages::Encode({item.values[0]}, Coding::Plain, physical);
+      CheckRead(then(page), field, {Of({Leaf(item.values[1])}), Of({Leaf(item.values[0])})}, item.name);
+      auto codings = CodingsOf(item.type);
+      if (item.type != Type::Boolean) codings.push_back(Coding::Dictionary);
+      for (const auto coding : codings) {
+        auto nothing = page;
+        nothing.encoding = EncodingOf(coding);
+        nothing.values.clear();
+        Refused(then(nothing), field, missing);
+        // Or only its header says that there is nothing. For zstd that is enough to decode nothing.
+        const auto levels = list ? page.repetition->size() + page.definition->size() : 0;
+        if (codec != Codec::ZSTD || (!version_2 && levels)) continue;
+        nothing.values = page.values;
+        nothing.size = static_cast<int32_t>(levels);
+        Refused(then(nothing), field, missing);
+      }
+    }
+  }
+}
+
+// --- Levels that say something wrong. ---
+
+// A file of rows whose pages have other levels than these rows, given for each leaf.
+void Wrong(const Field& field, size_t rows, const std::vector<std::vector<Events>>& leaves, const std::string& error, std::vector<bool> versions = {false}) {
+  for (const bool version_2 : versions) {
+    std::vector<Chunk> chunks;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      auto& chunk = chunks.emplace_back();
+      for (const auto& events : leaves[i]) chunk.Add(DataPage(PageOf(events, LeavesOf(field)[i]), version_2), events.size());
+    }
+    Refused(FileOf(field, rows, chunks), field, {error});
+  }
+}
+Event Item1(uint64_t repetition, uint64_t definition, int64_t value) { return {repetition, definition, Number(value).bytes}; }
+
+void WrongLevels() {
+  // The first row starts in its middle.
+  Wrong(kIntegers, 3, {{{Item1(1, 3, 1), Item1(1, 3, 2), Item1(0, 3, 3)}}}, "first Parquet leaf event");
+  Wrong(kIntegers, 3, {{{}, {Item1(1, 3, 1), Item1(0, 3, 2), Item1(0, 3, 3)}}}, "first Parquet leaf event");
+  // An item continues a list that is empty or missing, on the same page or a later one.
+  const std::vector<std::vector<Events>> integers{
+      {{{0, 1}, Item1(1, 3, 1), Item1(0, 3, 2)}}, {{{0, 0}, Item1(1, 3, 1), Item1(0, 3, 2)}}, {{Item1(0, 3, 1), {1, 1}, Item1(0, 3, 2)}}, {{Item1(0, 3, 1), {1, 0}, Item1(0, 3, 2)}},
+      {{Item1(0, 3, 1), {0, 1}}, {Item1(1, 3, 2)}}, {{Item1(0, 3, 1), {0, 1}}, {}, {Item1(1, 3, 2)}}};
+  for (const auto& pages : integers) Wrong(kIntegers, 2, {pages}, "continues an absent element");
+  for (const auto& events : {Events{{0, 3}, {2, 5, "a"}, {0, 5, "b"}}, {{0, 1}, {2, 5, "a"}, {0, 5, "b"}}, {{0, 5, "a"}, {2, 2}, {0, 5, "b"}}}) Wrong(kDeep, 2, {{events}}, "continues an absent element");
+  // The fields of a struct say different things about the lists around them.
+  const auto pair = PairOf(Type::Int64, Type::Int64);
+  const Events first{Item1(0, 4, 1), Item1(1, 4, 2), Item1(0, 4, 3)};
+  for (const auto& second : {Events{Item1(0, 4, 1), Item1(0, 4, 2), Item1(1, 4, 3)},                      // The same items in other lists.
+                             {Item1(0, 4, 1), Item1(1, 4, 2), {0, 2}}, {Item1(0, 4, 1), Item1(1, 4, 2), {0, 1}},  // NULL in place of a struct, and an empty list.
+                             {Item1(0, 4, 1), Item1(1, 4, 2), Item1(0, 4, 3), Item1(1, 4, 4)},             // Another item at the end, and another row.
+                             {Item1(0, 4, 1), Item1(1, 4, 2), Item1(0, 4, 3), Item1(0, 4, 4)}})
+    Wrong(pair, 2, {{first}, {second}}, "disagree");
+  // Another number of rows than the row group has.
+  for (const auto& events : {Events{Item1(0, 3, 1), Item1(0, 3, 2), Item1(0, 3, 3), Item1(0, 3, 4)}, {Item1(0, 3, 1), Item1(0, 3, 2), Item1(1, 3, 3)}})
+    Wrong(kIntegers, 3, {{events}}, "length disagrees", {false, true});
+}
+
+// Texts are checked wherever they are.
+void DamagedTextInside() {
+  const auto pair = PairOf(Type::Int64, Type::Utf8);
+  for (const std::string& text : {std::string("b\xff"), std::string("bé")}) {
+    const std::vector<Value> lists{Of({Of({Leaf("a"), Leaf(text)})}), {}, Of({Of({{}, Leaf("c")})})}, structs{Of({Of({Number(1), Leaf("a")}), Of({{}, Leaf(text)})}), Of({})};
+    for (const auto& [field, rows] : {std::pair{kDeep, lists}, {pair, structs}})
+      for (const auto coding : CodingsOf(Type::Utf8)) {
+        std::vector<Chunk> chunks;
+        for (const auto& leaf : LeavesOf(field)) {
+          Events events;
+          for (const auto& row : rows) Shred(field, row, leaf.children, events);
+          chunks.emplace_back().Add(DataPage(PageOf(events, leaf, leaf.type == Type::Utf8 ? coding : Coding::Plain)), events.size());
+        }
+        const auto file = FileOf(field, rows.size(), chunks);
+        if (text == "bé") CheckRead(file, field, rows, "text");
+        else Refused(file, field, {"Parquet column \"l\" has a string that is not valid UTF-8"});
+      }
+  }
+}
+
+void WrongHeaders() {
+  const auto leaf = LeavesOf(kIntegers)[0];
+  const auto right = PageOf({Item1(0, 3, 1), {0, 2}, Item1(1, 3, 2)}, leaf);
+  CHECK(right.rows == 2 && right.nulls == 1);
+  const auto read = [&](const PageParts& page, bool version_2) {
+    Chunk chunk;
+    chunk.Add(DataPage(page, version_2), 3);
+    return FileOf(kIntegers, 2, {chunk});
+  };
+  for (const bool version_2 : {false, true}) CheckRead(read(right, version_2), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header");
+  for (const auto& [rows, nulls] : {std::pair{1, 1}, {3, 1}, {2, 0}, {2, 3}}) {
+    auto page = right;
+    page.rows = rows, page.nulls = nulls;
+    Refused(read(page, true), kIntegers, {"V2 row or null count"});
+  }
+  // A run of eight levels more than the page has values.
+  for (const bool version_2 : {false, true}) {
+    auto page = right;
+    *page.repetition += "\x10\x01", *page.definition += "\x10\x01";
+    Refused(read(page, version_2), kIntegers, {"excess Parquet levels"});
+  }
+}
+}  // namespace
+
+int main() {
+  const Field required{"l", Type::List(Field{"element", Type::Struct({Field{"a", Type::Int64, false, {}}}), true, {}}), false, {}};
+  std::vector fields{kIntegers, kDeep, PairOf(Type::Int64, Type::Boolean, Type::List(Field{"element", Type::Utf8, true, {}})), required};
+  // Structs of all kinds of values, some in a list and some in a map.
+  std::vector<Field> kinds;
+  for (const auto& kind : Kinds()) kinds.push_back({kind.name, kind.read, true, {}});
+  const auto half = kinds.begin() + static_cast<std::ptrdiff_t>(kinds.size() / 2);
+  fields.push_back(ListOf(Type::Struct({kinds.begin(), half})));
+  fields.push_back({"l", Type::Map(Field{"key", Type::Utf8, false, {}}, Field{"value", Type::Struct({half, kinds.end()}), true, {}}), true, {}});
+  for (const auto& field : fields) {
+    RUN(PagesThatEndAnywhere(field, false, false));
+    RUN(PagesThatEndAnywhere(field, false, true));
+    RUN(PagesThatEndAnywhere(field, true, false));
+  }
+  for (const auto& item : kItems) {
+    RUN(PagesWithoutAnyElement(item));
+    RUN(ValuesBehindAPageWithoutElements(item));
+    for (const bool list : {false, true}) RUN(NoReadingOnInThePageBefore(item, list));
+  }
+  RUN(WrongLevels());
+  RUN(DamagedTextInside());
+  RUN(WrongHeaders());
+}
