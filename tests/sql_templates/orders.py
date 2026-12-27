@@ -213,7 +213,7 @@ def peers(file):
                 before += len(group)
         file.answer("SELECT id, rank() OVER w AS r, dense_rank() OVER w AS d, count(*) OVER w AS n, sum(id) OVER w::BIGINT AS s"
                     f" FROM t{number} WINDOW w AS (PARTITION BY p ORDER BY o NULLS FIRST) ORDER BY id",
-                    [f"{name} int64" for name in ("id", *"rdns")], [map(str, (row, *answer[row])) for row in range(count)])
+                    [(name, "int64") for name in ("id", *"rdns")], [map(str, (row, *answer[row])) for row in range(count)])
 
 
 FILES = {"one_key": functools.partial(sort, 1), "several_keys": functools.partial(sort, 2), "peers": peers} | {

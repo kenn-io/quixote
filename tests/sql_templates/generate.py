@@ -78,7 +78,7 @@ class File:
 
     def answer(self, sql, names, rows):
         """A query with this answer, in the form of rows_of()."""
-        self.parts.append("\n".join(["query", sql, "----", "  ".join(names), *map("  ".join, rows)]) + "\n")
+        self.parts.append("\n".join(["query", sql, "----", "  ".join(map(" ".join, names)), *map("  ".join, rows)]) + "\n")
 
     def query(self, sql, names=None, rows=None):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
