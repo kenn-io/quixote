@@ -278,15 +278,15 @@ trailing fractional zeros omitted, and `(BC)` for years before 1 CE). Casting
 Utf8 or LargeUtf8 back parses ISO dates, timestamps, and times; naive
 timestamps ignore any written UTC offset, while zoned timestamps apply it.
 
-For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
-`d.month()` (1 to 12) and `d.day()` (1 to 31) return Int32.
+For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year,
+`d.month()` 1 to 12 and `d.day()` 1 to 31.
 `d.day_of_week()` (0 for Sunday to 6 for Saturday), `d.iso_day_of_week()` (1 for
 Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
-1 to 53), and `d.quarter()` (1 to 4) return Int64. `d.epoch()` returns seconds
+1 to 53), and `d.quarter()` (1 to 4) are the others. `hour()`, `minute()` and `second()` take a Timestamp,
+Time32 or Time64 column. All of them return Int64. `d.epoch()` returns seconds
 since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
 (seconds since midnight).
-`hour()`, `minute()` and `second()` take a Timestamp, Time32 or Time64 column and
-return Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
+Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
 on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An

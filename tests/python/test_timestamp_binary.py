@@ -168,10 +168,7 @@ def test_calendar_truncation_and_extraction(dtype):
             result = pa.table(q.select(getattr(t, unit)().alias("part"), t.date_trunc(unit).alias("start")).collect())
             expected = db.sql(f"select {unit}(t), date_trunc('{unit}', t) from dates").fetchall()
             assert result[1].type == dtype
-            if unit in ("hour", "minute", "second"):
-                assert result[0].type == pa.int32()
-            elif unit in ("quarter", "week"):
-                assert result[0].type == pa.int64()
+            assert result[0].type == pa.int64()
             for row, (part, start) in zip(result.to_pylist(), expected, strict=True):
                 assert row["part"] == part
                 assert row["start"] == (start.date() if is_date and isinstance(start, datetime) else start)

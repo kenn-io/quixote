@@ -42,7 +42,7 @@ def test_parts_of_a_column(session, unit, nulls):
 
     everything = session.sql("SELECT hour(t) AS hour, minute(t) AS minute, second(t) AS second FROM times").to_arrow()
     assert everything.to_pydict() == parts(values)
-    assert [f.type for f in everything.schema] == [pa.int32()] * 3
+    assert [f.type for f in everything.schema] == [pa.int64()] * 3
     some = session.sql(
         "SELECT extract(hour FROM t) AS hour, date_part('minutes', t) AS minute, extract(second FROM t) AS second "
         "FROM times WHERE n % 3 = 1").to_arrow()
