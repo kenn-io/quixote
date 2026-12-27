@@ -181,17 +181,17 @@ void DamagedTextNeverLeavesTheScan(test::Coding coding, bool version_2, bool nul
     return out + std::string(i % 150, 'x');
   };
   std::vector<std::optional<std::string>> names, words, others;
-  std::vector<int64_t> i, near, few;
+  std::vector<int64_t> i, distance, few;
   for (size_t row = 0; row < kRows; ++row) {
     names.push_back(nulls && row % 7 == 0 ? std::nullopt : std::optional(text(row)));
     words.emplace_back("word " + std::to_string(row % 50));
     i.push_back(static_cast<int64_t>(row));
-    near.push_back(std::abs(static_cast<int64_t>(row) - static_cast<int64_t>(kBad)));
+    distance.push_back(std::abs(static_cast<int64_t>(row) - static_cast<int64_t>(kBad)));
     few.push_back(row % 125 == kBad % 125);
   }
   for (size_t row = 0; row < 700; row += 3) others.emplace_back(text(row));
   const auto table = [&] {
-    std::vector columns{Texts("name", names, coding, nulls), Integers("i", i), Integers("near", near), Integers("few", few), Texts("word", words, Coding::Dictionary)};
+    std::vector columns{Texts("name", names, coding, nulls), Integers("i", i), Integers("near", distance), Integers("few", few), Texts("word", words, Coding::Dictionary)};
     Schema schema;
     for (const auto& column : columns)
       schema.fields.push_back({column.type.name, column.type.type == format::Type::INT64 ? Type::Int64 : large ? Type::LargeUtf8() : Type::Utf8, nulls && schema.fields.empty(), {}});

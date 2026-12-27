@@ -57,8 +57,8 @@ std::vector<std::optional<Int128>> Decimals(int precision, size_t rows, bool few
   std::vector<Int128> pool{0, 1, -1, most, -most};
   for (const int bits : {7, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47, 48, 55, 56, 63, 64, 126})
     for (const Int128 sign : {1, -1})
-      for (const Int128 near : {-1, 0, 1})
-        if (const auto value = sign * (Int128{1} << bits) + near; value <= most && value >= -most) pool.push_back(value);
+      for (const Int128 step : {-1, 0, 1})
+        if (const auto value = sign * (Int128{1} << bits) + step; value <= most && value >= -most) pool.push_back(value);
   for (int i = 0; i < 30; ++i) pool.push_back(any());
   std::vector<std::optional<Int128>> out;
   for (size_t i = 0; i < rows; ++i) {
@@ -216,14 +216,14 @@ void GroupsOfTexts(const Kind& kind) {
     late.emplace_back(i < kRows / 2 ? std::to_string(i % 4) : "row " + std::to_string(i));
   }
   auto narrow = PageType("n", format::Type::INT32);
-  PageColumn small{narrow, {}};
-  for (const auto value : n) small.values.emplace_back(std::string(reinterpret_cast<const char*>(&value), 4));
+  PageColumn numbers{narrow, {}};
+  for (const auto value : n) numbers.values.emplace_back(std::string(reinterpret_cast<const char*>(&value), 4));
   const std::vector columns{
       OfKind(kind, Texts("few", column(6, 10, [&](size_t i) { return few[i]; }), Coding::Dictionary, true)),
       OfKind(kind, Texts("many", column(700, 2, [](size_t i) { return "customer " + std::to_string(i); }), Coding::Dictionary, true)),
       OfKind(kind, Texts("byte", column(3, 0, [](size_t i) { return std::string(1, "ANR"[i]); }), Coding::Dictionary)),
       OfKind(kind, Texts("flag", column(2, 0, [](size_t i) { return std::string(1, "FO"[i]); }), Coding::Dictionary)),
-      OfKind(kind, Texts("late", late, Coding::Dictionary)), small, Integers("x", x)};
+      OfKind(kind, Texts("late", late, Coding::Dictionary)), numbers, Integers("x", x)};
   auto schema = SchemaOf(columns, kind);
   schema.fields[5].type = Type::Int32;
 
