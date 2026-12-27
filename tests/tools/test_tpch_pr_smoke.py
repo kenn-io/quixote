@@ -1616,8 +1616,9 @@ def test_small_queries_have_a_verdict_of_their_own(
 
         def run(wt: Path, **kwargs: Any) -> dict[str, Any]:
             calls.append(wt.name)
-            # The machine gets faster in the eighth round, between its two sides. And one process on head is slow.
-            speed = 1.4 if len(calls) <= 15 else 1.0
+            # The machine gets faster halfway, between the two sides of a round. So the medians over all rounds are a slow
+            # round for head and not for base. And one process on head is slow.
+            speed = 1.4 if len(calls) <= pr_smoke.SMALL_QUERY_ROUNDS + 1 else 1.0
             return _small_report((50.0 if wt.name == "base" else head_us) * speed * (9.0 if len(calls) == 6 else 1.0))
 
         monkeypatch.setattr(pr_smoke, "_run_small_queries", run)
@@ -1628,11 +1629,28 @@ def test_small_queries_have_a_verdict_of_their_own(
     status, comment = compare(beyond)
     assert status == "slower" and f"{headline}small queries slower (total no change)\n" in comment
     assert "% slower\n\n<details><summary>2 queries over 1,000 rows, in µs</summary>\n" in comment
-    assert "| join | 8 | 20.0 | no change | 50.0 | 2.4% slower |\n" in comment
+    assert "| join | 8 | 20.0 | no change | 60.0 | 2.4% slower |\n" in comment
     status, comment = compare(within)
     assert status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
     status, comment = compare(25.0)
     assert status == "faster" and f"{headline}small queries faster (total no change)\n" in comment
+
+    # Others kept three CPUs busy, but only during the small queries.
+    seconds = [0.0]
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: seconds[0] * 3)
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "children_cpu_seconds", lambda: 0.0)
+    monkeypatch.setattr(pr_smoke.time, "monotonic", lambda: seconds[0])
+
+    def beside_others(wt: Path, **kwargs: Any) -> dict[str, Any]:
+        seconds[0] += 1.0
+        return _small_report(50.0 if wt.name == "base" else 90.0)
+
+    monkeypatch.setattr(pr_smoke, "_run_small_queries", beside_others)
+    result = bench.compare()
+    comment = pr_smoke.render_comment(result)
+    assert result.status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
+    assert "run 80.0% slower (no verdict: other work kept 3.0 CPUs busy)\n" in comment
+    assert bench.compare(max_other_cpus=None).status == "slower"
 
     def hangs(wt: Path, **kwargs: Any) -> dict[str, Any]:
         if wt.name == "base":

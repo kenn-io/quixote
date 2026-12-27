@@ -5,7 +5,7 @@ these five took half as long again as before, TPC-H and ClickBench stayed the sa
 
 The bot in tpch/pr_smoke.py runs this for base and head in turns. By hand, with the Python of an installed build:
     python benchmarks/small_queries.py --threads 1 8
-It prints JSON: for each number of threads and each query, the median microseconds of both parts.
+It prints JSON: for each number of threads and each query, the median microseconds of both parts. A wrong answer ends it.
 """
 from __future__ import annotations
 
@@ -24,6 +24,14 @@ QUERIES = {
     "join": "SELECT count(*) AS c FROM t JOIN u ON t.k = u.k WHERE u.w < 50",
     "top 10": "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 10",
 }
+# In any order. `v` is 7 * k % 100, and `s` is the letter n with k % 50.
+ANSWERS = {
+    "SELECT 1": [(1,)],
+    "one row": [(0,)],
+    "group": sorted((f"n{i}", 20, 10 * (7 * i % 100 + (7 * i + 50) % 100)) for i in range(50)),
+    "join": [(50,)],
+    "top 10": [(k, 99) for k in range(57, 1000, 100)],
+}
 
 
 def measure(threads: int, runs: int) -> dict[str, dict[str, float]]:
@@ -33,6 +41,9 @@ def measure(threads: int, runs: int) -> dict[str, dict[str, float]]:
         session.register("t", pa.table({"k": rows, "v": [i * 7 % 100 for i in rows], "s": [f"n{i % 50}" for i in rows]}))
         session.register("u", pa.table({"k": range(0, 1000, 10), "w": range(100)}))
         for name, sql in QUERIES.items():
+            table = pa.table(session.sql(sql).collect())
+            if sorted(zip(*(column.to_pylist() for column in table.columns))) != ANSWERS[name]:
+                raise SystemExit(f"wrong answer to {sql!r} with {threads} threads: {table.to_pylist()}")
             plan, run = [], []
             for _ in range(runs):
                 start = time.perf_counter()

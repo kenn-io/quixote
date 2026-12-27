@@ -824,10 +824,14 @@ class SmallQueries:
     # The geometric means of the changes.
     plan_pct: float
     run_pct: float
+    # How many CPUs others kept busy meanwhile, if that was more than the limit. Then there is no verdict.
+    noise_cpus: float | None = None
 
     @property
     def status(self) -> str | None:
         """Head is "slower" or "faster" if one of the two moved by more than the limit."""
+        if self.noise_cpus is not None:
+            return None
         if max(self.plan_pct, self.run_pct) > SMALL_QUERY_LIMIT_PCT:
             return "slower"
         return "faster" if min(self.plan_pct, self.run_pct) < -SMALL_QUERY_LIMIT_PCT else None
@@ -1329,8 +1333,9 @@ def _fmt_noise(result: SmokeResult) -> list[str]:
 def _render_small_queries(small: SmallQueries | None) -> list[str]:
     if small is None:
         return []
+    noise = f" (no verdict: other work kept {small.noise_cpus:.1f} CPUs busy)" if small.noise_cpus is not None else ""
     lines = [
-        f"- **Small queries:** plan {_fmt_change(small.plan_pct)}, run {_fmt_change(small.run_pct)}",
+        f"- **Small queries:** plan {_fmt_change(small.plan_pct)}, run {_fmt_change(small.run_pct)}{noise}",
         "",
         f"<details><summary>{len({q.query for q in small.queries})} queries over 1,000 rows, in µs</summary>",
         "",
@@ -2244,12 +2249,10 @@ def _run_clickbench_once(
     return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
 
 
-def _run_small_queries(worktree_dir: Path, *, pinned_cpus: list[int], numa_node: int) -> dict[str, Any]:
+def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
     """Run benchmarks/small_queries.py once with the build in `worktree_dir`."""
     script = REPO_ROOT / "benchmarks" / "small_queries.py"
     cmd = ["uv", "run", "--no-project", "--active", "python", str(script), "--threads", *map(str, SMALL_QUERY_THREADS)]
-    # On fast and slow cores in turns, such a query takes one time or the other.
-    cpus = tpch_cpus.equal_cores(pinned_cpus, max(SMALL_QUERY_THREADS))
     if cpus:
         cmd = ["numactl", f"--physcpubind={','.join(map(str, cpus))}", f"--membind={numa_node}", *cmd]
     env = _sandboxed_env({"VIRTUAL_ENV": str((worktree_dir / ".venv").resolve())})
@@ -2600,10 +2603,17 @@ def run_paired_comparison(
 
     small_reports: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
     before_step()
+    # On fast and slow cores in turns, such a query takes one time or the other.
+    small_cpus = tpch_cpus.equal_cores(pinned_cpus, max(SMALL_QUERY_THREADS))
+    small_watched = tpch_cpus.monitored_cpus(small_cpus)
+    # Around all processes, because each of them is too short to count what others do.
+    small_started = time.monotonic()
+    small_busy = tpch_cpus.busy_cpu_seconds(small_watched)
+    small_own = tpch_cpus.children_cpu_seconds()
     for idx in range(SMALL_QUERY_ROUNDS):
         for side_name, wt in (("base", wt_base), ("head", wt_head))[:: -1 if idx % 2 else 1]:
             try:
-                report = _run_small_queries(wt, pinned_cpus=pinned_cpus, numa_node=numa_node)
+                report = _run_small_queries(wt, cpus=small_cpus, numa_node=numa_node)
             except Exception as exc:
                 return _tag(
                     _failed_result(
@@ -2621,6 +2631,11 @@ def run_paired_comparison(
                 )
             small_reports[side_name].append(report)
     small_queries = compare_small_queries(small_reports["base"], small_reports["head"])
+    small_other = _other_cpus(
+        small_watched, small_busy, tpch_cpus.children_cpu_seconds() - small_own, max(time.monotonic() - small_started, 1e-6)
+    )
+    if max_other_cpus is not None and small_other is not None and small_other > max_other_cpus:
+        small_queries = replace(small_queries, noise_cpus=round(small_other, 2))
 
     base_reports: list[dict[str, Any]] = []
     head_reports: list[dict[str, Any]] = []
