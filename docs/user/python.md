@@ -114,8 +114,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   runtime: use the first query itself in the same session, or its `collect()`.
   Each open stream keeps the memory limit of its query, a quarter of the runtime's
   unless you set another one. So the fourth or fifth query, whether you stream or
-  collect it, waits until you close a stream. Do not open several and read only the
-  last one. If you need more at once, pass a smaller `memory_limit` to each.
+  collect it, waits until you close a stream or read one to its end. There is no
+  message, and in a program with one thread it waits for ever. Do not open several and
+  read only the last one. If you need more at once, pass a smaller `memory_limit` to each:
+  `query.stream(memory_limit="256 MiB")`.
 
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
