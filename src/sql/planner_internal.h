@@ -927,7 +927,7 @@ void RestoreEmptyGroups(PlannerState& st, Relation& rel, const DomainRows& rows,
 Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
                      std::vector<SortKey> order, std::optional<uint64_t> limit, uint64_t offset);
 // LIMIT 1 for each domain row, with these columns of the row that is first in the order. It keeps one row for each of them
-// in memory, where LimitForDomain keeps all rows. That one is faster if there are few. Nothing if it cannot take the order.
+// in memory, where LimitForDomain keeps all rows. That one is faster if there are few. Nothing if an aggregate cannot do it.
 std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
                                     const std::vector<std::string>& columns, const std::vector<SortKey>& order);
 

@@ -333,30 +333,36 @@ Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std
 
 std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
                                     const std::vector<std::string>& columns, const std::vector<SortKey>& order) {
-  // An aggregate takes fewer orders than a window.
-  const auto& input = query.schema().fields;
-  const auto nested = [&](const SortKey& key) { return std::ranges::find(input, key.name, &Field::name)->type.is_nested(); };
-  if (order.size() > 32 || std::ranges::any_of(order, nested)) return {};
-  std::vector<Expr> groups, out;
+  std::vector<Expr> groups, out, first;
   for (const auto& key : keys) {
     groups.push_back(Col(key));
     out.push_back(Col(key));
   }
-  // First() takes the row that is first in the input if several are first in the order. So all columns have the same one.
-  // As one value, a row is compared once and not for each column, but it is put together for each pair. That was slower for
-  // two columns and one sort key, and up to four times faster for more.
-  if (order.empty() || columns.size() + order.size() <= 3) {
-    std::vector<Expr> first;
-    for (const auto& column : columns) first.push_back(Col(column).First(order).Alias(column));
-    return query.GroupBy(std::move(groups), std::move(first));
+  try {
+    // First() takes the row that is first in the input if several are first in the order. So all columns have the same one.
+    // As one value, a row is compared once and not for each column, but it is put together for each pair. That was slower
+    // for two columns and one sort key, and up to four times faster for more.
+    if (order.empty() || columns.size() + order.size() <= 3) {
+      for (const auto& column : columns) {
+        first.push_back(Col(column).First(order).Alias(column));
+        out.push_back(Col(column));
+      }
+    } else {
+      const std::string row = st.FreshCol("__first");
+      std::vector<std::pair<std::string, Expr>> fields;
+      for (const auto& column : columns) {
+        const auto field = std::to_string(fields.size());  // a column can have no name, and a field needs one
+        fields.emplace_back(field, Col(column));
+        out.push_back(Col(row).StructField(field).Alias(column));
+      }
+      first.push_back(StructPack(std::move(fields)).First(order).Alias(row));
+    }
+    auto found = query.GroupBy(std::move(groups), std::move(first)).Select(std::move(out));
+    (void)found.schema();
+    return found;
+  } catch (const EngineError&) {  // A window takes more: an order by a list or by many keys, or a value of the deepest type.
+    return {};
   }
-  const std::string row = st.FreshCol("__first");
-  std::vector<std::pair<std::string, Expr>> fields;
-  for (const auto& column : columns) {
-    fields.emplace_back(column, Col(column));
-    out.push_back(Col(row).StructField(column).Alias(column));
-  }
-  return query.GroupBy(std::move(groups), {StructPack(std::move(fields)).First(order).Alias(row)}).Select(std::move(out));
 }
 
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads) {
