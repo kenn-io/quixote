@@ -609,7 +609,7 @@ workflow](../.github/workflows/windows.yml) run automatically on pushes to
 `main` and manual dispatch; on pull requests they are opt-in via the
 `run-wheels` and `run-windows` labels (`run-wheels` enables both).
 
-Disposable GitHub Actions jobs select an 8 GiB build budget, 4 GiB minimum free
+Disposable GitHub Actions jobs select a 16 GiB build budget, 4 GiB minimum free
 space and 2 GiB ccache through `GITHUB_ACTIONS=true`, including inside the Linux
 build container. These limits fit the smaller hosted disks. Developer/research
 hosts keep the 80/50/8 GiB policy below; do not enable CI mode for local research.

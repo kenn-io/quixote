@@ -1699,9 +1699,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // merges at end of input, also when that context takes no more batches.
       // A context in its first batch has not said yet which form it holds, so
       // it can expand that one batch.
+      // A context that puts its bitmap aside for the disk does so without this
+      // lock. It has had the bitmap since an earlier batch, so `bitmap` says so
+      // until it has the lock again. Then it sets `spilled`, which is for good.
       if (!groups_.empty() && !radix_ &&
-          (!spillable || (!spill_->spilled && spill_->numeric.empty() && spill_->phase == GroupSpill::Phase::Input &&
-                          std::ranges::none_of(spill_->deferred_bitmaps, [](const auto& b) { return b != nullptr; }))) &&
+          (!spillable || (!spill_->spilled && spill_->numeric.empty() && spill_->phase == GroupSpill::Phase::Input)) &&
           // The partitions group rows by the stored plan, which shows a distinct aggregate
           // as its plain reduction, so a plan with distinct aggregates keeps its contexts.
           !has_distinct_ &&

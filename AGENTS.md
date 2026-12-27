@@ -96,7 +96,7 @@ hook.
   scripts/workspace.py check` from the owning checkout. The build budget is
   80 GiB, with at least 50 GiB filesystem headroom; stop and reclaim storage
   when either check fails. Development presets enforce this at configure/build.
-  Disposable GitHub Actions jobs use an 8 GiB build budget, 4 GiB minimum
+  Disposable GitHub Actions jobs use a 16 GiB build budget, 4 GiB minimum
   headroom and 2 GiB ccache, selected by `GITHUB_ACTIONS=true`; their disks are
   smaller than the development hosts. Do not use this mode for local research.
 - Reuse `build/dev`, `build/asan-gcc` and one current experiment workspace.
