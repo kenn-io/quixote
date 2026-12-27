@@ -2258,7 +2258,10 @@ void BooleanLogicAndCheckedErrors() {
   CHECK(Values(grouped, 1) == (std::vector<Cell>{9}));
   const auto overflow = LitDecimal("99999999999999999999999999999999999999").Add(LitDecimal("1"));
   const auto predicate = overflow.Less(LitDecimal("0"));
-  for (auto expression : {Lit(false).And(predicate), Lit(true).Or(predicate),
+  // An error does not count if the other side decides alone. NULL does not.
+  auto decided = input.Limit(1).Select({Lit(false).And(predicate).Alias("and"), predicate.Or(Lit(true)).Alias("or")}).Collect();
+  CHECK(Values(decided) == (std::vector<Cell>{0}) && Values(decided, 1) == (std::vector<Cell>{1}));
+  for (auto expression : {Lit(true).And(predicate), Lit(false).Or(predicate),
                          predicate.And(Col("n")).Not(), overflow.IsNull()}) {
     bool rejected = false;
     try { (void)input.Select({expression}).Collect(); }
@@ -3925,12 +3928,12 @@ void BetweenRangeSelectionTests() {
   check_eq(ExprAccess::Between(Col("dec"), LitDecimal("0.05"), LitDecimal("0.12")),
            Col("dec").GreaterEqual(LitDecimal("0.05")).And(Col("dec").LessEqual(LitDecimal("0.12"))));
 
-  // Checked AND sibling must still throw even when BETWEEN is asymmetrically empty.
+  // An empty BETWEEN leaves no row on which the other side of an AND could fail. A full one leaves them all.
+  const auto modulo = Col("i64").Modulo(Lit(int64_t{0})).Equal(Lit(int64_t{0}));
+  CHECK(q.Filter(modulo.And(ExprAccess::Between(Col("i64"), Lit(int64_t{10}), Lit(int64_t{5})))).Select({Col("i64")}).Collect().num_rows() == 0);
   bool threw = false;
   try {
-    (void)q.Filter(ExprAccess::Between(Col("i64"), Lit(int64_t{10}), Lit(int64_t{5}))
-                       .And(Col("i64").Modulo(Lit(int64_t{0})).Equal(Lit(int64_t{0}))))
-              .Select({Col("i64")}).Collect();
+    (void)q.Filter(ExprAccess::Between(Col("i64"), Lit(INT64_MIN), Lit(INT64_MAX)).And(modulo)).Select({Col("i64")}).Collect();
   } catch (const EngineError&) {
     threw = true;
   }

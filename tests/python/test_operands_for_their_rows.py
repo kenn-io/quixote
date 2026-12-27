@@ -76,11 +76,13 @@ def test_other_rows_cost_no_memory(session, expression, expected):
     assert values(session, expression, memory_limit="64 MiB") == [expected(k) for k in range(N)]
 
 
-def test_errors_are_the_same_as_before(session):
+def test_an_error_counts_only_in_a_row_that_needs_the_operand(session):
     bad = "CAST(substr(s, 6, 2) AS INTEGER)"  # Fails for the numbers below ten, whose text ends with a question mark.
     assert values(session, f"CASE WHEN k % 100 BETWEEN 40 AND 41 THEN {bad} END") == [k % 100 if k % 100 in (40, 41) and S[k] else None for k in range(N)]
     for expression in (f"CASE WHEN k % 100 = 3 THEN {bad} END", f"CASE WHEN k % 100 <> 3 THEN 1 ELSE {bad} END", f"coalesce(CASE WHEN k % 100 <> 3 THEN 1 END, {bad})",
-                       # AND and OR report every error, also where the other side has decided.
-                       f"k < 0 AND {bad} = 3", f"k >= 0 OR {bad} = 3", f"{bad} = 3 AND k < 0"):
+                       f"k < 7 AND {bad} = 3", f"k >= 7 OR {bad} = 3", f"{bad} = 3 AND k < 7"):
         with pytest.raises(ValueError, match="a string cannot be converted to int32"):
             values(session, expression)
+    # The side of AND or OR that decides alone.
+    for expression, decided in ((f"k < 0 AND {bad} = 3", False), (f"{bad} = 3 AND k < 0", False), (f"k >= 0 OR {bad} = 3", True), (f"{bad} = 3 OR k >= 0", True)):
+        assert values(session, expression) == [decided] * N

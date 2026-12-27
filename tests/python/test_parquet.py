@@ -598,20 +598,19 @@ def test_impossible_intersection_without_statistics(tmp_path):
         assert pa.table(scan.filter(x >= 2).filter(x < 2).collect()).num_rows == 0
 
 
-def test_checked_filter_error_precedes_pruning(tmp_path):
+def test_a_filter_that_can_fail_sees_only_what_the_others_keep(tmp_path):
     path = tmp_path / "checked.parquet"
     pq.write_table(pa.table({"x": [2**40, 0], "key": [7, 7], "s": ["run", "run"]}), path, compression="NONE")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path))
         checked = qe.col("x").cast(qe.Type.int32) == qe.lit(0).cast(qe.Type.int32)
         no_match = qe.col("key") < 0
-        with pytest.raises(ValueError):
-            scan.filter(checked).filter(no_match).collect()
-        with pytest.raises(ValueError):
-            scan.filter(no_match & checked).collect()
-        with pytest.raises(ValueError):
-            scan.filter(((qe.col("s") == "skip") & no_match) & checked).collect()
-        assert pa.table(scan.filter(no_match).filter(checked).collect()).num_rows == 0
+        for query in (scan.filter(checked).filter(no_match), scan.filter(no_match & checked), scan.filter(checked & no_match),
+                      scan.filter(((qe.col("s") == "skip") & no_match) & checked), scan.filter(no_match).filter(checked)):
+            assert pa.table(query.collect()).num_rows == 0
+        for query in (scan.filter(checked).filter(~no_match), scan.filter(checked & (qe.col("s") == "run")), scan.filter(checked)):
+            with pytest.raises(ValueError):
+                query.collect()
 
 
 @pytest.mark.parametrize("page_version", ["1.0", "2.0"])

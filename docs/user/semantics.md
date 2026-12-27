@@ -93,12 +93,10 @@ or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
 There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
-A few forms can fail all the same, and a larger type avoids it in each of them:
+Two forms can fail all the same, and a larger type avoids it in both:
 
 - A condition is tested as soon as the tables that it reads are joined. So it can fail on a
   row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
-- A condition with a cast or a division that can fail as well is tested on every row that
-  it sees, whatever the conditions after it say.
 - A `CASE` around a column that a subquery computes can come too late.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
@@ -200,16 +198,16 @@ digits as its type allows. A value with more digits is taken as it is, and a que
 that cannot compute with it exactly raises an error. This can happen even for a
 row that a join would leave out. Cast such a column to a type with 38 digits first.
 
-Quixote chooses the order of the conditions of a filter. If one of them leaves a row
-out, an error of another one for that row may not appear. For example,
-`length(s || s) > 0` fails for a text of more than 1 GiB, unless a condition such as
-`id < 5` has left out its row.
+An error in one condition of a filter does not count for a row that another one drops,
+wherever they stand. So `10 // x > 2 AND x <> 0` never fails. In the same way, an error in one
+argument of `&` or `|` (`AND` or `OR` in SQL) does not count if the other decides alone, as in
+`CASE WHEN x <> 0 AND 10 // x > 2 THEN 1 END`. An error that is not about one value, such as too
+little memory, always counts.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
 `false & null` is false and `true | null` is true. Other combinations with null
-return null. Boolean operations evaluate both arguments, so an error in either
-argument can fail the query.
+return null.
 
 `if_else(condition, yes, no)` selects `yes` for true and `no` for false or null.
 Decimal branches use a common scale and can include integer literals. A selected

@@ -494,6 +494,9 @@ std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundE
   ExprCopies copies;
   return RemapColumns(expr, map, copies);
 }
+// The expression with others in the place of its columns. `nullable` says that these can be null where the columns were not.
+std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const BoundExpr>& expr,
+    const std::vector<std::shared_ptr<const BoundExpr>>& columns, bool nullable, ExprCopies& copies);
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;
   if (literal.type == Type::UInt64) return static_cast<uint64_t>(literal.value);

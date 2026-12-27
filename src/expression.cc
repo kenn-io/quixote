@@ -2463,6 +2463,22 @@ bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
          std::ranges::any_of(e.fields, [&](const auto& field) { return CanFailOnAnyRow(*field, overflow); });
 }
 
+std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const BoundExpr>& expr,
+    const std::vector<std::shared_ptr<const BoundExpr>>& columns, bool nullable, ExprCopies& copies) {
+  CheckStack();
+  if (!expr) return {};
+  if (expr->op == Op::Column) return columns[expr->column];
+  if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
+  auto copy = std::make_shared<BoundExpr>(*expr);
+  copy->nullable = copy->nullable || nullable;
+  copy->left = ReplaceColumns(expr->left, columns, nullable, copies);
+  copy->right = ReplaceColumns(expr->right, columns, nullable, copies);
+  copy->otherwise = ReplaceColumns(expr->otherwise, columns, nullable, copies);
+  for (auto& field : copy->fields) field = ReplaceColumns(field, columns, nullable, copies);
+  copies.emplace(expr.get(), copy);
+  return copy;
+}
+
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
   return e.can_overflow || (e.left && MayOverflow(*e.left)) || (e.right && MayOverflow(*e.right)) ||

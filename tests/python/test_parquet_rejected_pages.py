@@ -133,16 +133,18 @@ def test_an_entry_that_no_selected_row_uses_cannot_fail(tmp_path, dictionary):
             ids("CAST(n AS TINYINT) = 4")
 
 
-def test_an_earlier_condition_still_fails(tmp_path):
-    # No entry of k or s passes, but the condition before them fails first.
+def test_an_entry_that_is_absent_drops_the_rows_that_fail(tmp_path):
+    # The cast fails for the rows with k = 1 and s = 'a'.
     path = str(tmp_path / "t.parquet")
     pq.write_table(pa.table({"n": [1000, 2] * 40, "k": [1, 9] * 40, "s": ["a", "z"] * 40}), path)
     with make_runtime() as rt, qe.Session(rt) as session:
         session.register("t", path)
         for absent in ("k = 5", "s = 'm'"):
             assert pa.table(session.sql(f"SELECT n FROM t WHERE {absent} AND CAST(n AS TINYINT) = 2").collect()).num_rows == 0
+            assert pa.table(session.sql(f"SELECT n FROM t WHERE CAST(n AS TINYINT) = 2 AND {absent}").collect()).num_rows == 0
+        for present in ("k = 1", "s = 'a'"):
             with pytest.raises(ValueError):
-                session.sql(f"SELECT n FROM t WHERE CAST(n AS TINYINT) = 2 AND {absent}").collect()
+                session.sql(f"SELECT n FROM t WHERE CAST(n AS TINYINT) = 2 AND {present}").collect()
 
 
 @pytest.mark.parametrize("nullable", [True, False])

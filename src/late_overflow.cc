@@ -33,22 +33,6 @@ ExprPtr ColumnAt(const Field& field, size_t column) {
   return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, column});
 }
 
-// The expression with others in the place of its columns.
-ExprPtr Replace(const ExprPtr& expr, const std::vector<ExprPtr>& columns, bool nullable, ExprCopies& copies) {
-  CheckStack();
-  if (!expr) return {};
-  if (expr->op == Op::Column) return columns[expr->column];
-  if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
-  auto copy = std::make_shared<BoundExpr>(*expr);
-  copy->nullable = copy->nullable || nullable;
-  copy->left = Replace(expr->left, columns, nullable, copies);
-  copy->right = Replace(expr->right, columns, nullable, copies);
-  copy->otherwise = Replace(expr->otherwise, columns, nullable, copies);
-  for (auto& field : copy->fields) field = Replace(field, columns, nullable, copies);
-  copies.emplace(expr.get(), copy);
-  return copy;
-}
-
 class Mover {
  public:
   JoinChild Run(const JoinChild& part) {
@@ -111,7 +95,7 @@ class Mover {
     for (size_t c = 0; c < side.child.plan->schema.fields.size(); ++c) places.push_back(ColumnAt(schema.fields[first + c], first + c));
     ExprCopies copies;
     for (size_t c = 0; c < side.had; ++c)
-      columns.push_back(!side.moved.empty() && side.moved[c] ? Replace(side.moved[c], places, nulls, copies) : places[c]);
+      columns.push_back(!side.moved.empty() && side.moved[c] ? ReplaceColumns(side.moved[c], places, nulls, copies) : places[c]);
     return columns;
   }
 
@@ -224,9 +208,9 @@ class Mover {
       return copy;
     }
     ExprCopies copies;
-    for (auto& predicate : copy->predicates) predicate = Replace(predicate, columns, false, copies);
+    for (auto& predicate : copy->predicates) predicate = ReplaceColumns(predicate, columns, false, copies);
     if (IsProjection(*plan)) {
-      for (auto& value : copy->values) value = Replace(value, columns, false, copies);
+      for (auto& value : copy->values) value = ReplaceColumns(value, columns, false, copies);
       return copy;
     }
     // Any other step reads its input by the numbers of columns, or is faster with columns than with expressions.

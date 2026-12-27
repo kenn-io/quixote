@@ -218,16 +218,16 @@ class Pusher {
       if (CanSkip(stage->predicates)) {
         if (!conditions.empty() && LetsThrough(*stage))
           for (const auto& condition : conditions) if (auto moved = Below(*stage, condition)) below.push_back(std::move(*moved));
-        if (Computes(*stage) && std::ranges::any_of(stage->values, [](const auto& e) { return MayOverflow(*e); }))
-          for (const auto& condition : below)
-            if (!CanFailOnAnyRow(*condition.expr) &&
-                std::ranges::none_of(stage->predicates, [&](const auto& e) { return BoundExprEqual(e, condition.expr); }))
-              first.back().push_back(condition.expr);
+        if (Computes(*stage) && LetsThrough(*stage) && std::ranges::any_of(stage->values, [](const auto& e) { return MayOverflow(*e); }))
+          for (const auto& condition : conditions)
+            if (auto expr = AheadOfValues(*stage, condition); expr &&
+                std::ranges::none_of(stage->predicates, [&](const auto& e) { return BoundExprEqual(e, expr); }))
+              first.back().push_back(std::move(expr));
         if (Computes(*stage)) for (const auto& predicate : stage->predicates) AddConjuncts(predicate, below);
       }
       // Those that do not come along are only tested later. It takes time to adapt each one to the stages below.
       constexpr size_t kMostConditions = 16;
-      if (below.size() > kMostConditions) below.erase(below.begin() + kMostConditions, below.end());
+      if (!overflows_ && below.size() > kMostConditions) below.erase(below.begin() + kMostConditions, below.end());
       conditions = std::move(below);
       stages.push_back(stage);
     }
@@ -290,6 +290,24 @@ class Pusher {
     });
     if (!expr) return {};
     return Condition{std::move(*expr), groups ? WorkForRow(columns) : condition.saves};
+  }
+
+  // The same for the stage itself, which can test it before it computes its values. In place of a column it then has a
+  // constant, such as the number that each branch of a UNION ALL gives its rows, or computes a number once more. If that
+  // number overflows, the stage fails on the row anyway. The condition itself must not fail: another one above can drop
+  // the row.
+  static ExprPtr AheadOfValues(const BoundPlan& stage, const Condition& condition) {
+    bool simple = !stage.aggregate && stage.distinct == BoundPlan::Distinct::None && !CanFailOnAnyRow(*condition.expr);
+    if (simple) VisitColumnRefs(*condition.expr, [&](size_t c) {
+      const auto& value = *stage.values.at(c);
+      simple = simple && (value.op == Op::Column || value.op == Op::Literal || value.type.integer_bits() || value.type == Type::Boolean);
+    });
+    if (simple) {
+      ExprCopies copies;
+      return ReplaceColumns(condition.expr, stage.values, false, copies);
+    }
+    const auto below = Below(stage, condition);
+    return below && !CanFailOnAnyRow(*below->expr) ? below->expr : nullptr;
   }
 
   TreePtr<Input> PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {

@@ -67,12 +67,14 @@ SELECT CAST(x AS INTEGER) IN (a, b) AS a, CAST(x AS INTEGER) = a OR CAST(x AS IN
 a boolean  b boolean
 NULL       NULL
 
-# The left side does not protect the right one, as it does in DuckDB.
-skipif duckdb
-statement error Invalid
+# A side that fails does not count if the other one decides.
+query rowsort
 SELECT i FROM range(3) AS t(i) WHERE i >= 0 OR i % 0 = 0
 ----
-invalid modulo
+i int64
+0
+1
+2
 
 # CASE compares with =, for which NULL is no match. IS DISTINCT FROM takes NULL as a value.
 query nosort
