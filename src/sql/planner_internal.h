@@ -52,6 +52,7 @@ struct ColumnRef {
   bool nullable = true;
   bool hidden = false;           // hidden from SELECT * (e.g. synthetic dummy col or USING duplicate)
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
+  bool whole = false;            // see BoundVal::whole
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
   // The name the query wrote for an output that was renamed because an earlier one has it.
@@ -180,13 +181,22 @@ struct BoundVal {
   // (so constant folding must not substitute placeholder NULLs).
   bool has_param = false;
   std::shared_ptr<const Untyped> untyped_parts;
+  // No part of it is a DECIMAL that somebody declared or a number with a fraction. A whole number that needs more than 64
+  // bits is a DECIMAL(p, 0) too, and `//` has to tell them apart: that of a declared DECIMAL is a DOUBLE, as in DuckDB.
+  // For a list, a map or a struct it says the same of what is in it.
+  bool whole = false;
 };
+
+// Whether `//` takes a value of the type for a whole number, if it takes one, and so what is in a list, a map or a struct.
+// `whole` is as above. Integers are whole without it.
+bool IsWhole(const Type& type, bool whole);
 
 struct CteEntry {
   std::string folded_name;
   Query query;
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+  std::vector<bool> whole;                // see ColumnRef::whole
   std::vector<std::vector<size_t>> untyped_param_lists;
 };
 
@@ -200,6 +210,7 @@ struct AggBinding {
   bool untyped_null = false;
   std::vector<size_t> untyped_params;
   bool host = false;       // a function of the host: a group without rows does not give NULL
+  bool whole = false;      // see BoundVal::whole
 };
 
 struct WindowBinding {
@@ -209,6 +220,7 @@ struct WindowBinding {
   Type result_type = Type::Int64;
   std::shared_ptr<WindowAst> spec;
   bool untyped_null = false;
+  bool whole = false;      // see BoundVal::whole
 };
 
 // A call of unnest in an expression. Until ApplyUnnestCalls() no relation has its column.
@@ -227,6 +239,7 @@ struct GroupEnv {
     Type type = Type::Int64;
     bool untyped_null = false;
     std::vector<size_t> untyped_params;
+    bool whole = false;  // see BoundVal::whole
   };
   std::vector<GroupKeyEntry> keys;
   std::vector<AggBinding> aggs;
@@ -386,6 +399,10 @@ struct PlannerState {
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
   // column/key/aggregate flowing from one) is bound during inference, or one that is unknown.
   uint64_t param_refs_seen = 0;
+  // BoundVal::whole for all the parts, so far, that the value being bound can come from. None if it has none, as for a
+  // literal that is made without binding its parts. Such a value is not whole unless something says so.
+  std::optional<bool> whole_parts;
+  void CountPart(bool whole) { whole_parts = whole_parts.value_or(true) && whole; }
   // Whether planning may end at a table that needs an unknown parameter, by UnboundTableParam.
   bool ends_at_unknown = false;
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
@@ -740,6 +757,36 @@ class PlanAttempt {
   const PlannerState::FailedReads before_;
   const size_t plans_;
 };
+
+// Calls `plan`, and again if a subquery in it has failed because it reads an aggregate or a computed key of the SELECT
+// around it, or a query further out. Few do, and looking for that takes time. `part` is that SELECT. It stands only for
+// itself, so any one will do for a part of a statement that is not a SELECT.
+template <typename Plan>
+auto PlanWithSubqueries(PlannerState& st, const SelectAst& part, const Plan& plan) -> decltype(plan()) {
+  struct Innermost {
+    PlannerState& st;
+    const SelectAst* before;
+    ~Innermost() { st.can_plan_again = before; }
+  } const innermost{st, std::exchange(st.can_plan_again, &part)};
+  const size_t plans = st.cached_uncorr_in.size();
+  for (;;) {
+    std::exception_ptr error;
+    try {
+      return plan();
+    } catch (const EngineError&) {
+      error = std::current_exception();
+    }
+    // Not in the handler, as in WithCleanup.
+    if (st.reads.plan_again != &part) std::rethrow_exception(std::move(error));
+    st.reads.plan_again = nullptr;
+    st.ForgetPlans(plans);
+    // It can turn out now that something reads an outer query.
+    for (auto& [query, facts] : st.subquery_facts) {
+      if (facts.reads_outer == false) facts.reads_outer.reset();
+      if (facts.parts_read_outer == false) facts.parts_read_outer.reset();
+    }
+  }
+}
 
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {

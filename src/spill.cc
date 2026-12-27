@@ -195,7 +195,7 @@ std::optional<SpillFile> SpillFile::TryCreate(const std::shared_ptr<MemoryLedger
 }
 SpillFile::SpillFile(SpillFile&& other) noexcept
     : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_),
-      size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)) {}
+      size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)), failure_(std::move(other.failure_)) {}
 SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
   if (this == &other) return *this;
   Discard();
@@ -204,6 +204,7 @@ SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
   profile_ = other.profile_;
   size_ = std::exchange(other.size_, 0);
   rows_ = std::exchange(other.rows_, 0);
+  failure_ = std::move(other.failure_);
   return *this;
 }
 SpillFile::~SpillFile() { Discard(); }
@@ -298,9 +299,11 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
 }
 
 void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) try {
+  if (file.failure_) std::rethrow_exception(file.failure_);
   WriteFrame(file, batch, budget);
 } catch (...) {
   file.Discard();
+  file.failure_ = std::current_exception();
   throw;
 }
 

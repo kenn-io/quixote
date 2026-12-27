@@ -134,8 +134,19 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
   much of it is free at the moment does not matter
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits, so a fifth query waits for one of
-  the first four. Lower it to run more at the same time
+  all of it while they run, also while a stream waits
+
+With these defaults, three or four large queries reserve all the memory that queries can
+have. The next query waits until one of them ends, even if it only looks up one row. If
+small queries run beside large ones, give the large ones a session with a lower limit:
+
+```python
+limit = qe.default_runtime().memory_limit // 16
+reports = qe.Session(query_memory_limit=limit)
+```
+
+Four large queries then reserve only a quarter of the memory. A query that needs more than
+its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill_directory`.
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.
