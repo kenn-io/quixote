@@ -8,9 +8,11 @@
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "shared_subplan.h"
 #include "test_platform.h"
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -88,6 +90,52 @@ void ReturnsTheRowsInOrder(const Session& session, const std::string& path) {
     CHECK(Values(sums) == (std::vector<Cell>{kRows / kPage}) && Values(sums, 1) == (std::vector<Cell>{sum}));
   }
 }
+
+// What a join promises where somebody sees the order: probe rows first, each with its build rows in the order of the file, and
+// then build rows without a match. That holds for any number of threads. Every key is there twice, next to each other in `near`
+// and 75 row groups apart in `apart`. The build side holds a join itself.
+void TheVisibleOrderHoldsWithAnyThreads(const std::filesystem::path& dir) {
+  constexpr int64_t kFacts = 1500, kKeys = 600;  // The last 150 of the 750 keys have no probe row.
+  const auto facts = (dir / "facts.parquet").string(), probes = (dir / "probes.parquet").string(), small = (dir / "parts.parquet").string();
+  const auto key_of = [](bool near, int64_t row) { return near ? row / 2 : row * 7 % (kFacts / 2); };
+  for (const size_t threads : {1, 4, 8}) {
+    Session session(MakeTestRuntime({threads, 2, 512 << 20}), 256 << 20);
+    WriteParquet(session.Sql("SELECT range AS row, range // 2 AS near, range * 7 % 750 AS apart, range % 50 AS part, range % 10 AS kept FROM range(1500)"), facts,
+                 {.row_group_rows = 10, .page_rows = 10, .overwrite = true});
+    WriteParquet(session.Sql("SELECT range AS p, range % 4 AS size FROM range(50)"), small, {.overwrite = true});
+    WriteParquet(session.Sql("SELECT range AS u, range % 600 AS key FROM range(1500)"), probes, {.row_group_rows = 100, .page_rows = 100, .overwrite = true});
+    for (const bool near : {true, false}) {
+      for (const auto type : {JoinType::Inner, JoinType::Full, JoinType::RightSemi, JoinType::RightAnti}) {
+        const bool right = type == JoinType::RightSemi || type == JoinType::RightAnti;
+        std::vector<std::vector<Cell>> rows;  // u, row, size
+        std::vector<int64_t> built;
+        for (int64_t row = 0; row < kFacts; ++row) if (row % 10 < 2) built.push_back(row);
+        for (int64_t u = 0; u < kFacts && !right; ++u) {
+          const auto before = rows.size();
+          for (const auto row : built) if (key_of(near, row) == u % kKeys) rows.push_back({u, row, row % 50 % 4});
+          if (rows.size() == before && type == JoinType::Full) rows.push_back({u, {}, {}});
+        }
+        for (const auto row : built)
+          if (type != JoinType::Inner && (key_of(near, row) < kKeys) == (type == JoinType::RightSemi)) rows.push_back({{}, row, row % 50 % 4});
+        const auto check = [&](const Query& query, const std::vector<std::vector<Cell>>& expected) {
+          const auto table = query.Collect();
+          for (size_t column = right; column < 3; ++column) {
+            std::vector<Cell> values;
+            for (const auto& row : expected) values.push_back(row[column]);
+            CHECK(Values(table, column - right) == values);
+          }
+        };
+        const auto build = ScanParquet(session, facts).Filter(Col("kept").Less(Lit(int64_t{2}))).Join(ScanParquet(session, small), {"part"}, {"p"});
+        auto query = ScanParquet(session, probes).Join(build, {"key"}, {near ? "near" : "apart"}, type);
+        query = right ? query.Select({Col("row"), Col("size")}) : query.Select({Col("u"), Col("row"), Col("size")});
+        check(query, rows);
+        check(query.Limit(40), {rows.begin(), rows.begin() + 40});
+        std::ranges::stable_sort(rows, {}, [](const auto& row) { return row[2].value_or(INT64_MAX); });
+        check(query.Sort({{"size"}}), rows);
+      }
+    }
+  }
+}
 }
 
 int main() {
@@ -102,6 +150,7 @@ int main() {
   KeepsTheOrderWhereItPays(session, small, large);
   for (const auto& path : {small, large}) ReturnsTheRowsInOrder(session, path);
   detail::OrderedBuildGroupRows() = limit;
+  TheVisibleOrderHoldsWithAnyThreads(dir);
   // PyArrow puts 1,048,576 rows in a row group unless told otherwise, and DuckDB 122,880.
   CHECK(limit < 1 << 20 && limit > 130'000);
 }

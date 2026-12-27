@@ -19,12 +19,14 @@
 #include "parquet_files.h"
 #include "pipeline.h"
 #include "query.h"
+#include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "show_row.h"
 #include "test_platform.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -65,6 +67,13 @@ void EditFooter(const std::string& path, const std::function<void(format::FileMe
   std::memcpy(file.data() + pages + size, &size, 4);
   std::memcpy(file.data() + pages + size + 4, "PAR1", 4);
   std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+}
+
+void DropPageIndex(const std::string& path) {
+  EditFooter(path, [](format::FileMetaData& footer) {
+    for (auto& group : footer.row_groups)
+      for (auto& chunk : group.columns) chunk.__isset.offset_index_offset = chunk.__isset.column_index_offset = false;
+  });
 }
 
 const OperatorProfile* Find(const QueryProfile& profile, std::string_view name) {
@@ -275,11 +284,7 @@ void ThreadsShareTheRowsToFetch() {
   for (const int group : {kRows, kRows / 2}) {
     for (const bool index : {true, false}) {
       WriteParquet(table, path, {.row_group_rows = uint32_t(group), .page_rows = 8, .overwrite = true});
-      if (!index)
-        EditFooter(path, [](format::FileMetaData& footer) {
-          for (auto& row_group : footer.row_groups)
-            for (auto& chunk : row_group.columns) chunk.__isset.offset_index_offset = chunk.__isset.column_index_offset = false;
-        });
+      if (!index) DropPageIndex(path);
       session.RegisterQuery("t", detail::QueryAccess::Make(session, std::make_shared<detail::Input>(detail::parquet_scan::MakeScan(
           detail::parquet_scan::OpenFile(path), detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)), std::nullopt, kPartRows))));
       for (size_t q = 0; q < queries.size(); ++q)
@@ -321,6 +326,224 @@ void BestRowsNearTheMemoryLimit(uint32_t page_rows, int64_t limit, uint64_t memo
   CHECK(Values(result) == best);
   for (int c = 1; c <= 40; ++c) CHECK(Values(result, c) == others);
 }
+
+struct Reads {
+  std::string sql;
+  uint64_t pruned = 0;  // At least so many row groups are left out.
+  std::optional<bool> fetch = {};  // Whether a second pass reads the other columns.
+};
+
+std::vector<std::string> Shown(const Table& table) {
+  std::vector<std::string> rows;
+  for (const auto& batch : table.batches())
+    for (uint64_t row = 0; row < batch.num_rows(); ++row) rows.push_back(detail::ShowRow(batch, row));
+  return rows;
+}
+
+// The answers over the file `t` are those over the same rows in memory. With one context, the best row group comes first.
+void SameAsInMemory(Session& session, const Table& rows, const std::string& path, const std::vector<Reads>& queries, std::vector<size_t> contexts = {1}) {
+  for (const auto& query : queries) {
+    session.RegisterQuery("t", session.FromTable(rows));
+    const auto expected = Shown(session.Sql(query.sql).Collect());
+    session.RegisterQuery("t", ScanParquet(session, path));
+    for (const auto count : contexts) {
+      const auto result = session.Sql(query.sql).Collect({.max_contexts = count, .profile = true});
+      const auto profile = *result.profile();
+      const auto* scan = Find(profile, "ParquetScan");
+      const bool late = Find(profile, "Fetch");
+      if (Shown(result) != expected || (query.fetch && late != *query.fetch) || late != bool(Find(profile, "RankGather")) ||
+          (count == 1 && query.pruned && scan->row_groups_pruned < query.pruned))
+        throw std::runtime_error(query.sql + " with " + std::to_string(count) + " contexts, " + (Shown(result) == expected ? "the right rows, " : "other rows, ") +
+                                 std::to_string(scan->row_groups_pruned) + " row groups left out" + (late ? ", in two passes" : ""));
+    }
+  }
+}
+
+// Sixteen row groups, of which few can have one of the first rows. The channel holds a batch or two before the sort reads the
+// first, so a few more groups may start.
+void ReadsOnlyGroupsThatCanWin() {
+  Folder folder;
+  Session session(MakeTestRuntime({4, 1, 1 << 30}));
+  const auto path = folder / "t.parquet";
+  const auto with = [&](const std::string& columns, uint32_t group, uint32_t page, const std::vector<Reads>& queries, std::vector<size_t> contexts = {1}) {
+    const auto rows = session.Sql("SELECT " + columns).Collect();
+    WriteParquet(session.FromTable(rows), path, {.row_group_rows = group, .page_rows = page, .overwrite = true});
+    SameAsInMemory(session, rows, path, queries, std::move(contexts));
+  };
+  std::vector<Reads> queries{{"SELECT k FROM t ORDER BY k DESC LIMIT 2", 12}};
+  // Reading p for the winners alone takes a second pass over the file. It would read s again if that is wanted too.
+  for (const std::string columns : {"s", "k", "k, p", "*"})
+    for (const std::string order : {"k", "k DESC"}) queries.push_back({"SELECT " + columns + " FROM t WHERE s <> '' ORDER BY " + order + " LIMIT 3", 12, columns == "k, p"});
+  with("range // 256 * 1000 + range * 77 % 256 AS k, CASE WHEN range % 2 = 1 THEN 'value-' || range ELSE '' END AS s, -range::INTEGER AS p FROM range(4096)", 256, 64, queries);
+
+  // Of `holes` the fourth group is all NULL, and of `mostly` all but the first one.
+  queries.clear();
+  for (const std::string order : {"t", "t DESC", "t DESC, id", "same", "same DESC", "holes NULLS LAST", "holes DESC NULLS LAST", "mostly NULLS LAST", "mostly DESC NULLS LAST"})
+    queries.push_back({"SELECT id FROM t ORDER BY " + order + " LIMIT 3", 12});
+  // Rows that tie on the first key may win by the second.
+  for (const std::string order : {"same, id DESC", "holes NULLS FIRST"}) queries.push_back({"SELECT id FROM t ORDER BY " + order + " LIMIT 3"});
+  // The first rows of equal ones win, so later groups cannot.
+  queries.push_back({"SELECT id FROM t WHERE id > 1 ORDER BY seven LIMIT 3", 12});
+  with("range AS id, 'key ' || lpad(range::VARCHAR, 5, '0') AS t, 'x' AS same, CASE WHEN range // 256 <> 3 THEN 'key ' || lpad(range::VARCHAR, 5, '0') END AS holes,"
+       " CASE WHEN range < 256 THEN 'key ' || lpad(range::VARCHAR, 5, '0') END AS mostly, 7 AS seven FROM range(4096)", 256, 64, queries);
+
+  // The middle of the range of each type, only NULLs, its least value twice, its greatest twice, and NULLs again.
+  for (const std::string type : {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"}) {
+    const bool sign = type[0] != 'U';
+    const int bits = type.ends_with("TINYINT") ? 8 : type.ends_with("SMALLINT") ? 16 : type.ends_with("BIGINT") ? 64 : 32;
+    const std::string power = std::to_string(uint64_t{1} << (bits - 1)), middle = sign ? "0" : power,
+                      least = sign ? "-" + power : "0", most = sign ? std::to_string((uint64_t{1} << (bits - 1)) - 1) : std::to_string(UINT64_MAX >> (64 - bits));
+    queries.clear();
+    for (const std::string order : {"k NULLS LAST LIMIT 3", "k DESC NULLS LAST LIMIT 3", "k NULLS FIRST LIMIT 7", "k DESC NULLS FIRST LIMIT 7", "k NULLS FIRST LIMIT 2", "k DESC NULLS LAST LIMIT 16"})
+      queries.push_back({"SELECT id FROM t WHERE id >= 0 ORDER BY " + order});
+    with("range AS id, CASE WHEN range // 4 = 1 OR (range // 4 = 4 AND range % 2 = 0) THEN NULL WHEN range IN (8, 10) THEN " + least + " WHEN range IN (12, 14) THEN " + most +
+         " ELSE " + middle + " END::" + type + " AS k FROM range(20)", 4, 4, queries, {1, 4});
+  }
+
+  // Each group has one of the first rows, with the other small keys on its last pages.
+  WriteParquet(session.Sql("SELECT (2047 - range % 2048) * 10 + range // 2048 AS k, 'text ' || range AS s FROM range(16384)"), path,
+               {.row_group_rows = 2048, .page_rows = 64, .overwrite = true});
+  session.RegisterQuery("t", ScanParquet(session, path));
+  const auto result = session.Sql("SELECT k FROM t WHERE s LIKE '%text%' ORDER BY k LIMIT 12").Collect({.max_contexts = 1, .profile = true});
+  CHECK(Values(result) == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13}));
+  const auto* scan = Find(*result.profile(), "ParquetScan");
+  // 256 of the 512 pages have texts.
+  CHECK(scan->row_groups_pruned == 0 && scan->pages_pruned > 128);
+}
+
+// The best value of a type comes first, and then NULLs that go before it, in the next row group and further down the same one.
+void NullsAfterTheBestValue() {
+  Folder folder;
+  Session session(MakeTestRuntime({4, 2, 1 << 30}));
+  const auto path = folder / "t.parquet";
+  for (const auto& [best, order] : std::vector<std::pair<std::string, std::string>>{
+           {"0::UBIGINT", "ASC"}, {"18446744073709551615::UBIGINT", "DESC"}, {"-9223372036854775808", "ASC"}, {"9223372036854775807", "DESC"},
+           {"(-2147483648)::INTEGER", "ASC"}, {"255::UTINYINT", "DESC"}, {"''", "ASC"}, {"X''", "ASC"}}) {
+    const auto rows = session.Sql("SELECT range AS id, CASE WHEN range <> 6 AND range < 12 THEN " + best + " END AS k FROM range(16)").Collect();
+    for (const bool statistics : {true, false}) {
+      WriteParquet(session.FromTable(rows), path, {.row_group_rows = 8, .page_rows = 1, .overwrite = true});
+      if (!statistics) EditFooter(path, [](format::FileMetaData& footer) {
+        for (auto& group : footer.row_groups)
+          for (auto& chunk : group.columns) chunk.meta_data.__isset.statistics = chunk.__isset.offset_index_offset = chunk.__isset.column_index_offset = false;
+      });
+      session.RegisterQuery("t", ScanParquet(session, path));
+      for (const size_t contexts : {1, 4})
+        CHECK(Values(session.Sql("SELECT id FROM t ORDER BY k " + order + " NULLS FIRST LIMIT 7").Collect({.max_contexts = contexts})) == (std::vector<Cell>{6, 12, 13, 14, 15, 0, 1}));
+    }
+  }
+}
+
+// By its statistics the last file comes first, but the earliest of equal rows win.
+void EqualKeysInSeveralFiles() {
+  Folder folder;
+  Session session(MakeTestRuntime({4, 2, 1 << 30}));
+  EnableParquetSql(session);
+  for (const std::string type : {"INTEGER", "VARCHAR"}) {
+    for (int file = 0; file < 4; ++file)
+      WriteParquet(session.Sql("SELECT CASE WHEN range = 4095 THEN 4 ELSE 5 END::" + type + " AS k, range AS id FROM range(" + std::to_string(file * 1024) + ", " + std::to_string((file + 1) * 1024) + ")"),
+                   folder / ("f" + std::to_string(file) + ".parquet").c_str(), {.row_group_rows = 128, .page_rows = 32, .overwrite = true});
+    session.Execute("CREATE OR REPLACE VIEW t AS SELECT * FROM read_parquet('" + (folder.path / "f*.parquet").generic_string() + "')");
+    for (const size_t contexts : {1, 4})
+      for (int round = 0; round < 5; ++round) {
+        CHECK(Values(session.Sql("SELECT id FROM t WHERE id >= 100 ORDER BY k LIMIT 5").Collect({.max_contexts = contexts})) == (std::vector<Cell>{4095, 100, 101, 102, 103}));
+        CHECK(Values(session.Sql("SELECT id FROM t ORDER BY k DESC LIMIT 3 OFFSET 1").Collect({.max_contexts = contexts})) == (std::vector<Cell>{1, 2, 3}));
+      }
+  }
+}
+
+void FailsAtTheZero(Session& session, const std::string& sql) {
+  try {
+    session.Sql(sql).Collect();
+  } catch (const EngineError& error) {
+    CHECK(std::string_view(error.what()).find("modulo") != std::string_view::npos);
+    return;
+  }
+  throw std::runtime_error("no error: " + sql);
+}
+
+// The last row group has the zero, and none of the first rows.
+void AnErrorInARowThatLoses() {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 1 << 30}));
+  WriteParquet(session.Sql("SELECT range AS k, lpad(range::VARCHAR, 5, '0') AS s, CASE WHEN range = 2047 THEN 0 ELSE 1 END AS d FROM range(2048)"), folder / "t.parquet",
+               {.row_group_rows = 256, .page_rows = 64});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  for (const std::string sql : {"SELECT k FROM t WHERE 100 % d >= 0 ORDER BY k LIMIT 2", "SELECT k, 100 % d AS m FROM t ORDER BY k LIMIT 2", "SELECT s FROM t WHERE 100 % d >= 0 ORDER BY s LIMIT 2"})
+    FailsAtTheZero(session, sql);
+}
+
+// A second pass fetches the other columns of the first rows, if it can leave out most pages.
+void ASecondPassFetchesTheOtherColumns() {
+  Folder folder;
+  Session session(MakeTestRuntime({4, 2, 1 << 30}));
+  const auto path = folder / "t.parquet";
+  const auto with = [&](const std::string& columns, const ParquetWriteOptions& options, const std::vector<Reads>& queries, std::vector<size_t> contexts = {1, 4}) {
+    const auto rows = session.Sql("SELECT " + columns).Collect();
+    for (const bool index : {true, false}) {
+      WriteParquet(session.FromTable(rows), path, options);
+      if (!index) DropPageIndex(path);
+      SameAsInMemory(session, rows, path, queries, contexts);
+    }
+  };
+  const ParquetWriteOptions small{.row_group_rows = 256, .page_rows = 8, .overwrite = true};
+  const auto unless = [](int every, const std::string& value) { return "CASE WHEN range % " + std::to_string(every) + " <> 0 THEN " + value + " END"; };
+  with("range AS id, " + unless(17, "range * 13 % 19") + " AS k1, " + unless(23, "'k' || range * 7 % 11") + " AS k2, " + unless(13, "(range % 200 - 100)::TINYINT") + " AS i8, " +
+           unless(15, "(range * 31 % 60000)::USMALLINT") + " AS u16, " + unless(19, "(range % 97 * 0.25)::FLOAT") + " AS f32, " + unless(21, "range * 1.125::DOUBLE") + " AS f64, " +
+           unless(9, "range % 3 = 0") + " AS flag, " + unless(11, "((range % 500 - 250) * 1.01)::DECIMAL(18,2)") + " AS dec18, " + unless(29, "(range * 123456789.1234)::DECIMAL(28,4)") + " AS dec28, " +
+           unless(14, "DATE '2020-01-01' + (range % 400)::INTEGER") + " AS day, " + unless(16, "(DATE '2020-01-01' + (range % 777)::INTEGER)::TIMESTAMP") + " AS ts, " +
+           unless(7, "'payload_' || range || repeat('x', range % 24)") + " AS text, " + unless(18, "encode('bin_' || range)") + " AS raw, " +
+           unless(8, "{'a': range, 'b': " + unless(4, "'s' || range") + "}") + " AS st, " + unless(8, "CASE WHEN range % 3 = 0 THEN [] ELSE [range, range + 1, NULL] END") + " AS l, " +
+           unless(10, "['v' || range, 'w' || range]") + " AS words, " + unless(11, "MAP {'k1': range, 'k2': range * 2}") + " AS m FROM range(2048)", small, {
+      {"SELECT * FROM t ORDER BY k1 DESC NULLS LAST LIMIT 15", 0, true}, {"SELECT * FROM t ORDER BY k1 ASC NULLS FIRST LIMIT 20", 0, true},
+      {"SELECT * FROM t ORDER BY k1 DESC NULLS FIRST, k2 ASC NULLS LAST LIMIT 16 OFFSET 7", 0, true},
+      // Few rows or none pass the condition.
+      {"SELECT * FROM t WHERE id < 3 ORDER BY k1 DESC LIMIT 5 OFFSET 10", 0, true}, {"SELECT * FROM t WHERE k1 > 99999 ORDER BY k1 DESC LIMIT 10", 0, true},
+      {"SELECT * FROM t WHERE id < 5 ORDER BY k1 DESC LIMIT 20", 0, true}, {"SELECT * FROM t WHERE flag = true ORDER BY k1 DESC NULLS LAST LIMIT 12", 0, true},
+      {"SELECT id, text, dec28, flag FROM t ORDER BY k1 DESC NULLS LAST LIMIT 12", 0, true},
+      {"SELECT id, text LIKE '%_1%' AS has_one, dec18 FROM t ORDER BY k1 + 10 DESC NULLS LAST LIMIT 12", 0, true}, {"SELECT * FROM t ORDER BY k1 DESC LIMIT 5 OFFSET 2040", 0, false}});
+
+  const ParquetWriteOptions pages{.row_group_rows = 300, .page_rows = 4, .overwrite = true};
+  with("range AS k, range AS p, 'v' || range AS txt FROM range(3000)", pages, {
+      {"SELECT * FROM t ORDER BY k DESC LIMIT 10", 0, true},
+      // Nothing is left to fetch.
+      {"SELECT k FROM t ORDER BY k DESC LIMIT 10", 0, false}, {"SELECT k, p FROM t WHERE p >= 0 ORDER BY k DESC LIMIT 10", 0, false},
+      // No rows, all rows, or too many.
+      {"SELECT * FROM t ORDER BY k DESC LIMIT 0", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 5000", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 1500", 0, false},
+      {"SELECT * FROM t ORDER BY k DESC LIMIT 10 OFFSET 2040", 0, false},
+      // A join has its own filter for the scan.
+      {"SELECT t.k, t.txt, d FROM t JOIN (SELECT range * 10 AS k, range AS d FROM range(300)) AS dim ON t.k = dim.k ORDER BY t.k DESC LIMIT 10", 0, false}});
+  // The row that loses divides by zero.
+  FailsAtTheZero(session, "SELECT k, 100 % p AS m FROM t ORDER BY k DESC LIMIT 5");
+
+  // The footer says how many pages there are, in the page index or in counts for each encoding.
+  for (const uint32_t page : {50, 10'000})
+    with("range * 7919 % 40000 AS k, range * 3 % 9973 AS a, range * 4 % 9973 AS b, range * 5 % 9973 AS c FROM range(40000)",
+         {.row_group_rows = 10'000, .page_rows = page, .overwrite = true},
+         {{"SELECT * FROM t ORDER BY k LIMIT 30", 0, page == 50}, {"SELECT * FROM t ORDER BY k LIMIT 3000", 0, false}, {"SELECT k, b FROM t ORDER BY k LIMIT 30", 0, page == 50}}, {2});
+  // The scan can use a column to leave out rows, but not a sum.
+  with(unless(29, "range * 7 % 53 - 25") + " AS a, " + unless(31, "range * 13 % 41 - 20") + " AS b, range AS id, 'row_' || range || repeat('x', 60) AS text FROM range(70000)",
+       {.row_group_rows = 5000, .page_rows = 512, .overwrite = true},
+       {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 1000", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 1000", 0, true}}, {4});
+}
+
+// Each of twelve row groups has one of the first rows, on a page of its own size. The rows leave such pages behind, which would
+// not fit into the memory of the query.
+void FetchedRowsLeaveTheirPages() {
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  Session session(MakeTestRuntime({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"}));
+  WriteParquet(session.Sql("SELECT CASE WHEN range % 16384 = 16383 THEN 1000000 - range // 16384 ELSE 0 END AS k, range AS a, range * 2 AS b, range * 3 AS c, range * 5 AS d FROM range(196608)"),
+               folder / "t.parquet", {.compression = ParquetCompression::Uncompressed, .row_group_rows = 16384, .page_rows = 16384 / 2});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  const auto result = session.Sql("SELECT * FROM t ORDER BY k DESC LIMIT 12").Collect({.memory_limit = 2 << 20, .max_contexts = 1, .profile = true});
+  CHECK(Find(*result.profile(), "Fetch"));
+  std::vector<Cell> a, d;
+  for (int64_t group = 1; group <= 12; ++group) {
+    a.push_back(group * 16384 - 1);
+    d.push_back(5 * (group * 16384 - 1));
+  }
+  CHECK(Values(result, 1) == a && Values(result, 4) == d);
+}
 }  // namespace
 
 int main() {
@@ -329,6 +552,12 @@ int main() {
   RUN(BestRowsOnDiskSurviveTheBound(1, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 250, 64 << 10));
+  RUN(ReadsOnlyGroupsThatCanWin());
+  RUN(NullsAfterTheBestValue());
+  RUN(EqualKeysInSeveralFiles());
+  RUN(AnErrorInARowThatLoses());
+  RUN(ASecondPassFetchesTheOtherColumns());
+  RUN(FetchedRowsLeaveTheirPages());
   RUN(ThreadsShareTheRowsToFetch());
   RUN(BestRowsNearTheMemoryLimit(10, 625, 4 << 20));
   RUN(BestRowsNearTheMemoryLimit(5000, 225, 5 << 20));
