@@ -128,6 +128,32 @@ void RoomCountsAtTheNextBatch(const std::string& path) {
   CHECK(reader.rows == kGroups * kGroupRows && went_on);
 }
 
+// With its first batch, a reader has only about half of what it takes. The other half still counts for those that ask then. With its
+// second batch it has all, and then there is room for another one, but not if that also needs a decoder for ZSTD.
+void AReaderCountsUntilItsSecondBatch(const std::string& path, bool zstd) {
+  bool went_on = false;
+  Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
+    if ((!self.first && index) || self.scan->HasToRest(query, index) || self.OthersHaveToCome(index)) return InvokeResult::Waiting;
+    const bool begins = !self.first;
+    const auto rests = [&](size_t other) { return self.scan->HasToRest(query, other); };
+    const auto result = self.Next(query, index);
+    if (begins && self.first) {
+      // A reader takes about 360 KB, and 96 KB more with a decoder. This is room for two and a quarter, beside the eighth that stays free.
+      self.Fill(query, 930'000);
+      query.Wake();
+    } else if (!begins && !went_on && index != self.first) {
+      CHECK(result.status == ScanStatus::Waiting && rests(index));
+    } else if (!begins && !went_on && result.status == ScanStatus::Ready) {
+      CHECK(self.rows < kGroupRows && std::ranges::count_if(self.resting, rests) == (zstd ? 3 : 0));
+      self.filled.reset();
+      went_on = true;
+    }
+    if (result.status == ScanStatus::Finished) return Finish(self);
+    return result.status == ScanStatus::Waiting ? InvokeResult::Waiting : InvokeResult::Ready;
+  });
+  CHECK(reader.rows == kGroups * kGroupRows && went_on);
+}
+
 // A file of the application.
 struct InMemory : RandomAccessFile {
   explicit InMemory(const std::string& path) {
@@ -311,19 +337,22 @@ void ALargerLimitNeverMakesAJoinFail(const std::filesystem::path& dir) {
 int main() {
   const auto dir = MakeTestDirectory("quixote-readers-fit");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
-  const auto path = (dir / "data.parquet").string();
+  const auto path = (dir / "data.parquet").string(), zstd = (dir / "zstd.parquet").string();
   {
     std::vector<Cell> values;
     for (int64_t i = 0; i < kGroups * kGroupRows; ++i) values.push_back(i * 7919 % 100'003);
     auto runtime = MakeTestRuntime({1, 1, 64 << 20});
     Session session(runtime, 64 << 20);
     const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
-    WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})})), path,
-                 {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows});
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
+    WriteParquet(rows, path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows});
+    WriteParquet(rows, zstd, {.compression = ParquetCompression::Zstd, .row_group_rows = kGroupRows});
   }
   OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows);
   OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows);
   RoomCountsAtTheNextBatch(path);
+  AReaderCountsUntilItsSecondBatch(path, false);
+  AReaderCountsUntilItsSecondBatch(zstd, true);
   OneThatIsTooManyGivesWay(path);
   // Numbers that need all of their 64 bits. So each row group has about an eighth of the memory in that test.
   constexpr uint64_t kLargeRows = 4 * 500'000;
