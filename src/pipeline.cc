@@ -1565,13 +1565,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           spill_->AccumulateFloatingRows(group, local.scratch, columns, begin, count, selection);
         } else {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+          // Without wider arrays all groups need a hash table, which takes more than these. So they get more of the limit
+          // than arrays that start, but all contexts can need them at the same point.
+          const auto wider = std::min(budget_->state()->limit / 2, GroupHeadroom()) / groups_.size();
           // The stored plan shows a distinct aggregate as its plain reduction. The
           // shortcuts below read that plan and would add every row, where only the
           // sets may add: they are for a plan without distinct aggregates.
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
                                      std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                     groups_.size(), input_rows_ / groups_.size())) {
+                                     groups_.size(), input_rows_ / groups_.size(), wider)) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             // Other contexts can be at the same point, and each sees the same
@@ -3563,8 +3566,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     lock.unlock();
     for (size_t i = 0; i < groups_.size(); ++i) {
       const auto& source = *groups_[i].state;
-      if (i == *merge_target_ || begin >= source.DistinctWords()) continue;
-      added += target.MergeDistinctRange(source, begin, std::min(count, source.DistinctWords() - begin), carries);
+      if (i != *merge_target_ && source.size()) added += target.MergeDistinctRange(source, begin, count, carries);
     }
     const auto rows = static_cast<uint32_t>(target.DistinctRows(begin, count));
     lock.lock();
@@ -4822,7 +4824,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         size_t extent = source.size();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         if (target.CoversDistinct(source)) {
-          extent = source.DistinctWords();
+          extent = extent ? target.DistinctWords() : 0;
           const auto words = std::min((remaining + 63) / 64, extent - merge_offset_);
           target.MergeDistinctWords(source, merge_offset_, words);
           merge_offset_ += words;
@@ -6431,9 +6433,9 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
     if (!limit->row_limit || !plain(*limit) || !limit->predicates.empty() || !std::ranges::all_of(limit->values, is_column) ||
         !plain(*select) || select->row_limit || std::ranges::none_of(select->values, computed) ||
         // A filter computes the rows that pass without a copy of their columns. That is worth a batch of rows
-        // too many, if none of them can fail.
+        // too many, if none of them can fail or overflow.
         (!select->predicates.empty() && !limit->row_offset && *limit->row_limit >= 32768 &&
-         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value); }))) {
+         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value) && !MayOverflow(*value); }))) {
       ++i;
       continue;
     }

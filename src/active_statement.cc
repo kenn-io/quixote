@@ -2,6 +2,7 @@
 #include "active_statement.h"
 
 #include "quixote/error.h"
+#include "made_once.h"
 #include "runtime.h"
 
 namespace quixote::detail {
@@ -14,8 +15,7 @@ const ActiveStatement* Outer(const ActiveStatement* script) { return script ? sc
 
 // Copies share the text, so throwing one needs no memory. Never destroyed: a thread can plan until the end.
 const EngineError& StatementCancelled() {
-  static const auto& error = *new EngineError(ErrorCode::Cancelled, "statement was cancelled");
-  return error;
+  return MadeOnce([] { return EngineError(ErrorCode::Cancelled, "statement was cancelled"); });
 }
 }
 

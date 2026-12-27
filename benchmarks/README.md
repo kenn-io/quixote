@@ -176,6 +176,7 @@ branch, name them in its `published.toml`, and check the branch out at
 review = "reviews/engine-settings.md"
 release = "0.5.1"
 main = "<commit>"  # Quixote's results come from the release or from this commit.
+version = "0.6.0"  # Optional: what this commit was released as. Without it the page says "main" and the commit.
 rounds = ["sets/2026-12/epyc-7763", "sets/2026-12/ryzen-ai-9-hx-370"]  # With everything below.
 older = "older-results.json"  # Optional.
 
@@ -227,12 +228,15 @@ data = "clickbench"
 machine = "ryzen-ai-9-hx-370"
 engine = "quixote-sql-open@0.5.1"  # Without a version, the commit of main.
 query = "Q32"
+short = "out of memory"  # In the cell of the query, and in place of a total.
 error = "query working memory limit exceeded"  # As the suite recorded it, or a part of it.
 note = "What a reader should know about it."
 ```
 
 `collect` refuses a failure without an entry, an entry that nothing matches, and an engine that
-fails in some rounds only. A failure needs as many rounds as a time.
+fails in some rounds only. A failure needs as many rounds as a time. If the suite kept the times of
+the other queries, the table per query shows them, and a second total below it counts only the queries
+that every engine ran.
 
 `write` fills in the markers and draws the charts, in light and dark. The
 documentation build runs `publish_benchmarks.py check`, which fails if a page or a

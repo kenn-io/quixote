@@ -260,9 +260,15 @@ class LocalWriteFile final : public WriteFile {
     // Only its owner could read a file of mkstemp(). A new file gets the usual permissions of the user, and one that replaces
     // another keeps those of the old one.
     struct stat old;
-    const bool replaces = overwrite_ && Retry([&] { return ::stat(path_.c_str(), &old); }) == 0;
-    // A link that leads nowhere is replaced as well.
-    if (overwrite_ && !replaces && errno != ENOENT && errno != ELOOP) FileFailed(path_);
+    bool replaces = overwrite_ && Retry([&] { return ::stat(path_.c_str(), &old); }) == 0;
+    // A link that leads nowhere is replaced as well. So is one into a folder that this user may not enter. Nobody knows who may
+    // read the file there, so only its owner may read the new one.
+    if (overwrite_ && !replaces && errno != ENOENT && errno != ELOOP) {
+      const int error = errno;
+      if (Retry([&] { return ::lstat(path_.c_str(), &old); }) || !S_ISLNK(old.st_mode)) FileFailed(path_, error);
+      old.st_mode = S_IFLNK | 0600;
+      replaces = true;
+    }
     static std::atomic<uint64_t> counter{};
     int error = 0;
     do {
