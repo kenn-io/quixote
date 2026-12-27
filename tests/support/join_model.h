@@ -298,7 +298,8 @@ class Joins {
   std::pair<std::optional<Pairs>, bool> Run(const std::shared_ptr<Runtime>& runtime, uint64_t limit, JoinType type, bool condition) const {
     const auto before = runtime->stats().total_spilled_bytes;
     std::optional<Pairs> rows;
-    const bool values = (condition || limit != kMuch) && std::ranges::count(compared_, type) && (runtime == Without()[1] || runtime == With()[1]);
+    // One run of each join does, with four workers.
+    const bool values = std::ranges::count(compared_, type) && (runtime == Without()[1] || (runtime == With()[1] && limit != kMuch));
     try { rows = Rows(Session(runtime, limit), type, condition, values); }
     catch (const EngineError& error) { Check(error.code() == ErrorCode::ResourceLimit, Name(type, condition, limit) + ": " + error.what()); }
     const auto stats = runtime->stats();
