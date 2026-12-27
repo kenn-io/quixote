@@ -77,6 +77,57 @@ void ValuesStandForTheirParameters(Session& session) {
         (std::vector<Cell>{1, 2}));
 }
 
+// A parameter after LIMIT, OFFSET and FETCH gives the rows of the statement with the number in its place.
+void LimitsStandForTheirNumbers(Session& session) {
+  const std::string numbers = "(SELECT range AS x FROM range(10))";
+  const std::vector<std::string> statements{
+      "SELECT x FROM " + numbers + " ORDER BY x LIMIT ?", "SELECT x FROM " + numbers + " ORDER BY x DESC LIMIT 5 OFFSET ?",
+      "SELECT x FROM " + numbers + " ORDER BY x OFFSET ?", "SELECT x FROM " + numbers + " ORDER BY x FETCH FIRST ? ROWS ONLY",
+      "SELECT x FROM (SELECT x FROM " + numbers + " ORDER BY x LIMIT ?) WHERE x > 0 ORDER BY x",
+      "WITH w AS (SELECT x FROM " + numbers + " ORDER BY x LIMIT ?) SELECT a.x + b.x AS x FROM w a, w b ORDER BY 1",
+      "(SELECT x FROM " + numbers + " ORDER BY x LIMIT ?) UNION ALL SELECT 100 ORDER BY 1",
+      "SELECT x FROM " + numbers + " UNION ALL SELECT x FROM " + numbers + " ORDER BY 1 LIMIT ?",
+      "SELECT * FROM (VALUES (1), (2), (3), (4)) AS v(x) ORDER BY x LIMIT ?", "VALUES (4), (5), (6), (7) LIMIT ?",
+      "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r LIMIT ?) SELECT n FROM r ORDER BY n",
+      "SELECT t.x FROM " + numbers + " t WHERE t.x IN (SELECT u.x FROM " + numbers + " u ORDER BY u.x LIMIT ?) ORDER BY 1",
+      "SELECT sum(x) AS s FROM " + numbers + " GROUP BY (x % 5) + 1 ORDER BY 1 LIMIT ?"};
+  for (const auto& statement : statements)
+    for (const uint64_t rows : {0, 1, 3, 100}) {
+      auto written = statement;
+      written.replace(written.find('?'), 1, std::to_string(rows));
+      const auto want = Values(session.Sql(written).Collect());
+      for (const auto& value : {Value::UInt64(rows), Value::Int64(rows), Value::Integer(Type::Int8, rows)})
+        CHECK(Values(session.Sql(statement, {value}).Collect()) == want);
+      CHECK(Values(*session.Execute(statement, {Value::UInt64(rows)}).table) == want);
+    }
+  const auto read = [&](const std::string& statement, std::vector<Value> values) { return Values(session.Sql(statement, values).Collect()); };
+  const auto sorted = "SELECT x FROM " + numbers + " ORDER BY x ";
+  CHECK(read(sorted + "LIMIT ? OFFSET ?", {Value::Int64(2), Value::Int64(3)}) == (std::vector<Cell>{3, 4}));
+  CHECK(read(sorted + "OFFSET ? LIMIT ?", {Value::Int64(3), Value::Int64(2)}) == (std::vector<Cell>{3, 4}));
+  CHECK(read("SELECT x FROM " + numbers + " WHERE x > $2 ORDER BY x LIMIT $1 OFFSET $1", {Value::Int64(2), Value::Int64(4)}) == (std::vector<Cell>{7, 8}));
+  CHECK(read("SELECT ? + x AS y FROM " + numbers + " WHERE x < ? ORDER BY x LIMIT ?", {Value::Int64(10), Value::Int64(5), Value::Int64(2)}) ==
+        (std::vector<Cell>{10, 11}));
+  // NULL of any type: no limit, and no row is left out.
+  for (const Type& type : {Type(Type::Int64), Type(Type::Utf8)})
+    CHECK(read(sorted + "LIMIT ? OFFSET ?", {Value::Null(type), Value::Null(type)}).size() == 10);
+  session.Execute("CREATE TABLE few (x BIGINT)");
+  CHECK(session.Execute("INSERT INTO few SELECT x FROM " + numbers + " ORDER BY x LIMIT ?", {Value::Int64(3)}).rows_affected == 3);
+  CHECK(session.Execute("INSERT INTO few VALUES (?), (8) LIMIT ?", {Value::Int64(7), Value::Int64(1)}).rows_affected == 1);
+  CHECK(session.Execute("EXPLAIN SELECT x FROM few LIMIT ?", {Value::Int64(3)}).table->num_rows() == 1);
+
+  const auto fails = [&](ErrorCode code, const std::string& statement, std::vector<Value> values) {
+    return Error(code, [&] { return session.Sql(statement, values); });
+  };
+  CHECK(fails(ErrorCode::Invalid, "SELECT 1\n  LIMIT ?", {Value::Int64(-1)}) ==
+        "SQL error at line 2, column 9: parameter $1 after LIMIT must be a whole number from 0 on, not -1");
+  CHECK(fails(ErrorCode::Type, "SELECT ? OFFSET ?", {Value::Int64(1), Value::Float64(2.5)}) ==
+        "SQL error at line 1, column 17: parameter $2 after OFFSET must be a whole number from 0 on, not a value of type float64");
+  CHECK(fails(ErrorCode::Type, "SELECT 1 FETCH FIRST $1 ROWS ONLY", {Value::Utf8("1")}).ends_with("after FETCH must be a whole number from 0 on, not a value of type utf8"));
+  CHECK(fails(ErrorCode::Invalid, "SELECT 1 LIMIT ?", {}) == "SQL error at line 1, column 16: unbound SQL parameter $1");
+  // The place of another mistake is still that in the whole text.
+  CHECK(fails(ErrorCode::Invalid, "\n\n   SELECT nothing FROM few LIMIT ?", {Value::Int64(1)}).starts_with("SQL error at line 3, column 11: "));
+}
+
 void MistakesAreErrors(Session& session) {
   const auto count = [&](std::string_view statement, std::vector<Value> values) {
     return Error(ErrorCode::Invalid, [&] { return session.Sql(statement, values); });
@@ -101,6 +152,7 @@ int main() {
     Session session(runtime, 16 << 20);
     EachTypeComesBackAsItIs(session);
     ValuesStandForTheirParameters(session);
+    LimitsStandForTheirNumbers(session);
     MistakesAreErrors(session);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

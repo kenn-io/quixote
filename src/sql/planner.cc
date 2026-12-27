@@ -4761,6 +4761,34 @@ TableResolver CachedResolver(const TableResolver& resolver) {
 
 }  // namespace
 
+static HostAggregateNames HostAggregatesOf(const Session& session) {
+  return NamesOf(detail::CatalogAccess::Get(session)->Aggregates());
+}
+
+// The statement with a number in the place of each parameter after LIMIT, OFFSET and FETCH. Nothing if it has none of
+// these. Everything that looks at a limit then finds it as if it were written there.
+static std::optional<StatementAst> WithLimits(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
+  if (stmt.limit_params.empty()) return {};
+  LimitValues limits(stmt.param_count);
+  for (const auto& [index, pos, clause] : stmt.limit_params) {
+    const auto place = static_cast<size_t>(index) - 1;
+    if (place >= params.size()) Fail(pos, "unbound SQL parameter $" + std::to_string(index));
+    const auto& param = params[place];
+    if (param.is_null) continue;
+    const auto refuse = [&, index = index, pos = pos, clause = clause](const std::string& given, ErrorCode code) {
+      Fail(pos, "parameter $" + std::to_string(index) + " after " + clause + " must be a whole number from 0 on, not " + given, code);
+    };
+    if (!param.type.integer_bits()) refuse("a value of type " + param.type.ToString(), ErrorCode::Type);
+    if (!param.type.is_unsigned_integer() && param.int_val < 0) refuse(std::to_string(param.int_val), ErrorCode::Invalid);
+    limits[place] = param.type.is_unsigned_integer() ? param.uint_val : static_cast<uint64_t>(param.int_val);
+  }
+  // As far down and right as it was, for the places in later errors.
+  const auto text = std::string(stmt.source_pos.line - 1, '\n') + std::string(stmt.source_pos.column - 1, ' ') + stmt.source_text;
+  auto limited = ParseStatement(text, HostAggregatesOf(session), &limits);
+  limited.limit_params.clear();
+  return limited;
+}
+
 namespace {
 Query PlanAs(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
              const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
@@ -4808,12 +4836,9 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver,
                     std::optional<int64_t> statement_time_us) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    return PlanAs(statement, session, stmt, tables, params, resolver, statement_time_us);
+    const auto limited = WithLimits(session, stmt, params);
+    return PlanAs(statement, session, limited ? *limited : stmt, tables, params, resolver, statement_time_us);
   });
-}
-
-static HostAggregateNames HostAggregatesOf(const Session& session) {
-  return NamesOf(detail::CatalogAccess::Get(session)->Aggregates());
 }
 
 namespace {
@@ -4890,7 +4915,8 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
     // One for the types and the plan: a reader that the caller has can be opened once.
     const auto cached = CachedResolver(resolver);
     const auto bound = BindValues(statement, session, parsed, tables, cached, params);
-    return PlanAs(statement, session, parsed, tables, bound, cached, std::nullopt);
+    const auto limited = WithLimits(session, parsed, bound);
+    return PlanAs(statement, session, limited ? *limited : parsed, tables, bound, cached, std::nullopt);
   });
 }
 
@@ -5251,10 +5277,10 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params,
                     const TableResolver& resolver) {
-  const auto* ex = std::get_if<ExplainAst>(&stmt.body);
-  if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
+  if (!std::holds_alternative<ExplainAst>(stmt.body)) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    return PlanExplainedAs(statement, session, *ex, tables, params, resolver);
+    const auto limited = WithLimits(session, stmt, params);
+    return PlanExplainedAs(statement, session, std::get<ExplainAst>((limited ? *limited : stmt).body), tables, params, resolver);
   });
 }
 
@@ -5628,7 +5654,9 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
   bool error_stands = false;
   return detail::WithCleanup([&] {
-    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, error_stands);
+    const auto limited = WithLimits(session, stmt, params);
+    auto result = ExecuteAs(statement, session, limited ? *limited : stmt, tables, options, params, stopped, resolver,
+                            statement_time_us, error_stands);
     // One that writes has decided when it published.
     if (reads) statement.Finish();
     return result;
@@ -5900,7 +5928,8 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver) {
   // With bound values, validate with them; otherwise infer parameter types from their uses.
   if (!params.empty()) {
-    (void)RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver);
+    const auto limited = WithLimits(session, stmt, params);
+    (void)RunInferencePass(statement, session, limited ? *limited : stmt, tables, params, Type::Int32, known_params, resolver);
     return std::vector<std::optional<Type>>(stmt.param_count);
   }
 
@@ -5952,6 +5981,8 @@ std::vector<std::optional<Type>> PlanForTypesAs(
       inferred[i] = pass1.defaults[i];
     }
   }
+  for (const auto& limit : stmt.limit_params)
+    if (auto& type = inferred[static_cast<size_t>(limit.index) - 1]; !type) type = Type::Int64;
   return inferred;
 }
 }  // namespace

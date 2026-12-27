@@ -417,16 +417,28 @@ using StatementBody = std::variant<
     UpdateAst,
     MergeAst>;
 
+// A parameter after LIMIT, OFFSET or FETCH, from 1.
+struct LimitParam {
+  int64_t index = 0;
+  Position pos{};
+  const char* clause = "";
+};
+// The numbers for them, by the index of the parameter minus 1. None is NULL, which means no limit.
+using LimitValues = std::vector<std::optional<uint64_t>>;
+
 struct StatementAst {
   StatementBody body;
   size_t param_count = 0;
   bool numbered_params = false;
   std::string source_text;
+  Position source_pos{1, 1};  // where that begins in the whole text
+  // If there are any, the queries of `body` lack these limits. The planner parses the text again with the values.
+  std::vector<LimitParam> limit_params;
 };
 
 // Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.
 using HostAggregateNames = std::function<bool(const std::string&)>;
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {});
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {}, const LimitValues* limits = nullptr);
 std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates = {});
 
 // The most expression nodes a GROUP BY may expand to before ParseStatement

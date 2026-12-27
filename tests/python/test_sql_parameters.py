@@ -7,6 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
+import quixote.adbc
 from runtime_factory import make_runtime
 
 
@@ -68,6 +69,39 @@ def test_none_takes_the_type_that_the_statement_expects(session, tmp_path):
     # A reader of the caller is opened once, not for the types and again for the plan.
     reader = pa.table({"x": ["a", "b"]}).to_reader()  # noqa: F841
     assert rows(session.sql("SELECT coalesce(?, x) AS x FROM reader", params=[None], python_tables=True).collect()) == [{"x": "a"}, {"x": "b"}]
+
+
+def test_pages_of_rows(session):
+    def page(rows_of_a_page, first):
+        query = session.sql("SELECT k FROM t ORDER BY k LIMIT ? OFFSET ?", params=[rows_of_a_page, first])
+        return pa.table(query.collect())["k"].to_pylist()
+
+    assert [page(2, 0), page(2, 2), page(2, 4), page(None, 1), page(1, None), page(0, 0)] == [[1, 2], [3], [], [2, 3], [1], []]
+    for value, error in ((-1, ValueError), (1.0, TypeError), ("1", TypeError), (True, TypeError)):
+        with pytest.raises(error, match=r"parameter \$1 after LIMIT must be a whole number from 0 on"):
+            page(value, 0)
+
+
+def test_a_prepared_statement_takes_the_limit_of_each_run():
+    with qe.adbc.connect() as connection, connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE numbers AS SELECT range AS x FROM range(10)")
+        statement = "SELECT x FROM numbers WHERE x >= ? ORDER BY x LIMIT ? OFFSET ?"
+        assert cursor.adbc_prepare(statement).types == [pa.int64()] * 3
+        for first, limit, offset in ((0, 2, 0), (0, 3, 1), (5, 1, 0), (5, None, 3), (0, 0, 0), (0, 2, None)):
+            cursor.execute(statement, (first, limit, offset))
+            start = first + (offset or 0)
+            assert [x for x, in cursor.fetchall()] == list(range(start, 10))[:limit]
+        # Several rows of values: one run for each, with its own limit.
+        cursor.adbc_statement.set_sql_query("SELECT x FROM numbers ORDER BY x LIMIT ?")
+        cursor.adbc_statement.bind(pa.record_batch({"n": pa.array([1, 3, None, 0], pa.int32())}))
+        handle, _ = cursor.adbc_statement.execute_query()
+        got = pa.RecordBatchReader._import_from_c(handle.address).read_all()["x"].to_pylist()
+        assert got == [0, *range(3), *range(10)]
+        cursor.executemany("INSERT INTO numbers SELECT 100 FROM numbers LIMIT ?", [(1,), (2,)])
+        cursor.execute("SELECT count(*) FROM numbers WHERE x = 100")
+        assert cursor.fetchone() == (3,)
+        with pytest.raises(Exception, match=r"parameter \$1 after LIMIT must be a whole number from 0 on, not -1"):
+            cursor.execute("SELECT x FROM numbers LIMIT ?", (-1,))
 
 
 def test_wrong_values_are_errors(session):

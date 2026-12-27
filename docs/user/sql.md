@@ -58,9 +58,10 @@ in it do no harm.
   `BIGINT` is a `UBIGINT`. For another type, pass a literal, such as `qe.lit_float32(1.5)`.
 - `None` is a NULL of the type that the statement expects, and an `INTEGER` if it does not
   say, as in `SELECT ?`.
-- Values can stand where an expression can, and in `read_parquet(?)`. They cannot stand for
-  the name of a table or a column, nor after `LIMIT` and `OFFSET`: call `.limit(rows, offset)`
-  on the query instead. A script of several statements and a view cannot have any.
+- Values can stand where an expression can, in `read_parquet(?)`, and after `LIMIT`, `OFFSET`
+  and `FETCH FIRST`. There a value is a whole number from 0 on, and a NULL means no limit. Values
+  cannot stand for the name of a table or a column. A script of several statements and a view
+  cannot have any.
 
 In C++, pass a `Value` for each parameter:
 `session.Sql("SELECT * FROM orders WHERE amount > ?", {Value::Int64(50)})`. `Execute` takes them
