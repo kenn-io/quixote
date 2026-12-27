@@ -261,8 +261,8 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
           return fits(x) ? static_cast<int64_t>(x) : 0;
         }, [whole, fits](int64_t a, int64_t) { return !fits(whole(static_cast<double>(FromLane<Float>(a)))); });
       };
-      if (expr.value & 1) return convert([](double x) { return RoundHalfToEven(x); });
-      return convert([](double x) { return std::trunc(x); });
+      if (expr.value & kCastTruncates) return convert([](double x) { return std::trunc(x); });
+      return convert([](double x) { return RoundHalfToEven(x); });
     }
     default: return false;
   }
@@ -358,7 +358,7 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   };
   if (in_list)
     return each([&](const LaneRows& rows, const LaneBlock& a, const LaneBlock&, int64_t* to) { FindInList(*expr.membership, a, rows.count, to); });
-  const bool null_instead = expr.op == Op::Cast && (expr.value & 2);  // TRY_CAST
+  const bool null_instead = expr.op == Op::Cast && (expr.value & kCastTries);
   const auto run = [&](const auto& value, const auto&... fails) {
     return each([&](const LaneRows& rows, const LaneBlock& a, const LaneBlock& b, int64_t* to) {
       for (uint64_t i = 0; i < rows.count; ++i) to[i] = value(a[i], b[i]);

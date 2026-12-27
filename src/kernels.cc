@@ -570,7 +570,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     // A conditional can discard an oversized value. Carry the failure on its
     // lane until the parent selects a value or materializes the output.
     auto result = left;
-    const bool try_cast = (expr.value & 2) != 0;
+    const bool try_cast = (expr.value & kCastTries) != 0;
     auto& out = scratch.slots[slot];
     auto& errors = out.errors;
     errors.assign((count + 7) / 8, 0);
@@ -636,7 +636,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   }
   const bool null_test = expr.op == Op::IsNull || expr.op == Op::IsNotNull;
   uint8_t* validity = nullptr;
-  if (!null_test && (left.validity || right.validity || (expr.op == Op::Cast && (expr.value & 2)))) {
+  if (!null_test && (left.validity || right.validity || (expr.op == Op::Cast && (expr.value & kCastTries)))) {
     output.validity.resize((count + 7) / 8);
     validity = output.validity.data();
   }

@@ -208,6 +208,12 @@ enum class Op {
   MapGet,
 };
 
+// The value of an Op::Cast, any of these together.
+constexpr int64_t kCastOfSql = 1;      // reads and writes text and BLOBs as SQL does
+constexpr int64_t kCastTries = 2;      // gives null in place of an error
+constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
+constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
+
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
@@ -349,8 +355,7 @@ struct ExprAccess {
   // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
   static Expr NullIfEqual(Expr a, Expr b);
   // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
-  // of `a` that has no cast to that one is NULL in every row.
-  static constexpr int64_t kOnlyNulls = 4;  // in the value of the node, beside the mode of the cast
+  // of `a` that has no cast to that one is NULL in every row: see kCastOnlyNulls.
   static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
   // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
   // or of the struct that a field is taken from.
@@ -382,7 +387,8 @@ struct ExprAccess {
     return Make({Op::IntDivide, {}, 0, Type::Decimal128(20, 0), std::move(left.node_), std::move(right.node_)});
   }
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
-  static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
+  // A CAST of SQL. It also reads and writes text and BLOBs in the way of SQL.
+  static Expr SqlCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
   static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.

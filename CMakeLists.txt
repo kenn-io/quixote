@@ -234,7 +234,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/output_file.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/constant_column.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_dictionary.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -351,6 +351,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_files_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_files COMMAND parquet_files_test)
     set_tests_properties(parquet_files PROPERTIES LABELS parquet TIMEOUT 30)
+    add_executable(parquet_row_numbers_test tests/native/parquet_row_numbers_test.cc)
+    target_include_directories(parquet_row_numbers_test PRIVATE src tests/support)
+    target_link_libraries(parquet_row_numbers_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_row_numbers COMMAND parquet_row_numbers_test)
+    set_tests_properties(parquet_row_numbers PROPERTIES LABELS parquet TIMEOUT 30)
     add_executable(parquet_host_file_test tests/native/parquet_host_file_test.cc tests/support/failing_new.cc)
     target_include_directories(parquet_host_file_test PRIVATE src tests/support)
     target_link_libraries(parquet_host_file_test PRIVATE Quixote::parquet)
@@ -971,6 +976,11 @@ if(BUILD_TESTING)
   target_link_libraries(catalog_create_test PRIVATE Quixote::core)
   add_test(NAME catalog_create COMMAND catalog_create_test)
   set_tests_properties(catalog_create PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(catalog_change_test tests/native/catalog_change_test.cc tests/support/failing_new.cc)
+  target_include_directories(catalog_change_test PRIVATE src tests/support)
+  target_link_libraries(catalog_change_test PRIVATE Quixote::core)
+  add_test(NAME catalog_change COMMAND catalog_change_test)
+  set_tests_properties(catalog_change PROPERTIES LABELS core TIMEOUT 20)
   add_executable(catalog_function_test tests/native/catalog_function_test.cc tests/support/failing_new.cc)
   target_include_directories(catalog_function_test PRIVATE src tests/support)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)
@@ -1230,6 +1240,11 @@ if(BUILD_TESTING)
   set_tests_properties(sql_recursive PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
   add_subdirectory(tests/sqltest)
   add_subdirectory(tests/consumer)
+  if(QUIXOTE_BUILD_PARQUET AND NOT WIN32)
+    # The examples of the guide find an SDK. Here they get the targets of this build, which bring along the same libraries.
+    file(WRITE "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/QuixoteConfig.cmake" "")
+    add_subdirectory(examples/cpp)
+  endif()
 endif()
 
 option(QUIXOTE_BUILD_BENCHMARKS "Build query comparisons against Acero" OFF)

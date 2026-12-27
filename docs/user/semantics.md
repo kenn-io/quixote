@@ -180,9 +180,13 @@ divisions, floating-point sums and averages return Float64. A decimal becomes th
 Float64, in a cast, a comparison, a division and an average. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
-between numeric types; reducing a decimal's scale truncates toward zero, and so
-does a cast from a floating-point number to a decimal: 0.29 is stored as a little
-less, and becomes 0.28 with two digits. Use
+between numeric types. If the type keeps fewer digits, the number is rounded as in
+a SQL `CAST`: a floating-point number becomes the nearest integer, and a half the
+even one, while a cast to a decimal or from one takes a half away from zero. So
+2.7 becomes 3 as an Int64, 2.5 becomes 2, and 0.125 becomes 0.13 with two digits.
+NumPy, pandas and Polars drop the digits instead, and 2.7 becomes 2 there. For that,
+use `cast(type, rounding="truncate")`, or `Rounding::Truncate` in C++. It cuts the
+number as it is stored: 0.29 is stored as a little less, and becomes 0.28. Use
 `try_cast(type)` to return null instead of raising when a conversion or
 overflow fails; errors from the input expression still propagate.
 
@@ -253,8 +257,8 @@ than the width of the type gives zero. All of these preserve nulls.
 
 Text casts to a number, and numbers cast to text. Text may have a sign, a
 decimal point, an exponent and space around it. For an integer, `cast()` accepts
-only a sign and digits, while a SQL `CAST` accepts and rounds the rest. `cast()`
-drops the digits beyond a decimal's scale, while a SQL `CAST` rounds them. A floating-point number
+only a sign and digits, while a SQL `CAST` accepts and rounds the rest. For a
+decimal, both round the digits beyond its scale. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
@@ -274,7 +278,10 @@ millisecond.
 Casting Timestamp to Date32 floors to the start of the UTC day, casting Date32
 to Timestamp yields midnight UTC in the destination unit, and casting Timestamp
 to Time32 or Time64 extracts the UTC time of day. All of these casts check the
-destination range. Casting Date32, Date64, Timestamp, Time32, or Time64 to Utf8
+destination range. A cast to Date64 gives whole days too, as Arrow requires: from
+a Timestamp or an Int64 it floors to the start of the UTC day. A Date64 column
+from outside keeps the milliseconds that it has.
+Casting Date32, Date64, Timestamp, Time32, or Time64 to Utf8
 or LargeUtf8 formats ISO text (UTC with a `+00` suffix for zoned timestamps,
 trailing fractional zeros omitted, and `(BC)` for years before 1 CE). Casting
 Utf8 or LargeUtf8 back parses ISO dates, timestamps, and times; naive

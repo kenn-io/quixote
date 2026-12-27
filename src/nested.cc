@@ -457,7 +457,7 @@ void EvaluateParts(KernelScratch& scratch, const BoundExpr& expr, const Vector* 
 Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, const Vector& value,
                   uint64_t count, Selection selection) {
   const auto& from = expr.left->type;
-  const bool lists = from.has_list_offsets(), try_cast = (expr.value & 2) != 0;
+  const bool lists = from.has_list_offsets(), try_cast = (expr.value & kCastTries) != 0;
   auto& nested = NestedOf(scratch, slot);
   const auto each_row = [&](auto&& visit) {
     for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {

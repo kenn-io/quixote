@@ -359,7 +359,7 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       // MakeStrings checks the cumulative offsets of the selected output.
       // A final offset-width cast can therefore materialize its operand directly.
       const auto& operand =
-          expr.op == Op::Cast && !(expr.value & 2) && expr.left->type.has_byte_offsets() ? *expr.left : expr;
+          expr.op == Op::Cast && !(expr.value & kCastTries) && expr.left->type.has_byte_offsets() ? *expr.left : expr;
       auto value = Evaluate(scratch, operand, input, begin, count, selection);
       if (const auto row = FirstError(value, {}, count, selection, false))
         ThrowFailure(scratch, operand, input, begin, count, *row);

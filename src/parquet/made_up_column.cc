@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "constant_column.h"
+#include "made_up_column.h"
 
 #include <algorithm>
 #include <bit>
@@ -19,15 +19,18 @@ template <class T> std::string BytesOf(T value) {
   std::memcpy(bytes.data(), &value, sizeof(T));
   return bytes;
 }
+std::string Varint(uint64_t value) {
+  std::string bytes;
+  for (; value > 127; value >>= 7) bytes += static_cast<char>(value | 128);
+  return bytes += static_cast<char>(value);
+}
 // A run of one value that takes no more than a byte.
 std::string Run(int64_t rows, std::optional<char> value) {
-  std::string bytes;
-  auto header = static_cast<uint32_t>(rows) << 1;
-  for (; header > 127; header >>= 7) bytes += static_cast<char>(header | 128);
-  bytes += static_cast<char>(header);
+  auto bytes = Varint(static_cast<uint32_t>(rows) << 1);
   if (value) bytes += *value;
   return bytes;
 }
+constexpr int64_t kBlock = 32768;  // Rows in a block of the delta encoding.
 }  // namespace
 
 ConstantColumn::ConstantColumn(const Value& value, const std::shared_ptr<MemoryLedger>& ledger)
@@ -76,7 +79,7 @@ int64_t ConstantColumn::PageRows() const {
   return std::clamp<int64_t>(kPageText / std::max<int64_t>(value_.size(), 1), 1, INT32_MAX);
 }
 
-ColumnRange ConstantColumn::Range(int64_t rows) const {
+ColumnRange ConstantColumn::Range(size_t, int64_t rows) const {
   ColumnRange range{0, 0, rows, Codec::Uncompressed, false, false, true};
   range.null_count = null_ ? rows : 0;
   // Headers and runs take less than this. For the estimates of what a reader holds.
@@ -94,7 +97,7 @@ ColumnRange ConstantColumn::Range(int64_t rows) const {
   return range;
 }
 
-Buffer ConstantColumn::Pages(const std::shared_ptr<QueryBudget>& budget, int64_t rows) const {
+Buffer ConstantColumn::Pages(const std::shared_ptr<QueryBudget>& budget, size_t, int64_t, int64_t rows) const {
   using namespace parquet_write;
   BudgetResource resource(budget);
   ByteBuffer pages(&resource);
@@ -123,6 +126,50 @@ Buffer ConstantColumn::Pages(const std::shared_ptr<QueryBudget>& budget, int64_t
                      size, size, false, null_ ? Plain : boolean ? RunLength : Dictionary);
     append(levels);
     append(values);
+  }
+  return Buffer::Copy(budget, pages.view());
+}
+
+RowNumberColumn::RowNumberColumn(std::span<const int64_t> rows, const std::shared_ptr<MemoryLedger>& ledger) {
+  groups_.reserve(rows.size());
+  int64_t first = 0;
+  for (const auto count : rows) {
+    groups_.push_back({first, first + count - 1});
+    first += count;
+  }
+  if (ledger) charge_.emplace(ledger, sizeof(*this) + groups_.capacity() * sizeof(Bounds));
+}
+
+ColumnRange RowNumberColumn::Range(size_t group, int64_t rows) const {
+  ColumnRange range{0, 0, rows, Codec::Uncompressed, false, false, true};
+  range.null_count = 0;
+  range.uncompressed_bytes = 64 + rows / kBlock * 2;  // The headers take less than 64.
+  if (!rows) return range;
+  const auto bytes = [](const int64_t& bound) { return std::string_view(reinterpret_cast<const char*>(&bound), sizeof(bound)); };
+  range.lower = bytes(groups_[group].first);
+  range.upper = bytes(groups_[group].last);
+  range.exact_bounds = range.extremes = true;
+  return range;
+}
+
+Buffer RowNumberColumn::Pages(const std::shared_ptr<QueryBudget>& budget, size_t group, int64_t begin, int64_t rows) const {
+  using namespace parquet_write;
+  BudgetResource resource(budget);
+  ByteBuffer pages(&resource);
+  for (auto first = groups_[group].first + begin; rows;) {
+    const auto count = std::min<int64_t>(rows, INT32_MAX);
+    const auto zigzag = [](int64_t value) { return Varint(static_cast<uint64_t>(value) << 1); };  // None is negative.
+    // One miniblock for each block, and the first value. Then of each block the least difference, and that the others need
+    // no bits beyond it.
+    auto values = Varint(kBlock) + Varint(1) + Varint(static_cast<uint64_t>(count)) + zigzag(first);
+    const auto blocks = (count - 1 + kBlock - 1) / kBlock;
+    values.reserve(values.size() + 2 * blocks);
+    for (int64_t block = 0; block < blocks; ++block) values += zigzag(1) + '\0';
+    const auto size = static_cast<int32_t>(values.size());
+    AppendPageHeader(pages, static_cast<int32_t>(count), 0, 0, size, size, false, Delta);
+    pages.Append(std::as_bytes(std::span(values)));
+    first += count;
+    rows -= count;
   }
   return Buffer::Copy(budget, pages.view());
 }
