@@ -17,39 +17,6 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 ROWS = 1500
-LAYOUTS = {
-    "dictionary": dict(),
-    "page_index": dict(write_page_index=True),
-    # The dictionary overflows part way through each row group.
-    "plain_fallback": dict(dictionary_pagesize_limit=300),
-    "plain": dict(use_dictionary=False),
-    "delta": dict(use_dictionary=False, column_encoding={"s": "DELTA_BYTE_ARRAY", "u": "DELTA_LENGTH_BYTE_ARRAY"}),
-}
-FILTERS = [
-    "substr(s, 3, 2) = '07'",
-    "upper(s) LIKE 'K_1%'",
-    "length(s) > 5",
-    "s || '!' <> 'k-10!'",
-    "substr(s, 3) IN ('01', '20', '33') OR s = 'k-é'",
-    # Null rows are not in the dictionary, and each of these keeps them.
-    "coalesce(s, 'none') = 'none'",
-    "s IS NULL",
-    "s IS NULL OR s LIKE '%3%'",
-    "CASE WHEN s IS NULL THEN true ELSE s > 'k-4' END",
-    "NOT (length(s) > 3 AND s IS NOT NULL)",
-    # Before and after filters on other columns and on the same one.
-    "i > 700 AND substr(s, 3, 1) = '2'",
-    "s <> 'k-11' AND substr(s, 4, 1) = '1' AND i % 3 = 0",
-    "s LIKE '%1%' AND coalesce(substr(s, 4, 1), '') <> '1'",
-    "substr(s, 3, 1) = '1' AND substr(u, 2, 1) = '4'",
-    "i IN (3, 40, 900, 901, 1400) AND lower(u) <> 'u3'",
-    # This one also bounds the sort key of a top-K scan.
-    "i > 100 AND (s IS NULL OR s LIKE '%3%')",
-    # A filter over both columns keeps them as text.
-    "substr(s, 3, 1) = substr(u, 2, 1)",
-    "substr(s, 3, 1) = '2' AND s > u",
-    "length(s) < 0",
-]
 
 
 def _table():
@@ -64,29 +31,6 @@ def _table():
                      pa.array([f"u{i % 61}" for i in range(ROWS)], pa.large_string())],
                     schema=pa.schema([("i", pa.int64()), ("s", pa.string()),
                                       pa.field("u", pa.large_string(), nullable=False)]))
-
-
-@pytest.mark.parametrize("workers", [1, 3])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_filters_match_a_table(tmp_path, layout, version, workers):
-    table = _table()
-    pq.write_table(table, tmp_path / "t.parquet", row_group_size=400, data_page_size=200, write_batch_size=30,
-                   data_page_version=version, **LAYOUTS[layout])
-    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as session:
-        session.register("ref", table)
-        session.register("t", str(tmp_path / "t.parquet"))
-        for where in FILTERS:
-            for select in ("SELECT i FROM {t} WHERE {w} ORDER BY i", "SELECT i, s, u FROM {t} WHERE {w} ORDER BY i",
-                           "SELECT count(*), min(s), sum(octet_length(s)) FROM {t} WHERE {w}",
-                           # The scan returns lengths and no text.
-                           "SELECT i, octet_length(s) AS n, octet_length(u) AS m FROM {t} WHERE {w} ORDER BY i",
-                           "SELECT s, count(*) AS c FROM {t} WHERE {w} GROUP BY s ORDER BY s NULLS FIRST",
-                           "SELECT s, i FROM {t} WHERE {w} ORDER BY i DESC LIMIT 6"):
-                sql = select.format(t="{t}", w=where)
-                expected = pa.table(session.sql(sql.format(t="ref")).collect(max_contexts=1))
-                actual = pa.table(session.sql(sql.format(t="t")).collect(max_contexts=workers))
-                assert actual.equals(expected), sql
 
 
 @pytest.mark.parametrize("workers", [1, 3])

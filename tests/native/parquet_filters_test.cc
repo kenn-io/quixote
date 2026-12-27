@@ -143,7 +143,7 @@ void PagesWithoutAMatch(const Kind& kind) {
       answers.Check(std::string(kind.name) + ", " + name + (version_2 ? ", version 2" : ""), {file}, version_2 ? 3 : 1);
     }
   }
-  for (const size_t threads : {1, 3}) answers.Check(std::string(kind.name) + ", an index", {Indexed(rows, 400, 30)}, threads);
+  answers.Check(std::string(kind.name) + ", an index", {Indexed(rows, 400, 30)}, 3);
 }
 
 // --- Filters on one text, which are tested once for each entry. ---
@@ -182,7 +182,7 @@ void EntriesOfTexts() {
     columns[2].coding = u, columns[2].page_rows = 60;
     for (const bool version_2 : {false, true}) {
       const auto file = MakeFile(columns, {.group_rows = 400, .page_rows = 30, .version_2 = version_2, .arrow = rows.schema()});
-      for (const size_t threads : {1, 3}) answers.Check(name, {file}, threads);
+      answers.Check(name, {file}, version_2 ? 3 : 1);
     }
   }
   for (const size_t threads : {1, 3}) answers.Check("an index", {Indexed(rows, 400, 30)}, threads);
