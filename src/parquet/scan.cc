@@ -2112,7 +2112,7 @@ void State::BeginRound(Fitting& now, uint32_t contexts) {
   if (!fitting_.compare_exchange_strong(now, {contexts, now.round + 1}, std::memory_order_seq_cst)) return;
   now = {contexts, now.round + 1};
   measured_.store(0, std::memory_order_relaxed);
-  budget_->state()->most_used.store(0, std::memory_order_relaxed);
+  if (contexts < contexts_.size()) budget_->state()->most_used.store(0, std::memory_order_relaxed);
 }
 
 uint64_t State::Needs(const Range& range) const {

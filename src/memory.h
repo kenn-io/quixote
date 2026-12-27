@@ -139,11 +139,11 @@ struct BudgetState {
   std::atomic<uint32_t> claiming{0};
   // What the other queries take this one for when they make room for their memory. See AnnouncedFits.
   std::atomic<uint64_t> announced{0};
+  // The most working memory that the query has had since a Parquet scan last set this to 0. Before, nobody writes here.
+  alignas(64) std::atomic<uint64_t> most_used{UINT64_MAX};
   // Threads mostly read these.
   alignas(64) std::atomic<bool> settling{false};
   std::atomic<bool> active{true};
-  // The most working memory that the query has had since somebody last set this to 0. A Parquet scan does so.
-  std::atomic<uint64_t> most_used{0};
   // What the query was granted. Changes under the ledger mutex and Exact, together with `remaining`.
   std::atomic<uint64_t> reservation;
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
