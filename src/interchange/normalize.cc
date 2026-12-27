@@ -72,6 +72,10 @@ bool NodeNeedsNormalize(const ArrowSchema* schema) {
   return false;
 }
 
+void CheckCancelled(const NormalizeLimits& limits) {
+  if (limits.cancelled && limits.cancelled()) throw EngineError(ErrorCode::Cancelled, "conversion was cancelled");
+}
+
 void CheckCode(ArrowErrorCode code, const char* what) {
   if (code != NANOARROW_OK) throw EngineError(ErrorCode::Invalid, std::string("cannot convert Arrow ") + what);
 }
@@ -191,8 +195,7 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     return j;
   };
   const auto check_cancelled = [&](int64_t row) {
-    if (limits.cancelled && row % 65536 == 0 && limits.cancelled())
-      throw EngineError(ErrorCode::Cancelled, "conversion was cancelled");
+    if (row % 65536 == 0) CheckCancelled(limits);
   };
 
   // Bound each allocation with checked arithmetic.
@@ -367,11 +370,11 @@ struct Wrapper {
   std::vector<ArrowArray*> converted_sources;  // replaced nodes inside `original`
   std::deque<ArrowArray> shallow;              // non-owning shallow copies (NoRelease)
   std::deque<std::vector<ArrowArray*>> child_lists;
-  struct ListBuffers {
-    std::unique_ptr<int32_t[]> offsets;
+  struct Buffers {
+    std::unique_ptr<int32_t[]> offsets;  // of a list that had a fixed size
     const void* buffers[2];
   };
-  std::deque<ListBuffers> lists;  // of the lists that had a fixed size
+  std::deque<Buffers> buffers;  // of the fixed-size lists, and of the records that are slices
   Wrapper() = default;
   Wrapper(const Wrapper&) = delete;
   Wrapper& operator=(const Wrapper&) = delete;
@@ -415,6 +418,42 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
                           ArrowArray* root_out);
 
+// Normalizes `length` values of the caller's array from `first`, and no others. They must exist.
+ArrowArray* NormalizeSlice(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* source, int64_t first,
+                           int64_t length, Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted) {
+  ArrowArray& slice = wrapper.shallow.emplace_back(*source);
+  slice.release = NoRelease;
+  slice.offset += first;
+  slice.length = length;
+  if (length != source->length && slice.null_count > 0 && slice.n_buffers > 0 && slice.buffers && slice.buffers[0])
+    slice.null_count = -1;
+  auto* out = NormalizeNode(schema, normalized, &slice, wrapper, remaining, total_converted, nullptr);
+  // The array of the caller is what can be released early.
+  std::ranges::replace(wrapper.converted_sources, &slice, source);
+  return out;
+}
+
+// The bitmap from the byte that has the bit of the first row. The rows then start at `offset % 8`.
+const void* SliceValidity(const ArrowArray& array) {
+  const auto* validity = static_cast<const uint8_t*>(array.buffers[0]);
+  return validity ? validity + array.offset / 8 : nullptr;
+}
+
+// Whether a record array has more values than its rows need. An array that cannot be right is left for the import to reject.
+bool IsSliceOfRecords(const ArrowSchema* schema, const ArrowArray* array) {
+  if (std::string_view(schema->format) != "+s" || array->n_buffers != 1 || !array->buffers) return false;
+  if (array->length < 0 || array->offset < 0 || array->length > std::numeric_limits<int64_t>::max() - array->offset) return false;
+  const int64_t end = array->offset + array->length;
+  bool more = array->offset >= 8;
+  for (int64_t i = 0; i < array->n_children; ++i) {
+    const ArrowArray* child = array->children[i];
+    if (!child || child->offset < 0 || child->length < end || child->length > std::numeric_limits<int64_t>::max() - child->offset)
+      return false;
+    more |= child->length > end;
+  }
+  return more;
+}
+
 // The items of row i are at i * size, so a list of the same items only needs offsets. A null row keeps its items, which
 // Arrow allows. The array can be a small slice of a large one. So the list starts within the first eight rows of its
 // buffers, and only the items of the slice are converted.
@@ -441,26 +480,23 @@ ArrowArray FixedSizeToList(const ArrowSchema* schema, const ArrowSchema* normali
   const uint64_t bytes = entries * sizeof(int32_t);
   if (bytes > remaining.max_bytes)
     throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
-  auto& list = wrapper.lists.emplace_back();
+  CheckCancelled(remaining);
+  auto& list = wrapper.buffers.emplace_back();
   list.offsets = std::make_unique_for_overwrite<int32_t[]>(entries);
   std::fill_n(list.offsets.get(), skipped, 0);
-  for (int64_t row = 0; row <= array->length; ++row) list.offsets[skipped + row] = static_cast<int32_t>(row * size);
+  for (int64_t row = 0; row <= array->length;) {
+    if (row) CheckCancelled(remaining);
+    for (const int64_t stop = std::min(row + 65536, array->length + 1); row < stop; ++row)
+      list.offsets[skipped + row] = static_cast<int32_t>(row * size);
+  }
   total_converted += bytes;
   remaining.max_bytes -= bytes;
-  const auto* validity = static_cast<const uint8_t*>(array->buffers[0]);
-  list.buffers[0] = validity ? validity + array->offset / 8 : nullptr;
+  list.buffers[0] = SliceValidity(*array);
   list.buffers[1] = list.offsets.get();
 
-  ArrowArray& items = wrapper.shallow.emplace_back(*source);
-  items.release = NoRelease;
-  items.offset += array->offset * size;
-  items.length = count;
-  if (count != source->length && items.null_count > 0 && items.buffers && items.buffers[0]) items.null_count = -1;
   auto& children = wrapper.child_lists.emplace_back();
-  children.push_back(NormalizeNode(schema->children[0], normalized->children[0], &items, wrapper, remaining,
-                                   total_converted, nullptr));
-  // The array of the caller is what can be released early.
-  std::ranges::replace(wrapper.converted_sources, &items, source);
+  children.push_back(NormalizeSlice(schema->children[0], normalized->children[0], source, array->offset * size, count,
+                                    wrapper, remaining, total_converted));
   ArrowArray out = *array;
   out.offset = skipped;
   out.n_buffers = 2;
@@ -504,22 +540,31 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
   }
   if (array->n_children != schema->n_children || (array->n_children && !array->children))
     Malformed("child count differs from schema");
+  ArrowArray out = *array;
+  const bool slice = IsSliceOfRecords(schema, array);
+  if (slice) {
+    auto& records = wrapper.buffers.emplace_back();
+    records.buffers[0] = SliceValidity(*array);
+    out.buffers = records.buffers;
+    out.offset = array->offset % 8;
+  }
   auto& children = wrapper.child_lists.emplace_back();
   children.reserve(static_cast<size_t>(array->n_children));
   for (int64_t i = 0; i < array->n_children; ++i) {
     if (!array->children[i] || !array->children[i]->release) Malformed("missing or released child array");
-    children.push_back(NormalizeNode(schema->children[i], normalized->children[i], array->children[i],
-                                     wrapper, remaining, total_converted, nullptr));
+    children.push_back(slice ? NormalizeSlice(schema->children[i], normalized->children[i], array->children[i],
+                                              array->offset - out.offset, out.offset + array->length, wrapper, remaining,
+                                              total_converted)
+                             : NormalizeNode(schema->children[i], normalized->children[i], array->children[i],
+                                             wrapper, remaining, total_converted, nullptr));
   }
+  out.children = children.data();
   if (root_out) {
-    *root_out = *array;
-    root_out->children = children.data();
+    *root_out = out;
     return root_out;
   }
-  ArrowArray& shallow = wrapper.shallow.emplace_back(*array);
-  shallow.children = children.data();
-  shallow.release = NoRelease;
-  return &shallow;
+  out.release = NoRelease;
+  return &wrapper.shallow.emplace_back(out);
 }
 
 }  // namespace

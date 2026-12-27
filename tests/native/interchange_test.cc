@@ -1690,6 +1690,81 @@ void FixedSizeListsConvertTheirItems() {
   normalized_schema.release(&normalized_schema);
 }
 
+// A slice of records converts only its own values, also inside a fixed-size list.
+void SlicesOfRecordsConvertTheirValues() {
+  // Forty records of a byte and a number, two in each list. Record 21 is null.
+  char bytes[40];
+  int32_t numbers[40];
+  for (int32_t i = 0; i < 40; ++i) {
+    bytes[i] = static_cast<char>('A' + i);
+    numbers[i] = i;
+  }
+  const uint8_t valid[5] = {0xff, 0xff, 0b11011111, 0xff, 0xff};
+  const void* byte_buffers[2] = {nullptr, bytes};
+  const void* number_buffers[2] = {nullptr, numbers};
+  const void* record_buffers[1] = {valid};
+  const void* no_nulls[1] = {nullptr};
+  ArrowSchema byte{"w:1", "b", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema number{"i", "n", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* fields[2] = {&byte, &number};
+  ArrowSchema record{"+s", "item", nullptr, ARROW_FLAG_NULLABLE, 2, fields, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* items[1] = {&record};
+  ArrowSchema list{"+w:2", "v", nullptr, 0, 1, items, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* columns[1] = {&list};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray byte_array{40, 0, 0, 2, 0, byte_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray number_array{40, 0, 0, 2, 0, number_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* field_arrays[2] = {&byte_array, &number_array};
+  ArrowArray records{40, 1, 0, 1, 2, record_buffers, field_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+  ArrowArray* item_arrays[1] = {&records};
+  ArrowArray lists{2, 0, 10, 1, 1, no_nulls, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+  ArrowArray* column_arrays[1] = {&lists};
+  ArrowArray root{2, 0, 0, 1, 1, no_nulls, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+
+  ArrowSchema normalized_schema{};
+  detail::interop::NormalizeSchema(&schema, &normalized_schema);
+  ArrowArray normalized{};
+  // Five offsets of the lists, and eight strings of one byte. All forty strings need more than 200 bytes.
+  CHECK(detail::interop::NormalizeArray(&schema, &normalized_schema, &root, &normalized, {.max_bytes = 66}) == 66);
+  const auto batch = detail::interop::ReadArray(&normalized_schema, &normalized);
+  normalized_schema.release(&normalized_schema);
+  auto runtime = MakeTestRuntime({1, 1, 2 << 20});
+  Session session(runtime, 1 << 20);
+  const auto result = session.FromTable(Table::FromBatches(batch.schema(), {batch}))
+      .Select({Col("v").ListElement(0).StructField("b").Alias("b0"), Col("v").ListElement(0).StructField("n").Alias("n0"),
+               Col("v").ListElement(1).StructField("b").Alias("b1"), Col("v").ListElement(1).StructField("n").Alias("n1")})
+      .Collect();
+  CHECK(result.batches().size() == 1);
+  CHECK(Strings(result.batches()[0], 0) == (std::vector<std::string>{"U", "W"}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{20, 22}));
+  CHECK(Strings(result.batches()[0], 2).back() == "X");
+  CHECK(Values(result, 3) == (std::vector<Cell>{{}, 23}));
+}
+
+// A cancel is seen before each array, and while the offsets of a long one are written.
+void FixedSizeListsStopOnACancel() {
+  FixedSizeLists in;
+  in.schema.format = "+w:0";
+  in.array.offset = in.array.null_count = 0;
+  in.array.length = 100'000;
+  in.row_buffers[0] = nullptr;
+  ArrowSchema normalized_schema{};
+  detail::interop::NormalizeSchema(&in.schema, &normalized_schema);
+  for (const int allowed : {0, 1}) {
+    int looks = 0;
+    ArrowArray normalized{};
+    bool cancelled = false;
+    try {
+      (void)detail::interop::NormalizeArray(&in.schema, &normalized_schema, &in.array, &normalized,
+                                            {.cancelled = [&] { return looks++ == allowed; }});
+    } catch (const EngineError& e) {
+      cancelled = e.code() == ErrorCode::Cancelled;
+    }
+    CHECK(cancelled && in.array.release && !normalized.release);
+  }
+  normalized_schema.release(&normalized_schema);
+}
+
 void WrongFixedSizeLists() {
   const auto rejects = [](auto change, std::string_view message) {
     FixedSizeLists in;
@@ -1802,6 +1877,8 @@ int main() {
   converted::FixedSizeListsBecomeLists();
   converted::EmptyFixedSizeLists();
   converted::FixedSizeListsConvertTheirItems();
+  converted::SlicesOfRecordsConvertTheirValues();
+  converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
   try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
