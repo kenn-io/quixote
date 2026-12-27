@@ -1059,11 +1059,13 @@ void DaysBetween() {
 
 // DOUBLE and FLOAT, bit for bit. Which bits a NaN has is left open.
 void Reals() {
-  constexpr size_t count = 1500;
+  constexpr size_t count = 1800;
   std::mt19937_64 random(11);
   const std::vector<double> special{0.0, -0.0, HUGE_VAL, -HUGE_VAL, NAN, 1.0, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 1e-310, 5e-324, 1.7e308,
                                     -1.7e308, 3e38, 1e-45, 0x1p31, -0x1p31, 0x1p31 - 1, 0x1p63, -0x1p63, 0x1p53 + 2, 0.1, 1e16, -1e-45,
-                                    127.5, 126.5, -128.5, -128.51, -0.6, 0x1p32, 0x1p32 - 1, 0x1p63 - 1024, -0x1p63 - 2048};
+                                    127.5, 126.5, -128.5, -128.51, -0.6, 0x1p32, 0x1p32 - 1, 0x1p63 - 1024, -0x1p63 - 2048,
+                                    // The last one that becomes the largest FLOAT, and the first one that is too large.
+                                    0x1.fffffeffffffffp127, -0x1.fffffeffffffffp127, 0x1.ffffffp127, -0x1.ffffffp127};
   const auto less = [](double x, double y) { return x < y || (std::isnan(y) && !std::isnan(x)); };
   for (const auto& type : {Type::Float64, Type::Float32}) {
     const bool single = type == Type::Float32;
@@ -1113,9 +1115,11 @@ void Reals() {
                        [=, &rows](size_t r) { const auto v = rows.At("n", r); return v.kind ? NullIfFails(cast(v.real)) : null; }});
     }
     // The first DOUBLE that is too large for a FLOAT is half a step above the largest one.
-    cases.push_back({x.Cast(Type::Float32), [=](size_t r) {
-      return std::isfinite(a(r)) && std::abs(a(r)) >= 0x1.ffffffp127 ? fails : R(static_cast<double>(static_cast<float>(a(r))));
-    }, "overflow"});
+    const auto to_float = [=](double x) {
+      return std::isfinite(x) && std::abs(x) >= 0x1.ffffffp127 ? fails : R(static_cast<double>(static_cast<float>(x)));
+    };
+    cases.push_back({x.Cast(Type::Float32), [=](size_t r) { return to_float(a(r)); }, "overflow"});
+    cases.push_back({x.TryCast(Type::Float32), [=](size_t r) { return NullIfFails(to_float(a(r))); }});
     cases.push_back({x.Cast(Type::Float64), [=](size_t r) { return R(a(r)); }});
     rows.Check(cases);
     // SQL rounds to the nearest whole number, and halves to an even one.
