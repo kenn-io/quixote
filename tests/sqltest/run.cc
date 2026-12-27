@@ -190,11 +190,15 @@ Result RunTests(std::vector<Record> records, std::size_t end, const Settings& se
     auto answer = Execute(*session, record.sql, folder, memory);
     ++(record.query ? result.queries : result.statements);
     result.spilled += runtime->stats().total_spilled_bytes > written;
-    if (memory && answer.error_kind == "ResourceLimit") {
+    const bool limited = memory && answer.error_kind == "ResourceLimit";
+    // How much several threads need at once depends on which of them is faster.
+    const bool answers = record.limit && memory >= record.limit && settings.threads == 1;
+    if (limited && !answers) {
       ++result.limited;
       continue;
     }
-    auto message = record.query ? Check(record, answer) : Check(std::as_const(record), answer);
+    auto message = limited ? "this has to answer with " + std::to_string(record.limit) + " KiB, and it needed more memory. If the change is meant to need more, raise the number"
+                           : record.query ? Check(record, answer) : Check(std::as_const(record), answer);
     if (message.empty()) continue;
     // What follows can need the tables as they should be now. A query that did not fail as it should has changed nothing.
     const bool ends = !record.query && (record.error_kind.empty() || (answer.error_kind.empty() && answer.rows.empty()));

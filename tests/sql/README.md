@@ -170,6 +170,24 @@ true
 endloop
 ```
 
+**`answers with N KiB`** is for a query that must not begin to need more memory. With `--little-memory` any other query may say
+that it needs more, so a change that makes it give up earlier would pass. This one has to answer with so much memory, on one
+thread, because the need of several depends on which of them is faster. It may write to disk. The line stands above a `query`
+that has its answer in the file, and a `skipif` can stand before or after it.
+
+```text
+answers with 96 KiB
+query
+SELECT sum(r * i) AS total FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(5000) AS n(i))
+----
+total int64
+31409365786
+```
+
+To find the number, run the query alone with `sqltest --threads 1 --memory N FILE:LINE` and other values of N. The last line of
+the output says whether it needed more. Write down about half as much again as the smallest N that is enough, because other
+standard libraries let their arrays grow in other steps. If a change is meant to need more, raise the number in the same way.
+
 **`skipif duckdb`** marks a test to which DuckDB gives another answer. The comment above it says why.
 
 ```text
