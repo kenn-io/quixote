@@ -177,7 +177,8 @@ class QUIXOTE_EXPORT ResultStream {
   ResultStream& operator=(ResultStream&&) noexcept;
   ResultStream(const ResultStream&) = delete;
   ResultStream& operator=(const ResultStream&) = delete;
-  const Schema& schema() const;
+  const Schema& schema() const&;
+  Schema schema() const&& { return schema(); }
   std::optional<Batch> Next();
   bool WaitFor(std::chrono::milliseconds duration);
   void Close();
@@ -221,7 +222,8 @@ class QUIXOTE_EXPORT Query {
                std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;
   Query Sort(std::vector<SortKey> keys) const;
-  const Schema& schema() const noexcept;
+  const Schema& schema() const& noexcept;
+  Schema schema() const&& { return schema(); }
   std::string Explain() const;
   Table Collect(ExecutionOptions options = {}) const;
   ResultStream Stream(ExecutionOptions options = {}) const;

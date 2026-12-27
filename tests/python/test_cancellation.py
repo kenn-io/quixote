@@ -1,6 +1,7 @@
+import itertools
 import os
 from pathlib import Path
-import select
+import queue
 import signal
 import subprocess
 import sys
@@ -62,36 +63,53 @@ def test_cancel_background_python_producer(tmp_path, operation, settlement):
             assert pa.table(other.from_arrow(pa.record_batch({"x": [7]})).collect()).to_pydict() == {"x": [7]}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT and polls pipes with select(), which are POSIX-only")
-@pytest.mark.parametrize("operation", ["collect", "next", pytest.param("sink", marks=pytest.mark.skipif(
-    not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component"))])
-@pytest.mark.parametrize("cancel_first", [False, True])
-@pytest.mark.parametrize("contexts", [1, 4])
-def test_sigint_while_python_producer_needs_gil(tmp_path, operation, cancel_first, contexts):
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT, which is POSIX-only")
+def test_sigint_while_python_producer_needs_gil(tmp_path, capfd):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH"), str(Path(support.__file__).parent)]))
-    child = subprocess.Popen([sys.executable, str(Path(__file__).with_name("signal_child.py")), operation, str(int(cancel_first)), str(contexts), str(tmp_path / "cancelled.parquet")],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, env=env)
+    operations = ["collect", "next"] + ["sink"] * bool(os.environ.get("QUIXOTE_TEST_PARQUET"))
+    # Its errors go where those of this test go, so a failure shows them.
+    child = subprocess.Popen([sys.executable, str(Path(__file__).with_name("signal_child.py")), str(tmp_path / "cancelled.parquet"), *operations],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+    lines, printed = queue.Queue(), []
+
+    def read():
+        for line in child.stdout:
+            lines.put(line.strip())
+        lines.put("END")
+
+    def expect(line):
+        try:
+            printed.append(lines.get(timeout=10))
+        except queue.Empty:
+            pytest.fail(f"no {line} after {printed}")
+        assert printed[-1] == line, printed
+
+    def tell(line):
+        child.stdin.write(line + "\n")
+        child.stdin.flush()
+
+    reader = threading.Thread(target=read)
+    reader.start()
     try:
-        assert select.select([child.stdout], [], [], 10)[0], "producer did not start"
-        assert child.stdout.readline().strip() == "READY"
-        if cancel_first:
-            child.stdin.write("cancel\n")
-            child.stdin.flush()
-            assert select.select([child.stdout], [], [], 10)[0], "cancellation did not return"
-            assert child.stdout.readline().strip() == "CANCEL_REQUESTED"
-        child.send_signal(signal.SIGINT)
-        # The child signal handler acknowledges delivery before we let the
-        # accepted callback settle. No sleep guesses at when execution started.
-        assert select.select([child.stdout], [], [], 10)[0], "signal was not polled"
-        assert child.stdout.readline().strip() == "SIGNAL"
-        out, err = child.communicate("settle\n", timeout=10)
-        assert child.returncode == 0, err
-        assert out.strip() == "CANCELLED_AND_RELEASED"
-        assert "leaked" not in err
-        assert not list(tmp_path.iterdir())
+        for operation, cancel_first, contexts in itertools.product(operations, (False, True), (1, 4)):
+            expect(f"READY {operation} {cancel_first} {contexts}")
+            if cancel_first:
+                tell("cancel")
+                expect("CANCEL_REQUESTED")
+            child.send_signal(signal.SIGINT)
+            # The child signal handler acknowledges delivery before we let the
+            # accepted callback settle. No sleep guesses at when execution started.
+            expect("SIGNAL")
+            tell("settle")
+            expect("CANCELLED_AND_RELEASED")
+            assert not list(tmp_path.iterdir())
+        expect("END")
+        assert child.wait(10) == 0
+        assert "leaked" not in capfd.readouterr().err
     finally:
-        if child.poll() is None:
-            child.kill()
-            child.communicate()
+        child.kill()
+        child.wait()
+        reader.join()
+        child.stdin.close()
+        child.stdout.close()

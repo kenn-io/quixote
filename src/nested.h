@@ -45,9 +45,9 @@ bool CellsEqual(const Type&, const CellValue&, const CellValue&, StopCheck* stop
 // The DOUBLE from which on several numbers of a type can be equal to the same one, as = compares them. It tells numbers
 // of up to 15 digits apart, so that only the number of the same value is equal to a smaller one.
 double EqualsSeveralFrom(const Type&);
-// Whether a number of a type can be as large as a DOUBLE. None is NaN or infinite. A decimal from Arrow can have more
-// digits than its type.
-bool CanBeAsLarge(const Type&, double number);
+// Whether a DOUBLE is in the range of the numbers of a type, with its ends as DOUBLE. NaN is in none. A decimal from Arrow
+// can have more digits than its type.
+bool IsInRange(double number, const Type&);
 // Which one goes first, as a negative or positive number or zero, in the order of the keys in nested_key.h.
 int CompareCells(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
 // `query` as in CopyRuns.

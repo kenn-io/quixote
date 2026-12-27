@@ -289,7 +289,11 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "timestamptz" || name == "timestamp with time zone") return Type::Timestamp(unit_arg(), "UTC");
   if (name == "time") return Type::Time(unit_arg());
   if (cast_node.args.size() != 1) Fail(cast_node.pos, "unexpected type parameters for " + cast_node.text);
-  if (name == "tinyint" || name == "int1" || name == "int8") return Type::Int8;
+  if (name == "int8") {
+    // One byte in some systems, and eight in DuckDB and PostgreSQL.
+    Fail(cast_node.pos, "INT8 can mean one byte or eight; use TINYINT for one byte or BIGINT for eight");
+  }
+  if (name == "tinyint" || name == "int1") return Type::Int8;
   if (name == "smallint" || name == "int2" || name == "int16") return Type::Int16;
   if (name == "int" || name == "integer" || name == "int4" || name == "int32") return Type::Int32;
   if (name == "bigint" || name == "int8_64" || name == "int64") return Type::Int64;
@@ -482,13 +486,13 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
   }
   if (literal_ast && literal_ast->kind == ExprKind::Number && target_type.id() == TypeId::Decimal128 && !literal_ast->flag) {
     try {
-      return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type, try_cast);
+      return detail::ExprAccess::SqlCast(LitDecimal(literal_ast->text), target_type, try_cast);
     } catch (const EngineError&) {
       if (try_cast) return LitNull(target_type);
       throw;
     }
   }
-  return detail::ExprAccess::RoundingCast(std::move(expr), target_type, try_cast);
+  return detail::ExprAccess::SqlCast(std::move(expr), target_type, try_cast);
 }
 
 namespace {
@@ -503,7 +507,7 @@ std::optional<Expr> EvaluateConstant(const Session& session, Expr expr, Type tar
     return return_null_expr ? std::optional<Expr>(LitNull(target_type)) : std::nullopt;
   }
   if (node.op == detail::Op::Literal && node.type == target_type) return expr;
-  auto plan = detail::BindSelect(detail::BindInput({}), {expr.Cast(target_type)});
+  auto plan = detail::BindSelect(detail::BindInput({}), {expr.Cast(target_type, Rounding::Truncate)});
   const auto session_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), {});
   // Planning takes this memory outside of the runtime's limit, so there is a small one for each constant.
   const auto limit = std::min<uint64_t>(session_limit, kMaxFoldBudgetBytes);

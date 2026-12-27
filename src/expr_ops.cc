@@ -552,7 +552,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     if (valid && !failed) {
       switch (expr.op) {
         case Op::ParseInteger: {
-          if (expr.value & 1) {
+          if (expr.value & kCastOfSql) {
             Int128 n = 0;
             failed = !ParseSqlInteger(text_at(row), expr.type, n);
             if (!failed) out.values[row] = static_cast<int64_t>(n);
@@ -570,15 +570,15 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
               if (!failed) out.values[row] = static_cast<int64_t>(n);
             }
           }
-          if (failed && (expr.value & 2)) {
+          if (failed && (expr.value & kCastTries)) {
             failed = false;
             valid = false;
           }
           break;
         }
         case Op::ParseDecimal:
-          failed = !ParseSqlDecimal(text_at(row), expr.type, (expr.value & 1) != 0, out.decimals[row]);
-          if (failed && (expr.value & 2)) failed = valid = false;
+          failed = !ParseSqlDecimal(text_at(row), expr.type, !(expr.value & kCastTruncates), out.decimals[row]);
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         case Op::ParseBlob: {
           const auto text = text_at(row);
@@ -589,7 +589,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             ParseBlob(text, dst);
             out.strings[row] = {dst, *size};
           }
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::FormatBlob: {
@@ -601,25 +601,25 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             FormatBlob(bytes, dst);
             out.strings[row] = {dst, size};
           }
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::DecodeUtf8: {
           const auto bytes = text_at(row);
           failed = bytes.size() > max_bytes || !ValidUtf8(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
           if (!failed) out.strings[row] = bytes;
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::ParseBoolean: {
           bool value = false;
           failed = !ParseSqlBoolean(text_at(row), value);
           out.values[row] = value;
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::ParseFloat32: {
-          const bool sql_mode = (expr.value & 1) != 0;
+          const bool sql_mode = (expr.value & kCastOfSql) != 0;
           if (expr.type == Type::Float64) {
             double value{};
             failed = !ParseFloat(text_at(row), out.building, value, sql_mode);
@@ -629,7 +629,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             failed = !ParseFloat(text_at(row), out.building, value, sql_mode);
             out.values[row] = std::bit_cast<int32_t>(value);
           }
-          if (failed && (expr.value & 2)) {
+          if (failed && (expr.value & kCastTries)) {
             failed = false;
             valid = false;
           }
@@ -639,7 +639,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           int64_t val = 0;
           failed = !ParseTemporal(text_at(row), expr.type, val);
           if (!failed) out.values[row] = val;
-          if (failed && (expr.value & 2)) {
+          if (failed && (expr.value & kCastTries)) {
             failed = false;
             valid = false;
           }

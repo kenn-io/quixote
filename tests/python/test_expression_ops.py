@@ -378,8 +378,8 @@ def test_python_try_cast():
         d = res.to_pydict()
         assert d["i_i8"] == [10, None, -1, 127]
         assert d["i_u8"] == [10, None, None, 127]
-        # Python try_cast keeps truncating (3.7 -> 3) and rejects decimal text ("2.5" -> None).
-        assert d["d_i64"] == [3, None, None, None]
+        # An integer from text needs whole digits ("2.5" -> None).
+        assert d["d_i64"] == [4, None, None, None]
         assert abs(d["d_f32"][0] - 3.7) < 1e-6 and math.isnan(d["d_f32"][1]) and math.isinf(d["d_f32"][2]) and d["d_f32"][3] is None
         assert d["dec_narrow"] == [Decimal("12.34"), None, Decimal("-5.00"), None]
         assert d["s_i8"] == [42, None, None, None]
@@ -395,6 +395,61 @@ def test_python_try_cast():
         # Inner expression errors propagate through try_cast.
         with pytest.raises(ValueError):
             q.select((qe.col("i") % 0).try_cast(qe.Type.int8)).collect()
+
+
+def test_casts_round_as_in_sql_or_truncate():
+    table = pa.table({
+        "f": [0.29, -0.29, 0.125, 2.5, -3.5], "s": ["0.295", "-0.295", "1", "2.5", "x"],
+        "d": pa.array([Decimal(x) for x in ("0.29", "-0.25", "1.50", "2.50", "-3.51")], pa.decimal128(9, 2)),
+    })
+    one, two, whole = qe.Type.decimal128(9, 1), qe.Type.decimal128(9, 2), qe.Type.int64
+
+    def values(query):
+        return list(pa.table(query.collect()).to_pydict().values())
+
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        sql = session.sql("SELECT f::DECIMAL(9, 2) AS a, d::DECIMAL(9, 1) AS b, TRY_CAST(s AS DECIMAL(9, 2)) AS c, f::BIGINT AS e, d::BIGINT AS g FROM t")
+        query = session.from_arrow(table)
+
+        def casts(**options):
+            f, d, s = (qe.col(name) for name in "fds")
+            return query.select(f.cast(two, **options).alias("a"), d.cast(one, **options).alias("b"), s.try_cast(two, **options).alias("c"),
+                                f.cast(whole, **options).alias("e"), d.try_cast(whole, **options).alias("g"))
+
+        assert values(casts()) == values(casts(rounding="nearest")) == values(sql)
+        assert values(casts())[3:] == [[0, 0, 0, 2, -4], [0, 0, 2, 3, -4]]
+        assert values(casts(rounding="truncate")) == [
+            [Decimal(x) for x in ("0.28", "-0.28", "0.12", "2.50", "-3.50")], [Decimal(x) for x in ("0.2", "-0.2", "1.5", "2.5", "-3.5")],
+            [Decimal("0.29"), Decimal("-0.29"), Decimal("1.00"), Decimal("2.50"), None], [0, 0, 0, 2, -3], [0, 0, 1, 2, -3]]
+        # Halves, for each type that a number can become.
+        halves = [0.5, 1.5, 2.5, 3.5, 2.7]
+        session.register("halves", pa.table({"f": halves + [-x for x in halves], "u": halves * 2}))
+        numbers = session.sql("SELECT f, f::REAL AS r, f::DECIMAL(9, 2) AS d, u, u::REAL AS ur, u::DECIMAL(9, 2) AS ud FROM halves")
+        types = {"TINYINT": qe.Type.int8, "SMALLINT": qe.Type.int16, "INTEGER": qe.Type.int32, "BIGINT": whole, "UTINYINT": qe.Type.uint8,
+                 "USMALLINT": qe.Type.uint16, "UINTEGER": qe.Type.uint32, "UBIGINT": qe.Type.uint64, "DECIMAL(9, 0)": qe.Type.decimal128(9, 0),
+                 "DECIMAL(38, 0)": qe.Type.decimal128(38, 0)}
+        for name, to in types.items():
+            for source in ("u", "ur", "ud") if name.startswith("U") else ("f", "r", "d"):
+                in_sql = session.sql(f"SELECT {source}::{name} AS x FROM n", tables={"n": numbers})
+                got = [int(x) for x in values(numbers.select(qe.col(source).cast(to).alias("x")))[0]]
+                assert got == [int(x) for x in values(in_sql)[0]], (name, source)
+                even = not name.startswith("DEC") and not source.endswith("d")
+                assert got[:5] == ([0, 2, 2, 4, 3] if even else [1, 2, 3, 4, 3]), (name, source)
+        # Parts that have no cast to the type are an error in each way to round, and no NULLs.
+        parts = session.from_arrow(pa.table({"l": pa.array([[True]]), "s": pa.array([{"a": True}])}))
+        for name, to in {"l": qe.Type.list_(qe.Type.date32), "s": qe.Type.struct([qe.Field("a", qe.Type.date32)])}.items():
+            for how in ("nearest", "truncate"):
+                for method in ("cast", "try_cast"):
+                    with pytest.raises(TypeError, match="cannot cast"):
+                        parts.select(getattr(qe.col(name), method)(to, rounding=how).alias("x"))
+        # Also inside of a list.
+        lists = query.select(qe.list_(qe.col("f")).cast(qe.Type.list_(whole), rounding="truncate").alias("x"))
+        assert values(lists) == [[[0], [0], [0], [2], [-3]]]
+        with pytest.raises(ValueError, match='rounding must be "nearest" or "truncate"'):
+            qe.col("f").cast(whole, rounding="up")
+        with pytest.raises(TypeError):
+            qe.col("f").cast(whole, "truncate")
 
 
 @pytest.mark.parametrize("digits", [309, 314, 323])
