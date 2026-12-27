@@ -420,16 +420,17 @@ void RepeatedParts() {
   try { (void)one.Stream(used + "min(r) AS x" + part, table, 64 * M); }
   catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
   CHECK(failed);
-  // Every one of ten results is needed again after all others. Without kept results these need 520 KiB, or 670 with groups,
-  // and 2.6 or 2.8 MiB for text.
+  // Every one of ten results is needed again after all others: all sums come first, and then all maxima. Without kept results
+  // the numbers need 530 KiB, or 670 with groups. If all ten were kept, it would be 3 MiB, and 6.5 MiB for text.
   for (const bool text : {false, true})
     for (const bool grouped : {false, true}) {
       std::string outputs, inner;
       for (int v = 0; v < 10; ++v) {
-        const auto name = "v" + std::to_string(v), n = std::to_string(v + 3);
-        inner += ", " + (text ? "upper(substr(s, " + n + "))" : "i * " + n + " % 1000") + " AS " + name;
-        for (const std::string f : {text ? "min" : "sum", "max"}) outputs += ", " + f + "(" + name + ")::VARCHAR AS " + f + name;
+        const auto n = std::to_string(v + 3);
+        inner += ", " + (text ? "upper(substr(s, " + n + "))" : "i * " + n + " % 1000") + " AS v" + std::to_string(v);
       }
+      for (const std::string f : {text ? "min" : "sum", "max"})
+        for (int v = 0; v < 10; ++v) outputs += ", " + f + "(v" + std::to_string(v) + ")::VARCHAR AS " + f + std::to_string(v);
       const auto sql = "SELECT " + std::string(grouped ? "g" : "0 AS g") + outputs + " FROM (SELECT g" + inner + " FROM t) AS q" +
                        (grouped ? " GROUP BY g ORDER BY g" : "");
       CHECK(one.Cells(sql, table, text ? 3300 * K : 800 * K) == one.Cells(sql, table, 64 * M));
