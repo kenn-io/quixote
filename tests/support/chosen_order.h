@@ -59,6 +59,10 @@ class ChosenOrder : public quixote::detail::Executor {
     for (auto& other : others) other.join();
   }
 
+  // Called when a step hands over a read or a write (false), and again when that begins (true). With one thread the step has
+  // ended by then.
+  std::function<void(bool)> on_io;
+
   // How many tasks wait. Before the first one has run, that is the number of contexts of the query that has begun.
   std::size_t waiting() {
     std::lock_guard lock(mutex_);
@@ -126,8 +130,10 @@ class ChosenOrder : public quixote::detail::Executor {
   bool Add(std::function<void()> task, Kind kind) {
     std::lock_guard lock(mutex_);
     if (closed_) return false;
-    tasks_.push_back([task = std::move(task), kind]() mutable {
+    if (kind == Kind::Io && on_io) on_io(false);
+    tasks_.push_back([this, task = std::move(task), kind]() mutable {
       const auto worked = std::exchange(works_, kind);
+      if (kind == Kind::Io && on_io) on_io(true);
       task();
       task = {};
       works_ = worked;
