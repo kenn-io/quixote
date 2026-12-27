@@ -110,7 +110,10 @@ STORIES = {
         "SELECT minutes FROM visits JOIN people ON person = id WHERE team = 'x' AND minutes >= (SELECT max(10 % v2.minutes) FROM visits v2 WHERE v2.person = id AND v2.room = visits.room)"]),
     "two_columns": ({"lines": ({"order_id": "BIGINT", "line": "BIGINT", "note": "VARCHAR"}, [(1, 1, "a"), (1, 2, "b"), (2, 1, "c")], "line, ORDER_ID"),
                      "parts": ({"o": "BIGINT", "l": "BIGINT", "qty": "BIGINT"}, [(1, 1, 5), (1, 1, 6), (1, 2, 7), (2, 1, 8)], None)}, [
-        f"SELECT {columns}, sum(qty) AS q FROM lines JOIN parts ON order_id = o AND line = l GROUP BY {columns}" for columns in ("order_id, line, note", "order_id, note", "line, note")]),
+        f"SELECT {columns}, sum(qty) AS q FROM lines JOIN parts ON order_id = o AND line = l GROUP BY {columns}" for columns in ("order_id, line, note", "order_id, note", "line, note")] + [
+        # One of the two columns alone says nothing about the note.
+        "SELECT order_id, note, sum(qty) AS q FROM lines JOIN parts ON order_id = o GROUP BY order_id, note", "SELECT line, note, sum(qty) AS q FROM lines JOIN parts ON line = l GROUP BY line, note",
+        "SELECT line, note, count(*) AS q FROM lines, parts GROUP BY line, note"]),
     # 0.0 equals -0.0, so g does not tell exactly what f holds.
     "floats": ({"a": ({"f": "DOUBLE", "name": "VARCHAR"}, [(0.0, "x"), (1.0, "y")], "f"), "b": ({"g": "DOUBLE", "v": "BIGINT"}, [(0.0, 1), ("-0.0", 2), (1.0, 4)], None)}, [
         "SELECT g, name, sum(v) AS total FROM a JOIN b ON f = g GROUP BY g, name"]),

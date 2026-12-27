@@ -103,8 +103,9 @@ REFUSED = [
 
 
 def start(file):
-    file.statement("CREATE OR REPLACE TABLE t (k INTEGER, v INTEGER, note VARCHAR)")
-    file.statement(f"INSERT INTO t VALUES {', '.join(f'({text(k)}, {v}, {note!r})' for k, v, note in (A, B, N, C))}")
+    """The table in three batches, so that some have no change."""
+    file.statement("CREATE OR REPLACE TABLE t AS " + " UNION ALL ".join(f"SELECT * FROM (VALUES {', '.join(f'({text(k)}::INTEGER, {v}::INTEGER, {note!r})' for k, v, note in rows)}) x(k, v, note)"
+                                                                         for rows in ([A, B], [N], [C])))
 
 
 def see(file, kept, added=(), names=NAMES):
