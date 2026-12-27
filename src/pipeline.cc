@@ -6557,9 +6557,14 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
   plans[at + 2] = sorted->upstream;
   plans[at + 1] = sorted;
   plans[at] = page;
-  // A select that follows anyway, as after an ORDER BY that nobody sees, computes the list. Otherwise there is one more.
+  // A select that follows anyway, as after an ORDER BY that nobody sees, computes the list. Otherwise there is one more. That
+  // is also so if the select leaves out a value that can fail: its error counts for a row that is left.
+  const auto leaves_out = [&](size_t v) {
+    return moves[v] && CanFailOnAnyRow(*select->values[v]) && std::ranges::none_of(plans[at - 1]->values, [&](const auto& value) { return value->column == v; });
+  };
   if (at && plain(*plans[at - 1]) && plans[at - 1]->order.empty() && !plans[at - 1]->row_limit && plans[at - 1]->predicates.empty() &&
-      std::ranges::all_of(plans[at - 1]->values, [](const auto& value) { return value->op == Op::Column; })) {
+      std::ranges::all_of(plans[at - 1]->values, [](const auto& value) { return value->op == Op::Column; }) &&
+      std::ranges::none_of(std::views::iota(size_t{0}, moves.size()), leaves_out)) {
     auto top = std::make_shared<BoundPlan>(*plans[at - 1]);
     for (auto& value : top->values) value = list[value->column];
     plans[at - 1] = top;
