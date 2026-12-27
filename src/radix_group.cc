@@ -1441,6 +1441,22 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     const auto& as = layout_.aggs[a];
     const auto& expr = *plan_.values[a];
     const size_t bit_idx = K + a;
+    if (expr.op == Op::Collect && (as.kind == RadixGroupLayout::AggKind::ExtendedScalar64 ||
+                                   as.kind == RadixGroupLayout::AggKind::ExtendedDecimal128)) {
+      // A staged lane starts with the bytes that a quantile needs. A small
+      // decimal from Arrow still needs the same range check as a column.
+      const auto& type = expr.left->type;
+      const auto width = VisitCollectedType(type, [](auto v) { return sizeof(v); });
+      const bool narrow = type.id() == TypeId::Decimal128 && width == sizeof(int64_t);
+      const RowStates to{gids.data(), accs + a, A, nullptr, 0, state.aggregate_storage};
+      CollectGroupedNumbers(to, n, width, [&](size_t r) -> const char* {
+        const auto* src = rows + r * stride;
+        if (!GetValidBit(src, bit_idx)) return nullptr;
+        if (narrow) Lane64(LoadSlot<Int128>(src + as.offset), type);
+        return reinterpret_cast<const char*>(src + as.offset);
+      });
+      continue;
+    }
     switch (as.kind) {
       case RadixGroupLayout::AggKind::CountRows:
         each_row(a, false, [&](size_t r) { accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r); });

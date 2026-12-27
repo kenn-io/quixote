@@ -62,7 +62,8 @@ void HexBytes(std::string_view bytes, char* dst) {
 }
 
 size_t HexNumber(uint64_t value, char* dst) {
-  const size_t size = std::max(1, (std::bit_width(value) + 3) / 4);
+  // bit_width() gives an int, or the type of its argument with the library of GCC 12 and before.
+  const auto size = std::max<size_t>(1, (std::bit_width(value) + 3) / 4);
   for (size_t i = size; i-- > 0; value >>= 4) dst[i] = "0123456789ABCDEF"[value & 15];
   return size;
 }

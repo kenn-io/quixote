@@ -114,7 +114,8 @@ have the same schema.
 
 ## Query Vortex files
 
-Use `FROM read_vortex('sales.vortex')` to read a file or
+Use `FROM read_vortex('sales.vortex')` to read a file, a directory, a glob pattern, a list of
+them or a string parameter, and
 `COPY (SELECT * FROM sales) TO 'sales.vortex' (FORMAT VORTEX)` to write one.
 Both require [Vortex support](vortex.md) in Python or C++. The ADBC driver
 cannot read or write Vortex files.
@@ -260,6 +261,7 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   here. `MAP(keys, values)` makes one of two lists. A key that is NULL or there twice is an error, also
   `1` beside `1.0`. The entries keep their order, and two maps are equal only if it is the same.
 - `m[k]` is the value of a key, or NULL. `map_keys(m)`, `map_values(m)` and `cardinality(m)` read the whole map.
+  `map_extract(m, k)` and `element_at(m, k)` give the value too, where DuckDB gives a list of it.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -410,7 +412,8 @@ not go together raise `TypeError`, as in `[1, 2]::VARCHAR`.
   AS name)` changes one in place. Both work after `t.*` too, and `EXCLUDE` comes
   first. `EXCLUDE (t.id)` removes the column of one table only.
 - `s.*` gives each field of the struct column `s` as a column, with `EXCLUDE` and
-  `REPLACE` as after a table. If a table is called `s` too, it means the table.
+  `REPLACE` as after a table. In `REPLACE`, write the field with its struct:
+  `s.* REPLACE (s.a * 10 AS a)`. If a table is called `s` too, `s.*` means the table.
 - `FROM t` selects every column, and `FROM t SELECT a WHERE b > 1` puts the
   tables first. `TABLE t` is the PostgreSQL spelling of `FROM t`.
 - `UNION BY NAME` and `UNION ALL BY NAME` match columns by name. A column that
@@ -447,6 +450,14 @@ is special about some of them.
   on integers (raising on zero or signed-minimum overflow) and floating-point
   division with a zero check on floats and decimals, matching DuckDB. `//` and `%`
   of a `UBIGINT` and a signed number, such as `id // 10`, return a `DECIMAL(20, 0)`.
+- A whole number that needs more than 64 bits is a `DECIMAL` without a scale, where
+  DuckDB has a `HUGEINT`. `//` divides it as a whole number too:
+  `18446744073709551616 // 10` is 1844674407370955161. A column of a table cannot
+  tell such numbers from other decimals, so `//` returns a `DOUBLE` for it, as for
+  such a number in a struct or map with a `DECIMAL` beside it. A sum that is divided
+  has up to 38 digits and no room for a fraction: where it meets one, as in
+  `coalesce(sum(u - b) // 7, 2.5)`, the query fails. A cast helps, as in
+  `(sum(u - b) // 7)::DOUBLE`.
 - `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
   gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
   `floor` and `ceil`, and a wider type for `round` of an unsigned integer.
@@ -463,6 +474,13 @@ is special about some of them.
   PostgreSQL, `-3 ^ 2` is 9, `2 ^ 3 ^ 2` is 64, the operators `&`, `|`, `<<` and
   `>>` have one precedence below `+`, so `1 | 2 & 3` is 3, and `~1 + 1` is
   `~(1 + 1)`.
+- `+`, `-`, `*` and a minus sign on integers are an error if the result does not fit into its
+  type. Two `INTEGER` columns give an `INTEGER`, so write `CAST(a AS BIGINT) + b` if a sum can
+  be larger. A plain number such as `1` is a `BIGINT`, and so is `a + 1`.
+- An error in one condition does not count for a row that another one drops, wherever they
+  stand: `WHERE s::INTEGER > 3 AND g = 0` works if only rows with another `g` have a bad text.
+  The same holds for `OR`, `CASE` and `FILTER`. The
+  [exceptions](semantics.md#types-and-overflow) are mostly about joins and subqueries.
 - `sum` of signed integers returns `BIGINT` and that of unsigned ones `UBIGINT`, also with
   `OVER`. DuckDB returns `HUGEINT`. A total that does not fit is an error. To get it, add up
   decimals: `sum(CAST(x AS DECIMAL(38, 0)))`. `sum` of a `BOOLEAN` counts the rows where it is true.
@@ -474,12 +492,13 @@ is special about some of them.
 - A cast from `DOUBLE` or `REAL` to a decimal gives the decimal nearest to the
   exact value of the number, up to all 38 digits. This differs from DuckDB:
   `0.75::DOUBLE::DECIMAL(38, 26)` is exactly 0.75 here and 0.75000000000000007868514304
-  there. With up to 15 digits, a number also counts as a tie if its product with the
-  power of ten is one, as in DuckDB: `0.015 * 100` is 1.5, so 0.015 becomes 0.02 in
+  there. A number that is written with up to 15 digits also counts as a tie if its product
+  with the power of ten is one, as in DuckDB: `0.015 * 100` is 1.5, so 0.015 becomes 0.02 in
   `DECIMAL(9, 2)`, but `1.005 * 100` is 100.49999999999999, so 1.005 becomes 1.00.
 - `greatest(...)` and `least(...)` ignore nulls unless every argument is null,
   matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
-  `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
+  `coalesce(a, b)`, and `iff(c, a, b)` aliases `if(c, a, b)`. `nullif(a, b)` returns the
+  type of `a`, as in DuckDB, also if `b` has a wider one. `typeof(x)`
   returns the expression's SQL type name. `version()` returns the Quixote
   release as a `VARCHAR`, the same string as Python's `quixote.__version__`.
 - `TRY_CAST(x AS type)` supports the same source/target pairs as `CAST` and
@@ -487,12 +506,15 @@ is special about some of them.
   parse error, while keeping errors from `x` itself. Text that DuckDB's looser
   parsers accept and Quixote's `CAST` rejects, such as `'0x10'` or `'1_000'` for
   an integer, returns `NULL` under `TRY_CAST`.
-- A whole number that needs more than 64 bits is an exact `DECIMAL` with up to 38
-  digits. Beside a `UBIGINT` column it is a `UBIGINT` if it fits.
+- A whole number beyond the range of `BIGINT`, from 9223372036854775808 on, is an exact
+  `DECIMAL` with up to 38 digits. If you compare it with a `UBIGINT` column, it is a `UBIGINT`
+  if it fits. In `coalesce`, `CASE` and arithmetic it stays a `DECIMAL`, and operators on bits
+  such as `&` need `18446744073709551615::UBIGINT`.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
-  `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
-  before it runs. Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
+  `CASE`, `VALUES` and arithmetic, but in a division it is a `DOUBLE`, or a `FLOAT` beside a
+  `FLOAT`: `1 / '2.5'` is 0.4. If it cannot be converted, the statement fails before it runs.
+  Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
 - Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
@@ -547,7 +569,7 @@ is special about some of them.
   and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
   `millisecond` is 12345.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
-  constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
+  constant [format](semantics.md#date-formats) with DuckDB's specifiers.
   `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
   `make_timestamp`, `date_add` and `datepart` (`date_part`) are also supported.
 - `to_timestamp(seconds)` returns a UTC `TIMESTAMPTZ`. `epoch_ms(n)` turns
@@ -604,7 +626,7 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
   full-string regular expression match (without PostgreSQL's `%`/`_` wildcards
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
-  constant pattern and share the [regular expression limits](semantics.md#values-and-reductions).
+  constant pattern and share the [regular expression limits](semantics.md#regular-expressions).
 
 ### Aliases
 
@@ -684,7 +706,9 @@ specification under `QUALIFY`.
 ### Grouping and aggregates
 
 - `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list
-  that references an input column outside subqueries. Unlike DuckDB, an
+  that references an input column, also from inside a subquery. If you list the
+  keys yourself, give a subquery by its position or alias, as in `GROUP BY 1`. A
+  repeated subquery does not count as the same key. Unlike DuckDB, an
   expression that combines a grouped key with an aggregate (such as
   `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
   selected.
@@ -701,7 +725,7 @@ specification under `QUALIFY`.
 - `string_agg(x, separator ORDER BY ...)` (aliases `group_concat` and `listagg`)
   joins the non-null values of a group, and `list(x ORDER BY ...)` (alias
   `array_agg`) keeps all of them, nulls included. The separator is a constant
-  and defaults to a comma. Joining binary values gives a binary value. Without
+  text and defaults to a comma, also for binary values, which give a binary value. Without
   `ORDER BY` the values can come in any order. With `DISTINCT` you can order by
   any expression, and the first of equal values stays; DuckDB allows only the
   value itself.
@@ -713,7 +737,7 @@ specification under `QUALIFY`.
   `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
   `last` requires an `ORDER BY`.
 - Where rows still tie, their order in the source decides, by
-  [the same rules as in Python](semantics.md#values-and-reductions).
+  [the same rules as in Python](semantics.md#aggregates).
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
@@ -785,6 +809,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   product of their row counts. Comparisons of numbers, dates and times are much
   faster there than functions and texts. The join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.
+  A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
+  condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
+  same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in
+  place of an `ANTI JOIN`.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
@@ -801,7 +829,9 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
-  without the word.
+  without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
+  a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
+  made.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
@@ -866,7 +896,10 @@ order of the list says nothing about the order in which they happen:
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
   join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
-  joins, aggregates, and subqueries.
+  joins, aggregates, and subqueries. A column that can fail, such as a cast from
+  text or a division, can stay: `SELECT id, row_number() OVER (ORDER BY id)
+  FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` fails for a text that is no
+  number, although nobody reads `v`. Leave such a column out of the subquery.
 - **Predicate pushdown and constant folding.** Folds constant scalar expressions
   during binding (sizing bare integer literals by their significant digits in
   decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into

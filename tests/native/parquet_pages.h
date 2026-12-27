@@ -46,6 +46,7 @@ struct PageColumn {
   Coding coding = Coding::Plain;
   size_t page_rows = 0;  // Instead of those of the layout, so that pages of two columns end at different rows.
   bool statistics = false;  // Whether the footer has the least and the greatest value of each row group.
+  std::vector<size_t> page_ends = {};  // Pages also end before these rows.
 };
 struct PageLayout {
   size_t group_rows = SIZE_MAX, page_rows = SIZE_MAX;
@@ -56,6 +57,7 @@ struct PageLayout {
   bool exact = false;  // Whether the footer says that the bounds in its statistics are values of the column.
   bool index = false;  // Whether the file says where its pages are, and for a column with statistics also what they hold.
   std::function<void(format::ColumnIndex&, format::OffsetIndex&)> wrong_index = {};  // Changes the index of each column.
+  std::vector<size_t> group_ends = {};  // Row groups also end before these rows.
   std::optional<Schema> arrow = {};  // What the footer says about the types, as Arrow writers do. It tells 64-bit offsets.
 };
 
@@ -266,6 +268,18 @@ inline std::string Compress(Codec codec, const std::string& data) {
     out.resize(size);
     return out;
   }
+  if (codec == Codec::BROTLI) {  // We have no encoder for it, so these blocks are stored as they are. The window has 64 KiB.
+    constexpr size_t most = 1 << 16;
+    std::string out;
+    for (size_t at = 0; at < data.size(); at += most) {
+      const auto block = data.substr(at, most);
+      // Its size and that it is stored, behind the size of the window in one bit at the start.
+      const auto head = ((block.size() - 1) << 3 | size_t{1} << 19) << (at == 0);
+      for (int i = 0; i < 3; ++i) out += static_cast<char>(head >> (8 * i));
+      out += block;
+    }
+    return out + static_cast<char>(data.empty() ? 6 : 3);
+  }
   std::pmr::vector<uint32_t> table;
   std::pmr::vector<std::byte> out;
   const auto input = std::as_bytes(std::span(data));
@@ -427,14 +441,20 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
     if (least) out.__set_min_value(*least), out.__set_max_value(*greatest);
     return out;
   };
+  // The end of what begins at `row` and has no more than `most` rows.
+  const auto end_of = [](size_t row, size_t most, size_t last, const std::vector<size_t>& ends) {
+    const auto next = std::ranges::upper_bound(ends, row);
+    if (next != ends.end()) last = std::min(last, *next);
+    return last - row < most ? last : row + most;
+  };
   for (size_t begin = 0, end; begin < rows; begin = end) {
-    end = rows - begin < layout.group_rows ? rows : begin + layout.group_rows;
+    end = end_of(begin, layout.group_rows, rows, layout.group_ends);
     format::RowGroup group;
     group.__set_num_rows(static_cast<int64_t>(end - begin));
     const size_t start = file.size();
     std::vector<format::ColumnChunk> chunks;
     for (const auto& column : columns) {
-      const auto& [type, values, coding, page_rows, statistics] = column;
+      const auto& [type, values, coding, page_rows, statistics, page_ends] = column;
       const bool nullable = type.repetition_type == format::FieldRepetitionType::OPTIONAL;
       const bool coded = coding == Coding::Dictionary || coding == Coding::EndsEarly;
       const size_t chunk_start = file.size(), step = std::min(page_rows ? page_rows : layout.page_rows, end - begin), pages = (end - begin + step - 1) / step;
@@ -455,8 +475,8 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
       }
       meta.__set_data_page_offset(static_cast<int64_t>(file.size()));
       int64_t whole = static_cast<int64_t>(file.size() - chunk_start);
-      for (size_t row = begin; row < end; row += step) {
-        const size_t stop = std::min(end, row + step);
+      for (size_t row = begin, stop; row < end; row = stop) {
+        stop = end_of(row, step, end, page_ends);
         std::vector<uint64_t> levels, numbers;
         std::vector<std::string> texts;
         for (size_t i = row; i < stop; ++i) {

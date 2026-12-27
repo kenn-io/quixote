@@ -931,15 +931,12 @@ void LeavesRoomForBatchesOfTheNextStep() {
 // The same for a join on disk with many threads. One of them makes the batches, and each row finds eight.
 void LeavesRoomBehindAJoinOnDisk() {
   const auto directory = MakeTestDirectory("quixote-join-room");
-  const struct { int columns; std::size_t kept; uint64_t kib; } cases[]{
-      {8, 127, 2400}, {8, 127, 3072},  // with the second limit it just stays in memory
-      // Without any row, a batch of 24 columns takes 3 KiB. The next step keeps so many that this is more than an eighth
-      // of the limit.
-      {12, 180, 2400}};
-  for (const auto& [columns, kept, kib] : cases) {
+  enum class Where { Memory, Disk, TooLittle };
+  // All rows or the error for too little memory, but never fewer rows, and nothing stays behind.
+  const auto run = [&](int columns, std::size_t kept, uint64_t kib) {
     Schema schema;
     for (int c = 0; c < columns; ++c) schema.fields.push_back({c ? "c" + std::to_string(c) : "k", Type::Int64, true, {}});
-    const auto rows_of = [&, columns = columns](int64_t step, int64_t count) {
+    const auto rows_of = [&](int64_t step, int64_t count) {
       std::vector<Cell> keys(count), values(count);
       std::iota(values.begin(), values.end(), 0);
       for (int64_t i = 0; i < count; ++i) keys[i] = i * step % 2500;
@@ -948,12 +945,33 @@ void LeavesRoomBehindAJoinOnDisk() {
       return Table::FromBatches(schema, {FixtureBatch(schema, cells)});
     };
     auto runtime = MakeTestRuntime({128, 1, 64 << 20, directory});
-    Session session(runtime, kib << 10);
-    uint64_t rows = 0;
-    QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
-        [&, kept = kept](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(kept, rows); }, 1).Finish();
-    CHECK(rows == 80000 && (runtime->stats().total_spilled_bytes > 0) == (kib < 3072));
-  }
+    bool enough = true;
+    {
+      Session session(runtime, kib << 10);
+      uint64_t rows = 0;
+      try {
+        QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
+            [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(kept, rows); }, 1).Finish();
+        CHECK(rows == 80000);
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        enough = false;
+      }
+    }
+    const auto stats = runtime->stats();
+    CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
+    return !enough ? Where::TooLittle : stats.total_spilled_bytes ? Where::Disk : Where::Memory;
+  };
+  CHECK(run(8, 127, 2400) == Where::Disk);
+  // The smallest limits with which it stays in memory leave the least room: 24 KiB for each thread. They differ by a few KiB
+  // between systems. If many threads are interrupted at the same time, one of these limits can be too small.
+  uint64_t kib = 3008;
+  while (kib < 4096 && run(8, 127, kib) != Where::Memory) kib += 16;
+  CHECK(kib > 3008 && kib < 4096);
+  CHECK(run(8, 127, 8192) == Where::Memory);
+  // Without any row, a batch of 24 columns takes 3 KiB. The next step keeps so many that this is more than an eighth
+  // of the limit.
+  CHECK(run(12, 180, 2400) == Where::Disk);
   std::filesystem::remove(directory);
 }
 

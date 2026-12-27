@@ -190,6 +190,31 @@ void TakesTheSchemaOfATable() {
   Throws(ErrorCode::Type, "batch schema differs from table", [&] { WithSchema(out, loose); });
 }
 
+// Columns without anything inside are searched 64 rows at a time, in whatever row they begin.
+void FindsEachNullOfARequiredColumn() {
+  Fixture f;
+  constexpr uint64_t stored = 208;
+  const Schema required{{{"a", Type::Int8, false}}, {}}, inside{{{"s", Type::Struct({{"a", Type::Int8, false}})}}, {}};
+  const auto values = Values(f.source, std::vector<int8_t>(stored, 1));
+  for (const uint64_t begin : {0, 3, 8, 64}) {
+    for (const uint64_t rows : {0, 1, 7, 64, 70, 130}) {
+      for (uint64_t null = 0; null < stored; ++null) {
+        std::vector<uint8_t> bits(stored / 8, 0xff);
+        bits[null / 8] &= static_cast<uint8_t>(~(1 << null % 8));
+        const Column column(values, Values(f.source, bits), begin);
+        Column outer;
+        outer.offset = begin;
+        outer.children = NestedColumns::Make(f.source, inside.fields[0].type, stored, [&](size_t) { return Column(values, column.validity); });
+        for (const auto& [schema, one] : {std::pair{required, column}, std::pair{inside, outer}}) {
+          const auto make = [&] { MakeBatch(f.source, schema, rows, std::span(&one, 1)); };
+          if (null >= begin && null < begin + rows) Throws(ErrorCode::Invalid, "non-nullable field contains nulls", make);
+          else make();
+        }
+      }
+    }
+  }
+}
+
 void StopsAtTheLimits() {
   constexpr int32_t kLong = 1 << 20;
   Fixture f(16 << 20);
@@ -247,6 +272,7 @@ int main() {
     CopiesAListLongerThanARun();
     HidesWhatANullStructHas();
     TakesTheSchemaOfATable();
+    FindsEachNullOfARequiredColumn();
     StopsAtTheLimits();
     StopsWithItsQuery();
   } catch (const std::exception& error) {

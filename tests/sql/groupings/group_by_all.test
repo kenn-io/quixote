@@ -1,0 +1,107 @@
+# GROUP BY ALL with subqueries. One that reads the row is a key, like a column. One that does not is the same for all rows.
+statement ok
+CREATE TABLE visits (id INTEGER, shop INTEGER, amount INTEGER)
+
+statement ok
+INSERT INTO visits VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7), (4, 3, 8), (5, NULL, 9)
+
+statement ok
+CREATE TABLE shops (shop INTEGER, city VARCHAR, rent DECIMAL(6, 2))
+
+statement ok
+INSERT INTO shops VALUES (1, 'Oslo', 10.5), (2, 'Rome', 20), (3, 'Oslo', NULL)
+
+query
+SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop) AS city FROM visits GROUP BY ALL ORDER BY city
+----
+city utf8
+Oslo
+Rome
+NULL
+
+query
+SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop) AS city, count(*) AS visits, max(amount) AS amount FROM visits GROUP BY ALL ORDER BY city
+----
+city utf8  visits int64  amount int32
+Oslo       3             8
+Rome       1             7
+NULL       1             9
+
+query
+SELECT 'rent ' || (SELECT max(rent) FROM shops WHERE shops.shop = visits.shop) AS rent, count(*) AS visits FROM visits GROUP BY ALL ORDER BY rent
+----
+rent utf8   visits int64
+rent 10.50  2
+rent 20.00  1
+NULL        2
+
+query
+SELECT EXISTS (SELECT 1 FROM shops WHERE shops.shop = visits.shop AND rent > 0) AS paid, count(*) AS visits FROM visits GROUP BY ALL ORDER BY paid
+----
+paid boolean  visits int64
+false         2
+true          3
+
+query
+SELECT shop, (SELECT city FROM shops WHERE shops.shop = visits.shop) AS city, count(*) AS visits FROM visits GROUP BY ALL ORDER BY shop
+----
+shop int32  city utf8  visits int64
+1           Oslo       2
+2           Rome       1
+3           Oslo       1
+NULL        NULL       1
+
+query
+SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop) AS city, (SELECT max(rent) FROM shops) AS most, count(*) AS visits FROM visits GROUP BY ALL HAVING count(*) > 1 ORDER BY city
+----
+city utf8  most decimal128(6, 2)  visits int64
+Oslo       20.00                  3
+
+# The subquery reads an aggregate of the groups, or nothing of the row.
+query
+SELECT shop, (SELECT city FROM shops WHERE shops.shop = max(visits.shop)) AS city, count(*) AS visits FROM visits GROUP BY ALL ORDER BY shop
+----
+shop int32  city utf8  visits int64
+1           Oslo       2
+2           Rome       1
+3           Oslo       1
+NULL        NULL       1
+
+query
+SELECT (SELECT city FROM shops WHERE shops.shop = min(visits.shop)) AS city, count(*) AS visits FROM visits GROUP BY ALL ORDER BY city
+----
+city utf8  visits int64
+Oslo       5
+
+query
+SELECT (SELECT max(visits.shop)) + row_number() OVER () AS n FROM visits GROUP BY ALL
+----
+n int64
+4
+
+# DuckDB refuses GROUPING() with GROUP BY ALL.
+skipif duckdb
+query
+SELECT shop, (SELECT grouping(visits.shop)) AS g, count(*) AS visits FROM visits GROUP BY ALL ORDER BY shop
+----
+shop int32  g int64  visits int64
+1           0        2
+2           0        1
+3           0        1
+NULL        0        1
+
+query
+SELECT (SELECT max(rent) FROM shops) AS most, count(*) AS visits FROM visits WHERE id > 9 GROUP BY ALL
+----
+most decimal128(6, 2)  visits int64
+20.00                  0
+
+query
+SELECT (SELECT max(rent) FROM shops) AS most FROM visits GROUP BY ALL ORDER BY most
+----
+most decimal128(6, 2)
+20.00
+20.00
+20.00
+20.00
+20.00

@@ -1,0 +1,37 @@
+# Groups by texts. The two long ones here have the same hash with the C++ library of GCC.
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 'ordinarykeys-123', 1), (2, 'EFjLVIcoc!/)/r{8', 1), (3, 'ordinarykeys-123', NULL), (4, 'EFjLVIcoc!/)/r{8', 2), (5, 'ordinarykeys-123', 1),
+  (6, 'EFjLVIcoc!/)/r{8', NULL), (7, '', 1), (8, NULL, 1), (9, 'a', 1), (10, 'a' || chr(0), 1), (11, NULL, 1)) AS v(i, s, n)
+
+query
+SELECT s, n, count(*) AS rows, min(i) AS first FROM t GROUP BY s, n ORDER BY first
+----
+s utf8            n int64  rows int64  first int64
+ordinarykeys-123  1        2           1
+EFjLVIcoc!/)/r{8  1        1           2
+ordinarykeys-123  NULL     1           3
+EFjLVIcoc!/)/r{8  2        1           4
+EFjLVIcoc!/)/r{8  NULL     1           6
+""                1        1           7
+NULL              1        2           8
+a                 1        1           9
+"a\x00"           1        1           10
+
+query
+SELECT s, count(*) AS rows, count(n) AS numbers, sum(n)::BIGINT AS total, min(i) AS first, max(i) AS last FROM t GROUP BY s ORDER BY first
+----
+s utf8            rows int64  numbers int64  total int64  first int64  last int64
+ordinarykeys-123  3           2              2            1            5
+EFjLVIcoc!/)/r{8  3           2              3            2            6
+""                1           1              1            7            7
+NULL              2           2              2            8            11
+a                 1           1              1            9            9
+"a\x00"           1           1              1            10           10
+
+# Zero bytes and nulls do not make two keys equal: one ends where the next one begins.
+query
+SELECT count(*) AS groups, sum(c)::BIGINT AS rows FROM (SELECT a, b, count(*) AS c FROM (VALUES ('', 'x'), ('x', ''), (NULL, 'x'), ('x', NULL), ('x' || chr(0), ''), ('', 'x' || chr(0)), ('x', ''), (NULL, NULL)) AS v(a, b) GROUP BY a, b)
+----
+groups int64  rows int64
+7             8

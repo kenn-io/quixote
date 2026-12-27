@@ -232,7 +232,8 @@ class LocalFile final : public VectoredFile {
       if (errno == EAGAIN || errno == EINTR || errno == EOPNOTSUPP) return 0;
       IOError(path_);
     }
-    if (got == 0) FileTruncated(path_);
+    // 0 can also mean that nothing is in memory: Linux 5.9 and 5.10 have this bug, see preadv2(2). At the real end, the
+    // read that follows finds out.
     io.bytes = got;
     return static_cast<std::size_t>(got);
 #else

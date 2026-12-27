@@ -2,9 +2,11 @@
 #include "batch.h"
 #include "table_input.h"
 #include "utf8.h"
+#include "vendor/arrow/bit_util.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -221,6 +223,21 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
         ValidateRequired(f.type.fields()[i], c.children->columns[i], begin, stop-begin);
     }
   };
+  if (!c.children) {
+    // Nothing below depends on where a null is, so 64 rows take one step.
+    const auto* bits = reinterpret_cast<const uint8_t*>(c.validity.data());
+    auto row = start;
+    bool valid = true;
+    for (; row < end && row % 8; ++row) valid &= bits::GetBit(bits, row);
+    for (; end - row >= 64; row += 64) {
+      uint64_t word;
+      std::memcpy(&word, bits + row / 8, sizeof word);
+      valid &= word == UINT64_MAX;
+    }
+    for (; row < end; ++row) valid &= bits::GetBit(bits, row);
+    if (!valid) throw EngineError(ErrorCode::Invalid, "non-nullable field contains nulls");
+    return;
+  }
   uint64_t begin = start;
   if (c.validity.size()) for (auto row = start; row < end; ++row) {
     if ((uint8_t(c.validity.data()[row/8]) & (1u << (row%8))) != 0) continue;
@@ -253,7 +270,8 @@ int64_t ValidateOffsets(const Column& column, uint64_t end, bool list) {
   return column.offset_width == 8 ? validate.operator()<int64_t>() : validate.operator()<int32_t>();
 }
 
-void ValidateColumn(const Field& field, uint64_t rows, const Column& column, bool sink, bool check_nulls = true) {
+void ValidateColumn(const Field& field, uint64_t rows, const Column& column, bool sink, bool check_nulls = true,
+                    bool check_offsets = true) {
   if (column.value_width && (!sink || field.type.id() != TypeId::Decimal128 ||
       field.type.precision() > 18 || (column.value_width != 4 && column.value_width != 8)))
     throw EngineError(ErrorCode::Internal, "private decimal storage cannot be published");
@@ -275,7 +293,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
         if (column.offset_width != field.type.offset_width() ||
             column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
           throw EngineError(ErrorCode::Invalid, "truncated list offsets");
-        if (uint64_t(ValidateOffsets(column, end, true)) > column.children->length)
+        if (uint64_t(check_offsets ? ValidateOffsets(column, end, true) : StringOffset(column, end)) > column.children->length)
           throw EngineError(ErrorCode::Invalid, "list offset exceeds child length");
       }
       break;
@@ -302,7 +320,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
       if (!rows && !end && !column.offsets.size()) break;
       if (column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
         throw EngineError(ErrorCode::Invalid, "truncated UTF-8 offsets");
-      bytes = ValidateOffsets(column, end, false);
+      bytes = check_offsets ? ValidateOffsets(column, end, false) : StringOffset(column, end);
       break;
     }
     case TypeId::Int8: case TypeId::UInt8: bytes = end; break;
@@ -470,11 +488,12 @@ uint64_t ExportTableBuffers(const Table& table) {
 
 namespace {
 Batch MakeBatchImpl(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
-                    uint64_t rows, std::span<const Column> columns, bool sink) {
+                    uint64_t rows, std::span<const Column> columns, bool sink, std::span<const uint8_t> checked = {}) {
   if (columns.size() != schema.fields.size()) {
     throw EngineError(ErrorCode::Invalid, "column count differs from schema");
   }
-  for (std::size_t i = 0; i < columns.size(); ++i) ValidateColumn(schema.fields[i], rows, columns[i], sink);
+  for (std::size_t i = 0; i < columns.size(); ++i)
+    ValidateColumn(schema.fields[i], rows, columns[i], sink, true, checked.empty() || !checked[i]);
   return BatchAccess::Make(std::make_shared<BatchData>(budget, schema, rows, columns));
 }
 }
@@ -505,6 +524,10 @@ Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schem
 Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                     uint64_t rows, std::span<const Column> columns) {
   return MakeBatchImpl(budget, schema, rows, columns, true);
+}
+Batch MakeProjectedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, uint64_t rows,
+                         std::span<const Column> columns, std::span<const uint8_t> checked, bool sink) {
+  return MakeBatchImpl(budget, schema, rows, columns, sink, checked);
 }
 
 std::span<const Column> Columns(const Batch& batch) { return BatchAccess::Get(batch).columns; }

@@ -6,6 +6,7 @@
 #include <span>
 #include <utility>
 
+#include "made_once.h"
 #include "sql/catalog.h"
 #include "sql/types.h"
 
@@ -25,7 +26,7 @@ struct Unit {
 };
 
 const Unit* FindUnit(std::string_view name) {
-  static const std::vector<Unit> units = {
+  const auto& units = detail::MadeOnce([] { return std::vector<Unit>{
       {Field::Months, 12'000, {"millennium", "millennia", "mil", "mils"}},
       {Field::Months, 1200, {"century", "centuries", "cent", "c"}},
       {Field::Months, 120, {"decade", "decades", "dec", "decs"}},
@@ -39,7 +40,7 @@ const Unit* FindUnit(std::string_view name) {
       {Field::Micros, kSecond, {"second", "seconds", "sec", "secs", "s"}},
       {Field::Micros, 1000, {"millisecond", "milliseconds", "msec", "msecs", "ms"}},
       {Field::Micros, 1, {"microsecond", "microseconds", "usec", "usecs", "us"}},
-  };
+  }; });
   for (const auto& unit : units) {
     for (const auto known : unit.names) if (known == name) return &unit;
   }

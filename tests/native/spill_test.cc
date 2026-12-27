@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 #include "run_test.h"
+#include "show_row.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -1186,6 +1187,60 @@ void CheckMoveAssignment(const std::shared_ptr<MemoryLedger>& ledger, const std:
   }
   CHECK(ledger->stats().spilled_bytes == 0);
 }
+// A query writes to free memory. So that works even if the rest of the query has taken all of it.
+void CheckWriteWithoutMemory(const std::shared_ptr<MemoryLedger>& ledger) {
+  const auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  const Schema schema{{{"number", Type::Int64}, {"text", Type::Utf8}}};
+  std::vector<int64_t> numbers;
+  std::vector<int32_t> ends{0};
+  std::string text;
+  for (int64_t i = 0; i < 100; ++i) {
+    numbers.push_back(i * i);
+    text += std::to_string(i);
+    ends.push_back(int32_t(text.size()));
+  }
+  const std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(numbers)))},
+                           Column{Buffer::Copy(budget, std::as_bytes(std::span(text))), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(ends))), 4}};
+  const auto batch = MakeBatch(budget, schema, numbers.size(), columns);
+  SpillFile file(ledger);
+  {
+    const auto rest = MutableBuffer::Allocate(budget, budget->state()->Available());
+    SpillWriter::Write(file, batch, budget);
+    SpillWriter::Write(file, batch, budget);
+  }
+  SpillReader reader;
+  for (int frame = 0; frame < 2; ++frame) {
+    const auto read = reader.Next(file, schema, budget);
+    RowSums wrote, got;
+    wrote.Add(batch);
+    if (read) got.Add(*read);
+    CHECK(got.rows == wrote.rows && got.ordered == wrote.ordered);
+  }
+  CHECK(!reader.Next(file, schema, budget));
+}
+// Threads that write to one file take turns. After a failure of one, the others fail too, and any of them can be the first to
+// say so. All have to give the reason.
+void CheckReasonOfALostFile(const std::shared_ptr<MemoryLedger>& ledger, const std::shared_ptr<QueryBudget>& budget) {
+  const Schema schema{{{"value", Type::Int64}}};
+  const std::array<int64_t, 2> values{7, 8};
+  const std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(values)))}};
+  const auto batch = MakeBatch(budget, schema, values.size(), columns);
+  const auto failure = [&](SpillFile& file) {
+    try { SpillWriter::Write(file, batch, budget); }
+    catch (const EngineError& error) { return error.code() == ErrorCode::ResourceLimit ? std::string(error.what()) : ""; }
+    return std::string();
+  };
+  SpillFile file(ledger);
+  const auto most = std::exchange(ledger->max_spill_bytes, 1);
+  const auto reason = failure(file);
+  ledger->max_spill_bytes = most;
+  CHECK(!reason.empty());
+  CHECK(failure(file) == reason);
+  auto moved = std::move(file);
+  CHECK(failure(moved) == reason);
+  moved = SpillFile(ledger);
+  CHECK(failure(moved).empty() && moved.rows() == 2);
+}
 // One call returns the consecutive frames that cover the target, in order.
 void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"x", Type::Int64, false}}};
@@ -1278,6 +1333,8 @@ int main(int argc, char** argv) {
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     RUN(CheckFixedWidths(ledger, budget));
     RUN(CheckMoveAssignment(ledger, budget));
+    RUN(CheckWriteWithoutMemory(ledger));
+    RUN(CheckReasonOfALostFile(ledger, budget));
     RUN(CheckNarrowOperands(ledger));
     RUN(CheckLargeAveragePartials(ledger));
     RUN(CheckNumericPartitions(ledger));

@@ -2,80 +2,21 @@
 // What the planner makes of a statement, seen in EXPLAIN and in the number of rows that each join keeps in memory. The
 // answers are in tests/sql, where most of these statements are again: subqueries/reused_groups, subqueries/settled_conditions,
 // aggregates/ranked_groups and joins/selective_groups.
-#include "array_fixture.h"
-#include "check.h"
-#include "quixote/parquet.h"
-#include "quixote/profile.h"
-#include "quixote/query.h"
-#include "quixote/sql.h"
-#include "run_test.h"
-#include "runtime_factory.h"
-#include "test_platform.h"
-#include "utf8.h"
-#include <algorithm>
-#include <cstdint>
 #include <filesystem>
-#include <iostream>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
+#include "plans.h"
+#include "quixote/parquet.h"
+#include "run_test.h"
+#include "test_platform.h"
+
 using namespace quixote;
+using namespace plans;
 
 namespace {
-int wrong = 0;
-
-int Count(std::string_view text, std::string_view part) {
-  int n = 0;
-  for (auto at = text.find(part); at != text.npos; at = text.find(part, at + part.size())) ++n;
-  return n;
-}
-
-struct Plan {
-  std::string sql;
-  std::map<std::string, int> shown = {};               // How often EXPLAIN has these texts.
-  std::optional<std::vector<uint64_t>> built = {};     // The rows that each join keeps in memory, sorted.
-  std::optional<std::vector<std::string>> kinds = {};  // The kind of each join, sorted.
-  std::optional<int> scans = {};
-};
-
-void Check(Session& session, const std::vector<Plan>& plans) {
-  for (const auto& plan : plans) {
-    const auto query = session.Sql(plan.sql);
-    const auto text = query.Explain();
-    bool right = true;
-    for (const auto& [part, times] : plan.shown) right &= Count(text, part) == times;
-    const auto explained = *session.Execute("EXPLAIN " + plan.sql).table;
-    right &= *detail::StringAt(detail::Columns(FirstBatch(explained))[0], 0) == text;
-    std::vector<uint64_t> built;
-    std::vector<std::string> kinds;
-    int scans = 0;
-    if (plan.built || plan.kinds || plan.scans) {
-      const auto profile = *query.Collect({.profile = true}).profile();
-      for (const auto& op : profile.operators) {
-        scans += op.name == "TableScan";
-        if (op.name != "HashJoin") continue;
-        built.push_back(op.build_rows);
-        kinds.push_back(op.detail);
-      }
-    }
-    std::ranges::sort(built);
-    std::ranges::sort(kinds);
-    if (right && (!plan.built || built == *plan.built) && (!plan.kinds || kinds == *plan.kinds) && (!plan.scans || scans == *plan.scans)) continue;
-    ++wrong;
-    std::cerr << plan.sql << "\n  " << text << "\n  " << scans << " scans, joins:";
-    for (size_t i = 0; i < built.size(); ++i) std::cerr << ' ' << kinds[i] << ' ' << built[i];
-    std::cerr << '\n';
-  }
-}
-
-void Run(Session& session, const std::vector<std::string>& statements) {
-  for (const auto& sql : statements) session.Execute(sql);
-}
-
 // A grouped subquery below IN has computed the sums that the outer query wants.
 void SumsOfASubqueryAreReused(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);

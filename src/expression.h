@@ -383,9 +383,10 @@ struct ExprAccess {
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
-  // IntDivide() for whole numbers that only DECIMAL(20, 0) can both hold, as a UBIGINT and a BIGINT. Other decimals divide as Float64.
+  // IntDivide() for whole numbers in decimals of one type without a scale. SQL has them where 64 bits do not hold a
+  // number, or both of a UBIGINT and a BIGINT. Other decimals divide as Float64.
   static Expr WholeQuotient(Expr left, Expr right) {
-    return Make({Op::IntDivide, {}, 0, Type::Decimal128(20, 0), std::move(left.node_), std::move(right.node_)});
+    return Make({Op::IntDivide, {}, 0, Type::Decimal128(38, 0), std::move(left.node_), std::move(right.node_)});
   }
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   // A CAST of SQL. It also reads and writes text and BLOBs in the way of SQL.
@@ -456,7 +457,8 @@ struct BoundExpr {
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
 // Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
-enum class Overflow { Fails, MayHide };
+// Accepted also leaves out decimals that become too large. It is for whoever takes that error for a much faster plan.
+enum class Overflow { Fails, MayHide, Accepted };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   CheckStack();

@@ -5,6 +5,7 @@
 #include <functional>
 
 #include "parquet_answers.h"
+#include "parquet_field_ids.h"
 #include "parquet_kinds.h"
 #include "run_test.h"
 
@@ -125,6 +126,19 @@ void EveryCompression(Codec codec, const char* name) {
   }
 }
 
+// Only a query that reads the column fails, and it says which compression it is.
+void UnknownCompressions() {
+  for (const auto& [codec, name] : {std::pair{3, "LZO"}, {5, "LZ4"}, {42, "42"}}) {
+    const auto file = WithFooter(*MakeFile({Integers("x", {1, 2}), Integers("y", {3, 4})}), [codec = codec](format::FileMetaData& footer) {
+      footer.row_groups[0].columns[1].meta_data.__set_codec(static_cast<Codec>(codec));
+    });
+    Session session(MakeTestRuntime({.cpu_threads = 1}));
+    session.RegisterQuery("t", ScanParquet(session, {InMemory(file)}));
+    CHECK(Rows(session.Sql("SELECT x FROM t").Collect()) == (Lines{"1", "2"}));
+    CHECK(Fails(ErrorCode::NotImplemented, [&] { session.Sql("SELECT * FROM t").Collect(); }) == std::string("unsupported Parquet compression codec ") + name);
+  }
+}
+
 // Runs that end before, on and after each whole block of a kernel, inside a batch and across several. A run that covers a whole
 // batch is a constant and no list of entries.
 void RunsOfEveryLength() {
@@ -227,7 +241,8 @@ void NoValues() {
 int main() {
   for (const auto coding : kCodings)
     for (const bool version_2 : {false, true}) RUN(EveryType(coding, version_2));
-  for (const auto& [codec, name] : {std::pair{Codec::SNAPPY, "snappy"}, {Codec::GZIP, "gzip"}, {Codec::LZ4_RAW, "lz4"}, {Codec::ZSTD, "zstd"}}) RUN(EveryCompression(codec, name));
+  for (const auto& [codec, name] : {std::pair{Codec::SNAPPY, "snappy"}, {Codec::GZIP, "gzip"}, {Codec::LZ4_RAW, "lz4"}, {Codec::ZSTD, "zstd"}, {Codec::BROTLI, "brotli"}}) RUN(EveryCompression(codec, name));
+  RUN(UnknownCompressions());
   RUN(RunsOfEveryLength());
   RUN(OurWriter());
   RUN(SmallNumbersOfWideDecimals());

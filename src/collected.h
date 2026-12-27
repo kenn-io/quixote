@@ -48,6 +48,14 @@ inline bool Collects(const Vector& values, uint64_t row) {
   return IsValid(condition, row) && ReadLane(condition, row) != 0;
 }
 void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr::string& out);
+// Count the value only after the append succeeds. Growing the storage can exceed the budget.
+inline std::pmr::string& CollectedBytes(Accumulator& state, AggregateStorage& storage) {
+  if (state.count) return storage.strings[state.sum];
+  state.sum = storage.strings.size();
+  return storage.strings.emplace_back();
+}
+// Collects a batch of numbers if they are already in their stored representation.
+bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selection selection, const RowStates& to);
 // Appends the state that a StoresBytes aggregate has after this row alone.
 void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out);
 // Adds one row, or the bytes of another state, to the state of a StoresBytes aggregate that already
@@ -153,6 +161,20 @@ inline void PrefetchStored(const Accumulator* state, size_t stride, const Aggreg
   __builtin_prefetch(ahead(24), 1, 1);
   if (const auto* a = ahead(16); a->count) __builtin_prefetch(&storage.strings[a->sum], 1, 1);
   if (const auto* a = ahead(8); a->count) __builtin_prefetch(storage.strings[a->sum].data(), 1, 1);
+}
+
+// From a column or from rows in a partition. A missing number has no bytes.
+template <class Get>
+void CollectGroupedNumbers(const RowStates& to, size_t rows, size_t width, Get get) {
+  const bool prefetch = to.storage.strings.size() >= kLargeGrouping;
+  for (size_t r = 0; r < rows; ++r) {
+    if (prefetch) PrefetchStored(to.states, to.stride, to.storage, {to.ids, rows}, r);
+    const auto* data = get(r);
+    if (!data) continue;
+    auto& state = to.states[to.ids[r] * to.stride];
+    CollectedBytes(state, to.storage).append(data, width);
+    ++state.count;
+  }
 }
 
 // Evaluates `expr` over the collected values in each row. The types of the value and the

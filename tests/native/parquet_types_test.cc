@@ -61,6 +61,36 @@ void Annotations(bool of_day) {
   }
 }
 
+// The old or the new annotation is enough. JSON and ENUM are text, and BSON is bytes, which need not be UTF-8.
+void TextsAndBytes() {
+  struct Case {
+    Converted::type old;
+    void (*set)(format::LogicalType&);
+    Type read;
+  };
+  const Case cases[] = {{Converted::JSON, [](format::LogicalType& type) { type.__set_JSON({}); }, Type::Utf8}, {Converted::ENUM, [](format::LogicalType& type) { type.__set_ENUM({}); }, Type::Utf8},
+                        {Converted::BSON, [](format::LogicalType& type) { type.__set_BSON({}); }, Type::Binary()}};
+  const auto column = [](std::optional<Converted::type> old, void (*set)(format::LogicalType&), Values values) {
+    auto type = PageType("x", Physical::BYTE_ARRAY, true);
+    if (old) type.__set_converted_type(*old);
+    if (set) set(type.logicalType), type.__isset.logicalType = true;
+    return MakeFile({{type, std::move(values)}});
+  };
+  const Values values{std::string("\x05\0\0\0\0", 5), std::nullopt, "{\"a\": 1}"}, bytes{"\xff\xfe"};
+  for (const auto& [old, set, read] : cases)
+    for (const int which : {1, 2, 3}) {
+      const auto old_one = which & 1 ? std::optional(old) : std::nullopt;
+      const auto new_one = which & 2 ? set : nullptr;
+      const auto table = Read(column(old_one, new_one, values));
+      CHECK(table.schema().fields[0].type == read && CellsOf(table, 0) == values);
+      if (read == Type::Binary()) CHECK(CellsOf(Read(column(old_one, new_one, bytes)), 0) == bytes);
+      else CHECK(Fails(ErrorCode::Invalid, [&] { Read(column(old_one, new_one, bytes)); }).find("\"x\" has a string that is not valid UTF-8") != std::string::npos);
+    }
+  CHECK(Rows(Read(column(Converted::JSON, nullptr, values), "SELECT x FROM t WHERE x LIKE '{%'")) == Lines{"{\"a\": 1}"});
+  // They have to agree.
+  CHECK(Fails(ErrorCode::NotImplemented, [&] { Read(column(Converted::BSON, cases[0].set, values)); }).find("column 'x': the type BYTE_ARRAY") != std::string::npos);
+}
+
 void FilesOfOneTableNeedTheSameUnit() {
   Session session(MakeTestRuntime({}));
   Random random(1);
@@ -234,6 +264,7 @@ void AColumnOfNulls() {
 
 int main() {
   for (const bool of_day : {true, false}) RUN(Annotations(of_day));
+  RUN(TextsAndBytes());
   RUN(FilesOfOneTableNeedTheSameUnit());
   for (const auto unit : {TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano}) {
     RUN(ConstantsOfAnotherUnit(Time(unit), true));

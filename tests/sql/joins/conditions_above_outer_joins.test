@@ -1,0 +1,149 @@
+# A condition above an outer join goes below it, or makes it an inner join, only if that changes neither the rows nor an error.
+# Which plan each statement has is in tests/native/join_plans_test.cc.
+
+statement ok
+CREATE TABLE a AS SELECT * FROM (VALUES (1::BIGINT, 1::BIGINT), (2, 0), (2, 5), (3, NULL), (4, 3), (NULL, 2), (7, 0)) AS v(k, x)
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1::BIGINT, 0::BIGINT, 'p'), (2, 1, '2'), (3, NULL, 'q'), (3, 4, NULL), (5, 2, '5'), (NULL, 3, '6'), (8, 0, 'z')) AS v(k, y, t)
+
+statement ok
+CREATE TABLE c AS SELECT * FROM (VALUES (1::BIGINT, 2::BIGINT), (3, 0), (3, 7), (5, NULL), (9, 1), (NULL, 4)) AS v(k, z)
+
+statement ok
+CREATE TABLE p AS SELECT * FROM (VALUES (1::BIGINT, 5::BIGINT), (2, 0), (3, NULL), (4, 2), (5, 7)) AS v(id, x)
+
+# The first condition leaves no row where x is 0. DuckDB divides by it.
+skipif duckdb
+query
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE coalesce(b.y, a.x) > 1 AND 10 // a.x > 2 ORDER BY ALL
+----
+k int64
+4
+NULL
+
+# Neither does this join, or the one that LEFT JOIN becomes.
+query
+SELECT k FROM a JOIN (SELECT * FROM b WHERE k = 1) b USING (k) WHERE 10 // a.x > 2
+----
+k int64
+1
+
+# DuckDB divides by the x of a row that the other condition leaves out.
+skipif duckdb
+query
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND b.k = 1 WHERE b.y = 0 AND 10 // a.x > 2
+----
+k int64
+1
+
+query
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k, p WHERE b.k = 1 AND b.t = 'p' AND 10 // a.x > 2 AND p.id = 1
+----
+k int64
+1
+
+# The same holds for a condition in ON. The row of a where x is 0 meets no row of b here.
+query
+SELECT a.k FROM (SELECT * FROM a WHERE k <> 2 OR x > 0) a LEFT JOIN b ON a.k = b.k AND 10 // a.x > 1 WHERE b.y >= 0 ORDER BY k
+----
+k int64
+1
+2
+
+query
+SELECT b.k, a.k AS other FROM b FULL JOIN (SELECT * FROM a WHERE k <> 2 OR x > 0) a ON a.k = b.k AND 10 // a.x > 1 WHERE b.y >= 0 ORDER BY ALL
+----
+k int64  other int64
+1        1
+2        2
+3        NULL
+5        NULL
+8        NULL
+NULL     NULL
+
+# Two parts of an OR read a and c, so there is a condition on a alone. Below the join it drops the row where x is 0.
+foreach kind LEFT FULL
+
+query rowsort
+SELECT a.k FROM a ${kind} JOIN b ON a.k = b.k JOIN c ON ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) WHERE b.k IS NULL
+----
+k int64
+4
+4
+
+# With a condition on b no row of a is without one of b.
+query
+SELECT a.k FROM a ${kind} JOIN b ON a.k = b.k JOIN c ON ((b.y = 0 AND c.k = 1) OR (b.y = 1 AND c.k = 3)) WHERE b.k IS NULL
+----
+k int64
+
+# DuckDB divides by the x of a row that the other join leaves out.
+skipif duckdb
+query
+SELECT a.k FROM a ${kind} JOIN b ON a.k = b.k AND 10 // a.x > 1 JOIN c ON ((b.y = 0 AND c.k = 1) OR (b.y = 1 AND c.k = 3)) WHERE b.k IS NULL
+----
+k int64
+
+endloop
+
+query rowsort
+SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) WHERE a.k + a.k > 1
+----
+k int64
+1
+4
+4
+
+statement error Invalid
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE 10 // a.x > 2
+----
+division by zero
+
+# DuckDB does not get to the row where x is 0, because the OR drops it first.
+skipif duckdb
+statement error Invalid
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND 10 // a.x > 1 JOIN c ON ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) WHERE b.k IS NULL
+----
+division by zero
+
+# The division fails only for a row that ON drops, or that the rest of an arm of OR drops.
+query rowsort
+SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) WHERE 10 // a.x > 1
+----
+k int64
+1
+4
+4
+
+# DuckDB divides before it looks at the rest of the arm.
+skipif duckdb
+query
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = 0 AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)
+----
+k int64
+1
+
+query rowsort
+SELECT a.k FROM a, c WHERE ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) AND 10 // (a.x * c.k) > 0
+----
+k int64
+1
+4
+4
+
+# Here it fails for a row that they keep.
+statement error Invalid
+SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) WHERE 10 // (a.x - 1) > 1
+----
+division by zero
+
+statement error Invalid
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = 1 AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)
+----
+division by zero
+
+statement error Invalid
+SELECT a.k FROM a, c WHERE ((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3)) AND 10 // (a.x * c.k - 1) > 0
+----
+division by zero

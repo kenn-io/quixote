@@ -313,11 +313,36 @@ class UnionThreads {
   // Counting must not take longer than the threads save.
   size_t parts_left_ = 4096, exprs_left_ = 4096, batches_left_ = 4096;
 };
+
+// Whether nobody has to look at the rows of a column to hand it on. The offsets in a table were checked when it was made.
+bool IsReady(const Field& field, bool in_table) {
+  if (!in_table && (field.type.has_byte_offsets() || field.type.is_nested())) return false;
+  // Around and inside of nested columns, nulls that must not be there are looked for row by row.
+  return !field.type.is_nested() || (field.nullable && std::ranges::all_of(field.type.fields(), [&](const Field& inner) {
+    return inner.nullable && IsReady(inner, in_table);
+  }));
+}
+
+// Whether a query only hands on columns of a table or a stream, without a look at any row. Then a step takes a few
+// microseconds, however many rows it has, and to wake a second thread for the next one takes longer.
+bool HasNoWorkForRows(const Input& input, const BoundPlan& plan) {
+  if (!input.table && !input.source && !input.open) return false;
+  for (auto stage = &plan; stage; stage = stage->upstream.get())
+    if (!PassesOn(*stage)) return false;
+  // A stream is checked as a whole, also the columns that the query leaves out.
+  return std::ranges::all_of((input.table ? plan.schema : input.schema).fields, [&](const Field& field) {
+    return IsReady(field, input.table.has_value());
+  });
+}
 }  // namespace
 
-std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
+std::size_t InputContexts(const QueryData& data, ExecutionOptions options, bool collect) {
   auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
+  // Tests want contexts that race, also those that find nothing to do.
+  const bool in_tests = RowsPerContext() != kRowsPerContext;
+  // If the rows go to a caller or a file, one thread can have the next batch ready while the other waits.
+  if (!in_tests && HasNoWorkForRows(*data.input, *data.plan)) contexts = std::min<std::size_t>(contexts, collect ? 1 : 2);
   if (contexts == 1) return contexts;
   const auto enough = [&](uint64_t rows, uint64_t rows_per_context) {
     return std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / rows_per_context + (rows % rows_per_context != 0)));
@@ -328,8 +353,6 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   }
   if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();
-    // Tests want contexts that race, also those that find nothing to do.
-    const bool in_tests = rows_per_context != kRowsPerContext;
     if (!in_tests) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
     const auto busy = std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
     if (in_tests || busy == 1) return busy;
@@ -347,8 +370,8 @@ std::atomic<uint64_t>& RowsPerContext() {
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
 // whether the others get anything to do.
 struct Contexts { std::size_t usual, all; };
-Contexts QueryContexts(const QueryData& data, ExecutionOptions options) {
-  const auto usual = InputContexts(data, options);
+Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect) {
+  const auto usual = InputContexts(data, options, collect);
   if (!host_files_seen.load(std::memory_order_relaxed)) return {usual, usual};
   // A context that waits for the application holds no thread. With one for each thread, a slow store would mostly
   // have nothing to do. But each needs memory for what it decodes and for its part of the result.
@@ -366,7 +389,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
                                            bool collect, std::function<void()> on_stop = {}) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto counts = QueryContexts(data, options);
+  const auto counts = QueryContexts(data, options, collect);
   const auto contexts = counts.all;
   auto execution = std::make_unique<StreamData>();
   execution->runtime = data.binding.runtime;
@@ -896,7 +919,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto counts = QueryContexts(data, options);
+  const auto counts = QueryContexts(data, options, false);
   const auto producers = counts.all;
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});

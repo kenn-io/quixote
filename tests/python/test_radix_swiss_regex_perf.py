@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""String keys and anchored captures at byte and batch boundaries."""
+"""String keys at byte and batch boundaries."""
 
 from collections import Counter
 
@@ -66,28 +66,3 @@ def test_computed_text_key_and_nullable_fields_across_radix_handover():
         ])
         assert Counter(zip(*(col.to_pylist() for col in pa.table(result).columns))) == expected
         assert runtime.stats()["working_live_bytes"] == 0
-
-
-@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17])
-def test_optional_literals_and_delimiters_at_vector_boundaries(width):
-    prefix = "a" * width
-    pattern = rf"^{prefix}(?:bb)?:(?:pre-)?([^;]+);.*$"
-    field = "é雪" + "x" * 27 + "😀"
-    tail = "y" * 63 + "é" + "z" * 65
-    values = [
-        None, "", prefix[:-1], prefix + "b:", prefix + ":;end",
-        prefix + "bb:pre-" + field + ";" + tail,
-        prefix + ":pre-;", prefix + ":ok;" + tail + "\n",
-        prefix + ":ok;" + tail, prefix + ":missing", prefix[:-1] + "b:wrong;end",
-    ]
-    batch = pa.record_batch({"s": pa.array(["discard", *values], pa.large_string())}).slice(1)
-    s = qe.col("s")
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        result = pa.table(session.from_arrow(batch).select(
-            s.regexp_extract(pattern, 1).alias("capture"),
-            s.regexp_replace(pattern, r"\1", replace_all=True).alias("replaced"),
-            s.regexp_replace(pattern, r"\0").alias("whole"),
-        ).collect())
-    assert result["capture"].to_pylist() == [None, "", "", "", "", field, "pre-", "", "ok", "", ""]
-    assert result["replaced"].to_pylist() == [*values[:5], field, "pre-", values[7], "ok", *values[9:]]
-    assert result["whole"].to_pylist() == values

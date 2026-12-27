@@ -1,0 +1,126 @@
+# Joins behind `t, unnest(...)`, and one more table behind them. The names of t mean nothing in the joins, and count again
+# after them. A condition on t, or one that a LEFT JOIN without a match does not meet, must not change that.
+statement ok
+CREATE TABLE posts (id INTEGER, author VARCHAR, tags VARCHAR[])
+
+statement ok
+INSERT INTO posts VALUES (1, 'ann', ['a', 'b']), (2, 'bob', ['b', 'c']), (3, 'cho', []), (4, 'dee', ['d'])
+
+statement ok
+CREATE TABLE topics (id INTEGER, tag VARCHAR, area INTEGER)
+
+statement ok
+INSERT INTO topics VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', NULL)
+
+statement ok
+CREATE TABLE areas (area INTEGER, author VARCHAR)
+
+statement ok
+INSERT INTO areas VALUES (10, 'xi'), (20, 'yan')
+
+query
+SELECT p.id, p.author, u.tag, t.area FROM posts p, unnest(p.tags) u(tag) LEFT JOIN topics t ON t.tag = u.tag, areas a WHERE t.area = a.area ORDER BY 1, 3
+----
+id int32  author utf8  tag utf8  area int32
+1         ann          a         10
+1         ann          b         20
+2         bob          b         20
+
+query
+SELECT p.author, count(*) AS n FROM posts p, unnest(p.tags) u(tag) LEFT JOIN topics t ON t.tag = u.tag, areas a WHERE t.area = a.area GROUP BY p.author ORDER BY 1
+----
+author utf8  n int64
+ann          2
+bob          1
+
+query
+SELECT p.author, u.tag FROM posts p, unnest(p.tags) u(tag) LEFT JOIN topics t ON t.tag = u.tag, areas a WHERE t.id < 3 AND a.area = 10 ORDER BY 1, 2
+----
+author utf8  tag utf8
+ann          a
+ann          b
+bob          b
+
+# Two LEFT JOINs, and two calls of unnest.
+query
+SELECT p.author, u.tag, a.author AS area FROM posts p, unnest(p.tags) u(tag) LEFT JOIN topics t ON t.tag = u.tag LEFT JOIN areas a ON a.area = t.area, posts q WHERE a.area = q.id * 10 ORDER BY 1, 2
+----
+author utf8  tag utf8  area utf8
+ann          a         xi
+ann          b         yan
+bob          b         yan
+
+query
+SELECT p.author, u.tag, v.tag AS other FROM posts p, unnest(p.tags) u(tag), unnest(p.tags) v(tag) LEFT JOIN topics t ON t.tag = v.tag, areas a WHERE t.area = a.area ORDER BY 1, 2, 3
+----
+author utf8  tag utf8  other utf8
+ann          a         a
+ann          a         b
+ann          b         a
+ann          b         b
+bob          b         b
+bob          c         b
+
+# `id` in USING and ON is not the one of the first table, which means nothing there.
+query
+SELECT p.id, u.id AS number, t.tag FROM posts p, unnest([1, 2, 9]) u(id) LEFT JOIN topics t USING (id), areas a WHERE t.area = a.area AND p.id < 3 ORDER BY 1, 2
+----
+id int32  number int64  tag utf8
+1         1             a
+1         2             b
+2         1             a
+2         2             b
+
+query
+SELECT p.author, t.tag FROM posts p, unnest(p.tags) u(tag) LEFT JOIN topics t ON t.tag = u.tag AND id < 3, areas a WHERE t.area = a.area ORDER BY 1, 2
+----
+author utf8  tag utf8
+ann          a
+ann          b
+bob          b
+
+query
+SELECT p.id, u.tag, t.area FROM posts p, unnest(p.tags) u(tag) JOIN topics t ON t.tag = u.tag, areas a WHERE p.id = 2 AND a.area = 10 ORDER BY 2
+----
+id int32  tag utf8  area int32
+2         b         20
+2         c         NULL
+
+# USING puts a column of its own before those of its two tables, but not before those of the first one.
+query
+SELECT * EXCLUDE (tags) FROM posts p, unnest(p.tags) u(tag) JOIN (SELECT tag, area AS place FROM topics) t USING (tag), (SELECT area FROM areas) a WHERE p.id = 1 AND a.area = 10 ORDER BY tag
+----
+id int32  author utf8  tag utf8  place int32  area int32
+1         ann          a         10           10
+1         ann          b         20           10
+
+query
+SELECT tag, count(*) AS n, max(p.id) AS last FROM posts p, unnest(p.tags) u(tag) LEFT JOIN topics t USING (tag), areas a WHERE tag <> 'c' AND a.area = 10 GROUP BY tag ORDER BY tag
+----
+tag utf8  n int64  last int32
+a         1        1
+b         2        2
+d         1        4
+
+query
+SELECT p.author, u.tag FROM posts p, unnest(p.tags) u(tag) SEMI JOIN topics t ON t.tag = u.tag, areas a WHERE p.id < 3 AND a.area = 10 ORDER BY 1, 2
+----
+author utf8  tag utf8
+ann          a
+ann          b
+bob          b
+bob          c
+
+query
+SELECT p.author, u.tag FROM posts p, unnest(p.tags) u(tag) ANTI JOIN topics t ON t.tag = u.tag, areas a WHERE p.id > 1 AND a.area = p.id * 5 ORDER BY 1, 2
+----
+author utf8  tag utf8
+dee          d
+
+query
+SELECT * EXCLUDE (tags) FROM posts p, unnest(p.tags) u(tag) JOIN (SELECT tag, area AS place FROM topics) t USING (tag) LEFT JOIN (SELECT area AS spot, author AS owner FROM areas) a ON a.spot = t.place, (SELECT area AS other FROM areas) b WHERE a.spot = b.other ORDER BY id, tag
+----
+id int32  author utf8  tag utf8  place int32  spot int32  owner utf8  other int32
+1         ann          a         10           10          xi          10
+1         ann          b         20           20          yan         20
+2         bob          b         20           20          yan         20

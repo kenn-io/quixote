@@ -93,6 +93,8 @@ cmake.args = ["-G", "Ninja"]
 cmake.define.CMAKE_C_COMPILER = "clang-cl"
 cmake.define.CMAKE_CXX_COMPILER = "clang-cl"
 cmake.define.CMAKE_LINKER_TYPE = "LLD"
+# Neither Windows nor Python brings msvcp140.dll, so the C++ runtime goes into the wheel.
+cmake.define.CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python", "tests/tools"]

@@ -400,11 +400,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
 void MergeCollected(const BoundExpr& e, Accumulator& state, AggregateStorage& storage, std::string_view bytes,
                     uint64_t count) {
   if (!count) return;
-  if (!state.count) {
-    state.sum = storage.strings.size();
-    storage.strings.emplace_back();
-  }
-  MergeStored(e, bytes, storage.strings[state.sum]);
+  MergeStored(e, bytes, CollectedBytes(state, storage));
   state.count += count;
 }
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
@@ -421,12 +417,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   if (StoresBytes(e.op)) {
     if (!Collects(v, row)) return;
-    // Count the value last: growing the storage can exceed the budget.
-    if (!a.count) {
-      a.sum = aggregate_storage.strings.size();
-      aggregate_storage.strings.emplace_back();
-    }
-    AddToStored(e, v, row, aggregate_storage.strings[a.sum]);
+    AddToStored(e, v, row, CollectedBytes(a, aggregate_storage));
     ++a.count;
     return;
   }
@@ -527,6 +518,7 @@ void AccumulateMoments(const Type& type, const Vector& v, uint64_t rows, Selecti
 }  // namespace
 
 bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  if (e.op == Op::Collect) return CollectNumbers(e.left->type, v, rows, selection, to);
   if (e.op == Op::CoMoments) return AddPairs(e, v, rows, selection, to), true;
   if (IsVariance(e.op)) return AccumulateMoments(e.left->type, v, rows, selection, to), true;
   // By value, here and below: the loops write to memory that a compiler cannot tell from what is behind a reference.

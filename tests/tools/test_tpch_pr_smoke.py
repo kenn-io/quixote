@@ -639,7 +639,9 @@ def test_terminate_process_group_sends_sigterm_before_sigkill_and_sigterm_cleans
         "pr_smoke._run_checked = fake_run_checked\n"
         "def slow_compare(*args, **kwargs):\n"
         "    real_run_checked([sys.executable, '-c', "
-        f"\"import os, pathlib, time; pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\""
+        # The file has its name only once the number is in it.
+        f"\"import os, pathlib, time; part = pathlib.Path({str(child_pid_file) + '.part'!r}); "
+        f"part.write_text(str(os.getpid())); part.replace({str(child_pid_file)!r}); time.sleep(60)\""
         f"], cwd=pathlib.Path({str(tmp_path)!r}), timeout=60)\n"
         "pr_smoke.run_paired_comparison = slow_compare\n"
         "raise SystemExit(pr_smoke.main([\n"

@@ -222,8 +222,15 @@ Value At(const detail::Column& column, const Type& type, uint64_t row) {
   }
   return out;
 }
-std::vector<std::string> Read(const std::shared_ptr<const Bytes>& file, const Field& field) {
+// With `again`, our own writer makes a file of the rows first, with small pages and row groups, and that is read.
+std::vector<std::string> Read(std::shared_ptr<const Bytes> file, const Field& field, bool again = false) {
   Session session(MakeTestRuntime({.cpu_threads = 2}));
+  const Directory folder;
+  if (again) {
+    const auto path = folder.dir / "again.parquet";
+    WriteParquet(ScanParquet(session, {InMemory(file)}), path.string(), {.row_group_rows = 40, .page_rows = 7});
+    file = Load(path);
+  }
   const auto table = ScanParquet(session, {InMemory(file)}).Collect();
   CHECK(table.schema().fields.size() == 1 && table.schema().fields[0].type == field.type && table.schema().fields[0].nullable == field.nullable);
   std::vector<std::string> out;
@@ -235,7 +242,10 @@ void CheckRead(const std::shared_ptr<const Bytes>& file, const Field& field, con
   std::vector<std::string> expected;
   for (const auto& row : rows) expected.push_back(Show(field, row, true));
   const auto got = Read(file, field);
-  if (got == expected) return;
+  if (got == expected) {
+    CHECK(Read(file, field, true) == expected);
+    return;
+  }
   const auto at = static_cast<size_t>(std::ranges::mismatch(got, expected).in1 - got.begin());
   std::fprintf(stderr, "%s: %zu rows, and %zu expected. Row %zu is %s and not %s\n", what.c_str(), got.size(), expected.size(), at, at < got.size() ? got[at].c_str() : "missing",
                at < expected.size() ? expected[at].c_str() : "nothing");
@@ -264,7 +274,7 @@ Value AnyValue(const Field& field, Random& random) {
   }
   std::vector<Value> parts;
   if (field.type.has_list_offsets())
-    for (auto count = std::array{0, 0, 1, 2, 9}[random() % 5]; count; --count) parts.push_back(AnyValue(field.type.fields()[0], random));
+    for (auto count = random() % 300 ? std::array{0, 0, 1, 2, 9}[random() % 5] : 900; count; --count) parts.push_back(AnyValue(field.type.fields()[0], random));
   else
     for (const auto& child : field.type.fields()) parts.push_back(AnyValue(child, random));
   return Of(std::move(parts));
@@ -282,7 +292,7 @@ void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels) {
       const auto codings = CodingsOf(leaf.type, leaf.names.back());
       auto& chunk = chunks.emplace_back();
       for (size_t start = 0, stop; start < events.size(); start = stop) {
-        stop = std::min<size_t>(events.size(), start + std::array{0, 1, 2, 5, 40, 300}[random() % 6]);
+        stop = std::min<size_t>(events.size(), start + std::array{0, 1, 2, 5, 40, 2000}[random() % 6]);
         while (version_2 && stop < events.size() && events[stop].repetition) ++stop;  // A page of version 2 starts with a row.
         const Events part(events.begin() + static_cast<std::ptrdiff_t>(start), events.begin() + static_cast<std::ptrdiff_t>(stop));
         const auto levels = old_levels ? LevelCoding::Old : random() % 2 ? LevelCoding::Runs : LevelCoding::Packed;
@@ -290,6 +300,63 @@ void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels) {
       }
     }
     CheckRead(FileOf(field, rows.size(), chunks, codec), field, rows, "seed " + std::to_string(seed));
+  }
+}
+
+// A required field has no null of its own under a NULL struct. What it holds there is always the same, because whoever takes the field
+// alone hands it on: zero, an empty text or list, or a struct of these.
+void RequiredFieldsOfAnAbsentStruct(bool in_list) {
+  const Field item{"element", Type::Int64, true, {}};
+  const std::vector<Field> inside{{"a", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}, {"n", Type::Decimal128(18, 2), false, {}}, {"b", Type::Boolean, false, {}},
+                                  {"l", Type::List(item), false, {}}, {"s", Type::Struct({Field{"b", Type::Boolean, false, {}}}), false, {}}};
+  const auto no = Leaf(std::string(1, '\0')), yes = Leaf("\x01");
+  const auto zero = Of({Number(0), Leaf(""), Number(0), no, Of({}), Of({no})}), one = Of({Number(1), Leaf("x"), Number(25), yes, Of({Number(5), {}}), Of({yes})});
+  auto field = in_list ? ListOf(Type::Struct(inside)) : Field{"v", Type::Struct(inside), true, {}};
+  std::vector<Value> rows;
+  for (size_t i = 0; i < 30; ++i) {
+    const auto value = std::array{Value{}, one, zero}[i % 3];
+    rows.push_back(!in_list ? value : i % 5 == 0 ? Value{} : i % 5 == 1 ? Of({}) : Of({value, zero}));
+  }
+  for (const size_t page_rows : {2, 1000}) {
+    std::vector<Chunk> chunks;
+    for (const auto& leaf : LeavesOf(field)) {
+      auto& chunk = chunks.emplace_back();
+      for (size_t start = 0; start < rows.size(); start += page_rows) {
+        Events events;
+        for (size_t i = start; i < std::min(rows.size(), start + page_rows); ++i) Shred(field, rows[i], leaf.children, events);
+        chunk.Add(DataPage(PageOf(events, leaf), true, Codec::UNCOMPRESSED), events.size());
+      }
+    }
+    const auto file = FileOf(field, rows.size(), chunks);
+    CheckRead(file, field, rows, "required fields");
+    Session session(MakeTestRuntime({.cpu_threads = 2}));
+    session.RegisterQuery("t", ScanParquet(session, {InMemory(file)}));
+    const std::string name = in_list ? "l[1]" : "v";
+    size_t absent = 0;
+    const auto table = ScanParquet(session, {InMemory(file)}).Collect();
+    for (const auto& batch : table.batches()) {
+      const auto& top = detail::Columns(batch)[0];
+      const auto& structs = in_list ? top.children->columns[0] : top;
+      const auto begin = in_list ? reinterpret_cast<const int32_t*>(top.offsets.data())[top.offset] : 0;
+      const auto end = in_list ? reinterpret_cast<const int32_t*>(top.offsets.data())[top.offset + batch.num_rows()] : static_cast<int32_t>(batch.num_rows());
+      for (auto i = static_cast<uint64_t>(begin); i < static_cast<uint64_t>(end); ++i) {
+        const bool null = At(structs, Type::Struct(inside), i).null;
+        absent += null;
+        for (size_t f = 0; f < inside.size(); ++f) {
+          const auto held = At(structs.children->columns[f], inside[f].type, structs.offset + i);
+          CHECK(!held.null && (!null || Show(inside[f], held, false) == Show(inside[f], zero.parts[f], false)));
+        }
+      }
+    }
+    CHECK(absent == (in_list ? 6 : 10));
+    // One field alone, and a filter for the value that is also under the nulls.
+    size_t zeros = 0;
+    for (const auto& row : rows) {
+      const auto& value = !in_list ? row : row.parts.empty() ? Value{} : row.parts[0];
+      zeros += !value.null && Show(inside[0], value.parts[0], true) == "0";
+    }
+    for (const std::string condition : {".a = 0", ".t = ''", ".n = 0", ".b = false", ".s.b = false", ".a < 1"})
+      CHECK(Rows(session.Sql("SELECT count(*) AS n FROM t WHERE " + name + condition).Collect()) == std::vector{std::to_string(zeros)});
   }
 }
 
@@ -498,6 +565,7 @@ int main() {
     RUN(PagesThatEndAnywhere(field, false, true));
     RUN(PagesThatEndAnywhere(field, true, false));
   }
+  for (const bool in_list : {false, true}) RUN(RequiredFieldsOfAnAbsentStruct(in_list));
   for (const auto& item : kItems) {
     RUN(PagesWithoutAnyElement(item));
     RUN(ValuesBehindAPageWithoutElements(item));
