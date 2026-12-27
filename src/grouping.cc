@@ -402,7 +402,7 @@ void GroupState::StartDense(size_t words, bool blocks) {
 
 void GroupState::WidenDense(int64_t base, size_t words, bool blocks) {
   assert(base <= distinct_base_ && words > distinct_bits_.size());
-  const auto shift = uint64_t(distinct_base_) - uint64_t(base);
+  const size_t shift = uint64_t(distinct_base_) - uint64_t(base);
   // Without the memory for all of it, nothing changes.
   std::pmr::vector<uint64_t> wide(words, resource_);
   std::pmr::vector<CountBlock> counts(resource_);
@@ -480,9 +480,9 @@ void GroupState::AddToDense(const GroupState& hashed) {
   }
 }
 
-// Starts the arrays for a batch whose keys lie between `low` and `high`, or widens them, if they are worth their memory. `read` gives its
-// first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows changes how that
-// is compiled.
+// Starts the arrays for a batch whose keys lie between `low` and `high`, or widens them, if they are worth their memory.
+// `read` gives its first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows
+// changes how that is compiled.
 template <class Read>
 [[gnu::noinline]] bool GroupState::ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit,
                                                size_t contexts, Read read) {
@@ -596,8 +596,9 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
     const bool started = !distinct_bits_.empty();
     if (!started || low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size()) {
       // Keys that only grow need no arrays: each context appends its own.
-      if (started && low >= distinct_base_ && std::ranges::is_sorted(std::views::iota(size_t{0}, rows), {},
-                                            [&](size_t i) { return lanes.Read<T>(row(i)); })) return false;
+      const auto key_at = [&](size_t i) { return lanes.Read<T>(row(i)); };
+      if (started && low >= distinct_base_ && std::ranges::is_sorted(std::views::iota(size_t{0}, size_t(rows)), {}, key_at))
+        return false;
       if (started) byte_limit = wider_limit.value_or(byte_limit);
       if (!ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
             for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));

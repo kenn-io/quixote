@@ -1163,8 +1163,9 @@ void DenseCountsStayNarrow() {
     CHECK(takes(0, {300'001, 300'000}) && takes(0, {-1, 5}));
     // The keys only grow. Contexts that append them need no arrays and no merge.
     CHECK(!takes(0, {300'000, 300'000, 300'001}));
-    // Too few keys for the range, or two of them far away, are not worth it, and neither is a range that takes too much memory.
-    CHECK(!takes(0, {1'040'001, 1'040'000}) && !takes(0, {100'000'000'000, 5}) && !takes(0, {INT64_MAX, INT64_MIN}) && !takes(INT64_MAX - 200'000, {5, 4}));
+    // Too few keys for the range are not worth it, and neither are two of them far away.
+    CHECK(!takes(0, {1'040'001, 1'040'000}) && !takes(0, {100'000'000'000, 5}));
+    CHECK(!takes(0, {INT64_MAX, INT64_MIN}) && !takes(INT64_MAX - 200'000, {5, 4}));
     CHECK(!takes(0, {300'001, 300'000}, 1 << 20));
     // The memory can also be gone before the arrays get it.
     CHECK(!takes(0, {300'001, 300'000}, 4 << 20, budget->state()->Available() - (contexts == 1 ? 700 << 10 : 40 << 10)));
