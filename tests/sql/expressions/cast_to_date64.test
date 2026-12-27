@@ -63,3 +63,11 @@ SELECT TRY_CAST(-9223372036854775807 AS DATE64) AS none
 ----
 none date64
 NULL
+
+# The day of the last seconds has a number of milliseconds, though the seconds have none. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT s::TIMESTAMP_S::DATE64::BIGINT AS day, TRY_CAST((s + 86400)::TIMESTAMP_S AS DATE64) AS next FROM (VALUES (9223372036854776)) AS v(s)
+----
+day int64            next date64
+9223372036828800000  NULL
