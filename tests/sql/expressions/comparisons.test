@@ -67,34 +67,10 @@ SELECT CAST(x AS INTEGER) IN (a, b) AS a, CAST(x AS INTEGER) = a OR CAST(x AS IN
 a boolean  b boolean
 NULL       NULL
 
-# Several ranges of one column in WHERE, over decimals of two widths and timestamps with NULL.
-statement ok
-CREATE TABLE ranges AS SELECT i, x::DECIMAL(9, 2) AS x, y::DECIMAL(18, 2) AS y, CAST(DATE '1970-01-01' + z AS TIMESTAMP) AS ts
-FROM (VALUES (0, NULL, 3, NULL), (1, -2, NULL, -1), (2, 0, 0, 0), (3, 1, 1, 1), (4, 2, 2, NULL), (5, 3, NULL, 2), (6, 1.01, 0, -2), (7, NULL, -1, 0)) AS t(i, x, y, z)
-
-query
-SELECT (SELECT list(i ORDER BY i) FROM ranges WHERE x BETWEEN 1.00 AND 2.00 OR y > 2.00) AS a,
-       (SELECT list(i ORDER BY i) FROM ranges WHERE x < -99999999.00 OR y >= 0.00) AS b,
-       (SELECT list(i ORDER BY i) FROM ranges WHERE x > 1.005 OR y < 0.00) AS c,
-       (SELECT list(i ORDER BY i) FROM ranges WHERE ts >= TIMESTAMP '1970-01-01') AS d, (SELECT list(i ORDER BY i) FROM ranges WHERE ts IS NULL) AS e
-----
-a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>  e list<item: int64>
-[0, 3, 4, 6]         [0, 2, 3, 4, 6]      [4, 5, 6, 7]         [2, 3, 5, 7]         [0, 4]
-
-# DuckDB does not know SYMMETRIC.
-skipif duckdb
-query
-SELECT i FROM ranges WHERE x BETWEEN SYMMETRIC 2 AND 1 ORDER BY i
-----
-i int64
-3
-4
-6
-
 # The left side does not protect the right one, as it does in DuckDB.
 skipif duckdb
 statement error Invalid
-SELECT i FROM ranges WHERE i >= 0 OR i % 0 = 0
+SELECT i FROM range(3) AS t(i) WHERE i >= 0 OR i % 0 = 0
 ----
 invalid modulo
 

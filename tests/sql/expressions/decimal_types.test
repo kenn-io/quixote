@@ -17,8 +17,6 @@ statement ok
 CREATE TABLE scales AS SELECT i, (i * 37 - 90)::DECIMAL(9, 2) AS narrow, (i * 1111 - 3000)::DECIMAL(12, 4) AS middle, (i * 100000000000000000000)::DECIMAL(30, 2) AS wide,
        CASE WHEN i % 3 > 0 THEN (i / 4)::DECIMAL(9, 2) END AS missing FROM range(6) AS t(i)
 
-# DuckDB gives fewer digits.
-skipif duckdb
 query
 SELECT i, CASE WHEN i % 2 = 0 THEN narrow ELSE middle END AS a, CASE WHEN i % 2 = 0 THEN narrow ELSE wide END AS b, CASE WHEN i % 2 = 0 THEN middle ELSE missing END AS c,
        coalesce(missing, middle) AS d, greatest(narrow, missing) AS e FROM scales ORDER BY i

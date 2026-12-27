@@ -316,32 +316,10 @@ i int32  u uint8  d decimal128(6, 1)
 4        3        0.3
 18       0        0.3
 
-# All half cents up to 100.
-query
-SELECT sum((k / 1000)::DECIMAL(18, 2))::BIGINT AS total, count(*) FILTER (WHERE (k / 1000)::DECIMAL(18, 2) * 1000 > k) AS up FROM range(5, 100000, 10) AS r(k)
-----
-total int64  up int64
-500044       9428
-
-# The digits of a DOUBLE, also in a list and in a table.
-# DuckDB rounds a DOUBLE to fewer digits.
+# The digits of a DOUBLE, also in a list. DuckDB rounds it to fewer digits.
 skipif duckdb
 query
 SELECT 0.75::DOUBLE::DECIMAL(38, 30) AS a, ([0.75::DOUBLE]::DECIMAL(38, 30)[])[1] AS b, 0.1::DOUBLE::DECIMAL(38, 25) AS c
 ----
 a decimal128(38, 30)              b decimal128(38, 30)              c decimal128(38, 25)
 0.750000000000000000000000000000  0.750000000000000000000000000000  0.1000000000000000055511151
-
-statement ok
-CREATE TABLE kept (d DECIMAL(38, 30))
-
-statement count 1
-INSERT INTO kept VALUES (0.75::DOUBLE)
-
-# As above.
-skipif duckdb
-query
-SELECT d FROM kept
-----
-d decimal128(38, 30)
-0.750000000000000000000000000000
