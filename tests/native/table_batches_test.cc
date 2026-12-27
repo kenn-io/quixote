@@ -30,9 +30,9 @@ struct Directory {
 // A long text, a list and a struct are columns that few queries name.
 const std::string kRows = R"(
   SELECT i, CAST(CASE WHEN i % 11 <> 4 THEN i * 7919 % 13 END AS INTEGER) AS k, CASE WHEN i % 17 <> 3 THEN 'key ' || i * 31 % 19 END AS s,
-    i * 7919 % 9973 AS many, CASE WHEN i % 7 <> 2 THEN i * 271 % 1009 - 500 END AS v, CASE WHEN i % 5 <> 1 THEN (i * 37 % 801 - 400) / 4.0 END AS f,
+    i * 7919 % 2003 AS many, CASE WHEN i % 7 <> 2 THEN i * 271 % 1009 - 500 END AS v, CASE WHEN i % 5 <> 1 THEN (i * 37 % 801 - 400) / 4.0 END AS f,
     CAST((i * 13 % 9001) / 100.0 AS DECIMAL(12, 2)) AS price, CAST((i % 11) / 100.0 AS DECIMAL(12, 2)) AS less, i % 3 = 0 AS yes,
-    repeat('unread ', CAST(i % 4 AS INTEGER)) AS long, CASE WHEN i % 6 > 0 THEN [i, NULL, i + 1] END AS l, {'a': i, 'b': 'x' || i % 5} AS r FROM range(40000) t(i))";
+    repeat('unread ', CAST(i % 4 AS INTEGER)) AS long, CASE WHEN i % 6 > 0 THEN [i, NULL, i + 1] END AS l, {'a': i, 'b': 'x' || i % 5} AS r FROM range(12000) t(i))";
 
 const std::vector<std::string> kQueries{
     "SELECT count(*) AS n FROM t",
@@ -48,7 +48,7 @@ const std::vector<std::string> kQueries{
     "SELECT first(i ORDER BY k) AS a, last(i ORDER BY k) AS b, arg_max(i, v) AS c, arg_min(i, f) AS d, min(s) AS e, max(s) AS g, bool_or(yes) AS y FROM t WHERE v IS NOT NULL",
     "SELECT first(i ORDER BY yes) AS a, last(i ORDER BY yes) AS b, arg_max(i, s) AS c, arg_min(i, s) AS d FROM t",
     "SELECT count(DISTINCT k) AS a, count(DISTINCT s) AS b, sum(DISTINCT v) AS c, count(DISTINCT many) AS d FROM t",
-    "SELECT sum(i) AS a, count(*) AS n FROM t WHERE i > 1000000",
+    "SELECT sum(i) AS a, count(*) AS n FROM t WHERE i > 100000",
     "SELECT list(v ORDER BY i) AS a, string_agg(s, ',' ORDER BY i) AS b FROM t WHERE i % 97 = 5",
     "SELECT sum(len(l)) AS a, count(l) AS b, sum(r.a) AS c FROM t",
     "SELECT k, count(*) AS n, sum(v) AS a, avg(f) AS b, first(i ORDER BY yes) AS c, last(i ORDER BY s) AS d, arg_max(i, s) AS e FROM t GROUP BY k",
@@ -56,13 +56,13 @@ const std::vector<std::string> kQueries{
     "SELECT k, s, count(*) AS n, sum(v) AS a, last(i ORDER BY yes) AS b FROM t WHERE f > -50 GROUP BY k, s",
     "SELECT many, count(*) AS n FROM t GROUP BY many",
     "SELECT many, sum(v) AS a, arg_min(i, yes) AS b, median(f) AS c FROM t GROUP BY many",
-    "SELECT r, count(*) AS n FROM t WHERE i < 9000 GROUP BY r",
+    "SELECT r, count(*) AS n FROM t WHERE i < 2000 GROUP BY r",
     "SELECT DISTINCT k, yes FROM t",
     "SELECT k, sum(v) AS a FROM t GROUP BY k ORDER BY a DESC, k LIMIT 3",
     "SELECT many, count(*) AS n FROM t GROUP BY many ORDER BY many LIMIT 20",
     "SELECT i, s, l FROM t WHERE i % 101 = 7",
     "SELECT i, f FROM t ORDER BY f DESC, i LIMIT 50",
-    "SELECT a.k, count(*) AS n, sum(b.v) AS c FROM t a JOIN t b ON a.i = b.many WHERE a.i < 5000 GROUP BY a.k",
+    "SELECT a.k, count(*) AS n, sum(b.v) AS c FROM t a JOIN t b ON a.i = b.many WHERE a.i < 2000 GROUP BY a.k",
 };
 
 // Cuts the largest batch into batches of 0, 1, 2, 5 ... rows. The others stay as they are, and so does the order.
@@ -71,7 +71,7 @@ Table Uneven(const Table& table) {
   const auto large = std::ranges::max_element(table.batches(), {}, [](const Batch& batch) { return batch.num_rows(); });
   std::vector<uint64_t> sizes{0};
   sizes.insert(sizes.end(), 40, 1);
-  sizes.insert(sizes.end(), {2, 5, 0, 211, 0, 0, 1000, 64, 3000, 0});
+  sizes.insert(sizes.end(), {2, 5, 0, 211, 0, 0, 1000, 64, 1500, 0});
   const auto small = std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
   if (small >= large->num_rows()) throw std::runtime_error("the largest batch has only " + std::to_string(large->num_rows()) + " rows");
   sizes.insert(sizes.end(), {large->num_rows() - small, 0});
@@ -87,7 +87,8 @@ Table Uneven(const Table& table) {
   return Table::FromBatches(table.schema(), std::move(batches));
 }
 
-// With small steps several threads share a batch. Otherwise only one of more than 32,768 rows is shared.
+// How many rows a step takes: several small batches, or with fewer rows than a batch only a part of it, so that threads
+// share the batch.
 struct Steps {
   explicit Steps(uint64_t rows) { ReadAheadSettings().step_rows = rows; }
   ~Steps() { ReadAheadSettings().step_rows = before; }
@@ -96,7 +97,10 @@ struct Steps {
 
 class Answers {
  public:
-  Answers() : rows_(main_.Sql(kRows).Collect()) { main_.RegisterTable("t", rows_); }
+  Answers() : rows_(main_.Sql(kRows).Collect()) {
+    main_.RegisterTable("t", rows_);
+    for (const auto& sql : kQueries) want_.push_back(main_.Sql(sql).Collect());
+  }
 
   void Compare(const std::string& name, const Table& table, RuntimeOptions options, uint64_t limit) {
     if (table.num_rows() != rows_.num_rows()) throw std::runtime_error(name + " has other rows");
@@ -105,9 +109,10 @@ class Answers {
       Session session(runtime, limit);
       session.RegisterTable("t", table);
       const auto registered = runtime->stats().imported_logical_bytes;
-      for (const auto& sql : kQueries) {
+      for (size_t q = 0; q < kQueries.size(); ++q) {
+        const auto& sql = kQueries[q];
         Session check(runtime_, 512 << 20);
-        check.RegisterTable("want", main_.Sql(sql).Collect());
+        check.RegisterTable("want", want_[q]);
         check.RegisterTable("got", session.Sql(sql).Collect());
         const auto other = check.Sql("SELECT (SELECT count(*) FROM (SELECT * FROM got EXCEPT ALL SELECT * FROM want) a) + "
                                      "(SELECT count(*) FROM (SELECT * FROM want EXCEPT ALL SELECT * FROM got) b) AS n").Collect();
@@ -124,6 +129,7 @@ class Answers {
   const std::shared_ptr<Runtime> runtime_ = MakeTestRuntime({1, 1, uint64_t{1} << 30});
   Session main_{runtime_, 512 << 20};
   const Table rows_;
+  std::vector<Table> want_;
 };
 }  // namespace
 
@@ -134,6 +140,7 @@ int main() {
     const auto uneven = Uneven(answers.rows()), thousands = InBatchesOf(1000, answers.rows(), 1);
     for (const size_t threads : {1, 8}) {
       const RuntimeOptions options{threads, 1, uint64_t{1} << 30};
+      const Steps large(3500);
       answers.Compare("batches of 97 rows", InBatchesOf(97, answers.rows()), options, 256 << 20);
       answers.Compare("batches of 1,000 rows", thousands, options, 256 << 20);
       answers.Compare("uneven batches", uneven, options, 256 << 20);
