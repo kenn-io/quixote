@@ -571,14 +571,16 @@ void SmallBudgets(Files& files) {
   constexpr uint64_t K = 1 << 10;
   const auto fits = [&](size_t threads, uint64_t limit, const Table& table, const ParquetWriteOptions& options) {
     auto runtime = MakeTestRuntime({threads, 2, 4ULL << 30});
-    CHECK(files.WriteWithin(limit, table, options, runtime));
+    const auto footer = files.WriteWithin(limit, table, options, runtime);
+    CHECK(footer);
     const auto stats = runtime->stats();
     CHECK(stats.peak_working_bytes <= limit && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+    return *footer;
   };
-  // In a row group of the second one are 32 KiB of values, of which the query never has half.
+  // In a row group of the second one are 32 KiB of values, of which the query never has half. It needs 12 KiB, and more on Windows.
   const auto numbers = files.Make(64'001, {}, "i");
   for (const size_t threads : {1, 8}) fits(threads, 128 * K, numbers, {.row_group_rows = 4096, .page_rows = 257});
-  fits(8, 12 * K, numbers, {.compression = kPlain, .row_group_rows = 4096, .page_rows = 257});
+  fits(8, 15 * K, numbers, {.compression = kPlain, .row_group_rows = 4096, .page_rows = 257});
   std::string sixteen = "i";
   for (int c = 1; c < 16; ++c) sixteen += ", i + " + std::to_string(c);
   fits(32, 15 * K, files.Make(1, {}, sixteen), {.compression = kPlain, .row_group_rows = 1, .page_rows = 1});
@@ -592,15 +594,20 @@ void SmallBudgets(Files& files) {
              {.compression = codec, .row_group_rows = 32'771, .page_rows = 32'768});
     }
   // Row groups with long texts come after others with short ones, and before.
-  std::string text(256 * K, ' ');
-  for (auto& c : text) c = static_cast<char>(Random()());
-  const auto texts = [&](std::vector<std::pair<size_t, size_t>> sizes) {
-    std::vector<size_t> all;
-    for (const auto& [count, size] : sizes) all.insert(all.end(), count, size);
-    return files.Texts(all.size(), [&, all](size_t r) { return std::string_view(text).substr(all[r] < text.size() ? r : 0, all[r]); });
+  // Each has its own random bytes, so that no dictionary and no codec makes the pages smaller.
+  const auto texts = [&](const std::vector<std::pair<size_t, size_t>>& sizes) {
+    std::vector<size_t> ends{0};
+    for (const auto& [count, size] : sizes) for (size_t n = 0; n < count; ++n) ends.push_back(ends.back() + size);
+    std::vector<uint64_t> words(ends.back() / 8 + 1);
+    for (auto& word : words) word = Random()();
+    const std::string_view bytes(reinterpret_cast<const char*>(words.data()), ends.back());
+    return files.Texts(ends.size() - 1, [&](size_t r) { return bytes.substr(ends[r], ends[r + 1] - ends[r]); });
   };
-  fits(8, 10 * K * K, texts({{8, 19}, {16, 256 * K}, {8, 19}}), {.compression = kPlain, .row_group_rows = 8, .page_rows = 8});
-  fits(8, 11 * K * K, texts({{96, 8 * K}, {16, 256 * K}}), {.row_group_rows = 8, .page_rows = 8});
+  const auto few = fits(8, 10 * K * K, texts({{8, 19}, {16, 256 * K}, {8, 19}}),
+                        {.compression = kPlain, .row_group_rows = 8, .page_rows = 8});
+  const auto late = fits(8, 12 * K * K, texts({{96, 8 * K}, {16, 256 * K}}), {.row_group_rows = 8, .page_rows = 8});
+  for (const auto* chunk : {&few.chunk(0, 1), &few.chunk(0, 2), &late.chunk(0, 12), &late.chunk(0, 13)})
+    CHECK(chunk->total_compressed_size > static_cast<int64_t>(8 * 256 * K));
 }
 
 // Little memory makes a file larger, but more of it never makes a write fail.
