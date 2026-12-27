@@ -281,6 +281,19 @@ def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
     ])
 
 
+def test_short_rounds_agree_by_their_measured_times(data: Path):
+    # 4.95% apart. In whole milliseconds it would be 5.2%, and the page would ask for a round that whole_set.py does not measure.
+    for number, total_ms in enumerate((231.495, 242.954, 238.298), 1):
+        directory = round_of(data, number=number)
+        path = directory / result_name("polars", 64, WARM_SESSION)
+        report = json.loads(path.read_text())
+        for query in report["queries"]:
+            query.update(median_ms=total_ms / 22, samples_ms=[total_ms / 22] * 3)
+        path.write_text(json.dumps({**report, "total_median_ms": total_ms}))
+        change(directory, lambda suite: next(r for r in suite["runs"] if r["result"] == path.name).update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    assert publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] == 0.238
+
+
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     mini = whole_set.Machine("ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12,), ("tpch-100",), 0.5)
     monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("mini", 24): mini})
@@ -767,7 +780,7 @@ def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data
     describe(data, "old", extra='older = "older.json"\n')
     text = (data / "published.toml").read_text()
     chdb = lambda: publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["chdb"]["threads"]["64"]["rounds_s"]
-    assert sorted(chdb()) == [2.64, 2.662, 2.666, 2.693]
+    assert sorted(chdb()) == [2.64, 2.662, 2.6664, 2.6928]
     report = data / "old" / "chdb-64t.json"
     report.write_text(report.read_text() + " ")
     with pytest.raises(ValueError, match="does not say whether"):
@@ -784,7 +797,7 @@ def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data
     entries = json.loads((data / "older.json").read_text())
     next(e for e in entries["results"] if "polars" in e["file"]).pop("set_aside")
     (data / "older.json").write_text(json.dumps(entries))
-    assert sorted(chdb()) == [2.64, 2.666, 2.693]
+    assert sorted(chdb()) == [2.64, 2.6664, 2.6928]
     # Nor does what the suite recorded beside it.
     assert "chdb" not in publish.collect(data)["reads"]["tpch-100/warm-session"]
 

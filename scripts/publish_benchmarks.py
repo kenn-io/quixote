@@ -208,7 +208,7 @@ def _pool(rounds: list[dict], disk: list[int | None]) -> dict:
         disk = [sum(reads) if None not in reads else None
                 for r in rounds for reads in zip(*(q["disk_read_bytes"] for q in r["queries"]))]
     peaks = [q["peak_working_bytes"] for r in rounds for q in r["queries"] if q.get("peak_working_bytes")]
-    return {"total_s": round(sum(medians.values()) / 1e3, 3), "rounds_s": [round(r["total_median_ms"] / 1e3, 3) for r in rounds],
+    return {"total_s": round(sum(medians.values()) / 1e3, 3), "rounds_s": [round(r["total_median_ms"] / 1e3, 6) for r in rounds],
             "queries_ms": medians,
             **({"register_s": round(sum(map(median, registering.values())) / 1e3, 3)} if all(registering.values()) else {}),
             **({"disk_bytes": round(sum(disk) / len(disk))} if disk and None not in disk else {}),
