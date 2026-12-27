@@ -5039,6 +5039,16 @@ namespace {
 // row is compared with.
 enum class SubqueryUse { Value, Existence, Comparison };
 
+// Whether there is an aggregate in an expression, a table or a query, in any place and at any depth.
+template <class Node>
+bool HasAggregateAnywhere(const Node& node) {
+  detail::CheckStack(node.nesting);
+  bool found = false;
+  if constexpr (std::same_as<Node, ExprAst>) found = IsAggregateCall(node);
+  if (!found) ForEachPartOf(node, [&](const auto& part) { found = found || HasAggregateAnywhere(part); });
+  return found;
+}
+
 // Whether the functions below can answer a correlated subquery by joining on the equalities in
 // its WHERE. They evaluate its SELECT list from its own rows alone.
 bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vector<ColumnRef>& own,
@@ -5056,8 +5066,14 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
       })) {
     return false;
   }
-  if (use == SubqueryUse::Existence) {  // nothing reads the SELECT list
-    return !sel.having && std::ranges::all_of(sel.items, [](const auto& it) { return it.exclude.empty() && it.replace.empty(); });
+  if (use == SubqueryUse::Existence) {
+    // Nothing reads the SELECT list. But an aggregate in a subquery there can belong to this query and make a total of it,
+    // with a row for each outer row. That is rare, so nobody asks here to which query one belongs.
+    const auto nested = [](const ExprAst& e) {
+      return AnyPart(e, [](const ExprAst& part) { return part.subquery && HasAggregateAnywhere(*part.subquery); });
+    };
+    return !sel.having && std::ranges::all_of(sel.items, [](const auto& it) { return it.exclude.empty() && it.replace.empty(); }) &&
+           std::ranges::none_of(sel.items, nested, &SelectItemAst::expr) && std::ranges::none_of(sub.order_by, nested, &OrderAst::expr);
   }
   bool aggregate = sel.having.has_value();
   for (const auto& it : sel.items) aggregate = aggregate || ContainsAggregate(it.expr);
@@ -5072,42 +5088,6 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
   };
   return std::ranges::all_of(sel.items, [&](const auto& it) { return own_rows(it.expr); }) &&
          (!sel.having || own_rows(*sel.having));
-}
-
-// Whether a query without GROUP BY, with the tables `own`, has an aggregate in its SELECT list or ORDER BY. It then gives one
-// row, whatever it reads. The aggregate can stand in a subquery there, and read `outer` too: it belongs to the nearest query
-// that has one of its columns.
-bool IsTotal(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by, const std::vector<ColumnRef>& own,
-             const std::vector<ColumnRef>& outer) {
-  auto scope = own;
-  scope.insert(scope.end(), outer.begin(), outer.end());
-  // As in DuckDB, what IN or ANY compares with a subquery counts as a part of that subquery.
-  const auto names_own = [&](const auto& self, const ExprAst& e) -> bool {
-    detail::CheckStack(e.nesting);
-    if (e.kind == ExprKind::Column || e.subquery) return !e.subquery && ScopeHas(own, e);
-    bool names = false;
-    ForEachPart(e, [&](const ExprAst& part) { names = names || self(self, part); });
-    return names;
-  };
-  bool found = false;
-  std::optional<Position> unclear;
-  const auto look = [&](const ExprAst& e) {
-    found = found || ContainsAggregate(e);
-    ForEachSubquery(e, [&](const ExprAst& ast) {
-      if (found) return;
-      ForEachOuterAggregate(st, ast.subquery, scope, [&](const ExprAst& aggregate, bool certain) {
-        if (!names_own(names_own, aggregate)) return;
-        if (certain) found = true;
-        else unclear = aggregate.pos;
-      });
-    });
-  };
-  for (const auto& it : sel.items) look(it.expr);
-  for (const auto& o : order_by) look(o.expr);
-  if (!found && unclear)
-    Fail(*unclear, "it is not clear to which query this aggregate belongs, because a subquery around it reads an outer query in WITH or FROM",
-         ErrorCode::NotImplemented);
-  return found;
 }
 
 // While a subquery in ON is planned: the columns of `rel` that are not in that join have no name.
@@ -5491,7 +5471,9 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   // Outer references are bound once, here; every later step binds them by physical name.
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), *own, rel.columns);
   // As in ordinary SELECT, an aggregate in the select list or ORDER BY makes one global group.
-  const bool ungrouped_aggregate = IsTotal(st, sel, sub.order_by, *own, rel.columns);
+  bool ungrouped_aggregate = false;
+  for (const auto& it : sel.items) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(it.expr);
+  for (const auto& o : sub.order_by) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(o.expr);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, *own, rel.columns);
   Relation inner = joinable.PlanRows(split.inner_only);
@@ -6087,7 +6069,9 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
   }
 
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), *own, rel.columns);
-  const bool ungrouped_aggregate = IsTotal(st, sel, sub.order_by, *own, rel.columns);
+  bool ungrouped_aggregate = false;
+  for (const auto& it : sel.items) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(it.expr);
+  for (const auto& o : sub.order_by) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(o.expr);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, *own, rel.columns);
   Relation inner = joinable.PlanRows(split.inner_only);

@@ -278,6 +278,47 @@ struct QueryAst {
   std::shared_ptr<const OnScope> on_scope;  // set only by the planner, for a subquery in ON
 };
 
+// Calls `visit` for each part of an expression, a table or a query that has parts itself: an ExprAst, a TableRefAst or a
+// QueryAst. None is left out, wherever it stands.
+template <class Visit>
+struct AstParts {
+  const Visit& visit;
+  void operator()(const ExprAst& expr) const { visit(expr); }
+  void operator()(const TableRefAst& table) const { visit(table); }
+  void operator()(const QueryAst& query) const { visit(query); }
+  void operator()(const OrderAst& order) const { visit(order.expr); }
+  void operator()(const SelectItemAst& item) const { visit(item.expr); }
+  void operator()(const NamedWindowAst& window) const { (*this)(window.spec); }
+  void operator()(const CteAst& cte) const { (*this)(cte.query); }
+  void operator()(const WindowAst& window) const {
+    All(window.partition_by, window.order_by);
+    if (window.frame) All(window.frame->start.offset, window.frame->end.offset);
+  }
+  void operator()(const SetOpAst& set) const { All(set.left, set.right); }
+  void operator()(const ValuesAst& values) const { (*this)(values.rows); }
+  void operator()(const SelectAst& select) const {
+    All(select.distinct_on, select.items, select.from, select.where, select.group_by, select.grouping_sets, select.having, select.windows,
+        select.qualify);
+  }
+  template <class T> void operator()(const std::vector<T>& parts) const { for (const auto& part : parts) (*this)(part); }
+  template <class T> void operator()(const std::shared_ptr<T>& part) const { if (part) (*this)(*part); }
+  template <class T> void operator()(const std::optional<T>& part) const { if (part) (*this)(*part); }
+  template <class... T> void All(const T&... parts) const { ((*this)(parts), ...); }
+};
+template <class Visit>
+void ForEachPartOf(const ExprAst& expr, const Visit& visit) {
+  AstParts<Visit>{visit}.All(expr.args, expr.filter, expr.window, expr.subquery);
+}
+template <class Visit>
+void ForEachPartOf(const TableRefAst& table, const Visit& visit) {
+  AstParts<Visit>{visit}.All(table.left, table.right, table.on, table.subquery, table.func_args, table.at);
+}
+template <class Visit>
+void ForEachPartOf(const QueryAst& query, const Visit& visit) {
+  AstParts<Visit>{visit}.All(query.ctes, query.order_by);
+  std::visit(AstParts<Visit>{visit}, query.body);
+}
+
 struct ExplainAst {
   Position pos{};
   bool analyze = false;

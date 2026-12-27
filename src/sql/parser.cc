@@ -2976,79 +2976,19 @@ class Parser {
 
 namespace {
 
-// The largest `nesting` among the parts of a node.
-struct Deepest {
-  uint32_t value = 0;
-  void Add(const ExprAst& e) { value = std::max(value, e.nesting); }
-  void Add(const OrderAst& o) { Add(o.expr); }
-  void Add(const SelectItemAst& item) { Add(item.expr); }
-  void Add(const NamedWindowAst& w) { Add(w.spec); }
-  void Add(const CteAst& cte) { Add(cte.query); }
-  void Add(const TableRefAst& t) { value = std::max(value, t.nesting); }
-  void Add(const QueryAst& q) { value = std::max(value, q.nesting); }
-  void Add(const WindowAst& w) {
-    Add(w.partition_by);
-    Add(w.order_by);
-    if (!w.frame) return;
-    Add(w.frame->start.offset);
-    Add(w.frame->end.offset);
-  }
-  template <class T> void Add(const std::vector<T>& parts) { for (const auto& part : parts) Add(part); }
-  template <class T> void Add(const std::shared_ptr<T>& part) { if (part) Add(*part); }
-  template <class T> void Add(const std::optional<T>& part) { if (part) Add(*part); }
-};
-
 template <class Node>
-void SetFrom(Node& node, const Deepest& parts) {
-  node.nesting = parts.value + 1;
+void SetFromParts(Node& node) {
+  uint32_t deepest = 0;
+  ForEachPartOf(node, [&](const auto& part) { deepest = std::max(deepest, part.nesting); });
+  node.nesting = deepest + 1;
   if (node.nesting > detail::DepthLimit(kMaxNesting)) Fail(node.pos, "SQL nesting depth exceeds limit");
 }
 
 }  // namespace
 
-void SetNesting(ExprAst& expr) {
-  Deepest parts;
-  parts.Add(expr.args);
-  parts.Add(expr.filter);
-  parts.Add(expr.window);
-  parts.Add(expr.subquery);
-  SetFrom(expr, parts);
-}
-
-void SetNesting(TableRefAst& table) {
-  Deepest parts;
-  parts.Add(table.left);
-  parts.Add(table.right);
-  parts.Add(table.on);
-  parts.Add(table.subquery);
-  parts.Add(table.func_args);
-  parts.Add(table.at);
-  SetFrom(table, parts);
-}
-
-void SetNesting(QueryAst& query) {
-  Deepest parts;
-  parts.Add(query.ctes);
-  parts.Add(query.order_by);
-  if (const auto* set = std::get_if<SetOpAst>(&query.body)) {
-    parts.Add(set->left);
-    parts.Add(set->right);
-  } else if (const auto* values = std::get_if<ValuesAst>(&query.body)) {
-    parts.Add(values->rows);
-  } else {
-    const auto& select = std::get<SelectAst>(query.body);
-    parts.Add(select.distinct_on);
-    parts.Add(select.items);
-    parts.Add(select.from);
-    parts.Add(select.where);
-    parts.Add(select.group_by);
-    parts.Add(select.grouping_sets);
-    parts.Add(select.having);
-    parts.Add(select.windows);
-    parts.Add(select.qualify);
-  }
-  SetFrom(query, parts);
-}
+void SetNesting(ExprAst& expr) { SetFromParts(expr); }
+void SetNesting(TableRefAst& table) { SetFromParts(table); }
+void SetNesting(QueryAst& query) { SetFromParts(query); }
 
 void ExprList::ReleaseDeep() noexcept {
   constexpr uint32_t kRecurse = 32;  // what may be left to the destructors of the elements

@@ -857,14 +857,6 @@ inline ExprAst& OwnFilter(ExprAst& ast) {
   return *ast.filter;
 }
 
-// Calls `f` for each expression that has a subquery, down to these and not inside them.
-template <class F>
-void ForEachSubquery(const ExprAst& ast, const F& f) {
-  detail::CheckStack(ast.nesting);
-  if (ast.subquery) f(ast);
-  ForEachPart(ast, [&](const ExprAst& part) { ForEachSubquery(part, f); });
-}
-
 // Whether an expression, or one that ForEachPart finds in it, is what `is` looks for.
 template <class Is>
 bool AnyPart(const ExprAst& ast, const Is& is) {
@@ -968,11 +960,6 @@ using ReplaceOuter = std::function<std::optional<ExprAst>(const ExprAst&, size_t
 using NoteUnclear = std::function<void(const ExprAst&)>;
 std::shared_ptr<QueryAst> ReplaceOuterParts(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
                                             const ReplaceOuter& replace, const NoteUnclear& unclear = {});
-// Calls `f` for the aggregates in a subquery that belong to a query around it, with the columns `outer`. The columns that an
-// aggregate names itself decide that, and not those in a subquery of its argument or FILTER. `f` also gets whether that is
-// certain. It is not if the columns of a FROM around the aggregate are not known.
-void ForEachOuterAggregate(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer,
-                           const std::function<void(const ExprAst& aggregate, bool certain)>& f);
 // A subquery whose subqueries read the query with the columns `outer` around it: these columns have their physical names
 // in there now. Without such reads it is the same one. Fails for an aggregate that belongs to that query. `lateral` is as
 // for OuterScope.
