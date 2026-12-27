@@ -87,7 +87,7 @@ def ask_one(file, table, expression, f, kind, works, rows):
     All rows together fail, where some are beside a NULL, and each of these rows alone."""
     bad = [i for i, a, b in rows if None not in (a, b) and f(a, b) is None]
     for where in ["", *(f" WHERE i = {i}" for i in file.random.sample(bad, min(6, len(bad))))] if bad else []:
-        file.error(f"SELECT {expression} AS x FROM {table}{where}", MESSAGES.get(expression, "overflow"))
+        file.refused("Invalid", MESSAGES.get(expression, "overflow"), f"SELECT {expression} AS x FROM {table}{where}")
     good = [(i, a, b) for i, a, b in rows if None in (a, b) or f(a, b) is not None]
     for some, keep in (("", 10), (" AND i % 10 < 7", 7)):
         file.query(f"SELECT i, {expression} AS x FROM {table} WHERE {works}{some} ORDER BY i", ["i int64", f"x {kind}"], [(i, value(f, a, b)) for i, a, b in good if i % 10 < keep])
