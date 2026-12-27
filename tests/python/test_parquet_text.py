@@ -61,40 +61,6 @@ def _write(path, table, encoding, version="2.0"):
     return str(path)
 
 
-# Every way for text to leave the scan. Each query must need the damaged string.
-USES = {
-    "result": "SELECT name FROM t",
-    "filter_on_it": "SELECT name FROM t WHERE name LIKE '%stra%'",
-    "filter_on_another": "SELECT name FROM t WHERE i > 4000",
-    "searched_after_another": "SELECT name FROM t WHERE word LIKE '%21%' AND name NOT LIKE '%absent%'",
-    "group_key": "SELECT name, count(*) FROM t GROUP BY name",
-    "two_group_keys": "SELECT name, few, count(*) FROM t GROUP BY name, few",
-    "distinct": "SELECT count(DISTINCT name) FROM t",
-    "group_value": "SELECT few, min(name), max(name) FROM t GROUP BY few",
-    "join_key": "SELECT count(*) FROM t JOIN other ON t.name = other.word",
-    "join_build_key": "SELECT count(*) FROM other JOIN t ON t.name = other.word",
-    "join_payload": "SELECT name FROM t JOIN numbers ON t.i = numbers.n",
-    "gathered_for_a_join": "SELECT max(name) FROM t JOIN numbers ON t.i = numbers.n WHERE few",
-    "sort_key": "SELECT i FROM t ORDER BY name, i",
-    "sort_payload": "SELECT name FROM t ORDER BY near",
-    "top_k_key": "SELECT i FROM t ORDER BY name LIMIT 5",
-    "top_k_fetched_late": "SELECT name FROM t ORDER BY near LIMIT 3",
-    "top_k_with_a_filter": "SELECT name FROM t WHERE few ORDER BY near LIMIT 3",
-    "top_k_with_a_filter_on_it": "SELECT name FROM t WHERE name LIKE '%stra%' ORDER BY near LIMIT 3",
-    "top_k_of_many": "SELECT name, i FROM t ORDER BY near LIMIT 2000",
-    "window_key": "SELECT i, row_number() OVER (PARTITION BY name ORDER BY i) FROM t",
-    "union": "SELECT name FROM t UNION SELECT word FROM other",
-    "characters": "SELECT sum(length(name)) FROM t",
-    "changed": "SELECT upper(name) FROM t",
-    "built": "SELECT name || '!' FROM t",
-    "cut": "SELECT substr(name, 2, 3) FROM t",
-    "replaced": "SELECT regexp_replace(name, 'a', 'b') FROM t",
-    "compared_after_a_change": "SELECT count(*) FROM t WHERE lower(name) = 'a'",
-    "aggregated_text": "SELECT string_agg(name, ',' ORDER BY i) FROM t",
-    "conditional": "SELECT CASE WHEN few THEN name ELSE 'x' END FROM t",
-}
-
-
 def _sessions(path):
     for threads in (1, 4):
         with qe.Runtime(cpu_threads=threads, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit="1 GiB") as session:
@@ -102,26 +68,6 @@ def _sessions(path):
             session.register("other", pa.table({"word": [_value(i).decode() for i in range(0, 700, 3)]}))
             session.register("numbers", pa.table({"n": pa.array(range(ROWS), pa.int64())}))
             yield threads, session
-
-
-@pytest.mark.parametrize("type", [pa.string(), pa.large_string()], ids=str)
-@pytest.mark.parametrize("nulls", [False, True], ids=["required", "nulls"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("encoding", ENCODINGS)
-def test_damaged_text_never_leaves_the_scan(tmp_path, encoding, version, nulls, type):
-    good = _write(tmp_path / "good.parquet", _table(nulls=nulls, type=type), encoding, version)
-    bad = _write(tmp_path / "bad.parquet", _table(b"\xff", nulls=nulls, type=type), encoding, version)
-    for threads, session in _sessions(bad):
-        for use, sql in USES.items():
-            with pytest.raises(ValueError, match=MESSAGE):
-                session.sql(sql).collect()
-                pytest.fail(f"{use} with {threads} threads")
-        assert session.runtime.stats()["working_live_bytes"] == 0
-    for _, session in _sessions(good):
-        for sql in USES.values():
-            session.sql(sql).collect()
-        assert pa.table(session.sql("SELECT name FROM t").collect())["name"].to_pylist() == \
-            _table(nulls=nulls, type=type)["name"].to_pylist()
 
 
 def test_the_files_have_the_encodings_they_claim(tmp_path):

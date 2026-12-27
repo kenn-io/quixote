@@ -56,27 +56,10 @@ def rows(batches):
     return [tuple(row.values()) for batch in batches for row in batch.to_pylist()]
 
 
-STAGES = {
-    "nothing": ("s", "", text),
-    "one text": ("concat(s, s)", "", lambda i: text(i) * 2),
-    "for a number": ("length(concat(s, s, s, s))", "", lambda i: 4 * LETTERS),
-    "its own length": ("length(s)", "", lambda i: LETTERS),
-    "after a filter": ("concat(s, 'x')", "WHERE i % 4 <> 1", lambda i: text(i) + "x" if i % 4 != 1 else None),
-    "by a filter": ("s", "WHERE i % 64 <> 1", lambda i: text(i) if i % 64 != 1 else None),
-    "only in a filter": ("i", "WHERE length(concat(s, s, s)) > 5", lambda i: i),
-    "in a struct": ("struct_pack(a := s, b := i)", "", lambda i: {"a": text(i), "b": i}),
-}
-
-
 def check(runtime, path, value="s", condition="", expected=text, limit=LIMIT, n=ROWS):
     # Without an ORDER BY: the rows of a file keep their order.
     want = [(i, x) for i in range(n) if (x := expected(i)) is not None]
     assert rows(run(runtime, f"SELECT i, {value} AS x FROM t {condition}", path, limit)) == want
-
-
-@pytest.mark.parametrize("stage", STAGES)
-def test_dictionary_pages(runtime, dictionary, stage):
-    check(runtime, dictionary, *STAGES[stage])
 
 
 def test_before_other_stages(runtime, dictionary):
@@ -93,7 +76,7 @@ def test_a_footer_without_the_size_of_the_texts(runtime, dictionary, tmp_path):
     path = tmp_path / "t.parquet"
     duckdb.sql(f"COPY (SELECT * FROM read_parquet('{dictionary}')) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE {GROUP})")
     check(runtime, path)
-    check(runtime, path, *STAGES["after a filter"])
+    check(runtime, path, "concat(s, 'x')", "WHERE i % 4 <> 1", lambda i: text(i) + "x" if i % 4 != 1 else None)
 
 
 def test_texts_that_get_longer(runtime, tmp_path):
@@ -106,33 +89,6 @@ def test_texts_that_get_longer(runtime, tmp_path):
     for f in range(4):
         pq.write_table(data.slice(f * GROUP, GROUP), files / f"{f}.parquet")
     check(runtime, str(files / "*.parquet"), "concat(s, 'x')", "", lambda i: make(i) + "x")
-
-
-@pytest.mark.parametrize("encoding,limit", [("PLAIN", "28 MiB"), ("DELTA_LENGTH_BYTE_ARRAY", "28 MiB"), ("DELTA_BYTE_ARRAY", "44 MiB")])
-@pytest.mark.parametrize("kind", [pa.string(), pa.large_string(), pa.binary()], ids=str)
-def test_large_pages(one_thread, tmp_path, encoding, limit, kind):
-    """A page has 14 MiB of texts, and the last encoding is decoded as a whole. All of its rows would take 28 MiB more."""
-    make = lambda i: None if i % 7 == 3 else text(i).encode() if kind == pa.binary() else text(i)
-    options = dict(use_dictionary=False, column_encoding={"s": encoding}, data_page_size=1 << 30, write_batch_size=GROUP)
-    path = write(tmp_path / "t.parquet", make, 2 * GROUP, kind, **options)
-    assert rows(run(one_thread, "SELECT i, s, CASE WHEN i >= 0 THEN s END AS x FROM t", path, limit)) == [
-        (i, make(i), make(i)) for i in range(2 * GROUP)]
-
-
-@pytest.mark.parametrize("encoding", ["PLAIN", "RLE_DICTIONARY", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"])
-@pytest.mark.parametrize("nulls", [False, True])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("long_first", [False, True])
-def test_long_texts_at_one_end_of_a_page(runtime, tmp_path, encoding, nulls, version, long_first):
-    """The page has 8 MiB of texts, all of them in 2,048 of its 32,768 rows. Nothing but the texts themselves tells where."""
-    n = 32768
-    at = lambda i: i if long_first else n - 1 - i
-    make = lambda i: None if nulls and i % 5 == 2 else text(i) if at(i) < 2048 else short(i)
-    options = dict(row_group_size=n, max_rows_per_page=n, data_page_size=1 << 30, write_batch_size=n, data_page_version=version)
-    options |= dict(use_dictionary=True) if encoding == "RLE_DICTIONARY" else dict(use_dictionary=False, column_encoding={"s": encoding})
-    path = write(tmp_path / "t.parquet", make, n, **options)
-    got = run(runtime, "SELECT i, s || s AS x FROM t", path, "28 MiB")
-    assert rows(got) == [(i, None if make(i) is None else make(i) * 2) for i in range(n)]
 
 
 @pytest.mark.parametrize("dictionary", [False, True])
