@@ -2,7 +2,10 @@
 #pragma once
 
 #include <cstring>
+#include <functional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "batch.h"
 #include "utf8.h"
@@ -42,4 +45,38 @@ inline std::string ShowRow(const Batch& batch, uint64_t row) {
     text += (c ? " | " : "") + Show(Columns(batch)[c], batch.schema().fields[c].type, row);
   return text;
 }
+
+// The rows of many batches as three numbers, for tests that only ask whether two results are the same.
+struct RowSums {
+  uint64_t rows = 0, sum = 0, ordered = 0;  // `sum` is the same for the same rows in another order.
+  static uint64_t Mix(uint64_t hash, uint64_t word) {
+    hash = (hash ^ word) * 0x9e3779b97f4a7c15;
+    return hash ^ hash >> 32;
+  }
+  void Add(const Batch& batch) {
+    std::vector<uint64_t> hashes(batch.num_rows());
+    for (size_t c = 0; c < Columns(batch).size(); ++c) {
+      const auto& column = Columns(batch)[c];
+      const auto& type = batch.schema().fields[c].type;
+      const bool words = !type.has_byte_offsets() && !type.is_nested() && type != Type::Boolean;
+      const size_t width = !words ? 0 : column.value_width ? column.value_width : ValueBitWidth(type) / 8;
+      for (uint64_t row = 0; row < hashes.size(); ++row) {
+        const auto index = column.offset + row;
+        auto& hash = hashes[row];
+        if (column.validity.size() && !ShownBit(column.validity, index)) hash = Mix(hash, 1);
+        else if (type.has_byte_offsets()) hash = Mix(hash, std::hash<std::string_view>()(*StringAt(column, row)) | 2);
+        else if (!words) hash = Mix(hash, std::hash<std::string>()(Show(column, type, row)) | 2);
+        else {
+          __int128_t value = 0;
+          std::memcpy(&value, column.values.data() + index * width, width);
+          value = value << (128 - 8 * width) >> (128 - 8 * width);
+          hash = Mix(Mix(hash, static_cast<uint64_t>(value)), static_cast<uint64_t>(value >> 64) ^ 4);
+        }
+      }
+    }
+    rows += hashes.size();
+    for (const auto hash : hashes) sum += Mix(hash, 8), ordered = Mix(ordered, hash);
+  }
+  bool SameRows(const RowSums& other) const { return rows == other.rows && sum == other.sum; }
+};
 }  // namespace quixote::detail

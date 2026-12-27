@@ -1,0 +1,43 @@
+# btrim is trim, as in PostgreSQL. DuckDB does not have it.
+skipif duckdb
+query
+SELECT btrim('xxhixx', 'x') AS a, btrim(' pad ') AS b
+----
+a utf8  b utf8
+hi      pad
+
+# A subscript of a NULL without a type is a NULL. DuckDB has a type for such a NULL.
+skipif duckdb
+query
+SELECT NULL[1] AS a, array_extract(NULL, 1) AS b, NULL[1:2] AS c
+----
+a utf8  b utf8  c utf8
+NULL    NULL    NULL
+
+# The padding of md5 changes at 55, 56 and 64 bytes.
+query
+SELECT n, md5(repeat('z', n)) AS a FROM (VALUES (55), (56), (63), (64), (65), (119), (120), (100000)) v(n) ORDER BY n
+----
+n int64  a utf8
+55       b687791f373f9a09b6f18a1d845aecbf
+56       fa2cae340242b29bd7ded21c7bc11da1
+63       cac9376765157678c96c250aee8ffb87
+64       3ecc49f9d9d6c263b4f0de7fc3f38aed
+65       2923dd566a757405460e90fb77082a23
+119      caf43ee6c9defaeccfc1d7c24647646e
+120      3ef532159716ecfb9117f56f4ead4fb6
+100000   c8a63b8dc8a30221a1fa4804e6dcd9bf
+
+# A text that is NULL hides an error in the separator. DuckDB computes the separator in any case.
+skipif duckdb
+query
+SELECT string_split(CASE WHEN i = 1 THEN 'a1b' END, (1 // (i - 2))::VARCHAR) AS x FROM (VALUES (2), (5)) v(i) ORDER BY i
+----
+x list<item: utf8>
+NULL
+NULL
+
+statement error Invalid
+SELECT string_split(CASE WHEN i = 1 THEN 'a1b' END, (1 // (i - 1))::VARCHAR) AS x FROM (VALUES (1)) v(i)
+----
+division
