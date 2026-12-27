@@ -74,6 +74,23 @@ city utf8  visits int64
 Oslo       5
 
 query
+SELECT (SELECT max(visits.shop)) + row_number() OVER () AS n FROM visits GROUP BY ALL
+----
+n int64
+4
+
+# DuckDB refuses GROUPING() with GROUP BY ALL.
+skipif duckdb
+query
+SELECT shop, (SELECT grouping(visits.shop)) AS g, count(*) AS visits FROM visits GROUP BY ALL ORDER BY shop
+----
+shop int32  g int64  visits int64
+1           0        2
+2           0        1
+3           0        1
+NULL        0        1
+
+query
 SELECT (SELECT max(rent) FROM shops) AS most, count(*) AS visits FROM visits WHERE id > 9 GROUP BY ALL
 ----
 most decimal128(6, 2)  visits int64
