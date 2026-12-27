@@ -88,15 +88,6 @@ void OnlyTheBestGroupsAreLookedUp(const std::shared_ptr<Runtime>& runtime) {
        " GROUP BY boss.id, boss.name, boss.office, worker.shift ORDER BY n DESC, boss.id DESC, worker.shift LIMIT 3", {}, {{3, 256}}}});
 }
 
-// LIMIT 1 for each outer row keeps one row for each in memory if there are many to choose from.
-void OneRowOfManyIsKept(const std::shared_ptr<Runtime>& runtime) {
-  Session session(runtime, 128 << 20);
-  Run(session, {"CREATE TABLE t AS SELECT range AS a FROM range(20)", "CREATE TABLE many AS SELECT range AS a, range % 7 AS b FROM range(500)", "CREATE TABLE few AS SELECT range AS a, range % 7 AS b FROM range(50)"});
-  const auto first = [](const std::string& table, const std::string& rest) { return "SELECT * FROM t, LATERAL (SELECT u.a, u.b FROM " + table + " u WHERE u.a <= t.a ORDER BY u.a DESC LIMIT " + rest + ") l"; };
-  Check(session, {{first("many", "1"), {{"window", 0}, {"group [", 1}}}, {first("few", "1"), {{"window", 1}}},
-                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}}});
-}
-
 // Two staff and two accounts belong to the active site, and only they get into the joins. Each table is read once.
 void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -167,6 +158,15 @@ void RangesOfKeys(const std::shared_ptr<Runtime>& runtime, const std::string& fo
   CHECK(session.Sql("SELECT * FROM old_sales, days, customers WHERE old_sales.day = days.day AND old_sales.customer = customers.customer").Collect().num_rows() == 0);
 }
 
+// LIMIT 1 for each outer row keeps one row for each in memory if there are many to choose from.
+void OneRowOfManyIsKept(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t AS SELECT range AS a FROM range(20)", "CREATE TABLE many AS SELECT range AS a, range % 7 AS b FROM range(500)", "CREATE TABLE few AS SELECT range AS a, range % 7 AS b FROM range(50)"});
+  const auto first = [](const std::string& table, const std::string& rest) { return "SELECT * FROM t, LATERAL (SELECT u.a, u.b FROM " + table + " u WHERE u.a <= t.a ORDER BY u.a DESC LIMIT " + rest + ") l"; };
+  Check(session, {{first("many", "1"), {{"window", 0}, {"group [", 1}}}, {first("few", "1"), {{"window", 1}}},
+                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}}});
+}
+
 // EXPLAIN writes a part that a query reads in many places only once, and then its number. Otherwise its text would double with
 // each level.
 void RepeatedPartsHaveANumber(const std::shared_ptr<Runtime>& runtime) {
@@ -195,10 +195,10 @@ int main() {
   RUN(SumsOfASubqueryAreReused(runtime));
   RUN(SettledConditionsLeaveNoFilter(runtime));
   RUN(OnlyTheBestGroupsAreLookedUp(runtime));
-  RUN(OneRowOfManyIsKept(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));
+  RUN(OneRowOfManyIsKept(runtime));
   RUN(RepeatedPartsHaveANumber(runtime));
   CHECK(wrong == 0);
 }
