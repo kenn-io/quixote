@@ -112,26 +112,21 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
   }
   if (from == Type::Date64() || to == Type::Date64()) {
     constexpr int64_t day_ms = 86400000;
-    result = input;
-    if (from == Type::Date32) result *= day_ms;
+    const auto value = static_cast<int64_t>(input);
     if (to == Type::Date32) {
-      result = input / day_ms - (input % day_ms < 0);
+      result = FloorQuotient(value, day_ms);
       return result >= INT32_MIN && result <= INT32_MAX;
     }
-    int64_t ticks;
-    if (from.id() == TypeId::Timestamp) {
-      // Seconds to milliseconds can overflow; finer units floor.
-      if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), TimeUnit::Milli, ticks)) return false;
-      result = ticks;
-    }
     if (to.id() == TypeId::Timestamp) {
-      if (result < INT64_MIN || result > INT64_MAX ||
-          !ConvertTicks(static_cast<int64_t>(result), TimeUnit::Milli, to.unit(), ticks))
-        return false;
+      int64_t ticks;
+      if (!ConvertTicks(value, TimeUnit::Milli, to.unit(), ticks)) return false;
       result = ticks;
+      return true;
     }
-    // A date has whole days, also one that counts milliseconds.
-    if (to == Type::Date64()) result = Int128(FloorQuotient(static_cast<int64_t>(result), day_ms)) * day_ms;
+    if (to != Type::Date64()) { result = value; return true; }
+    // A date has whole days, also one that counts milliseconds. A time in seconds can be too late for these and its day not.
+    const int64_t ticks_per_day = from == Type::Date32 ? 1 : from.id() == TypeId::Timestamp ? 86400LL * TicksPerSecond(from.unit()) : day_ms;
+    result = Int128(FloorQuotient(value, ticks_per_day)) * day_ms;
     return result >= INT64_MIN && result <= INT64_MAX;
   }
   if (to == Type::Float32) {

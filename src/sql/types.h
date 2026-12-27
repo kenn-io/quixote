@@ -61,5 +61,7 @@ std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target
 
 // Converts a BoundParam to a Quixote Expr literal.
 Expr ParamToExpr(const BoundParam& param);
+// The value of a literal or a typed NULL.
+Value ValueOf(const Expr& literal);
 
 }  // namespace quixote::sql

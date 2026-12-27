@@ -283,6 +283,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::MakeDate:
     case Op::MakeTime:
     case Op::Abs:
+    case Op::Round:
     case Op::Gcd:
     case Op::Lcm:
     case Op::ShiftLeft:

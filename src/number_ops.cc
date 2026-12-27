@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "kernels_ext.h"
+#include "lane_status.h"
 #include "masked_reduce.h"
 #include "simd_filter.h"
 
@@ -183,6 +184,21 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
       return run([](int64_t a, int64_t) { return a < 0 ? static_cast<int64_t>(-static_cast<uint64_t>(a)) : a; },
                  [least](int64_t a, int64_t) { return a < 0 && a == least; });
     case Op::Sign: return run([](int64_t a, int64_t) { return int64_t{a > 0} - int64_t{a < 0}; });
+    case Op::Round: case Op::Trunc: {  // to tens or more, see Bind()
+      if (expr.value < -19) return run([](int64_t, int64_t) { return int64_t{0}; });
+      const Reciprocal tens(static_cast<uint64_t>(DecimalPower(static_cast<int>(-expr.value))));
+      const auto magnitude = [tens, half = expr.op == Op::Round ? tens.divisor / 2 : tens.divisor](int64_t a) {
+        const auto sign = static_cast<uint64_t>(a >> 63), whole = (static_cast<uint64_t>(a) ^ sign) - sign;
+        const auto quotient = tens.Quotient(whole);
+        return (quotient + (whole - quotient * tens.divisor >= half)) * tens.divisor;
+      };
+      const auto value = [magnitude](int64_t a, int64_t) {
+        const auto sign = static_cast<uint64_t>(a >> 63);
+        return static_cast<int64_t>((magnitude(a) ^ sign) - sign);
+      };
+      if (expr.op == Op::Trunc) return run(value);
+      return run(value, [magnitude, greatest = static_cast<uint64_t>(greatest)](int64_t a, int64_t) { return magnitude(a) > greatest + (a < 0); });
+    }
     case Op::BitwiseAnd: return run([](int64_t a, int64_t b) { return a & b; });
     case Op::BitwiseOr: return run([](int64_t a, int64_t b) { return a | b; });
     case Op::BitwiseXor: return run([](int64_t a, int64_t b) { return a ^ b; });
