@@ -417,6 +417,9 @@ is special about some of them.
   on integers (raising on zero or signed-minimum overflow) and floating-point
   division with a zero check on floats and decimals, matching DuckDB. `//` and `%`
   of a `UBIGINT` and a signed number, such as `id // 10`, return a `DECIMAL(20, 0)`.
+- `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
+  gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
+  `floor` and `ceil`, and a wider type for `round` of an unsigned integer.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
