@@ -26,10 +26,10 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-// Stands in for that of the system, so that a read which must not wait gets nothing, as on Linux 5.9 and 5.10.
-namespace { std::atomic<int> gets_nothing = -1; }  // How often that was, or -1.
+// Stands in for that of the system, so that a read which must not wait can get nothing, as on Linux 5.9 and 5.10.
+namespace { std::atomic<unsigned> nothing_each = 0, no_wait_reads = 0; }  // 1: each read gets nothing. 3: each third one. 0: none.
 extern "C" ssize_t preadv2(int file, const iovec* ranges, int count, off_t offset, int flags) {
-  if (gets_nothing >= 0) return ++gets_nothing, 0;
+  if (nothing_each && ++no_wait_reads % nothing_each == 0) return 0;
   return syscall(SYS_preadv2, file, ranges, count, offset, 0, flags);
 }
 #endif
@@ -450,20 +450,23 @@ void AFileReplacedWhileItIsReadKeepsItsRows() {
 #if defined(__linux__)
 // 0 is not the end of the file then. A file that has really become shorter is still an error.
 void AReadThatMustNotWaitGetsNothing() {
-  const Directory folder;
-  const auto paths = Files(folder, 3);
-  gets_nothing = 0;
-  Engine engine;
-  engine.session.RegisterQuery("t", Scan(engine.session, paths));
-  const Planned planned(engine.session, paths.size());
-  CHECK(gets_nothing > 0);
-  const auto path = folder.dir / "shorter";
-  Save(path, ManyGroups(1));
-  auto stream = Scan(engine.session, {path}).Stream({.max_contexts = 1});
-  CHECK(First(*stream.Next()) == 1);
-  fs::resize_file(path, fs::file_size(path) / 2);
-  (void)Fails(ErrorCode::IO, [&] { while (stream.Next()) {} });
-  gets_nothing = -1;
+  for (const unsigned each : {1, 2, 3}) {
+    nothing_each = each;
+    no_wait_reads = 0;
+    const Directory folder;
+    const auto paths = Files(folder, 3);
+    Engine engine;
+    engine.session.RegisterQuery("t", Scan(engine.session, paths));
+    const Planned planned(engine.session, paths.size());
+    CHECK(no_wait_reads >= each);
+    const auto path = folder.dir / "shorter";
+    Save(path, ManyGroups(1));
+    auto stream = Scan(engine.session, {path}).Stream({.max_contexts = 1});
+    CHECK(First(*stream.Next()) == 1);
+    fs::resize_file(path, fs::file_size(path) / 2);
+    (void)Fails(ErrorCode::IO, [&] { while (stream.Next()) {} });
+  }
+  nothing_each = 0;
 }
 #endif
 }  // namespace
