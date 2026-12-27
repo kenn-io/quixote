@@ -92,6 +92,15 @@ SELECT x * -1 FROM (VALUES (CAST(-9223372036854775808 AS BIGINT))) AS v(x)
 ----
 integer overflow: a result of * does not fit into int64
 
+# A NULL has no overflow, whatever the number was that did not fit.
+query
+SELECT TRY_CAST(v AS TINYINT) * CAST(-1 AS TINYINT) AS a, TRY_CAST(v AS TINYINT) - CAST(1 AS TINYINT) AS b, TRY_CAST(v AS INTEGER) + TRY_CAST(v AS INTEGER) AS c, -TRY_CAST(v AS SMALLINT) AS d
+FROM (VALUES (CAST(-9223372036854775808 AS BIGINT)), (5)) AS t(v) ORDER BY 1 NULLS FIRST
+----
+a int8  b int8  c int32  d int16
+NULL    NULL    NULL     NULL
+-5      4       10       -5
+
 # Rows that a condition leaves out do not count, wherever the condition stands.
 query rowsort
 SELECT i, a + b AS sum FROM small WHERE k = 'fits' AND a + b > 0
@@ -110,6 +119,33 @@ SELECT count(*) AS n FROM small WHERE a + b > 0 AND a - b > 0 AND i < 2
 ----
 n int64
 1
+
+# The same holds inside of an OR or a NOT, and beside a cast that could fail as well.
+query
+SELECT i, a + b AS sum FROM small WHERE CAST(CAST(a + b AS VARCHAR) AS INTEGER) > 0 AND k = 'fits'
+----
+i int32  sum int8
+1        127
+
+foreach condition "(a + b > 0 AND k = 'fits') OR i = 9" "NOT (a + b <= 0 OR k <> 'fits')"
+
+# DuckDB computes both sides for all rows.
+skipif duckdb
+query
+SELECT i, a + b AS sum FROM small WHERE ${condition}
+----
+i int32  sum int8
+1        127
+
+endloop
+
+# But a cast that fails is an error for each row that its condition sees.
+# DuckDB tests the second condition first.
+skipif duckdb
+statement error Invalid
+SELECT i FROM small WHERE CAST(k AS INTEGER) + a > 0 AND i > 9
+----
+a string cannot be converted to int32
 
 query
 SELECT i, CASE WHEN k LIKE 'too%' THEN CAST(0 AS TINYINT) ELSE a + b END AS sum FROM small ORDER BY i

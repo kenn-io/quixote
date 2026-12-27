@@ -3391,7 +3391,7 @@ void State::FilterSearch(Context& context, uint32_t count) {
 void State::BindEntryFilters() {
   const auto first = string_filters_.size();
   // An overflow can wait for the conditions behind it only if SelectRows() has them all.
-  if (std::ranges::any_of(predicates_, [](const auto& e) { return OnlyOverflows(*e); })) return;
+  if (std::ranges::any_of(predicates_, [](const auto& e) { return MayOverflow(*e); })) return;
   auto only_column = [&](const BoundExpr& expr) -> std::optional<size_t> {
     std::optional<size_t> only;
     bool one = true;

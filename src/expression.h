@@ -570,8 +570,10 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
-// Whether an integer that overflows is all that can go wrong.
-inline bool OnlyOverflows(const BoundExpr& e) { return !CanFailOnAnyRow(e, Overflow::MayHide) && CanFailOnAnyRow(e); }
+// Whether an integer can overflow in the expression, whether that is all that can go wrong, and the same without that check.
+bool MayOverflow(const BoundExpr&);
+inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }
+std::shared_ptr<const BoundExpr> WithoutOverflow(const BoundExpr&);
 // Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
 // computed only for the rows that take it.
 bool MakesSeries(const BoundExpr&);

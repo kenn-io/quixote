@@ -697,13 +697,21 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   }
   bool failed = errors.failed;
   if (left.errors || right.errors) {
-    const bool eager = null_test || expr.op == Op::And || expr.op == Op::Or;
+    const bool eager = null_test || connects;
+    // An integer that overflows in one operand of AND or OR is no error if the other operand decides alone.
+    const bool conjunction = expr.op == Op::And;
+    const bool hides_left = connects && left.errors && OnlyOverflows(*expr.left);
+    const bool hides_right = connects && right.errors && OnlyOverflows(*expr.right);
+    const auto decides = [&](const Vector& other, uint64_t row) {
+      return !HasError(other, row) && IsValid(other, row) && (ReadLane(other, row) != 0) != conjunction;
+    };
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
       const auto rows = selection ? selection->size() : count;
       for (uint64_t i = 0; i < rows; ++i) {
         const auto row = index(i);
         if ((eager || !validity || bits::GetBit(validity, row)) &&
-            (HasError(left, row) || HasError(right, row))) {
+            ((HasError(left, row) && !(hides_left && decides(right, row))) ||
+             (HasError(right, row) && !(hides_right && decides(left, row))))) {
           bits::SetBitTo(output.errors.data(), row, true);
           // Poison is never null: an arbitrary failed value must not hide its
           // own error through three-valued logic in a parent expression.

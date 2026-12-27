@@ -155,21 +155,25 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
       return expr.can_overflow ? run(value, [least](int64_t a, int64_t) { return a == least; }) : run(value);
     }
     case Op::Add: case Op::Subtract: case Op::Multiply: {
-      // Two numbers of up to 32 bits have an exact result in 64. Those of 64 bits are checked in FindOverflow.
-      const auto outside = [least, greatest](int64_t x) { return (x < least) | (x > greatest); };
+      // Two numbers of up to 32 bits have an exact result in 64. Those of 64 bits are checked in FindOverflow. A null can
+      // have any 64 bits, so the result is computed without a sign.
+      const auto outside = [least, greatest](uint64_t result) {
+        const auto x = static_cast<int64_t>(result);
+        return (x < least) | (x > greatest);
+      };
       const bool exact = expr.can_overflow && bits < 64;
       if (expr.op == Op::Add) {
         const auto value = [wrap](uint64_t a, uint64_t b) { return wrap(a + b); };
-        return exact ? run(value, [outside](int64_t a, int64_t b) { return outside(a + b); }) : run(value);
+        return exact ? run(value, [outside](uint64_t a, uint64_t b) { return outside(a + b); }) : run(value);
       }
       if (expr.op == Op::Subtract) {
         const auto value = [wrap](uint64_t a, uint64_t b) { return wrap(a - b); };
-        return exact ? run(value, [outside](int64_t a, int64_t b) { return outside(a - b); }) : run(value);
+        return exact ? run(value, [outside](uint64_t a, uint64_t b) { return outside(a - b); }) : run(value);
       }
       const auto value = [wrap](uint64_t a, uint64_t b) { return wrap(a * b); };
       if (exact && type == Type::UInt32)
         return run(value, [](uint64_t a, uint64_t b) { return a * b > UINT32_MAX; });
-      return exact ? run(value, [outside](int64_t a, int64_t b) { return outside(a * b); }) : run(value);
+      return exact ? run(value, [outside](uint64_t a, uint64_t b) { return outside(a * b); }) : run(value);
     }
     case Op::Less: return run([](int64_t a, int64_t b) { return int64_t{a < b}; });
     case Op::LessEqual: return run([](int64_t a, int64_t b) { return int64_t{a <= b}; });

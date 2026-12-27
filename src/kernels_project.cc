@@ -191,12 +191,20 @@ uint64_t NarrowBesideOverflows(KernelScratch& scratch, const Conditions& conditi
                                uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active) {
   for (const auto* condition : conditions) {
     if (!active) return 0;
-    if (!OnlyOverflows(*condition)) {
+    if (!MayOverflow(*condition)) {
       active = Narrow(scratch, *condition, input, begin, count, rows, active, false);
       continue;
     }
+    const Selection selection{std::span<const uint32_t>(rows, active)};
+    if (!OnlyOverflows(*condition)) {
+      // Any other failure, such as that of a cast, counts for each row that the condition sees.
+      const auto other = WithoutOverflow(*condition);
+      scratch.next = 0;
+      if (const auto row = FirstError(Evaluate(scratch, *other, input, begin, count, selection), {}, count, selection, false))
+        ThrowFailure(scratch, *other, input, begin, count, *row);
+    }
     scratch.next = 0;
-    const auto passes = Evaluate(scratch, *condition, input, begin, count, Selection{std::span<const uint32_t>(rows, active)});
+    const auto passes = Evaluate(scratch, *condition, input, begin, count, selection);
     uint64_t kept = 0;
     for (uint64_t i = 0; i < active; ++i) {
       const auto row = rows[i];
@@ -206,13 +214,13 @@ uint64_t NarrowBesideOverflows(KernelScratch& scratch, const Conditions& conditi
     active = kept;
   }
   for (const auto* condition : conditions)
-    if (active && OnlyOverflows(*condition)) active = Narrow(scratch, *condition, input, begin, count, rows, active, false);
+    if (active && MayOverflow(*condition)) active = Narrow(scratch, *condition, input, begin, count, rows, active, false);
   return active;
 }
 
 void AddConditions(const BoundExpr& condition, Conditions& conditions) {
   CheckStack();
-  if (condition.op != Op::And || !OnlyOverflows(condition)) return conditions.push_back(&condition);
+  if (condition.op != Op::And || !MayOverflow(condition)) return conditions.push_back(&condition);
   AddConditions(*condition.left, conditions);
   AddConditions(*condition.right, conditions);
 }
@@ -248,11 +256,11 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
     Conditions conditions(scratch.slots.get_allocator().resource());
     std::pmr::vector<uint32_t> before(conditions.get_allocator().resource());
     // Only an AND changes the rows before it can fail.
-    if (both && !all && OnlyOverflows(predicate)) before.assign(selection.begin(), selection.begin() + active);
+    if (both && !all && MayOverflow(predicate)) before.assign(selection.begin(), selection.begin() + active);
     try {
       active = Narrow(scratch, predicate, input, begin, count, selection.data(), active, all);
     } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::Invalid || (rest.size() == 1 && !both) || !OnlyOverflows(predicate)) throw;
+      if (error.code() != ErrorCode::Invalid || (rest.size() == 1 && !both) || !MayOverflow(predicate)) throw;
       if (all) std::iota(selection.begin(), selection.begin() + active, uint32_t{0});
       else if (both) std::ranges::copy(before, selection.begin());
       for (const auto& condition : rest) AddConditions(*condition, conditions);
