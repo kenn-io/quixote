@@ -53,13 +53,15 @@ SORTED = 1500
 def values(random):
     stems = ["", "a", "a\0", "abcdefg", "abcdefgh", "abcdefg\0", "shared prefix that is long ", "ü"]
     word = lambda: random.choice(stems) + "".join(random.choice("ab\0é") for _ in range(random.randrange(4)))  # noqa: E731
-    odd = [0.0, -0.0, math.nan, math.inf, -math.inf, 5e-324, -5e-324, 1.5, -1.5]
+    # Every NaN is one value, whatever its sign and its other bits.
+    nans = [struct.unpack("d", struct.pack("Q", bits))[0] for bits in (0x7FF8000000000000, 0xFFF8000000000000, 0xFFF8000020000000, 0x7FF8000040000000)]
+    odd = [0.0, -0.0, *nans, math.inf, -math.inf, 5e-324, -5e-324, 1.5, -1.5]
     make = {
         "wide": (pa.int64(), lambda: random.choice([-2**63, 2**63 - 1, random.getrandbits(64) - 2**63])),
         "unsigned": (pa.uint64(), lambda: random.choice([0, 2**63, 2**64 - 1, random.getrandbits(64)])),
         "narrow": (pa.int32(), lambda: random.randrange(-3, 4)), "tiny": (pa.int8(), lambda: random.randrange(-128, 128)),
         "real": (pa.float64(), lambda: random.choice([*odd, random.uniform(-9, 9)])),
-        "single": (pa.float32(), lambda: random.choice([*odd[:5], *struct.unpack("f", struct.pack("f", random.uniform(-9, 9)))])),
+        "single": (pa.float32(), lambda: random.choice([*odd[:8], *struct.unpack("f", struct.pack("f", random.uniform(-9, 9)))])),
         "word": (pa.string(), word), "large": (pa.large_string(), word), "raw": (pa.binary(), lambda: word().encode()),
         "few": (pa.string(), lambda: random.choice(["", "é", "é\0"])),
         # Some differ only in the lower 64 bits.
