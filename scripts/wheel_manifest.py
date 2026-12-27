@@ -196,7 +196,7 @@ BINDING_TESTS = (
     "test_time_bucket",
     "test_timestamp_binary",
     "test_waiting_streams",
-    "test_window_frame_sides",
+    "test_window",
     "test_window_join",
 )
 
