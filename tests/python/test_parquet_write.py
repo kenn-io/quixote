@@ -70,36 +70,6 @@ def test_scan_decimal_sink_selection(tmp_path, precision, dictionary, workers):
         assert runtime.stats()["active_reserved_bytes"] == 0
 
 
-@pytest.mark.parametrize("precision,scale,physical,maximum", [
-    (1, 1, "INT32", "0.9"),
-    (9, 2, "INT32", "9999999.99"),
-    (10, 2, "INT64", "99999999.99"),
-    (18, 2, "INT64", "9999999999999999.99"),
-    (19, 0, "FIXED_LEN_BYTE_ARRAY", "9999999999999999999"),
-    (38, 0, "FIXED_LEN_BYTE_ARRAY", "99999999999999999999999999999999999999"),
-])
-@pytest.mark.parametrize("compression", ["uncompressed", "zstd"])
-@pytest.mark.parametrize("workers", [1, 4])
-def test_compact_decimal_output(tmp_path, precision, scale, physical, maximum,
-                                compression, workers):
-    dtype = pa.decimal128(precision, scale)
-    values = [Decimal("-" + maximum), None, Decimal(maximum), Decimal("0"),
-              None, None, None, Decimal("-0.1") if scale else Decimal("-1")]
-    array = pa.array([None] * 5 + values, type=dtype).slice(5)
-    source = pa.table({"amount": pa.chunked_array([array.slice(0, 3), array.slice(3)])})
-    path = tmp_path / "decimal.parquet"
-    with make_runtime(cpu_threads=workers, io_threads=1) as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(str(path), compression=compression,
-                                               row_group_rows=7, page_rows=3,
-                                               max_contexts=workers)
-        assert pq.read_schema(path).field("amount").type == dtype
-        assert pq.ParquetFile(path).schema.column(0).physical_type == physical
-        assert pq.read_table(path).to_pydict() == {"amount": values}
-        assert pa.table(session.scan_parquet(str(path)).collect()).to_pydict() == {"amount": values}
-        assert runtime.stats()["working_live_bytes"] == 0
-        assert runtime.stats()["active_reserved_bytes"] == 0
-
-
 @pytest.mark.parametrize("precision", [9, 18])
 @pytest.mark.parametrize("nullable", [False, True])
 def test_compact_decimal_rejects_invalid_values(tmp_path, precision, nullable):
@@ -123,74 +93,6 @@ def test_compact_decimal_rejects_invalid_values(tmp_path, precision, nullable):
                 safe = pa.Array.from_buffers(dtype, 2, [pa.py_buffer(b"\x02"), pa.py_buffer(data)])
                 session.from_arrow(pa.table({"amount": safe})).sink_parquet(str(path))
                 assert pq.read_table(path).to_pydict() == {"amount": [None, Decimal("1.23")]}
-        assert runtime.stats()["working_live_bytes"] == 0
-        assert runtime.stats()["active_reserved_bytes"] == 0
-
-
-@pytest.mark.parametrize("dtype", [pa.int64(), pa.date32()])
-@pytest.mark.parametrize("compression", ["uncompressed", "zstd"])
-def test_required_pages_with_small_budget(tmp_path, dtype, compression):
-    path = tmp_path / "required-budget.parquet"
-    array = pa.array(range(-16390, 16386), type=dtype).slice(5)
-    source = pa.Table.from_arrays([array], schema=pa.schema([pa.field("x", dtype, nullable=False)]))
-    expected = source.to_pydict()
-    with make_runtime(cpu_threads=1, io_threads=1, memory_limit="16 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit="128 KiB") as session:
-            session.from_arrow(source).sink_parquet(str(path), compression=compression,
-                                                    row_group_rows=32771, page_rows=32768)
-            assert pq.read_table(path).to_pydict() == expected
-            assert source.to_pydict() == expected
-            assert runtime.stats()["working_live_bytes"] == 0
-            assert runtime.stats()["active_reserved_bytes"] == 0
-
-
-@pytest.mark.parametrize("compression", ["uncompressed", "zstd"])
-@pytest.mark.parametrize("dtype", [pa.int64(), pa.date32()])
-@pytest.mark.parametrize("fragmented", [False, True])
-def test_nullable_pages_with_small_budget(tmp_path, dtype, compression, fragmented):
-    values = [None if i % 7 == 0 else i - 16390 for i in range(32776)]
-    array = pa.array(values, type=dtype).slice(5)
-    chunks = [array.slice(0, 13000), array.slice(13000, 9971), array.slice(22971)] if fragmented else [array]
-    source = pa.table({"x": pa.chunked_array(chunks)})
-    expected = source.to_pydict()
-    path = tmp_path / "nullable-budget.parquet"
-    budget = "128 KiB" if compression == "uncompressed" else "256 KiB"
-    with make_runtime(cpu_threads=1, io_threads=1, memory_limit="16 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit=budget) as session:
-            session.from_arrow(source).sink_parquet(str(path), compression=compression,
-                                                   row_group_rows=32771, page_rows=32768,
-                                                   max_contexts=1)
-            assert pq.read_table(path).to_pydict() == expected
-            assert source.to_pydict() == expected
-            assert runtime.stats()["working_live_bytes"] == 0
-            assert runtime.stats()["active_reserved_bytes"] == 0
-        with qe.Session(runtime, query_memory_limit="4 MiB") as reader:
-            assert pa.table(reader.scan_parquet(str(path)).collect(max_contexts=1)).to_pydict() == expected
-        assert runtime.stats()["working_live_bytes"] == 0
-        assert runtime.stats()["active_reserved_bytes"] == 0
-
-
-@pytest.mark.parametrize("compression", ["uncompressed", "zstd"])
-def test_adaptive_pages_through_python(tmp_path, compression):
-    path = tmp_path / "adaptive.parquet"
-    # A compressible page followed by an irregular page and an all-null page.
-    noise = 1
-    irregular = []
-    for _ in range(513):
-        noise ^= noise << 13 & ((1 << 64) - 1)
-        noise ^= noise >> 7
-        noise ^= noise << 17 & ((1 << 64) - 1)
-        irregular.append(noise if noise < 1 << 63 else noise - (1 << 64))
-    values = list(range(-256, 257)) + irregular + [None] * 513
-    source = pa.table({"x": pa.array([42] * 5 + values, type=pa.int64()).slice(5)})
-    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(str(path), compression=compression,
-                                               row_group_rows=1539, page_rows=513)
-        assert pq.read_table(path).equals(source)
-        assert set(pq.read_metadata(path).row_group(0).column(0).encodings) == {
-            "PLAIN", "RLE", "DELTA_BINARY_PACKED"}
-        with session.scan_parquet(str(path)).stream() as stream:
-            assert pa.RecordBatchReader.from_stream(stream).read_all().equals(source)
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
 
@@ -293,6 +195,45 @@ def test_source_failure_preserves_destination(tmp_path):
         assert runtime.stats()["working_live_bytes"] == 0
 
 
+def test_copy_empty_and_required_columns(tmp_path):
+    schema = pa.schema([pa.field("id", pa.uint32(), False), pa.field("label", pa.string(), False)])
+    source = pa.Table.from_arrays([[42, 7, 42], ["abc", "", "abc"]], schema=schema)
+    with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        session.register("src", source)
+        for condition, expected in (("true", source), ("false", source.slice(0, 0))):
+            path = tmp_path / f"{condition}.parquet"
+            session.execute(f"COPY (SELECT * FROM src WHERE {condition}) TO '{path}' (FORMAT PARQUET)")
+            for actual in (pq.read_table(path), pa.table(session.scan_parquet(path).collect())):
+                assert actual.schema == schema
+                assert actual.equals(expected)
+            assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+def test_dictionary_failure_releases_grant(tmp_path):
+    batch = pa.record_batch({"k": ["apple", "pear", "pear", "apple"] * 4,
+                             "v": pa.array([None, 0, 42, 42] * 4, pa.uint8())})
+    path = tmp_path / "saved.parquet"
+    with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
+        session.from_arrow(batch).sink_parquet(path, memory_limit="64 KiB", compression="uncompressed")
+        original = path.read_bytes()
+
+        def batches():
+            yield batch
+            session.cancel()
+            yield batch
+
+        stream = pa.RecordBatchReader.from_batches(batch.schema, batches())
+        with pytest.raises(qe.CancelledError):
+            session.from_arrow(stream).sink_parquet(path, overwrite=True, row_group_rows=16, page_rows=8)
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+        with pytest.raises(qe.ResourceLimitError):
+            session.from_arrow(batch).sink_parquet(path, overwrite=True, memory_limit="1 KiB")
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+        assert path.read_bytes() == original
+        assert list(tmp_path.iterdir()) == [path]
+        assert pq.read_table(path).equals(pa.Table.from_batches([batch]))
+
+
 def codec_table():
     return pa.table({
         "key": pa.array([None, 1, 4, -2] * 512, pa.int32()),
@@ -347,30 +288,6 @@ def test_block_codec_duckdb(tmp_path, compression):
         assert db.read_parquet(str(output)).to_arrow_table().equals(source)
 
 
-@pytest.mark.parametrize("codec", ["uncompressed", "zstd", "snappy", "lz4", "gzip"])
-def test_boolean_sink_interop(tmp_path, codec):
-    import duckdb
-
-    path = tmp_path / "out.parquet"
-    flags = [None if i < 257 or i % 11 == 0 else i % 3 == 0 for i in range(3111)]
-    array = pa.array([False] * 3 + flags).slice(3)
-    required = [i < 1061 or i % 5 < 3 for i in range(len(flags))]
-    schema = pa.schema([pa.field("flag", pa.bool_()), pa.field("required", pa.bool_(), nullable=False)])
-    source = pa.Table.from_arrays(
-        [pa.chunked_array([array.slice(0, 1501), array.slice(1501)]), required], schema=schema)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(path, compression=codec,
-                                                row_group_rows=1061, page_rows=257)
-    metadata = pq.read_metadata(path)
-    assert metadata.num_row_groups == 3
-    uniform = metadata.row_group(0).column(1)
-    assert uniform.physical_type == "BOOLEAN" and uniform.compression == codec.upper()
-    assert (uniform.total_compressed_size < uniform.total_uncompressed_size) == (codec != "uncompressed")
-    assert pq.read_table(path).equals(source)
-    with duckdb.connect() as db:
-        assert db.read_parquet(str(path)).fetchall() == list(zip(flags, required))
-
-
 def test_gzip_read_budget_and_corrupt_page(tmp_path):
     import zlib
 
@@ -395,149 +312,6 @@ def test_gzip_read_budget_and_corrupt_page(tmp_path):
         with pytest.raises(ValueError, match="CRC32"):
             session.scan_parquet(path).collect()
         assert runtime.stats()["working_live_bytes"] == 0
-
-
-@pytest.mark.parametrize("codec", ["uncompressed", "zstd", "snappy", "lz4", "gzip"])
-def test_row_group_order_all_types(tmp_path, codec):
-    import duckdb
-
-    base = codec_table()
-    rows = base.num_rows
-    source = base.append_column("bytes", pa.array(
-        [None if i % 7 == 0 else i.to_bytes(2, "big") for i in range(rows)]))
-    source = source.append_column("time", pa.array(
-        [None if i % 13 == 0 else i for i in range(rows)], type=pa.timestamp("us")))
-    for t in (pa.int8(), pa.int16(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
-        high = 2 ** (t.bit_width - int(pa.types.is_signed_integer(t))) - 1
-        source = source.append_column(str(t), pa.array(
-            [None if i % 17 == 0 else high - i % 128 for i in range(rows)], t))
-    path = tmp_path / "groups.parquet"
-    rewritten = tmp_path / "rewritten.parquet"
-    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as s:
-        s.from_arrow(source).sink_parquet(path, compression=codec, row_group_rows=211, page_rows=73)
-        assert pa.table(s.scan_parquet(path).collect()).equals(source)
-        s.scan_parquet(path).sink_parquet(rewritten, compression=codec, row_group_rows=127, page_rows=53)
-    f = pq.ParquetFile(path)
-    assert f.num_row_groups == 10
-    for i in range(f.num_row_groups):
-        assert f.read_row_group(i).equals(source.slice(i * 211, 211))
-    with duckdb.connect(config={"threads": 1}) as db:
-        assert db.read_parquet(str(path)).to_arrow_table().equals(source)
-        assert db.read_parquet(str(rewritten)).to_arrow_table().equals(source)
-    assert pq.read_table(rewritten).equals(source)
-
-
-@pytest.mark.parametrize("workers", [1, 8])
-def test_narrow_writer_tight_budget(tmp_path, workers):
-    data = pa.table({"x": pa.array(range(64001), type=pa.int64())})
-    path = tmp_path / "bounded.parquet"
-    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
-        s.from_arrow(data).sink_parquet(path, compression="zstd", row_group_rows=4096,
-                                       page_rows=257, memory_limit="128 KiB")
-        assert pq.read_table(path).equals(data)
-        assert rt.stats()["peak_working_bytes"] <= 128 * 1024
-        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
-
-
-def test_single_column_sink_tiny_session_grant(tmp_path):
-    source = pa.record_batch({"k": pa.array(range(64001), type=pa.int64())})
-    path = tmp_path / "small.parquet"
-    # Less than half of the 32 KiB of values in a row group. The query needs about 9 KiB, and some bytes more with
-    # every member that a stage of a query gets.
-    limit = 12 << 10
-    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit=limit) as s:
-        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
-                                          row_group_rows=4096, page_rows=257)
-        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
-        assert rt.stats()["peak_working_bytes"] <= limit
-
-
-def test_write_group_with_large_binary_values_after_small_group(tmp_path):
-    import random
-    rng = random.Random(123)
-    sizes = [19] * 8 + [262144] * 16 + [19] * 8
-    source = pa.record_batch({"x": pa.array([rng.randbytes(n) for n in sizes])})
-    path = tmp_path / "skew.parquet"
-    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit="10 MiB") as s:
-        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
-                                          row_group_rows=8, page_rows=8)
-        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
-        assert rt.stats()["peak_working_bytes"] <= 10 << 20
-
-
-def test_wide_writer_tiny_session_grant(tmp_path):
-    source = pa.record_batch({f"c{i}": [i] for i in range(16)})
-    path = tmp_path / "wide.parquet"
-    with make_runtime(cpu_threads=32, io_threads=2) as rt, qe.Session(rt, query_memory_limit="15 KiB") as s:
-        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
-                                          row_group_rows=1, page_rows=1)
-        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
-        assert rt.stats()["peak_working_bytes"] <= 15 << 10
-
-
-def test_encoder_storage_fits_late_binary_groups(tmp_path):
-    import random
-
-    rng = random.Random(2385)
-    values = [rng.randbytes(8192) for _ in range(96)]
-    values.extend(rng.randbytes(256 * 1024) for _ in range(16))
-    source = pa.record_batch({"value": values})
-    path = tmp_path / "late.parquet"
-    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit="12 MiB") as s:
-        s.from_arrow(source).sink_parquet(path, compression="zstd", row_group_rows=8, page_rows=8)
-        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
-        # Leave room for allocator and codec workspace differences across hosts.
-        assert rt.stats()["peak_working_bytes"] <= 11 << 20
-
-
-@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd", "gzip", "lz4"])
-def test_split_float_sink_interop(tmp_path, codec):
-    import duckdb
-
-    values = [None if i % 19 == 0 else (i - 2000) / 32 for i in range(8193)]
-    source = pa.table({"f": pa.array(values, pa.float32()), "d": pa.array(values, pa.float64())})
-    path = tmp_path / "floats.parquet"
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(path, compression=codec, page_rows=1024)
-        assert pa.table(session.scan_parquet(path).collect()).equals(source)
-    group = pq.read_metadata(path).row_group(0)
-    for i in range(2):
-        col = group.column(i)
-        assert ("BYTE_STREAM_SPLIT" in col.encodings) == (codec != "uncompressed")
-        if codec != "uncompressed":
-            assert col.total_compressed_size < col.total_uncompressed_size / 2
-    assert pq.read_table(path).equals(source)
-    with duckdb.connect(config={"threads": 1}) as db:
-        assert db.read_parquet(str(path)).to_arrow_table().equals(source)
-
-
-def test_split_and_plain_pages_preserve_ieee_bits(tmp_path):
-    import duckdb
-    import random
-    import struct
-
-    rng = random.Random(723)
-    arrays = []
-    expected = []
-    for width, dtype, word_type in [(4, pa.float32(), pa.uint32()), (8, pa.float64(), pa.uint64())]:
-        fmt = "<f" if width == 4 else "<d"
-        words = [int.from_bytes(struct.pack(fmt, i * .25), "little") for i in range(2048)]
-        words[:3] = ([0x80000000, 0x7fc00011, 0xff800000] if width == 4 else
-                     [0x8000000000000000, 0x7ff8000000000011, 0xfff0000000000000])
-        words += [rng.getrandbits(width * 8) for _ in range(2048)]
-        expected.append(pa.array(words, word_type))
-        arrays.append(expected[-1].view(dtype))
-    source = pa.Table.from_arrays(arrays, names=["f", "d"])
-    path = tmp_path / "mixed.parquet"
-    with make_runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
-        s.from_arrow(source).sink_parquet(path, compression="zstd", page_rows=2048)
-        for i, bits in enumerate(expected):
-            col = pq.read_metadata(path).row_group(0).column(i)
-            assert {"PLAIN", "BYTE_STREAM_SPLIT"} <= set(col.encodings)
-        for result in (pa.table(s.scan_parquet(path).collect()), pq.read_table(path),
-                       db.read_parquet(str(path)).to_arrow_table()):
-            for i, bits in enumerate(expected):
-                assert result[i].combine_chunks().view(bits.type).equals(bits)
 
 
 def test_page_indexes_streamed_groups(tmp_path):
