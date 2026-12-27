@@ -652,13 +652,9 @@ bool KeepsRowByPlace(const BoundPlan& plan) {
 // Whether the output is the input, with each column as it is. Then Project() checks all of its rows, on all threads, and
 // nothing reads them before.
 bool PassesAllOn(const BoundPlan& plan, const Schema& input) {
-  if (plan.aggregate || plan.ExtendsRows() || plan.single_row || !plan.predicates.empty() || !plan.keys.empty() ||
-      !plan.order.empty() || plan.distinct != BoundPlan::Distinct::None) return false;
+  if (!PassesOn(plan)) return false;
   std::vector<bool> passed(input.fields.size());
-  for (const auto& value : plan.values) {
-    if (value->op != Op::Column) return false;
-    passed[value->column] = true;
-  }
+  for (const auto& value : plan.values) passed[value->column] = true;
   return std::ranges::all_of(passed, std::identity());
 }
 
@@ -1640,7 +1636,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (plan_->emit_row_position)
           row_positions.emplace(MakePositionColumn(slice_ordinal, count, source_rows, hydrated_compacted, selection));
         result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
-                         begin, count, selection, output_->internal_sink, std::move(row_positions));
+                         begin, count, selection, output_->internal_sink, std::move(row_positions),
+                         input_->table || input_->channel || input_->shared);
         if (collect_ && output_->internal_sink)
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
         else if (output_->keeps_rows)
@@ -5713,6 +5710,12 @@ bool KeepsBuildOrder(const JoinPlan& plan) {
     if (column >= source.plan->schema.fields.size()) return false;
     input = &source;
   }
+}
+
+bool PassesOn(const BoundPlan& plan) {
+  return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.predicates.empty() && plan.keys.empty() &&
+         plan.order.empty() && plan.distinct == BoundPlan::Distinct::None &&
+         std::ranges::all_of(plan.values, [](const auto& value) { return value->op == Op::Column; });
 }
 
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {

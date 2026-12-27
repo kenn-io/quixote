@@ -56,6 +56,10 @@ Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schem
 // Sink-only batches may retain native 4/8-byte decimal columns in working memory.
 Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                     uint64_t rows, std::span<const Column> columns);
+// `checked` says of each column whether its offsets were read before, because it is a part of a batch that cannot change.
+// Reading all of them again can take longer than the rest of a query.
+Batch MakeProjectedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, uint64_t rows,
+                         std::span<const Column> columns, std::span<const uint8_t> checked, bool sink);
 void RequireCanonicalBatch(const Batch&);
 std::span<const Column> Columns(const Batch& batch);
 // Whether a batch has memory that is not from this query, so that dropping it can call a release function of the

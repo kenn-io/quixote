@@ -174,3 +174,15 @@ statement error Invalid
 SELECT o.k, (SELECT val FROM i a CROSS JOIN i b WHERE a.k = o.k HAVING TRUE) AS r FROM o
 ----
 ambiguous column reference: val
+
+# An outer column that is no key, as a text and as bytes. Arrow has two types for each, with short and with long offsets.
+statement ok
+CREATE TABLE texts AS SELECT * FROM (VALUES (1::BIGINT, 'x', 'x'::BLOB), (2, NULL, NULL), (3, '', ''::BLOB)) AS v(id, s, b)
+
+query
+SELECT id, (SELECT count(*) FROM i WHERE i.v < 40 AND t.s IS NOT NULL) AS a, (SELECT count(*) FROM i WHERE i.v < 40 AND t.b IS NOT NULL) AS b FROM texts t ORDER BY id
+----
+id int64  a int64  b int64
+1         1        1
+2         0        0
+3         1        1

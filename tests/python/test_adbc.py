@@ -250,6 +250,7 @@ def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
         assert cur.fetchall() == [(9,)]
         # Arithmetic without a date keeps its integer parameter.
         assert cur.adbc_prepare("SELECT 1 + ?").field(0).type == pa.int64()
+        assert cur.adbc_prepare("SELECT 1::SMALLINT BETWEEN ? AND 10").field(0).type == pa.int64()
 
 
 def test_a_datetime_beside_a_timestamp_of_another_unit(conn):
@@ -307,6 +308,17 @@ def test_adbc_view_metadata_tracks_replaced_base_table(conn):
             for col in (t["table_columns"] or [])
         ]
         assert cols == [("a", "utf8"), ("b", "float64")]
+
+
+def test_parameters_in_rows_of_values(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE p (a INTEGER, b VARCHAR)")
+        assert cur.adbc_prepare("INSERT INTO p VALUES (?, ?), (?, 'x')").types == [pa.int32(), pa.string(), pa.int32()]
+        cur.execute("INSERT INTO p VALUES (?, ?), (?, 'x'), (3, ?)", (1, "a", 2, None))
+        cur.executemany("INSERT INTO p VALUES (?, ?), (0, 'z')", [(4, "d"), (5, "e")])
+        cur.execute("SELECT * FROM p")
+        assert cur.fetchall() == [(1, "a"), (2, "x"), (3, None), (4, "d"), (0, "z"), (5, "e"), (0, "z")]
+        assert cur.adbc_prepare("SELECT * FROM (VALUES (?, 1), (2.5, ?)) v").types == [pa.decimal128(2, 1), pa.int64()]
 
 
 def test_adbc_rejects_extension_parameters(conn):

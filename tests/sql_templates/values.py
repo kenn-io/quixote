@@ -14,6 +14,13 @@ ROWS = [
     "(CASE WHEN 1 < 2 THEN 5 END), (coalesce(NULL, 6))",
     # Structs, and nulls of nested types.
     "(struct_pack(a := 1, b := 'x')), (NULL), (struct_pack(a := 2, b := ''))", "(1, NULL::BIGINT[]), (2, NULL)"]
+# Fifty rows of these at once.
+NESTED = {
+    "a INTEGER[], b STRUCT(x DOUBLE, y VARCHAR[]), c DATE[][]": [
+        "([1, NULL], {'x': 1, 'y': ['p', '']}, [['2024-01-02'], [], NULL])", "([], {'y': NULL}, [])", "(NULL, NULL, NULL)", "([2.4, '7'], {'y': [], 'x': 2.5}, [[NULL]])",
+        "(coalesce([1 + 2], []), {'x': NULL, 'y': ['a' || 'b', NULL]}, [[DATE '2024-02-29' + 1]])"],
+    "a STRUCT(k BIGINT, v STRUCT(d DECIMAL(9,2), b BLOB, t TIMESTAMP))[], b BOOLEAN[]": [
+        "([{'k': 9007199254740993, 'v': {'d': '1.255', 'b': X'00FF', 't': '2024-01-02 03:04:05'}}, NULL], [true, NULL, 1 < 0])", "([{'v': NULL, 'k': 1}, {'k': NULL}], [])"]}
 FORMS = ["VALUES {}", "SELECT * FROM (VALUES {}) v", "WITH x AS (VALUES {}) SELECT * FROM x UNION ALL SELECT * FROM x", "VALUES {} LIMIT 2 OFFSET 1"]
 IN_QUERIES = [
     "SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) v(n, s) WHERE n > 1", "SELECT sum(n) AS s, max(s) AS m FROM (VALUES (1, 'a'), (2, 'b')) v(n, s)",
@@ -35,6 +42,15 @@ def rows(file):
             file.query(form.format(values), names, whole="int64", nosort=True)
     for sql in IN_QUERIES:
         file.query(sql, whole="int64")
+    # An element of a list is computed when the row is read, so such a row is no row of constants and interrupts the others.
+    structs = ["{'a': %d}" % k if k % 3 else "NULL" for k in range(60)]
+    mixed = ", ".join(f"({k}, {struct}, {f'([{k}])[1]' if k % 7 == 3 or k > 55 else k})" for k, struct in enumerate(structs))
+    file.query(f"VALUES {mixed}", names, whole="int64", nosort=True)
+    for number, (columns, values) in enumerate(NESTED.items()):
+        file.statement(f"CREATE TABLE nested{number} ({columns})")
+        file.statement(f"INSERT INTO nested{number} VALUES {', '.join(values[k % len(values)] for k in range(50))}")
+        file.query(f"SELECT * FROM nested{number}", nosort=True)
+    file.query("SELECT * FROM (VALUES ([1], {'a': 1}), ([2.5, NULL], {'b': 'x'}), ([], NULL)) v(l, s)", names, whole="int64", nosort=True)
 
 
 # A column that is a bare NULL takes the type of what it meets, as the NULL itself does.

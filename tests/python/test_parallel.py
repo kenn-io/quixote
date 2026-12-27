@@ -82,7 +82,8 @@ def test_context_storage_must_fit_before_source_is_claimed(contexts):
     with make_runtime(memory_limit="64 KiB") as runtime:
         with qe.Session(runtime, query_memory_limit="32 KiB") as session:
             reader = pa.RecordBatchReader.from_batches(pa.schema([("x", pa.int64())]), [])
-            query = session.from_arrow(reader)
+            # Without the filter one thread would do, however many are allowed.
+            query = session.from_arrow(reader).filter(qe.col("x") > 0)
             with pytest.raises(qe.ResourceLimitError):
                 query.collect(max_contexts=contexts)
             assert runtime.stats()["active_reserved_bytes"] == 0
