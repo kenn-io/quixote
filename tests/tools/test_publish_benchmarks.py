@@ -418,21 +418,25 @@ def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*", where: str = "*/
                                            for run in suite["runs"] if run["engine"] == OPENED and run["threads"] in threads])
 
 
-def fail_at_one_query(data: Path, edit=lambda report: None, rounds: str = "*", engine: str = OPENED, part: str = "release", **recorded) -> None:
-    """An engine fails at Q32 of ClickBench, and the suites keep the times of its other queries."""
-    for hour, path in enumerate(sorted((data / "set").glob(f"*/clickbench-*/{part}-round-{rounds}/suite.json"))):
+def fail_at_one_query(data: Path, edit=lambda report: None, rounds: str = "*", engine: str = OPENED, part: str = "release", benchmark: str = "clickbench",
+                      query: str = "Q32", **recorded) -> None:
+    """An engine fails at one query, and the suites keep the times of the others."""
+    for hour, path in enumerate(sorted((data / "set").glob(f"*/{benchmark}-*/{part}-round-{rounds}/suite.json"))):
         kept = {}
         for result in path.parent.glob(f"{engine}-[0-9]*t-*.json"):
             report = json.loads(result.read_text())
-            report["queries"][32] = {"query": "Q32", "status": "fail", "error": "ResourceLimitError: query working memory limit exceeded",
-                                     "turn": report["queries"][32]["turn"]}
+            (failed,) = (q for q in report["queries"] if q["query"] == query)
+            turn = failed["turn"]
+            failed.clear()
+            failed.update(query=query, status="fail", error="ResourceLimitError: query working memory limit exceeded", turn=turn)
             report["total_median_ms"] = None
             edit(report)
             raw = json.dumps(report).encode()
             result.unlink()
             (path.parent / f"{result.stem}.failed.json").write_bytes(raw)
             kept[report["threads"]] = {"report": f"{result.stem}.failed.json", "report_sha256": hashlib.sha256(raw).hexdigest()}
-        change(path.parent, lambda suite: [run.update(status="failed", error=NO_MEMORY, result=None, started_utc=f"2026-12-04T{hour:02}:00:00Z", **kept[run["threads"]], **recorded)
+        change(path.parent, lambda suite: [run.update(status="failed", error=NO_MEMORY.replace("Q32", query), result=None, started_utc=f"2026-12-04T{hour:02}:00:00Z",
+                                                      **kept[run["threads"]], **recorded)
                                            for run in suite["runs"] if run["engine"] == engine])
 
 
@@ -478,14 +482,15 @@ def test_times_beside_a_failure_are_from_the_same_cores(data: Path):
         publish.collect(data)
 
 
-def test_times_beside_a_failure_are_from_the_same_version(data: Path):
-    failure = FAILURE.replace("quixote-sql-open@0.5.1", "datafusion-pushdown")
-    fail_at_one_query(data, engine="datafusion-pushdown", part="others")
-    describe(data, extra=failure)
-    assert "| DataFusion 1.0 | v1 | failed: out of memory |" in publish.render("threads clickbench/epyc-7763/warm-session", publish.collect(data))
-    fresh = next((data / "set").glob("warm-session/clickbench-v1/others-round-1/datafusion-pushdown-64t-*.failed.json"))
-    report = {**json.loads(fresh.read_text()), "version": "2.0"}
-    fresh.write_text(json.dumps(report))
+# Polars has no entry in benchmarks/engines.py.
+@pytest.mark.parametrize("engine, label, benchmark, query", [("datafusion-pushdown", "DataFusion", "clickbench", "Q32"), ("polars", "Polars plans", "tpch-100", "Q21")])
+def test_times_beside_a_failure_are_from_the_same_version(data: Path, engine: str, label: str, benchmark: str, query: str):
+    fail_at_one_query(data, engine=engine, part="others", benchmark=benchmark, query=query)
+    describe(data, extra=FAILURE.replace("quixote-sql-open@0.5.1", engine).replace("clickbench", benchmark).replace("Q32", query))
+    # No result of it is complete, so the version comes from these.
+    assert f"| {label} 1.0 | v1 | failed: out of memory |" in publish.render(f"threads {benchmark}/epyc-7763/warm-session", publish.collect(data))
+    fresh = next((data / "set").glob(f"warm-session/{benchmark}-v1/others-round-1/{engine}-64t-*.failed.json"))
+    fresh.write_text(json.dumps({**json.loads(fresh.read_text()), "version": "2.0"}))
     change(fresh.parent, lambda suite: [run.update(report_sha256=hashlib.sha256(fresh.read_bytes()).hexdigest()) for run in suite["runs"] if run.get("report") == fresh.name])
     with pytest.raises(ValueError, match="No version changes within a set"):
         publish.collect(data)

@@ -298,6 +298,14 @@ def collect(data: Path) -> dict:
             raise ValueError(f"{name} compares no engine with its own client")
         _refuse_a_trial(name, loaded["suite"])
         _add_comparisons(clients, name, loaded)
+    def checked_version(engine: str, shown: str, recorded: str) -> str:
+        """The version that the page shows. Every result of an engine goes through here, also one with a failed query."""
+        version = "" if "@" in shown else _new_version(spec) if engine in QUIXOTE else recorded
+        family = CONFIGURATIONS[engine].engine if engine in CONFIGURATIONS else shown
+        if versions.setdefault(family, version) != version:
+            raise ValueError(f"{name} has {engine} {version}, and another result has {versions[family]}. No version changes within a set")
+        return version
+
     failures = spec.get("failure", [])
     failed: dict[tuple[str, str, int], list[tuple[dict, dict | None]]] = {}
     for directory in directories:
@@ -339,18 +347,12 @@ def collect(data: Path) -> dict:
                           and f["error"] in run["error"] and queries == {f["query"]}), None)
             if entry is None:
                 raise ValueError(f"{name}: {shown} at {run['threads']} threads failed, and no [[failure]] in published.toml says so: {run['error']}")
-            if run["kept"] and run["engine"] in CONFIGURATIONS:
-                family, version = CONFIGURATIONS[run["engine"]].engine, run["kept"]["version"]
-                if versions.setdefault(family, version) != version:
-                    raise ValueError(f"{name} has {run['engine']} {version}, and another result has {versions[family]}. No version changes within a set")
+            if run["kept"]:
+                checked_version(run["engine"], shown, run["kept"]["version"])
             failed.setdefault((loaded["table"], shown, run["threads"]), []).append((entry, run["kept"]))
         for engine, series in loaded["reports"].items():
             shown = _name(engine, loaded["commits"][engine], spec)
-            version = "" if "@" in shown else _new_version(spec) if engine in QUIXOTE else loaded["versions"][engine]
-            family = CONFIGURATIONS[engine].engine if engine in CONFIGURATIONS else shown
-            if versions.setdefault(family, version) != version:
-                raise ValueError(f"{name} has {engine} {version}, and another result has {versions[family]}. No version changes within a set")
-            table["engines"].setdefault(shown, {"version": version, "threads": {}})
+            table["engines"].setdefault(shown, {"version": checked_version(engine, shown, loaded["versions"][engine]), "threads": {}})
             for threads, report in series.items():
                 pooled.setdefault((loaded["table"], shown, threads), []).append(report)
                 disk.setdefault((loaded["table"], shown, threads), []).extend(
