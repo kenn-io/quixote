@@ -3111,13 +3111,21 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   // 3. Determine whether grouping/aggregation applies.
   std::vector<ExprAst> resolved_group_by;
   if (sel.group_by_all) {
+    // Inside of a subquery, `rel` also has columns of the query around it. They are the same in all rows of one group.
+    std::vector<ColumnRef> own = rel.columns;
+    if (rows) {
+      const auto& around = rows->domain.rel.columns;
+      std::erase_if(own, [&](const ColumnRef& c) {
+        return std::ranges::find(around, c.physical, &ColumnRef::physical) != around.end();
+      });
+    }
     // A subquery that reads a column of these rows is a key like that column. One that reads their groups is not.
     const auto subquery_reads_row = [&](const ExprAst& expr) {
       bool rows = false, groups = false;
       ForEachSubquery(expr, [&](const ExprAst& ast) {
-        if (!ReadsOuter(st, ast.subquery, rel.columns)) return;
+        if (!ReadsOuter(st, ast.subquery, own)) return;
         rows = true;
-        (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+        (void)ReplaceOuterParts(st, ast.subquery, own, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
           groups = groups || IsAggregateCall(part) || IsGroupingCall(part);
           return std::nullopt;
         });
