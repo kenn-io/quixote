@@ -285,30 +285,17 @@ bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selec
     // Computed narrow values can occupy 64 bits. A decimal in 128 bits may
     // need an overflow check before it can be stored in 64.
     if (width != Width) return false;
-    auto& stored = to.storage.strings;
-    const auto bytes = [&](Accumulator& state) -> std::pmr::string& {
-      if (!state.count) {
-        state.sum = stored.size();
-        stored.emplace_back();
-      }
-      return stored[state.sum];
-    };
     const auto* data = reinterpret_cast<const char*>(values.values) + values.offset * Width;
     if (to.ids) {
-      const bool prefetch = stored.size() >= kLargeGrouping;
-      for (uint64_t r = 0; r < rows; ++r) {
-        if (prefetch) PrefetchStored(to.states, to.stride, to.storage, {to.ids, rows}, r);
+      CollectGroupedNumbers(to, rows, Width, [&](size_t r) {
         const auto row = selection ? (*selection)[r] : r;
-        if (!IsValid(values, row)) continue;
-        auto& state = to.states[to.ids[r] * to.stride];
-        bytes(state).append(data + row * Width, Width);
-        ++state.count;
-      }
+        return IsValid(values, row) ? data + row * Width : nullptr;
+      });
     } else {
       // Size the partial once, including only rows that contribute.
       const auto n = CountPresent(values.validity, values.offset, rows, selection);
       if (!n) return true;
-      auto& out = bytes(*to.states);
+      auto& out = CollectedBytes(*to.states, to.storage);
       if (!selection && n == rows) out.append(data, n * Width);
       else {
         const auto begin = out.size();

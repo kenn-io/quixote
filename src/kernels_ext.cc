@@ -398,11 +398,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
 void MergeCollected(const BoundExpr& e, Accumulator& state, AggregateStorage& storage, std::string_view bytes,
                     uint64_t count) {
   if (!count) return;
-  if (!state.count) {
-    state.sum = storage.strings.size();
-    storage.strings.emplace_back();
-  }
-  MergeStored(e, bytes, storage.strings[state.sum]);
+  MergeStored(e, bytes, CollectedBytes(state, storage));
   state.count += count;
 }
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
@@ -419,12 +415,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   if (StoresBytes(e.op)) {
     if (!Collects(v, row)) return;
-    // Count the value last: growing the storage can exceed the budget.
-    if (!a.count) {
-      a.sum = aggregate_storage.strings.size();
-      aggregate_storage.strings.emplace_back();
-    }
-    AddToStored(e, v, row, aggregate_storage.strings[a.sum]);
+    AddToStored(e, v, row, CollectedBytes(a, aggregate_storage));
     ++a.count;
     return;
   }

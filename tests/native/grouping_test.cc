@@ -3944,6 +3944,31 @@ void PartitionedBitAggregates() {
       {"S:b", "S:b", "I:7", "I:7", "I:8070450532247928832"}, {"S:c", "S:c", "<NULL>", "<NULL>", "<NULL>"}}));
 }
 
+// Each group gets some of its numbers in a partial and the rest as staged
+// rows. Narrow integers, decimals and nulls must agree across the two layouts.
+void PartitionedQuantiles() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i < 12; ++i)
+    batches.push_back(FixtureBatch(schema, {{1, 2, 1, 3}, {i, -1 - i, {}, {}}}, 3, true));
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto v = Col("v");
+  const auto wide = [](const Expr& e) {
+    return e.Cast(Type::Decimal128(18, 0)).Multiply(LitDecimal("36893488147419103232"));
+  };
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  const auto result = session.FromSource(std::make_shared<BatchesSource>(table))
+      .GroupBy({Col("k")}, {v.QuantileDisc(0.75).Alias("q"), v.Cast(Type::Int16).QuantileDisc(0.25).Alias("s"),
+                            v.Cast(Type::Decimal128(12, 2)).QuantileDisc(0.5).Alias("d"), wide(v).QuantileDisc(0.75).Alias("w")})
+      .Select({Col("k"), Col("q"), Col("s").Cast(Type::Int64).Alias("small"), Col("d").Cast(Type::Int64).Alias("middle"),
+               Col("w").Equal(wide(Col("q"))).Alias("same")})
+      .Collect({.max_contexts = 2, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
+  CHECK(SortedRows(result) == (Rows{{1, 8, 2, 5, 1}, {2, -4, -10, -7, 1}, {3, {}, {}, {}, {}}}));
+}
+
 // A partition receives each group first as a context's finished state and then as single rows.
 // Both must count, in either order, and a row that a filter or a null leaves out must not.
 void PartitionedStoredRows() {
@@ -4437,6 +4462,7 @@ void PartitionedDecimalsBeyond64Bits() {
     };
     const auto summed = run("k", Col("d").Sum(), [&](Int128 key, Int128 x) { CHECK(sums.at(static_cast<int64_t>(key)) == x); });
     const auto averaged = run("k", Col("d").Avg(), [&](Int128, Int128) {});
+    if (!fits) CHECK(run("k", Col("d").QuantileDisc(1), [](Int128, Int128) {}) == 0);
     const auto counted = run("d", CountRows(), [&](Int128 key, Int128 x) { CHECK(counts.at(key) == x); });
     if (kPartitionedGrouping || fits) {
       CHECK(summed == (fits ? sums.size() : 0));
@@ -5029,6 +5055,7 @@ int main(int argc, char** argv) {
       RUN(PartitionedFilteredAndComputedInputs());
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
       RUN(PartitionedBitAggregates());
+      RUN(PartitionedQuantiles());
       RUN(PartitionedStoredRows());
       RUN(PartitionedKeptNumbers());
       RUN(PartitionedRowsOfOnePlaceInTheOrder());
