@@ -50,7 +50,8 @@ def test_each_type_comes_back_in_the_same_buffers(session, subtests):
             query = session.from_arrow(batch)
             assert repr(query.schema.fields[0].type) == name
             for table in (pa.table(query.collect()), pa.table(query.stream())):
-                assert table.schema == batch.schema and repr(table["v"].to_pylist()) == repr(batch["v"].to_pylist())
+                # As text, because NaN is not equal to itself, and only pandas has nanoseconds for Python.
+                assert table.schema == batch.schema and table["v"].chunk(0).to_string(window=99) == batch["v"].to_string(window=99)
                 assert [b.address for b in table["v"].chunk(0).buffers()[1:]] == [b.address for b in column.buffers()[1:]]
             none = pa.table(session.from_arrow(batch.slice(2, 0)).collect())
             assert none.schema == batch.schema and none.num_rows == 0
