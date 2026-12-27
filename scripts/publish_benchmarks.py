@@ -123,14 +123,20 @@ def _runs(runs: list[dict]) -> str:
     return ", ".join(f"{run['engine']} at {run['threads']} threads ({run['status']})" for run in runs)
 
 
-def _kept(directory: Path, run: dict) -> dict | None:
-    """The report of a run in which a query failed. It has the times of the others. A process that died has left none."""
+def _kept(directory: Path, run: dict, names: set[str], timed_runs: int) -> dict | None:
+    """The report of a run in which a query failed. It has the times of all others. A process that died has left none."""
     if "report" not in run:
         return None
     raw = (directory / run["report"]).read_bytes()
     if hashlib.sha256(raw).hexdigest() != run["report_sha256"]:
         raise ValueError(f"{directory / run['report']} is not what the suite recorded")
-    return json.loads(raw)
+    report = json.loads(raw)
+    queries = report["queries"]
+    failed = {q["query"] for q in queries if q["status"] != "pass"}
+    if sorted(q["query"] for q in queries) != sorted(names) or failed != set(re.findall(r"Query (Q\d+) failed", run["error"])) \
+            or any(len(q["samples_ms"]) != timed_runs for q in queries if q["status"] == "pass"):
+        raise ValueError(f"{directory / run['report']} does not have every query that {run['engine']} did not fail at, timed {timed_runs} times")
+    return report
 
 
 def _load(directory: Path, older: dict[str, dict]) -> dict:
@@ -144,7 +150,11 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
     bad = [] if suite["older"] else [run for run in suite["runs"] if run.get("status", "ok") != "ok"]
     if again := [run for run in bad if run["status"] != "failed"]:
         raise ValueError(f"{directory} has no result for {_runs(again)}; run the suite again")
-    bad = [{**run, "kept": _kept(directory, run)} for run in bad]
+    bad = [{**run, "kept": _kept(directory, run, charts.CLICKBENCH_QUERY_NAMES if clickbench else charts.QUERY_NAMES, suite["timed_runs"])} for run in bad]
+    for run in bad:
+        cpus = run.get("cpus") or run.get("pinned_cpus") or []
+        if run["kept"] and loaded["placements"].setdefault(run["threads"], cpus) != cpus:
+            raise ValueError(f"{directory}: {run['engine']} ran on other cores than another engine at {run['threads']} threads")
     reports = [*((engine, report) for engine, series in loaded["reports"].items() for report in series.values()),
                *((run["engine"], run["kept"]) for run in bad if run["kept"])]
     if suite["pin"] != "physical" and not charts._is_macos_suite(suite):
@@ -329,6 +339,10 @@ def collect(data: Path) -> dict:
                           and f["error"] in run["error"] and queries == {f["query"]}), None)
             if entry is None:
                 raise ValueError(f"{name}: {shown} at {run['threads']} threads failed, and no [[failure]] in published.toml says so: {run['error']}")
+            if run["kept"] and run["engine"] in CONFIGURATIONS:
+                family, version = CONFIGURATIONS[run["engine"]].engine, run["kept"]["version"]
+                if versions.setdefault(family, version) != version:
+                    raise ValueError(f"{name} has {run['engine']} {version}, and another result has {versions[family]}. No version changes within a set")
             failed.setdefault((loaded["table"], shown, run["threads"]), []).append((entry, run["kept"]))
         for engine, series in loaded["reports"].items():
             shown = _name(engine, loaded["commits"][engine], spec)

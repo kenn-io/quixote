@@ -418,11 +418,11 @@ def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*", where: str = "*/
                                            for run in suite["runs"] if run["engine"] == OPENED and run["threads"] in threads])
 
 
-def fail_at_one_query(data: Path, edit=lambda report: None, rounds: str = "*") -> None:
-    """Quixote SQL 0.5.1 fails at Q32 of ClickBench, and the suites keep the times of its other queries."""
-    for hour, path in enumerate(sorted((data / "set").glob(f"*/clickbench-*/release-round-{rounds}/suite.json"))):
+def fail_at_one_query(data: Path, edit=lambda report: None, rounds: str = "*", engine: str = OPENED, part: str = "release", **recorded) -> None:
+    """An engine fails at Q32 of ClickBench, and the suites keep the times of its other queries."""
+    for hour, path in enumerate(sorted((data / "set").glob(f"*/clickbench-*/{part}-round-{rounds}/suite.json"))):
         kept = {}
-        for result in path.parent.glob(f"{OPENED}-*t-*.json"):
+        for result in path.parent.glob(f"{engine}-[0-9]*t-*.json"):
             report = json.loads(result.read_text())
             report["queries"][32] = {"query": "Q32", "status": "fail", "error": "ResourceLimitError: query working memory limit exceeded",
                                      "turn": report["queries"][32]["turn"]}
@@ -432,8 +432,8 @@ def fail_at_one_query(data: Path, edit=lambda report: None, rounds: str = "*") -
             result.unlink()
             (path.parent / f"{result.stem}.failed.json").write_bytes(raw)
             kept[report["threads"]] = {"report": f"{result.stem}.failed.json", "report_sha256": hashlib.sha256(raw).hexdigest()}
-        change(path.parent, lambda suite: [run.update(status="failed", error=NO_MEMORY, result=None, started_utc=f"2026-12-04T{hour:02}:00:00Z", **kept[run["threads"]])
-                                           for run in suite["runs"] if run["engine"] == OPENED])
+        change(path.parent, lambda suite: [run.update(status="failed", error=NO_MEMORY, result=None, started_utc=f"2026-12-04T{hour:02}:00:00Z", **kept[run["threads"]], **recorded)
+                                           for run in suite["runs"] if run["engine"] == engine])
 
 
 def test_the_other_queries_of_an_engine_that_fails_at_one_have_times(data: Path):
@@ -459,11 +459,35 @@ def test_the_other_queries_of_an_engine_that_fails_at_one_have_times(data: Path)
     (lambda report: report["queries"][3]["turn"].update(other_cpu_s=90.0), "*", "other programs"),
     (lambda report: report.update(summary={"simd_ok": False}), "*", "without its vector code"),
     (lambda report: None, "1", "fails in some rounds"),
+    # A repeat of two queries, or of all with one run, is no round.
+    (lambda report: report.update(queries=report["queries"][31:33]), "*", "does not have every query"),
+    (lambda report: report["queries"][5]["samples_ms"].pop(), "*", "timed 3 times"),
+    (lambda report: report["queries"][5].update(status="fail"), "*", "does not have every query"),
 ])
 def test_the_times_beside_a_failure_are_checked_like_all_others(data: Path, edit, rounds: str, message: str):
     fail_at_one_query(data, edit, rounds)
     describe(data, extra=FAILURE)
     with pytest.raises(ValueError, match=message):
+        publish.collect(data)
+
+
+def test_times_beside_a_failure_are_from_the_same_cores(data: Path):
+    fail_at_one_query(data, pinned_cpus=list(range(100, 164)))
+    describe(data, extra=FAILURE)
+    with pytest.raises(ValueError, match="other cores"):
+        publish.collect(data)
+
+
+def test_times_beside_a_failure_are_from_the_same_version(data: Path):
+    failure = FAILURE.replace("quixote-sql-open@0.5.1", "datafusion-pushdown")
+    fail_at_one_query(data, engine="datafusion-pushdown", part="others")
+    describe(data, extra=failure)
+    assert "| DataFusion 1.0 | v1 | failed: out of memory |" in publish.render("threads clickbench/epyc-7763/warm-session", publish.collect(data))
+    fresh = next((data / "set").glob("warm-session/clickbench-v1/others-round-1/datafusion-pushdown-64t-*.failed.json"))
+    report = {**json.loads(fresh.read_text()), "version": "2.0"}
+    fresh.write_text(json.dumps(report))
+    change(fresh.parent, lambda suite: [run.update(report_sha256=hashlib.sha256(fresh.read_bytes()).hexdigest()) for run in suite["runs"] if run.get("report") == fresh.name])
+    with pytest.raises(ValueError, match="No version changes within a set"):
         publish.collect(data)
 
 
