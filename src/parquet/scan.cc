@@ -640,7 +640,7 @@ struct Context {
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
   // See State::MayRead().
-  bool counted = false;
+  bool counted = false, has_batch = false;
   uint64_t starting = 0;
   std::optional<uint32_t> rests;
 #if defined(__APPLE__)
@@ -1132,7 +1132,7 @@ class Plan final : public ScanPlan {
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A page that a batch empties is gone before the next column needs one.
   uint64_t ReaderBytes(const RowGroup& group, std::span<const size_t> columns, uint64_t rows) const {
-    double bytes = 0, largest = 0;
+    double bytes = 0, largest = 0, decoder = 0;
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1)), batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
     // `growth` is how many times as much a page takes once its values are converted.
@@ -1141,6 +1141,9 @@ class Plan final : public ScanPlan {
       const auto pages = std::max(positive(column.data_pages), 1.0);
       const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
       const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
+      // One for all columns. That of Brotli keeps as much of a page as its window has, which is less than two pages.
+      if (column.codec == Codec::Zstd) decoder = std::max(decoder, static_cast<double>(ZSTD_estimateDCtxSize()));
+      if (column.codec == Codec::Brotli) decoder = std::max(decoder, std::min(2 * page, double{16U << 20}));
       if (all / pages > batch) bytes += page;
       else largest = std::max(largest, page);
       // A list has several values in a row. Two batches exist while the stage after this one works on the first.
@@ -1158,7 +1161,7 @@ class Plan final : public ScanPlan {
         add(group.Column(c), type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8, type.has_byte_offsets(), growth);
       }
     }
-    return static_cast<uint64_t>(std::min(bytes + largest, 1e15));  // A damaged footer can say anything.
+    return static_cast<uint64_t>(std::min(bytes + largest + decoder, 1e15));  // A damaged footer can say anything.
   }
   // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
   // boundary between them, and each part decodes the dictionaries again.
@@ -2098,6 +2101,7 @@ std::optional<State::Part> State::MayRead(Context& context, bool larger) {
     const auto part = NextPart(larger);
     const auto needs = part.range ? Needs(*part.range) : 0;
     context.counted = true;
+    context.has_batch = false;
     context.starting = needs;
     const bool first = readers_.fetch_add(1, std::memory_order_seq_cst) == 0;
     const auto starting = starting_.fetch_add(context.starting, std::memory_order_seq_cst);
@@ -2585,7 +2589,11 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     return result;
   }
   auto& context = contexts_[index];
-  if (context.starting) starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
+  // With its first batch, a reader has about half of what it takes. The next stage works on that batch while it reads another one.
+  if (context.starting) {
+    const auto rest = std::exchange(context.has_batch, true) ? 0 : context.starting / 2;
+    starting_.fetch_sub(std::exchange(context.starting, rest) - rest, std::memory_order_seq_cst);
+  }
   // Somebody else in the query may have given memory back.
   if (resting_.load(std::memory_order_relaxed)) NoteRoom(query);
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged(context.file->path());

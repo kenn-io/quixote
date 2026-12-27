@@ -7,6 +7,7 @@
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "show_row.h"
 #include "test_platform.h"
 #include <algorithm>
 #include <array>
@@ -249,6 +250,62 @@ void NoReadersWithoutAPart(const std::string& path) {
     return InvokeResult::Finished;
   }, kLimit, {}, 1)->Wait();
 }
+// --- Whole queries, over a file with 16 row groups and one with a single row group for all threads. ---
+
+void MakeFiles(const std::filesystem::path& dir) {
+  Session session(MakeTestRuntime({1, 1, 256 << 20}), 256 << 20);
+  const std::string rows = " FROM range(131072) AS q(i)";
+  WriteParquet(session.Sql("SELECT i, i * 7919 % 1000 AS k, 'text ' || i * 13 % 5000 AS s, [i, i + 1] AS l" + rows), (dir / "many.parquet").string(), {.row_group_rows = 8192});
+  WriteParquet(session.Sql("SELECT i, i * 7919 % 1000 AS k" + rows), (dir / "one.parquet").string(), {.row_group_rows = 131072});
+}
+void Register(Session& session, const std::filesystem::path& dir) {
+  for (const std::string name : {"many", "one"}) RegisterParquet(session, name, (dir / (name + ".parquet")).string());
+}
+
+// About twice what a single thread needs is enough for any number of them. All 16 at once would need several times as much.
+void ThreadsShareASmallLimit(const std::filesystem::path& dir) {
+  struct Case { std::string query; uint64_t kib; };
+  for (const auto& [query, kib] : {
+           Case{"SELECT i, k, s, l FROM many", 1300}, Case{"SELECT i, k FROM many WHERE k < 10", 600}, Case{"SELECT i, s FROM many WHERE s LIKE '%99%'", 600}, Case{"SELECT sum(i) AS a, sum(k) AS b FROM many", 600},
+           Case{"SELECT k, count(*) AS n, max(i) AS m FROM many GROUP BY k ORDER BY k", 900}, Case{"SELECT i, s FROM many ORDER BY k, i LIMIT 20", 1800}, Case{"SELECT i FROM many LIMIT 20000", 600},
+           Case{"SELECT i, k FROM one", 3500}}) {
+    std::optional<RowSums> expected;
+    for (const size_t threads : {1, 3, 16}) {
+      Session session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2}));
+      Register(session, dir);
+      for (const uint64_t limit : {uint64_t{0}, kib, 2 * kib, 5 * kib}) {
+        if (!limit && expected) continue;
+        RowSums got;
+        try {
+          auto stream = session.Sql(query).Stream({.memory_limit = limit ? std::optional(limit << 10) : std::nullopt});
+          while (const auto batch = stream.Next()) got.Add(*batch);
+        } catch (const EngineError& error) {
+          std::fprintf(stderr, "%s, %zu threads, %llu KiB: %s\n", query.c_str(), threads, static_cast<unsigned long long>(limit), error.what());
+          CHECK(false);
+        }
+        if (!expected) expected = got;
+        CHECK(got.rows == expected->rows && got.ordered == expected->ordered);
+      }
+    }
+  }
+}
+
+// The join goes to disk with the smaller limits and stays in memory with the larger ones. Between these, the readers of the probe side
+// need room too.
+void ALargerLimitNeverMakesAJoinFail(const std::filesystem::path& dir) {
+  for (const size_t threads : {1, 32}) {
+    Session session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2, .spill_directory = dir}));
+    Register(session, dir);
+    session.RegisterTable("build", session.Sql("SELECT i AS k, i AS v FROM range(40000) AS q(i)").Collect());
+    const auto query = session.Sql("SELECT count(*) AS n, CAST(sum(b.v) AS BIGINT) AS s, CAST(sum(t.k) AS BIGINT) AS k FROM many AS t LEFT JOIN build AS b ON t.i = b.k");
+    const auto answer = [&](std::optional<uint64_t> limit) {
+      const auto table = query.Collect({.memory_limit = limit});
+      return ShowRow(table.batches()[0], 0);
+    };
+    const auto expected = answer({});
+    for (uint64_t kib = 2500; kib < 9000; kib += 500) CHECK(answer(kib << 10) == expected);
+  }
+}
 }  // namespace
 
 int main() {
@@ -275,4 +332,7 @@ int main() {
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
   WindowsShareAQuarter(large, kLargeRows);
   NoReadersWithoutAPart(path);
+  MakeFiles(dir);
+  ThreadsShareASmallLimit(dir);
+  ALargerLimitNeverMakesAJoinFail(dir);
 }
