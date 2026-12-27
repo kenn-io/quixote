@@ -2509,11 +2509,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     position_ += count;
     // A pure copy takes little time per row, and so do many aggregates. Claim adjacent small batches
     // together to avoid contending for the next one after each. An aggregate that can spill, or that
-    // makes texts, looks at the size of each batch first.
+    // makes texts, looks at the size of each batch first. One that keeps groups or distinct values gets
+    // by with less memory if each context hands them over after a few rows, so it takes more rows only
+    // where there is plenty.
     uint64_t most = copy_rows_;
     if constexpr (!spillable) {
-      if (unbound_ && plan_->aggregate && !texts_ && !Page())
-        most = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
+      const auto& limits = ReadAheadSettings();
+      if (unbound_ && plan_->aggregate && !texts_ && !Page() &&
+          ((groups_.empty() && !has_distinct_) || budget_->state()->limit / locals_.size() >= limits.query_bytes.load(std::memory_order_relaxed)))
+        most = limits.step_rows.load(std::memory_order_relaxed);
     }
     if (count < most && position_ == current_->num_rows()) {
       const auto batches = input_->table->batches();
