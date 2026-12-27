@@ -753,12 +753,20 @@ static void ReplacedDataReleasesOutsideLocks(struct AdbcConnection* conn) {
   CHECK(reentered);
 }
 
+/* What a statement answers whose connection has been released. */
+static void CheckClosed(AdbcStatusCode status, struct AdbcError* error) {
+  CHECK(status != ADBC_STATUS_OK && error->message && strstr(error->message, "closed"));
+  error->release(error);
+}
+
 /* A connection can be released before its statements, and then the database. The driver manager forgets the driver at the
    first release of a connection, whatever that returns, and frees something else at a second one. */
 static void ReleaseOrder(struct AdbcDatabase* open_db) {
   struct AdbcDatabase db = {0};
   struct AdbcConnection conn = {0};
   struct AdbcStatement reading = {0}, idle = {0};
+  struct ArrowSchema schema = {0};
+  const int64_t values[] = {1, 2};
   struct ArrowArrayStream stream = {0};
   struct ArrowArray batch = {0};
   struct AdbcError error = ADBC_ERROR_INIT;
@@ -776,9 +784,21 @@ static void ReleaseOrder(struct AdbcDatabase* open_db) {
   error.release(&error);
   OK(driver.ConnectionRelease(&conn, &ok_error));
   CHECK(!conn.private_data);
+  OK(driver.StatementSetSqlQuery(&idle, "SELECT ? + 1", &ok_error));
+  OK(driver.StatementPrepare(&idle, &ok_error)); /* only parses */
+  CheckClosed(driver.StatementGetParameterSchema(&idle, &schema, &error), &error);
+  CheckClosed(driver.StatementExecuteSchema(&idle, &schema, &error), &error);
   OK(driver.StatementSetSqlQuery(&idle, "SELECT 1", &ok_error));
-  CHECK(driver.StatementExecuteQuery(&idle, NULL, NULL, &error) != ADBC_STATUS_OK && strstr(error.message, "closed"));
+  CheckClosed(driver.StatementExecuteQuery(&idle, NULL, NULL, &error), &error);
+  /* An ingest asks the catalog of the session. */
+  OK(driver.StatementSetOption(&idle, ADBC_INGEST_OPTION_TARGET_TABLE, "late", &ok_error));
+  MakeInt64Batch("v", values, 2, &schema, &batch);
+  OK(driver.StatementBind(&idle, &batch, &schema, &ok_error));
+  CheckClosed(driver.StatementExecuteQuery(&idle, NULL, NULL, &error), &error);
+  CHECK(driver.StatementCancel(&idle, &error) == ADBC_STATUS_INVALID_STATE); /* nothing to cancel */
   error.release(&error);
+  (void)driver.StatementCancel(&reading, &error); /* the release may have ended its query already */
+  if (error.release) error.release(&error);
   OK(driver.DatabaseRelease(&db, &ok_error));
   OK(driver.StatementRelease(&idle, &ok_error));
   OK(driver.StatementRelease(&reading, &ok_error));
