@@ -17,33 +17,6 @@ namespace quixote::detail {
 namespace {
 using States = std::pmr::vector<void*>;
 
-// Everything that the states and the groups allocate. When the query's limit is reached, the message says
-// why this query did not go on with temporary files.
-class StateMemory final : public std::pmr::memory_resource {
- public:
-  StateMemory(const std::shared_ptr<QueryBudget>& budget, const HostGroupPlan& step) : resource_(budget), step_(step) {}
-
- private:
-  void* do_allocate(size_t bytes, size_t alignment) override {
-    try {
-      return resource_.allocate(bytes, alignment);
-    } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
-      std::string names;
-      for (const auto& call : step_.calls) {
-        const auto name = "'" + call.aggregate->name + "'";
-        if (names.find(name) == std::string::npos) names += (names.empty() ? "" : ", ") + name;
-      }
-      throw EngineError(error.code(), std::string(error.what()) + "; a GROUP BY with an aggregate function of the host (" +
-                                          names + ") cannot use temporary files");
-    }
-  }
-  void do_deallocate(void* p, size_t bytes, size_t alignment) override { resource_.deallocate(p, bytes, alignment); }
-  bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
-  BudgetResource resource_;
-  const HostGroupPlan& step_;
-};
-
 // The places where one context makes the states of one call. The states can go to other contexts, so the
 // places stay until the end of the step.
 class StatePlaces {
@@ -91,7 +64,7 @@ class StatePlaces {
 
 // Groups with a state for each call. Destroys the states that it still has.
 struct Groups {
-  Groups(StateMemory& memory, const HostGroupPlan& step)
+  Groups(BudgetResource& memory, const HostGroupPlan& step)
       : step(step), key_storage(&memory), groups(&memory, step.groups, &key_storage) {
     states.reserve(step.calls.size());
     for (size_t c = 0; c < step.calls.size(); ++c) states.emplace_back(&memory);
@@ -143,7 +116,10 @@ class HostGroupStep {
         settings_(host_group_settings), contexts_(contexts) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "a host grouping requires an upstream channel");
   }
-  ~HostGroupStep() { Release(); }
+  ~HostGroupStep() {
+    if (budget_) budget_->RemoveReason(this);
+    Release();
+  }
 
   // Called when nobody needs more results.
   void Stop() {
@@ -156,7 +132,11 @@ class HostGroupStep {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (Ended()) return InvokeResult::Finished;
     if (settings_.on_visit) (*settings_.on_visit)(input_->channel->finished ? "last" : "in");
-    std::call_once(started_, [&] { memory_.emplace(query.budget(), step_); });
+    std::call_once(started_, [&] {
+      memory_.emplace(query.budget());
+      budget_ = query.budget()->state();
+      budget_->AddReason(this, [](const void* self, uint64_t limit) { return static_cast<const HostGroupStep*>(self)->Reason(limit); });
+    });
     auto& context = contexts_[index];
     switch (phase_.load(std::memory_order_acquire)) {
       case Phase::Read: return Read(query, context);
@@ -171,6 +151,16 @@ class HostGroupStep {
 
  private:
   bool Ended() const { return output_->stopped || output_->finished; }
+  // Why the query has run out of memory, if the states and the groups keep a good part of it.
+  std::string Reason(uint64_t limit) const {
+    if (memory_->live() < limit / 4) return {};
+    std::string names;
+    for (const auto& call : step_.calls) {
+      const auto name = "'" + call.aggregate->name + "'";
+      if (names.find(name) == std::string::npos) names += (names.empty() ? "" : ", ") + name;
+    }
+    return "a GROUP BY with an aggregate function of the host (" + names + ") cannot use temporary files";
+  }
   // The query can go on for long after the last result, or after a LIMIT has enough of them. So the last context
   // that leaves the step after that gives back its memory. It closes the count for that. If another one has come in
   // since the count was zero, that fails, and the other one tries when it leaves. Who comes in later finds that the
@@ -629,7 +619,8 @@ class HostGroupStep {
   const HostGroupSettings settings_;
   std::atomic<size_t> visits_{0};
   std::once_flag started_;
-  std::optional<StateMemory> memory_;  // Outlives all states and groups.
+  std::optional<BudgetResource> memory_;  // Of the states and the groups, so it outlives them.
+  std::shared_ptr<BudgetState> budget_;
   // The places of all states are in here, so this outlives what follows.
   std::vector<Context> contexts_;
   // Under the lock of the input channel: how many contexts work on a batch, how many rows they have taken, and
