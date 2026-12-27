@@ -119,6 +119,16 @@ class Engine {
     for (const auto& batch : batches) result.Add(batch);
     return result;
   }
+  // All columns, one row after the other.
+  std::vector<std::string> Cells(const std::string& sql, const Table& table, uint64_t limit) {
+    auto stream = Sql(sql, {{"t", table}}).Stream({.memory_limit = limit});
+    std::vector<std::string> cells;
+    while (const auto batch = stream.Next())
+      for (uint64_t row = 0; row < batch->num_rows(); ++row)
+        for (size_t c = 0; c < batch->schema().fields.size(); ++c)
+          cells.push_back(Show(batch->schema().fields[c].type, detail::Columns(*batch)[c], row));
+    return cells;
+  }
   // With the rows and batches that the filter got.
   std::pair<Result, OperatorProfile> Collect(const std::string& sql, const Table& table, uint64_t limit,
                                              std::optional<size_t> contexts = {}) {
@@ -380,6 +390,107 @@ void RoomForOthers() {
   CHECK(collect(32'768, [](size_t i) { return i ? 0 : 8'000'000; }, 1) == std::vector<std::string>{"8000000"});
 }
 
+// A computed value that a query uses several times is computed once for each batch, and kept only if there is room.
+void RepeatedParts() {
+  constexpr size_t rows = 40'000;
+  const auto host = [](size_t i) { return "host" + std::to_string(i % 97) + ".example"; };
+  const auto table = Make({rows}, {{"s", [&](size_t i) { return i % 11 ? "https://" + host(i) + "/" + std::to_string(i) : ""; }}},
+                          {{"g", [](size_t i) { return static_cast<int64_t>(i % 5); }}});
+  Engine one(false, 1), four(false, 4);
+  // Each arm of the CASE sees other rows than the outputs, and both use the repeated part.
+  std::vector<Row> want;
+  for (size_t g = 0; g < 5; ++g) {
+    std::string most, least = "z";
+    int64_t sum = 0;
+    for (size_t i = g; i < rows; i += 5) {
+      const auto h = i % 11 ? host(i) : "";
+      if (h == "host7.example") continue;
+      most = std::max(most, h), least = std::min(least, h), sum += static_cast<int64_t>(h.size()) * (i % 3 ? -1 : 1);
+    }
+    want.emplace_back(static_cast<int64_t>(g), most + least + std::to_string(sum));
+  }
+  const std::string hosts = "(SELECT i, g, regexp_replace(s, '^https?://([^/]+)/.*$', '\\1') AS h FROM t) AS q WHERE h <> 'host7.example'";
+  const std::string lengths = "sum(CASE WHEN i % 3 = 0 THEN length(h) ELSE -length(h) END)";
+  const auto by_group = "SELECT g, max(h) || min(h) || " + lengths + "::VARCHAR AS x FROM " + hosts + " GROUP BY g ORDER BY g";
+  Same("a repeated part", four.Stream(by_group, table, 64 * M).rows, want);
+  // An error in it counts only where it is used.
+  const std::string part = " FROM (SELECT i, 100 % (i - 17) AS r FROM t) AS q", used = "SELECT 0 AS i, max(CASE WHEN i > 17 THEN r END) + ";
+  Same("a part that can fail", one.Stream(used + "min(CASE WHEN i > 17 THEN r END) AS x" + part, table, 64 * M).rows, {{0, "100"}});
+  bool failed = false;
+  try { (void)one.Stream(used + "min(r) AS x" + part, table, 64 * M); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed);
+  // Every one of ten results is needed again after all others. Without kept results these need 520 KiB, or 670 with groups,
+  // and 2.6 or 2.8 MiB for text.
+  for (const bool text : {false, true})
+    for (const bool grouped : {false, true}) {
+      std::string outputs, inner;
+      for (int v = 0; v < 10; ++v) {
+        const auto name = "v" + std::to_string(v), n = std::to_string(v + 3);
+        inner += ", " + (text ? "upper(substr(s, " + n + "))" : "i * " + n + " % 1000") + " AS " + name;
+        for (const std::string f : {text ? "min" : "sum", "max"}) outputs += ", " + f + "(" + name + ")::VARCHAR AS " + f + name;
+      }
+      const auto sql = "SELECT " + std::string(grouped ? "g" : "0 AS g") + outputs + " FROM (SELECT g" + inner + " FROM t) AS q" +
+                       (grouped ? " GROUP BY g ORDER BY g" : "");
+      CHECK(one.Cells(sql, table, text ? 3300 * K : 800 * K) == one.Cells(sql, table, 64 * M));
+    }
+  // With a small limit there is no room to keep a result of so large a batch. Then nothing may be computed in another way
+  // either: a sum of decimals takes blocks of rows, and not the whole batch at once.
+  const std::vector<std::string> texts{"", "a", "ab", "bab", "12", "7", "-3", " c ", std::string(20, 'a'), "zz \u00e9"};
+  const auto large = Make({70'000}, {{"u", [&](size_t i) { return texts[i * 13 % 10]; }}},
+                          {{"a", [](size_t i) { return static_cast<int64_t>(i * 31 % 41) - 20; }},
+                           {"z", [](size_t i) { return static_cast<int64_t>(i * 17 % 59 + 1); }},
+                           {"n", [](size_t i) { return static_cast<int64_t>(i * 7919 % 1999) - 999; }},
+                           {"m", [](size_t i) { return static_cast<int64_t>(i * 23 % 99); }}});
+  const auto decimals = one.Sql("SELECT *, n::DECIMAL(9, 2) AS p, m::DECIMAL(18, 2) AS r FROM t", {{"t", large}}).Collect();
+  const std::string twice = "round(r, 1) + round(r, 1)", less = "r * p < p * p";
+  const auto totals = "SELECT avg(" + twice + ")::VARCHAR AS a, max(" + twice + ") FILTER (WHERE " + less + ")::VARCHAR AS b, count("
+      + less +
+                      ") AS c, count(" + less + ") AS d FROM t";
+  const std::string groups = "SELECT upper(substr(u, 3, 3)) AS k, (sum(abs(abs(a)) + z))::VARCHAR AS b, "
+                             "(sum(CAST(abs(abs(abs(a)) + z) AS DECIMAL(18, 2))))::VARCHAR AS c FROM t GROUP BY 1 ORDER BY 1";
+  CHECK(four.Cells(totals, decimals, 6 * M) == four.Cells(totals, decimals, 64 * M));
+  CHECK(one.Cells(groups, decimals, 3 * M) == one.Cells(groups, decimals, 64 * M));
+  CHECK(four.Cells(groups, decimals, 6 * M) == four.Cells(groups, decimals, 64 * M));
+}
+
+// Groups by a text that is computed. More than 16,384 of them are handed over to all threads, and the same keys come again
+// after that, some of them long.
+void TextKeys() {
+  constexpr size_t names = 36'000, some = 8;
+  const std::string longest(65'537, 'X');
+  const std::vector<std::string> a{longest, "A", "AB", "", "", "a", "a", "a"}, b{"", "b", "", "b", "c", "", "b", "b"};
+  std::vector<size_t> sizes{some};
+  for (const auto size : Even(names, 1024)) sizes.push_back(size);
+  sizes.push_back(some);
+  // The first and the last rows have one of the keys above, and each one in between has its own.
+  const auto key = [&](size_t i) -> std::pair<std::string, std::string> {
+    if (i >= some && i < some + names) return {"item-" + std::to_string(i), ""};
+    return {a[i % (some + names)], b[i % (some + names)]};
+  };
+  const auto table = Make(sizes, {{"a", [&](size_t i) { return key(i).first; }}, {"b", [&](size_t i) { return key(i).second; }}});
+  std::map<std::pair<std::string, std::string>, std::pair<int64_t, int64_t>> want;  // How many rows, and the last one.
+  for (size_t i = 0; i < names + 2 * some; ++i) {
+    auto one = key(i);
+    for (auto& c : one.first) c = static_cast<char>(std::tolower(c));
+    auto& [n, last] = want[one];
+    ++n, last = static_cast<int64_t>(i);
+  }
+  for (const bool from_source : {false, true}) {
+    Engine engine(from_source, 2);
+    const auto sql = "SELECT lower(a) AS k, nullif(b, '') AS b, count(*) AS n, max(i) AS last FROM t GROUP BY 1, 2";
+    const auto got = engine.Sql(sql, {{"t", table}}).Collect({.memory_limit = 96 * M, .max_contexts = 2, .profile = true});
+    CHECK(got.num_rows() == want.size());
+    for (const auto& batch : got.batches())
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto columns = detail::Columns(batch);
+        const auto cell = [&](size_t c) { return Show(batch.schema().fields[c].type, columns[c], r); };
+        const auto& [n, last] = want.at({cell(0), cell(1) == "NULL" ? "" : cell(1)});
+        CHECK(cell(2) == std::to_string(n) && cell(3) == std::to_string(last));
+      }
+  }
+}
+
 // A text of more than 2 GiB fails the query, but only if the query needs its row.
 void TooLongTexts() {
   constexpr size_t rows = 40;
@@ -445,5 +556,7 @@ int main() {
     for (const size_t threads : {size_t{1}, size_t{3}, kThreads}) RUN(OneOrManyThreads(from_source, threads));
   }
   RUN(RoomForOthers());
+  RUN(RepeatedParts());
+  RUN(TextKeys());
   RUN(TooLongTexts());
 }

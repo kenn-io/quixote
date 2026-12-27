@@ -109,6 +109,14 @@ def captures(file):
     table(file, "long", long)
     # Lengths rise and fall, so results do and do not fit the storage of earlier ones.
     alphabet = ["a", "b", "c", "e", "x", "k", "K", " ", "7", "\n", "é", "и", "😀", "z", "s", "\u212a", "\u017f"]
+    # A prefix of each length up to two vectors, with a part that can be missing.
+    widths = (1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17)
+    table(file, "prefixes", [text for w in widths for a in ["a" * w] for text in (
+        a[:-1], a + "b:", a + ":;end", a + "bb:pre-é雪" + "x" * 27 + "😀;" + "y" * 63 + "é" + "z" * 65, a + ":pre-;", a + ":ok;" + "y" * 63 + "\n", a + ":ok;" + "z" * 128, a + ":missing",
+        a[:-1] + "b:wrong;end")] + [None])
+    for w in widths:
+        for rewrite in (r"\1", r"\0"):
+            ask(file, "prefixes", rf"^{'a' * w}(?:bb)?:(?:pre-)?([^;]+);.*$", rewrite, 1)
     table(file, "waves", ["".join(file.random.choices(alphabet, k=n)) for n in [0, 1, 2, 3, 5, 9, 40, 4, 200, 0, 17, 300, 6] * 8])
     for name, pattern in itertools.product(("short", "long", "waves"), CAPTURES + WHOLE):
         groups = groups_of(pattern)

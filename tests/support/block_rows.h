@@ -314,6 +314,13 @@ class Rows {
     return session_.Sql(sql,
                         {{"t", MakeSource(layout.value_or(Layout{0, 0, count_}))()}}).Collect({.memory_limit = memory, .max_contexts = 1});
   }
+#ifdef QUIXOTE_ROWS_FROM_PARQUET
+  quixote::Query File(uint32_t group, uint32_t page) {
+    const auto path = (dir_ / (std::to_string(files_++) + ".parquet")).string();
+    WriteParquet(session_.FromTable(MakeTable({0, 0, count_})), path, {.row_group_rows = group, .page_rows = page});
+    return ScanParquet(session_, path);
+  }
+#endif
   // The rows that each condition keeps, in WHERE and in FILTER.
   void CheckWhere(const std::vector<Case>& conditions) {
     for (const auto& layout : kLayouts) {

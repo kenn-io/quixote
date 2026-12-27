@@ -46,6 +46,13 @@ void NumbersInLists() {
       for (const auto n : list) constants.push_back(constant(n));
       add(rows[name], constants);
     }
+  // Some or all of the numbers do not fit the type of the column.
+  for (const std::string name : {"i32", "i16", "u16"}) {
+    std::vector<Case> wide{-70'000, 5, 64, 100'000, 3'000'000'000};
+    add(rows[name], wide);
+    for (int64_t n = 0; n < 9; ++n) wide.emplace_back(4'000'000'000 + n), wide.emplace_back(-4'000'000'000 - n);
+    add(rows[name], wide), wide.erase(wide.begin() + 1, wide.begin() + 3), add(rows[name], wide);
+  }
   std::vector<Case> beyond, low, all;
   for (int64_t i = 0; i < 10; ++i) {
     const auto n = (Int128{1} << 63) + i;
@@ -95,6 +102,7 @@ void SeveralTypes() {
       b = rows["b"], k = rows["k"];
   const auto big = Dec(Power10(26), 0), minus = Dec(-Power10(26), 0);
   const std::vector<Case> all{
+      (s == Text("a") && i < 10) || (s == Text("b") && i > 40), (In(s, {Text("a"), Text("c")}) && small > 50) || (s == Text("dd") && b),
       i <= 11 || i >= 40, (d >= 1 && d <= 11) || (d >= 10 && d <= 20) || (d >= 20 && d <= 30),
       (i < 10 || small > 90) && (day < OnDay(start + 200) || s == Text("b")), i == 5 || d > 25 || s != Text("a"), w < minus || w > big,
       i < j || i == j, b || i < 3, i + 1 > 45 || j < 5, In(s, {Text("a"), Text("dd")}) || i > 45, !(i < 9 || IsNull(d)),
@@ -157,15 +165,53 @@ void CostlyOperands() {
     text.replace(text.find('#'), 1, bad.sql());
     cases.push_back({text, [=](size_t r) { const auto x = bad.value(r); return x.kind == Value::Fails ? x : a.value(r); }, bad.error});
   }
+  // Nothing can be said if one side of a comparison is null, so it hides the error of the other one.
+  cases.push_back({"((" + bad.sql() + " = 3) = NULL::BOOLEAN)", none.value});
+  const auto unknown = [=](size_t r) {
+    const auto x = bad.value(r);
+    return x.kind == Value::Fails ? x : x.kind && x.number != 3 ? N(0) : null;
+  };
+  cases.push_back({"(" + bad.sql() + " = 3 AND NULL::BOOLEAN)", unknown, bad.error});
   rows.Check(cases);
 }
+
+#ifdef QUIXOTE_ROWS_FROM_PARQUET
+// The statistics of a file count for all conditions, also for those behind a costly one. But a cast that can fail has to see
+// every row.
+void LeftOutRows() {
+  Rows rows(4000);
+  rows.Add("mode", Type::Utf8, [](size_t r) { return T(std::array{"AIR", "RAIL", "SHIP", "TRUCK"}[r % 4]); });
+  rows.Add("digits", Type::Utf8, [](size_t r) { return T(r % 5 ? std::to_string(r) : "none"); });
+  const auto source = rows.File(500, 100);
+  const auto run = [&](const std::string& where) {
+    const auto table = rows.session().Sql("SELECT count(*) AS n FROM t WHERE " + where, {{"t", source}}).Collect({.profile = true});
+    const auto profile = table.profile();
+    std::pair<uint64_t, uint64_t> pruned;
+    for (const auto& op : profile->operators) pruned.first += op.row_groups_pruned, pruned.second += op.pages_pruned;
+    CHECK(Values(table) == std::vector<Cell>{600});
+    return pruned;
+  };
+  const auto first = run("k < 600 AND length(mode) > 2");
+  CHECK(first.first == 6 && first.second > 0);
+  for (const std::string costly : {"length(mode) > 2", "regexp_matches(mode, '[A-Z]+')", "upper(mode) <> 'x'"})
+    CHECK(run(costly + " AND k < 600") == first && run("k < 600 AND " + costly) == first);
+  bool failed = false;
+  try { (void)run("CAST(digits AS INTEGER) >= 0 AND k < 0"); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed);
+}
+#endif
 }  // namespace
 }  // namespace blocks
 
 int main(int argc, char** argv) {
   using namespace blocks;
   const std::vector<std::pair<std::string_view, void (*)()>> parts{
-      {"NumbersInLists", NumbersInLists}, {"ThreeValues", ThreeValues}, {"SeveralTypes", SeveralTypes}, {"CostlyOperands", CostlyOperands}};
+      {"NumbersInLists", NumbersInLists}, {"ThreeValues", ThreeValues}, {"SeveralTypes", SeveralTypes}, {"CostlyOperands", CostlyOperands},
+#ifdef QUIXOTE_ROWS_FROM_PARQUET
+      {"LeftOutRows", LeftOutRows},
+#endif
+  };
   int failed = 0;
   for (const auto& [name, test] : parts) {
     if (argc > 1 && argv[1] != name) continue;
