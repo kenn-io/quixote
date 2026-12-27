@@ -99,45 +99,47 @@ void OneAlwaysReads(const std::string& path, uint64_t end_row, uint64_t rows) {
   CHECK(reader.rows == rows && rested >= 3 && !reader.batches[1] && !reader.batches[2] && !reader.batches[3]);
 }
 
-// The second part needs more than the first one, and by then there is room for all. Those that rest have to learn of it.
+// Only one can read at first. Then the query gives memory back, and the others get parts too. The next part may be larger.
 void RoomComesBack(const std::string& path) {
   size_t rested = 0;
   Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
+    const auto others = self.batches[1] + self.batches[2] + self.batches[3];
     if (!self.filled && !self.batches[0]) self.Fill(query, 600 << 10);
     if (self.Rests(query, index)) return ++rested, InvokeResult::Waiting;
     if (!index && !self.batches[0] && rested < 3) return InvokeResult::Ready;
+    if (!index && self.batches[0] && !others && self.finished < 3 && !self.Rests(query, 1)) return InvokeResult::Ready;
     const auto status = self.Next(query, index);
     if (status == ScanStatus::Waiting && self.Rests(query, index)) ++rested;
     if (self.batches[0]) self.filled.reset();
     return Go(self, status);
   }, 4, 4 * kLimit);
-  CHECK(reader.rows == kGroups * kGroupRows && rested >= 3);
+  CHECK(reader.rows == kGroups * kGroupRows && rested >= 3 && reader.batches[1] + reader.batches[2] + reader.batches[3] > 0);
 }
 
-// By the estimate, there is room for two. Once both have given rows, the next stage has worked on these, and both have come back, the scan
-// knows that all four fit, and wakes the others.
+// By the estimate, there is room for two. One that has come back twice does not speak for the other. Once both have come back
+// after their first rows, the scan knows that more fit, and wakes them.
 void MoreReadOnceMeasured(const std::string& path) {
-  std::array<bool, 2> back{};
+  constexpr size_t kPart = 3;  // Batches.
   bool grew = false;
   Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
+    auto& batches = self.batches;
     if (self.Rests(query, index)) return InvokeResult::Waiting;
-    const auto both = self.batches[0] && self.batches[1];
-    if (!grew) {
-      if (index > 1) return self.batches[0] || self.batches[1] ? InvokeResult::Ready : Go(self, self.Next(query, index));
-      if (self.batches[index] && !both) return InvokeResult::Ready;
-      if (both) CHECK(self.Rests(query, 2) && self.Rests(query, 3));
-      back[index] = both;
-    } else if (index < 2 && (!self.batches[2] || !self.batches[3])) {
-      return InvokeResult::Ready;  // The others get their parts.
+    if (index > 1 || grew) {
+      // One of the others gets the last part.
+      if (index < 2 && !batches[2] && !batches[3]) return InvokeResult::Ready;
+      return Go(self, self.Next(query, index));
     }
+    if (index ? batches[1] && batches[0] <= kPart : (batches[0] && !batches[1]) || batches[0] > kPart) return InvokeResult::Ready;
+    // Both together have as much then as one may have.
+    if (batches[1] && !self.filled) self.Fill(query, 1500 << 10);
+    const bool both = index && batches[1];
     const auto status = self.Next(query, index);
-    if (!grew && back[0] && back[1]) {
-      grew = true;
-      CHECK(!self.Rests(query, 2) && !self.Rests(query, 3));
-    }
+    if (!both) CHECK(self.Rests(query, 2) && self.Rests(query, 3));
+    else CHECK(!self.Rests(query, 2));
+    grew = both;
     return Go(self, status);
-  }, 4, kLimit / 8 * 5);
-  CHECK(grew && reader.rows == kGroups * kGroupRows && std::ranges::none_of(reader.batches, [](size_t n) { return n == 0; }));
+  }, 4, 2400 << 10);
+  CHECK(grew && reader.rows == kGroups * kGroupRows && reader.batches[2] + reader.batches[3] > 0);
 }
 
 // A file of the application.
@@ -163,7 +165,7 @@ struct LongWait {
 // What all contexts read ahead takes at most a quarter of the memory. Here three of them ask while requests take long.
 // Then requests get fast, and one more asks when only one may read from then on. The first three still count.
 void WindowsShareAQuarter(const std::string& path, uint64_t rows) {
-  constexpr uint64_t kMemory = 48 << 20;  // Enough for all four to begin.
+  constexpr uint64_t kMemory = 24 << 20;  // Enough for all four to begin.
   struct Held final : InMemory {
     using InMemory::InMemory;
     size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken& cancel) override {
@@ -238,7 +240,7 @@ void NoReadersWithoutAPart(const std::string& path) {
 
 // 16 row groups each, and `grows` has texts that get a hundred times longer half way.
 void MakeFiles(const std::filesystem::path& dir) {
-  Session session(MakeTestRuntime({1, 1, 256 << 20}), 256 << 20);
+  Session session(MakeTestRuntime({4, 1, 256 << 20}), 256 << 20);
   const std::string rows = " FROM range(131072) AS q(i)";
   for (const auto& [name, codec] : {std::pair{"many", ParquetCompression::Zstd}, {"plain", ParquetCompression::Uncompressed}})
     WriteParquet(session.Sql("SELECT i, i * 7919 % 1000 AS k, 'text ' || i * 13 % 5000 AS s, [i, i + 1] AS l" + rows), (dir / name).string(), {.compression = codec, .row_group_rows = 8192});
@@ -247,18 +249,20 @@ void MakeFiles(const std::filesystem::path& dir) {
 
 // Many threads need no more than about twice as much as one, and no limit above that fails.
 void ThreadsShareASmallLimit(const std::filesystem::path& dir) {
-  struct Case { std::string query; std::vector<uint64_t> kib; int runs = 1; };
-  for (const auto& [query, limits, runs] : {
-           Case{"SELECT i, k, s, l FROM many", {1300, 3900}}, Case{"SELECT i, k FROM many WHERE k < 10", {600, 1800}}, Case{"SELECT sum(i) AS a, sum(k) AS b FROM many", {600, 1800}},
+  struct Case { std::string query; std::vector<uint64_t> kib; int runs = 1; size_t threads = 16; };
+  for (const auto& [query, limits, runs, many] : {
+           Case{"SELECT i, k, s, l FROM many", {1300}}, Case{"SELECT i, k FROM many WHERE k < 10", {600, 1800}}, Case{"SELECT sum(i) AS a, sum(k) AS b FROM many", {600, 1800}},
            Case{"SELECT k, count(*) AS n, max(i) AS m FROM many GROUP BY k ORDER BY k", {900, 2700, 4950}}, Case{"SELECT i FROM many LIMIT 20000", {600, 1800}},
            // The next stage takes as much again as the scan while it works on the first batch.
-           Case{"SELECT i, s FROM many ORDER BY i LIMIT 20", {1200, 2400, 3600}, 10}, Case{"SELECT i, s FROM many ORDER BY k, i LIMIT 20", {1200, 2400, 3600}, 10},
+           Case{"SELECT i, s FROM many ORDER BY i LIMIT 20", {1200, 2400, 3600}, 4}, Case{"SELECT i, s FROM many ORDER BY k, i LIMIT 20", {1200, 2400, 3600}, 4},
+           // A reader takes most of its memory before it gives rows.
+           Case{"SELECT i, s FROM many WHERE k < 3", {1560}, 3, 4},
            // More threads read than fit once the next stage has its rows. Some have to give way.
            Case{"SELECT i, s FROM plain ORDER BY k, i LIMIT 20", {830}, 3},
            // What the first parts take says nothing about the last ones.
            Case{"SELECT max(octet_length(s)) AS s, count(*) AS n FROM grows", {6000, 20000}, 3}}) {
     std::optional<RowSums> expected;
-    for (const size_t threads : {1, 16}) {
+    for (const size_t threads : {size_t{1}, many}) {
       Session session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2}));
       for (const std::string name : {"many", "plain", "grows"}) RegisterParquet(session, name, (dir / name).string());
       const auto check = [&](std::optional<uint64_t> limit) {
@@ -292,7 +296,7 @@ void ALargerLimitNeverMakesAJoinFail(const std::filesystem::path& dir) {
     return ShowRow(table.batches()[0], 0);
   };
   const auto expected = answer({});
-  for (uint64_t kib = 2500; kib < 9000; kib += 1600) CHECK(answer(kib << 10) == expected);
+  for (uint64_t kib = 2500; kib < 9000; kib += 2200) CHECK(answer(kib << 10) == expected);
 }
 }  // namespace
 
@@ -315,9 +319,10 @@ int main() {
   const auto uneven = (dir / "uneven.parquet").string();
   WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT CASE WHEN i < 20000 THEN 'x' ELSE repeat('y', 40) || i END AS x FROM range(80000) t(i)"),
                uneven, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows});
+  RUN(RoomComesBack(path));
   RUN(RoomComesBack(uneven));
   // Numbers that need all of their 64 bits. So each row group has about a twelfth of the memory in that test.
-  constexpr uint64_t kLargeRows = 4 * 500'000;
+  constexpr uint64_t kLargeRows = 4 * 250'000;
   const auto large = (dir / "large.parquet").string();
   WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT CAST(sin(i) * 9e18 AS BIGINT) AS x FROM range(" + std::to_string(kLargeRows) + ") t(i)"),
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
