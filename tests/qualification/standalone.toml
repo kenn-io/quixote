@@ -111,6 +111,12 @@ grouping_test = [
   "grouping_partition_top_skewed", "grouping_partition_inputs",
   "grouping_partition_floats", "grouping_partition_spill", "grouping_partition_spill_serial",
 ]
+group_model_test = [
+  "group_model_small_0", "group_model_small_1", "group_model_small_2", "group_model_small_3",
+  "group_model_small_4", "group_model_small_5", "group_model_small_6", "group_model_small_7",
+  "group_model_large_0", "group_model_large_1", "group_model_large_2", "group_model_large_3",
+  "group_model_large_4", "group_model_large_5", "group_model_large_6", "group_model_large_7",
+]
 distinct_group_test = ["distinct_group"]
 coded_text_test = ["coded_text"]
 early_partition_test = ["early_partition"]
