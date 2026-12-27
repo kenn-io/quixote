@@ -13,6 +13,7 @@
 
 #include "array_fixture.h"
 #include "pipeline.h"
+#include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -32,7 +33,8 @@ const std::string kRows = R"(
   SELECT i, CAST(CASE WHEN i % 11 <> 4 THEN i * 7919 % 13 END AS INTEGER) AS k, CASE WHEN i % 17 <> 3 THEN 'key ' || i * 31 % 19 END AS s,
     i * 7919 % 2003 AS many, CASE WHEN i % 7 <> 2 THEN i * 271 % 1009 - 500 END AS v, CASE WHEN i % 5 <> 1 THEN (i * 37 % 801 - 400) / 4.0 END AS f,
     CAST((i * 13 % 9001) / 100.0 AS DECIMAL(12, 2)) AS price, CAST((i % 11) / 100.0 AS DECIMAL(12, 2)) AS less, i % 3 = 0 AS yes,
-    repeat('unread ', CAST(i % 4 AS INTEGER)) AS long, CASE WHEN i % 6 > 0 THEN [i, NULL, i + 1] END AS l, {'a': i, 'b': 'x' || i % 5} AS r FROM range(12000) t(i))";
+    repeat('unread ', CAST(i % 4 AS INTEGER)) AS long, CASE WHEN i % 6 > 0 THEN [i, NULL, i + 1] END AS l, {'a': i, 'b': 'x' || i % 5} AS r,
+    CASE WHEN i = 6111 THEN 'none' ELSE '7' END AS digits FROM range(12000) t(i))";
 
 const std::vector<std::string> kQueries{
     "SELECT count(*) AS n FROM t",
@@ -123,6 +125,27 @@ class Answers {
     }
   }
 
+  // An error in a late batch of a step ends the query and leaves nothing behind.
+  void CompareErrors(const std::string& name, const Table& table, RuntimeOptions options) {
+    const auto runtime = MakeTestRuntime(options);
+    Session session(runtime, 256 << 20);
+    session.RegisterTable("t", table);
+    const auto registered = runtime->stats().imported_logical_bytes;
+    // The one row without digits stands in the middle of a batch, and of the batches that one step takes.
+    const std::string number = "CAST(digits AS INTEGER)";
+    for (const auto& sql : {"SELECT sum(" + number + ") AS a FROM t", "SELECT k, sum(" + number + ") AS a FROM t GROUP BY k",
+                            "SELECT count(*) AS n FROM t WHERE " + number + " = 7", "SELECT " + number + " AS a, count(*) AS n FROM t GROUP BY a"}) {
+      std::string error;
+      try { (void)session.Sql(sql).Collect(); }
+      catch (const EngineError& e) { error = e.what(); }
+      if (error.find("cannot be converted to int32") == error.npos) throw std::runtime_error("no error, or another one (" + error + ") with " + name + "\n" + sql);
+      if (runtime->stats().imported_logical_bytes != registered || runtime->stats().working_live_bytes)
+        throw std::runtime_error("something is left after an error with " + name + "\n" + sql);
+    }
+    if (Values(session.Sql("SELECT count(*) AS n FROM t").Collect())[0] != static_cast<int64_t>(rows_.num_rows()))
+      throw std::runtime_error("another answer after an error with " + name);
+  }
+
   const Table& rows() const { return rows_; }
 
  private:
@@ -144,6 +167,7 @@ int main() {
       answers.Compare("batches of 97 rows", InBatchesOf(97, answers.rows()), options, 256 << 20);
       answers.Compare("batches of 1,000 rows", thousands, options, 256 << 20);
       answers.Compare("uneven batches", uneven, options, 256 << 20);
+      answers.CompareErrors("batches of 97 rows", InBatchesOf(97, answers.rows()), options);
       const Steps small(300);
       answers.Compare("uneven batches and steps of 300 rows", uneven, options, 256 << 20);
     }
