@@ -92,14 +92,25 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-There is no error for a row that a filter, a join or the branches of a `CASE` leave out.
-Three forms can fail all the same, and a larger type avoids it in each of them:
+There is no error for a row that a filter or the branches of a `CASE` leave out. This holds for
+every error about one value: an overflow, a cast that fails, a division by zero. It also holds if
+the filter stands above a `UNION`, a `GROUP BY`, a `DISTINCT`, or a subquery that sorts:
 
-- A condition is tested as soon as the tables that it reads are joined. So it can fail on a
-  row that a later join would drop, or an `IN` or `EXISTS` with a subquery beside it.
-- A subquery that sorts, has a `UNION ALL` or gives `a + b > 0` can compute this for all its
-  rows, also for those that a join outside of it drops.
-- A `CASE` around a column that a subquery computes can come too late.
+```sql
+SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM a UNION ALL SELECT g, y FROM b) WHERE g = 0
+-- works if only rows with another g have a text that is no number
+```
+
+A row can still fail if it is left out only by one of these:
+
+- A join, or an `IN` or `EXISTS` with a subquery. Only an overflow of `+`, `-` or `*` in a plain
+  subquery is no error even then.
+- A `LIMIT`.
+- A condition that can fail itself, if it stands above a subquery, such as `WHERE 10 // g = 5`.
+- A condition on a window function or on the total of a group.
+- A `CASE` around a column that a subquery computes.
+
+A larger type, `TRY_CAST` or a filter inside of the subquery avoids the error.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,

@@ -574,6 +574,9 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
+// Whether the expression has no more than `room` nodes, where a shared one counts each time. A pass that puts expressions
+// in place of columns needs a limit: each of some nested selects can use a column twice.
+bool IsShort(const BoundExpr&, int& room);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }

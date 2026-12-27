@@ -2479,6 +2479,12 @@ std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const Boun
   return copy;
 }
 
+bool IsShort(const BoundExpr& e, int& room) {
+  CheckStack();
+  return --room >= 0 && (!e.left || IsShort(*e.left, room)) && (!e.right || IsShort(*e.right, room)) &&
+         (!e.otherwise || IsShort(*e.otherwise, room)) && std::ranges::all_of(e.fields, [&](const auto& field) { return IsShort(*field, room); });
+}
+
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
   return e.can_overflow || (e.left && MayOverflow(*e.left)) || (e.right && MayOverflow(*e.right)) ||
