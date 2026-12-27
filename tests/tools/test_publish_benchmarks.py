@@ -148,6 +148,29 @@ def test_a_table_has_a_row_for_each_engine_and_for_the_files_that_change_it(data
 No row for `v2`, because it changes the total by no more than the rounds differ: Quixote SQL, Quixote SQL 0.5.1, Quixote plans, Quixote plans 0.5.1, ClickHouse local, chDB, DataFusion, Polars plans."""
 
 
+def test_a_table_names_the_queries_at_which_another_engine_is_faster(data: Path):
+    summary = publish.collect(data)
+    summary["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["queries_ms"].update(Q02=50.0, Q17=60.0)
+    summary["tables"][f"{WARM}/v2"]["engines"]["chdb"]["threads"]["64"]["queries_ms"].update(Q14=50.0)
+    # With the v2 files DuckDB takes 91 ms, and Quixote SQL 101 ms. The plans of Quixote are faster than both and do not count.
+    duckdb = ", ".join(f"Q{n:02d}" for n in range(1, 23) if n != 14)
+    assert publish.render(f"fastest {WARM} 64", summary).splitlines()[2:] == [
+        "| Fastest engine | `v1` files | `v2` files |", "| --- | --- | --- |", "| Quixote SQL | 20, all others | 0 |",
+        f"| DuckDB | 0 | 21: {duckdb} |", "| Polars plans | 2: Q02, Q17 | 0 |", "| chDB | 0 | 1: Q14 |"]
+    with pytest.raises(ValueError, match="no result for acero"):
+        publish.render(f"fastest {WARM} 64 acero", summary)
+
+
+def test_a_released_commit_has_the_name_of_its_version(data: Path):
+    describe(data, extra='version = "0.6.0"\n' + CHARTS)
+    summary = publish.collect(data)
+    table = publish.render(f"threads {WARM}", summary)
+    assert "| Quixote SQL 0.6.0 | v1 | 2.22 s |" in table and "| Quixote SQL 0.5.1 | v1 | 2.44 s |" in table and "main" not in table
+    assert "Quixote SQL 0.6.0, " in " ".join(_texts(publish.charts_of(summary)["totals-light.svg"]))
+    # The page still says once what was measured.
+    assert publish.render("commit", summary) == f"[`aaaaaaaa`](https://github.com/kenn-io/quixote/commit/{MAIN})"
+
+
 def test_every_table_and_chart_names_its_condition_and_shows_no_other(data: Path):
     describe(data, extra=CHARTS + CHARTS.replace("warm-session", "first-run").replace('name = "', 'name = "first-'))
     summary = publish.collect(data)
@@ -164,7 +187,7 @@ def test_every_table_and_chart_names_its_condition_and_shows_no_other(data: Path
 def test_a_table_or_chart_without_one_condition_is_refused(data: Path):
     describe(data, extra=CHARTS)
     summary = publish.collect(data)
-    for call in ("threads tpch-100/epyc-7763", "queries tpch-100/epyc-7763 64", f"registering {WARM} 64"):
+    for call in ("threads tpch-100/epyc-7763", "queries tpch-100/epyc-7763 64", f"queries {WARM} 64", f"registering {WARM} 64"):
         with pytest.raises(ValueError):
             publish.render(call, summary)
     summary["charts"][0]["at"].append([FIRST, 64])
@@ -188,8 +211,10 @@ def test_other_markers(data: Path):
     reads = publish.render("reads tpch-100", summary)
     assert "| DuckDB, default settings | 2 (Q21) | 2 (Q21) |" in reads and "| DuckDB, parquet_metadata_cache = true | 1 | 1 |" in reads
     assert publish.render("sources", summary) == f"- [`set`]({publish.BRANCH}/set)\n- [Review of the settings]({publish.BRANCH.replace('tree', 'blob')}/review.md)"
-    queries = publish.render("queries clickbench/epyc-7763/warm-session 64", summary)
-    assert "| Q00 | 101 ms | 111 ms | 152 ms | 91 ms |" in queries
+    # DuckDB is the only engine here that takes another time with the other files. All have a column in both tables.
+    for files, row in (("v1", "| Q00 | 101 ms | 111 ms | 152 ms | 121 ms | 121 ms | 121 ms |"), ("v2", "| Q00 | 101 ms | 111 ms | 91 ms | 121 ms | 121 ms | 121 ms |")):
+        queries = publish.render(f"queries clickbench/epyc-7763/warm-session/{files} 64", summary)
+        assert row in queries and f"`{files}` files" in queries, queries
     for wrong in (f"threads {WARM.replace('100', '10')}", "guess", f"_rows {WARM}", f"peak {table} 64 {CACHED}", f"time {table} 4 {CACHED}"):
         with pytest.raises(ValueError):
             publish.render(wrong, summary)
@@ -378,18 +403,76 @@ data = "clickbench"
 machine = "epyc-7763"
 engine = "quixote-sql-open@0.5.1"
 query = "Q32"
+short = "out of memory"
 error = "query working memory limit exceeded"
 note = "It runs with a spill directory."
 """
 
 
 def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*", where: str = "*/clickbench-*", threads: tuple[int, ...] = (64, 8)) -> None:
-    """Quixote SQL 0.5.1 fails in every ClickBench suite, or in some, as the suites record it."""
+    """The process of Quixote SQL 0.5.1 dies in every ClickBench suite, or in some, as the suites record it."""
     for hour, path in enumerate(sorted((data / "set").glob(f"{where}/release-round-{rounds}/suite.json"))):
         for report in (report for n in threads for report in path.parent.glob(f"{OPENED}-{n}t-*.json")):
             report.unlink()
         change(path.parent, lambda suite: [run.update(status="failed", error=error, result=None, started_utc=f"2026-12-04T{hour:02}:00:00Z")
                                            for run in suite["runs"] if run["engine"] == OPENED and run["threads"] in threads])
+
+
+def fail_at_one_query(data: Path, edit=lambda report: None, rounds: str = "*") -> None:
+    """Quixote SQL 0.5.1 fails at Q32 of ClickBench, and the suites keep the times of its other queries."""
+    for hour, path in enumerate(sorted((data / "set").glob(f"*/clickbench-*/release-round-{rounds}/suite.json"))):
+        kept = {}
+        for result in path.parent.glob(f"{OPENED}-*t-*.json"):
+            report = json.loads(result.read_text())
+            report["queries"][32] = {"query": "Q32", "status": "fail", "error": "ResourceLimitError: query working memory limit exceeded",
+                                     "turn": report["queries"][32]["turn"]}
+            report["total_median_ms"] = None
+            edit(report)
+            raw = json.dumps(report).encode()
+            result.unlink()
+            (path.parent / f"{result.stem}.failed.json").write_bytes(raw)
+            kept[report["threads"]] = {"report": f"{result.stem}.failed.json", "report_sha256": hashlib.sha256(raw).hexdigest()}
+        change(path.parent, lambda suite: [run.update(status="failed", error=NO_MEMORY, result=None, started_utc=f"2026-12-04T{hour:02}:00:00Z", **kept[run["threads"]])
+                                           for run in suite["runs"] if run["engine"] == OPENED])
+
+
+def test_the_other_queries_of_an_engine_that_fails_at_one_have_times(data: Path):
+    fail_at_one_query(data)
+    describe(data, extra=FAILURE)
+    summary, place = publish.collect(data), "clickbench/epyc-7763/warm-session"
+    table = publish.render(f"queries {place}/v1 64", summary).splitlines()
+    assert "| Query | Quixote SQL | Quixote SQL 0.5.1 | DuckDB | ClickHouse local | chDB | DataFusion |" in table
+    assert "| Q31 | 101 ms | 111 ms | 152 ms | 121 ms | 121 ms | 121 ms |" in table
+    assert "| Q32 | 101 ms | failed: out of memory | 152 ms | 121 ms | 121 ms | 121 ms |" in table
+    # 43 queries, and 42 that every engine ran.
+    assert "| **Total** | 4.34 s | none | 6.51 s | 5.21 s | 5.21 s | 5.21 s |" in table
+    assert "| **Total without Q32** | 4.24 s | 4.67 s | 6.36 s | 5.09 s | 5.09 s | 5.09 s |" in table
+    assert table[-1].startswith("Quixote SQL 0.5.1 fails at Q32 on AMD EPYC 7763 with 64 threads (files v1): ")
+    assert "| Quixote SQL 0.5.1 | v1 | failed: out of memory | failed: out of memory |" in publish.render(f"threads {place}", summary)
+    # It can be the fastest at a query that it ran, and somebody else has to be at Q32.
+    summary["tables"][f"{place}/v1"]["engines"][RELEASE]["threads"]["64"]["queries_ms"]["Q07"] = 1.0
+    fastest = publish.render(f"fastest {place} 64 {RELEASE}", summary)
+    assert "| Quixote SQL 0.5.1 | 42, all others |" in fastest and "1: Q32 |" in fastest
+
+
+@pytest.mark.parametrize("edit, rounds, message", [
+    (lambda report: report["queries"][3]["turn"].update(other_cpu_s=90.0), "*", "other programs"),
+    (lambda report: report.update(summary={"simd_ok": False}), "*", "without its vector code"),
+    (lambda report: None, "1", "fails in some rounds"),
+])
+def test_the_times_beside_a_failure_are_checked_like_all_others(data: Path, edit, rounds: str, message: str):
+    fail_at_one_query(data, edit, rounds)
+    describe(data, extra=FAILURE)
+    with pytest.raises(ValueError, match=message):
+        publish.collect(data)
+
+
+def test_a_kept_report_has_to_be_what_the_suite_recorded(data: Path):
+    fail_at_one_query(data)
+    describe(data, extra=FAILURE)
+    next((data / "set").rglob("*.failed.json")).write_text("{}")
+    with pytest.raises(ValueError, match="not what the suite recorded"):
+        publish.collect(data)
 
 
 def test_a_failure_that_somebody_wrote_down_is_shown_and_has_no_time(data: Path):
@@ -398,12 +481,15 @@ def test_a_failure_that_somebody_wrote_down_is_shown_and_has_no_time(data: Path)
     summary, place = publish.collect(data), "clickbench/epyc-7763/warm-session"
     said = 'Quixote SQL 0.5.1 fails at Q32 on AMD EPYC 7763 with {} threads (files v1 and v2): "query working memory limit exceeded". It runs with a spill directory.'
     table = publish.render(f"threads {place}", summary)
-    assert all(f"| Quixote SQL 0.5.1 | {files} | fails at Q32 | fails at Q32 |" in table for files in ("v1", "v2"))
+    assert all(f"| Quixote SQL 0.5.1 | {files} | failed: out of memory | failed: out of memory |" in table for files in ("v1", "v2"))
     assert said.format("64 and 8") in table and "rounds differ: Quixote SQL, ClickHouse local" in table
-    queries = publish.render(f"queries {place} 64", summary)
-    assert "Quixote SQL 0.5.1 (" not in queries and "| Q32 | 101 ms |" in queries and said.format(64) in queries
-    assert "| fails at Q32 |  |" in publish.render("registering clickbench/epyc-7763/first-run 64", summary)
-    assert "| opened scans | footers | fails at Q32 |" in publish.render(f"settings {place}/v1 64", summary)
+    queries = publish.render(f"queries {place}/v1 64", summary)
+    assert "| Quixote SQL 0.5.1 |" not in queries and "| Q32 | 101 ms |" in queries and said.format(64).replace("v1 and v2", "v1") in queries
+    # It cannot be the fastest at any query.
+    fastest = publish.render(f"fastest {place} 64 {RELEASE}", summary)
+    assert "| Quixote SQL 0.5.1 |" not in fastest and said.format(64) in fastest
+    assert "| failed: out of memory |  |" in publish.render("registering clickbench/epyc-7763/first-run 64", summary)
+    assert "| opened scans | footers | failed: out of memory |" in publish.render(f"settings {place}/v1 64", summary)
     assert publish.render(f"spread {place}", summary) == "2%"
     for call in (f"time {place}/v1 64 {RELEASE}", f"peak {place}/v1 64 {RELEASE}", f"ratio {place}/v1 64 {RELEASE} {CACHED}"):
         with pytest.raises(ValueError, match="fails at Q32 in"):
@@ -422,10 +508,10 @@ def test_a_failure_is_named_only_where_it_is_shown(data: Path):
     describe(data, extra=FAILURE + CHARTS.replace("tpch-100/", "clickbench/"))
     summary, place = publish.collect(data), "clickbench/epyc-7763"
     table = publish.render(f"threads {place}/warm-session", summary)
-    assert "| Quixote SQL 0.5.1 | v1 | fails at Q32 | fails at Q32 |" in table and "| Quixote SQL 0.5.1 | v2 | 4.78 s | 28.66 s |" in table
+    assert "| Quixote SQL 0.5.1 | v1 | failed: out of memory | failed: out of memory |" in table and "| Quixote SQL 0.5.1 | v2 | 4.78 s | 28.66 s |" in table
     assert "with 64 and 8 threads (files v1):" in table
     assert "fails" not in publish.render(f"settings {place}/warm-session/v2 64", summary)
-    for call in (f"threads {place}/first-run", f"queries {place}/first-run 64", f"registering {place}/first-run 64"):
+    for call in (f"threads {place}/first-run", f"queries {place}/first-run/v1 64", f"registering {place}/first-run 64"):
         assert "fails" not in publish.render(call, summary)
     summary["charts"][0].update(kind="queries", engines=[RELEASE])
     summary["tables"][f"{place}/warm-session/v2"]["engines"][RELEASE] = summary["tables"][f"{place}/warm-session/v1"]["engines"][RELEASE]
@@ -457,7 +543,7 @@ def test_a_place_where_every_engine_fails_has_no_table_of_queries(data: Path, mo
     for name, table in summary["tables"].items():
         if name.startswith("clickbench"):
             table["engines"]["quixote-sql-open"] = table["engines"][RELEASE]
-    text = publish.render("queries clickbench/epyc-7763/warm-session 64", summary)
+    text = publish.render("queries clickbench/epyc-7763/warm-session/v2 64", summary)
     assert "Quixote SQL 0.5.1 fails at Q32" in text and "| Query |" not in text
 
 
@@ -529,7 +615,7 @@ def test_a_table_shows_what_was_read_from_the_disk(data: Path):
     table = publish.render(f"disk {FIRST} 64", summary)
     assert "Read from the disk by all queries once" in table and "| Quixote SQL 0.5.1 | v1 | 4.89 s | 0 GB |" in table
     # It takes as long with both file sets, and reads more from one of them.
-    assert "ClickHouse local" in publish.render(f"queries {FIRST} 64", summary).splitlines()[-1]
+    assert "ClickHouse local" in publish.render(f"threads {FIRST}", summary).splitlines()[-1]
     assert re.findall(r"\| ClickHouse local 1.0 \| (v.) \| [\d.]+ s \| (\d+ GB) \|", table) == [("v1", "2 GB"), ("v2", "20 GB")]
     # A warm session is one process for all queries, and the suite counts what that reads.
     warm = publish.render(f"disk {WARM} 64", summary)
@@ -676,13 +762,13 @@ def test_pages_are_written_from_the_summary_and_checked(data: Path, tmp_path: Pa
     summary, page = publish.collect(data), tmp_path / "page.md"
     call = f"time {WARM}/v1 64 {CACHED}"
     page.write_text(f"It takes <!-- benchmarks: {call} -->9 s<!-- /benchmarks -->.\n\n"
-                    f"<!-- benchmarks: queries {WARM} 64 --><!-- /benchmarks -->\nEnd.\n")
+                    f"<!-- benchmarks: queries {WARM}/v1 64 --><!-- /benchmarks -->\nEnd.\n")
     assert publish.update([page], summary, write=False) == [page]
     assert publish.update([page], summary, write=True) == [page]
     text = page.read_text()
     assert f"It takes <!-- benchmarks: {call} -->3.33 s<!-- /benchmarks -->.\n" in text
-    assert "-->\n\n**Warm session**, TPC-H SF 100" in text
-    assert "\n| Query | Quixote SQL (v1) | Quixote SQL 0.5.1 (v1) | Quixote plans (v1) | Quixote plans 0.5.1 (v1) | DuckDB (v1) | DuckDB (v2) |" in text
+    assert "-->\n\n**Warm session**, TPC-H SF 100, `v1` files, AMD EPYC 7763." in text
+    assert "\n| Query | Quixote SQL | Quixote SQL 0.5.1 | Quixote plans | Quixote plans 0.5.1 | DuckDB | ClickHouse local | chDB | DataFusion | Polars plans |" in text
     assert text.endswith("\n\n<!-- /benchmarks -->\nEnd.\n")
     assert publish.update([page], summary, write=False) == []
 

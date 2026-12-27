@@ -208,8 +208,9 @@ DuckDB writes a reference answer for every query. Each engine must match it, dec
 and floating-point numbers within 0.001%. In a first run we check the answer that was timed.
 In a warm session we check the one of the untimed run. A wrong answer is a failure.
 
-If an engine cannot run a query, we record the query and the error and go on. The table shows
-the failure and gives that engine no total.
+If an engine cannot run a query, we record the query and the error and go on with its next one. The
+table shows the failure and the times of the other queries, and gives that engine no total. To compare it
+with the others, the table per query has a second total, over the queries that every engine ran.
 
 ## From a run to the page
 
