@@ -47,7 +47,7 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
                     **({"register_ms": [ms / 10 for ms in samples]} if condition == FIRST_RUN else {})}
                    for n in (range(43) if clickbench else range(1, 23))]
         # Real results differ in every time. These differ in where they are.
-        raw = json.dumps({**named, "written_to": "/".join(directory.parts[-4:]), "engine": engine, "version": "2.1.0.dev1" if engine.startswith("duckdb-dev") else version, "threads": threads, "runs": timed_runs, "queries": queries,
+        raw = json.dumps({**named, "written_to": "/".join(directory.parts[-4:]), "engine": engine, "version": CONFIGURATIONS[engine].version or version if engine in CONFIGURATIONS else version, "threads": threads, "runs": timed_runs, "queries": queries,
                           "total_median_ms": len(queries) * middle,
                           "settings": {"options": CONFIGURATIONS[engine].options if engine in CONFIGURATIONS and options is None else options}}).encode()
         name = result_name(engine, threads, condition) if condition else f"{engine}-{threads}t.json"
@@ -140,8 +140,8 @@ def test_a_table_has_a_row_for_each_engine_and_for_the_files_that_change_it(data
 | Quixote plans 0.5.1 | v1 | 2.20 s | 13.20 s |
 | DuckDB 1.0 | v1 | 3.33 s | 20.00 s |
 | DuckDB 1.0 | v2 | 2.00 s | 12.00 s |
-| DuckDB development build 2.1.0.dev1 | v1 | 3.56 s | 21.33 s |
-| DuckDB development build 2.1.0.dev1 | v2 | 2.13 s | 12.80 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 3.56 s | 21.33 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 2.13 s | 12.80 s |
 | ClickHouse local 1.0 | v1 | 2.67 s | 16.00 s |
 | chDB 1.0 | v1 | 2.67 s | 16.00 s |
 | DataFusion 1.0 | v1 | 2.67 s | 16.00 s |
@@ -150,13 +150,13 @@ def test_a_table_has_a_row_for_each_engine_and_for_the_files_that_change_it(data
 No row for `v2`, because it changes the total by no more than the rounds differ: Quixote SQL, Quixote SQL 0.5.1, Quixote plans, Quixote plans 0.5.1, ClickHouse local, chDB, DataFusion, Polars plans."""
 
 
-def test_a_set_has_one_development_build_beside_the_release(data: Path):
+def test_the_released_version_does_not_pass_for_the_development_build(data: Path):
     for threads in (64, 8):
         path = round_of(data, number=2) / result_name(NEXT, threads, WARM_SESSION)
-        raw = json.dumps({**json.loads(path.read_text()), "version": "2.1.0.dev2"}).encode()
+        raw = json.dumps({**json.loads(path.read_text()), "version": "2.0.1"}).encode()
         path.write_bytes(raw)
         change(path.parent, lambda suite: [run.update(sha256=hashlib.sha256(raw).hexdigest()) for run in suite["runs"] if run["result"] == path.name])
-    with pytest.raises(ValueError, match="another result has 2.1.0.dev1. No version changes within a set"):
+    with pytest.raises(ValueError, match=f"{NEXT} 2.0.1 ran with other settings than benchmarks/engines.py has, or in another version"):
         publish.collect(data)
 
 

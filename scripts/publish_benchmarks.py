@@ -167,7 +167,7 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
         raise ValueError(f"{directory}: Quixote ran with limits of ours, and not with its defaults: {limits}")
     for engine, report in reports:
         if not ran_as_configured(engine, report):
-            raise ValueError(f"{directory}: {engine} ran with other settings than benchmarks/engines.py has, which the page would show")
+            raise ValueError(f"{directory}: {engine} {report.get('version')} ran with other settings than benchmarks/engines.py has, or in another version, and the page would show what that file has")
         # The list of older results says what is known about them.
         if (most := busiest_stretch(report)) is None and not report.get("older"):
             raise ValueError(f"{directory}: {engine} has no record of other programs during each query; run the suite with --lock")

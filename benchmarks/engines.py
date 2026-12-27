@@ -46,6 +46,12 @@ class Configuration:
         """What has one version in a set: an engine as its script pins it, or one other package of it."""
         return self.package or self.engine
 
+    @property
+    def version(self) -> str:
+        """The version of the package, from a requirement (`duckdb==2.1.0`) or the name of a wheel (`duckdb-2.1.0-cp312-abi3-linux_x86_64.whl`)."""
+        name, _, version = self.package.partition("==")
+        return version or (name.rsplit("/", 1)[-1].split("-")[1] if name else "")
+
     def script(self, benchmark: str) -> list[str]:
         """The command that runs this engine's script, without its arguments."""
         return ["uv", "run", "--no-project", *(["--with", self.package] if self.package else []), f"benchmarks/{benchmark}/bench_{self.engine}.py"]
@@ -152,5 +158,9 @@ def configurations_of(engine: str) -> list[str]:
 
 
 def ran_as_configured(engine: str, report: dict) -> bool:
-    """Whether a finished report used the settings that this file gives for the engine now."""
-    return engine not in CONFIGURATIONS or (report.get("settings") or {}).get("options") == CONFIGURATIONS[engine].options
+    """Whether a finished report used the settings and the package that this file gives for the engine now."""
+    if (configuration := CONFIGURATIONS.get(engine)) is None:
+        return True
+    # Without its package the script would run the version that it pins, and the report would have the wrong name.
+    return ((report.get("settings") or {}).get("options") == configuration.options
+            and configuration.version in ("", report.get("version")))
