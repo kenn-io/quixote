@@ -176,7 +176,7 @@ missing int64  y int64
 
 endloop
 
-foreach rows "40000"
+foreach rows "39999" "40000"
 
 # DuckDB computes the rest of its batch.
 skipif duckdb
