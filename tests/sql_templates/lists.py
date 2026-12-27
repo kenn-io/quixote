@@ -174,6 +174,7 @@ def deep(file):
     numbers = f"{'list_element([1, 2, 3], ' * 40}i{')' * 40}"
     for sql, names, rows in [
             (f"SELECT i, {'nullif(' * 40}[i]{', [2.0])' * 40} AS v FROM t ORDER BY i", "i int64  v list<item: int64>", ["1  [1]", "2  NULL", "3  [3]"]),
+            (f"SELECT {value} AS v FROM t WHERE i = 1", f"v {'list<item: ' * 31}float64{'>' * 31}", ["[" * 31 + "1.0" + ", NULL]" * 31]),
             (f"SELECT len({value}) AS n FROM t WHERE i = 1", "n int64", ["2"]), (f"SELECT ({value}){'[1]' * 31} AS v FROM t WHERE i = 1", "v float64", ["1.0"]),
             (f"SELECT {numbers} AS a, {'length(repeat(s[' * 25}i{'], 2)) - 1' * 25} AS b FROM (SELECT 1 AS i, 'xyz' AS s) q", "a int64  b int64", ["1  1"])]:
         file.parts.append("\n".join(["query", sql, "----", names, *rows]) + "\n")
