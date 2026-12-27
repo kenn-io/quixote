@@ -107,8 +107,8 @@ def quoted_literals(file):
     # The same as with a cast, and of the type that the planner says. A comparison goes by that one.
     pairs = []
     for kind, operator in itertools.product(("TINYINT", "INTEGER", "BIGINT", "UTINYINT", "FLOAT", "DOUBLE", "DECIMAL(9,2)", "DECIMAL(38,10)"), ("+", "-", "*", "/", "//", "%", "^")):
-        for form in (f"6::{kind} {operator} {{}}", f"{{}} {operator} 6::{kind}"):
-            pairs.append((form.format("'4'"), form.format(f"'4'::{kind}")))
+        for form, number in ((f"6::{kind} {operator} {{}}", "'4'"), (f"{{}} {operator} 6::{kind}", "'9'")):
+            pairs.append((form.format(number), form.format(f"{number}::{kind}")))
     for some in itertools.batched(pairs, 14):
         cells = [cell for a, b in some for cell in (f"({a}) = ({b})", f"typeof({a}) = typeof({b})")]
         file.query("SELECT " + ", ".join(f"{cell} AS x{k}" for k, cell in enumerate(cells)), [f"x{k} boolean" for k in range(len(cells))], [[True] * len(cells)])

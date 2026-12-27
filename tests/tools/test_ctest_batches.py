@@ -289,6 +289,25 @@ def test_ctest_reserves_storage_before_linking(batches):
     work, recipe, paths = batches
     budget = (16 if os.environ.get("GITHUB_ACTIONS") == "true" else 80) * 1024 ** 3
     recipe.write_text(recipe.read_text().replace("1048576", str(budget)))
+    # Also before the objects, which are built together.
+    recipe.write_text(recipe.read_text().replace("reserve_bytes", f'objects = [{json.dumps(sys.executable)}, "-c", "print(1, end=\'.o\')"]\nreserve_bytes'))
     result = invoke(recipe, paths, work / "no-room")
     assert result.returncode != 0 and "build budget exceeded" in result.stderr
+    assert (work / "no-room/listed.json").exists() and not (work / "no-room/objects.json").exists()
     assert not (work / "built").exists()
+
+
+def test_ctest_can_discard_the_images_that_pass(batches):
+    work, recipe, paths = batches
+    output = work / "output"
+    result = invoke(recipe, paths, output, "--discard-images")
+    assert result.returncode == 0, result.stderr
+    assert (work / "ran").read_text().splitlines() == ["one", "one", "two", "three"]
+    assert json.loads((output / "complete.json").read_text()) == {"targets": 3, "tests": 4}
+    assert not any((work / "build" / name).exists() for name in ("one", "two", "three")) and not list(output.rglob("*.tar.zst*"))
+    # The image of a failure stays, and only an archive could bring the others back.
+    (work / "fail").touch()
+    result = invoke(recipe, paths, work / "failed", "--discard-images")
+    assert result.returncode != 0 and "two: tests failed" in result.stderr and (work / "build/two").exists()
+    result = invoke(recipe, paths, work / "failed", "--discard-images", "--resume")
+    assert result.returncode != 0 and "cannot be resumed" in result.stderr

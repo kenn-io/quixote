@@ -3045,7 +3045,9 @@ class GraceJoin {
       part.different_hashes |= different[i] || *part.first_hash != first_hash[i];
     }
     --assigning_;
-    return flush_due_ && !assigning_ ? Flush(q, index) : InvokeResult::Ready;
+    // The next step does a flush that is due. Another thread begins to write at once then, and needs the memory that this
+    // step still holds.
+    return InvokeResult::Ready;
   }
 
   Column GatherSpillColumn(std::span<const Batch> frames, size_t c, std::span<const SpillRow> rows) const {

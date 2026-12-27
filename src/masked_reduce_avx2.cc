@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "masked_reduce.h"
 #include "kernels.h"
+#include "overflow_lanes.h"
 #include <cstring>
 #include <immintrin.h>
 
@@ -103,5 +104,12 @@ SelectedSum FilterSumInt64Avx2(const std::byte* predicate, const std::byte* left
     const std::byte* right, uint64_t rows, int64_t value, bool less) noexcept {
   return less ? Reduce<true>(predicate, left, right, rows, value)
               : Reduce<false>(predicate, left, right, rows, value);
+}
+
+bool AnyOverflowAvx2(bool subtract, bool is_unsigned, const std::byte* left, const std::byte* right, size_t rows) noexcept {
+  return AnyLeaves<Lanes32>(subtract, is_unsigned, left, right, rows);
+}
+std::pair<uint64_t, uint64_t> MagnitudesAvx2(bool is_unsigned, const std::byte* left, const std::byte* right, size_t rows) noexcept {
+  return is_unsigned ? AllBits<Lanes32, true>(left, right, rows) : AllBits<Lanes32, false>(left, right, rows);
 }
 }

@@ -51,7 +51,7 @@ SORTED = 1500
 
 
 def values(random):
-    stems = ["", "a", "a\0", "abcdefg", "abcdefgh", "abcdefg\0", "shared prefix that is long ", "ü"]
+    stems = ["", "a", "a\0", "abcdefg", "abcdefgh", "abcdefg\0", "shared prefix that is long " * 3, "ü"]
     word = lambda: random.choice(stems) + "".join(random.choice("ab\0é") for _ in range(random.randrange(4)))  # noqa: E731
     # Every NaN is one value, whatever its sign and its other bits.
     nans = [struct.unpack("d", struct.pack("Q", bits))[0] for bits in (0x7FF8000000000000, 0xFFF8000000000000, 0xFFF8000020000000, 0x7FF8000040000000)]
@@ -124,7 +124,11 @@ def mixed():
 PAGES = dict(row_group_size=GROUP, data_page_size=256, write_batch_size=32, dictionary_pagesize_limit=2048)
 LAYOUTS = {"plain": PAGES, "no_statistics": PAGES | {"write_statistics": False}, "page_index": PAGES | {"write_page_index": True},
            # Pages of 32 texts beside pages of 64 or 128 numbers.
-           "uneven_pages": dict(row_group_size=GROUP, data_page_size=512, write_batch_size=32, use_dictionary=False), "four_files": PAGES | {"files": 4}}
+           "uneven_pages": dict(row_group_size=GROUP, data_page_size=512, write_batch_size=32, use_dictionary=False), "four_files": PAGES | {"files": 4},
+           # Other forms of a page.
+           "second_version": PAGES | {"data_page_version": "2.0", "compression": "gzip"}, "lz4": PAGES | {"compression": "lz4", "use_dictionary": False},
+           "differences": PAGES | {"compression": "none", "use_dictionary": False, "column_encoding": {
+               "id": "DELTA_BINARY_PACKED", "ties": "DELTA_BINARY_PACKED", "f64": "BYTE_STREAM_SPLIT", "url": "DELTA_BYTE_ARRAY", "phrase": "DELTA_LENGTH_BYTE_ARRAY"}}}
 # Each reads the key only for the order, for the filter too, or does not give it back.
 SHAPES = [("id, {}", "url LIKE '%google%'", lambda row, key: "google" in row["url"], 7, 0),
           ("id", "phrase <> '' AND {} IS NOT NULL", lambda row, key: row["phrase"] and row[key] is not None, 5, 3),
@@ -167,6 +171,49 @@ def best(name, file):
     file.parquet("t", mixed(), **LAYOUTS[name])
     for answer in questions():
         file.answer(*answer)
+
+
+MANY = 34_000
+
+
+@functools.cache
+def many():
+    """Enough rows for a sort that looks for a bound in a sample of them: 16 times as many as the limit, or 4 times if the scan of a file
+    can use the bound too."""
+    mix = [i * 7919 % MANY for i in range(MANY)]
+    table = pa.table({"id": pa.array(range(MANY), pa.int64()), "mixed": pa.array([None if i % 9 == 0 else m for i, m in enumerate(mix)], pa.int64()),
+                      "falling": pa.array(range(MANY, 0, -1), pa.int64()), "few": pa.array([None if i % 9 == 0 else i * 7 % 5 * 0.5 for i in range(MANY)]),
+                      "word": pa.array([None if i % 7 == 0 else f"key{m:08}" for i, m in enumerate(mix)]),
+                      # The reader keeps the decimals of a row group in 4 bytes if all of them are small. The lowest 4 bytes of the others would be negative.
+                      "price": pa.array([Decimal(i % 900 if i // 2049 % 2 else 2**33 + 2**31 + i % 700) for i in range(MANY)], pa.decimal128(18, 0))})
+    # Keys of the other types, with ties and NULLs.
+    for name, kind in OTHERS.items():
+        table = table.append_column(name, pa.array([None if i % 11 == 0 else coded(kind, 3 + m % 37) for i, m in enumerate(mix)], kind))
+    return table
+
+
+def limits(file, questions):
+    """The first rows of a file, of another one that stores decimals as integers, and of a table."""
+    rows = Table(many())
+    for name, options in (("t", {}), ("numbers", {"store_decimal_as_integer": True})):
+        file.parquet(name, many(), row_group_size=2049, data_page_size=4096, **options)
+    file.statement("CREATE TABLE held AS SELECT * FROM t")
+    for source, keys, limit, offset in questions:
+        found = ordered(rows.columns, range(MANY), keys)[offset:offset + limit]
+        file.answer(f"SELECT id FROM {source}{by(keys)} LIMIT {limit} OFFSET {offset}", *rows.pick("id", found))
+
+
+OTHERS = {"i8": pa.int8(), "i16": pa.int16(), "i32": pa.int32(), "u8": pa.uint8(), "u16": pa.uint16(), "u32": pa.uint32(), "u64": pa.uint64(), "day": pa.date32(),
+          "single": pa.float32(), "flag": pa.bool_(), "wide": pa.decimal128(30, 2)}
+LAST, FIRST = ("ASC NULLS LAST", "DESC NULLS LAST"), ("ASC NULLS LAST", "DESC NULLS FIRST")
+THEN = ("id", "DESC NULLS LAST")
+# A heap holds up to 2,048 rows for one thread, and 8,192 for several.
+LARGE = [(source, [(key, order)], limit, 0) for source, key, order, limit in [
+    *itertools.product(("t", "held"), ("mixed", "falling", "few", "word"), FIRST, (2049,)), *itertools.product(("held",), OTHERS, LAST, (2049,)),
+    *itertools.product(("t", "numbers"), ("price",), LAST, (3, 2049, 6000)), *itertools.product(("t",), ("mixed", "few", "falling", "word"), LAST[1:], (8193,)),
+    ("held", "few", "ASC NULLS FIRST", 15_000)]]
+TWO_KEYS = [("held", [(key, order), THEN], 2100, 0) for key in ("mixed", "falling", "few", "word", "wide", "i32") for order in ("ASC NULLS LAST", "DESC NULLS FIRST", "DESC NULLS LAST")]
+SMALL = [("held", [(key, order), *then], 12, 3) for key in ("mixed", "falling", "few", "word", "price", *OTHERS) for order in ORDERS for then in ([], [THEN])]
 
 
 def coded(kind, code):
@@ -218,5 +265,6 @@ def peers(file):
                     [(name, "int64") for name in ("id", *"rdns")], [map(str, (row, *answer[row])) for row in range(count)])
 
 
-FILES = {"one_key": functools.partial(sort, 1), "several_keys": functools.partial(sort, 2), "peers": peers} | {
+FILES = {"one_key": functools.partial(sort, 1), "several_keys": functools.partial(sort, 2), "peers": peers,
+         "large_limits": functools.partial(limits, questions=LARGE), "limits": functools.partial(limits, questions=TWO_KEYS + SMALL)} | {
     f"best_of_{name}": functools.partial(best, name) for name in LAYOUTS}

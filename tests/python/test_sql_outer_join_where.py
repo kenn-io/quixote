@@ -110,13 +110,16 @@ def test_conditions_out_of_or_beside_a_condition_that_stays_above(session, kind)
 
 
 def test_conditions_out_of_or_hide_no_error(session):
-    # An error of WHERE, and one in an arm of OR.
+    # The division fails only for rows that ON drops, or that the rest of an arm of OR drops.
     sql = f"SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON {A_IN_OR} WHERE {{}} > 1"
     assert rows(session, sql.format("a.k + a.k")) == [(1,), (4,), (4,)]
+    assert rows(session, sql.format("10 // a.x")) == [(1,), (4,), (4,)]
     with pytest.raises(ValueError, match="division by zero"):
-        rows(session, sql.format("10 // a.x"))
+        rows(session, sql.format("10 // (a.x - 1)"))
+    arms = "SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = {} AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)"
+    assert rows(session, arms.format(0)) == [(1,)]
     with pytest.raises(ValueError, match="division by zero"):
-        rows(session, "SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = 0 AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)")
+        rows(session, arms.format(1))
 
 
 def test_long_chains_are_planned_in_reasonable_time(session):

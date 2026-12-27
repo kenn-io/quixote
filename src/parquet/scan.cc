@@ -800,6 +800,8 @@ class State final : public ScanState {
   }
   uint32_t settled_rows_ = 0;  // The largest batch.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
+  SelectedPrefix SelectWithEntries(Context&, uint32_t count, SelectedPrefix, ScanWork&);
+  bool errors_wait_ = false;  // Whether a predicate that can fail has others behind it.
   // For each context, whether the application reads for it now. The thread of that call then owns the context, and
   // others only look here. Null if the application reads no file.
   std::unique_ptr<std::atomic<bool>[]> host_reads_;
@@ -1848,7 +1850,7 @@ void State::BindDictionaryTests() {
   std::pmr::vector<uint32_t> selection(&resource_);
   for (size_t i = 0; i < predicates_.size(); ++i) {
     // Skipping a page must not hide an error of an earlier predicate.
-    if (i && !IsNonThrowingScanExpr(*predicates_[i - 1])) break;
+    if (i && !IsNonThrowingScanExpr(*predicates_[i - 1], Overflow::MayHide)) break;
     const auto& predicate = predicates_[i];
     std::optional<size_t> column;
     bool one = true;
@@ -3254,19 +3256,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.fused = first_match.has_value();
     context.matches = {};
     if (!context.fused) {
-      // Predicates run in order. One that a dictionary can answer interrupts
-      // the ordinary evaluation of those around it.
-      if (context.encoded_filter) {
-        for (size_t i = 0; i < entry_filters_.size() && prefix->rows; ++i) {
-          const auto& entry = entry_filters_[i];
-          if (entry.predicate < prefix->predicates || !context.columns[entry.column].reader.CanFilterStrings()) continue;
-          if (prefix->predicates < entry.predicate)
-            prefix->rows = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count, *work.selection,
-                                      work.filter_profile, prefix, entry.predicate).size();
-          if (prefix->rows) prefix->rows = SelectEntries(context, i, prefix->rows, work);
-          prefix->predicates = entry.predicate + 1;
-        }
-      }
+      if (context.encoded_filter && !entry_filters_.empty()) prefix = SelectWithEntries(context, count, *prefix, work);
       const auto matches = prefix && (!prefix->rows || prefix->predicates == work.filter_plan->predicates.size())
           ? prefix->rows : SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
                                       *work.selection, work.filter_profile, prefix).size();
@@ -3407,6 +3397,46 @@ void State::BindEntryFilters() {
     auto& filter = entry_filters_.emplace_back(EntryFilter{i, *column, {}});
     filter.plan.predicates.push_back(RemapColumns(predicates_[i], [](size_t) { return size_t{0}; }));
   }
+  errors_wait_ = !entry_filters_.empty() && std::ranges::any_of(predicates_.first(predicates_.size() - 1), [](const auto& e) { return CanFailOnAnyRow(*e); });
+}
+
+// Predicates run in order. One that a dictionary can answer interrupts the ordinary evaluation of those around it.
+SelectedPrefix State::SelectWithEntries(Context& context, uint32_t count, SelectedPrefix prefix, ScanWork& work) {
+  const auto first = prefix;
+  auto& selection = *work.selection;
+  std::pmr::vector<uint32_t> before(selection.get_allocator().resource());
+  if (errors_wait_ && first.rows < count) before.assign(selection.begin(), selection.begin() + first.rows);
+  try {
+    for (size_t i = 0; i < entry_filters_.size() && prefix.rows; ++i) {
+      const auto& entry = entry_filters_[i];
+      if (entry.predicate < prefix.predicates || !context.columns[entry.column].reader.CanFilterStrings()) continue;
+      if (prefix.predicates < entry.predicate)
+        prefix.rows = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count, selection,
+                                 work.filter_profile, prefix, entry.predicate).size();
+      if (prefix.rows) prefix.rows = SelectEntries(context, i, prefix.rows, work);
+      prefix.predicates = entry.predicate + 1;
+    }
+    return prefix;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::Invalid || !errors_wait_) throw;
+  }
+  // The error counts only if no other predicate drops the row. SelectRows() can tell once it has all of them, and texts.
+  if (first.rows == count) {
+    before.resize(count);
+    std::iota(before.begin(), before.end(), uint32_t{0});
+  }
+  std::ranges::copy(before, selection.begin());
+  auto columns = context.filters;
+  for (size_t slot = 0; slot < eager_columns_; ++slot)
+    if (const auto& reader = context.columns[slot].reader; HasEntryFilter(slot) && reader.CanFilterStrings())
+      columns[slot] = reader.EntriesOfRows(columns[slot], before, count);
+  // Some of the entries were marked as known before the error.
+  for (auto& answers : context.answers) {
+    answers.known.clear();
+    answers.entries_known = 0;
+  }
+  return {work.filter_plan->predicates.size(), SelectRows(*work.scratch, *work.filter_plan, columns, 0, count, selection,
+                                                          work.filter_profile, first).size()};
 }
 
 // Forget the previous dictionary's answers. If most of its entries served one

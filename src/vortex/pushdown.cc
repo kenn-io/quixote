@@ -289,7 +289,7 @@ TranslatedFilter TranslateFilter(const FileSource& source,
       terms.push_back(std::move(term));
     } else {
       result.residual.push_back(predicate);
-      blocked = blocked || !IsNonThrowingScanExpr(*predicate);
+      blocked = blocked || !IsNonThrowingScanExpr(*predicate, Overflow::MayHide);
     }
   }
   result.pushed = Combine(vx_expression_and, terms);

@@ -590,7 +590,7 @@ Selection RowsThatNeed(KernelScratch& scratch, Op op, const BoundExpr& operand, 
       }
       for (uint64_t i = 0; i < rows.count; i += 64) {
         const auto known = valid.words[i / 64], yes = is_true.words[i / 64] & known & ~failed.words[i / 64];
-        const auto needed = op == Op::Coalesce ? ~known : op == Op::And ? ~known | is_true.words[i / 64] :
+        const auto needed = op == Op::Coalesce ? ~known : op == Op::And ? ~known | is_true.words[i / 64] | failed.words[i / 64] :
                             op == Op::Or || otherwise ? ~yes : yes;
         word(at + i, needed & (UINT64_MAX >> (64 - std::min<uint64_t>(64, rows.count - i))));
       }
