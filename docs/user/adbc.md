@@ -146,7 +146,9 @@ less memory:
 quixote.adbc.connect(db_kwargs={"quixote.query_memory_limit": str(256 * 1024 * 1024)})
 ```
 
-A result of a few thousand rows is complete at once and keeps no memory limit.
+The limit is free again as soon as the query has produced its last row, even if you have
+not read it. Small results often get there at once, but do not count on it: 5,000 rows
+from a Parquet file with many small row groups can keep the limit too.
 
 ## Behavior
 
