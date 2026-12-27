@@ -217,7 +217,8 @@ class Parser {
     if (sql.empty()) Fail("the SQL is missing. It begins on the next line");
     record.sql = Join(sql, "\n");
     if (at_ < lines_.size() && lines_[at_] == "----") {
-      if (!has_answer) throw FormatError(at_ + 1, "`statement ok` and `statement count` have no answer. Use `query` for rows");
+      if (!has_answer)
+        throw FormatError(at_ + 1, record.same ? "`query same` has no answer in the file, as a plain run gives it" : "`statement ok` and `statement count` have no answer. Use `query` for rows");
       for (record.answer = ++at_; at_ < lines_.size() && !lines_[at_].empty(); ++at_) answer.push_back(Fill(at_));
     } else if (has_answer) {
       Fail("a line ---- is missing behind the SQL, and the answer below it");
@@ -247,8 +248,14 @@ class Parser {
 
   void Query(const Lines& words, Record& record) {
     record.query = true;
-    if (words.size() > 2 || (words.size() == 2 && words[1] != "rowsort" && words[1] != "nosort"))
-      Fail("`query` can have one more word: rowsort if the rows can come in any order, or nosort");
+    if (words.size() > 2 || (words.size() == 2 && words[1] != "rowsort" && words[1] != "nosort" && words[1] != "same"))
+      Fail("`query` can have one more word: rowsort if the rows can come in any order, or nosort. Or same, for a query without an answer");
+    if (words.size() == 2 && words[1] == "same") {
+      record.same = true;
+      Body(record, false);
+      record.rowsort = !OrdersRows(record.sql);
+      return;
+    }
     if (words.size() == 2) (words[1] == "rowsort" ? record.rowsort : record.nosort) = true;
     for (const auto& line : Body(record, true)) record.expected.push_back(SplitRow(line));
     for (std::size_t i = 1; i < record.expected.size(); ++i)
