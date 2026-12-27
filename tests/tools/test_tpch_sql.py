@@ -104,7 +104,7 @@ def tpch_source(request, tpch):
         with qe.Runtime(cpu_threads=2, io_threads=2, memory_limit="1 GiB") as runtime, \
                 qe.Session(runtime, query_memory_limit="512 MiB") as writer:
             for table in TPCH_TABLES:
-                writer.scan_parquet(data / f"{table}.parquet").sink_vortex(data / f"{table}.vortex")
+                writer.scan_parquet(data / f"{table}.parquet").write_vortex(data / f"{table}.vortex")
     return request.param
 
 

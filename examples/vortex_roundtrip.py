@@ -13,8 +13,8 @@ sales = pa.table({
 with TemporaryDirectory() as directory:
     path = Path(directory) / "sales.vortex"
     large = Path(directory) / "large.vortex"
-    qe.from_arrow(sales).sink_vortex(path)
-    qe.scan_vortex(path).filter(qe.col("amount") >= 100).sink_vortex(large)
+    qe.from_arrow(sales).write_vortex(path)
+    qe.scan_vortex(path).filter(qe.col("amount") >= 100).write_vortex(large)
     table = qe.sql(
         "SELECT region, amount FROM large_sales ORDER BY amount DESC",
         tables={"large_sales": large},

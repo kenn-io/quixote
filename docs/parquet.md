@@ -316,7 +316,7 @@ establish a throughput improvement.
 
 ## Bounded query output
 
-`query.sink_parquet(path, *, compression="zstd", row_group_rows=131072,
+`query.write_parquet(path, *, compression="zstd", row_group_rows=131072,
 page_rows=8192, overwrite=False, memory_limit=None, max_contexts=None)` executes
 the query and returns None after footer, close and publication complete. Native
 callers use `WriteParquet(query, path, ParquetWriteOptions, ExecutionOptions)`, or

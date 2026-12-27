@@ -52,7 +52,7 @@ def test_equal_float_keys_keep_each_sign():
     with make_runtime() as runtime, qe.Session(runtime) as session:
         left = session.from_arrow(pa.table({"k": [-0.0]}))
         right = session.from_arrow(pa.table({"k": [0.0]}))
-        row, = pa.table(left.join(right, on="k").collect()).to_pylist()
+        row, = pa.table(left.join(right, left_on="k", right_on="k").collect()).to_pylist()
         assert math.copysign(1, row["k"]) == -1
         assert math.copysign(1, row["k_right"]) == 1
 

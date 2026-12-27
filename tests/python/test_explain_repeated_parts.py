@@ -26,7 +26,7 @@ def test_a_part_in_many_places_has_a_number(session):
     text = session.sql(chain(5)).explain()
     assert text.count("union all #1 (table -> ") == 1 and text.count("union all #1 -> ") == 15
     assert text.count("union all (") == 15 and "#2" not in text
-    assert session.execute(f"EXPLAIN {chain(5)}").to_arrow().to_pylist()[0].popitem()[1] == text
+    assert session.execute(f"EXPLAIN {chain(5)}").table.to_arrow().to_pylist()[0].popitem()[1] == text
 
 
 # If the text had each part in every place, it would double with each level.

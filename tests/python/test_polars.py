@@ -154,7 +154,7 @@ def test_sql_resolves_local_and_global_dataframes():
     global_out = qe.sql("SELECT sum(v) AS total FROM GLOBAL_POLARS_DF", python_tables=True).to_polars()
     assert global_out.to_dict(as_series=False) == {"total": [300]}
 
-    exec_out = qe.execute("SELECT sum(v) AS total FROM GLOBAL_POLARS_DF", python_tables=True)
+    exec_out = qe.execute("SELECT sum(v) AS total FROM GLOBAL_POLARS_DF", python_tables=True).table
     assert exec_out is not None
     assert exec_out.to_polars().to_dict(as_series=False) == {"total": [300]}
 
@@ -238,7 +238,7 @@ def test_session_sql_and_execute_require_opt_in_for_python_tables(tmp_path):
             "INSERT INTO t1 SELECT * FROM chunked WHERE id > 2;"
             "SELECT count(*) AS n FROM t1",
             python_tables=True,
-        )
+        ).table
         assert res is not None
         assert res.to_polars().to_dict(as_series=False) == {"n": [4]}
 

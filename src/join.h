@@ -60,9 +60,11 @@ struct JoinPartLimits {
   std::atomic<uint32_t> failing_task{0};
 };
 JoinPartLimits& PartLimits();
+// `right_key_names`, if any, are the names that the keys of `right` have in the result.
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
-    JoinType type, const std::optional<Expr>& filter, const std::string& suffix);
+    JoinType type, const std::optional<Expr>& filter, const std::string& suffix,
+    const std::vector<std::string>& right_key_names = {});
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan,
     std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
     std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built,

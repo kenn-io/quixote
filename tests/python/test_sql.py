@@ -72,8 +72,8 @@ def test_per_call_tables_do_not_persist(session):
 
 def test_execute_runs_scripts_and_ddl(session):
     session.register("base", pa.table({"id": [1, 2, 3], "v": [10, 20, 30]}))
-    assert session.execute("CREATE VIEW big AS SELECT id FROM base WHERE v > 10") is None
-    result = session.execute("CREATE TABLE copy AS SELECT * FROM big; SELECT count(*) AS n FROM copy")
+    assert session.execute("CREATE VIEW big AS SELECT id FROM base WHERE v > 10").table is None
+    result = session.execute("CREATE TABLE copy AS SELECT * FROM big; SELECT count(*) AS n FROM copy").table
     assert rows(result) == [{"n": 2}]
     assert {"base", "big", "copy"} <= set(session.tables())
     session.execute("DROP VIEW big; DROP TABLE copy")
@@ -110,7 +110,7 @@ def test_foreign_session_query_is_rejected(session):
 
 def test_execute_options_and_profile(session):
     session.register("t", pa.table({"x": list(range(100))}))
-    result = session.execute("SELECT sum(x) AS s FROM t", max_contexts=1, profile=True)
+    result = session.execute("SELECT sum(x) AS s FROM t", max_contexts=1, profile=True).table
     assert rows(result) == [{"s": 4950}]
     assert result.profile is not None
 

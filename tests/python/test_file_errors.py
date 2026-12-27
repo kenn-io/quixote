@@ -154,7 +154,7 @@ def test_a_folder_that_cannot_be_listed_is_named(session, folder):
 def writers(session, path, overwrite, rows="SELECT 1 AS a"):
     query = session.sql(rows)
     copy = f"COPY ({rows}) TO '{path}' (FORMAT PARQUET, OVERWRITE {overwrite})"
-    return lambda: query.sink_parquet(path, overwrite=overwrite), lambda: session.execute(copy)
+    return lambda: query.write_parquet(path, overwrite=overwrite), lambda: session.execute(copy)
 
 
 @pytest.mark.parametrize("name", ["missing/x.parquet", "folder", "ok.parquet/x"])

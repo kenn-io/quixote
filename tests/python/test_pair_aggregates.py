@@ -161,11 +161,11 @@ def test_invalid_pair_aggregates_are_rejected(engines, call, error):
 
 def test_python_pair_aggregates():
     batch = pa.record_batch({"k": [1, 2, 1, 1], "v": [3, 1, None, 4], "w": [10.0, 5.0, 99.0, 12.0], "s": ["c", "z", "a", "b"]})
-    v, s = qe.col("v"), qe.col("s")
+    v, w, s = qe.col("v"), qe.col("w"), qe.col("s")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         result = pa.table(session.from_arrow(batch).group_by("k").agg(
             s.arg_max("w"), s.arg_min(qe.col("w")), v.arg_max("w").alias("v"), v.first(order_by=qe.SortKey("w", descending=True)),
-            v.regr_slope("w").alias("slope"), v.covar_samp("w").alias("cov")).sort("k").collect())
+            v.regr_slope(w).alias("slope"), v.covar_samp(w).alias("cov")).sort("k").collect())
     assert result.to_pydict() == {"k": [1, 2], "arg_max(s)": ["a", "z"], "arg_min(s)": ["c", "z"], "v": [4, 1],
                                   "first(v)": [None, 1], "slope": [0.5, pytest.approx(NAN, nan_ok=True)], "cov": [1.0, None]}
 

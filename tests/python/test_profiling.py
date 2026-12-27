@@ -207,8 +207,8 @@ if os.environ.get("QUIXOTE_TEST_PARQUET"):
         path = tmp_path / ("profile file.parquet" if sys.platform == "win32" else 'profile"\\file.parquet')
         with qe.Runtime() as rt, qe.Session(rt) as session:
             q = session.from_arrow(pa.record_batch({"x": range(24)}))
-            assert q.sink_parquet(path, row_group_rows=8, page_rows=2) is None
-            writer = q.sink_parquet(path, row_group_rows=8, page_rows=2, overwrite=True, profile=True)
+            assert q.write_parquet(path, row_group_rows=8, page_rows=2) is None
+            writer = q.write_parquet(path, row_group_rows=8, page_rows=2, overwrite=True, profile=True)
             write = next(op for op in writer.operators if op["name"] == "ParquetWrite")
             assert write["detail"] == "zstd"
             assert write["io_bytes"] == path.stat().st_size

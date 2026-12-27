@@ -23,7 +23,7 @@ def test_objects_have_the_public_types():
         assert isinstance(qe.col("v").sum(), qe.Expr) and isinstance(qe.rows_between(-1, 0), qe.WindowFrame)
         assert isinstance(query.group_by("k"), qe.GroupedQuery)
         result = query.collect(profile=True)
-        assert isinstance(result, qe.Result) and isinstance(result.profile, qe.QueryProfile)
+        assert isinstance(result, qe.Table) and isinstance(result.profile, qe.QueryProfile)
         assert result.profile.peak_spilled_bytes == 0 and runtime.stats()["peak_spilled_bytes"] >= 0
         with query.stream() as stream:
             assert isinstance(stream, qe.Stream) and all(isinstance(batch, qe.Batch) for batch in stream)
@@ -35,7 +35,7 @@ def test_join_suffix_and_a_named_limit():
         session.register("r", pa.table({"k": [2, 3, 4], "v": [200, 300, 400]}))
         left, right = session.sql("SELECT * FROM l"), session.sql("SELECT * FROM r")
         joined = left.join(right, on="k", suffix="_new").sort("k")
-        assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "k_new": [2, 3], "v_new": [200, 300]}
+        assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "v_new": [200, 300]}
         assert pa.table(left.sort("k").limit(n=1, offset=1).collect())["v"].to_pylist() == [20]
         with pytest.raises(TypeError):
             left.join(right, on="k", suffix=1)

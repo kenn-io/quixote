@@ -140,9 +140,9 @@ def test_every_way_out_of_the_engine(tmp_path, encoding, threads):
         def stream():
             with query().stream() as stream:
                 pa.RecordBatchReader.from_stream(stream).read_all()
-        ways = [query().collect, query().to_arrow, stream, lambda: query().sink_parquet(tmp_path / "copy.parquet")]
+        ways = [query().collect, query().to_arrow, stream, lambda: query().write_parquet(tmp_path / "copy.parquet")]
         if os.environ.get("QUIXOTE_TEST_VORTEX"):
-            ways.append(lambda: query().sink_vortex(tmp_path / "copy.vortex"))
+            ways.append(lambda: query().write_vortex(tmp_path / "copy.vortex"))
         for way in ways:
             with pytest.raises((ValueError, pa.ArrowException), match=MESSAGE):
                 way()

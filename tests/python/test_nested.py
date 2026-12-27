@@ -47,7 +47,7 @@ def test_nested_roundtrip():
 
         q = session.from_arrow(pa.RecordBatchReader.from_batches(source.schema, batches()))
         typ = q.schema.fields[1].type
-        assert typ == qe.Type.struct([qe.Field("xs", qe.Type.list_(qe.Type.int64))])
+        assert typ == qe.Type.struct([qe.Field("xs", qe.Type.list(qe.Type.int64))])
         assert typ.fields[0].type.value_field.name == "item"
         assert typ.fields[0].type.value_type == qe.Type.int64
         assert q.schema.fields[2].type.id == qe.TypeId.LARGE_LIST
@@ -60,7 +60,7 @@ def test_nested_limits():
     for _ in range(32):
         t = qe.Type.large_list(t)
     with pytest.raises(ValueError, match="depth"):
-        qe.Type.list_(t)
+        qe.Type.list(t)
     f = qe.Field("x", qe.Type.int64)
     for fields in ([f, f], [], [qe.Field("", t)]):
         with pytest.raises(ValueError):
@@ -82,9 +82,9 @@ def test_nested_expressions():
         db.register("t", source)
         exprs = [
             x.list_length(),
-            x.list_element(0),
-            x.list_element(-1),
-            x.list_element(10),
+            x[0],
+            x[-1],
+            x[10],
             x.list_contains(n),
             x.is_null(),
             x.is_not_null(),
@@ -101,7 +101,7 @@ def test_nested_expressions():
             case when n=1 then xs else ys end from t""").fetchall()
         assert list(zip(*(c.to_pylist() for c in got.columns), strict=True)) == want
         with pytest.raises(TypeError):
-            x.list_element(True)
+            x[True]
         s = session.from_arrow(batch())
         packed = qe.struct_(payload=qe.col("s").struct_field("xs"), key=qe.col("id"))
         assert pa.table(s.select(packed).collect())[0].to_pylist() == [
@@ -165,11 +165,11 @@ def test_nested_join(how):
 def test_nested_parquet_preserves_destination(tmp_path):
     path = tmp_path / "existing.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as session:
-        session.from_arrow(pa.table({"x": [1]})).sink_parquet(path)
+        session.from_arrow(pa.table({"x": [1]})).write_parquet(path)
         original = path.read_bytes()
         bad = pa.table({"dates": pa.array([[0], [1]], pa.list_(pa.date64()))})
         with pytest.raises(ValueError, match="midnight|whole days"):
-            session.from_arrow(bad).sink_parquet(path, row_group_rows=1, page_rows=1, overwrite=True)
+            session.from_arrow(bad).write_parquet(path, row_group_rows=1, page_rows=1, overwrite=True)
         assert path.read_bytes() == original
 
 
@@ -185,7 +185,7 @@ def test_nested_spill(tmp_path, operator, cancel, map_payload):
     with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
         q = s.from_arrow(data)
         if operator == "sort":
-            q = q.sort("k", descending=True)
+            q = q.sort(qe.SortKey("k", descending=True))
         else:
             probe = data.rename_columns(["i", "p"])
             q = s.from_arrow(probe).join(q, left_on="i", right_on="k").select("k", "p", "payload")
@@ -233,7 +233,7 @@ def test_list_offset_width_and_masked_materialization():
         q = s.from_arrow(pa.record_batch({"l": large}))
         col = qe.col("l")
         out = pa.table(
-            q.select(col.list_length().alias("n"), col.list_element(-1).alias("last")).collect()
+            q.select(col.list_length().alias("n"), col[-1].alias("last")).collect()
         )
         assert out.to_pydict() == {"n": [n], "last": [True]}
         t = pa.list_(pa.bool_())
@@ -391,8 +391,8 @@ def test_struct_comparisons_and_nested_list_elements():
             q.select(
                 (x == y).alias("eq"),
                 (x != y).alias("ne"),
-                (x.list_element(0) == y.list_element(0)).alias("first"),
-                x.list_element(0).struct_field("x").alias("xs"),
+                (x[0] == y[0]).alias("first"),
+                x[0].struct_field("x").alias("xs"),
             ).collect()
         )
         expected = db.sql("select a=b, a<>b, a[1]=b[1], a[1].x from t").fetchall()

@@ -45,7 +45,7 @@ def test_bound_schema_preserves_types_and_binary_metadata():
         assert [field.name for field in description.fields] == ["x", "flag", "day", "amount"]
         assert [field.nullable for field in description.fields] == [True, False, True, True]
         assert [field.type.id for field in description.fields] == [
-            qe.TypeId.Int64, qe.TypeId.Boolean, qe.TypeId.Date32, qe.TypeId.Decimal128]
+            qe.TypeId.INT64, qe.TypeId.BOOLEAN, qe.TypeId.DATE32, qe.TypeId.DECIMAL128]
         assert description.fields[3].type.precision == 9
         assert description.fields[3].type.scale == 2
         assert description.fields[0].metadata == ((b"unit", b"a\x00\xff"),)
@@ -134,8 +134,8 @@ def test_empty_result_keeps_schema_and_repeatable_exports():
 def test_dtype_values_have_clean_process_teardown(tmp_path):
     program = '''
 import quixote as qe
-for expected, name in [(qe.TypeId.Int64, "int64"), (qe.TypeId.Boolean, "boolean"),
-                       (qe.TypeId.Date32, "date32")]:
+for expected, name in [(qe.TypeId.INT64, "int64"), (qe.TypeId.BOOLEAN, "boolean"),
+                       (qe.TypeId.DATE32, "date32")]:
     assert getattr(qe.Type, name).id == expected
 assert qe.Type.decimal128(9, 2) == qe.Type.decimal128(9, 2)
 '''

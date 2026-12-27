@@ -194,7 +194,7 @@ def test_python_casts(session):
     query = session.sql("SELECT * FROM t")
     got = pa.table(query.select(
         qe.col("m").cast(qe.Type.utf8).alias("m"), qe.col("b").cast(qe.Type.utf8).alias("b"),
-        qe.col("g").cast(qe.Type.large_utf8()).alias("g"), qe.col("m").cast(qe.Type.boolean).alias("mb"),
+        qe.col("g").cast(qe.Type.large_utf8).alias("g"), qe.col("m").cast(qe.Type.boolean).alias("mb"),
         qe.col("s").cast(qe.Type.boolean).alias("sb"), qe.col("b").cast(qe.Type.decimal128(3, 1)).alias("bd"),
         qe.col("s").cast(qe.Type.decimal128(5, 2)).alias("sd"),
     ).collect())

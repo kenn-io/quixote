@@ -23,7 +23,7 @@ def table():
 
 def write(path, table, **options):
     with qe.Session() as session:
-        session.from_arrow(table).sink_parquet(path, **options)
+        session.from_arrow(table).write_parquet(path, **options)
     return path.stat().st_size
 
 
@@ -45,7 +45,7 @@ def test_a_small_memory_limit_is_enough_for_many_threads(tmp_path):
     words = ["".join(generator.choices("abcdefgh", k=6)) for _ in range(300)]
     table = pa.table({f"t{i}": [" ".join(generator.choices(words, k=20)) for _ in range(8192)] for i in range(8)})
     with qe.Runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
-        session.from_arrow(table).sink_parquet(tmp_path / "t.parquet", compression_level=9, memory_limit="64 MiB")
+        session.from_arrow(table).write_parquet(tmp_path / "t.parquet", compression_level=9, memory_limit="64 MiB")
     assert pq.read_table(tmp_path / "t.parquet").equals(table)
 
 

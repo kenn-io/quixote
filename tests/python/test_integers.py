@@ -26,7 +26,7 @@ def test_arrow_integer(session, t):
     values = pa.array([0, hi, None, lo, hi // 2 + 1], t)
     for a in (values.slice(1), values.slice(2, 0)):
         q = session.from_arrow(pa.record_batch({"x": a}))
-        assert q.schema.fields[0].type == getattr(qe, str(t))
+        assert q.schema.fields[0].type == getattr(qe.Type, str(t))
         out = pa.table(q.stream())[0]
         assert out.combine_chunks().equals(a)
         if len(a):
@@ -58,16 +58,16 @@ def test_integer_kernels(session, t):
         with pytest.raises(TypeError, match="unsigned"):
             q.select(-x)
     for via in (qe.Type.utf8, qe.Type.decimal128(38, 0)):
-        assert run(x.cast(via).cast(getattr(qe, str(t)))).equals(run(x))
+        assert run(x.cast(via).cast(getattr(qe.Type, str(t)))).equals(run(x))
     assert run(x.cast(qe.Type.boolean)).to_pylist() == [bool(hi), bool(lo), None]
-    assert run(x.cast(qe.Type.boolean).cast(getattr(qe, str(t)))).equals(
+    assert run(x.cast(qe.Type.boolean).cast(getattr(qe.Type, str(t)))).equals(
         pa.array([1, int(bool(lo)), None], t))
     for floating in (qe.lit_float32(3.75), qe.lit(3.75)):
-        assert run(floating.cast(getattr(qe, str(t)))).equals(pa.array([4] * 3, t))
-        assert run(floating.cast(getattr(qe, str(t)), rounding="truncate")).equals(pa.array([3] * 3, t))
+        assert run(floating.cast(getattr(qe.Type, str(t)))).equals(pa.array([4] * 3, t))
+        assert run(floating.cast(getattr(qe.Type, str(t)), rounding="truncate")).equals(pa.array([3] * 3, t))
     for bad in (str(lo-1), str(hi+1), "1x"):
         with pytest.raises(ValueError):
-            run(qe.lit(bad).cast(getattr(qe, str(t))))
+            run(qe.lit(bad).cast(getattr(qe.Type, str(t))))
 
 
 @pytest.mark.parametrize("t", TYPES, ids=str)
@@ -92,7 +92,7 @@ def test_integer_relations(session, t):
         for desc in (False, True):
             for first in (False, True):
                 clauses = ("desc" if desc else "asc") + (" nulls first" if first else " nulls last")
-                got = q.sort("x", descending=desc, nulls_first=first).limit(3, 1)
+                got = q.sort(qe.SortKey("x", descending=desc, nulls_first=first)).limit(3, 1)
                 assert pa.table(got.collect())["x"].to_pylist() == [v for v, in db.sql(
                     f"select x from t order by x {clauses} limit 3 offset 1").fetchall()]
         win = q.window(x.sum().alias("s"), x.lag().alias("prev"), x.lead().alias("next"),
@@ -178,11 +178,11 @@ def test_float_decimal_unsigned_boundaries(session):
     q = session.from_arrow(pa.record_batch({"n": [1]}))
     below = nextafter(float(2**64), 0.)
     for value in [below, float(2**63), Decimal(2**64 - 1)]:
-        expr = qe.lit(value).cast(qe.uint64)
+        expr = qe.lit(value).cast(qe.Type.uint64)
         assert pa.table(q.select(expr).collect())[0].to_pylist() == [int(value)]
     for value in [float(2**64), float("inf"), float("nan"), Decimal(2**64), -1, "-1"]:
         with pytest.raises(ValueError):
-            q.select(qe.lit(value).cast(qe.uint64)).collect()
-    for t, arrow_t in [(qe.float32, pa.float32()), (qe.Type.float64, pa.float64())]:
+            q.select(qe.lit(value).cast(qe.Type.uint64)).collect()
+    for t, arrow_t in [(qe.Type.float32, pa.float32()), (qe.Type.float64, pa.float64())]:
         expr = qe.lit_uint64(2**64 - 1).cast(t)
         assert pa.table(q.select(expr).collect())[0].combine_chunks().equals(pa.array([float(2**64)], arrow_t))

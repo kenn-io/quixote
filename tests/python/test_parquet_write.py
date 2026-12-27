@@ -23,7 +23,7 @@ def test_compact_decimal_transcode_with_small_budget(tmp_path):
                    data_page_size=32768, max_rows_per_page=8192)
     with make_runtime(cpu_threads=1, io_threads=1, memory_limit="8 MiB") as runtime:
         with qe.Session(runtime, query_memory_limit="384 KiB") as session:
-            session.scan_parquet(str(input_path)).sink_parquet(
+            session.scan_parquet(str(input_path)).write_parquet(
                 str(output_path), compression="uncompressed", row_group_rows=32768,
                 page_rows=8192, max_contexts=1)
             assert pq.read_table(output_path).equals(source)
@@ -59,7 +59,7 @@ def test_scan_decimal_sink_selection(tmp_path, precision, dictionary, workers):
                 expected = [None if v is None else v + Decimal("0.01") for v in expected]
             else:
                 query = query.select(qe.col("x").alias("amount"))
-            query.sink_parquet(str(output_path), row_group_rows=263, page_rows=67,
+            query.write_parquet(str(output_path), row_group_rows=263, page_rows=67,
                                max_contexts=workers, overwrite=True)
             assert pq.read_table(output_path).to_pydict() == {"amount": expected}
             assert pa.table(query.collect(max_contexts=workers)).to_pydict() == {"amount": expected}
@@ -89,7 +89,7 @@ def test_compact_decimal_output(tmp_path, precision, scale, physical, maximum,
     source = pa.table({"amount": pa.chunked_array([array.slice(0, 3), array.slice(3)])})
     path = tmp_path / "decimal.parquet"
     with make_runtime(cpu_threads=workers, io_threads=1) as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(str(path), compression=compression,
+        session.from_arrow(source).write_parquet(str(path), compression=compression,
                                                row_group_rows=7, page_rows=3,
                                                max_contexts=workers)
         assert pq.read_schema(path).field("amount").type == dtype
@@ -116,12 +116,12 @@ def test_compact_decimal_rejects_invalid_values(tmp_path, precision, nullable):
             invalid = pa.Array.from_buffers(dtype, 2, [None, pa.py_buffer(data)])
             schema = pa.schema([pa.field("amount", dtype, nullable=nullable)])
             with pytest.raises(ValueError, match="decimal value exceeds its precision"):
-                session.from_arrow(pa.Table.from_arrays([invalid], schema=schema)).sink_parquet(str(path))
+                session.from_arrow(pa.Table.from_arrays([invalid], schema=schema)).write_parquet(str(path))
             assert not list(case.iterdir())
             if nullable:
                 # The same poison under a null bit must neither fail nor narrow into a value.
                 safe = pa.Array.from_buffers(dtype, 2, [pa.py_buffer(b"\x02"), pa.py_buffer(data)])
-                session.from_arrow(pa.table({"amount": safe})).sink_parquet(str(path))
+                session.from_arrow(pa.table({"amount": safe})).write_parquet(str(path))
                 assert pq.read_table(path).to_pydict() == {"amount": [None, Decimal("1.23")]}
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
@@ -136,7 +136,7 @@ def test_required_pages_with_small_budget(tmp_path, dtype, compression):
     expected = source.to_pydict()
     with make_runtime(cpu_threads=1, io_threads=1, memory_limit="16 MiB") as runtime:
         with qe.Session(runtime, query_memory_limit="128 KiB") as session:
-            session.from_arrow(source).sink_parquet(str(path), compression=compression,
+            session.from_arrow(source).write_parquet(str(path), compression=compression,
                                                     row_group_rows=32771, page_rows=32768)
             assert pq.read_table(path).to_pydict() == expected
             assert source.to_pydict() == expected
@@ -157,7 +157,7 @@ def test_nullable_pages_with_small_budget(tmp_path, dtype, compression, fragment
     budget = "128 KiB" if compression == "uncompressed" else "256 KiB"
     with make_runtime(cpu_threads=1, io_threads=1, memory_limit="16 MiB") as runtime:
         with qe.Session(runtime, query_memory_limit=budget) as session:
-            session.from_arrow(source).sink_parquet(str(path), compression=compression,
+            session.from_arrow(source).write_parquet(str(path), compression=compression,
                                                    row_group_rows=32771, page_rows=32768,
                                                    max_contexts=1)
             assert pq.read_table(path).to_pydict() == expected
@@ -184,7 +184,7 @@ def test_adaptive_pages_through_python(tmp_path, compression):
     values = list(range(-256, 257)) + irregular + [None] * 513
     source = pa.table({"x": pa.array([42] * 5 + values, type=pa.int64()).slice(5)})
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(str(path), compression=compression,
+        session.from_arrow(source).write_parquet(str(path), compression=compression,
                                                row_group_rows=1539, page_rows=513)
         assert pq.read_table(path).equals(source)
         assert set(pq.read_metadata(path).row_group(0).column(0).encodings) == {
@@ -204,7 +204,7 @@ def test_sink_pipeline_and_grouping(tmp_path, compression, workers):
         with qe.Session(runtime, query_memory_limit="4 MiB") as session:
             query = session.from_arrow(source).filter(qe.col("x") < 512).select(
                 (qe.col("y") + qe.col("x")).alias("z"), qe.col("y"))
-            assert query.sink_parquet(str(path), compression=compression,
+            assert query.write_parquet(str(path), compression=compression,
                                       row_group_rows=1001, page_rows=257, max_contexts=workers) is None
             assert pq.read_table(path).to_pydict() == {"z": [11, 43] * 10000,
                                                     "y": [10, 40] * 10000}
@@ -214,10 +214,10 @@ def test_sink_pipeline_and_grouping(tmp_path, compression, workers):
             assert runtime.stats()["active_reserved_bytes"] == 0
             query = session.scan_parquet(str(path))
             with pytest.raises(OSError):
-                query.sink_parquet(str(path))
+                query.write_parquet(str(path))
             assert pq.read_table(path).num_rows == 20000
             grouped = query.group_by("z").agg(qe.count_rows().alias("n"))
-            grouped.sink_parquet(str(path), overwrite=True, row_group_rows=1, page_rows=1)
+            grouped.write_parquet(str(path), overwrite=True, row_group_rows=1, page_rows=1)
             assert sorted(zip(*pq.read_table(path).to_pydict().values())) == [(11, 10000), (43, 10000)]
             assert len(list(tmp_path.iterdir())) == 1
 
@@ -231,11 +231,11 @@ def test_writer_row_counts_reject_booleans_before_open(tmp_path, option, value):
         # Keep the other option valid even when the bad value would coerce to 1.
         options = {"page_rows": 1, "row_group_rows": 2, option: value}
         with pytest.raises(TypeError):
-            query.sink_parquet(path, **options)
+            query.write_parquet(path, **options)
         assert not list(tmp_path.iterdir())
         path.write_bytes(b"existing destination")
         with pytest.raises(TypeError):
-            query.sink_parquet(path, overwrite=True, **options)
+            query.write_parquet(path, overwrite=True, **options)
         assert path.read_bytes() == b"existing destination"
 
 
@@ -245,7 +245,7 @@ def test_writer_row_counts_reject_out_of_range_values(tmp_path, option, value):
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.table({"x": [1, 2]}))
         with pytest.raises(OverflowError):
-            query.sink_parquet(tmp_path / "out.parquet", **{option: value})
+            query.write_parquet(tmp_path / "out.parquet", **{option: value})
         assert not list(tmp_path.iterdir())
 
 
@@ -256,11 +256,11 @@ def test_writer_budget_and_validation(tmp_path):
         for options in ({"page_rows": 0}, {"row_group_rows": 0},
                         {"page_rows": 2, "row_group_rows": 1}, {"compression": "unknown"}):
             with pytest.raises(ValueError):
-                query.sink_parquet(str(path), **options)
+                query.write_parquet(str(path), **options)
         with pytest.raises(qe.ResourceLimitError):
-            query.sink_parquet(str(path), memory_limit="16 KiB")
+            query.write_parquet(str(path), memory_limit="16 KiB")
         with pytest.raises(qe.ResourceLimitError):
-            query.select((qe.col("x") < 2).alias("flag")).sink_parquet(str(path), memory_limit="1 KiB")
+            query.select((qe.col("x") < 2).alias("flag")).write_parquet(str(path), memory_limit="1 KiB")
         assert not list(tmp_path.iterdir())
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
@@ -284,7 +284,7 @@ def test_source_failure_preserves_destination(tmp_path):
 
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         with pytest.raises(ValueError, match="source failed during writing"):
-            session.from_arrow(Producer()).sink_parquet(str(path), row_group_rows=1024,
+            session.from_arrow(Producer()).write_parquet(str(path), row_group_rows=1024,
                                                        page_rows=1024, overwrite=True)
         assert released == [True]
         assert path.read_bytes() == b"old destination"
@@ -320,7 +320,7 @@ def test_block_codec_pyarrow(tmp_path, compression, version):
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(original)
         assert pa.table(scan.collect()).equals(source)
-        scan.sink_parquet(output, compression=compression, page_rows=257)
+        scan.write_parquet(output, compression=compression, page_rows=257)
         assert pa.table(session.scan_parquet(output).collect()).equals(source)
     group = pq.read_metadata(output).row_group(0)
     assert all(group.column(i).compression == compression.upper() for i in range(group.num_columns))
@@ -343,7 +343,7 @@ def test_block_codec_duckdb(tmp_path, compression):
         with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
             scan = session.scan_parquet(original)
             assert pa.table(scan.collect()).equals(source)
-            scan.sink_parquet(output, compression=compression, page_rows=257)
+            scan.write_parquet(output, compression=compression, page_rows=257)
         assert db.read_parquet(str(output)).to_arrow_table().equals(source)
 
 
@@ -359,7 +359,7 @@ def test_boolean_sink_interop(tmp_path, codec):
     source = pa.Table.from_arrays(
         [pa.chunked_array([array.slice(0, 1501), array.slice(1501)]), required], schema=schema)
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(path, compression=codec,
+        session.from_arrow(source).write_parquet(path, compression=codec,
                                                 row_group_rows=1061, page_rows=257)
     metadata = pq.read_metadata(path)
     assert metadata.num_row_groups == 3
@@ -414,9 +414,9 @@ def test_row_group_order_all_types(tmp_path, codec):
     path = tmp_path / "groups.parquet"
     rewritten = tmp_path / "rewritten.parquet"
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as s:
-        s.from_arrow(source).sink_parquet(path, compression=codec, row_group_rows=211, page_rows=73)
+        s.from_arrow(source).write_parquet(path, compression=codec, row_group_rows=211, page_rows=73)
         assert pa.table(s.scan_parquet(path).collect()).equals(source)
-        s.scan_parquet(path).sink_parquet(rewritten, compression=codec, row_group_rows=127, page_rows=53)
+        s.scan_parquet(path).write_parquet(rewritten, compression=codec, row_group_rows=127, page_rows=53)
     f = pq.ParquetFile(path)
     assert f.num_row_groups == 10
     for i in range(f.num_row_groups):
@@ -432,7 +432,7 @@ def test_narrow_writer_tight_budget(tmp_path, workers):
     data = pa.table({"x": pa.array(range(64001), type=pa.int64())})
     path = tmp_path / "bounded.parquet"
     with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
-        s.from_arrow(data).sink_parquet(path, compression="zstd", row_group_rows=4096,
+        s.from_arrow(data).write_parquet(path, compression="zstd", row_group_rows=4096,
                                        page_rows=257, memory_limit="128 KiB")
         assert pq.read_table(path).equals(data)
         assert rt.stats()["peak_working_bytes"] <= 128 * 1024
@@ -446,7 +446,7 @@ def test_single_column_sink_tiny_session_grant(tmp_path):
     # every member that a stage of a query gets.
     limit = 12 << 10
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit=limit) as s:
-        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
+        s.from_arrow(source).write_parquet(path, compression="uncompressed",
                                           row_group_rows=4096, page_rows=257)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
         assert rt.stats()["peak_working_bytes"] <= limit
@@ -459,7 +459,7 @@ def test_write_group_with_large_binary_values_after_small_group(tmp_path):
     source = pa.record_batch({"x": pa.array([rng.randbytes(n) for n in sizes])})
     path = tmp_path / "skew.parquet"
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit="10 MiB") as s:
-        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
+        s.from_arrow(source).write_parquet(path, compression="uncompressed",
                                           row_group_rows=8, page_rows=8)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
         assert rt.stats()["peak_working_bytes"] <= 10 << 20
@@ -469,7 +469,7 @@ def test_wide_writer_tiny_session_grant(tmp_path):
     source = pa.record_batch({f"c{i}": [i] for i in range(16)})
     path = tmp_path / "wide.parquet"
     with make_runtime(cpu_threads=32, io_threads=2) as rt, qe.Session(rt, query_memory_limit="15 KiB") as s:
-        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
+        s.from_arrow(source).write_parquet(path, compression="uncompressed",
                                           row_group_rows=1, page_rows=1)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
         assert rt.stats()["peak_working_bytes"] <= 15 << 10
@@ -484,7 +484,7 @@ def test_encoder_storage_fits_late_binary_groups(tmp_path):
     source = pa.record_batch({"value": values})
     path = tmp_path / "late.parquet"
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit="12 MiB") as s:
-        s.from_arrow(source).sink_parquet(path, compression="zstd", row_group_rows=8, page_rows=8)
+        s.from_arrow(source).write_parquet(path, compression="zstd", row_group_rows=8, page_rows=8)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
         # Leave room for allocator and codec workspace differences across hosts.
         assert rt.stats()["peak_working_bytes"] <= 11 << 20
@@ -498,7 +498,7 @@ def test_split_float_sink_interop(tmp_path, codec):
     source = pa.table({"f": pa.array(values, pa.float32()), "d": pa.array(values, pa.float64())})
     path = tmp_path / "floats.parquet"
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(path, compression=codec, page_rows=1024)
+        session.from_arrow(source).write_parquet(path, compression=codec, page_rows=1024)
         assert pa.table(session.scan_parquet(path).collect()).equals(source)
     group = pq.read_metadata(path).row_group(0)
     for i in range(2):
@@ -530,7 +530,7 @@ def test_split_and_plain_pages_preserve_ieee_bits(tmp_path):
     source = pa.Table.from_arrays(arrays, names=["f", "d"])
     path = tmp_path / "mixed.parquet"
     with make_runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
-        s.from_arrow(source).sink_parquet(path, compression="zstd", page_rows=2048)
+        s.from_arrow(source).write_parquet(path, compression="zstd", page_rows=2048)
         for i, bits in enumerate(expected):
             col = pq.read_metadata(path).row_group(0).column(i)
             assert {"PLAIN", "BYTE_STREAM_SPLIT"} <= set(col.encodings)
@@ -553,7 +553,7 @@ def test_page_indexes_streamed_groups(tmp_path):
         "blob": [b"x" * 8192] + [b"y"] * (rows - 1),
     })
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(str(path), row_group_rows=20, page_rows=5)
+        session.from_arrow(source).write_parquet(str(path), row_group_rows=20, page_rows=5)
     meta = pq.read_metadata(path)
     assert meta.num_row_groups == 2
     for g in range(2):

@@ -236,7 +236,7 @@ def test_parquet_narrow_decimal_join_and_sink(tmp_path, precision):
     with make_runtime(cpu_threads=4, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(source)
         query = scan.join(scan, "k", how="left")
-        query.sink_parquet(dest)
+        query.write_parquet(dest)
         with query.stream() as stream:
             streamed = pa.RecordBatchReader.from_stream(stream).read_all()
         # Probe several build batches at once, then mix the private Parquet

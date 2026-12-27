@@ -17,7 +17,7 @@ USES = {
     "register": lambda session, stream: session.register("t", stream),
     "register with a key": lambda session, stream: session.register("t", stream, primary_key="a"),
     "tables": lambda session, stream: session.sql("FROM x", tables={"x": stream}),
-    "execute": lambda session, stream: session.execute("CREATE OR REPLACE TABLE t AS FROM x", tables={"x": stream}),
+    "execute": lambda session, stream: session.execute("CREATE OR REPLACE TABLE t AS FROM x", tables={"x": stream}).table,
     "python_tables": from_python_tables,
 }
 

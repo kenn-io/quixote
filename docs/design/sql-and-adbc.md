@@ -280,17 +280,17 @@ Parquet helpers in `include/quixote/parquet.h`:
 ### 2.3 Public Python API and ownership
 
 - Methods on `quixote.Session`:
-  - `session.register(name, source)` (accepts `Query`, `Result`, `Batch`, Arrow
+  - `session.register(name, source)` (accepts `Query`, `Table`, `Batch`, Arrow
     PyCapsule array/stream producer, or Parquet path / directory / path list)
   - `session.unregister(name) -> bool`
   - `session.tables() -> list[str]`
   - `session.sql(statement, *, tables=None) -> Query`
-  - `session.execute(statement, *, tables=None, memory_limit=None, max_contexts=None, profile=False) -> Result | None`
+  - `session.execute(statement, *, tables=None, memory_limit=None, max_contexts=None, profile=False) -> SqlExecutionResult`
 - Ownership:
   - A registered `Query` goes into the native session-local catalog through
     `Session::RegisterQuery`, so TEMP views and later statements resolve it.
     Persistent views reject it with a message that names `CREATE TEMP VIEW`.
-  - `Result`, `Batch` and Arrow producers become immutable `Table` entries.
+  - `Table`, `Batch` and Arrow producers become immutable `Table` entries.
     Arrow streams are drained once at registration because a stream admits one read.
   - `Session::Close()` and `~Session()` clear session-local queries, which breaks
     the native `SessionState -> Query -> SessionState` cycle. A registered Arrow

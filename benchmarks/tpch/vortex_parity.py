@@ -41,7 +41,7 @@ def convert(session: qe.Session, parquet_dir: Path, out_dir: Path, tables: set[s
     out_dir.mkdir(parents=True, exist_ok=True)
     for name in sorted(tables):
         target = out_dir / f"{name}.vortex"
-        session.scan_parquet(parquet_dir / f"{name}.parquet").sink_vortex(target, overwrite=True)
+        session.scan_parquet(parquet_dir / f"{name}.parquet").write_vortex(target, overwrite=True)
         print(f"wrote {target}", flush=True)
 
 

@@ -42,7 +42,7 @@ TYPES = {
 
 def write(table, path, **options):
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(table).sink_parquet(path, overwrite=True, **options)
+        session.from_arrow(table).write_parquet(path, overwrite=True, **options)
 
 
 def footer(path, column):
@@ -64,7 +64,7 @@ def test_every_type_has_bounds(tmp_path, name):
     write(table, paths[0], row_group_rows=6, page_rows=2)
     # A scan hands decimals over in their narrower storage.
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.scan_parquet(paths[0]).sink_parquet(paths[1], row_group_rows=6, page_rows=2)
+        session.scan_parquet(paths[0]).write_parquet(paths[1], row_group_rows=6, page_rows=2)
     for path in paths:
         groups = [pq.read_metadata(path).row_group(i).column(0).statistics for i in range(2)]
         assert (groups[0].min, groups[0].max, groups[0].null_count) == (low, high, 2)

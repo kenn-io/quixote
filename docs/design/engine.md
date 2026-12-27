@@ -331,14 +331,11 @@ Start from the qualified 32K-row research setting, then measure their effects
 separately. A row budget cannot bound the duration of a large decompression call;
 report cancellation and short-query latency on those cases too.
 
-`Sort(std::vector<SortKey>)` / Python `sort(*by, descending=False,
-nulls_first=False)` freezes the preceding stage and orders its output by named
+`Sort(std::vector<SortKey>)` / Python `sort(*by)` freezes the preceding stage and orders its output by named
 columns. Keys compare lexicographically in their declared direction. Null
 placement is independent of direction. Equal keys preserve incoming row order,
-while an earlier grouping still has unspecified tie order. Python accepts a bool
-for all directions or a sequence of bools matching the key count. Binding
-rejects empty or unknown keys and invalid direction arguments before pulling
-input.
+while an earlier grouping still has unspecified tie order. Python accepts names and
+`SortKey` objects. Binding rejects empty or unknown keys before pulling input.
 
 The first implementation covers the existing int64, boolean, Date32, and
 decimal128 types. A single context retains sealed input batches and budgeted row
@@ -839,8 +836,8 @@ management, with one consuming cursor. Streams and collected results expose
 `__arrow_c_stream__`. Individual batches can expose `__arrow_c_array__`. Collected results own their
 buffers. This uses the documented
 [Arrow PyCapsule protocol](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
-so PyArrow and Polars need not be core runtime dependencies. `Result.to_arrow()`,
-`Result.to_polars()`, `Batch.to_arrow()`, `Query.to_arrow()`, and
+so PyArrow and Polars need not be core runtime dependencies. `Table.to_arrow()`,
+`Table.to_polars()`, `Batch.to_arrow()`, `Query.to_arrow()`, and
 `Query.to_polars()` import the target library on demand. On `Query`, they check
 the import before executing and delegate through `collect()` so signal handling
 and `ResourceLimitError` semantics stay intact. Verify actual PyArrow and Polars

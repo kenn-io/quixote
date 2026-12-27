@@ -196,7 +196,7 @@ def test_the_binding_tests_use_every_public_name(manifest_tool):
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 used.add(node.value)  # For tests that go through a list of names with getattr().
     # The wheels are built without Vortex.
-    missing = public - used - {"scan_vortex", "sink_vortex"}
+    missing = public - used - {"scan_vortex", "write_vortex"}
     assert not missing, (f"no quick test uses {sorted(missing)}: add one to tests/python/test_binding_calls.py, "
                          "or its file to BINDING_TESTS in scripts/wheel_manifest.py if that takes no longer than a second")
 

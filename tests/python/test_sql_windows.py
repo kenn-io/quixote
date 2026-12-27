@@ -600,5 +600,5 @@ def test_windows_that_differ_only_in_the_case_of_a_field_name():
                 for second in ("rank", "dense_rank"):
                     x, y = (f"{f}() OVER (ORDER BY n, {is_a.format(name)})" for f, name in zip(("rank", second), names))
                     sql = f"SELECT {key} AS n, i, {x} AS x, {y} AS y FROM (VALUES (1), (2)) t(i) GROUP BY {group} ORDER BY i"
-                    result = [tuple(row.values()) for row in pa.table(session.execute(sql)).to_pylist()]
+                    result = [tuple(row.values()) for row in pa.table(session.execute(sql).table).to_pylist()]
                     assert result == con.execute(sql).fetchall(), sql

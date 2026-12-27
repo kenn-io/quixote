@@ -22,12 +22,12 @@ def test_sort_multiple_keys_offsets_and_stable_ties(workers):
         date(2000, 1, 3)], [3, 4, 5]], schema=schema)
     with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.Table.from_batches([first, second])).sort(
-            "k", "day", descending=[False, True])
+            "k", qe.SortKey("day", descending=True))
         assert query.schema.fields[0].metadata == ((b"key", b"keep"),)
         assert query.schema.metadata == ((b"source", b"ordering"),)
         assert pa.table(query.collect()).column("id").to_pylist() == [2, 5, 3, 0, 1, 4]
         stream_query = session.from_arrow(pa.Table.from_batches([first, second])).sort(
-            "k", "day", descending=[False, True])
+            "k", qe.SortKey("day", descending=True))
         assert pa.RecordBatchReader.from_stream(stream_query.stream()).read_all().column("id").to_pylist() == [2, 5, 3, 0, 1, 4]
 
 
@@ -46,8 +46,7 @@ def test_sort_multiple_keys_offsets_and_stable_ties(workers):
 def test_sort_types_null_placement_and_payload(values, type_, descending, first, expected):
     table = pa.table({"key": pa.array(values, type_), "id": range(4)})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        result = pa.table(session.from_arrow(table).sort("key", descending=descending,
-            nulls_first=first).collect())
+        result = pa.table(session.from_arrow(table).sort(qe.SortKey("key", descending=descending, nulls_first=first)).collect())
     assert result.column("id").to_pylist() == expected
     assert result.column("key").to_pylist() == [values[i] for i in expected]
 
@@ -59,12 +58,12 @@ def test_sort_boundaries_groups_and_empty_input():
         assert pa.table(q.limit(2).sort("x").collect()).to_pydict() == {"x": [3, 4]}
         assert pa.table(q.sort("x").select(qe.col("x").sum()).collect()).to_pydict() == {"sum(x)": [10]}
         grouped = session.from_arrow(pa.table({"k": [3, 1, 3, 2], "v": [2, 8, 3, 6]})).group_by("k").agg(
-            qe.col("v").sum().alias("total")).sort("total", descending=True).select("k")
+            qe.col("v").sum().alias("total")).sort(qe.SortKey("total", descending=True)).select("k")
         assert pa.table(grouped.collect()).to_pydict() == {"k": [1, 2, 3]}
         empty = q.filter(qe.lit(False)).sort("x").collect()
         assert empty.num_rows == 0
         assert empty.schema == q.schema
-        assert pa.table(q.sort("x").sort("x", descending=True).collect()).column("x").to_pylist() == [4, 3, 2, 1]
+        assert pa.table(q.sort("x").sort(qe.SortKey("x", descending=True)).collect()).column("x").to_pylist() == [4, 3, 2, 1]
 
 
 def test_sort_validates_before_pulling_and_zero_limit_skips_source():
@@ -77,15 +76,12 @@ def test_sort_validates_before_pulling_and_zero_limit_skips_source():
 
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(pa.RecordBatchReader.from_batches(schema, batches()))
-        for keys, kwargs, error in [
-            ((), {}, ValueError), (("missing",), {}, ValueError),
-            ((1,), {}, TypeError), ((qe.col("x"),), {}, TypeError),
-            (("x",), {"descending": []}, ValueError),
-            (("x",), {"descending": [1]}, TypeError),
-            (("x",), {"descending": 1}, TypeError),
+        for keys, error in [
+            ((), ValueError), (("missing",), ValueError), ((qe.SortKey("missing"),), ValueError),
+            ((1,), TypeError), ((qe.col("x"),), TypeError), ((["x"],), TypeError),
         ]:
             with pytest.raises(error):
-                q.sort(*keys, **kwargs)
+                q.sort(*keys)
         assert q.sort("x").limit(0).collect().num_rows == 0
         assert pulls == []
         assert pa.table(q.sort("x").collect()).column("x").to_pylist() == [1, 3]
@@ -93,7 +89,7 @@ def test_sort_validates_before_pulling_and_zero_limit_skips_source():
 
 def test_sort_budget_failure_drains_and_can_retry():
     with make_runtime(cpu_threads=1, memory_limit="16 MiB") as runtime, qe.Session(runtime) as session:
-        q = session.from_arrow(pa.record_batch({"x": range(10000)})).sort("x", descending=True)
+        q = session.from_arrow(pa.record_batch({"x": range(10000)})).sort(qe.SortKey("x", descending=True))
         with pytest.raises(qe.ResourceLimitError):
             q.collect(memory_limit="64 KiB", max_contexts=1)
         assert runtime.stats()["working_live_bytes"] == 0
@@ -127,7 +123,7 @@ def test_sort_parquet_narrow_decimals_and_sink(tmp_path):
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.scan_parquet(source).sort("amount")
         assert pa.table(q.collect()).column("id").to_pylist() == [2, 3, 0, 1]
-        q.sink_parquet(destination)
+        q.write_parquet(destination)
     assert pq.read_table(destination).to_pydict() == {
         "amount": [Decimal("-2.50"), Decimal("1.00"), Decimal("3.25"), None], "id": [2, 3, 0, 1]}
 
@@ -170,8 +166,7 @@ def test_compound_string_order_with_ties_and_late_keys(cardinality):
                                                   keys[i][1] or "", -keys[i][2]))
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.Table.from_batches(source.to_batches(max_chunksize=1001)))
-        result = pa.table(query.sort("x", "s", "z", descending=[True, False, True],
-                                     nulls_first=True).collect())
+        result = pa.table(query.sort(qe.SortKey("x", descending=True, nulls_first=True), qe.SortKey("s", nulls_first=True), qe.SortKey("z", descending=True, nulls_first=True)).collect())
         assert result["ordinal"].to_pylist() == expected
 
 
@@ -186,7 +181,7 @@ def test_topk_stable_cutoff_and_budget(descending, first):
         -(keys[i] or 0) if descending else (keys[i] or 0)))
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
         def query():
-            return session.from_arrow(data).sort("k", descending=descending, nulls_first=first)
+            return session.from_arrow(data).sort(qe.SortKey("k", descending=descending, nulls_first=first))
         for k in (0, 23, 2048, 2049, len(keys)):
             assert pa.table(query().limit(k).collect())["row"].to_pylist() == expected[:k]
         with pytest.raises(qe.ResourceLimitError):
@@ -198,7 +193,7 @@ def test_topk_above_one_run_fits_working_budget():
     # The full row index alone would need 2 MiB.
     data = pa.record_batch({"k": range(131072)})
     with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
-        q = session.from_arrow(data).sort("k", descending=True)
+        q = session.from_arrow(data).sort(qe.SortKey("k", descending=True))
         result = pa.table(q.limit(2049).collect(memory_limit="1 MiB", max_contexts=1))
         assert result["k"].to_pylist() == list(range(131071, 129022, -1))
 
@@ -271,8 +266,7 @@ def test_spilled_limit_preserves_every_supported_type(tmp_path):
 
     def result(directory, limit):
         with qe.Runtime(spill_directory=directory) as runtime, qe.Session(runtime) as session:
-            q = session.from_arrow(table).sort("double", "float", "binary", "utc", descending=[True, False, False, True],
-                                              nulls_first=True).limit(100_000)
+            q = session.from_arrow(table).sort(qe.SortKey("double", descending=True, nulls_first=True), qe.SortKey("float", nulls_first=True), qe.SortKey("binary", nulls_first=True), qe.SortKey("utc", descending=True, nulls_first=True)).limit(100_000)
             out = pa.table(q.stream(memory_limit=limit)).combine_chunks()
             # Compare the bits of NaNs and signed zeros using their integer view.
             index = out.schema.get_field_index("double")
@@ -289,7 +283,7 @@ def test_spilled_limit_preserves_every_supported_type(tmp_path):
 
 def test_cancel_during_external_merge(tmp_path):
     with qe.Runtime(spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
-        q = session.from_arrow(pa.table({"x": range(400_000)})).sort("x", descending=True)
+        q = session.from_arrow(pa.table({"x": range(400_000)})).sort(qe.SortKey("x", descending=True))
         with q.stream(memory_limit="8 MiB") as stream:
             assert next(stream).num_rows > 0
             assert runtime.stats()["spilled_bytes"] > 0
@@ -352,8 +346,8 @@ def test_external_sort_mixed_keys_across_runs(tmp_path, workers, with_price):
         (prices[i % 3] is not None, -(prices[i % 3] or 0)) if with_price else ()))
     with qe.Runtime(cpu_threads=workers, spill_directory=tmp_path) as rt, qe.Session(rt) as session:
         source = session.from_arrow(table)
-        query = (source.sort("text", "price", descending=[False, True], nulls_first=True)
-                 if with_price else source.sort("text", nulls_first=True))
+        query = (source.sort(qe.SortKey("text", nulls_first=True), qe.SortKey("price", descending=True, nulls_first=True))
+                 if with_price else source.sort(qe.SortKey("text", nulls_first=True)))
         actual = pa.table(query.stream(memory_limit="1 MiB"))
         assert actual.equals(table.take(expected))
         assert rt.stats()["total_spilled_bytes"] > rt.stats()["peak_spilled_bytes"] > 0
@@ -369,14 +363,14 @@ def test_stable_sort_with_offset(rows, offset):
     expected = sorted(range(len(keys)), key=lambda i: (keys[i] is not None, -(keys[i] or 0)))
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
         ordered = session.from_arrow(table.to_reader(max_chunksize=221)).sort(
-            "k", descending=True, nulls_first=True)
+            qe.SortKey("k", descending=True, nulls_first=True))
         assert pa.table(ordered.limit(rows, offset).stream())["id"].to_pylist() == expected[offset:offset+rows]
 
 
 def test_offset_heap_fits_budget_that_cannot_hold_full_index():
     data = pa.record_batch({"k": range(131072)})
     with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
-        ordered = session.from_arrow(data).sort("k", descending=True)
+        ordered = session.from_arrow(data).sort(qe.SortKey("k", descending=True))
         result = pa.table(ordered.limit(100, 500).collect(memory_limit="1 MiB"))
         assert result["k"].to_pylist() == list(range(130571, 130471, -1))
         with pytest.raises(qe.ResourceLimitError):

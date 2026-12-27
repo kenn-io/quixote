@@ -6,6 +6,7 @@
 #include <future>
 #include <latch>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <semaphore>
 #include <thread>
@@ -1255,6 +1256,34 @@ void RightSemiAndRightAntiTests() {
   std::filesystem::remove(directory);
 }
 
+// JoinUsing() has each key once, in its place on the left, with the value of the side that has the row.
+void KeysOfOneNameAreOneColumn() {
+  const auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto table = [&](std::vector<std::string> names, std::vector<std::vector<Cell>> columns) {
+    Schema schema;
+    for (auto& name : names) schema.fields.push_back({std::move(name), Type::Int64, true, {}});
+    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, columns)}));
+  };
+  const auto left = table({"a", "k"}, {{10, 20}, {1, 2}}), right = table({"k_right", "k", "a"}, {{5, 6}, {2, 3}, {7, 8}});
+  const std::map<JoinType, std::vector<std::vector<Cell>>> joins{
+      {JoinType::Inner, {{20}, {2}, {5}, {7}}}, {JoinType::Left, {{10, 20}, {1, 2}, {{}, 5}, {{}, 7}}},
+      {JoinType::Right, {{20, {}}, {2, 3}, {5, 6}, {7, 8}}}, {JoinType::Full, {{10, 20, {}}, {1, 2, 3}, {{}, 5, 6}, {{}, 7, 8}}},
+      {JoinType::LeftAnti, {{10}, {1}}}, {JoinType::RightSemi, {{5}, {2}, {7}}}};
+  for (const auto& [type, columns] : joins) {
+    const auto joined = left.JoinUsing(right, {"k"}, type).Sort({{"k"}}).Collect();
+    CHECK(joined.schema().fields.size() == columns.size());
+    for (size_t i = 0; i < columns.size(); ++i) CHECK(Values(joined, i) == columns[i]);
+    if (columns.size() == 4) CHECK(joined.schema().fields[2].name == "k_right" && joined.schema().fields[3].name == "a_right");
+  }
+  for (const auto& keys : {std::vector<std::string>{}, {"a", "a"}, {"k_right"}}) {
+    bool refused = false;
+    try { (void)left.JoinUsing(right, keys); }
+    catch (const EngineError& error) { refused = error.code() == ErrorCode::Invalid; }
+    CHECK(refused);
+  }
+}
+
 void ColumnPruningTests() {
   const Schema schema_a{{{"k1", Type::Int64, false, {}}, {"k2", Type::Int64, false, {}},
                          {"a", Type::Int64, false, {}}, {"dead_a", Type::Int64, false, {}}}, {}};
@@ -1406,6 +1435,7 @@ int main() {
   RUN(CancelDuringBuild());
   RUN(ConcurrentNestedBuilds());
   RUN(ABatchIsPassedOnWhileTheScanLooksForRoom());
+  RUN(KeysOfOneNameAreOneColumn());
   RUN(SparseBuildRejectsBloomCollision());
   RUN(SharedLeafKeepsProbeFilters());
   RUN(SharedInput(1));

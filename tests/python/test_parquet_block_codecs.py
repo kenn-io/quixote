@@ -36,7 +36,7 @@ def test_pages_of_all_sizes(tmp_path, codec):
     path = tmp_path / "t.parquet"
     # Each value has a page of its own.
     with qe.Session() as session:
-        session.from_arrow(table).sink_parquet(path, compression=codec, page_rows=1, row_group_rows=500)
+        session.from_arrow(table).write_parquet(path, compression=codec, page_rows=1, row_group_rows=500)
         assert session.scan_parquet(path).collect().to_arrow().equals(table)
     assert pq.read_metadata(path).row_group(0).column(1).compression == codec.upper()
     assert pq.read_table(path).equals(table)
@@ -52,7 +52,7 @@ def test_one_page_of_many_megabytes(tmp_path, codec):
     table = pa.table({"b": pa.array([large, large[::-1]], pa.binary())})
     path = tmp_path / "t.parquet"
     with qe.Session() as session:
-        session.from_arrow(table).sink_parquet(path, compression=codec, page_rows=1)
+        session.from_arrow(table).write_parquet(path, compression=codec, page_rows=1)
         assert session.scan_parquet(path).collect().to_arrow().equals(table)
     assert pq.read_table(path).equals(table)
     with duckdb.connect() as db:

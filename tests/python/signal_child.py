@@ -51,7 +51,7 @@ def interrupt(operation, cancel_first, contexts, path):
             if operation == "collect":
                 query.collect(max_contexts=contexts)
             elif operation == "sink":
-                query.sink_parquet(path, max_contexts=contexts)
+                query.write_parquet(path, max_contexts=contexts)
             else:
                 stream = query.stream(max_contexts=contexts)
                 next(stream)

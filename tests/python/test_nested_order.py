@@ -105,7 +105,7 @@ def test_the_values_stay_as_they_are(session):
 def test_python_queries(session, duck):
     table = session.sql("SELECT * FROM t")
     want = duck.sql("SELECT id FROM t ORDER BY l DESC NULLS LAST, s NULLS LAST, id").to_arrow_table()["id"].to_pylist()
-    ordered = table.sort("l", "s", "id", descending=[True, False, False])
+    ordered = table.sort(qe.SortKey("l", descending=True), "s", "id")
     assert list(ordered.schema.names) == T.schema.names
     assert pa.table(ordered.collect())["id"].to_pylist() == want
     assert pa.table(ordered.select("id").limit(9).collect())["id"].to_pylist() == want[:9]

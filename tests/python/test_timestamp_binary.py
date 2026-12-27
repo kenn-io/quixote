@@ -25,7 +25,7 @@ def test_query(tz):
         t, b = qe.col("t"), qe.col("b")
         assert pa.table(q.collect()).equals(table)
         assert q.schema.fields[0].type == qe.Type.timestamp("us", tz=tz)
-        assert q.schema.fields[1].type == qe.Type.binary()
+        assert q.schema.fields[1].type == qe.Type.binary
         assert pa.table(s.from_arrow(table).stream()).equals(table)
         raw = q.select(t.cast(qe.Type.int64).alias("micros"))
         assert pa.table(raw.collect())[0].to_pylist() == [None, -1, 0, -1, 2**34]
@@ -53,11 +53,10 @@ def test_query(tz):
                 db.register("rhs", rhs)
                 joined = q.join(s.from_arrow(rhs), on=key, how=how)
                 actual = pa.table(joined.collect())
-                columns = "tbl.*" if how in ("semi", "anti") else f"tbl.*, rhs.{key} as {key}_right"
-                expected = db.sql(f"select {columns} from tbl {how} join rhs on tbl.{key} = rhs.{key}")
+                expected = db.sql(f"select * from tbl {how} join rhs using ({key})")
                 assert Counter(zip(*(c.to_pylist() for c in actual.columns), strict=True)) == Counter(expected.fetchall())
             for descending, first in [(True, True), (True, False), (False, True), (False, False)]:
-                ordered = q.sort(key, descending=descending, nulls_first=first).select(key)
+                ordered = q.sort(qe.SortKey(key, descending=descending, nulls_first=first)).select(key)
                 direction = "desc" if descending else "asc"
                 nulls = "first" if first else "last"
                 expected = db.sql(f"select {key} from tbl order by {key} {direction} nulls {nulls}")
@@ -77,7 +76,7 @@ def test_parquet(tmp_path, version, encoding, codec):
     with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1, "TimeZone": "UTC"}) as db:
         q = s.scan_parquet(path)
         assert pa.table(q.collect()).equals(table)
-        q.sink_parquet(out, compression=codec, row_group_rows=3, page_rows=1)
+        q.write_parquet(out, compression=codec, row_group_rows=3, page_rows=1)
         assert pa.table(s.scan_parquet(out).collect()).equals(table)
         assert pq.read_table(out).equals(table)
         assert db.read_parquet(str(out)).to_arrow_table().to_pylist() == table.to_pylist()
@@ -125,7 +124,7 @@ def test_required_fields_and_budget(tmp_path):
             scan.collect(memory_limit="64 KiB")
         assert pa.table(scan.collect()).equals(table)
         dest = tmp_path / "written.parquet"
-        scan.sink_parquet(dest)
+        scan.write_parquet(dest)
         assert pq.read_table(dest).equals(table)
         assert rt.stats()["working_live_bytes"] == 0
 
@@ -139,7 +138,7 @@ def test_written_bounds_skip_damaged_pages(tmp_path, typ, values, bound):
     path = tmp_path / "bounds.parquet"
     batch = pa.record_batch({"k": pa.array([*values, None, None], typ)})
     with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
-        s.from_arrow(batch).sink_parquet(path, row_group_rows=2, page_rows=2)
+        s.from_arrow(batch).write_parquet(path, row_group_rows=2, page_rows=2)
         metadata = pq.read_metadata(path)
         with path.open("r+b") as f:
             for index in [0, 2]:

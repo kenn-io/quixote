@@ -275,7 +275,7 @@ one context. Runtime CPU/I/O capacities remain shared across all queries.
 
 `from_arrow` accepts the Arrow PyCapsule array or stream protocol. Array inputs
 are reusable; opaque stream inputs are one-shot, including a PyArrow Table's
-stream export. Quixote Result and Batch inputs reuse their immutable owners.
+stream export. Quixote Table and Batch inputs reuse their immutable owners.
 Rejected array imports leave their capsules live. A successfully imported capsule
 cannot be consumed again. Python producers remain alive until their last native
 owner releases them. Unsupported requested schemas fail before transferring a
@@ -301,7 +301,7 @@ supported operations. In particular, integer arguments reject booleans at runtim
 and `datetime.datetime` literals are rejected even though Python subclasses
 `datetime.date`.
 
-`collect`, `sink_parquet` and iterator pulls check Python signals before and after native work,
+`collect`, `write_parquet` and iterator pulls check Python signals before and after native work,
 and poll with the GIL released at intervals of at most 50 ms. Ctrl-C cancels and
 drains before restoring KeyboardInterrupt. `session.cancel()` supports callers
 on background Python threads. Foreign callbacks and Python owner releases acquire

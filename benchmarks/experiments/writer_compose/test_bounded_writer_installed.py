@@ -25,7 +25,7 @@ def test_nullable_pages_with_small_budget(tmp_path, dtype, compression, budget, 
     with qe.Runtime(cpu_executor=backend, cpu_threads=1, io_threads=1,
                     memory_limit="16 MiB") as runtime:
         with qe.Session(runtime, query_memory_limit=budget) as session:
-            session.from_arrow(source).sink_parquet(str(path), compression=compression,
+            session.from_arrow(source).write_parquet(str(path), compression=compression,
                                                    row_group_rows=32771, page_rows=32768,
                                                    max_contexts=1)
             assert pq.read_table(path).to_pydict() == expected

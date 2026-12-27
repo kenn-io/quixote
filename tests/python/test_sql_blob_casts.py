@@ -119,8 +119,8 @@ def test_sql_random_bytes_survive_text(session, duck):
     assert [row[1] for row in expect_duckdb(session, duck, sql)] == [x for i, x in enumerate(values) if i % 3 != 1]
 
 
-@pytest.mark.parametrize("text", [qe.Type.utf8, qe.Type.large_utf8()], ids=str)
-@pytest.mark.parametrize("binary", [qe.Type.binary(), qe.Type.large_binary()], ids=str)
+@pytest.mark.parametrize("text", [qe.Type.utf8, qe.Type.large_utf8], ids=str)
+@pytest.mark.parametrize("binary", [qe.Type.binary, qe.Type.large_binary], ids=str)
 def test_python_casts_take_the_bytes_as_they_are(session, text, binary):
     for name in ("s", "large"):
         got = pa.table(session.sql("SELECT * FROM t").select(
@@ -139,7 +139,7 @@ def test_python_casts_take_the_bytes_as_they_are(session, text, binary):
 
 def test_python_cast_of_a_number_to_bytes_is_an_error(session):
     with pytest.raises(TypeError, match="cannot cast int64 to binary"):
-        session.sql("SELECT * FROM b").select(qe.col("i").cast(qe.Type.binary()))
+        session.sql("SELECT * FROM b").select(qe.col("i").cast(qe.Type.binary))
 
 
 def test_sql_long_text_that_is_no_blob_needs_no_memory_for_one():

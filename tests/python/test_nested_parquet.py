@@ -79,7 +79,7 @@ def test_required_fields_of_an_absent_struct(tmp_path, empty, rows_per_page):
             assert hidden.field(name).to_pylist() == [absent] * 5
         pq.write_table(got, copy)
         assert pq.read_table(copy).equals(data)
-        for struct, rows in ((qe.col("v"), values), (qe.col("l").list_element(0), [row[0] if row else None for row in lists])):
+        for struct, rows in ((qe.col("v"), values), (qe.col("l")[0], [row[0] if row else None for row in lists])):
             for name, absent in (("a", 0), ("t", ""), ("n", Decimal(0))):
                 field = struct.struct_field(name)
                 assert pa.table(scan.select(field.alias("x")).collect())["x"].to_pylist() == [
@@ -109,7 +109,7 @@ def test_quixote_nested_sink(tmp_path, codec):
     data = nested_table().slice(2, 31)
     path = tmp_path / "query.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
-        s.from_arrow(data).sink_parquet(path, compression=codec, row_group_rows=7, page_rows=2)
+        s.from_arrow(data).write_parquet(path, compression=codec, row_group_rows=7, page_rows=2)
         got = pq.read_table(path)
         assert got.equals(data) and got.schema.types == data.schema.types
         db.register("source_rows", data)
@@ -151,7 +151,7 @@ def test_scalar_leaf_roundtrip(tmp_path, typ, value):
     data = pa.table({"ls": pa.array([None, [], [None], [{"required": value, "optional": None},
                                                         {"required": value, "optional": value}]], nested)})
     with qe.Runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
-        s.from_arrow(data).sink_parquet(path, page_rows=1, row_group_rows=2)
+        s.from_arrow(data).write_parquet(path, page_rows=1, row_group_rows=2)
         arrow = pq.read_table(path)
         assert arrow.to_pylist() == data.to_pylist()
         db.register("src", data)
@@ -175,7 +175,7 @@ def test_sorted_map_metadata_and_budget(tmp_path):
         pa.struct([("lookup", pa.map_(pa.string(), pa.large_string(), keys_sorted=True))]))})
     path = tmp_path / "sorted.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as s:
-        s.from_arrow(data).sink_parquet(path)
+        s.from_arrow(data).write_parquet(path)
         q = s.scan_parquet(path)
         assert q.schema.fields[0].type.fields[0].type.keys_sorted
         with pytest.raises(qe.ResourceLimitError):
@@ -197,7 +197,7 @@ def test_nested_sink_cancel_keeps_destination(tmp_path):
 
         stream = pa.RecordBatchReader.from_batches(data.schema, batches())
         with pytest.raises(qe.CancelledError):
-            session.from_arrow(stream).sink_parquet(path, overwrite=True, page_rows=1, row_group_rows=2)
+            session.from_arrow(stream).write_parquet(path, overwrite=True, page_rows=1, row_group_rows=2)
     assert path.read_bytes() == original
     assert list(tmp_path.iterdir()) == [path]
 
@@ -231,7 +231,7 @@ def test_nested_physical_paths_and_arrow_child_names(tmp_path):
         "m": pa.array([[("a", 1)]], pa.map_(pa.field("tag", pa.string(), False), pa.field("rank", pa.int64()))),
     })
     with qe.Runtime() as rt, qe.Session(rt) as session:
-        session.from_arrow(data).sink_parquet(path)
+        session.from_arrow(data).write_parquet(path)
         schema = pq.ParquetFile(path).schema
         assert [schema.column(i).path for i in range(len(schema))] == [
             "a.list.element", "m.key_value.key", "m.key_value.value"]
@@ -260,7 +260,7 @@ def test_nested_float_chunk_statistics(tmp_path, typ):
     records = pa.StructArray.from_arrays([series], names=["series"], mask=pa.array([i == 3 for i in range(len(series))]))
     path = tmp_path / "float-stats.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as session:
-        session.from_arrow(pa.table({"record": records})).sink_parquet(path, row_group_rows=4, page_rows=1)
+        session.from_arrow(pa.table({"record": records})).write_parquet(path, row_group_rows=4, page_rows=1)
 
     with duckdb.connect(config={"threads": 1}) as db:
         counts = db.execute("""
@@ -291,13 +291,13 @@ def test_nested_decimal_precision_and_masks(tmp_path, precision, coefficient):
     records = pa.StructArray.from_arrays([lists], names=["amounts"], mask=pa.array([True, False, False, False]))
     path = tmp_path / "amounts.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as session:
-        session.from_arrow(pa.table({"s": records})).sink_parquet(path, page_rows=1, row_group_rows=2)
+        session.from_arrow(pa.table({"s": records})).write_parquet(path, page_rows=1, row_group_rows=2)
         assert pq.read_table(path)["s"].to_pylist() == [
             None, {"amounts": [None]}, {"amounts": [Decimal("-1.23")]}, {"amounts": [Decimal("4.56")]},
         ]
         original = path.read_bytes()
         with pytest.raises(ValueError, match="Parquet decimal value exceeds its precision"):
-            session.from_arrow(pa.table({"amounts": lists})).sink_parquet(path, overwrite=True)
+            session.from_arrow(pa.table({"amounts": lists})).write_parquet(path, overwrite=True)
         assert path.read_bytes() == original
 
 
@@ -307,7 +307,7 @@ def test_flat_fixed_decimal_precision(tmp_path):
     amount = pa.Array.from_buffers(dtype, 1, [None, raw])
     with qe.Runtime() as rt, qe.Session(rt) as session:
         with pytest.raises(ValueError, match="Parquet decimal value exceeds its precision"):
-            session.from_arrow(pa.table({"amount": amount})).sink_parquet(tmp_path / "invalid.parquet")
+            session.from_arrow(pa.table({"amount": amount})).write_parquet(tmp_path / "invalid.parquet")
 
 
 def test_nested_leaf_statistics_match_flat_pages(tmp_path):
@@ -331,8 +331,8 @@ def test_nested_leaf_statistics_match_flat_pages(tmp_path):
     nested = pa.record_batch({"pairs": pairs})
     a, b = tmp_path / "flat.parquet", tmp_path / "pairs.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as session:
-        session.from_arrow(flat).sink_parquet(a, row_group_rows=4, page_rows=2)
-        session.from_arrow(nested).sink_parquet(b, row_group_rows=2, page_rows=1)
+        session.from_arrow(flat).write_parquet(a, row_group_rows=4, page_rows=2)
+        session.from_arrow(nested).write_parquet(b, row_group_rows=2, page_rows=1)
 
     left, right = pq.read_metadata(a), pq.read_metadata(b)
     assert left.num_row_groups == right.num_row_groups == 2

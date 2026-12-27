@@ -45,8 +45,9 @@ nulls included, into a list. Without `order_by` the values can come in any
 order, and it can change between runs. Rows that tie come in any order too.
 
 `first(order_by=...)` returns the value in the first row of a group, which can
-be null. Without `order_by` it is any row. `last(order_by=...)` takes the last row
-and needs the order. As in a sort, a null key comes last, so it wins unless you use
+be null, and `last(order_by=...)` that in the last row. Both need the order. For the
+value of any row, use `any_value()`, or `any_value(ignore_nulls=False)` if it can be
+null. As in a sort, a null key comes last, so it wins unless you use
 `SortKey("ts", nulls_first=True)`. `arg_max(by)` and `arg_min(by)` return
 the value in the row where `by` is greatest or least, leaving out rows where
 either is null.
@@ -60,7 +61,7 @@ stand in the order of the elements. After a join, a
 grouping, a union, a window or a sort, rows have no place of their own, and any
 of those that tie can win. Add another key to the order there.
 
-`y.corr(x)`, `y.covar_pop(x)`, `y.covar_samp(x)` and `y.regr_slope(x)` return a
+With two expressions, `y.corr(x)`, `y.covar_pop(x)`, `y.covar_samp(x)` and `y.regr_slope(x)` return a
 Float64 over the rows where both numbers are present, or null if there are none.
 `covar_samp` of one row is null. An infinity or NaN gives NaN. `corr` is NaN if either number never changes, and
 `regr_slope` is NaN if `x` never does. On several threads the last digits can
@@ -88,18 +89,21 @@ fit the query budget together with its result, or the query raises
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
 
 A null list and an empty list are distinct. List length counts null elements.
-Python and C++ count the elements of a list in two ways, and SQL only from 1. A
-negative number counts from the end everywhere. For the list `[10, 20]`:
+Python and C++ count the elements of a list, and the characters of a text, from 0, and
+the end of a slice is not included. SQL counts from 1 and includes both ends. A negative
+number counts from the end everywhere. For a list `l` of `[10, 20]`:
 { #positions-in-a-list }
 
-| Expression | First element | Result |
-| --- | --- | --- |
-| `list_element(1)`, C++ `ListElement(1)` | 0 | 20 |
-| `slice(1, 1)`, C++ `Slice`, both ends included | 1 | `[10]` |
-| SQL `l[1]`, `list_element(l, 1)` | 1 | 10 |
-| SQL `l[1:1]`, both ends included | 1 | `[10]` |
+| Python | C++ | SQL | Result |
+| --- | --- | --- | --- |
+| `l[0]` | `l.ListElement(0)` | `l[1]`, `list_element(l, 1)` | 10 |
+| `l[-1]` | `l.ListElement(-1)` | `l[-1]` | 20 |
+| `l[0:1]` | `l.SliceRange(0, 1)` | `l[1:1]` | `[10]` |
+| `l[1:]` | `l.SliceRange(1)` | `l[2:]` | `[20]` |
 
 An absent element is null, as SQL `l[0]` is, and a slice without elements is empty.
+Functions that SQL also has keep its positions: `substr()`, `strpos()`, `split_part()` and
+`nth_value()` count from 1.
 
 Membership ignores null elements, returns false for an
 empty list, and returns null for a null list or a null needle in a nonempty list.
@@ -438,9 +442,10 @@ to any earlier unordered grouping. Direct column aliases retain field metadata;
 computed expressions clear it. Schema metadata survives. Duplicate output names
 and mixed scalar/reduction projections are errors.
 
-`sort("key", "other", descending=[False, True])` orders rows by named columns.
-Equal keys keep incoming order. Nulls come last by default in either direction;
-use `nulls_first=True` to put them first. With a positive limit immediately
+`sort("key", qe.SortKey("other", descending=True))` orders rows by columns. The keys are
+the same as in `order_by`: a name, or a `SortKey` for another direction.
+Equal keys keep incoming order. Nulls come last in either direction;
+use `SortKey("key", nulls_first=True)` to put them first. With a positive limit immediately
 after the sort, Quixote scans all rows but keeps only the best candidates and
 the batches they reference. With an offset, Quixote uses this bounded sort when
 the offset plus the requested rows is at most 2048. Larger offset pages use the full sort.
@@ -582,7 +587,9 @@ counts larger than the working memory limit. Stream large results and use
 ## Joining queries
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`
-for shared key names, or pass `left_on` and `right_on` for different names.
+if the keys have the same names, or pass `left_on` and `right_on`.
+With `on`, the result has each key once, as with `USING` in SQL. It stays in its place among the left
+columns. With `left_on` and `right_on`, it has the keys of both sides.
 For composite keys, list the columns in matching order. A key can have any type
 except a list, struct or map. These can be other columns of the join. To join by a
 part of one, take it out first, for example with `struct_field("id")`.
@@ -592,8 +599,8 @@ For Float32 and Float64 keys, positive and negative zero match, and NaNs match e
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row. Use `how="right"` for matching pairs and each unmatched right
 row, or `how="full"` to keep unmatched rows from both inputs.
-All four joins retain both sets of columns. On an unmatched row, every
-column from the missing side is null, including its join keys.
+On an unmatched row, every column from the missing side is null. A key that `on` names has the
+value of the side that has the row.
 Right fields that share a left name get `suffix` (default `"_right"`).
 The resulting names must be unique. A cross join takes no keys and considers
 every pair. Hash joins can spill to disk when the runtime has a spill
@@ -615,8 +622,8 @@ least one key where you can.
 
 `trades.asof_join(quotes, on="ts", by="sym")` gives each trade the last quote of
 its symbol at or before the trade's time. It keeps every left row once, in its
-order, and the right columns are null where there is no such row. Like a left
-join it also keeps the right key and time, with the suffix, so that you can tell
+order, and the right columns are null where there is no such row. Unlike `join()`,
+it also keeps the right key and time, with the suffix, so that you can tell
 how old the match is.
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
@@ -711,7 +718,7 @@ I/O cannot be forcibly interrupted and can delay cancellation/close.
 
 Results, exported Arrow objects and delivered batches remain valid after closing
 their stream, session or runtime. Keep borrowed input storage immutable until
-released. A `Result` has repeatable batch cursors/exports; a `Stream` is one
+released. A `Table` has repeatable batch cursors/exports; a `Stream` is one
 single-consumer cursor, so choose iteration or an Arrow consumer for that cursor.
 
 A query over an Arrow stream, such as a table that it gets with `tables=`, imports

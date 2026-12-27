@@ -65,7 +65,7 @@ def test_length_of_lists_that_are_no_column():
     col = qe.col
     with qe.Runtime() as rt, qe.Session(rt) as s:
         got = pa.table(s.from_arrow(table).select(
-            col("ll").list_element(1).list_length().alias("inner"),
+            col("ll")[1].list_length().alias("inner"),
             col("m").map_keys().list_length().alias("keys"),
             col("m").map_values().list_length().alias("values"),
             col("s").struct_field("l").list_length().alias("field"),
@@ -80,6 +80,6 @@ def test_length_of_lists_that_are_no_column():
 def test_length_of_a_list_that_failed():
     table = pa.table({"l": pa.array([[1], [1000]], pa.list_(pa.int64()))})
     with qe.Runtime() as rt, qe.Session(rt) as s:
-        query = s.from_arrow(table).select(qe.col("l").cast(qe.Type.list_(qe.Type.int8)).list_length().alias("n"))
+        query = s.from_arrow(table).select(qe.col("l").cast(qe.Type.list(qe.Type.int8)).list_length().alias("n"))
         with pytest.raises((ValueError, OverflowError)):
             query.collect()

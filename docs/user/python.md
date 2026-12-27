@@ -21,7 +21,7 @@ Top-level helpers (`qe.from_arrow`, `qe.from_polars`, `qe.scan_parquet`,
 `qe.tables`) run on a lazily created default session and runtime that use all
 available CPU cores. To write queries in SQL instead of chaining Python methods,
 see [SQL](sql.md), or connect through [ADBC](adbc.md).
-Build with [Vortex support](vortex.md) to use `scan_vortex` and `sink_vortex`.
+Build with [Vortex support](vortex.md) to use `scan_vortex` and `write_vortex`.
 
 ## Group and sort
 
@@ -71,11 +71,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   other numeric widths, and `qe.lit_null(qe.Type.int64)` for a null of a type.
   Integer membership lists accept the full UInt64 range.
 - Cast to the types in `qe.Type`, as in `qe.col("x").cast(qe.Type.int64)`, and
-  compare the fields of a schema with them. Simple types are values, such as
-  `qe.Type.utf8`, `qe.Type.date32` and `qe.Type.uint16`. The others are calls:
-  `qe.Type.decimal128(12, 2)`, `qe.Type.date64()`, `qe.Type.large_utf8()`,
-  `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.timestamp("us")` and
-  `qe.Type.timestamp("us", tz="UTC")`.
+  compare the fields of a schema with them. Types without parameters are values,
+  such as `qe.Type.utf8`, `qe.Type.date32`, `qe.Type.uint16` and `qe.Type.binary`.
+  The others are calls: `qe.Type.decimal128(12, 2)`, `qe.Type.timestamp("us")`,
+  `qe.Type.timestamp("us", tz="UTC")` and `qe.Type.list(qe.Type.int64)`.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
   Format a date with `.strftime("%Y-%m")` and parse text with
@@ -83,8 +82,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   Extract calendar parts with `.month()` and `.day()`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
-  Use `.trim("-")` to remove other characters, `.slice(2, -2)` to cut by
-  position, `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
+  Use `.trim("-")` to remove other characters, `qe.col("name")[1:-1]` to cut by
+  position as in Python, `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
   to take the last field of a path. To extract the digits from a label such as
   `"item-42"`, use `qe.col("label").regexp_extract(r"item-(\d+)", 1)`.
   See [Behavior and limits](semantics.md) for whitespace and length rules.
@@ -93,9 +92,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Combine parenthesized comparisons with `&`, `|` and `~`.
 - Read `query.schema` (and `query.schema.names`) or call `query.explain()` to
   inspect a plan before execution. Call `collect()`, `to_arrow()`, `to_polars()`
-  or `stream()` to read results. Use `sink_parquet(path)` or
-  `write_parquet(path)` to write them to a file.
-- Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
+  or `stream()` to read results. Use `write_parquet(path)` to write them to a file.
+- Convert a collected `Table` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.
   `result.iter_batches()` goes through its batches.
@@ -265,10 +263,10 @@ otherwise fails with the memory limit error.
 ## Nested Arrow columns
 
 Use `qe.col("order").struct_field("items")` to select a struct field. List
-expressions support `list_length()`, `list_element(index)` and
-`list_contains(value)`, and `slice(first, last)` returns some of the elements.
-`list_element` counts from 0, and `slice` from 1 with both ends included: see
-[positions in a list](semantics.md#positions-in-a-list). Build a struct with
+expressions support `list_length()` and `list_contains(value)`. As in Python,
+`items[0]` is the first element, `items[-1]` the last one, and `items[:2]` a list
+of the first two. The ends of a slice can be other expressions. SQL counts from 1:
+see [positions in a list](semantics.md#positions-in-a-list). Build a struct with
 ordered keyword arguments, such as `qe.struct_(id=qe.col("id"),
 items=qe.col("items"))`, and a list of values in each row with
 `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
@@ -276,9 +274,9 @@ int32; cast it to another list type.
 
 Inspect child descriptors through `type.fields`, `list_type.value_field` and
 `list_type.value_type`. Construct them with `qe.Type.struct([qe.Field("id", qe.Type.int64)])`,
-`qe.Type.list_(item)` and `qe.Type.large_list(item)`.
+`qe.Type.list(item)` and `qe.Type.large_list(item)`.
 
-Declare a map with `qe.Type.map_(key_type, value_type, keys_sorted=True)`.
+Declare a map with `qe.Type.map(key_type, value_type, keys_sorted=True)`.
 Inspect `key_field`, `item_field` and `keys_sorted` on the type. Use
 `qe.col("labels").map_get("region")` to look up a value. Use `map_keys()`,
 `map_values()` or `list_length()` to get the keys, values or entry count.

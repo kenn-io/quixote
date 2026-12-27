@@ -140,9 +140,9 @@ def test_differential_all_scalar_types_and_modes(tmp_path, with_page_index, work
 
         # Also verify Python query builder API directly.
         expected_py = pa.table(
-            s.from_arrow(table).sort("k1", "k2", descending=True, nulls_first=True).limit(12, offset=3).collect()
+            s.from_arrow(table).sort(qe.SortKey("k1", descending=True, nulls_first=True), qe.SortKey("k2", descending=True, nulls_first=True)).limit(12, offset=3).collect()
         )
-        pq_q = s.scan_parquet(str(path)).sort("k1", "k2", descending=True, nulls_first=True).limit(12, offset=3)
+        pq_q = s.scan_parquet(str(path)).sort(qe.SortKey("k1", descending=True, nulls_first=True), qe.SortKey("k2", descending=True, nulls_first=True)).limit(12, offset=3)
         res_py = pq_q.collect(max_contexts=workers, profile=True)
         assert pa.table(res_py).equals(expected_py)
         ops_py = _op_names(res_py.profile)
@@ -267,9 +267,9 @@ def test_multifile_parquet_ties_spanning_files(tmp_path):
 
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as s:
         expected = pa.table(
-            s.from_arrow(table).sort("k1", descending=True, nulls_first=False).limit(20, offset=5).collect()
+            s.from_arrow(table).sort(qe.SortKey("k1", descending=True)).limit(20, offset=5).collect()
         )
-        res = s.scan_parquet(paths).sort("k1", descending=True, nulls_first=False).limit(20, offset=5).collect(
+        res = s.scan_parquet(paths).sort(qe.SortKey("k1", descending=True)).limit(20, offset=5).collect(
             max_contexts=4, profile=True
         )
         actual = pa.table(res)

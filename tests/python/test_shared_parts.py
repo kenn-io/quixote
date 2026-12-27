@@ -61,7 +61,7 @@ def test_what_never_ends_still_gives_its_first_rows(session, first, level):
     sql = chain(level, "SELECT * FROM {c} LIMIT 1", 9).replace("SELECT x, y FROM t)", first + ")")
     tables = {"endless": pa.RecordBatchReader.from_batches(batch.schema, endless()),
               "ends": pa.RecordBatchReader.from_batches(batch.schema, [batch])}
-    assert session.execute(sql, tables={k: v for k, v in tables.items() if k in first}).to_arrow().to_pylist() == [{"x": 1, "y": 2}]
+    assert session.execute(sql, tables={k: v for k, v in tables.items() if k in first}).table.to_arrow().to_pylist() == [{"x": 1, "y": 2}]
 
 
 # Only the second branch has a text that is not a number.

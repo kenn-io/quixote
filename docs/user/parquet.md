@@ -55,7 +55,7 @@ Registering a path reads the footers as well. The session keeps them, up to
 64 MiB, until its next statement that reads files. That statement uses them if
 the files have not changed, and drops the rest.
 
-`query.sink_parquet(path)` writes row groups without collecting the whole
+`query.write_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
 Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 to 22,

@@ -4551,7 +4551,7 @@ JoinPartLimits& PartLimits() {
 
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
-    JoinType type, const std::optional<Expr>& filter, const std::string& suffix) {
+    JoinType type, const std::optional<Expr>& filter, const std::string& suffix, const std::vector<std::string>& right_key_names) {
   if (type > JoinType::RightAnti || left_keys.size() != right_keys.size() ||
       (type == JoinType::Cross && !left_keys.empty()))
     throw EngineError(ErrorCode::Invalid, "join type and key counts are incompatible");
@@ -4580,8 +4580,11 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
   plan->combined = a;
   if (KeepUnmatchedRight(type))
     for (auto& field : plan->combined.fields) field.nullable = true;
-  for (auto field : b.fields) {
-    if (std::ranges::find(a.fields, field.name, &Field::name) != a.fields.end()) field.name += suffix;
+  for (std::size_t i = 0; i < b.fields.size(); ++i) {
+    auto field = b.fields[i];
+    const auto key = std::ranges::find(plan->right_keys, i) - plan->right_keys.begin();
+    if (!right_key_names.empty() && key < std::ssize(plan->right_keys)) field.name = right_key_names[static_cast<std::size_t>(key)];
+    else if (std::ranges::find(a.fields, field.name, &Field::name) != a.fields.end()) field.name += suffix;
     if (KeepUnmatchedLeft(type)) field.nullable = true;
     plan->combined.fields.push_back(std::move(field));
   }

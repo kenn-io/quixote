@@ -44,7 +44,7 @@ def test_arrow_and_literals(session):
     for arr in [values.slice(1), values.slice(3, 0)]:
         batch = pa.record_batch({"x": arr})
         q = session.from_arrow(batch)
-        assert q.schema.fields[0].type == qe.Type.float32 == qe.float32
+        assert q.schema.fields[0].type == qe.Type.float32 == qe.Type.float32
         out = pa.table(q.stream())
         assert out[0].type == pa.float32()
         assert list(map(bits, out[0].to_pylist())) == list(map(bits, arr.to_pylist()))
@@ -79,7 +79,7 @@ def test_arithmetic_and_cast(session):
     for target, expected in [(qe.Type.int32, -2), (qe.Type.int64, -2), (qe.Type.boolean, True),
                              (qe.Type.decimal128(6, 2), Decimal("-1.50")), (qe.Type.utf8, "-1.5")]:
         cast = x.cast(target)
-        out = pa.table(q.select(cast.alias("v"), cast.cast(qe.float32).alias("f")).collect())
+        out = pa.table(q.select(cast.alias("v"), cast.cast(qe.Type.float32).alias("f")).collect())
         assert out[0][0].as_py() == expected and out[1].type == pa.float32()
         assert out[1][0].as_py() == float(expected)
         assert out[0][2].as_py() is None
@@ -140,7 +140,7 @@ def test_parquet(session, tmp_path, codec, dictionary):
                    row_group_size=128, data_page_size=64)
     encodings = pq.read_metadata(src).row_group(0).column(0).encodings
     assert ("PLAIN_DICTIONARY" if dictionary else "PLAIN") in encodings
-    session.scan_parquet(src).sink_parquet(dst, compression=codec, row_group_rows=128, page_rows=32)
+    session.scan_parquet(src).write_parquet(dst, compression=codec, row_group_rows=128, page_rows=32)
     with duckdb.connect(config={"threads": 1}) as db:
         for t in (pa.table(session.scan_parquet(dst).collect()), pq.read_table(dst), db.read_parquet(str(dst)).to_arrow_table()):
             assert t[0].type == pa.float32()
@@ -164,7 +164,7 @@ def test_group_pruning(session, tmp_path):
     path = tmp_path / "bounds.parquet"
     values = [-2., -1., 0., -0., math.nan, None, None, None]
     q = session.from_arrow(pa.record_batch({"x": pa.array(values, pa.float32())}))
-    q.sink_parquet(path, row_group_rows=2, page_rows=1)
+    q.write_parquet(path, row_group_rows=2, page_rows=1)
     footer = pq.read_metadata(path)
     for i in [2, 3]:
         assert not footer.row_group(i).column(0).statistics.has_min_max
@@ -206,14 +206,14 @@ def test_aggregates_and_window_peers(session):
         expected = "select *, row_number() over w, rank() over w, dense_rank() over w, lag(x,1,-1) over w, sum(x) over w from t window w as (partition by k order by x)"
         assert not db.sql(f"({expected}) except all from actual").fetchall()
     with pytest.raises(ValueError):
-        q.select(qe.lit("invalid").cast(qe.float32)).collect()
+        q.select(qe.lit("invalid").cast(qe.Type.float32)).collect()
 
 
 @pytest.mark.parametrize("desc,first", [(False, True), (False, False), (True, True), (True, False)])
 def test_topk(session, desc, first):
     vals = [math.nan, None, -0., 0., -math.inf, math.inf, -2., math.nan, 3.]
     batch = pa.record_batch({"x": pa.array(vals, pa.float32()), "i": range(len(vals))})
-    q = session.from_arrow(batch).sort("x", descending=desc, nulls_first=first).limit(5, 2)
+    q = session.from_arrow(batch).sort(qe.SortKey("x", descending=desc, nulls_first=first)).limit(5, 2)
     with duckdb.connect(config={"threads": 1}) as db:
         db.register("t", batch)
         order = ("desc" if desc else "asc") + (" nulls first" if first else " nulls last")
@@ -225,9 +225,9 @@ def test_cast_midpoint_and_overflow(session):
     # Just above the midpoint between 1.0 and the next representable Float32.
     above = Decimal("1.0000000596046447753906250000000000001")
     q = session.from_arrow(pa.record_batch({"x": pa.array([above], pa.decimal128(38, 37))}))
-    assert bits(pa.table(q.select(qe.col("x").cast(qe.float32)).collect())[0][0].as_py()) == bits(1 + 2.**-23)
+    assert bits(pa.table(q.select(qe.col("x").cast(qe.Type.float32)).collect())[0][0].as_py()) == bits(1 + 2.**-23)
     with pytest.raises(ValueError):
-        q.select(qe.lit(1e300).cast(qe.float32)).collect()
+        q.select(qe.lit(1e300).cast(qe.Type.float32)).collect()
 
 
 def test_scaled_decimal_from_float(session):
@@ -249,7 +249,7 @@ def test_full_precision_decimal_to_float32(session, tmp_path):
     path = tmp_path / "decimals.parquet"
     pq.write_table(table, path)
     for query in [session.from_arrow(table), session.scan_parquet(path)]:
-        result = pa.table(query.select(qe.col("value").cast(qe.float32)).collect())[0]
+        result = pa.table(query.select(qe.col("value").cast(qe.Type.float32)).collect())[0]
         assert result.type == pa.float32()
         assert result.combine_chunks().view(pa.uint32()).to_pylist() == [0xfcf0bdc2, 0, None, 0x7cf0bdc2]
 
@@ -257,8 +257,8 @@ def test_full_precision_decimal_to_float32(session, tmp_path):
 def test_text_cast(session):
     values = [" +1.25 ", "-0", "1e-100", "-inf", "nan", None]
     q = session.from_arrow(pa.record_batch({"s": values}))
-    out = pa.table(q.select(qe.col("s").cast(qe.float32)).collect())[0]
+    out = pa.table(q.select(qe.col("s").cast(qe.Type.float32)).collect())[0]
     assert list(map(bits, out.to_pylist())) == list(map(bits, [1.25, -0., 0., -math.inf, math.nan, None]))
     for text in ["", " ", "3.5junk", "3\x00", "1e80"]:
         with pytest.raises(ValueError):
-            q.select(qe.lit(text).cast(qe.float32)).collect()
+            q.select(qe.lit(text).cast(qe.Type.float32)).collect()

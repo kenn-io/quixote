@@ -39,7 +39,7 @@ def test_sliced_pages_across_batches(tmp_path, codec):
     source = pa.table(columns)
     path = tmp_path / "mixed.parquet"
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
-        session.from_arrow(source).sink_parquet(path, compression=codec, page_rows=9,
+        session.from_arrow(source).write_parquet(path, compression=codec, page_rows=9,
                                                row_group_rows=18, max_contexts=4)
         assert pq.read_metadata(path).num_row_groups == 2
         for actual in (pq.read_table(path), pa.table(session.scan_parquet(path).collect())):
@@ -54,7 +54,7 @@ def test_dictionary_miss_after_packed_groups(tmp_path):
     source = pa.table({"k": pa.array(keys + keys[:-1] + [6] + keys * 7, pa.uint16())})
     path = tmp_path / "fallback.parquet"
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
-        session.from_arrow(source).sink_parquet(path, page_rows=11, compression="uncompressed")
+        session.from_arrow(source).write_parquet(path, page_rows=11, compression="uncompressed")
         chunk = pq.read_metadata(path).row_group(0).column(0)
         assert "RLE_DICTIONARY" in chunk.encodings
         assert (chunk.statistics.min, chunk.statistics.max) == (0, 65535)
@@ -70,7 +70,7 @@ def test_float_dictionary_bounds(tmp_path, dtype, word):
     source = pa.table({"x": values})
     path = tmp_path / "bounds.parquet"
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
-        session.from_arrow(source).sink_parquet(path, row_group_rows=10, page_rows=10, compression="uncompressed")
+        session.from_arrow(source).write_parquet(path, row_group_rows=10, page_rows=10, compression="uncompressed")
         meta = pq.read_metadata(path)
         chunk = meta.row_group(0).column(0)
         assert "RLE_DICTIONARY" in chunk.encodings
@@ -103,7 +103,7 @@ def test_dictionary_failure_releases_grant(tmp_path):
                              "v": pa.array([None, 0, 42, 42] * 4, pa.uint8())})
     path = tmp_path / "saved.parquet"
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
-        session.from_arrow(batch).sink_parquet(path, memory_limit="64 KiB", compression="uncompressed")
+        session.from_arrow(batch).write_parquet(path, memory_limit="64 KiB", compression="uncompressed")
         original = path.read_bytes()
 
         def batches():
@@ -113,10 +113,10 @@ def test_dictionary_failure_releases_grant(tmp_path):
 
         stream = pa.RecordBatchReader.from_batches(batch.schema, batches())
         with pytest.raises(qe.CancelledError):
-            session.from_arrow(stream).sink_parquet(path, overwrite=True, row_group_rows=16, page_rows=8)
+            session.from_arrow(stream).write_parquet(path, overwrite=True, row_group_rows=16, page_rows=8)
         assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
         with pytest.raises(qe.ResourceLimitError):
-            session.from_arrow(batch).sink_parquet(path, overwrite=True, memory_limit="1 KiB")
+            session.from_arrow(batch).write_parquet(path, overwrite=True, memory_limit="1 KiB")
         assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
         assert path.read_bytes() == original
         assert list(tmp_path.iterdir()) == [path]

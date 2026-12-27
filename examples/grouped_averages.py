@@ -10,6 +10,6 @@ sales = pa.record_batch({
 averages = qe.from_arrow(sales).group_by("region").agg(
     qe.col("amount").avg().alias("mean_sale")
 )
-table = averages.sort("mean_sale", "region", descending=[True, False]).limit(2).to_arrow()
+table = averages.sort(qe.SortKey("mean_sale", descending=True), "region").limit(2).to_arrow()
 assert table.to_pydict() == {"region": ["west", "east"], "mean_sale": [12.0, 10.0]}
 print(table)

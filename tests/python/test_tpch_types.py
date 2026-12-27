@@ -51,7 +51,7 @@ def test_string_page_encodings(tmp_path, encoding):
         query = session.scan_parquet(path)
         assert pa.table(query.collect()).equals(table)
         output = tmp_path / "output.parquet"
-        query.sink_parquet(output, page_rows=53)
+        query.write_parquet(output, page_rows=53)
         assert pq.read_table(output).equals(table)
 
 
@@ -84,7 +84,7 @@ def test_numeric_parquet(tmp_path, nullable, encoding):
         q = session.scan_parquet(path)
         assert pa.table(q.collect()).equals(table)
         out = tmp_path / "out.parquet"
-        q.sink_parquet(out, compression="uncompressed")
+        q.write_parquet(out, compression="uncompressed")
         assert pq.read_table(out).equals(table)
 
 
@@ -102,7 +102,7 @@ def test_written_page_encodings(tmp_path, codec):
     })
     path = tmp_path / "encodings.parquet"
     with qe.Runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(table).sink_parquet(path, compression=codec)
+        session.from_arrow(table).write_parquet(path, compression=codec)
         assert pa.table(session.scan_parquet(path).collect()).equals(table)
     assert pq.read_table(path).equals(table)
     metadata = pq.read_metadata(path).row_group(0)
@@ -190,13 +190,13 @@ def test_topk_sliced_stable_ties(k):
     table = pa.Table.from_batches(table.slice(1).to_batches(max_chunksize=113))
     expected = sorted(rows[1:], key=lambda r: (r[0] is not None, r[0], -r[1]))[:k]
     with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
-        q = session.from_arrow(table).sort("a", "b", descending=[False, True], nulls_first=True)
+        q = session.from_arrow(table).sort(qe.SortKey("a", nulls_first=True), qe.SortKey("b", descending=True, nulls_first=True))
         assert pa.table(q.limit(k).collect())["id"].to_pylist() == [r[2] for r in expected]
 
 
 def test_topk_under_small_index_budget():
     with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
-        q = session.from_arrow(pa.record_batch({"x": range(32768)})).sort("x", descending=True)
+        q = session.from_arrow(pa.record_batch({"x": range(32768)})).sort(qe.SortKey("x", descending=True))
         assert pa.table(q.limit(3).collect(memory_limit="480 KiB"))["x"].to_pylist() == [32767, 32766, 32765]
         assert rt.stats()["working_live_bytes"] == 0
 

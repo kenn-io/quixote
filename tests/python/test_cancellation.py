@@ -41,7 +41,7 @@ def test_cancel_background_python_producer(tmp_path, operation, settlement):
             def run():
                 try:
                     if operation == "sink":
-                        query.sink_parquet(tmp_path / "cancelled.parquet")
+                        query.write_parquet(tmp_path / "cancelled.parquet")
                     else:
                         query.collect()
                 except BaseException as error:

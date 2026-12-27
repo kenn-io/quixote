@@ -40,7 +40,7 @@ def session():
 def test_any_mapping(session, tables):
     sql = "SELECT (SELECT sum(x) FROM t) AS t, (SELECT sum(x) FROM u) AS u"
     assert pa.table(session.sql(sql, tables=tables).collect()).to_pylist() == [{"t": 6, "u": 5}]
-    assert pa.table(session.execute(sql, tables=tables)).to_pylist() == [{"t": 6, "u": 5}]
+    assert pa.table(session.execute(sql, tables=tables).table).to_pylist() == [{"t": 6, "u": 5}]
     assert session.tables() == []
 
 

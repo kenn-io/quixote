@@ -58,7 +58,7 @@ def test_one_group_of_all_rows(session, rows, sql):
 def test_values_in_order(session):
     query = session.sql("FROM t")
     for rows, first, listed in ((query, 3, [3, 1, None, 1, 7]), (query.limit(0), None, None)):
-        got = pa.table(rows.group_by().agg(i.first().alias("first"), i.list_agg().alias("listed")).collect())
+        got = pa.table(rows.group_by().agg(i.any_value(ignore_nulls=False).alias("first"), i.list_agg().alias("listed")).collect())
         assert got.to_pylist() == [{"first": first, "listed": listed}]
 
 

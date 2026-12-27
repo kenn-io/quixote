@@ -113,7 +113,7 @@ def test_decimal_scan_and_write(tmp_path, precision, integer, codec, version, di
         result = selected.select(qe.col("x").sum().alias("total")).collect()
         assert pa.table(result).schema.field("total").type == pa.decimal128(38, 2)
         assert pa.table(result).to_pydict() == {"total": [Decimal("-2.25")]}
-        selected.sink_parquet(str(output), row_group_rows=2, page_rows=1)
+        selected.write_parquet(str(output), row_group_rows=2, page_rows=1)
     actual = pq.read_table(output)
     assert actual.schema.field("x").type == pa.decimal128(precision, 2)
     assert actual.schema.field("x").nullable == nullable
@@ -186,7 +186,7 @@ def test_projection_from_wide_flat_schema(tmp_path):
             qe.col("day") < dt.date(1995, 1, 1))
         result = selected.select(qe.col("value").sum().alias("total")).collect()
         assert pa.table(result).to_pydict() == {"total": [13]}
-        selected.sink_parquet(str(output))
+        selected.write_parquet(str(output))
         assert pa.table(session.scan_parquet(str(path), columns=("value", "day")).collect()).column_names == ["value", "day"]
         count_only = session.scan_parquet(str(path), columns=[])
         assert pa.table(count_only.collect()).num_rows == 5
@@ -227,7 +227,7 @@ def test_date32_scan_and_write(tmp_path, codec, version, dictionary, nullable):
         assert pa.table(scan.collect()).to_pydict() == {"day": dates, "value": [9, 5, 7, 8, 10, 2]}
         selected = scan.filter(qe.col("day") >= dt.date(1994, 1, 1)).filter(
             qe.col("day") < dt.date(1995, 1, 1))
-        selected.sink_parquet(str(output), row_group_rows=2, page_rows=1)
+        selected.write_parquet(str(output), row_group_rows=2, page_rows=1)
     actual = pq.read_table(output)
     assert actual.schema.field("day").type == pa.date32()
     assert actual.schema.field("day").nullable == nullable
@@ -270,7 +270,7 @@ def test_multiply_filter_reduce_and_write(tmp_path):
         assert pa.table(query.collect(max_contexts=2)).to_pydict() == {"revenue": [14, -20]}
         assert pa.table(query.select(qe.col("revenue").sum().alias("total")).collect()).to_pydict() == {
             "total": [-6]}
-        query.sink_parquet(str(output), row_group_rows=1, page_rows=1)
+        query.write_parquet(str(output), row_group_rows=1, page_rows=1)
     assert pq.read_table(output).to_pydict() == {"revenue": [14, -20]}
 
 
@@ -1358,9 +1358,9 @@ def test_multi_file_scan(tmp_path):
         assert pa.table(scan.group_by("tag").agg(qe.count_rows().alias("n")).sort("tag").collect()
                         ).to_pydict() == {"tag": ["a", "b"], "n": [5, 5]}
         keys = session.from_arrow(pa.record_batch({"id": [31, 41]}))
-        joined = scan.join(keys, on="id", how="semi").sort("id", descending=True)
+        joined = scan.join(keys, on="id", how="semi").sort(qe.SortKey("id", descending=True))
         output = tmp_path / "result.parquet"
-        joined.sink_parquet(output)
+        joined.write_parquet(output)
         assert pq.read_table(output).to_pylist() == [expected[8], expected[6]]
         assert session.scan_parquet(paths, columns=[]).collect().num_rows == 10
         assert session.scan_parquet([empty, empty_group]).collect().num_rows == 0
@@ -1459,7 +1459,7 @@ def test_fixed_width_integer_pages(tmp_path, codec, encoding):
     with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
         q = s.scan_parquet(src)
         assert pa.table(q.collect()).equals(table)
-        q.sink_parquet(dst, compression=codec, row_group_rows=64, page_rows=16)
+        q.write_parquet(dst, compression=codec, row_group_rows=64, page_rows=16)
         assert pa.table(s.scan_parquet(dst).collect()).equals(table)
     assert pq.read_table(dst).equals(table)
     with duckdb.connect(config={"threads": 1}) as db:
@@ -1546,7 +1546,7 @@ def test_double_statistics_skip_damaged_groups(tmp_path, predicate, expected):
     source = pa.table({"x": [-3., -1., 2., math.nan, 0., -0., math.nan, math.nan, None, None],
                        "id": range(10)})
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(path, row_group_rows=2, page_rows=1)
+        session.from_arrow(source).write_parquet(path, row_group_rows=2, page_rows=1)
         meta = pq.read_metadata(path)
         zero = meta.row_group(2).column(0).statistics
         assert zero and math.copysign(1., zero.min) == -1 and math.copysign(1., zero.max) == 1
@@ -2133,7 +2133,7 @@ def test_top_down_column_pruning_through_joins_and_stages(tmp_path):
 
         # 3. Sort -> Limit -> Select (TopK fusion with unselected sort key; drops corrupt columns).
         topk = pa.table(
-            fact.sort("ok", descending=True).limit(3).select("amt").collect()
+            fact.sort(qe.SortKey("ok", descending=True)).limit(3).select("amt").collect()
         )
         assert topk.to_pydict() == {"amt": [256, 255, 254]}
 

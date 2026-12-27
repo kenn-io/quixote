@@ -19,7 +19,7 @@ spilling. For structured output:
   trace endpoint as `application/json`.
 
 For streamed results, read `stream.profile` after EOF or `close()`.
-`query.sink_parquet(path, profile=True)` returns the writer and query profile.
+`query.write_parquet(path, profile=True)` returns the writer and query profile.
 
 The unit is in the name. The attributes `profile.total_wall_ms` and
 `profile.total_cpu_ms` are milliseconds. All times in `to_dict()` and `to_json()`

@@ -65,7 +65,7 @@ def test_top_unsigned_sums_use_full_range(session):
         "v": pa.array([1, None, 2**64 - 1, 2] + [0] * 16, pa.uint64()),
     })
     groups = session.from_arrow(data).group_by("k").agg(qe.col("v").sum().alias("s"))
-    result = groups.sort("s", descending=True).limit(2).collect()
+    result = groups.sort(qe.SortKey("s", descending=True)).limit(2).collect()
     assert pa.table(result).to_pydict() == {"k": [2, 3], "s": [2**64 - 1, 2]}
 
 
@@ -107,5 +107,5 @@ def test_cancel_grouped_topk_at_source_eof(session):
     reader = pa.RecordBatchReader.from_batches(batch.schema, batches())
     query = session.from_arrow(reader).group_by("k").agg(qe.count_rows().alias("n"))
     with pytest.raises(qe.CancelledError):
-        query.sort("n", descending=True).limit(1).collect()
+        query.sort(qe.SortKey("n", descending=True)).limit(1).collect()
     assert pa.table(session.sql("SELECT COUNT(*) AS n FROM t").collect())["n"].to_pylist() == [24]

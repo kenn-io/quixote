@@ -65,7 +65,7 @@ def test_order_by_group_key(session, dtype):
         keys[0], keys[3] = Decimal("1e36"), Decimal("-1e36")
     data = pa.table({"k": pa.array(keys, dtype)})
     grouped = session.from_arrow(data).group_by("k").agg(qe.count_rows().alias("n"))
-    result = grouped.sort("k", nulls_first=True).limit(2, offset=1).collect(profile=True)
+    result = grouped.sort(qe.SortKey("k", nulls_first=True)).limit(2, offset=1).collect(profile=True)
     assert pa.table(result)["k"].to_pylist() == data.take([3, 2])["k"].to_pylist()
     assert top_input(result) == 3
 
@@ -80,7 +80,7 @@ def test_parallel_string_extrema(limit, expected, candidates):
     reader = pa.RecordBatchReader.from_batches(data.schema, batches)
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
         groups = session.from_arrow(reader).group_by("k").agg(qe.col("v").max().alias("m"))
-        page = groups.sort("m", "k", descending=True, nulls_first=True).limit(limit, offset=1)
+        page = groups.sort(qe.SortKey("m", descending=True, nulls_first=True), qe.SortKey("k", descending=True, nulls_first=True)).limit(limit, offset=1)
         result = page.collect(max_contexts=4, profile=True)
         assert pa.table(result).to_pydict() == expected
         assert top_input(result) == candidates
@@ -92,7 +92,7 @@ def test_distinct_and_computed_payload(session):
         qe.col("v").count_distinct().alias("d"), qe.count_rows().alias("n")
     )
     projected = grouped.select((qe.col("k") - 1).alias("x"), "d", "n")
-    result = projected.sort("d", descending=True).limit(1).collect(profile=True)
+    result = projected.sort(qe.SortKey("d", descending=True)).limit(1).collect(profile=True)
     assert pa.table(result).to_pydict() == {"x": [6], "d": [2], "n": [3]}
     assert top_input(result) == 1
 
@@ -139,7 +139,7 @@ def test_wide_decimal_order(session):
         "v": pa.array([high, higher, None] + [0] * 14, pa.decimal128(38, 1)),
     })
     grouped = session.from_arrow(data).group_by("k").agg(qe.col("v").sum().alias("s"))
-    result = grouped.sort("s", descending=True).limit(2).collect(profile=True)
+    result = grouped.sort(qe.SortKey("s", descending=True)).limit(2).collect(profile=True)
     assert pa.table(result).to_pydict() == {"k": ["a", "b"], "s": [higher, high]}
     assert top_input(result) == 2
 

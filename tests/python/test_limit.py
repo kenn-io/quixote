@@ -119,9 +119,9 @@ def test_limit_parquet_order_and_sink_preserve_private_decimals(tmp_path):
         expected = {"x": [32765, 32766, 32767, 32768],
                     "d": [None, Decimal("1.25"), None, Decimal("1.25")]}
         assert pa.table(query.collect(max_contexts=4)).to_pydict() == expected
-        query.sink_parquet(destination, max_contexts=4)
+        query.write_parquet(destination, max_contexts=4)
         assert pq.read_table(destination).to_pydict() == expected
-        session.scan_parquet(source).limit(0).sink_parquet(tmp_path / "empty.parquet")
+        session.scan_parquet(source).limit(0).write_parquet(tmp_path / "empty.parquet")
         assert pq.read_table(tmp_path / "empty.parquet").num_rows == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
         assert runtime.stats()["working_live_bytes"] == 0

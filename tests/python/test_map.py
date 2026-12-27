@@ -13,7 +13,7 @@ def test_map_slice_stream_and_lookup():
     with qe.Runtime() as rt, qe.Session(rt) as session:
         plan = session.from_arrow(batch)
         native = plan.schema.fields[0].type
-        assert native == qe.Type.map_(qe.Type.utf8, qe.Type.list_(qe.Type.int64), keys_sorted=True)
+        assert native == qe.Type.map(qe.Type.utf8, qe.Type.list(qe.Type.int64), keys_sorted=True)
         assert native.id == qe.TypeId.MAP and native.keys_sorted
         assert not native.key_field.nullable and native.item_field.nullable
         out = pa.table(plan.stream())["m"].chunk(0)
@@ -53,7 +53,7 @@ def test_map_relations_and_nulls():
             [None, None, True, False], [None, None, False, True], [True, False, False, False],
             [False, True, True, True], [[], [], [("a", None)], [("x", 2)]],
             [None, [], None, [("x", 2)]], [[], [], [("a", None)], [("x", 2)]]]
-        assert pa.table(q.filter(m.is_not_null()).sort("i", descending=True).limit(2).collect()).equals(
+        assert pa.table(q.filter(m.is_not_null()).sort(qe.SortKey("i", descending=True)).limit(2).collect()).equals(
             data.take([3, 2]))
         grouped = pa.table(q.group_by("i").agg(m.count().alias("n"), m.any_value().alias("m")).sort("i").collect())
         assert grouped["m"].equals(data["m"]) and grouped["n"].to_pylist() == [0, 1, 1, 1]

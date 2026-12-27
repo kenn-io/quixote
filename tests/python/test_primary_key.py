@@ -443,7 +443,7 @@ def test_alter_table_declares_a_key(runtime):
     with qe.Session(runtime) as session:
         session.register("customer", CUSTOMER)
         session.register("orders", ORDERS)
-        assert session.execute("ALTER TABLE customer ADD PRIMARY KEY (ID) NOT ENFORCED") is None
+        assert session.execute("ALTER TABLE customer ADD PRIMARY KEY (ID) NOT ENFORCED").table is None
         assert keyed(session, "customer") == ["id"]
         assert group_keys(session.sql(sql)) == [1]
         # A temporary table of the same name is the one a bare name means.

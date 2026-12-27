@@ -27,7 +27,7 @@ def q13(session: qe.Session, tables: Path) -> qe.Query:
     return (customers.join(orders, left_on="c_custkey", right_on="o_custkey", how="left")
             .select(qe.if_else(col("orders").is_null(), 0, col("orders")).alias("c_count"))
             .group_by("c_count").agg(qe.count_rows().alias("custdist"))
-            .sort("custdist", "c_count", descending=True))
+            .sort(qe.SortKey("custdist", descending=True), qe.SortKey("c_count", descending=True)))
 
 
 def q14(session: qe.Session, tables: Path) -> qe.Query:
@@ -64,7 +64,7 @@ def q16(session: qe.Session, tables: Path) -> qe.Query:
             .join(complaints, left_on="ps_suppkey", right_on="s_suppkey", how="anti")
             .group_by(*keys, "ps_suppkey").agg()
             .group_by(*keys).agg(qe.count_rows().alias("supplier_cnt"))
-            .sort("supplier_cnt", *keys, descending=[True, False, False, False]))
+            .sort(qe.SortKey("supplier_cnt", descending=True), *keys))
 
 
 def q17(session: qe.Session, tables: Path) -> qe.Query:
@@ -92,7 +92,7 @@ def q18(session: qe.Session, tables: Path) -> qe.Query:
     qualifying = orders.join(large_orders, left_on="o_orderkey", right_on="l_orderkey")
     return (customers.join(qualifying, left_on="c_custkey", right_on="o_custkey")
             .select("c_name", "c_custkey", "o_orderkey", "o_orderdate", "o_totalprice", total)
-            .sort("o_totalprice", "o_orderdate", descending=[True, False]).limit(100))
+            .sort(qe.SortKey("o_totalprice", descending=True), "o_orderdate").limit(100))
 
 
 def q19(session: qe.Session, tables: Path) -> qe.Query:
@@ -163,7 +163,7 @@ def q21(session: qe.Session, tables: Path) -> qe.Query:
     return (candidates.join(eligible, on="l_orderkey", how="semi")
             .join(suppliers, left_on="l_suppkey", right_on="s_suppkey")
             .group_by("s_name").agg(qe.count_rows().alias("numwait"))
-            .sort("numwait", "s_name", descending=[True, False]).limit(100))
+            .sort(qe.SortKey("numwait", descending=True), "s_name").limit(100))
 
 
 def q22(session: qe.Session, tables: Path) -> qe.Query:

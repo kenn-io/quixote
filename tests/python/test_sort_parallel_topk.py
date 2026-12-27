@@ -48,7 +48,7 @@ def test_parallel_topk_string_payload_with_spill_configured(tmp_path, mode, orde
         q = (
             s.from_arrow(batches)
             .filter(qe.col("s") != "")
-            .sort(*[c for c, _ in order], descending=[d for _, d in order])
+            .sort(*[qe.SortKey(c, descending=d) for c, d in order])
             .limit(10)
         )
         if mode == "collect":
@@ -117,7 +117,7 @@ def test_topk_string_payload_tight_budget_preserves_spill_path(tmp_path):
     spill_dir = tmp_path / "spill"
     spill_dir.mkdir()
     with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_dir) as rt, qe.Session(rt) as s:
-        q = s.scan_parquet(parquet_path).sort("k", "tag", descending=[True, False]).limit(limit)
+        q = s.scan_parquet(parquet_path).sort(qe.SortKey("k", descending=True), "tag").limit(limit)
         got = []
         with q.stream(memory_limit="24 MiB", max_contexts=4) as reader:
             for batch in reader:
@@ -155,7 +155,7 @@ def test_parallel_topk_wide_charged_strings_spill_transition(tmp_path, mode):
     spill_dir = tmp_path / "spill"
     spill_dir.mkdir()
     with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_dir) as rt, qe.Session(rt) as s:
-        q = s.scan_parquet(parquet_path).sort("k", "tag", descending=[True, False]).limit(limit)
+        q = s.scan_parquet(parquet_path).sort(qe.SortKey("k", descending=True), "tag").limit(limit)
         got = []
         if mode == "collect":
             res = pa.table(q.collect(memory_limit="64 MiB", max_contexts=4))

@@ -219,7 +219,7 @@ def test_sql_parameters_in_lists_and_structs(session):
 def test_python_list_values(session):
     query, t = session.sql("SELECT * FROM t ORDER BY i"), qe.Type
     got = pa.table(query.select(
-        qe.list_(qe.col("i"), 5).alias("a"), qe.list_(qe.col("i"), qe.col("f")).alias("b"), qe.list_().cast(t.list_(t.date32)).alias("c"), qe.list_(qe.list_(qe.col("s")), qe.list_().cast(t.list_(t.utf8))).list_element(0).alias("d"),
+        qe.list_(qe.col("i"), 5).alias("a"), qe.list_(qe.col("i"), qe.col("f")).alias("b"), qe.list_().cast(t.list(t.date32)).alias("c"), qe.list_(qe.list_(qe.col("s")), qe.list_().cast(t.list(t.utf8)))[0].alias("d"),
         qe.list_(qe.struct_(k=qe.col("i"))).list_length().alias("e"),
     ).collect())
     got.validate(full=True)
@@ -227,14 +227,14 @@ def test_python_list_values(session):
     assert got.schema.field("c").type.value_type == pa.date32()
     # A cast gives the same with and without a projection before it.
     for value, to in ((qe.list_(9007199254740993, 0.0), t.int64), (qe.list_(1, 2.5), t.utf8), (qe.list_(9007199254740993, qe.lit_null(t.float64)), t.int64), (qe.list_(qe.lit_null(t.float64), 1), t.utf8)):
-        both = [query.select(value.cast(t.list_(to)).alias("v")), query.select(value.alias("v")).select(qe.col("v").cast(t.list_(to)).alias("v"))]
+        both = [query.select(value.cast(t.list(to)).alias("v")), query.select(value.alias("v")).select(qe.col("v").cast(t.list(to)).alias("v"))]
         assert pa.table(both[0].collect()).to_pydict() == pa.table(both[1].collect()).to_pydict()
     # An aggregate of them does not need a list among the columns.
     plain = query.select(qe.col("i"))
     assert pa.table(plain.select(qe.list_(qe.col("i"), 5).min().alias("a"), qe.list_(qe.col("i"), 5).max().alias("b")).collect()).to_pylist() == [{"a": [1, 5], "b": [3, 5]}]
-    days = qe.list_(datetime.date(1970, 1, 2), qe.lit_null(t.date64())).cast(t.list_(t.int64))
+    days = qe.list_(datetime.date(1970, 1, 2), qe.lit_null(t.date64)).cast(t.list(t.int64))
     assert pa.table(query.limit(1).select(days.alias("v")).collect())["v"].to_pylist() == [[86_400_000, None]]
-    lists = qe.list_(qe.list_(1), qe.list_(2.5), qe.list_()).cast(t.list_(t.list_(t.utf8)))
+    lists = qe.list_(qe.list_(1), qe.list_(2.5), qe.list_()).cast(t.list(t.list(t.utf8)))
     assert pa.table(query.limit(1).select(lists.alias("v")).collect())["v"].to_pylist() == [[["1"], ["2.5"], []]]
     with pytest.raises(TypeError, match="a list requires compatible argument types"):
         query.select(qe.list_(qe.col("i"), qe.col("s")))

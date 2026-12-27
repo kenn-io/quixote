@@ -66,7 +66,7 @@ with SQL, returning two rows: west with 200 and east with 120.
   lists, and maps containing strings or binary values.
 - **Writes.** Quixote writes to a temporary file and publishes it only after the
   write succeeds. To replace an existing file, pass `overwrite=True` to
-  `sink_vortex` or its alias `write_vortex`. In SQL, use
+  `write_vortex`. In SQL, use
   `COPY (SELECT * FROM sales) TO 'out.vortex' (FORMAT VORTEX, OVERWRITE true)`.
   Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
 
@@ -87,7 +87,7 @@ remaining columns only for the winning rows.
 
 ## Reading a profile
 
-Pass `profile=True` to `collect()`, `stream()`, or `sink_vortex()` to inspect
+Pass `profile=True` to `collect()`, `stream()`, or `write_vortex()` to inspect
 Vortex execution in a [query profile](profiling.md):
 
 - **Row counts.** `VortexScan` counts source rows and `Filter` reports how many

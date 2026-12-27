@@ -27,7 +27,7 @@ def test_pathlike_scan_and_sink(tmp_path):
 
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         query = session.scan_parquet(source).select((qe.col("x") + 1).alias("next"))
-        query.sink_parquet(Path())
+        query.write_parquet(Path())
         assert pa.table(session.scan_parquet(target).collect()).to_pydict() == {"next": [2, None, 4]}
     assert calls == [caller]
 
@@ -41,7 +41,7 @@ def test_null_character_does_not_alias_an_existing_path(tmp_path):
             session.scan_parquet(str(path) + "\x00ignored")
         query = session.from_arrow(pa.record_batch({"x": [99]}))
         with pytest.raises(ValueError):
-            query.sink_parquet(str(path) + "\x00ignored", overwrite=True)
+            query.write_parquet(str(path) + "\x00ignored", overwrite=True)
     assert path.read_bytes() == original
 
 
@@ -49,7 +49,7 @@ def test_null_character_does_not_alias_an_existing_path(tmp_path):
 def test_pathlike_surrogateescaped_filename(tmp_path):
     path = tmp_path / os.fsdecode(b"data-\xff.parquet")
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(pa.record_batch({"x": [2, None, 4]})).sink_parquet(path)
+        session.from_arrow(pa.record_batch({"x": [2, None, 4]})).write_parquet(path)
         assert pa.table(session.scan_parquet(path).collect()).to_pydict() == {"x": [2, None, 4]}
         assert pa.table(session.scan_parquet([str(path), path]).collect()).to_pydict() == {
             "x": [2, None, 4] * 2}

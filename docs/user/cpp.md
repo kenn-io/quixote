@@ -59,7 +59,7 @@ the query uses them.
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
   or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
-  `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
+  `SliceRange(begin, end)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
   `Expr::RegexpReplace` for regular expressions (pass `true` as the third
   argument to `RegexpReplace` to replace every match). See
@@ -77,7 +77,8 @@ the query uses them.
   `Query::Join` takes the right query, two key lists, a `JoinType`, an optional
   filter and a suffix for duplicate names; use `JoinType::Right` or
   `JoinType::Full` for right or full outer joins, and empty key lists for
-  `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
+  `JoinType::Cross`. If the keys have the same names in both queries, `left.JoinUsing(right, {"id"})`
+  has each of them once in the result, as `USING` in SQL. `Query::AsofJoin` finds the latest row of a series
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   The last argument is an `AsofOptions`, which can also look forward or leave out the same time.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).

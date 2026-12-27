@@ -62,7 +62,7 @@ def test_large_offsets(empty):
         assert [f.type.id for f in q.schema.fields] == [
             qe.TypeId.DATE64, qe.TypeId.LARGE_UTF8, qe.TypeId.LARGE_BINARY]
         text, blob = qe.col("s"), qe.col("b")
-        exprs = [text.cast(qe.Type.utf8).cast(qe.Type.large_utf8()), blob.cast(qe.Type.binary()).cast(qe.Type.large_binary())]
+        exprs = [text.cast(qe.Type.utf8).cast(qe.Type.large_utf8), blob.cast(qe.Type.binary).cast(qe.Type.large_binary)]
         assert pa.table(q.select(exprs[0].alias("s"), exprs[1].alias("b")).collect()).equals(table.select(["s", "b"]))
         exprs = [text.upper(), text.trim().concat("!"), text.replace("a", "xy"), text.substr(1, 1),
                  text.split_part(",", 1), text.is_in(["é"]), text.length(), text.byte_length(), blob.byte_length()]
@@ -93,9 +93,8 @@ def test_relations():
                     f"select {key}, lag({key}) over (order by {key}) from tbl")
             rhs = s.from_arrow(table.select([key]).slice(0, 1).to_batches()[0])
             for how in ("inner", "left", "right", "full", "semi", "anti"):
-                cols = "tbl.*" if how in ("semi", "anti") else f"tbl.*, rhs.{key}"
                 compare(q.join(rhs, on=key, how=how),
-                        f"select {cols} from tbl {how} join (select {key} from tbl limit 1) rhs using ({key})")
+                        f"select * from tbl {how} join (select {key} from tbl limit 1) rhs using ({key})")
         for all_rows in (False, True):
             for method, op in ((q.except_, "except"), (q.intersect, "intersect")):
                 compare(method(q, all=all_rows), f"select * from tbl {op} {'all' if all_rows else ''} select * from tbl")
@@ -112,7 +111,7 @@ def test_parquet(tmp_path, encoding):
     with qe.Runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
         expected = pq.read_table(path)
         assert pa.table(s.scan_parquet(path).collect()).equals(expected)
-        s.from_arrow(table).sink_parquet(out, page_rows=1, row_group_rows=2)
+        s.from_arrow(table).write_parquet(out, page_rows=1, row_group_rows=2)
         assert pq.read_table(out).equals(expected)
         assert db.read_parquet(str(out)).fetchall() == db.from_arrow(table).fetchall()
         assert pa.table(s.scan_parquet(out).collect()).equals(expected)
@@ -129,7 +128,7 @@ def test_parquet_date_rejects_loss(tmp_path, ms, message):
     with qe.Runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(pa.record_batch({"d": pa.array([0, ms], pa.date64())}))
         with pytest.raises(ValueError, match=message):
-            q.sink_parquet(path, overwrite=True)
+            q.write_parquet(path, overwrite=True)
     assert path.read_bytes() == b"original"
     assert list(tmp_path.iterdir()) == [path]
 
@@ -189,7 +188,7 @@ def test_date_dictionary_across_pages(tmp_path):
     t = pa.table({"d": pa.array([d * DAY for d in days], pa.date64())})
     file = tmp_path / "dict.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as s:
-        s.from_arrow(t).sink_parquet(file, compression="uncompressed", page_rows=1024, row_group_rows=2048)
+        s.from_arrow(t).write_parquet(file, compression="uncompressed", page_rows=1024, row_group_rows=2048)
         assert "RLE_DICTIONARY" in pq.read_metadata(file).row_group(0).column(0).encodings
         assert pq.read_table(file)[0].cast(pa.int32()).to_pylist() == days
         assert pa.table(s.scan_parquet(file).collect())[0].cast(pa.int32()).to_pylist() == days
@@ -235,7 +234,7 @@ def test_parquet_bounds_and_offset_metadata(tmp_path):
                   "b": pa.array([x.encode() for x in values], pa.large_binary())})
     path = tmp_path / "indexed.parquet"
     with qe.Runtime() as rt, qe.Session(rt) as s:
-        s.from_arrow(t).sink_parquet(path, compression="uncompressed", row_group_rows=1024, page_rows=128)
+        s.from_arrow(t).write_parquet(path, compression="uncompressed", row_group_rows=1024, page_rows=128)
         meta = pq.read_metadata(path)
         for i in range(3):
             c = meta.row_group(0).column(i)
@@ -256,7 +255,7 @@ def test_date_cast_units_and_chunked_buffers():
     chunks = pa.Table.from_batches([batch, batch.slice(1), batch.slice(0, 0)])
     with qe.Runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(chunks)
-        ds, ts = (qe.col(k).cast(qe.Type.date64()).cast(qe.Type.int64) for k in ("d", "t"))
+        ds, ts = (qe.col(k).cast(qe.Type.date64).cast(qe.Type.int64) for k in ("d", "t"))
         got = pa.table(q.select(ds.alias("d"), ts.alias("t"), "s").stream())
         assert got["d"].to_pylist() == [-DAY, 0, None, 0, None]
         assert got["t"].to_pylist() == [-DAY, -DAY, None, -DAY, None]

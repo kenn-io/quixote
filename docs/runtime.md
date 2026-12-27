@@ -64,7 +64,7 @@ An explicit context limit may exceed CPU capacity to retain waiting work, but it
 does not increase the number of CPU workers.
 
 The private query sink adds preparation contexts and one ordered I/O context.
-`sink_parquet(max_contexts=...)` limits producers and preparation separately.
+`write_parquet(max_contexts=...)` limits producers and preparation separately.
 Preparation is also capped by CPU capacity and the number of columns. Every
 context shares the query's reservation and worker pools without adding threads.
 Sink contexts consume the bounded pipeline slot without exporting its buffers to

@@ -1056,7 +1056,7 @@ void Bind(nb::module_& module) {
       const auto index = PyLong_AsLongLong(at.ptr());
       if (PyErr_Occurred()) throw nb::python_error();
       return self.ListElement(index);
-    }, "at"_a, "e[0] is the first element of a list, and e[-1] the last one. e[0:2] has the first two elements of a list, or\n"
+    }, nb::arg("at").none(), "e[0] is the first element of a list, and e[-1] the last one. e[0:2] has the first two elements of a list, or\n"
                "characters of a text. The ends of a slice can be expressions.")
     .def("list_contains", [](const Expr& self, nb::handle v) {
       return v.is_none() ? self.ListContains(std::nullopt) : self.ListContains(Expression(v));
@@ -1378,9 +1378,9 @@ void Bind(nb::module_& module) {
           type, std::move(filter), std::move(suffix)), self.session);
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "left_on"_a = nb::none(),
        "right_on"_a = nb::none(), "how"_a = "inner", "filter"_a = nb::none(), "suffix"_a = "_right",
-       "Join by columns with equal values. With on, each key is one column of the result, before all others, as with\n"
-       "USING in SQL. With left_on and right_on, the keys of both sides stay. A column of the other query whose name\n"
-       "is taken gets the suffix.")
+       "Join by columns with equal values. With on, each key is one column of the result, as with USING in SQL. With\n"
+       "left_on and right_on, the keys of both sides stay. A column of the other query whose name is taken gets the\n"
+       "suffix.")
     .def("asof_join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object by, nb::object left_on,
                          nb::object right_on, nb::object left_by, nb::object right_by, std::string direction,
                          nb::object within, bool strict, std::string suffix) {

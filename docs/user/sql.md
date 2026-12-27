@@ -12,7 +12,7 @@ one SQL query into the same lazy `Query` the Python API builds. Planning it can 
 what it must know about the sources, such as the footers of Parquet files. So an unknown
 column or a missing file is an error here already. The rows are read when you call
 `collect()`, `to_arrow()`, `to_polars()` or `stream()`, or write them with
-`sink_parquet()`.
+`write_parquet()`.
 
 ## Register tables and run a query
 
@@ -23,7 +23,7 @@ Run `examples/sql.py` to register an Arrow table, create a view and group it.
 ```
 
 `qe.register(name, source)` and `session.register(name, source)` accept a
-`Query`, a `Result`, a `Batch`, an Arrow table or stream (anything with
+`Query`, a `Table`, a `Batch`, an Arrow table or stream (anything with
 `__arrow_c_stream__` or `__arrow_c_array__`), or a Parquet file, directory,
 glob pattern or list of them. A [Vortex build](vortex.md) also accepts
 `.vortex` files and directories. Arrow streams are read once when you register
@@ -45,7 +45,7 @@ By default, `sql()` and `execute()` (both top-level `qe.*` helpers and explicit
 `tables=` mapping. Pass `python_tables=True` (when `tables=` is omitted) to
 resolve missing unqualified table names against that exact variable name in the
 caller's Python locals and globals for any Polars `DataFrame`/`Series`, Arrow
-PyCapsule producer, or Quixote `Query`/`Result`/`Batch`. CTEs and registered
+PyCapsule producer, or Quixote `Query`/`Table`/`Batch`. CTEs and registered
 catalog objects always take precedence, and `CREATE VIEW` never captures caller
 variables.
 
@@ -143,9 +143,10 @@ To give the columns of a table other names, write them after an alias:
 ## Scripts, views and tables
 
 `session.execute(script)` runs one or more statements separated by semicolons
-and returns the last statement's `Result`, or `None` if that statement is not a query,
-such as `CREATE TABLE` or `INSERT`. A query that finds nothing gives a `Result` with its
-columns and no rows. The whole script is parsed first, so a syntax error runs none of it. After that,
+and returns the result of the last one. Its `table` has the rows of a query, and is `None`
+for other statements. A query that finds nothing gives a table with its columns and no
+rows. Its `rows_affected` says how many rows the statement added, changed or removed, and is
+`None` for a query and for `COPY`. The whole script is parsed first, so a syntax error runs none of it. After that,
 each statement takes effect when it finishes; a later failure does not undo it.
 `execute()` responds to Ctrl+C only after the running statement finishes; use
 `sql(...).collect()` for long queries you may need to interrupt.
@@ -172,13 +173,13 @@ new table or view in place of an old one, and `IF NOT EXISTS` keeps the old one 
 Write only one of the two.
 
 `COPY` replaces a file that is there already. With `(OVERWRITE FALSE)` that is an error, as
-it is by default for `sink_parquet()` in Python.
+it is by default for `write_parquet()` in Python.
 
 `INSERT`, `UPDATE` and `MERGE` convert each value to its column's type as `CAST` would,
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
-`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Through
-[ADBC](adbc.md) and in C++ (`rows_affected`), each statement reports how many rows
-it added, changed or removed. In Python, `execute()` returns `None` for it.
+`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement reports how
+many rows it added, changed or removed, as `rows_affected` in Python and C++ and through
+[ADBC](adbc.md).
 
 `EXPLAIN` shows a part of the plan at each place that reads it. A join or set
 operation that would appear more than eight times gets a number, as in

@@ -310,9 +310,9 @@ def test_temporal_casts_and_comparisons_match_duckdb():
             qe.col("d").cast(qe.Type.timestamp("s")).alias("d_to_s_ts"),
             qe.col("d").cast(qe.Type.timestamp("us", tz="UTC")).alias("d_to_tz"),
             qe.col("ts").cast(qe.Type.time("s")).alias("ts_to_t32"),
-            qe.col("d").cast(qe.Type.large_utf8()).alias("d_to_ls"),
+            qe.col("d").cast(qe.Type.large_utf8).alias("d_to_ls"),
             qe.col("tm").cast(qe.Type.utf8).alias("tm_to_s"),
-            qe.col("s_date").cast(qe.Type.large_utf8()).cast(qe.Type.date32).alias("ls_to_d"),
+            qe.col("s_date").cast(qe.Type.large_utf8).cast(qe.Type.date32).alias("ls_to_d"),
             qe.col("s_ts").cast(qe.Type.timestamp("ms")).alias("s_to_ts_ms"),
         ).collect())
         assert py_out["ts_to_d"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1), datetime.date(1969, 12, 31)]

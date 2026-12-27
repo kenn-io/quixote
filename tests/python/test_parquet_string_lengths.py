@@ -161,7 +161,7 @@ def test_streamed_lengths_and_a_parquet_sink(strings, tmp_path):
         lengths = scan.filter(qe.col("s") != "").select(qe.col("s").byte_length().alias("n"))
         kept = [_size(v) for v in values if v]
         assert pa.table(lengths.stream())["n"].to_pylist() == kept
-        lengths.sink_parquet(str(out))
+        lengths.write_parquet(str(out))
     assert pq.read_table(out)["n"].to_pylist() == kept
 
 

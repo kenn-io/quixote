@@ -37,7 +37,7 @@ def sample():
 def test_round_trip_pyarrow_table(session, tmp_path):
     source = sample()
     path = tmp_path / "sample.vortex"
-    assert session.from_arrow(source).sink_vortex(path) is None
+    assert session.from_arrow(source).write_vortex(path) is None
     result = pa.table(session.scan_vortex(path).collect())
     assert result.schema.names == source.schema.names
     assert result.equals(source.cast(result.schema))
@@ -48,7 +48,7 @@ def test_round_trip_pyarrow_table(session, tmp_path):
 @requires_vortex
 def test_columns_and_filter(session, tmp_path):
     path = tmp_path / "sample.vortex"
-    session.from_arrow(sample()).sink_vortex(str(path))
+    session.from_arrow(sample()).write_vortex(str(path))
     query = session.scan_vortex(path, columns=["price", "id"])
     assert [field.name for field in query.schema.fields] == ["price", "id"]
     result = pa.table(query.filter(qe.col("id") < 4).select(qe.col("id")).collect())
@@ -65,7 +65,7 @@ def test_string_view_predicates(session, tmp_path):
         "tag": ["a", "b", "b", "a", None, "a", "a", "a", "b"],
     })
     for path, part in zip(paths, [data.slice(0, 4), data.slice(4)]):
-        session.from_arrow(part).sink_vortex(path)
+        session.from_arrow(part).write_vortex(path)
     session.register("strings", paths)
 
     def rows(predicate):
@@ -104,7 +104,7 @@ def test_aggregates_of_lengths_beside_the_text(session, tmp_path):
     session.from_arrow(pa.table({
         "id": range(8), "g": [0, 1] * 4,
         "s": ["pear", "é", "fig", None, "apple pie", "", "zoo", "ébène"],
-    })).sink_vortex(path)
+    })).write_vortex(path)
     session.register("t", path)
     result = session.sql("""
         SELECT g, list(octet_length(s) ORDER BY s) AS l, arg_max(octet_length(s), s) AS a,
@@ -134,7 +134,7 @@ def test_dense_filtered_batches_outlive_scan(tmp_path):
                     "flag": ["F", "A", None, "X", "N", "", "A", "R"],
                     "price": pa.array([Decimal(i) if i else None for i in range(start, start + 8)],
                                       pa.decimal128(15, 2)),
-                })).sink_vortex(path)
+                })).write_vortex(path)
             session.register("items", files)
             # The first file has a gap. Every row passes in the second.
             query = session.sql("SELECT flag, price, id FROM items WHERE id % 16 <> 3")
@@ -157,9 +157,9 @@ def test_dense_filtered_batches_outlive_scan(tmp_path):
 def test_partial_pushdown_preserves_nulls_and_counts(session, tmp_path):
     first, second = tmp_path / "first.vortex", tmp_path / "second.vortex"
     session.from_arrow(pa.table({"id": [0, 1, 2], "phrase": ["", "x", None],
-                                 "url": ["match", "match", "match"]})).sink_vortex(first)
+                                 "url": ["match", "match", "match"]})).write_vortex(first)
     session.from_arrow(pa.table({"id": [3, 4, 5], "phrase": ["y", "z", "w"],
-                                 "url": [None, "no", "a match"]})).sink_vortex(second)
+                                 "url": [None, "no", "a match"]})).write_vortex(second)
     session.register("hits", [first, second])
     result = session.sql("""
         SELECT id FROM hits WHERE url LIKE '%match%' AND phrase <> ''
@@ -195,7 +195,7 @@ def test_decimal_reductions_across_files(tmp_path):
     with make_runtime(cpu_threads=2, io_threads=1, memory_limit="16 MiB") as runtime:
         with qe.Session(runtime, query_memory_limit="1 MiB") as session:
             for path, part in zip(files, [data.slice(0, 4), data.slice(4)]):
-                session.from_arrow(part).sink_vortex(path)
+                session.from_arrow(part).write_vortex(path)
             session.register("items", files)
             query = session.sql("SELECT sum(price * rate) AS total FROM items WHERE rate >= 0.40 AND id < 7")
             assert pa.table(query.collect())["total"].to_pylist() == [Decimal("3.1000")]
@@ -214,7 +214,7 @@ def test_decimal_reductions_across_files(tmp_path):
 def test_sql_join_filters_probe_and_keeps_duplicate_matches(session, tmp_path):
     path = tmp_path / "probe.vortex"
     probe = pa.table({"k": [None, -7, 0, 1, 2, 93, 94], "payload": list("abcdefg")})
-    session.from_arrow(probe).sink_vortex(path)
+    session.from_arrow(probe).write_vortex(path)
     session.register("probe", path)
     session.register("build", pa.table({"k": [-7, 93, 93], "v": [10, 20, 30]}))
     result = session.sql("""
@@ -234,7 +234,7 @@ def test_composite_join_checks_pairs_and_preserves_anti_rows(session, tmp_path):
     probe = pa.table({"a": [1, 1, 101, 101, None, 9], "b": pa.array([2, 102, 102, 7, 2, 2], pa.int32()),
                       "id": range(6)})
     build = pa.table({"a": [1, 101], "b": pa.array([2, 102], pa.int32())})
-    session.from_arrow(probe).sink_vortex(path)
+    session.from_arrow(probe).write_vortex(path)
     for how, expected in [("semi", [0, 2]), ("anti", [1, 3, 4, 5])]:
         query = session.scan_vortex(path).join(session.from_arrow(build), on=["a", "b"], how=how)
         result = query.select(qe.col("id")).collect(profile=True)
@@ -250,7 +250,7 @@ def test_deferred_composite_join_aligns_payload_across_files(session, tmp_path):
     for path, keys, values in zip(paths, [[None, 9, 8], [1, 9, 7], [1, 101, 101]],
                                   [["a", "b", "c"], ["d", "e", "f"], ["g", None, "i"]]):
         session.from_arrow(pa.table({"payload": values, "b": pa.array([2, 2, 102], pa.int32()),
-                                     "a": keys})).sink_vortex(path)
+                                     "a": keys})).write_vortex(path)
     build = pa.table({"a": [1, 1, 101], "b": pa.array([2, 2, 102], pa.int32()), "v": [1, 2, 3]})
     result = (session.scan_vortex(paths).join(session.from_arrow(build), on=["a", "b"])
               .select(qe.col("a"), qe.col("payload"), qe.col("v")).collect(profile=True))
@@ -264,7 +264,7 @@ def test_deferred_composite_join_aligns_payload_across_files(session, tmp_path):
 @requires_vortex
 def test_join_with_only_key_bounds_leaves_filtering_to_join(session, tmp_path):
     path = tmp_path / "bounds.vortex"
-    session.from_arrow(pa.table({"k": [None, 0, 1, 2, 3, 4]})).sink_vortex(path)
+    session.from_arrow(pa.table({"k": [None, 0, 1, 2, 3, 4]})).write_vortex(path)
     build = session.from_arrow(pa.table({"k": [1, 2, 3], "v": [10, 20, 30]}))
     result = session.scan_vortex(path).join(build, on="k").select(qe.col("v")).collect(profile=True)
     assert pa.table(result)["v"].to_pylist() == [10, 20, 30]
@@ -278,13 +278,13 @@ def test_overwrite_rule(session, tmp_path):
     # A collected Result can feed several executions; an imported table cannot.
     source = sample()
     query = session.from_arrow(session.from_arrow(source).collect())
-    query.sink_vortex(path)
+    query.write_vortex(path)
     with pytest.raises(FileExistsError, match="already exists") as error:
-        query.sink_vortex(path)
+        query.write_vortex(path)
     assert error.value.filename == str(path)
     missing = tmp_path / "missing" / "once.vortex"
     with pytest.raises(FileNotFoundError) as error:
-        query.sink_vortex(missing)
+        query.write_vortex(missing)
     assert error.value.filename == str(missing)
     profile = query.select(qe.col("id")).write_vortex(path, overwrite=True, profile=True)
     writer, = [op for op in profile.operators if op["name"] == "VortexWrite"]
@@ -302,7 +302,7 @@ def test_a_write_that_fails_halfway_names_the_file(session, tmp_path):
     resource.setrlimit(resource.RLIMIT_FSIZE, (10_000, old[1]))
     try:
         with pytest.raises(OSError, match="Vortex file") as error:
-            query.sink_vortex(path)
+            query.write_vortex(path)
     finally:
         resource.setrlimit(resource.RLIMIT_FSIZE, old)
     # Vortex does not say which number the system gave.
@@ -326,8 +326,8 @@ def test_reading_names_the_file(session, tmp_path):
 @requires_vortex
 def test_pathlike_and_list(session, tmp_path):
     first, second = tmp_path / "a.vortex", tmp_path / "b.vortex"
-    session.from_arrow(pa.table({"id": pa.array([1, 2], pa.int64())})).sink_vortex(first)
-    session.from_arrow(pa.table({"id": pa.array([3], pa.int64())})).sink_vortex(str(second))
+    session.from_arrow(pa.table({"id": pa.array([1, 2], pa.int64())})).write_vortex(first)
+    session.from_arrow(pa.table({"id": pa.array([3], pa.int64())})).write_vortex(str(second))
     result = pa.table(session.scan_vortex([first, str(second)]).collect())
     assert result.column("id").to_pylist() == [1, 2, 3]
 
@@ -337,7 +337,7 @@ def test_folder_and_pattern(session, tmp_path):
     folder = tmp_path / "parts"
     folder.mkdir()
     for name, ids in (("b", [3, 4]), ("a", [1, 2]), ("c", [5])):
-        session.from_arrow(pa.table({"id": pa.array(ids, pa.int64()), "x": ids})).sink_vortex(folder / f"{name}.vortex")
+        session.from_arrow(pa.table({"id": pa.array(ids, pa.int64()), "x": ids})).write_vortex(folder / f"{name}.vortex")
 
     def ids(path, **options):
         return pa.table(session.scan_vortex(path, **options).collect()).column("id").to_pylist()
@@ -358,7 +358,7 @@ def test_not_built_message(session, tmp_path):
     with pytest.raises(NotImplementedError, match="built without Vortex support"):
         session.scan_vortex(tmp_path / "x.vortex")
     with pytest.raises(NotImplementedError, match="built without Vortex support"):
-        session.from_arrow(sample()).sink_vortex(Path(tmp_path / "x.vortex"))
+        session.from_arrow(sample()).write_vortex(Path(tmp_path / "x.vortex"))
 
 
 @requires_vortex
@@ -367,8 +367,8 @@ def test_sql_tables_accept_vortex_directories(session, tmp_path):
     folder.mkdir()
     # A subdirectory ending in .parquet must not be mistaken for a Parquet file.
     (folder / "archive.parquet").mkdir()
-    session.from_arrow(pa.table({"id": pa.array([2, 3], pa.int64())})).sink_vortex(folder / "b.vortex")
-    session.from_arrow(pa.table({"id": pa.array([0, 1], pa.int64())})).sink_vortex(folder / "a.vortex")
+    session.from_arrow(pa.table({"id": pa.array([2, 3], pa.int64())})).write_vortex(folder / "b.vortex")
+    session.from_arrow(pa.table({"id": pa.array([0, 1], pa.int64())})).write_vortex(folder / "a.vortex")
     rows = pa.table(session.sql("SELECT id FROM t", tables={"t": folder}).collect())
     assert rows.column("id").to_pylist() == [0, 1, 2, 3]
     session.register("listed", [folder, folder / "a.vortex"])
@@ -394,8 +394,8 @@ def test_late_topk_vortex(tmp_path):
     p0 = tmp_path / "part0.vortex"
     p1 = tmp_path / "part1.vortex"
     with make_runtime(cpu_threads=4, io_threads=2, memory_limit="256 MiB") as rt, qe.Session(rt, query_memory_limit="64 MiB") as s:
-        s.from_arrow(tbl.slice(0, 2000)).sink_vortex(p0)
-        s.from_arrow(tbl.slice(2000, 2000)).sink_vortex(p1)
+        s.from_arrow(tbl.slice(0, 2000)).write_vortex(p0)
+        s.from_arrow(tbl.slice(2000, 2000)).write_vortex(p1)
         s.register("eager_t", tbl)
         # `id DESC` breaks ties against file order, so returning winners in file order fails.
         ref = pa.table(s.sql("SELECT id, payload FROM eager_t ORDER BY k DESC NULLS LAST, id DESC LIMIT 15").collect())

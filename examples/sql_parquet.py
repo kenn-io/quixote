@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory() as directory:
             "region": [region, region],
             "amount": pa.array([100 + i * 50, 25], type=pa.int64()),
         })
-        qe.from_arrow(rows).sink_parquet(root / f"sales-{i}.parquet")
+        qe.from_arrow(rows).write_parquet(root / f"sales-{i}.parquet")
     table = qe.sql(f"""
         SELECT region, sum(amount) AS total
         FROM '{root / "sales-*.parquet"}'

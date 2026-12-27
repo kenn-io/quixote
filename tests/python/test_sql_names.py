@@ -271,7 +271,7 @@ def test_sql_a_view_read_twice_names_its_outputs(session):
     for view, name in (("unnamed", "abs(v) + 1234567"), ("nested", "a.k * 1000000 + 7")):
         query = f"SELECT * FROM {view} a JOIN {view} b ON a.k = b.k"
         assert pa.table(session.sql(query).collect()).column_names == ["k", name, "k_1", f"{name}_1"]
-        assert pa.table(session.execute(query)).column_names == ["k", name, "k_1", f"{name}_1"]
+        assert pa.table(session.execute(query).table).column_names == ["k", name, "k_1", f"{name}_1"]
 
 
 def test_sql_all_stays_a_column_name_when_quoted(session, duck):

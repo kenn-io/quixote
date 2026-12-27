@@ -18,7 +18,7 @@ def q16(session: qe.Session, tables: Path) -> qe.Query:
             .join(parts, left_on="ps_partkey", right_on="p_partkey")
             .join(complaints, left_on="ps_suppkey", right_on="s_suppkey", how="anti")
             .group_by(*keys).agg(qe.col("ps_suppkey").count_distinct().alias("supplier_cnt"))
-            .sort("supplier_cnt", *keys, descending=[True, False, False, False]))
+            .sort(qe.SortKey("supplier_cnt", descending=True), *keys))
 
 
 if __name__ == "__main__":

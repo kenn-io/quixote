@@ -169,7 +169,7 @@ def test_parquet_aggregation_projection_and_sink(tmp_path):
                 qe.col("key").alias("k"), (qe.col("total") - Decimal("0.50")).alias("amount"))
         expected = {2: Decimal("4.50"), None: Decimal("5.50")}
         assert {r["k"]: r["amount"] for r in pa.table(query.collect()).to_pylist()} == expected
-        query.sink_parquet(output)
+        query.write_parquet(output)
         assert {r["k"]: r["amount"] for r in pq.read_table(output).to_pylist()} == expected
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0

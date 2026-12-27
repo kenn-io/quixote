@@ -168,6 +168,7 @@ BINDING_TESTS = (
     "test_list_length",
     "test_map",
     "test_math_expr",
+    "test_names_and_shapes",
     "test_nested_parquet",
     "test_package",
     "test_pair_aggregates",

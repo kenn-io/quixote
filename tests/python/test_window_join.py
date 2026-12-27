@@ -115,7 +115,7 @@ def test_computed_values_of_rows_from_files(tmp_path, threads):
     session.register("left", pa.table({"k": [n % 3 for n in range(12)], "t": [n // 2 for n in range(12)]}))
     scan, v, w = session.scan_parquet(tmp_path / "r.parquet"), qe.col("v"), qe.col("w")
     rights = {"all": scan, "filtered": scan.filter(v > 4), "computed": scan.select("k", "t", (v + 1).alias("v"), "w"),
-              "limited": scan.limit(50), "sorted": scan.sort("w", descending=True).limit(40),
+              "limited": scan.limit(50), "sorted": scan.sort(qe.SortKey("w", descending=True)).limit(40),
               "grouped": scan.group_by(["k", "t"], [v.sum().alias("v"), w.max().alias("w")])}
     for name, right in rights.items():
         session.register("kept", right.collect().to_arrow())

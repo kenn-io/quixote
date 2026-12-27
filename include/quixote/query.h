@@ -203,9 +203,8 @@ class QUIXOTE_EXPORT Query {
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
-  // The same for keys that have one name in both queries, as JOIN ... USING in SQL. The result has each key once, before
-  // all other columns: the value of the side that has the row, or of either in a full join. `residual_filter` sees
-  // these columns. A semi or anti join gives the columns of one side as they are.
+  // The same for keys that have one name in both queries, as JOIN ... USING in SQL. The result has each key once, in its
+  // place among the columns of this query: the value of the side that has the row, or of either in a full join.
   Query JoinUsing(Query right, std::vector<std::string> keys, JoinType type = JoinType::Inner,
                   std::optional<Expr> residual_filter = std::nullopt, std::string right_suffix = "_right") const;
   // Adds to each row the columns of the row of `right` with equal keys whose time is nearest, on the side

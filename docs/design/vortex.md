@@ -115,7 +115,7 @@ The user chose approach 1.
 | Component | Target | Depends on | Responsibility |
 | --- | --- | --- | --- |
 | Vortex scan/writer | `Quixote::vortex` (PIC static) | `Quixote::core`, `Quixote::interchange`, `Vortex::ffi_static` | Wrapper layer, `ScanVortex`, `WriteVortex`, `RegisterVortex`, `EnableVortexSql` |
-| Python | `quixote._native` | `Quixote::vortex` when built with it | `Session.scan_vortex`, `Query.sink_vortex` |
+| Python | `quixote._native` | `Quixote::vortex` when built with it | `Session.scan_vortex`, `Query.write_vortex` |
 
 - CMake option `QUIXOTE_BUILD_VORTEX` is off by default. Developers turn it on
   once in the cached `build/dev` configuration, with `QUIXOTE_VORTEX_SOURCE`
@@ -166,7 +166,7 @@ void EnableVortexSql(Session&);  // read_vortex(...), COPY ... (FORMAT VORTEX)
 ```
 
 Python adds `Session.scan_vortex(path, *, columns=None)` and
-`Query.sink_vortex(path, *, overwrite=False)` with the same rules as their
+`Query.write_vortex(path, *, overwrite=False)` with the same rules as their
 Parquet counterparts. SQL adds `read_vortex` through the session hook mechanism
 used by `read_parquet` (see [sql-and-adbc.md](sql-and-adbc.md)).
 
@@ -178,7 +178,7 @@ Execution:
   Because Vortex caches footers by path within a session, the shared session
   records each scanned file's identity (device, inode, size, and modification
   time). When a path names a different file than before, such as after
-  `sink_vortex(..., overwrite=True)`, later plans get a fresh session.
+  `write_vortex(..., overwrite=True)`, later plans get a fresh session.
   *(Implementation ruling: per-plan sessions leaked about 90 KB per query,
   because Vortex 0.93 never fully frees a session that has scanned.)*
 - Vortex reads paths as glob patterns, so Quixote makes paths absolute and
@@ -208,7 +208,7 @@ Execution:
 
 ### Writer
 
-`WriteVortex(query, path, options)` and `sink_vortex` use Quixote's private sink
+`WriteVortex(query, path, options)` and `write_vortex` use Quixote's private sink
 path, like the Parquet writer, rather than the public result stream. Batches
 handed to Vortex stay charged to the writing query's working budget until Vortex
 releases them. Because the Vortex sink can queue up to 32 arrays, the writer

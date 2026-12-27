@@ -91,9 +91,9 @@ def test_a_value_under_a_null_is_not_cast():
 def test_python_nested_casts(session):
     query, t = session.sql("SELECT * FROM n"), qe.Type
     got = pa.table(query.select(
-        qe.col("l").cast(t.large_list(t.utf8)).alias("l"), qe.col("ls").try_cast(t.list_(t.int8)).alias("ls"),
+        qe.col("l").cast(t.large_list(t.utf8)).alias("l"), qe.col("ls").try_cast(t.list(t.int8)).alias("ls"),
         qe.col("st").cast(t.struct([qe.Field("b", t.utf8), qe.Field("new", t.int8)])).alias("st"),
-        qe.col("m").try_cast(t.map_(t.int32, t.int8)).alias("m"),
+        qe.col("m").try_cast(t.map(t.int32, t.int8)).alias("m"),
     ).collect())
     got.validate(full=True)
     assert got.to_pydict() == {
@@ -107,15 +107,15 @@ def test_python_nested_casts(session):
     # Keys in order may not be in order as another type: 2 and 10.
     numbers = pa.table({"m": pa.array([[(2, "a"), (10, "b")]], pa.map_(pa.int64(), pa.string(), keys_sorted=True))})
     in_order = qe.from_arrow(numbers)
-    assert pa.table(in_order.select(qe.col("m").cast(t.map_(t.utf8, t.utf8)).alias("m")).collect())["m"].to_pylist() == [[("2", "a"), ("10", "b")]]
-    kept = pa.table(qe.from_arrow(numbers).select(qe.col("m").cast(t.map_(t.int64, t.large_utf8(), keys_sorted=True)).alias("m")).collect())
+    assert pa.table(in_order.select(qe.col("m").cast(t.map(t.utf8, t.utf8)).alias("m")).collect())["m"].to_pylist() == [[("2", "a"), ("10", "b")]]
+    kept = pa.table(qe.from_arrow(numbers).select(qe.col("m").cast(t.map(t.int64, t.large_utf8, keys_sorted=True)).alias("m")).collect())
     assert kept.schema.field("m").type.keys_sorted
-    for wanted in (t.map_(t.utf8, t.utf8, keys_sorted=True), t.map_(t.int32, t.utf8, keys_sorted=True)):
+    for wanted in (t.map(t.utf8, t.utf8, keys_sorted=True), t.map(t.int32, t.utf8, keys_sorted=True)):
         with pytest.raises(TypeError, match="keys may not be in order"):
             qe.from_arrow(numbers).select(qe.col("m").cast(wanted))
     with pytest.raises(TypeError, match="keys may not be in order"):
-        query.select(qe.col("m").cast(t.map_(t.utf8, t.int32, keys_sorted=True)))
-    required = t.list_(qe.Field("item", t.int32, nullable=False))
+        query.select(qe.col("m").cast(t.map(t.utf8, t.int32, keys_sorted=True)))
+    required = t.list(qe.Field("item", t.int32, nullable=False))
     with pytest.raises(TypeError, match="'item' can be null"):
         query.select(qe.col("l").cast(required))
     pair = t.struct([qe.Field("a", t.int32, nullable=False)])
@@ -146,10 +146,10 @@ def test_python_random_nested_casts(session):
                     lambda v: None if v is None else {name: parts[name][3](v[name]) for name in kept})
         arrow, target, value, convert = make(depth - 1)
         if kind == "m":
-            return (pa.map_(pa.int64(), arrow), qe.Type.map_(qe.Type.utf8, target),
+            return (pa.map_(pa.int64(), arrow), qe.Type.map(qe.Type.utf8, target),
                     lambda: null(.1, lambda: [(source.randrange(9), value()) for _ in range(source.choice([0, 1, 3]))]),
                     lambda v: None if v is None else [(str(key), convert(item)) for key, item in v])
-        lists = source.choice([(pa.list_, qe.Type.large_list), (pa.large_list, qe.Type.list_), (pa.list_, qe.Type.list_)])
+        lists = source.choice([(pa.list_, qe.Type.large_list), (pa.large_list, qe.Type.list), (pa.list_, qe.Type.list)])
         return (lists[0](arrow), lists[1](target), lambda: null(.1, lambda: [value() for _ in range(source.choice([0, 1, 5]))]),
                 lambda v: None if v is None else [convert(item) for item in v])
 

@@ -32,7 +32,7 @@ def target(tmp_path):
     "(OVERWRITE 1)", "(OVERWRITE '1')", "(FORMAT 'parquet', COMPRESSION 'snappy', OVERWRITE \"true\")", "(COMPRESSION zstd, COMPRESSION_LEVEL 3)",
 ])
 def test_replaces_the_file(session, target, options):
-    assert session.execute(f"COPY (SELECT 1 AS a) TO '{target}' {options}") is None
+    assert session.execute(f"COPY (SELECT 1 AS a) TO '{target}' {options}").table is None
     assert pq.read_table(target).to_pylist() == [{"a": 1}]
 
 

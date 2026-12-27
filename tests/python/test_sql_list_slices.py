@@ -100,7 +100,7 @@ def test_positions_in_positions(session):
 
 def test_from_python(session):
     query = session.sql("SELECT i, l FROM t").select(
-        qe.col("l").slice(2, -1).alias("rest"), qe.col("l").slice(qe.col("i"), qe.col("i")).list_element(0).alias("at")
+        qe.col("l")[1:].alias("rest"), qe.col("l")[qe.col("i") - 1:qe.col("i")][0].alias("at")
     )
     result = pa.table(query.collect())
     assert result.column("rest").to_pylist() == [[2, 3, 4], [None, 7], [], None, [9]]

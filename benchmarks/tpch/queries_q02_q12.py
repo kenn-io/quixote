@@ -67,7 +67,7 @@ def q02(session: qe.Session, tables_dir: Path) -> qe.Query:
             "s_phone",
             "s_comment",
         )
-        .sort("s_acctbal", "n_name", "s_name", "p_partkey", descending=[True, False, False, False])
+        .sort(qe.SortKey("s_acctbal", descending=True), "n_name", "s_name", "p_partkey")
         .limit(100)
     )
 
@@ -92,7 +92,7 @@ def q03(session: qe.Session, tables_dir: Path) -> qe.Query:
         .group_by("l_orderkey", "o_orderdate", "o_shippriority")
         .agg(_volume().sum().alias("revenue"))
         .select("l_orderkey", "revenue", "o_orderdate", "o_shippriority")
-        .sort("revenue", "o_orderdate", descending=[True, False])
+        .sort(qe.SortKey("revenue", descending=True), "o_orderdate")
         .limit(10)
     )
 
@@ -147,7 +147,7 @@ def q05(session: qe.Session, tables_dir: Path) -> qe.Query:
         .join(nations, left_on="c_nationkey", right_on="n_nationkey")
         .group_by("n_name")
         .agg(col("revenue").sum().alias("revenue"))
-        .sort("revenue", descending=True)
+        .sort(qe.SortKey("revenue", descending=True))
     )
 
 
@@ -280,7 +280,7 @@ def q09(session: qe.Session, tables_dir: Path) -> qe.Query:
         )
         .group_by(col("n_name").alias("nation"), "o_year")
         .agg(col("profit").sum().alias("sum_profit"))
-        .sort("nation", "o_year", descending=[False, True])
+        .sort("nation", qe.SortKey("o_year", descending=True))
     )
 
 
@@ -310,7 +310,7 @@ def q10(session: qe.Session, tables_dir: Path) -> qe.Query:
     # twenty and every repeated key, whose full customer groups still need a sum.
     leaders = (
         ranked.filter(col("dimension_rows") == 1)
-        .sort("revenue", descending=True).limit(20)
+        .sort(qe.SortKey("revenue", descending=True)).limit(20)
         .select(col("c_custkey").alias("leader"))
     )
     possible = (
@@ -329,7 +329,7 @@ def q10(session: qe.Session, tables_dir: Path) -> qe.Query:
         )
         .agg(col("c_acctbal").min().alias("c_acctbal"), col("revenue").sum().alias("revenue"))
         .select("c_custkey", "c_name", "revenue", "c_acctbal", "n_name", "c_address", "c_phone", "c_comment")
-        .sort("revenue", descending=True).limit(20)
+        .sort(qe.SortKey("revenue", descending=True)).limit(20)
     )
 
 
@@ -360,7 +360,7 @@ def q11(session: qe.Session, tables_dir: Path) -> qe.Query:
         .join(total, how="cross")
         .filter(col("value") > col("threshold"))
         .select("ps_partkey", "value")
-        .sort("value", descending=True)
+        .sort(qe.SortKey("value", descending=True))
     )
 
 

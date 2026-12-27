@@ -46,7 +46,7 @@ def test_reads_pyarrow_files(tmp_path, version, dictionary):
         assert pa.table(session.sql(statement).collect()).to_pydict() == expected
         # A sink of flat columns plans its memory from the scan.
         flat, copy = source.drop_columns("tags"), tmp_path / "copy.parquet"
-        session.scan_parquet(path, columns=flat.column_names).sink_parquet(copy, row_group_rows=256, page_rows=64)
+        session.scan_parquet(path, columns=flat.column_names).write_parquet(copy, row_group_rows=256, page_rows=64)
         assert pq.read_table(copy).equals(flat)
         assert runtime.stats()["working_live_bytes"] == 0
     pytest.importorskip("adbc_driver_manager")

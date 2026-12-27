@@ -100,7 +100,7 @@ def test_top_level_convenience_workflow(tmp_path):
         })
         qe.register("orders", orders)
         assert "orders" in qe.tables()
-        assert qe.execute("CREATE VIEW large_orders AS SELECT * FROM orders WHERE amount >= 50") is None
+        assert qe.execute("CREATE VIEW large_orders AS SELECT * FROM orders WHERE amount >= 50").table is None
         res = qe.sql("""
             SELECT region, sum(amount) AS total, count(*) AS n
             FROM large_orders
@@ -117,7 +117,7 @@ def test_top_level_convenience_workflow(tmp_path):
         left = qe.from_arrow(pa.record_batch({"k": [1, 2], "a": [10, 20]}))
         right = qe.from_arrow(pa.record_batch({"k": [2, 3], "b": [200, 300]}))
         joined = left.join(right, on="k").to_arrow()
-        assert joined.to_pydict() == {"k": [2], "a": [20], "k_right": [2], "b": [200]}
+        assert joined.to_pydict() == {"k": [2], "a": [20], "b": [200]}
 
         if os.environ.get("QUIXOTE_TEST_PARQUET"):
             path = tmp_path / "sample.parquet"
@@ -158,7 +158,7 @@ def test_result_batch_query_interop_and_empty_truthiness():
         assert "Query(schema=[a: int64, b: utf8])" == repr(q)
 
         res = q.collect()
-        assert repr(res) == "Result(num_rows=2, schema=[a: int64, b: utf8])"
+        assert repr(res) == "Table(num_rows=2, schema=[a: int64, b: utf8])"
         arrow_tbl = res.to_arrow()
         assert isinstance(arrow_tbl, pa.Table)
         assert arrow_tbl.to_pydict() == {"a": [1, 2], "b": ["x", "y"]}
@@ -176,8 +176,8 @@ def test_result_batch_query_interop_and_empty_truthiness():
         assert isinstance(arrow_batch, pa.RecordBatch)
         assert arrow_batch.to_pydict() == {"a": [1, 2], "b": ["x", "y"]}
 
-        # Empty Result must stay truthy so `if session.execute(...)` distinguishes 0-row SELECT from None DDL.
-        empty = session.execute("SELECT 1 AS x WHERE FALSE")
+        # A query that finds nothing has a table without rows, and it stays true.
+        empty = session.execute("SELECT 1 AS x WHERE FALSE").table
         assert empty is not None
         assert empty.num_rows == 0
         assert bool(empty) is True

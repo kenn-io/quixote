@@ -53,12 +53,12 @@ def main(fixture):
                     (qe.col("x") + qe.col("y")).alias("z"))
                 retained = list(query.stream())
                 assert [value for batch in retained for value in int64_values(batch)] == [11, 43]
-                ordered = query.sort("z", descending=True).collect()
+                ordered = query.sort(qe.SortKey("z", descending=True)).collect()
                 assert [value for batch in ordered.iter_batches() for value in int64_values(batch)] == [43, 11]
                 result = query.collect()
                 assert result.num_rows == 2
                 for codec in ("zstd", "snappy", "lz4"):
-                    query.sink_parquet(output, compression=codec, overwrite=True)
+                    query.write_parquet(output, compression=codec, overwrite=True)
                     with session.scan_parquet(output).stream() as stream:
                         assert [value for batch in stream for value in int64_values(batch)] == [11, 43]
             assert runtime.stats()["working_live_bytes"] == 0

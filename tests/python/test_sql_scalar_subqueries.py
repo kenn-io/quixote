@@ -124,9 +124,9 @@ def test_aggregates_over_an_alias_of_a_subquery_stay_apart(session):
     # Both filters read the subquery of `n` and look alike, but the names of the fields differ. DuckDB has other names.
     filters = [f"count(*) FILTER (WHERE typeof({{'a': n}}::STRUCT({name} INT)) = 'STRUCT(a INTEGER)')" for name in "aA"]
     for order, expected in ((filters, [1, 0]), (filters[::-1], [0, 1])):
-        result = rows(session.execute(f"SELECT (SELECT 1) AS n, {order[0]} AS x, {order[1]} AS y"))
+        result = rows(session.execute(f"SELECT (SELECT 1) AS n, {order[0]} AS x, {order[1]} AS y").table)
         assert result == [{"n": 1, "x": expected[0], "y": expected[1]}]
-    result = rows(session.execute(f"SELECT {filters[0]} AS x, {filters[1]} AS y FROM (VALUES (1)) t(n)"))
+    result = rows(session.execute(f"SELECT {filters[0]} AS x, {filters[1]} AS y FROM (VALUES (1)) t(n)").table)
     assert result == [{"x": 1, "y": 0}]
     # A quoted name is a column, and there is none.
     with pytest.raises(ValueError, match="current_date"):
@@ -143,11 +143,11 @@ def test_a_window_reads_a_group_key_that_is_a_subquery(session, db):
         f"SELECT {n}, sum(count(*)) OVER w AS r FROM {t} GROUP BY n WINDOW w AS (ORDER BY n)",
     ):
         expected = db.execute(sql + " ORDER BY 1").fetchall()
-        assert [tuple(row.values()) for row in rows(session.execute(sql + " ORDER BY 1"))] == expected, sql
+        assert [tuple(row.values()) for row in rows(session.execute(sql + " ORDER BY 1").table)] == expected, sql
     # This one only looks like the key. The name of its field differs, so it is false for both rows.
     is_a = "typeof({{'a': n}}::STRUCT({} INT)) = 'STRUCT(a INTEGER)'"
     ranks = session.execute(f"SELECT (SELECT 1) AS n, {is_a.format('a')} AS k, i, rank() OVER (ORDER BY {is_a.format('A')} AND i = 2) AS r"
-                            " FROM (VALUES (1), (2)) t(i) GROUP BY k, i ORDER BY i")
+                            " FROM (VALUES (1), (2)) t(i) GROUP BY k, i ORDER BY i").table
     assert [(row["k"], row["r"]) for row in rows(ranks)] == [(True, 1), (True, 1)]
 
 
@@ -158,7 +158,7 @@ def test_a_group_key_with_a_subquery_can_name_its_column_in_another_way(session)
         for key in names:
             for name in names:
                 sql = f"SELECT (SELECT 1) AS n, {key} + n AS a, {name} + n AS b FROM {t} GROUP BY a, n ORDER BY a"
-                assert rows(session.execute(sql)) == [{"n": 1, "a": first + i, "b": first + i} for i in range(2)], sql
+                assert rows(session.execute(sql).table) == [{"n": 1, "a": first + i, "b": first + i} for i in range(2)], sql
     # Without such a column, the name in quotes is unknown.
     with pytest.raises(ValueError, match="unknown column: current_date"):
         session.sql('SELECT (SELECT 1) AS n, year(current_date) + n AS a, year("current_date") + n AS b GROUP BY a, n')
