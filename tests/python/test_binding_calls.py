@@ -36,6 +36,7 @@ def test_join_suffix_and_a_named_limit():
         left, right = session.sql("SELECT * FROM l"), session.sql("SELECT * FROM r")
         joined = left.join(right, on="k", suffix="_new").sort("k")
         assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "k_new": [2, 3], "v_new": [200, 300]}
+        assert pa.table(left.join(right, on="k", suffix="_new", filter=qe.col("v_new") > 200).collect())["v"].to_pylist() == [30]
         assert pa.table(left.sort("k").limit(n=1, offset=1).collect())["v"].to_pylist() == [20]
         with pytest.raises(TypeError):
             left.join(right, on="k", suffix=1)
