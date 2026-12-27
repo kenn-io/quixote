@@ -1082,21 +1082,29 @@ void Reals() {
     const auto b = [&](size_t r) { return rows.At("b", r).real; };
     const auto x = Col("a"), y = Col("b");
     std::vector<Case> cases;
-    const auto real = [&](const Expr& expression, const std::function<double(double, double)>& value) {
-      cases.push_back({expression, [=](size_t r) { return R(narrow(value(a(r), b(r)))); }});
-    };
-    const auto whole = [&](const Expr& expression, const std::function<int(double, double)>& value) {
-      cases.push_back({expression, [=](size_t r) { return N(value(a(r), b(r))); }});
-    };
-    real(x.Add(y), [](double u, double v) { return u + v; }), real(x.Subtract(y), [](double u, double v) { return u - v; });
-    real(x.Multiply(y), [](double u, double v) { return u * v; }), real(x.Divide(y), [](double u, double v) { return u / v; });
-    real(x.Modulo(y), [](double u, double v) { return std::fmod(u, v); });
-    real(x.Negate(), [](double u, double) { return -u; }), real(x.Abs(), [](double u, double) { return std::abs(u); });
-    cases.push_back({x.IntDivide(y), [=](size_t r) { return b(r) == 0 ? fails : R(narrow(a(r) / b(r))); }, "division"});
-    whole(x.Less(y), less), whole(x.LessEqual(y), [=](double u, double v) { return !less(v, u); });
-    whole(x.Equal(y), [=](double u, double v) { return !less(u, v) && !less(v, u); });
-    whole(x.NotEqual(y), [=](double u, double v) { return less(u, v) || less(v, u); });
-    whole(x.Sign(), [](double u, double) { return (u > 0) - (u < 0); });
+    // Also with nulls on the left side, beside which a division by zero does not fail.
+    for (const std::string left : {"a", "n"}) {
+      const auto add = [&](const Expr& expression, const std::function<Value(double, double)>& value, const char* error = "") {
+        cases.push_back({expression, [=, &rows](size_t r) { const auto v = rows.At(left, r); return v.kind ? value(v.real, b(r)) : null; },
+                         error});
+      };
+      const auto real = [&](const Expr& expression, const std::function<double(double, double)>& value) {
+        add(expression, [=](double u, double v) { return R(narrow(value(u, v))); });
+      };
+      const auto whole = [&](const Expr& expression, const std::function<int(double, double)>& value) {
+        add(expression, [=](double u, double v) { return N(value(u, v)); });
+      };
+      const auto z = Col(left);
+      real(z.Add(y), [](double u, double v) { return u + v; }), real(z.Subtract(y), [](double u, double v) { return u - v; });
+      real(z.Multiply(y), [](double u, double v) { return u * v; }), real(z.Divide(y), [](double u, double v) { return u / v; });
+      real(z.Modulo(y), [](double u, double v) { return std::fmod(u, v); });
+      real(z.Negate(), [](double u, double) { return -u; }), real(z.Abs(), [](double u, double) { return std::abs(u); });
+      add(z.IntDivide(y), [=](double u, double v) { return v == 0 ? fails : R(narrow(u / v)); }, "division");
+      whole(z.Less(y), less), whole(z.LessEqual(y), [=](double u, double v) { return !less(v, u); });
+      whole(z.Equal(y), [=](double u, double v) { return !less(u, v) && !less(v, u); });
+      whole(z.NotEqual(y), [=](double u, double v) { return less(u, v) || less(v, u); });
+      whole(z.Sign(), [](double u, double) { return (u > 0) - (u < 0); });
+    }
     for (const auto& to : integers) {
       const Range range(to);
       const auto cast = [=](double x) { return std::isfinite(x) && std::abs(x) < 0x1p100 ? range.Fits(static_cast<Int128>(x)) : fails; };
