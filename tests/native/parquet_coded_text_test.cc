@@ -215,6 +215,31 @@ void TextWhereEntriesDoNotRepeat() {
   };
   CHECK(stored(1194, 200) && !stored(1193, 200) && stored(2388, 100) && !stored(2387, 100) && !stored(2388, 0) && !stored(0, 200));
 }
+
+// Parts of a row group refer to the dictionary that one of them has handed on, but only if theirs has the same texts.
+void PartsShareTheirDictionary() {
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  CommonDictionaries all(&resource);
+  const auto make = [&](std::vector<std::string> texts) {
+    return NestedColumns::MakeDictionary(budget, Type::Utf8, texts.size(), MakeStrings(budget, texts.size(), 4, [&](size_t i) -> StringValue { return texts[i]; }));
+  };
+  auto first = all.Common(3, 1, make({"a", "bc"}));
+  CHECK(all.Common(3, 1, make({"a", "bc"})) == first);
+  for (const auto& texts : std::vector<std::vector<std::string>>{{"a", "bd"}, {"ab", "c"}, {"a", "bc", ""}}) {
+    const auto other = make(texts);
+    CHECK(all.Common(3, 1, other) == other);
+    CHECK(all.Common(3, 1, first) == first);
+  }
+  const auto of_another_group = make({"a", "bc"}), of_another_column = make({"a", "bc"});
+  CHECK(all.Common(4, 1, of_another_group) == of_another_group && all.Common(3, 2, of_another_column) == of_another_column);
+  // It keeps no dictionary that nothing else refers to.
+  const std::weak_ptr<const NestedColumns> gone = first;
+  first.reset();
+  CHECK(gone.expired());
+  const auto next = make({"a", "bc"});
+  CHECK(all.Common(3, 1, next) == next);
+}
 }  // namespace
 
 int main() {
@@ -222,6 +247,7 @@ int main() {
     SameTextInBothForms();
     NumbersOutsideOfTheDictionaryAreRefused();
     TextWhereEntriesDoNotRepeat();
+    PartsShareTheirDictionary();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

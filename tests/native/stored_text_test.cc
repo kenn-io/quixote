@@ -6,16 +6,19 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "array_fixture.h"
+#include "parquet_answers.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "sql/catalog.h"
 #include "test_platform.h"
 #include "utf8.h"
@@ -168,6 +171,24 @@ void NumbersForAGrouping(const std::string& file) {
   REQUIRE(Dictionary(Columns(one)[kMany]) && !Dictionary(Columns(many)[kMany]));
 }
 
+// Threads read a row group in parts, and each decodes the dictionary. The table keeps one of them for each row group.
+void PartsOfARowGroup(const std::string& file) {
+  const auto runtime = MakeTestRuntime({8, 2, uint64_t{1} << 30});
+  Session session(runtime, 256 << 20);
+  const test::ScannedInParts scan(session, {test::Load(file)}, 1000);
+  session.RegisterQuery("file", scan.query());
+  const auto profile = *session.Sql("SELECT few FROM file").Collect({.profile = true}).profile();
+  REQUIRE(scan.Shared(profile));
+  (void)session.Execute("CREATE TABLE t AS SELECT * FROM file");
+  const auto table = std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", "t")->payload).table;
+  for (const auto column : {kFew, kMany}) {
+    REQUIRE(Numbered(table, column) == table.batches().size());
+    std::set<const NestedColumns*> dictionaries;
+    for (const auto& batch : table.batches()) dictionaries.insert(Columns(batch)[column].entries->dictionary.get());
+    REQUIRE(dictionaries.size() == 3);
+  }
+}
+
 // The numbers take memory that a query can do without, and they go with their table.
 void Memory(const std::string& file) {
   const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
@@ -196,8 +217,10 @@ int main() {
       Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}));
       WriteParquet(session.Sql(kRows), file, {.row_group_rows = 4000, .page_rows = 500});
     }
+    RowsPerContext() = 1000;  // Or one thread would run each query over so few rows.
     NumbersForAGrouping(file);
     Memory(file);
+    PartsOfARowGroup(file);
     joined_batch_bytes = 10000;
     SameAnswersAfterEachStatement(file, {8, 2, uint64_t{1} << 30}, 256 << 20);
     SameAnswersAfterEachStatement(file, {4, 2, uint64_t{1} << 30, folder.path}, 64 << 20);

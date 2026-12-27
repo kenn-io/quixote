@@ -1743,9 +1743,28 @@ bool ColumnReader::PaysCoded(uint32_t count, size_t rows) const {
   return coded_rows_ && dictionary_indices_ && kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
 }
 
+std::shared_ptr<const NestedColumns> CommonDictionaries::Common(size_t group, size_t column, std::shared_ptr<const NestedColumns> mine) {
+  const auto same = [&](const NestedColumns& other) {
+    const auto equal = [](const Buffer& a, const Buffer& b) {
+      return a.size() == b.size() && (!a.size() || !std::memcmp(a.data(), b.data(), a.size()));
+    };
+    const auto &a = mine->columns.front(), &b = other.columns.front();
+    return mine->length == other.length && !a.offset && !b.offset && equal(a.values, b.values) && equal(a.offsets, b.offsets);
+  };
+  std::lock_guard lock(mutex_);
+  auto& made = made_[{group, column}];
+  const auto known = made.lock();
+  // They are the same page of the file. But if that has changed meanwhile, the numbers must not get other texts.
+  if (known && same(*known)) return known;
+  made = mine;
+  return mine;
+}
+
 const std::shared_ptr<const NestedColumns>& ColumnReader::SharedDictionary() {
-  if (!shared_dictionary_)
+  if (!shared_dictionary_) {
     shared_dictionary_ = NestedColumns::MakeDictionary(budget_, type_, dictionary_size_, string_dictionary_);
+    if (common_) shared_dictionary_ = common_->Common(chunk_.first, chunk_.second, std::move(shared_dictionary_));
+  }
   return shared_dictionary_;
 }
 

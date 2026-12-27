@@ -10,6 +10,8 @@
 #include "brotli_codec.h"
 #include "gzip_codec.h"
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <unordered_map>
 
 namespace quixote::detail::parquet_scan {
@@ -61,6 +63,18 @@ struct PageLevels {
   std::pmr::vector<int16_t> definitions, repetitions;
   int16_t max_def, max_rep;
   int32_t Decode(const Page&, std::span<const uint8_t> bytes, bool v2);
+};
+
+// The dictionaries of texts that several parts of a row group read. Each part decodes the page for itself, but what the
+// scan hands on refers to one of them. So a table keeps one, and a grouping meets the entries only once.
+class CommonDictionaries {
+ public:
+  explicit CommonDictionaries(std::pmr::memory_resource* resource) : made_(resource) {}
+  // The dictionary that a part before this one has handed on, if anything still refers to it. Otherwise `mine`.
+  std::shared_ptr<const NestedColumns> Common(size_t group, size_t column, std::shared_ptr<const NestedColumns> mine);
+ private:
+  std::mutex mutex_;  // Taken once for each column of a part.
+  std::pmr::map<std::pair<size_t, size_t>, std::weak_ptr<const NestedColumns>> made_;
 };
 
 class NestedReader;
@@ -163,8 +177,10 @@ class ColumnReader {
   // reader is asked for the rows of a part of the row group, `part_rows` in all.
   void AllowCoded(int64_t part_rows) { coded_rows_ = part_rows; }
   // Set before Prepare if the rows are stored. Read and ReadSelected then leave the numbers with the text of a column, in
-  // Column::entries, where these take little beside it.
-  void KeepEntries(int64_t part_rows) { stored_rows_ = part_rows; }
+  // Column::entries, where these take little beside it. `rows` are all that share the dictionary.
+  void KeepEntries(int64_t rows) { stored_rows_ = rows; }
+  // Set before Prepare if other readers have other parts of the same column chunk.
+  void ShareDictionary(CommonDictionaries& all, size_t group, size_t column) { common_ = &all, chunk_ = {group, column}; }
   // Whether the output has numbers if it takes `rows` of the next `count` ones.
   bool PaysCoded(uint32_t count, size_t rows) const;
   // As Read, ReadSelected or GatherStrings for the numbers. Returns nothing, and has read nothing, if the page has
@@ -240,6 +256,8 @@ class ColumnReader {
                                                std::optional<std::span<const uint32_t>> selection);
   const std::shared_ptr<const NestedColumns>& SharedDictionary();
   int64_t coded_rows_ = 0, stored_rows_ = 0;
+  CommonDictionaries* common_ = nullptr;
+  std::pair<size_t, size_t> chunk_{};
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
   std::optional<uint32_t> longest_entry_;  // Of string_dictionary_, once somebody has asked.
   Column strings_, string_dictionary_;

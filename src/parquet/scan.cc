@@ -733,6 +733,7 @@ class State final : public ScanState {
   std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
   bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
   std::pmr::vector<bool> stored_ = std::pmr::vector<bool>(&resource_);  // Likewise, those with Column::entries.
+  CommonDictionaries dictionaries_{&resource_};
   // An output that no filter has read, with all rows or a selection.
   Column ReadColumn(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   Column LengthOutput(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
@@ -2816,7 +2817,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
           (HasEntryFilter(slot) || column_terms_.empty() || column_terms_[slot].empty());
       if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
       if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin);
-      if (!stored_.empty() && stored_[slot]) context.columns.back().reader.KeepEntries(context.end - context.begin);
+      const bool stored = !stored_.empty() && stored_[slot];
+      if (stored) context.columns.back().reader.KeepEntries(group.rows);
+      if ((stored || OutputsCoded(slot)) && context.end - context.begin < group.rows)
+        context.columns.back().reader.ShareDictionary(dictionaries_, context.group, c);
       if (work.filter_plan && slot < eager_columns_ && HasEntryFilter(slot)) {
         // During a pause the column reads as text, its own terms included.
         if (!context.entry_pauses[slot].groups) {
