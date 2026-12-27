@@ -551,6 +551,10 @@ void PlanWorkAllowanceTests() {
   CHECK(s.Sql("SELECT r FROM t WHERE (r, r) IN (" + repeat("(?,?)", 300) + ")", ones).Collect().num_rows() == 1);
   CHECK(s.Sql("SELECT r FROM t WHERE (r, r) IN (" + pairs + ") AND (SELECT EXISTS (SELECT 1 FROM wide w WHERE w.r = t.r))").Collect().num_rows() == 1);
   CHECK(s.Execute("INSERT INTO five VALUES " + repeat("(1,1,1,1,'2024-01-01')", 300)).rows_affected == 300);
+  // Each term of a chain looks for constants in all terms before it.
+  std::string chains = "SELECT r";
+  for (int i = 0; i < 10; ++i) chains += ", r" + repeat("+1", 300, "") + " AS c" + std::to_string(i);
+  CHECK(s.Sql(chains + " FROM t").schema().fields.size() == 11);
   // The text of a view counts each time that it is used, and that of a statement does not hold it.
   CHECK(s.Sql("SELECT count(*) AS n FROM listed a, listed b, listed c, listed d, listed e").Collect().num_rows() == 1);
 

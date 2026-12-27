@@ -1131,11 +1131,11 @@ Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
 namespace {
 // Pure scalar expressions built only from constants, which the planner can
 // evaluate once during binding so scans and SIMD range filters see literals.
-// `seen` counts the nodes. This allocates nothing, so sixteen of them are one unit of work: each term that is added to
-// `a + 1 + 2 + ...` looks through all terms before it again.
+// `seen` counts the nodes. Those of the longest chain that the parser allows, 1,000 terms, are not charged: each term of
+// `a + 1 + 2 + ...` looks through all terms before it again, which allocates nothing.
 bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
   detail::CheckStack();
-  if (++seen % 16 == 0) detail::ChargePlanWork();
+  if (++seen > 4096) detail::ChargePlanWork();
   using Op = detail::Op;
   switch (n.op) {
     case Op::Literal:
@@ -1269,9 +1269,8 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     default:
       return false;
   }
-  // The right side first, because a long chain is on the left.
-  if (n.right && !IsFoldableScalar(*n.right, seen)) return false;
   if (n.left && !IsFoldableScalar(*n.left, seen)) return false;
+  if (n.right && !IsFoldableScalar(*n.right, seen)) return false;
   if (n.otherwise && !IsFoldableScalar(*n.otherwise, seen)) return false;
   for (const auto& f : n.fields) {
     if (!IsFoldableScalar(*f.second, seen)) return false;
