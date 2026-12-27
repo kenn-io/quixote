@@ -4,12 +4,18 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "parquet/file.h"
 #include "parquet_pages.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/sql.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 
@@ -88,4 +94,34 @@ inline std::shared_ptr<const Bytes> Indexed(const Table& rows, uint32_t group_ro
   std::filesystem::remove_all(folder);
   return bytes;
 }
+// Files in a folder of their own, for a scan whose threads share a row group in parts of a few rows. An ordinary scan divides it
+// from 65,536 rows on.
+class ScannedInParts {
+ public:
+  ScannedInParts(Session& session, const std::vector<std::shared_ptr<const Bytes>>& files, uint32_t part_rows) : query_(Make(session, files, part_rows)) {}
+  ~ScannedInParts() {
+    std::error_code ignored;
+    std::filesystem::remove_all(folder_, ignored);
+  }
+  ScannedInParts(const ScannedInParts&) = delete;
+  ScannedInParts& operator=(const ScannedInParts&) = delete;
+  const Query& query() const { return query_; }
+  static bool Shared(const QueryProfile& profile) {
+    return std::ranges::any_of(profile.spans, [](const auto& span) { return span.name == "ParquetScan.RowRange"; });
+  }
+
+ private:
+  Query Make(Session& session, const std::vector<std::shared_ptr<const Bytes>>& files, uint32_t part_rows) {
+    std::vector<detail::parquet_scan::ScanFile> inputs;
+    for (const auto& file : files) {
+      const auto path = (folder_ / (std::to_string(inputs.size()) + ".parquet")).string();
+      std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(file->data()), static_cast<std::streamsize>(file->size()));
+      inputs.push_back({.path = path, .file = {}});
+    }
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(detail::parquet_scan::MakeScan(
+        inputs, detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)), {}, part_rows)));
+  }
+  const std::filesystem::path folder_ = MakeTestDirectory("quixote-parts");
+  Query query_;
+};
 }  // namespace quixote::test

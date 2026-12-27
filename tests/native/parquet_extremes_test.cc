@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 
+#include "parquet_answers.h"
 #include "parquet_field_ids.h"
 #include "parquet_kinds.h"
 #include "quixote/sql.h"
@@ -16,7 +17,6 @@ using namespace quixote::test;
 
 namespace {
 using File = std::shared_ptr<const Bytes>;
-using Lines = std::vector<std::string>;
 constexpr size_t kRows = 3000, kGroup = 500;
 
 struct Asked {
@@ -153,22 +153,15 @@ void GroupsWithAndWithoutStatistics() {
   }
 }
 
-// Of more than 65,536 rows, so that several threads would read one group.
 void ThreadsShareOnlyGroupsThatAreRead() {
-  constexpr size_t kMany = 150'000;
-  std::vector<int64_t> numbers;
-  Values texts;
-  for (size_t i = 0; i < kMany; ++i) numbers.push_back(static_cast<int64_t>(i * 7919 % kMany)), texts.push_back("t" + std::to_string(i % 977));
-  std::vector columns{Integers("n", numbers), Texts("s", texts, Coding::Dictionary)};
-  const auto bare = MakeFile(columns, {.page_rows = 20000});
-  for (auto& column : columns) column.statistics = true;
-  const auto known = MakeFile(columns, {.page_rows = 20000, .exact = true});
-  auto session = MakeSession(8);
-  for (const auto& [files, count] : {std::pair{std::vector{known}, kMany}, {std::vector{known, bare}, 2 * kMany}}) {
-    SetFiles(session, "t", files);
-    const auto asked = Ask(session, "SELECT count(*) AS a, count(s) AS b, min(n) AS c, max(n) AS d, max(s) AS e FROM t", 8);
-    CHECK(Rows(asked.table) == Lines{std::to_string(count) + "|" + std::to_string(count) + "|0|149999|t99"});
-    CHECK((asked.pages > 0) == (files.size() == 2) && asked.groups_skipped == 1);
+  const auto bare = MakeFile(Simple(kRows, false), {.page_rows = 90}), known = MakeFile(Simple(kRows, true), {.page_rows = 90, .exact = true});
+  for (const auto& [files, count] : {std::pair{std::vector{known}, kRows}, {std::vector{known, bare}, 2 * kRows}}) {
+    auto session = MakeSession(8);
+    const ScannedInParts scanned(session, files, 170);
+    session.RegisterQuery("t", scanned.query());
+    const auto asked = Ask(session, "SELECT count(*) AS a, count(s) AS b, min(id) AS c, max(id) AS d, max(s) AS e FROM t", 8);
+    CHECK(Rows(asked.table) == Lines{std::to_string(count) + "|" + std::to_string(count) + "|0|2999|t996"});
+    CHECK((asked.pages > 0) == (files.size() == 2) && asked.groups_skipped == 1 && ScannedInParts::Shared(*asked.table.profile()) == (files.size() == 2));
   }
 }
 

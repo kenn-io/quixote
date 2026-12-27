@@ -126,18 +126,17 @@ void DeltaLengthsNeedNoCopyOfTheText() {
 }
 
 void SeveralThreadsShareARowGroup() {
-  constexpr size_t kRows = 140'000;
+  constexpr size_t kRows = 4000;
   std::vector<int64_t> ids;
   std::vector<std::optional<std::string>> texts;
   int64_t bytes = 0;
   for (size_t i = 0; i < kRows; ++i) ids.push_back(static_cast<int64_t>(i)), texts.push_back(std::string(i % 13, 'x')), bytes += i < 100 ? 0 : static_cast<int64_t>(i % 13);
-  for (const auto coding : {Coding::Plain, Coding::EndsEarly}) {
+  for (const auto coding : {Coding::Plain, Coding::EndsEarly, Coding::DeltaLength}) {
     Session session(MakeTestRuntime({.cpu_threads = 8, .io_threads = 2}));
-    session.RegisterQuery("t", ScanParquet(session, {InMemory(MakeFile({Integers("i", ids), test::Texts("s", texts, coding)}, {.group_rows = kRows / 2, .page_rows = 1100}))}));
+    const ScannedInParts files(session, {MakeFile({Integers("i", ids), test::Texts("s", texts, coding)}, {.group_rows = kRows / 2, .page_rows = 90})}, 170);
+    session.RegisterQuery("t", files.query());
     const auto table = session.Sql("SELECT CAST(sum(octet_length(s)) AS BIGINT) AS n FROM t WHERE i >= 100").Collect({.max_contexts = 8, .profile = true});
-    CHECK(Rows(table) == Lines{std::to_string(bytes)});
-    const auto profile = *table.profile();
-    CHECK(std::ranges::any_of(profile.spans, [](const auto& span) { return span.name == "ParquetScan.RowRange"; }));
+    CHECK(Rows(table) == Lines{std::to_string(bytes)} && ScannedInParts::Shared(*table.profile()));
   }
 }
 
