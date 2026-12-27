@@ -1628,7 +1628,7 @@ def test_small_queries_have_a_verdict_of_their_own(
     status, comment = compare(beyond)
     assert status == "slower" and f"{headline}small queries slower (total no change)\n" in comment
     assert "% slower\n\n<details><summary>2 queries over 1,000 rows, in µs</summary>\n" in comment
-    assert "| join | 8 | 20.0 | no change | 50.0 | 3.6% slower |\n" in comment
+    assert "| join | 8 | 20.0 | no change | 50.0 | 2.4% slower |\n" in comment
     status, comment = compare(within)
     assert status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
     status, comment = compare(25.0)

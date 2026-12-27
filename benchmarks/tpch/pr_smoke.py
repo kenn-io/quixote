@@ -91,11 +91,11 @@ DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
 DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT = "16GiB"
 DEFAULT_CLICKBENCH_MAX_SPILL_BYTES = "64GiB"
 EXPECTED_CLICKBENCH_QUERIES = 43
-# Rounds of benchmarks/small_queries.py, one process for each side, and with how many threads. This takes half a minute.
-# Five builds of one source, with their code at other addresses, differed by at most 1.3% in 100 comparisons.
-SMALL_QUERY_ROUNDS = 15
+# Rounds of benchmarks/small_queries.py, one process for each side, and with how many threads. This takes about 20 seconds.
+# Four builds of one source, with their code at other addresses, differed by less than 1%.
+SMALL_QUERY_ROUNDS = 30
 SMALL_QUERY_THREADS = (1, 8)
-SMALL_QUERY_LIMIT_PCT = 3.0
+SMALL_QUERY_LIMIT_PCT = 2.0
 
 _DOCS_ONLY_FILES = frozenset({"LICENSE", "NOTICE", ".gitignore", ".gitattributes"})
 _DOCS_ONLY_PREFIXES = ("docs/", ".github/")

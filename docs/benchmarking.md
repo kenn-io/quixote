@@ -194,12 +194,12 @@ makes three more builds of each and judges by the mean over all of them.
 
 Large tables do not show what every query costs, however small it is. So the bot first runs
 `benchmarks/small_queries.py` with both builds in turns: five queries over 1,000 rows, planning
-and running apart, with one thread and with eight. A verdict needs a change of more than 3%.
-Builds of the same source differed by up to 1.3%. Two things would make that far more:
+and running apart, with one thread and with eight. A verdict needs a change of more than 2%.
+Builds of the same source differed by less than 1%. Two things would make that far more:
 
 - **Fast and slow cores.** One of these queries takes about a tenth of a millisecond or less, all of it
   on one kind of core or on the other. So they all get cores of one kind.
-- **A processor that speeds up.** Ours gets 40% faster after about 25 seconds of work. So the bot
+- **A processor that speeds up.** Ours gets 40% faster after about ten seconds of work. So the bot
   compares the two builds within each round, not their medians over all rounds.
 
 ## Answers and failures
