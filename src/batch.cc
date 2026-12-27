@@ -600,7 +600,7 @@ TableInputLease::~TableInputLease() {
 }
 
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check) {
+                  const Batch& input, bool check, std::span<const uint8_t> needed) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
 
@@ -620,6 +620,10 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   auto data = std::make_shared<BatchData>(budget, schema, input.num_rows(), std::span<const Column>{});
   data->columns.reserve(schema.fields.size());
   for (size_t i = 0; i < schema.fields.size(); ++i) {
+    if (!needed.empty() && !needed[i]) {
+      data->columns.emplace_back();
+      continue;
+    }
     auto column = import(import, Columns(input)[i]);
     if (check) ValidateColumn(schema.fields[i], input.num_rows(), column, false);
     data->columns.push_back(std::move(column));
