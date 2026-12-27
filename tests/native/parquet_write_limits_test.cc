@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -265,6 +266,25 @@ void PagesOfLongValues(Files& files) {
   }
 }
 
+// If all lists are empty, what is inside of them can have no buffer at all, as in an array of Arrow without elements.
+void ListsWithoutValues(Files& files) {
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1 << 20);
+  for (const auto& inner : {Type::Utf8, Type::List({"item", Type::Utf8, true, {}}), Type::Struct({{"a", Type::List({"item", Type::Utf8, true, {}}), true, {}}})}) {
+    const Schema schema{{{"x", Type::List({"item", inner, true, {}}), true, {}}}, {}};
+    auto offsets = detail::MutableBuffer::Allocate(budget, 3 * sizeof(int32_t));
+    std::memset(offsets.data(), 0, offsets.size());
+    detail::Column lists({}, {}, 0, 0, std::move(offsets).Freeze());
+    const std::function<detail::Column(const Type&)> without = [&](const Type& type) {
+      detail::Column column;
+      if (type.is_nested()) column.children = detail::NestedColumns::Make(budget, type, 0, [&](size_t i) { return without(type.fields()[i].type); });
+      return column;
+    };
+    lists.children = detail::NestedColumns::Make(budget, schema.fields[0].type, 0, [&](size_t) { return without(inner); });
+    files.Write(files.session.FromTable(Table::FromBatches(schema, {detail::MakeBatch(budget, schema, 2, std::span(&lists, 1))})), {});
+    CHECK(RowsOf(files.Scan().Collect()) == (std::vector<std::string>{"[]", "[]"}));
+  }
+}
+
 // With a sorted key, the limits tell a grouping which keys end inside of a row group. One that goes on in the next has to wait. The
 // engine only looks at this if the sum in the condition is the only aggregate.
 void SortedKeys(Files& files) {
@@ -296,6 +316,7 @@ int main() {
     RUN(NoUpperLimit(files));
     RUN(Pages(files));
     RUN(PagesOfLongValues(files));
+    RUN(ListsWithoutValues(files));
     RUN(SortedKeys(files));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

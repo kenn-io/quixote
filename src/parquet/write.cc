@@ -266,6 +266,7 @@ uint64_t LeafBytes(const Slice& slice, const ParquetLeaf& leaf) {
   auto begin = column->offset + slice.begin, end = begin + slice.count;
   for (const auto child : leaf.children) {
     if (type->has_list_offsets()) begin = StringOffset(*column, begin), end = StringOffset(*column, end);
+    if (begin == end) return 0;  // The columns inside can have no buffers then.
     type = &type->fields()[child].type;
     column = &column->children->columns[child];
     begin += column->offset, end += column->offset;
