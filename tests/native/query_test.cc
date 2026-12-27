@@ -2596,6 +2596,48 @@ void QuantilesOfGroups() {
   }
 }
 
+// Leave space for one column of three values and its bookkeeping. The
+// second column needs the space the partials of the first one occupied.
+void MergeCollectedWithinBudget() {
+  using namespace quixote::detail;
+  constexpr size_t bytes = 16 << 10, limit = 1 << 20;
+  const Schema schema{{{"s", Type::Utf8, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+  std::vector<Batch> batches;
+  for (char c : {'c', 'a', 'b'}) {
+    batches.push_back(BuildBatch(storage, schema, 1, [&](size_t column) {
+      const std::string text(bytes, column ? c + 3 : c);
+      return MakeStrings(storage, 1, 4, [&](size_t) -> StringValue { return text; });
+    }));
+  }
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, limit);
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  auto output = std::make_shared<OutputState>();
+  auto plan = std::make_shared<BoundPlan>(BindSelect(BindInput(schema), {Col("s").Median(), CountRows(), Col("t").Median()}));
+  const auto contexts = table.batches().size();
+  auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, contexts, limit).invoke;
+  size_t fed = 0;
+  auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+    if (fed < contexts) {
+      if (index != fed) return InvokeResult::Waiting;
+      invoke(state, index);
+      if (++fed == contexts) state.RestrictWorkingMemory(4 * bytes);
+      state.Wake();
+      return InvokeResult::Ready;
+    }
+    const auto result = output->table ? InvokeResult::Finished : invoke(state, index);
+    if (!output->table) return result;
+    state.Wake();
+    return InvokeResult::Finished;
+  }, {}, [output] { output->Fail(); }, contexts);
+  query->Wait();
+  CHECK(output->table && output->table->num_rows() == 1);
+  CHECK(StringAt(Columns(output->table->batches()[0])[0], 0) == std::string(bytes, 'b'));
+  CHECK(Values(*output->table, 1) == (std::vector<Cell>{3}));
+  CHECK(StringAt(Columns(output->table->batches()[0])[2], 0) == std::string(bytes, 'e'));
+}
+
 // The group already occupies 256 bytes. With a sample of two, 128 bytes more suffice
 // for the answer and the candidates, but cannot hold another copy of the group.
 void QuantileWithLittleScratch() {
@@ -4051,6 +4093,7 @@ int main() {
     RUN(BooleanLogicAndCheckedErrors());
     RUN(AggregateStages());
     RUN(QuantilesOfGroups());
+    RUN(MergeCollectedWithinBudget());
     RUN(QuantileWithLittleScratch());
     RUN(KeptRowsAndPairStatistics());
     RUN(MergedPairTotalsKeepLargeNumbers());

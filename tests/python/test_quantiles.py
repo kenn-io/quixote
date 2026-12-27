@@ -114,6 +114,48 @@ def test_quantiles_in_every_grouping_clause_match_duckdb(session, duck):
         check(session, duck, query)
 
 
+def test_quantiles_of_sliced_and_filtered_numbers(session):
+    # Unaligned Arrow values, with a different starting bit for the nullable column.
+    raw = pa.array([999, -25, 11, -2, 7, -4, 100, -999], pa.int32()).buffers()[1]
+    values = pa.Array.from_buffers(pa.int32(), 6, [None, pa.py_buffer(b"x" + raw.to_pybytes()).slice(1)], offset=1)
+    t = pa.record_batch({"g": [0, 0, 1, 1, 0, 1], "v": values,
+                         "w": pa.array([8, 9, 10, None, 101, None, 2, None, 7, 11], pa.int16()).slice(3, 6)})
+    aggregates = "median(v) AS m, quantile_disc(CAST(v AS SMALLINT), 0.5) AS d, median(w) AS n"
+    filtered = "WHERE v < 50 AND v <> 11"
+
+    def run(query):
+        return pa.table(session.sql(query, tables={"t": t}).collect()).to_pydict()
+
+    assert run(f"SELECT {aggregates} FROM t") == {"m": [2.5], "d": [-2], "n": [7]}
+    assert run(f"SELECT {aggregates} FROM t {filtered}") == {"m": [-3], "d": [-4], "n": [2]}
+    assert run(f"SELECT g, {aggregates} FROM t {filtered} GROUP BY g ORDER BY g") == {
+        "g": [0, 1], "m": [-14.5, 2.5], "d": [-25, -2], "n": [None, 2]}
+
+
+def test_median_and_ordered_text_across_partial_batches(session):
+    # Two long batches with an all-null batch between them, then a short tail.
+    a, b, c = (letter * 80 for letter in "abc")
+    strings = pa.chunked_array([[a] * 1000, [None] * 1000, [c] * 1000, [b]], type=pa.string())
+    session.register("strings", pa.table({"i": range(len(strings)), "s": strings}))
+    result = session.sql("""SELECT median(s) AS m, string_agg(s, '' ORDER BY i DESC) AS joined,
+                                   median(i) AS n FROM strings WHERE i <> 1""").collect()
+    assert pa.table(result).to_pydict() == {
+        "m": [b], "joined": [b + c * 1000 + a * 999], "n": [1500.5]}
+
+
+def test_median_fits_one_copy_and_the_selection_scratch(session):
+    # Start the two batches at different offsets. Both span several input steps.
+    values = pa.array(range(80003), pa.int64())
+    chunks = pa.chunked_array([values.slice(40002), values.slice(1, 40001)])
+    session.register("parts", pa.table({"v": chunks}))
+    query = session.sql("SELECT median(v) AS m, quantile_disc(v, 1) AS top, count(*) AS n FROM parts")
+    result = query.collect(memory_limit="1 MiB", profile=True)
+    assert pa.table(result).to_pydict() == {"m": [40001.5], "top": [80002], "n": [80002]}
+    rows = {op["name"]: (op["rows_in"], op["rows_out"]) for op in result.profile.operators}
+    assert rows["TableScan"] == (80002, 80002)
+    assert rows["GroupBy"] == (80002, 1)
+
+
 def test_a_fraction_selects_by_its_decimal_value(session):
     """0.55 of 100 values is 55 of them, although 0.55 * 100 is above 55 in floating point."""
     values = pa.table({"v": pa.array(range(1, 101), pa.int64())})

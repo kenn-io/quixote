@@ -525,6 +525,7 @@ void AccumulateMoments(const Type& type, const Vector& v, uint64_t rows, Selecti
 }  // namespace
 
 bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  if (e.op == Op::Collect) return CollectNumbers(e.left->type, v, rows, selection, to);
   if (e.op == Op::CoMoments) return AddPairs(e, v, rows, selection, to), true;
   if (IsVariance(e.op)) return AccumulateMoments(e.left->type, v, rows, selection, to), true;
   // By value, here and below: the loops write to memory that a compiler cannot tell from what is behind a reference.

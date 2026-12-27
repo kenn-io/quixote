@@ -48,6 +48,8 @@ inline bool Collects(const Vector& values, uint64_t row) {
   return IsValid(condition, row) && ReadLane(condition, row) != 0;
 }
 void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr::string& out);
+// Collects a batch of numbers if they are already in their stored representation.
+bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selection selection, const RowStates& to);
 // Appends the state that a StoresBytes aggregate has after this row alone.
 void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out);
 // Adds one row, or the bytes of another state, to the state of a StoresBytes aggregate that already

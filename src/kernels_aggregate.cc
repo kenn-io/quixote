@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <limits>
 #include <tuple>
 
@@ -261,10 +262,8 @@ bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
   return true;
 }
 
-uint64_t CountColumn(const Column& col, uint64_t begin, uint64_t count, Selection selection) {
-  if (!col.validity.size()) return selection ? selection->size() : count;
-  const auto* valid = reinterpret_cast<const uint8_t*>(col.validity.data());
-  const auto offset = col.offset + begin;
+uint64_t CountPresent(const uint8_t* valid, uint64_t offset, uint64_t count, Selection selection) {
+  if (!valid) return selection ? selection->size() : count;
   uint64_t total = 0;
   if (selection) {
     for (auto row : *selection) total += bits::GetBit(valid, offset + row);
@@ -278,9 +277,78 @@ uint64_t CountColumn(const Column& col, uint64_t begin, uint64_t count, Selectio
 }
 }  // namespace
 
+bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selection selection, const RowStates& to) {
+  if (type.has_byte_offsets() || type.is_nested() || !values.values) return false;
+  if (!rows) return true;
+  const auto width = VisitCollectedType(type, [](auto value) { return sizeof(value); });
+  const auto copy = [&]<size_t Width>() {
+    // Computed narrow values can occupy 64 bits. A decimal in 128 bits may
+    // need an overflow check before it can be stored in 64.
+    if (width != Width) return false;
+    auto& stored = to.storage.strings;
+    const auto bytes = [&](Accumulator& state) -> std::pmr::string& {
+      if (!state.count) {
+        state.sum = stored.size();
+        stored.emplace_back();
+      }
+      return stored[state.sum];
+    };
+    const auto* data = reinterpret_cast<const char*>(values.values) + values.offset * Width;
+    if (to.ids) {
+      const bool prefetch = stored.size() >= kLargeGrouping;
+      for (uint64_t r = 0; r < rows; ++r) {
+        if (prefetch) PrefetchStored(to.states, to.stride, to.storage, {to.ids, rows}, r);
+        const auto row = selection ? (*selection)[r] : r;
+        if (!IsValid(values, row)) continue;
+        auto& state = to.states[to.ids[r] * to.stride];
+        bytes(state).append(data + row * Width, Width);
+        ++state.count;
+      }
+    } else {
+      // Size the partial once, including only rows that contribute.
+      const auto n = CountPresent(values.validity, values.offset, rows, selection);
+      if (!n) return true;
+      auto& out = bytes(*to.states);
+      if (!selection && n == rows) out.append(data, n * Width);
+      else {
+        const auto begin = out.size();
+        out.resize(begin + n * Width);
+        auto* next = out.data() + begin;
+        VisitPresent(values, rows, selection, [&](uint64_t row) {
+          std::memcpy(next, data + row * Width, Width);
+          next += Width;
+        });
+      }
+      to.states->count += n;
+    }
+    return true;
+  };
+  switch (values.kind) {
+    case Vector::Int8: case Vector::UInt8: return copy.template operator()<1>();
+    case Vector::Int16: case Vector::UInt16: return copy.template operator()<2>();
+    case Vector::Integers32: case Vector::UInt32: return copy.template operator()<4>();
+    case Vector::Integers: case Vector::UInt64: case Vector::Decimal64: return copy.template operator()<8>();
+    case Vector::Decimal128: return copy.template operator()<16>();
+    default: return false;
+  }
+}
+
+size_t CollectedColumnWidth(const BoundExpr& aggregate, const Table& table) {
+  if (aggregate.op != Op::Collect || aggregate.left->op != Op::Column) return 0;
+  const auto& type = aggregate.left->type;
+  if (type.has_byte_offsets() || type.is_nested()) return 0;
+  const auto width = VisitCollectedType(type, [](auto value) { return sizeof(value); });
+  if (width * 8 != ValueBitWidth(type)) return 0;
+  for (const auto& batch : table.batches()) {
+    const auto& col = Columns(batch)[aggregate.left->column];
+    if (col.validity.size() || col.value_width) return 0;
+  }
+  return width;
+}
+
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
-    std::span<Accumulator> state, std::span<DecimalSum> decimals) {
+    std::span<Accumulator> state, std::span<DecimalSum> decimals, std::span<MutableBuffer> collected) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   if (!rows) return;
@@ -302,8 +370,17 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     if (expr.left->op == Op::Column) {
       const auto& col = input[expr.left->column];
       const auto& type = expr.left->type;
+      if (expr.op == Op::Collect && !collected.empty() && collected[c].size()) {
+        const auto width = ValueBitWidth(type) / 8;
+        assert(!selection && (scratch.place + begin + count) * width <= collected[c].size());
+        std::memcpy(collected[c].data() + (scratch.place + begin) * width,
+                    col.values.data() + (col.offset + begin) * width, count * width);
+        state[c].count += count;
+        continue;
+      }
       if (expr.op == Op::Count) {
-        state[c].count += CountColumn(col, begin, count, selection);
+        const auto* valid = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+        state[c].count += CountPresent(valid, col.offset + begin, count, selection);
         continue;
       }
       if (expr.op == Op::Avg && type.integer_bits() == 64 && rows <= UINT32_MAX) {
@@ -445,7 +522,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
-    const QueryState* query) {
+    const QueryState* query, std::span<MutableBuffer> collected) {
   return BuildBatch(budget, plan.schema, 1, [&](size_t c) {
     const auto sum = plan.values[c]->op == Op::Sum;
     const bool valid = !sum || state[c].count != 0;
@@ -462,6 +539,10 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
       });
     }
     if (expr.type.has_byte_offsets()) {
+      if (expr.op == Op::Collect && state[c].count && !collected.empty()) {
+        const int64_t offsets[] = {0, static_cast<int64_t>(collected[c].size())};
+        return Column{std::move(collected[c]).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets))), 8};
+      }
       return MakeStrings(budget, 1, expr.type.offset_width(), [&](size_t) -> StringValue {
         return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
       });
