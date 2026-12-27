@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +35,7 @@ struct PageColumn {
 struct PageLayout {
   size_t group_rows = SIZE_MAX, page_rows = SIZE_MAX;
   bool version_2 = false;
+  bool text_sizes = false;  // Whether the footer says how many bytes the texts of each row group have.
   std::optional<Schema> arrow = {};  // What the footer says about the types, as Arrow writers do. It tells 64-bit offsets.
 };
 
@@ -173,6 +175,8 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
       const size_t coded_end = coding == Coding::EndsEarly ? begin + (pages + 1) / 2 * step : coded ? end : begin;
       format::ColumnMetaData meta;
       std::map<std::string, uint64_t> entries;
+      std::set<format::Encoding::type> encodings;
+      if (nullable) encodings.insert(format::Encoding::RLE);
       unsigned width = 0;
       if (coded) {
         std::vector<std::string> texts;
@@ -180,6 +184,7 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
           if (values[i] && entries.emplace(*values[i], texts.size()).second) texts.push_back(*values[i]);
         width = std::max(1u, static_cast<unsigned>(std::bit_width(texts.size() - !texts.empty())));
         const auto body = Encode(texts, Coding::Plain, byte_array);
+        encodings.insert(format::Encoding::PLAIN);
         auto header = Header(format::PageType::DICTIONARY_PAGE, body.size());
         format::DictionaryPageHeader page;
         page.__set_num_values(static_cast<int32_t>(texts.size()));
@@ -203,6 +208,7 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
         const auto encoding = row < coded_end ? format::Encoding::RLE_DICTIONARY : coding == Coding::DeltaLength ? format::Encoding::DELTA_LENGTH_BYTE_ARRAY
                             : coding == Coding::DeltaBytes ? format::Encoding::DELTA_BYTE_ARRAY : format::Encoding::PLAIN;
         const auto body = row < coded_end ? static_cast<char>(width) + Packed(numbers, width) : Encode(texts, coded ? Coding::Plain : coding, byte_array);
+        encodings.insert(encoding);
         const auto present = nullable ? Packed(levels, 1) : "";
         if (layout.version_2) {
           auto header = Header(format::PageType::DATA_PAGE_V2, present.size() + body.size());
@@ -230,7 +236,14 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
         }
       }
       meta.__set_type(type.type);
-      meta.__set_encodings({format::Encoding::PLAIN, format::Encoding::RLE_DICTIONARY, format::Encoding::RLE});
+      meta.__set_encodings({encodings.begin(), encodings.end()});
+      if (layout.text_sizes && byte_array) {
+        int64_t bytes = 0;
+        for (size_t i = begin; i < end; ++i) bytes += static_cast<int64_t>(values[i] ? values[i]->size() : 0);
+        format::SizeStatistics sizes;
+        sizes.__set_unencoded_byte_array_data_bytes(bytes);
+        meta.__set_size_statistics(sizes);
+      }
       meta.__set_path_in_schema({type.name});
       meta.__set_codec(format::CompressionCodec::UNCOMPRESSED);
       meta.__set_num_values(static_cast<int64_t>(end - begin));
