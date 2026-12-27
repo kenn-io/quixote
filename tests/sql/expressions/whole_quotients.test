@@ -208,6 +208,44 @@ k int64  a utf8
 3        18446744073709551
 4        1844674407370955
 
+# A column that starts as NULL takes its values, and what they are, from the last part.
+foreach start "SELECT 1, NULL, NULL" "VALUES (1, NULL, NULL)"
+
+# DuckDB makes an INTEGER of the NULL.
+skipif duckdb
+query
+WITH RECURSIVE r(k, x, y) AS (${start} UNION ALL SELECT k + 1, 18446744073709551616 + k, x // 10 FROM r WHERE k < 4) SELECT k, (x // 10)::VARCHAR AS a, y::VARCHAR AS y FROM r ORDER BY k
+----
+k int64  a utf8               y utf8
+1        NULL                 NULL
+2        1844674407370955161  NULL
+3        1844674407370955161  1844674407370955161
+4        1844674407370955161  1844674407370955161
+
+# DuckDB makes an INTEGER of the NULL.
+skipif duckdb
+query
+WITH RECURSIVE r(k, x, y) AS (${start} UNION ALL SELECT k + 1, 5::DECIMAL(5, 0), x // 2 FROM r WHERE k < 4) SELECT k, x // 2 AS a, y FROM r ORDER BY k
+----
+k int64  a float64  y float64
+1        NULL       NULL
+2        2.5        NULL
+3        2.5        2.5
+4        2.5        2.5
+
+# DuckDB makes an INTEGER of the NULL.
+skipif duckdb
+query
+WITH RECURSIVE r(k, x, y) AS (${start} UNION ALL SELECT k + 1, y, 5::DECIMAL(5, 0) FROM r WHERE k < 4) SELECT k, x // 2 AS a, y // 2 AS b FROM r ORDER BY k
+----
+k int64  a float64  b float64
+1        NULL       NULL
+2        NULL       2.5
+3        2.5        2.5
+4        2.5        2.5
+
+endloop
+
 query
 SELECT ((SELECT max(u - b) FROM n) // 10)::VARCHAR AS a, ((SELECT 18446744073709551616) // 10)::VARCHAR AS b
 ----

@@ -4544,22 +4544,42 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     if (rows.columns[i].untyped_null) nulls.push_back(i);
   if (!nulls.empty() && !st.inferred_params) {
     for (const auto i : nulls) rows.columns[i].untyped_null = false;  // the rounds can put values there
+    std::vector<bool> whole;  // ColumnRef::whole for what `plan` has found
     const auto plan = [&](const std::vector<Type>& given) {
       for (size_t i = 0; i < nulls.size(); ++i) rows.columns[nulls[i]].type = given[i];
       std::vector<Type> found;
+      whole.clear();
       (void)detail::QueryAccess::Iterate(seed(), [&](const Query& working) {
         const auto planned = plan_last(working);
         RequireSameColumnCount(first, planned, op->pos);
-        for (const auto i : nulls) found.push_back(planned.columns[i].type);
+        for (const auto i : nulls) {
+          found.push_back(planned.columns[i].type);
+          whole.push_back(IsWhole(planned.columns[i].type, planned.columns[i].whole));
+        }
         return working;
       }, false);
       return found;
+    };
+    // A NULL fits to whole numbers. A column stays whole until the last part gives it something else. That can change the
+    // type of a division, and so of another column.
+    const auto infer = [&] {
+      for (const auto i : nulls) rows.columns[i].whole = true;
+      for (;;) {
+        auto types = TypesOfNulls(st, nulls.size(), plan);
+        const auto depends = [](const Type& type) { return type.id() == TypeId::Decimal128 || type.is_nested(); };
+        if (!types || std::ranges::none_of(*types, depends)) return types;
+        (void)plan(*types);
+        bool changed = false;
+        for (size_t i = 0; i < nulls.size(); ++i)
+          if (depends((*types)[i]) && !whole[i]) changed |= std::exchange(rows.columns[nulls[i]].whole, false);
+        if (!changed) return types;
+      }
     };
     std::optional<std::vector<Type>> types;
     std::optional<EngineError> error;
     std::exception_ptr as_thrown;
     try {
-      types = TypesOfNulls(st, nulls.size(), plan);
+      types = infer();
     } catch (const EngineError& e) {
       error = e;
       as_thrown = std::current_exception();
