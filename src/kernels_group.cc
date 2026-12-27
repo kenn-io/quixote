@@ -6,6 +6,7 @@
 #include "kernels_output.h"
 #include "grouping.h"
 #include "string_ops_view.h"
+#include <cassert>
 
 namespace quixote::detail {
 namespace {
@@ -380,6 +381,8 @@ bool Rises(const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
 // The group of each row, in the first of `work.ids`.
 void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
              uint64_t count, Selection selection, GroupState& groups) {
+  // Groups that moved to arrays over the range of the keys come back with other numbers. See SmallKeys::Forget().
+  assert(groups.scratch.small_keys.groups.empty() || !groups.DistinctWords());
   if (groups.Appending() || Rises(plan, input, begin, count, selection) ||
       !MapSmallKeys(scratch, plan, input, begin, count, selection, groups, LookUp))
     return LookUp(scratch, plan, input, begin, count, selection, groups);
