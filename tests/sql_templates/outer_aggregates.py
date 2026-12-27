@@ -1,31 +1,10 @@
-"""Subqueries that read an aggregate or a computed group key of the query around them, compared with DuckDB."""
-import duckdb
-import pyarrow as pa
-import pytest
+"""Subqueries that read an aggregate or a computed group key of the query around them. tests/sql/subqueries/outer_aggregates.test has
+what is refused."""
 
-import quixote as qe
-
-T = pa.table({"id": range(1, 11), "g": [1, 1, 2, 2, 2, None, 3, 3, None, 4], "h": ["a", "b", "a", "a", None, "b", "b", "b", "a", "c"],
-              "v": [5, 7, 1, None, 9, 4, None, None, 12, 3]})
-S = pa.table({"s": [{"a": 1, "b": 2}, {"a": 1, "b": 9}, {"a": 2, "b": 4}, {"a": 7, "b": 5}, None], "v": [1, 2, 3, 4, 5]})
-F = pa.table({"s": [{"a": 1}, {"a": 1}, {"a": 10}], "a": [10, 1, 3]})
-U = pa.table({"g": [0, 1, 1, 2, 2, None, 3, 5], "h": ["a", "a", "b", "b", None, "a", "c", "b"], "v": [3, 12, 5, 7, 10, 4, 16, 0]})
-
-
-@pytest.fixture(scope="module")
-def connections():
-    with qe.Session() as session, duckdb.connect() as duck:
-        for connection in (session, duck):
-            for name, table in (("t", T), ("u", U), ("st", S), ("f", F), ("none", T.slice(0, 0))):
-                connection.register(name, table)
-        yield session, duck
-
-
-def compare(connections, sql):
-    session, duck = connections
-    rows = pa.table(session.sql(sql).collect())
-    assert sorted(zip(*rows.to_pydict().values()), key=repr) == sorted(duck.execute(sql).fetchall(), key=repr)
-
+SETUP = {
+    "t": ({"id": "BIGINT", "g": "BIGINT", "h": "VARCHAR", "v": "BIGINT"},
+          [(1, 1, "a", 5), (2, 1, "b", 7), (3, 2, "a", 1), (4, 2, "a", None), (5, 2, None, 9), (6, None, "b", 4), (7, 3, "b", None), (8, 3, "b", None), (9, None, "a", 12), (10, 4, "c", 3)]),
+    "u": ({"g": "BIGINT", "h": "VARCHAR", "v": "BIGINT"}, [(0, "a", 3), (1, "a", 12), (1, "b", 5), (2, "b", 7), (2, None, 10), (None, "a", 4), (3, "c", 16), (5, "b", 0)])}
 
 CONDITIONS = [
     "EXISTS (SELECT 1 FROM u WHERE u.v > sum(t.v))",
@@ -60,18 +39,8 @@ CONDITIONS = [
     "EXISTS (SELECT 1 FROM (SELECT sum(t.v) AS v, u.g FROM u) q WHERE v > 9 AND q.g = count(t.id))",
     "(SELECT max(v) FROM (SELECT sum(t.v) + u.g AS v FROM u UNION ALL SELECT 7) q) > 8",
 ]
-
-
-@pytest.mark.parametrize("condition", CONDITIONS)
-def test_aggregates(connections, condition):
-    for keys in ("t.h", "t.g, t.h", "t.g % 2", "ROLLUP (t.h)"):
-        compare(connections, f"SELECT count(*) AS n, sum(t.v) AS s, min(t.h) AS h FROM t GROUP BY {keys} HAVING {condition}")
-        compare(connections, f"SELECT count(*) AS n, sum(t.v) AS s, {condition} AS c FROM t GROUP BY {keys}")
-    compare(connections, f"SELECT count(*) AS n FROM t HAVING {condition}")
-    compare(connections, f"SELECT count(*) AS n FROM none AS t HAVING {condition}")
-
-
-@pytest.mark.parametrize("key, condition", [
+# The key of the groups, and a condition that reads it.
+KEYS = [
     ("t.g % 2", "EXISTS (SELECT 1 FROM u WHERE u.g = t.g % 2)"),
     ("t.g % 2", "EXISTS (SELECT 1 FROM u WHERE u.g > t.g % 2 AND u.v > sum(t.v))"),
     ("t.g % 2", "(SELECT max(u.v) FROM u WHERE u.g = g % 2) > 4"),
@@ -79,22 +48,8 @@ def test_aggregates(connections, condition):
     ("t.g + 1, t.h", "(SELECT count(*) FROM (SELECT u.v FROM u WHERE u.g = t.g + 1 AND u.h = t.h) q) = 0"),
     ("CASE WHEN t.v > 4 THEN 1 ELSE 0 END", "(SELECT sum(u.v) FROM u WHERE u.g > CASE WHEN t.v > 4 THEN 1 ELSE 0 END) > 40"),
     ("ROLLUP (t.g % 2, t.h)", "(SELECT count(*) FROM u WHERE u.g = t.g % 2 OR u.h = t.h) < 4"),
-])
-def test_computed_keys(connections, key, condition):
-    compare(connections, f"SELECT count(*) AS n, sum(t.v) AS s FROM t GROUP BY {key} HAVING {condition}")
-    compare(connections, f"SELECT count(*) AS n, sum(t.v) AS s, {condition} AS c FROM t GROUP BY {key}")
-
-
-# With u, and with a table that has only one column, whose name is not the one of the field.
-@pytest.mark.parametrize("table", ["u", "(SELECT g FROM u)", "(SELECT g, g + 1 AS a FROM u)"])
-@pytest.mark.parametrize("key", ["s.a", "st.s.a", "s.a % 2", "s"])
-def test_fields_of_a_struct(connections, key, table):
-    field = key if key != "s" else "s.a"
-    compare(connections, f"SELECT {field} AS k, sum(v) AS n FROM st GROUP BY {key} HAVING EXISTS (SELECT 1 FROM {table} q WHERE q.g = {field})")
-    compare(connections, f"SELECT {field} AS k, (SELECT count(*) FROM {table} q WHERE q.g < {field} AND q.g < sum(s.b)) AS n FROM st GROUP BY {key}")
-
-
-@pytest.mark.parametrize("query", [
+]
+PLACES = [
     # The aggregate makes a group of all rows.
     "SELECT (SELECT count(*) FROM u WHERE u.v > sum(t.v) / 10) AS c FROM t",
     "SELECT (SELECT sum(t.v)) AS s FROM t",
@@ -125,18 +80,9 @@ def test_fields_of_a_struct(connections, key, table):
     # A derived table that reads a key and an aggregate.
     "SELECT t.g FROM t GROUP BY t.g HAVING min(t.v) <= (SELECT sum(x) FROM (SELECT u.v AS x FROM u WHERE u.g = t.g AND u.v < sum(t.v) UNION ALL SELECT 1) q)",
     "SELECT t.h FROM t GROUP BY t.h HAVING max(t.v) > (SELECT max(n) FROM (SELECT u.g, count(*) AS n FROM u WHERE u.h = t.h AND u.v <= sum(t.v) GROUP BY u.g) q)",
-])
-def test_places(connections, query):
-    compare(connections, query)
-
-
-def test_order(connections):
-    session, duck = connections
-    query = "SELECT t.h FROM t GROUP BY t.h ORDER BY (SELECT count(*) FROM u WHERE u.v > sum(t.v)) DESC, t.h"
-    assert pa.table(session.sql(query).collect())["h"].to_pylist() == [h for h, in duck.execute(query).fetchall()]
-
-
-@pytest.mark.parametrize("query", [
+    "SELECT t.h FROM t GROUP BY t.h ORDER BY (SELECT count(*) FROM u WHERE u.v > sum(t.v)) DESC, t.h",
+]
+FIELDS = [
     # An output without an alias has the name of the field, but no clause can mean it by that name. The other a is the column.
     "SELECT s.a, a FROM f GROUP BY s.a, a HAVING EXISTS (SELECT s.a FROM u WHERE a = 10)",
     "SELECT s.a, a, (SELECT s.a FROM u WHERE a = 10 LIMIT 1) AS r FROM f GROUP BY s.a, a",
@@ -145,26 +91,34 @@ def test_order(connections):
     "SELECT s.a, a, (SELECT max(a) FROM (SELECT s.a FROM u WHERE a = 10 UNION ALL SELECT s.a + 5) q) AS r FROM f GROUP BY s.a, a",
     # One that the query gives can be meant.
     "SELECT s.a, a, (SELECT s.a AS b FROM u WHERE b = 10 LIMIT 1) AS r FROM f GROUP BY s.a, a",
-])
-def test_names_of_fields(connections, query):
-    compare(connections, query)
+    'SELECT (SELECT max("sum(t.v)") FROM (SELECT sum(t.v) FROM u) q) AS m FROM t',
+    "SELECT s.a, (SELECT max(a) FROM (SELECT s.a FROM u) q) AS m FROM st GROUP BY s.a",
+]
 
 
-def test_names_of_columns(connections):
-    compare(connections, "SELECT (SELECT max(\"sum(t.v)\") FROM (SELECT sum(t.v) FROM u) q) AS m FROM t")
-    compare(connections, "SELECT s.a, (SELECT max(a) FROM (SELECT s.a FROM u) q) AS m FROM st GROUP BY s.a")
+def write(file):
+    for name, (columns, rows) in SETUP.items():
+        file.table(name, columns, rows)
+    file.statement("CREATE TABLE none AS SELECT * FROM t WHERE false")
+    file.statement("CREATE TABLE st AS SELECT s, v FROM (VALUES ({'a': 1::BIGINT, 'b': 2::BIGINT}, 1::BIGINT), ({'a': 1, 'b': 9}, 2), ({'a': 2, 'b': 4}, 3), ({'a': 7, 'b': 5}, 4), (NULL, 5)) AS q(s, v)")
+    file.statement("CREATE TABLE f AS SELECT s, a FROM (VALUES ({'a': 1::BIGINT}, 10::BIGINT), ({'a': 1}, 1), ({'a': 10}, 3)) AS q(s, a)")
+    for condition in CONDITIONS:
+        for keys in ("t.h", "t.g, t.h", "t.g % 2", "ROLLUP (t.h)"):
+            file.query(f"SELECT count(*) AS n, sum(t.v) AS s, min(t.h) AS h FROM t GROUP BY {keys} HAVING {condition}")
+            file.query(f"SELECT count(*) AS n, sum(t.v) AS s, {condition} AS c FROM t GROUP BY {keys}")
+        for table in ("t", "none AS t"):
+            file.query(f"SELECT count(*) AS n FROM {table} HAVING {condition}")
+    for key, condition in KEYS:
+        file.query(f"SELECT count(*) AS n, sum(t.v) AS s FROM t GROUP BY {key} HAVING {condition}")
+        file.query(f"SELECT count(*) AS n, sum(t.v) AS s, {condition} AS c FROM t GROUP BY {key}")
+    # With u, and with a table that has only one column, whose name is not the one of the field.
+    for one in file.all(table=["u", "(SELECT g FROM u)", "(SELECT g, g + 1 AS a FROM u)"], key=["s.a", "st.s.a", "s.a % 2", "s"]):
+        table, key = one["table"], one["key"]
+        field = key if key != "s" else "s.a"
+        file.query(f"SELECT {field} AS k, sum(v) AS n FROM st GROUP BY {key} HAVING EXISTS (SELECT 1 FROM {table} q WHERE q.g = {field})")
+        file.query(f"SELECT {field} AS k, (SELECT count(*) FROM {table} q WHERE q.g < {field} AND q.g < sum(s.b)) AS n FROM st GROUP BY {key}")
+    for query in [*PLACES, *FIELDS]:
+        file.query(query)
 
 
-@pytest.mark.parametrize("query, kind, message", [
-    ("SELECT t.h FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.v > sum(t.v))", NotImplementedError, "belongs to the outer query"),
-    ("SELECT t.id FROM t WHERE EXISTS (SELECT max(t.v) FROM u WHERE u.g = t.g)", NotImplementedError, "belongs to the outer query"),
-    ("SELECT t.h FROM t GROUP BY t.h HAVING (SELECT count(*) FILTER (WHERE max(u.v) > 3) FROM u) > 1", ValueError, "not allowed in FILTER"),
-    ("SELECT t.h FROM t, LATERAL (SELECT sum(t.v) AS s FROM u) l", NotImplementedError, "belongs to the outer query"),
-    ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE u.v = t.v)", ValueError, "must appear in the GROUP BY clause"),
-    ("SELECT s.a FROM st GROUP BY s.a HAVING EXISTS (SELECT 1 FROM u WHERE u.v = s.b)", ValueError, "'s.b' must appear in the GROUP BY clause"),
-    ("SELECT t.id, (SELECT count(*) FROM u WHERE u.v > sum(t.v)) FROM t", ValueError, "must appear in the GROUP BY clause"),
-    ("SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE sum(u.v) > 3)", ValueError, "'sum' is not allowed here"),
-])
-def test_what_is_refused(connections, query, kind, message):
-    with pytest.raises(kind, match=message):
-        connections[0].sql(query)
+FILES = {"places": write}

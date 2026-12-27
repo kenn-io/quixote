@@ -15,13 +15,14 @@ import itertools
 import math
 from pathlib import Path
 import random
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import quote, rows_of  # noqa: E402
 
-TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "list_search"]
+TEMPLATES = ["integers", "set_operations", "outer_joins", "outer_values", "outer_aggregates", "list_search", "aggregates"]
 MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 
@@ -38,6 +39,12 @@ def literal(value):
     if isinstance(value, float) and not math.isfinite(value):
         return f"'{value}'"
     return "'" + value.replace("'", "''") + "'" if isinstance(value, str) else text(value)
+
+
+def without_parentheses(sql):
+    while (shorter := re.sub(r"\([^()]*\)", "", sql)) != sql:
+        sql = shorter
+    return sql
 
 
 def differ(names):
@@ -68,7 +75,7 @@ class File:
 
     def query(self, sql, names=None, rows=None):
         """Without rows, the answer is that of DuckDB. `names` are the names and types of the columns, if DuckDB has others."""
-        ordered = "ORDER BY" in sql.rsplit(")", 1)[-1]
+        ordered = "ORDER BY" in without_parentheses(sql)
         if rows is None and self.duckdb:
             answer = self.duckdb.sql(sql)
             wide = [kind == "HUGEINT" for kind in answer.types]
