@@ -99,6 +99,7 @@ class Mover {
   Rebuilt RebuildShared(const TreePtr<Input>& input) {
     const auto& side = shared_.at(input->shared.get());
     auto schema = input->schema;
+    for (size_t c = 0; c < side.moved.size(); ++c) schema.fields[c].nullable |= side.moved[c] != nullptr;
     for (const auto& field : side.child.plan->schema.fields | std::views::drop(side.had)) schema.fields.push_back(field);
     auto columns = Columns(side, schema, 0, false);
     return {std::make_shared<Input>(std::move(schema), input->shared), std::move(columns)};
@@ -140,7 +141,12 @@ class Mover {
     const size_t more = new_left_fields.size() - left_columns;
     const bool left_nulls = type == JoinType::Right || type == JoinType::Full, right_nulls = type == JoinType::Left || type == JoinType::Full;
     // The columns of both sides, where the new ones follow those of their side.
+    const auto mark = [](Schema& schema, const Side& side, size_t first) {
+      for (size_t c = 0; c < side.moved.size(); ++c) schema.fields[first + c].nullable |= side.moved[c] != nullptr;
+    };
     const auto widen = [&](Schema both) {
+      mark(both, left, 0);
+      mark(both, right, left_columns);
       auto left_new = new_left_fields | std::views::drop(left_columns);
       for (size_t i = 0; i < more; ++i) {
         auto field = left_new[i];
@@ -153,7 +159,8 @@ class Mover {
       }
       return both;
     };
-    const auto append = [](Schema one, const Side& side) {
+    const auto append = [&](Schema one, const Side& side) {
+      mark(one, side, 0);
       for (const auto& field : side.child.plan->schema.fields | std::views::drop(side.had)) one.fields.push_back(field);
       return one;
     };

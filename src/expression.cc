@@ -1042,6 +1042,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (child.field.type.is_nested() && node.op != Op::Count && node.op != Op::AnyValue &&
           !StoresBytes(node.op) && node.op != Op::KeepNumber && node.op != Op::ListAgg && node.op != Op::FirstKept)
         throw EngineError(ErrorCode::Type, "nested aggregation supports count, any_value, first, arg_min, arg_max and list");
+      if (node.op == Op::Sum && child.field.type == Type::Boolean) {  // the number of rows with true
+        BoundExpr number{Op::Cast, Type::Int8, child.field.nullable};
+        number.left = child.expr;
+        child.expr = std::make_shared<BoundExpr>(std::move(number));
+        child.field.type = Type::Int8;
+      }
       if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
       }
