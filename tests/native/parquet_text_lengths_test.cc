@@ -85,7 +85,11 @@ void LengthsInAStreamAndANewFile() {
           streamed.push_back(column.validity.size() && !(std::to_integer<unsigned>(column.validity.data()[at / 8]) >> (at % 8) & 1) ? "null" : std::to_string(value));
         }
       CHECK(streamed == expected);
-      const auto written = Indexed(query.Collect(), 300, 100);
+      // Straight from the scan into the new file, without a table between them.
+      const auto folder = MakeTestDirectory("quixote-lengths");
+      WriteParquet(query, (folder / "n.parquet").string(), {.row_group_rows = 300, .page_rows = 100});
+      const auto written = Load(folder / "n.parquet");
+      std::filesystem::remove_all(folder);
       CHECK(Rows(ScanParquet(session, {InMemory(written)}).Collect()) == expected);
     }
   }
