@@ -64,6 +64,15 @@ def test_the_remainder_has_the_sign_of_the_number():
         assert pa.table(query.select(v.modulo(3).alias("a"), v.modulo(-3).alias("b")).collect()).to_pydict() == {"a": [-1, 1, None], "b": [-1, 1, None]}
 
 
+def test_an_element_of_a_list():
+    v = qe.col("v")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.table({"v": [[1, 2], [], None]}))
+        assert pa.table(query.select(v.list_element(0).alias("a"), v.list_element(-1).alias("b")).collect()).to_pydict() == {"a": [1, None, None], "b": [2, None, None]}
+        with pytest.raises(TypeError):
+            v.list_element("0")
+
+
 def test_python_frames():
     t = pa.table({"id": [1, 2, 3, 4, 5], "k": [1, 1, 2, 4, 7], "v": [10, None, 30, 40, 50],
                   "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1), date(2024, 3, 7), date(2024, 5, 1)],
