@@ -176,12 +176,12 @@ int64_t TimeFor(const detail::ActiveStatement& active) {
 }
 }  // namespace
 
-StatementState::StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us)
-    : StatementState(active, detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
+StatementState::StatementState(const detail::ActiveStatement& active, size_t text_size, std::optional<int64_t> time_us)
+    : StatementState(active, text_size, detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
 
-StatementState::StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog,
+StatementState::StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
-    : active(active), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
+    : active(active), text_size(text_size), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
       reads(active.Reads() ? active.Reads() : &own_reads_), given_time_(time_us.has_value()), own_reads_{this->time_us} {
   reads->hosts.push_back(this->catalog.hosts);
   previous_reads_ = active.SetReads(reads);
@@ -649,6 +649,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
+  st.plan_work.AllowText(v.sql.size());  // for each use, because each is planned
   Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->statement.body));
   const auto names = NamesOfReference(v.column_aliases, col_aliases);
   std::vector<ColumnRef> cols;
@@ -4873,7 +4874,7 @@ namespace {
 Query PlanAs(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
              const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
              const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
-  StatementState statement(active, statement_time_us);
+  StatementState statement(active, stmt.source_text.size(), statement_time_us);
   const auto cached = CachedResolver(resolver);
   PlannerState st{session, statement, tables, params};
   st.table_resolver = cached ? &cached : nullptr;
@@ -4956,14 +4957,14 @@ void InferNullTypesAs(const detail::ActiveStatement& active, const Session& sess
     return with;
   };
   bool stopped = false;
-  StatementState statement(active);
+  StatementState statement(active, stmt.source_text.size());
   auto found = typed(PlanForTypesAs(statement, session, stmt, tables, {}, &known, resolver, &stopped));
   if (stopped) {
     // A few correct statements come here too, and work with INTEGER. If this one does not, there is a mistake in it, which is
     // reported when it is planned with all values. The types from the part before the mistake let that plan get as far. With
     // INTEGER it would complain about a parameter that is fine.
     try {
-      StatementState again(active);
+      StatementState again(active, stmt.source_text.size());
       auto integers = typed({});
       (void)PlanForTypesAs(again, session, stmt, tables, integers, &known, resolver);
       found = std::move(integers);
@@ -5389,14 +5390,14 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
   return cat.DropVisible(VisibleSchema(cat, catalog, schema, pos), name, kind, cancelled);
 }
 
-static Query PlanExplainedAs(const detail::ActiveStatement& active, const Session& session, const ExplainAst& explain,
+static Query PlanExplainedAs(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
                              const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
                              const TableResolver& resolver) {
   const auto cached = CachedResolver(resolver);
-  StatementState statement(active);
+  StatementState statement(active, stmt.source_text.size());
   PlannerState st{session, statement, tables, params};
   st.table_resolver = cached ? &cached : nullptr;
-  return PlanQuery(st, *explain.query).query;
+  return PlanQuery(st, *std::get<ExplainAst>(stmt.body).query).query;
 }
 
 Query PlanExplained(const Session& session, const StatementAst& stmt,
@@ -5406,7 +5407,7 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
   if (!std::holds_alternative<ExplainAst>(stmt.body)) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
     const auto limited = WithLimits(session, stmt, params);
-    return PlanExplainedAs(statement, session, std::get<ExplainAst>((limited ? limited->statement : stmt).body), tables, params, resolver);
+    return PlanExplainedAs(statement, session, limited ? limited->statement : stmt, tables, params, resolver);
   });
 }
 
@@ -5579,7 +5580,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     return {collect(q, options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
-    Query planned = PlanExplainedAs(active, session, *ex, tables, params, resolver);
+    Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver);
     if (!ex->analyze) {
       check_cancelled();
       return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
@@ -5595,7 +5596,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
 
   // The snapshot and the answers of the host end with the planning. A long run keeps no dropped table alive.
   const auto plan = [&](const auto& make) {
-    StatementState statement(active, statement_time_us);
+    StatementState statement(active, stmt.source_text.size(), statement_time_us);
     PlannerState st{session, statement, tables, params};
     st.table_resolver = active_resolver;
     return make(st);
@@ -5617,7 +5618,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     // Validate view query against catalog (without per-call tables shadowing persistent views).
     Schema view_schema = [&] {
       const std::map<std::string, Query> empty_tables;
-      StatementState statement(active, statement_time_us);
+      StatementState statement(active, stmt.source_text.size(), statement_time_us);
       PlannerState st{session, statement, empty_tables, params};
       st.in_persistent_view = true;
       st.allow_temp_in_view = target.temporary;
@@ -5679,7 +5680,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       });
       if (changes) return {std::nullopt, write->Write(changes->query, changes->schema, std::move(changes->columns), options, cancelled, error_stands)};
     }
-    auto statement = std::make_optional<StatementState>(active, statement_time_us);
+    auto statement = std::make_optional<StatementState>(active, stmt.source_text.size(), statement_time_us);
     const PreparedChanges prepared = PrepareChanges(*cat, statement->catalog, stmt);
     const Table& read = prepared.stored.table;
     if (const auto* del = std::get_if<DeleteAst>(&stmt.body); del && !del->where) {
@@ -6141,14 +6142,14 @@ std::vector<std::optional<Type>> PlanForTypes(
     const std::vector<BoundParam>& params,
     const std::vector<std::optional<BoundParam>>* known_params) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
-    StatementState statement(active);
+    StatementState statement(active, stmt.source_text.size());
     return PlanForTypesAs(statement, session, stmt, tables, params, known_params);
   });
 }
 
 void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
   detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
-    StatementState statement(active);
+    StatementState statement(active, stmt.source_text.size());
     auto types = PlanForTypesAs(statement, session, stmt, {}, params, nullptr);
     if (!params.empty() || stmt.param_count == 0) return types;
     std::vector<BoundParam> typed_nulls(stmt.param_count);
@@ -6165,7 +6166,7 @@ static Schema SchemaOfObject(const Session& session, const detail::ActiveStateme
   if (!std::holds_alternative<detail::ViewCatalogEntry>(obj.payload)) return obj.table_schema();
   const std::map<std::string, Query> empty_tables;
   const std::vector<BoundParam> empty_params;
-  StatementState statement(active, snapshot);
+  StatementState statement(active, 0, snapshot);  // ExpandStoredObject adds the text of the view
   PlannerState st{session, statement, empty_tables, empty_params};
   Relation rel = ExpandStoredObject(st, obj, is_temp, obj.name, nullptr, Position{1, 1});
   const auto& fields = rel.query.schema().fields;
