@@ -4832,7 +4832,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!merged_ && !merge_source_ && CanMergeCollectedNumbers(target)) {
       // Only merger_ may change these groups.
       lock.unlock();
-      if (GroupNumberMerge::Fits(groups_, kNumberBatchBytes))
+      if (GroupNumberMerge::ShouldBatch(groups_, kNumberBatchBytes))
         number_merge_ = std::allocate_shared<GroupNumberMerge>(ResourceAllocator<GroupNumberMerge>(resource_),
                                                                resource_.get(), groups_, target, &query);
       lock.lock();

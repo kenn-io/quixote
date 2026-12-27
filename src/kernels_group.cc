@@ -634,16 +634,20 @@ std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, 
 }
 }  // namespace
 
-// Each worker contributes at most one piece per key. If a single key might
-// fill more than a batch, prefer the merge that releases workers as it goes.
-bool GroupNumberMerge::Fits(std::span<const GroupContext> groups, size_t byte_target) {
+// Only keep the workers alive if their values need several batches and
+// each key fits in one. Each worker contributes at most one piece per key.
+bool GroupNumberMerge::ShouldBatch(std::span<const GroupContext> groups, size_t byte_target) {
+  size_t total = 0, largest_group_bound = 0;
   for (const auto& group : groups) {
     size_t largest = 0;
-    for (const auto& bytes : group.state->aggregate_storage.strings) largest = std::max(largest, bytes.size());
-    if (largest > byte_target) return false;
-    byte_target -= largest;
+    for (const auto& bytes : group.state->aggregate_storage.strings) {
+      total += bytes.size();
+      largest = std::max(largest, bytes.size());
+    }
+    largest_group_bound += largest;
+    if (largest_group_bound > byte_target) return false;
   }
-  return true;
+  return total > byte_target;
 }
 
 GroupNumberMerge::GroupNumberMerge(BudgetResource* resource, std::span<const GroupContext> groups,

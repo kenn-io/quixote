@@ -3994,8 +3994,9 @@ void MergedQuantileValues() {
   add(1, FixtureBatch(schema, {{4, 2, {}, 7}, {{}, 11, 12, {}}}, 3, true));
   add(0, FixtureBatch(schema, {{2, 2, {}, 9, 4}, {13, 14, {}, 15, 16}}));
   add(3, FixtureBatch(schema, {{7, 2, {}, 6}, {{}, 17, 18, {}}}));
-  CHECK(!GroupNumberMerge::Fits(groups, 31));
-  CHECK(GroupNumberMerge::Fits(groups, 32));
+  CHECK(!GroupNumberMerge::ShouldBatch(groups, 31));  // One group is larger than this.
+  CHECK(GroupNumberMerge::ShouldBatch(groups, 32));
+  CHECK(!GroupNumberMerge::ShouldBatch(groups, 64));  // Everything fits in one batch.
   auto& target = *groups[1].state;
   std::vector<Batch> batches;
   {
