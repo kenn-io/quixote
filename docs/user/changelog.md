@@ -167,6 +167,12 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 - **The wheels are larger**, because there is much more in them: 14 instead of 8 MB for Linux, 9.5 instead of 5.3 MB for macOS,
   and 11 instead of 6 MB for Windows. `import quixote` takes as long as before. The wheel for Linux needs glibc 2.28, as the
   guide says. The one of 0.5.1 also ran with 2.27.
+- **`GROUP BY ALL` groups by a subquery that reads the row.** `SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop)
+  FROM visits GROUP BY ALL` gives one line for each city. Before, it gave one line for each visit, and with `count(*)` beside it
+  the query failed (#1037).
+- **On Linux and macOS, a new Parquet file has the usual permissions of the user**, by the `umask`, so mostly `0644` and not
+  `0600`. Before, only the user could read it. A file that replaces another keeps the permissions and the group of the old one.
+  If the old file or the new one has an access control list, the new one is still for the user only (#1041).
 
 ### New in SQL
 
