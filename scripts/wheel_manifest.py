@@ -178,6 +178,7 @@ BINDING_TESTS = (
     "test_profiling",
     "test_quantiles",
     "test_query",
+    "test_radix_swiss_regex_perf",
     "test_regex",
     "test_retention",
     "test_runtime_bindings_perf",

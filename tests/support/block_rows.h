@@ -377,8 +377,10 @@ class Rows {
         if (only ? f == *only % filters.size() : !kFromParquet || f % kLayouts.size() == l) check(source, f, all);
       // Each is alone in a query, too. Beside others, it can share parts with them. And a scan gives decimals in 4 or 8 bytes
       // only if every expression can take them.
+      // The filter that leaves few rows can make a batch of one constant, so every case meets it, whatever its place in the list.
       if (!only || kFromParquet)
-        for (size_t c = l; c < cases.size(); c += kLayouts.size()) check(source, c / kLayouts.size() % filters.size(), {c});
+        for (size_t c = l; c < cases.size(); c += kLayouts.size())
+          for (const size_t f : {size_t{2}, c / kLayouts.size() % filters.size()}) check(source, f, {c});
     }
     // Every kind of row that fails does so alone.
     const auto source = MakeSource({0, 0, count_});
