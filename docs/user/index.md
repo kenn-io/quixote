@@ -7,7 +7,7 @@ Quixote is a C++20 query engine for Arrow data and Parquet files. Call it from
 SQL, Python, ADBC, or C++. It includes a standalone Parquet reader and writer,
 a cost-based SQL optimizer, and AVX2 and NEON kernels, with no Arrow C++
 dependency. Coding agents wrote most of it under strict test and benchmark
-rules, and a maintainer reviews every change.
+rules, and a maintainer decides what is built and released.
 </p>
 
 <div class="qx-actions" markdown>
@@ -159,7 +159,8 @@ On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
 
 Coding agents wrote the Parquet V1/V2 reader and writer, AVX2 and NEON
 operators, DPccp join ordering, hash-join spilling, and ADBC driver. A
-maintainer reviews and merges every change.
+maintainer decides what is built and released. An agent merges changes that
+pass every check and an automated review.
 
 The repository supplies the rules and the verification harness:
 

@@ -16,8 +16,9 @@ Only collaborators can open pull requests. The
 [contribution policy](https://github.com/kenn-io/quixote/blob/main/CONTRIBUTING.md)
 explains why and how to become one.
 
-AI coding agents wrote most of Quixote, and a maintainer reviews and merges
-their work. The project tests how far agents can take a query engine when every
+AI coding agents wrote most of Quixote. A maintainer decides what is built and
+released, and an agent merges changes that pass every check and an automated
+review. The project tests how far agents can take a query engine when every
 change needs a test and every speed claim needs a measurement.
 
 ## Open problems
