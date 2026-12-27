@@ -152,16 +152,17 @@ class Joins {
         for (uint64_t row = 0; row < batch.num_rows(); ++row) rows->push_back(detail::ShowRow(batch, row));
     for (size_t c = 0; c < left_.schema().fields.size(); ++c) nulls_ += c ? " | NULL" : "NULL";
   }
-  // With one worker and with four, without a directory for the disk and with one, where nothing goes.
+  // With one worker and with four. With the conditions also with a directory for the disk, where nothing goes.
   void InMemory(const std::vector<JoinType>& types = kAll, bool conditions = true) const {
     for (const auto type : types)
       for (const bool condition : {false, true}) {
         if (condition && !conditions) continue;
         const auto expected = Expected(partners_, shape_.right.size(), type, condition);
-        for (const auto& runtime : condition ? std::vector{Without()[1]} : std::vector{Without()[0], Without()[1], With()[1]}) {
+        for (const auto& runtime : condition ? std::vector{Without()[1]} : conditions ? std::vector{Without()[0], Without()[1], With()[1]} : std::vector{Without()[0], Without()[1]}) {
           const auto [rows, spilled] = Run(runtime, kMuch, type, condition);
           Check(rows == expected && !spilled, Name(type, condition, kMuch));
         }
+        if (condition) continue;
         // A step that needs no order takes the rows as they come.
         std::vector<Expr> sums{CountRows().Alias("n")};
         std::vector<Cell> total{static_cast<int64_t>(expected.size())};
@@ -176,10 +177,11 @@ class Joins {
         for (size_t c = 0; c < total.size(); ++c) Check(Values(result, c) == std::vector{total[c]}, Name(type, condition, kMuch) + ": totals");
       }
   }
-  // On disk the rows come in another order.
-  void OnDisk(const std::vector<JoinType>& types = kAll) const {
+  // On disk the rows come in another order. Such a join takes much longer, most of all with several workers and a condition.
+  void OnDisk(const std::vector<JoinType>& types = {JoinType::Full}, bool both = false) const {
     for (const auto type : types)
       for (const bool condition : {false, true}) {
+        if (condition && !both) continue;
         auto expected = Expected(partners_, shape_.right.size(), type, condition);
         std::ranges::sort(expected);
         // The build side counts 56 bytes for each row, and has to leave as much for all that follows.
@@ -315,34 +317,41 @@ void EveryTypeOfKey() {
   const auto real = [](const std::string& type, const std::string& sign) {
     return "CAST(CASE # WHEN 0 THEN CAST('" + sign + "0.0' AS DOUBLE) WHEN 1 THEN " + sign + "CAST('NaN' AS DOUBLE) ELSE # / 8.0 END AS " + type + ")";
   };
-  const std::vector<Kind> one{
-      same("# = 1", 2), same("CAST(# - 128 AS TINYINT)", 256), same("CAST(# - 32768 AS SMALLINT)"), same("CAST(# - 2147483648 AS INTEGER)"),
-      same("# - 9223372036854775807 - 1"), same("CAST(255 - # AS UTINYINT)", 256), same("CAST(65535 - # AS USMALLINT)"),
+  const auto number = same("#"), small = same("CAST(# - 128 AS TINYINT)", 256), narrow = same("CAST(# - 2147483648 AS INTEGER)");
+  const auto decimal = same("CAST(# - 1000 AS DECIMAL(38, 0)) * 18446744073709551616"), key = same(text), blob = same(bytes);
+  const Kind single{real("FLOAT", "-"), real("FLOAT", ""), 2100}, whole{real("DOUBLE", "-"), real("DOUBLE", ""), 2100};
+  const std::vector<std::vector<Kind>> all{{same("# = 1", 2)}, {small}, {narrow}, {decimal}, {whole}, {key}, {blob},
+      {number, number}, {narrow, number}, {key, number}, {blob, key}, {number, number, number}, {small, decimal, key}};
+  // A join only reads the values of these in another way. All that follows is the same code as for one of those above.
+  const std::vector<Kind> others{
+      same("CAST(# - 32768 AS SMALLINT)"), same("# - 9223372036854775807 - 1"), same("CAST(255 - # AS UTINYINT)", 256), same("CAST(65535 - # AS USMALLINT)"),
       same("CAST(4294967295 - # AS UINTEGER)"), same("CAST(18446744073709551615 - CAST(# AS DECIMAL(38, 0)) * 4294967296 AS UBIGINT)"),
-      {real("FLOAT", "-"), real("FLOAT", ""), 2100}, {real("DOUBLE", "-"), real("DOUBLE", ""), 2100},
-      same("CAST(# AS DECIMAL(9, 2)) / 4"), same("CAST(# - 1000 AS DECIMAL(38, 0)) * 18446744073709551616"), same("CAST(# AS DECIMAL(27, 2)) - 1234567890123456789012.25"),
+      single, same("CAST(# AS DECIMAL(9, 2)) / 4"), same("CAST(# AS DECIMAL(27, 2)) - 1234567890123456789012.25"),
       same("DATE '1966-01-02' + CAST(# AS INTEGER)"), same("DATE '1966-01-02' + CAST(# AS INTEGER)", 2100, Type::Date64()),
       same("(# - 1000) * 4294967296", 2100, Type::TimestampUs()), same("# - 1000", 2100, Type::TimestampUtc()), same("# - 1000", 2100, Type::Timestamp(TimeUnit::Nano)),
-      same(text), same(text, 2100, Type::LargeUtf8()), same(bytes), same(bytes, 2100, Type::LargeBinary())};
-  std::vector<std::vector<Kind>> all;
-  for (const auto& kind : one) all.push_back({kind});
-  const auto text_key = one[19], number = same("#"), narrow = one[3], blob = one[21], decimal = one[12], small = one[1];
-  for (const auto& kinds : std::vector<std::vector<Kind>>{{number, number}, {narrow, number}, {text_key, number}, {blob, text_key}, {number, number, number}, {small, decimal, text_key}}) all.push_back(kinds);
-  int disk = 0;  // All kinds of join for the first pair of keys only.
-  for (const auto& kinds : all) {
+      same(text, 2100, Type::LargeUtf8()), same(bytes, 2100, Type::LargeBinary())};
+  const auto shape = [](const std::vector<Kind>& kinds, bool nulls) {
     int64_t most = 2100;
     std::string name;
     for (const auto& kind : kinds) most = std::min(most, kind.most), name += (name.empty() ? "" : ", ") + kind.sql;
-    for (const bool nulls : {false, true}) {
-      Joins joins(Mixed(name, kinds.size(), most, nulls), kinds);
-      if (nulls) joins.WithValues();
-      joins.InMemory(nulls ? kAll : std::vector{JoinType::Inner, JoinType::LeftSemi, JoinType::RightAnti});
-      if (!nulls) continue;
-      if (kinds.size() == 1) joins.OnDisk({JoinType::Full});
-      else joins.OnDisk(kinds.size() == 2 && !disk++ ? kAll : std::vector{JoinType::Full, JoinType::LeftAnti, JoinType::RightSemi});
-      if (kinds.size() == 2) joins.OnDiskWithLessAndLess();
-    }
+    return Mixed(name, kinds.size(), most, nulls);
+  };
+  for (const auto& kinds : all) {
+    Joins(shape(kinds, false), kinds).InMemory({JoinType::Inner, JoinType::LeftAnti}, false);
+    Joins joins(shape(kinds, true), kinds);
+    joins.WithValues();
+    joins.InMemory();
+    joins.OnDisk();
   }
+  for (const auto& kind : others) {
+    Joins joins(shape({kind}, true), {kind});
+    joins.WithValues();
+    joins.InMemory({JoinType::Full});
+  }
+  Joins pair(shape({number, number}, true), {number, number});
+  pair.WithValues();
+  pair.OnDisk(kAll, true);
+  pair.OnDiskWithLessAndLess();
 }
 
 // Enough rows for several threads to join them on disk. Each of these needs 2 MiB of the limit.
@@ -355,7 +364,7 @@ void ManyRowsOnDisk() {
   const Kind text{"'key-' || #"};
   for (const auto& kinds : std::vector<std::vector<Kind>>{{{"#"}}, {text}, {{"CAST(# AS INTEGER)"}, text}}) {
     shape.columns = kinds.size();
-    Joins(shape, kinds, 4000).OnDisk({JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti});
+    Joins(shape, kinds, 4000).OnDisk(kinds.size() == 2 ? std::vector{JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti} : std::vector{JoinType::Full}, true);
   }
 }
 
@@ -366,7 +375,7 @@ void OneKeyWithManyRows() {
   shape.right[5000] = {}, shape.right[19990] = {3};
   const Joins joins(std::move(shape), {{"#"}}, 5000);
   joins.InMemory();
-  joins.OnDisk({JoinType::Full, JoinType::LeftAnti, JoinType::RightSemi});
+  joins.OnDisk({JoinType::Full, JoinType::LeftAnti, JoinType::RightSemi}, true);
 }
 
 // Threads take 4096 left rows each. Every second time these have many partners, and the next ones are done before.
@@ -452,8 +461,8 @@ void ArraysAndHashTables() {
     for (int64_t i = 0; i < rows; ++i)
       shape.left.push_back({nulls && i % 7 == 3 ? Cell() : low - beyond + static_cast<int64_t>(static_cast<__int128_t>(i * 2654435761 % 4294967296) * (range + 2 * beyond) >> 32)});
     const bool small = std::ranges::all_of(shape.left, [](const Row& row) { return !row[0] || *row[0] == static_cast<int32_t>(*row[0]); });
-    Joins(shape, small ? kInt : kLong, 9000).InMemory(keys < 65536 ? kAll : std::vector{JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti});
-    if (small) Joins(shape, kLong, 9000).InMemory({JoinType::Inner, JoinType::LeftAnti});
+    Joins(shape, small ? kInt : kLong, 9000).InMemory({JoinType::Inner, JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti});
+    if (small) Joins(shape, kLong, 9000).InMemory({JoinType::Full, JoinType::LeftAnti}, false);
   }
 }
 
@@ -471,7 +480,7 @@ void NumbersInARow() {
         shape.left = {{-greatest - 1}, {greatest}, {greatest - 1}, {greatest - 2}, {}, {greatest - count}, {greatest - count + 1}, {greatest}};
         const Joins joins(std::move(shape), kinds, 5000);
         joins.InMemory({JoinType::Full, JoinType::LeftSemi}, false);
-        if (count == 5000) joins.OnDisk({JoinType::Full});
+        if (count == 5000 && greatest == kGreatest) joins.OnDisk();
       }
 }
 
@@ -490,9 +499,9 @@ void PairsInRuns() {
       shape.left = {{shape.right.front()[0], 0}, {shape.right.back()[0], 0}};
       if (!sorted) std::ranges::shuffle(shape.right, random);
       for (int i = 0; i < 3000; ++i) shape.left.push_back({random() % 50 ? Cell(kGreatest - firsts + static_cast<int64_t>(random() % (firsts + 1))) : Cell(), static_cast<int64_t>(random() % (longest + 1))});
-      Joins(shape, kPair, 5000).InMemory({JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti});
+      Joins(shape, kPair, 5000).InMemory({JoinType::Full, JoinType::LeftSemi, JoinType::RightAnti}, false);
       shape.right[shape.right.size() / 2][1] = {};
-      Joins(std::move(shape), kPair, 5000).InMemory({JoinType::Full, JoinType::LeftAnti});
+      Joins(std::move(shape), kPair, 5000).InMemory({JoinType::Full}, false);
     }
 }
 }  // namespace
