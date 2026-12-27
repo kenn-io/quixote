@@ -98,6 +98,19 @@ SELECT (percentile_disc(0.5) WITHIN GROUP (ORDER BY u - b) // 10)::VARCHAR AS a,
 a utf8              b utf8              c utf8              d utf8
 922337203685477580  922337203685477580  922337203685477580  1
 
+# A median can lie between two values. So it is a DOUBLE, unless somebody declared a DECIMAL.
+query
+SELECT median(x) AS a, quantile_cont(x, 0.5) AS b, percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS c, median(x) // 2 AS d, median(x) FILTER (WHERE x > 5) AS e FROM (SELECT u - b AS x FROM (VALUES (5::UBIGINT, 0::BIGINT), (12, 2)) v(u, b))
+----
+a float64  b float64  c float64  d float64  e float64
+7.5        7.5        7.5        3.75       10.0
+
+query
+SELECT median(x)::DECIMAL(9, 1) AS a, quantile_cont(x, 0.25)::DECIMAL(9, 1) AS b FROM (VALUES (5::DECIMAL(5, 0)), (10)) v(x)
+----
+a decimal128(9, 1)  b decimal128(9, 1)
+7.0                 6.0
+
 # A NULL without a type takes that of the other value, and an empty list takes any.
 query
 SELECT (coalesce(18446744073709551616 // NULL, 25) // 10)::VARCHAR AS a, (coalesce(NULL // 18446744073709551616, 25) // 10)::VARCHAR AS b, (coalesce(NULL, 18446744073709551616) // 10)::VARCHAR AS c, (list_concat([], [18446744073709551616])[1] // 10)::VARCHAR AS d, ([NULL, 18446744073709551616][2] // 10)::VARCHAR AS e

@@ -31,6 +31,8 @@ bool IsQuantileName(std::string_view fn) {
   return fn == "median" || fn == "quantile" || fn == "quantile_cont" || fn == "quantile_disc" ||
          fn == "percentile_cont" || fn == "percentile_disc";
 }
+// A quantile that can lie between two of the values.
+bool BetweenValues(std::string_view fn) { return fn == "median" || fn == "quantile_cont" || fn == "percentile_cont"; }
 bool IsStringAggName(std::string_view fn) { return fn == "string_agg" || fn == "group_concat" || fn == "listagg"; }
 bool IsListAggName(std::string_view fn) { return fn == "list" || fn == "array_agg"; }
 bool IsBitwiseName(std::string_view fn) { return fn == "bit_and" || fn == "bit_or" || fn == "bit_xor"; }
@@ -2280,7 +2282,7 @@ std::string BindSeparator(PlannerState& st, const ExprAst& ast, const std::strin
 // median, quantile_* and percentile_* over `value`, whose type is known.
 Expr BindQuantile(PlannerState& st, const ExprAst& ast, const std::string& fn, Expr value) {
   using detail::QuantileFlags;
-  const auto op = fn.ends_with("_cont") || fn == "median" ? detail::Op::QuantileCont : detail::Op::QuantileDisc;
+  const auto op = BetweenValues(fn) ? detail::Op::QuantileCont : detail::Op::QuantileDisc;
   int64_t flags = ast.flag ? QuantileFlags::kDistinct : 0;
   if (fn == "median") return detail::ExprAccess::Quantile(std::move(value), op, 5, 1, flags | QuantileFlags::kMedian);
   const auto& arg = ast.args[ast.order_flags.empty() ? 1 : 0];
@@ -2526,6 +2528,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     const auto& value_ast = ast.args[within_group ? 1 : 0];
     auto v = bind_arg(value_ast);
     KeepColumnType(st, v);
+    // As for a BIGINT, what lies between two whole numbers can have a fraction. A declared DECIMAL keeps its type.
+    if (BetweenValues(fn) && v.whole && v.type.id() == TypeId::Decimal128) v = CoerceTo(st, std::move(v), Type::Float64, value_ast.pos);
     if (v.is_untyped_null) {
       const bool numeric_agg = quantile || fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
                                fn == "stddev_pop" || fn == "var_samp" || fn == "variance" || fn == "var_pop";
