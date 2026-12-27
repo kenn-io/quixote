@@ -6,6 +6,7 @@
 #include "kernels_output.h"
 #include "grouping.h"
 #include "string_ops_view.h"
+#include <numeric>
 
 namespace quixote::detail {
 namespace {
@@ -632,6 +633,97 @@ std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, 
   return columns;
 }
 }  // namespace
+
+// Each worker contributes at most one piece per key. If a single key might
+// fill more than a batch, prefer the merge that releases workers as it goes.
+bool GroupNumberMerge::Fits(std::span<const GroupContext> groups, size_t byte_target) {
+  for (const auto& group : groups) {
+    size_t largest = 0;
+    for (const auto& bytes : group.state->aggregate_storage.strings) largest = std::max(largest, bytes.size());
+    if (largest > byte_target) return false;
+    byte_target -= largest;
+  }
+  return true;
+}
+
+GroupNumberMerge::GroupNumberMerge(BudgetResource* resource, std::span<const GroupContext> groups,
+                                   GroupState& target, const QueryState* query)
+    : offsets_(resource), pieces_(resource) {
+  const auto initial = target.size();
+  size_t partials = 0;
+  for (const auto& group : groups) partials += group.state->size();
+  std::pmr::vector<uint32_t> ids(partials, resource);
+  // The target is the largest table, so the identity mapping of its original
+  // groups doubles as the list of rows to read from each smaller table.
+  const auto rows = std::span(ids).first(initial);
+  std::iota(rows.begin(), rows.end(), 0);
+  auto remaining = std::span(ids).subspan(initial);
+  CancelCheck check(query);
+  for (const auto& group : groups) {
+    const auto& from = *group.state;
+    if (&from == &target || !from.size()) continue;
+    check.Now();
+    target.MapGroups(from, rows.first(from.size()), remaining.first(from.size()));
+    remaining = remaining.subspan(from.size());
+  }
+  target.DropLookup();
+
+  // Count the pieces of each group. Each cursor starts at the first piece
+  // of its group and finishes at the first piece of the next one.
+  offsets_.resize(target.size() + 1);
+  for (auto id : ids) ++offsets_[id + 1];
+  std::exclusive_scan(offsets_.begin(), offsets_.end(), offsets_.begin(), 0u);
+  pieces_.resize(partials);
+  size_t next = 0;
+  const auto put = [&](const GroupState& from, size_t count) {
+    for (const auto& state : from.accumulators().first(count)) {
+      auto& cursor = offsets_[ids[next++] + 1];
+      if (state.count) pieces_[cursor] = from.aggregate_storage.strings[state.sum];
+      ++cursor;
+    }
+  };
+  put(target, initial);
+  for (const auto& group : groups) {
+    if (&*group.state != &target) put(*group.state, group.state->size());
+  }
+}
+
+Batch GroupNumberMerge::Output(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                               const GroupState& target, size_t begin, size_t byte_target, const QueryState* query) const {
+  // Keep all of a group's numbers in the same batch.
+  size_t total = 0, count = 0;
+  while (begin + count < target.size()) {
+    size_t bytes = 0;
+    for (auto piece : Pieces(begin + count)) bytes += piece.size();
+    if (count && total + bytes > byte_target) break;
+    total += bytes;
+    ++count;
+  }
+  auto offsets = MutableBuffer::Allocate(budget, CheckedSize(count + 1, sizeof(int64_t)));
+  auto* ends = reinterpret_cast<int64_t*>(offsets.data());
+  ends[0] = 0;
+  auto validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  std::memset(validity.data(), 0, validity.size());
+  auto values = MutableBuffer::Allocate(budget, total);
+  CancelCheck check(query);
+  int64_t cursor = 0;
+  for (size_t i = 0; i < count; ++i) {
+    for (auto bytes : Pieces(begin + i)) {
+      while (!bytes.empty()) {
+        check.Now();
+        const auto size = std::min<size_t>(bytes.size(), 1 << 20);
+        std::memcpy(values.data() + cursor, bytes.data(), size);
+        cursor += size;
+        bytes.remove_prefix(size);
+      }
+    }
+    ends[i + 1] = cursor;
+    if (cursor != ends[i]) validity.data()[i / 8] |= std::byte(1u << (i % 8));
+  }
+  auto columns = ReduceKeys(budget, resource, target.plan, target, begin, count);
+  columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze(), 8});
+  return MakeBatch(budget, target.plan.schema, count, columns);
+}
 
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
                    const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count) {

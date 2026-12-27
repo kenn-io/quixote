@@ -629,4 +629,21 @@ struct GroupContext {
     bitmap = false;
   }
 };
+
+// Numeric quantiles collect each group's values as a single binary value.
+// The workers own the pieces until the last output batch has been made.
+class GroupNumberMerge {
+ public:
+  static bool Fits(std::span<const GroupContext>, size_t byte_target);
+  GroupNumberMerge(BudgetResource*, std::span<const GroupContext>, GroupState& target, const QueryState*);
+  Batch Output(const std::shared_ptr<QueryBudget>&, BudgetResource*, const GroupState&,
+               size_t begin, size_t byte_target, const QueryState*) const;
+
+ private:
+  std::span<const std::string_view> Pieces(size_t group) const {
+    return std::span(pieces_).subspan(offsets_[group], offsets_[group + 1] - offsets_[group]);
+  }
+  std::pmr::vector<uint32_t> offsets_;
+  std::pmr::vector<std::string_view> pieces_;
+};
 }  // namespace quixote::detail

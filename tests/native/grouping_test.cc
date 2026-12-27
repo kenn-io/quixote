@@ -22,6 +22,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -3976,6 +3977,55 @@ void PartitionedBitAggregates() {
       {"S:b", "S:b", "I:7", "I:7", "I:8070450532247928832"}, {"S:c", "S:c", "<NULL>", "<NULL>", "<NULL>"}}));
 }
 
+// A worker's numbers can fit inside its string. Growing the key table while
+// mapping later workers must not lose them or change which group owns them.
+void MergedQuantileValues() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {ExprAccess::Store(Op::Collect, Col("v"), 0)});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  std::array<GroupContext, 4> groups;
+  for (auto& group : groups) group.Init(&resource, plan);
+  const auto add = [&](size_t worker, const Batch& input) {
+    AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, *groups[worker].state);
+  };
+  add(1, FixtureBatch(schema, {{4, 2, {}, 7}, {{}, 11, 12, {}}}, 3, true));
+  add(0, FixtureBatch(schema, {{2, 2, {}, 9, 4}, {13, 14, {}, 15, 16}}));
+  add(3, FixtureBatch(schema, {{7, 2, {}, 6}, {{}, 17, 18, {}}}));
+  CHECK(!GroupNumberMerge::Fits(groups, 31));
+  CHECK(GroupNumberMerge::Fits(groups, 32));
+  auto& target = *groups[1].state;
+  std::vector<Batch> batches;
+  {
+    GroupNumberMerge merge(&resource, groups, target, nullptr);
+    for (size_t begin = 0; begin < target.size();) {
+      // The four values of key 2 take a whole batch by themselves.
+      batches.push_back(merge.Output(budget, &resource, target, begin, 32, nullptr));
+      CHECK(batches.back().num_rows() > 0);
+      begin += batches.back().num_rows();
+    }
+  }
+  for (auto& group : groups) group.Reset();
+  auto table = Table::FromBatches(plan.schema, batches);
+  CHECK(Values(table, 0) == (std::vector<Cell>{4, 2, {}, 7, 9, 6}));
+  CHECK(batches.size() == 3);
+  const std::vector<std::vector<int64_t>> expected{{16}, {11, 13, 14, 17}, {12, 18}, {}, {15}, {}};
+  size_t next = 0;
+  for (const auto& batch : batches) {
+    for (uint64_t i = 0; i < batch.num_rows(); ++i) {
+      const auto bytes = StringAt(Columns(batch)[1], i);
+      const auto& want = expected.at(next++);
+      if (want.empty()) CHECK(!bytes);
+      else {
+        CHECK(bytes && bytes->size() == want.size() * sizeof(int64_t));
+        CHECK(std::memcmp(bytes->data(), want.data(), bytes->size()) == 0);
+      }
+    }
+  }
+}
+
 // Each group gets some of its numbers in a partial and the rest as staged
 // rows. Narrow integers, decimals and nulls must agree across the two layouts.
 void PartitionedQuantiles() {
@@ -5132,6 +5182,7 @@ int main(int argc, char** argv) {
     RUN(DecimalGroupPartials<int32_t>());
     RUN(DecimalGroupPartials<int64_t>());
     RUN(NullableTuplesAndExpressions()); RUN(GroupTopKTiesAcrossSteps()); RUN(NullEmptyOverflowAndBinding());
+    RUN(MergedQuantileValues());
     RUN(GroupJoinedLabelsAndDecimalPartials());
     RUN(FilteredMinibatchTail()); RUN(SingleKeyGroupingFitsSmallBudget());
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

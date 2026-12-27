@@ -4811,8 +4811,36 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  bool CanMergeCollectedNumbers(const GroupState& target) const {
+    if (plan_->values.size() != 1 || plan_->values[0]->op != Op::Collect ||
+        plan_->keys.size() != 1 || InternedGroupKey(plan_->keys.front()->type) ||
+        collect_ || prefix_ || choice_ || has_distinct_ || output_->set_counts ||
+        !std::holds_alternative<std::monostate>(pruning_)) return false;
+    const auto& type = plan_->values[0]->left->type;
+    if (type.has_byte_offsets() || type.is_nested() || target.size() <= GroupState::small_groups) return false;
+
+    // Map at most one ordinary merge step. Allow a single publisher the
+    // same share of free memory as StringBatchRows.
+    size_t partials = 0;
+    for (const auto& group : groups_) partials += group.state->size();
+    return partials > target.size() && partials <= 32768 && budget_->state()->Used() <= GroupHeadroom() / 8;
+  }
+
   InvokeResult FinishGroups(QueryState& query, std::unique_lock<std::mutex>& lock) {
+    constexpr size_t kNumberBatchBytes = 4 << 20;
     auto& target = *groups_[*merge_target_].state;
+    if (!merged_ && !merge_source_ && CanMergeCollectedNumbers(target)) {
+      // Only merger_ may change these groups.
+      lock.unlock();
+      if (GroupNumberMerge::Fits(groups_, kNumberBatchBytes))
+        number_merge_ = std::allocate_shared<GroupNumberMerge>(ResourceAllocator<GroupNumberMerge>(resource_),
+                                                               resource_.get(), groups_, target, &query);
+      lock.lock();
+      if (number_merge_) {
+        merged_ = true;
+        return InvokeResult::Ready;
+      }
+    }
     if (!merged_) {
       std::size_t remaining = 32768;
       while (merge_source_ < groups_.size() && remaining) {
@@ -4856,7 +4884,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       lock.lock();
       if (!done) return InvokeResult::Ready;
     }
-    std::lock_guard output_lock(output_->mutex);
+    std::unique_lock output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->batch) return output_->BlockProducer();
     size_t end = target.size();
@@ -4884,9 +4912,25 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     } else
 #endif
     if (group_output_ < end) {
-      const auto count = OutputBatchRows(target, group_output_, end, 32768, 1);
-      auto batch = FinishRows(query, target.plan, target, group_output_, count);
-      group_output_ += count;
+      std::optional<Batch> batch;
+      if (number_merge_) {
+        // Let the projection start selecting ranks while the next batch is copied.
+        output_lock.unlock();
+        lock.unlock();
+        batch = number_merge_->Output(budget_, resource_.get(), target, group_output_, kNumberBatchBytes, &query);
+        if (group_output_ + batch->num_rows() == end) {
+          number_merge_.reset();
+          for (auto& group : groups_) if (&*group.state != &target) group.Reset();
+        }
+        lock.lock();
+        output_lock.lock();
+        if (output_->failed) return InvokeResult::Cancelled;
+        group_output_ += batch->num_rows();
+      } else {
+        const auto count = OutputBatchRows(target, group_output_, end, 32768, 1);
+        batch = FinishRows(query, target.plan, target, group_output_, count);
+        group_output_ += count;
+      }
       if (batch) {
         output_->CountOutput(batch->num_rows());
         if (collect_) collected_.push_back(std::move(*batch));
@@ -5112,6 +5156,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Drops the rows of groups that a page does not need.
   std::shared_ptr<GroupChoice> choice_;
   std::pmr::vector<GroupContext> groups_;
+  std::shared_ptr<GroupNumberMerge> number_merge_;
   std::shared_ptr<GroupContext> boundary_groups_;
   std::pmr::vector<GroupSlice> group_slices_{resource_.get()};
   std::optional<std::size_t> merge_target_;
