@@ -3,6 +3,7 @@
 [ctest]
 directory = "$native_build"
 build = ["$cmake", "--build", "$native_build", "--parallel", "4", "--target"]
+objects = ["ninja", "-C", "$native_build", "-t", "inputs"]
 reserve_bytes = 1073741824
 build_timeout = 1200
 timeout = 300
@@ -47,6 +48,8 @@ parquet_split_streams_portable_test = ["parquet_split_streams_portable"]
 brotli_codec_test = ["brotli_codec"]
 parquet_footer_test = ["parquet_footer"]
 parquet_files_test = ["parquet_files"]
+parquet_changed_files_test = ["parquet_changed_files"]
+parquet_many_files_test = ["parquet_many_files"]
 parquet_row_numbers_test = ["parquet_row_numbers"]
 parquet_host_file_test = ["parquet_host_file"]
 parquet_hidden_rows_test = ["parquet_hidden_rows"]
@@ -56,6 +59,8 @@ parquet_missing_columns_test = ["parquet_missing_columns"]
 parquet_wider_types_test = ["parquet_wider_types"]
 parquet_first_statement_test = ["parquet_first_statement"]
 parquet_write_bounds_test = ["parquet_write_bounds"]
+parquet_write_limits_test = ["parquet_write_limits"]
+parquet_write_level_test = ["parquet_write_level"]
 parquet_write_choices_test = ["parquet_write_choices"]
 parquet_write_publish_test = ["parquet_write_publish"]
 parquet_corpus_plain_test = ["parquet_corpus_plain"]

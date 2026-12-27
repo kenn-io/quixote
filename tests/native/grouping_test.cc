@@ -1803,6 +1803,16 @@ void LateKeysShareTheMemory() {
   }
   CHECK(std::filesystem::remove(path));
 }
+
+// The first 40,000 rows all start a group with a long text, and later rows bring each text twice more. The table of every
+// context would get a copy of most texts. So the partitions have to start, although their buffers take much memory as well.
+void TextsThatComeBackNeedPartitions() {
+  auto runtime = MakeTestRuntime({4, 1, 128 << 20});
+  Session session(runtime, 30 << 20);
+  const auto table = session.Sql("SELECT count(*) AS n, CAST(sum(c) AS BIGINT) AS c, CAST(sum(length(k)) AS BIGINT) AS l FROM"
+                                 " (SELECT rpad(CAST(i % 40000 AS VARCHAR), 300, 'x') AS k, count(*) AS c FROM range(120000) AS r(i) GROUP BY 1) q").Collect();
+  CHECK(Values(table, 0) == std::vector<Cell>{40'000} && Values(table, 1) == std::vector<Cell>{120'000} && Values(table, 2) == std::vector<Cell>{12'000'000});
+}
 #endif
 
 void MergeYieldsAndCancels(bool cancel) {
@@ -5081,6 +5091,7 @@ int main(int argc, char** argv) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       RUN(SmallBatchesAtGroupMerge());
       RUN(LateKeysShareTheMemory());
+      RUN(TextsThatComeBackNeedPartitions());
 #endif
       RUN(DistinctPrefixStreamClosedEarly());
       RUN(MergeInputsFreedBeforeOutput());

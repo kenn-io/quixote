@@ -567,7 +567,8 @@ struct Context {
   void OpenForRead() {
     unverified = true;
     if (file) return;
-    opened = std::make_unique<LocalFile>(partition->path);
+    // A named pipe in place of the file has another version. Waiting for its writer could take forever.
+    opened = std::make_unique<LocalFile>(partition->path, false);
     CheckFile(*opened, *partition->version, *partition->layout.columns);
     file = vectored = opened.get();
   }

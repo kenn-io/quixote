@@ -286,15 +286,16 @@ void NarrowDecimalsDoNotStay() {
     if (!limited) {
       std::string columns;
       for (int c = 0; c < 40; ++c) columns += ", (i * " + std::to_string(c) + " * 0.01)::DECIMAL(9, 2) AS d" + std::to_string(c);
-      WriteParquet(session.Sql("SELECT i AS t" + columns + " FROM range(600) AS r(i)"), (folder / "r.parquet").string(), {.row_group_rows = 20, .page_rows = 20});
+      WriteParquet(session.Sql("SELECT i AS t" + columns + " FROM range(2400) AS r(i)"), (folder / "r.parquet").string(), {.row_group_rows = 80, .page_rows = 80});
     }
   }
   for (const bool limited : {false, true}) {
     const auto runtime = MakeTestRuntime({1, 1, 64 << 20});
     Session session(runtime, 32 << 20);
     const auto right = ScanParquet(session, (folder / "r.parquet").string());
-    const auto joined = session.Sql("SELECT 599 AS t").AsofJoin(limited ? right.Limit(10'000) : right, {}, {}, "t", "t");
-    CHECK(Rows(joined.Select({Col("d39")})) == std::vector<std::string>{std::to_string(599 * 39)});
+    // All columns, as the narrow ones of a single one are too small to show in the peak.
+    const auto rows = Rows(session.Sql("SELECT 2399 AS t").AsofJoin(limited ? right.Limit(10'000) : right, {}, {}, "t", "t"));
+    CHECK(rows.size() == 1 && rows[0].ends_with(" | " + std::to_string(2399 * 38) + " | " + std::to_string(2399 * 39)));
     peaks[limited] = runtime->stats().peak_working_bytes;
   }
   CHECK(peaks[0] <= peaks[1] + peaks[1] / 20);
