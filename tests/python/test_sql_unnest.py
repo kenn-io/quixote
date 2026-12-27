@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""unnest: a declared key, the order of elements over threads, plans and parameters. The answers are in tests/sql_templates/unnest.py and
+"""unnest: the order of elements over threads, plans and parameters. The answers are in tests/sql_templates/unnest.py and
 tests/sql/lists/unnest.test."""
 
 import datetime
