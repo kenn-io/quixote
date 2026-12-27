@@ -3555,21 +3555,12 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     // s.a can also be a field of the struct s, which is a key as a whole.
     auto field_of_key = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> ExprAst {
       if (ast.qualifier.empty() || ResolveColumn(pre_cols, ast.qualifier, ast.text, ast.pos, true)) return ast;
-      ExprAst key;
-      key.kind = ExprKind::Column;
-      key.pos = ast.pos;
-      key.text = ast.qualifier;
+      auto key = Node(ExprKind::Column, ast.pos, ast.qualifier);
       for (const auto& gk : genv.keys) {
         if (!gk.ast || !AstStructurallyEqual(key, *gk.ast, &pre_cols)) continue;
         key.text = key.physical = gk.physical;
-        ExprAst name;
-        name.kind = ExprKind::String;
-        name.pos = ast.pos;
-        name.text = ast.text;
-        ExprAst field;
-        field.kind = ExprKind::Call;
-        field.pos = ast.pos;
-        field.text = "struct_field";
+        auto name = Node(ExprKind::String, ast.pos, ast.text);
+        auto field = Node(ExprKind::Call, ast.pos, "struct_field");
         field.args.push_back(std::move(key));
         field.args.push_back(std::move(name));
         SetNesting(field);
@@ -3578,9 +3569,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       return ast;
     };
     const auto column_of_group = [](const std::string& physical, const ExprAst& part) {
-      ExprAst col;
-      col.kind = ExprKind::Column;
-      col.pos = part.pos;
+      auto col = Node(ExprKind::Column, part.pos);
       col.text = part.spelling.empty() ? physical : std::string(part.spelling);  // for errors
       col.physical = physical;
       return col;
@@ -3602,15 +3591,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
           Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
         }
       }
-      ExprAst zero;
-      zero.kind = ExprKind::Number;
-      zero.pos = ast.pos;
-      zero.text = "0";
+      auto zero = Node(ExprKind::Number, ast.pos, "0");
       // Wrap in a resolved Int64 cast so ORDER BY grouping(...) does not treat 0 as a column position.
-      ExprAst typed_zero;
-      typed_zero.kind = ExprKind::Cast;
-      typed_zero.pos = ast.pos;
-      typed_zero.text = "bigint";
+      auto typed_zero = Node(ExprKind::Cast, ast.pos, "bigint");
       typed_zero.resolved_type = std::make_shared<const Type>(Type::Int64);
       typed_zero.args.push_back(std::move(zero));
       return typed_zero;
@@ -3644,12 +3627,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
       for (const auto& gk : genv.keys) {
         if (gk.ast && AstStructurallyEqual(ast, *gk.ast, &pre_cols)) {
-          ExprAst col;
-          col.kind = ExprKind::Column;
-          col.pos = ast.pos;
-          col.text = gk.physical;
-          col.physical = gk.physical;
-          return col;
+          return PhysicalColumn(gk.physical, ast.pos);
         }
       }
       if (ast.kind == ExprKind::Call && !ast.window) {
@@ -3657,12 +3635,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         if (IsAggregateCall(ast)) {
           auto bv = BindExpr(st, ast, pre_cols, &genv);
           const std::string phys = detail::ExprAccess::Get(bv.expr).name;
-          ExprAst col;
-          col.kind = ExprKind::Column;
-          col.pos = ast.pos;
-          col.text = phys;
-          col.physical = phys;
-          return col;
+          return PhysicalColumn(phys, ast.pos);
         }
       }
       // If a bare column was NOT in GROUP BY, verify it's not an ungrouped column!
@@ -3816,14 +3789,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         rel.query = rel.query.Select(std::move(pproj));
         rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, bv.type, true, true});
       }
-      if (!phys.empty()) {
-        ExprAst col;
-        col.kind = ExprKind::Column;
-        col.pos = ast.pos;
-        col.text = phys;
-        col.physical = phys;
-        ast = std::move(col);
-      }
+      if (!phys.empty()) ast = PhysicalColumn(phys, ast.pos);
       return;
     }
     for (auto& a : ast.args) self(self, a, in_probe);
@@ -3914,12 +3880,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
             phys = st.FreshCol("__qwin");
             qualify_computed.push_back({phys, std::move(bv.expr), bv.type});
           }
-          ExprAst col;
-          col.kind = ExprKind::Column;
-          col.pos = ast.pos;
-          col.text = phys;
-          col.physical = phys;
-          return col;
+          return PhysicalColumn(phys, ast.pos);
         }
         ExprAst out = ast;
         for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
@@ -4960,10 +4921,7 @@ DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string&
 // --- INSERT ---------------------------------------------------------------
 
 ExprAst CastTo(ExprAst value, const Type& type, Position pos) {
-  ExprAst cast;
-  cast.kind = ExprKind::Cast;
-  cast.pos = pos;
-  cast.text = type.ToString();
+  auto cast = Node(ExprKind::Cast, pos, type.ToString());
   cast.resolved_type = std::make_shared<const Type>(type);
   cast.ast_depth = value.ast_depth + 1;
   cast.args.push_back(std::move(value));

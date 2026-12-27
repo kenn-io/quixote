@@ -139,6 +139,21 @@ inline ExprList::~ExprList() {
   if (!empty()) ReleaseDeep();
 }
 
+// A node without its parts.
+inline ExprAst Node(ExprKind kind, Position pos, std::string text = {}) {
+  ExprAst out;
+  out.kind = kind;
+  out.pos = pos;
+  out.text = std::move(text);
+  return out;
+}
+// A column of the plan by its physical name, which is its text too.
+inline ExprAst PhysicalColumn(const std::string& physical, Position pos) {
+  auto out = Node(ExprKind::Column, pos, physical);
+  out.physical = physical;
+  return out;
+}
+
 struct OrderAst {
   ExprAst expr;  // a Star is ORDER BY ALL, always the only entry
   bool descending = false;

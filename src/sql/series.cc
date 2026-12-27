@@ -72,10 +72,7 @@ std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& f
   if (st.inferred_params && st.params.empty() && v.has_param) return std::nullopt;
   const auto constant = FoldConstant(st.session, std::move(v.expr), Type::Utf8);
   if (!constant) return std::nullopt;
-  ExprAst text;
-  text.kind = ExprKind::String;
-  text.pos = arg.pos;
-  text.text = detail::ExprAccess::Get(*constant).name;
+  auto text = Node(ExprKind::String, arg.pos, detail::ExprAccess::Get(*constant).name);
   return ReadInterval(text, fn);
 }
 

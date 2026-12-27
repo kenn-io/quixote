@@ -4158,10 +4158,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       if (fn == "mod") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, "MOD requires 2 arguments");
-        ExprAst synthetic;
-        synthetic.kind = ExprKind::Binary;
-        synthetic.pos = ast.pos;
-        synthetic.text = "%";
+        auto synthetic = Node(ExprKind::Binary, ast.pos, "%");
         synthetic.args = ast.args;
         SetNesting(synthetic);
         return BindExpr(st, synthetic, cols, group_env, windows, expected_type);
@@ -5125,12 +5122,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
                            inner.columns[0].untyped_null, inner.columns[0].untyped_params});
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = sq_ast.pos;
-    col_ast.text = phys;
-    col_ast.physical = phys;
-    return col_ast;
+    return PhysicalColumn(phys, sq_ast.pos);
   }
 
   // Correlated scalar subquery
@@ -5294,12 +5286,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, val_bv.type, true, true,
                            val_untyped, std::move(val_untyped_params)});
 
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = sq_ast.pos;
-    col_ast.text = phys;
-    col_ast.physical = phys;
-    return col_ast;
+    return PhysicalColumn(phys, sq_ast.pos);
   }
 
   // Correlated non-aggregate scalar subquery:
@@ -5351,12 +5338,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
                          val_untyped, std::move(val_untyped_params)});
   RestoreRelationCols(rel);
 
-  ExprAst col_ast;
-  col_ast.kind = ExprKind::Column;
-  col_ast.pos = sq_ast.pos;
-  col_ast.text = sq_phys;
-  col_ast.physical = sq_phys;
-  return col_ast;
+  return PhysicalColumn(sq_phys, sq_ast.pos);
 }
 
 // Decorrelate top-level EXISTS / NOT EXISTS conjunct, mutating `rel`.
@@ -5462,12 +5444,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     proj.push_back(std::move(mark_expr).Alias(mark_p));
     rel.query = rel.query.Select(std::move(proj));
     rel.columns.push_back({"", "", mark_p, detail::FoldAscii(mark_p), mark_p, Type::Boolean, true, true});
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = in_ast.pos;
-    col_ast.text = mark_p;
-    col_ast.physical = mark_p;
-    return col_ast;
+    return PhysicalColumn(mark_p, in_ast.pos);
   };
 
   const auto& own = joinable.columns();
@@ -5847,14 +5824,9 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     for (const auto& it : raw.items) global_aggregate = global_aggregate || ContainsAggregate(it.expr);
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || ContainsAggregate(o.expr);
     if (global_aggregate) {
-      ExprAst scalar;
-      scalar.kind = ExprKind::ScalarSubquery;
-      scalar.pos = in_ast.pos;
+      auto scalar = Node(ExprKind::ScalarSubquery, in_ast.pos);
       scalar.subquery = in_ast.subquery;
-      ExprAst compare;
-      compare.kind = ExprKind::Binary;
-      compare.pos = in_ast.pos;
-      compare.text = negated ? "!=" : "=";
+      auto compare = Node(ExprKind::Binary, in_ast.pos, negated ? "!=" : "=");
       compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
       SetNesting(compare);
       return compare;
@@ -5948,12 +5920,7 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
 
 ExprAst MakeMarkColAst(Relation& rel, std::string mark_phys, bool nullable, Position pos) {
   rel.columns.push_back({"", "", mark_phys, detail::FoldAscii(mark_phys), mark_phys, Type::Boolean, nullable, true});
-  ExprAst col_ast;
-  col_ast.kind = ExprKind::Column;
-  col_ast.pos = pos;
-  col_ast.text = mark_phys;
-  col_ast.physical = std::move(mark_phys);
-  return col_ast;
+  return PhysicalColumn(mark_phys, pos);
 }
 
 // Decorrelate EXISTS / NOT EXISTS in expression context (OR / NOT / CASE / SELECT / HAVING)
@@ -6165,14 +6132,9 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     for (const auto& it : raw.items) global_aggregate = global_aggregate || ContainsAggregate(it.expr);
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || ContainsAggregate(o.expr);
     if (global_aggregate) {
-      ExprAst scalar;
-      scalar.kind = ExprKind::ScalarSubquery;
-      scalar.pos = in_ast.pos;
+      auto scalar = Node(ExprKind::ScalarSubquery, in_ast.pos);
       scalar.subquery = in_ast.subquery;
-      ExprAst compare;
-      compare.kind = ExprKind::Binary;
-      compare.pos = in_ast.pos;
-      compare.text = negated ? "!=" : "=";
+      auto compare = Node(ExprKind::Binary, in_ast.pos, negated ? "!=" : "=");
       compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
       SetNesting(compare);
       return compare;
@@ -6409,12 +6371,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     proj.push_back(std::move(mark_expr).Alias(mark_p));
     rel.query = rel.query.Select(std::move(proj));
     rel.columns.push_back({"", "", mark_p, detail::FoldAscii(mark_p), mark_p, Type::Boolean, true, true});
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = q_ast.pos;
-    col_ast.text = mark_p;
-    col_ast.physical = mark_p;
-    return col_ast;
+    return PhysicalColumn(mark_p, q_ast.pos);
   };
 
   const auto& own = joinable.columns();
@@ -6493,14 +6450,9 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     for (const auto& it : raw.items) global_aggregate = global_aggregate || ContainsAggregate(it.expr);
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || ContainsAggregate(o.expr);
     if (global_aggregate) {
-      ExprAst scalar;
-      scalar.kind = ExprKind::ScalarSubquery;
-      scalar.pos = q_ast.pos;
+      auto scalar = Node(ExprKind::ScalarSubquery, q_ast.pos);
       scalar.subquery = q_ast.subquery;
-      ExprAst compare;
-      compare.kind = ExprKind::Binary;
-      compare.pos = q_ast.pos;
-      compare.text = op;
+      auto compare = Node(ExprKind::Binary, q_ast.pos, op);
       compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
       SetNesting(compare);
       return compare;
@@ -6782,9 +6734,7 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
     remaining.push_back(RewriteScalarsInExpr(st, rel, *c, c));
   }
   if (remaining.empty()) {
-    ExprAst tr;
-    tr.kind = ExprKind::Boolean;
-    tr.pos = pred.pos;
+    auto tr = Node(ExprKind::Boolean, pred.pos);
     tr.flag = true;
     return tr;
   }
