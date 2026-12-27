@@ -2060,6 +2060,12 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
     NarrowComparisonLiterals({LitNull(type), type}, {&value, 1});
     return find(value.expr);  // Integers of any width can be compared.
   }
+  // Beside a number, true is 1 and false is 0. No other number is in a list of them, although a cast makes it true.
+  if (type == Type::Boolean && IsNumeric(value.type)) {
+    const auto same = CastTo(st, value, type, pos, true);
+    const auto missing = list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
+    return IfElse(value.expr.IsNull().Or(CastTo(st, same, value.type, pos, true).expr.Equal(value.expr)), find(same.expr), missing);
+  }
   // As in DuckDB, 0.1 is a FLOAT among those.
   const bool as_float = type == Type::Float32 && !value.type.is_floating();
   if (as_float || (!numbers && !(time(value.type) && time(type)) && !(value.type.is_time() && type.is_time())))
