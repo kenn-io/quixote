@@ -1778,12 +1778,13 @@ std::shared_ptr<const TextEntries> ColumnReader::EntriesOf(std::span<const uint3
     std::span<const int16_t> levels, std::optional<std::span<const uint32_t>> selection) {
   if (!stored_rows_ || !dictionary_size_ || dictionary_size_ > TextEntries::kMost) return {};
   const size_t rows = selection ? selection->size() : count;
-  // The table keeps the dictionary too, so that must take no more than the numbers of the rows that share it. Where memory
-  // is short, the texts alone have to do.
+  // The table keeps the dictionary too, so that must take no more than the numbers of the rows that share it, or a kilobyte,
+  // which is about what a batch takes without any values. Where memory is short, the texts alone have to do.
   const uint64_t dictionary_rows = uint64_t(stored_rows_) * rows / count;
   const auto& memory = *budget_->state();
-  if (kRowsPerEntry * dictionary_size_ > dictionary_rows ||
-      string_dictionary_.values.capacity() + string_dictionary_.offsets.capacity() > TextEntries::WidthFor(dictionary_size_) * dictionary_rows ||
+  if (!rows || !TextEntries::Pays(dictionary_size_, dictionary_rows) ||
+      string_dictionary_.values.capacity() + string_dictionary_.offsets.capacity() >
+          std::max<uint64_t>(1024, TextEntries::WidthFor(dictionary_size_) * dictionary_rows) ||
       memory.Used() > memory.limit / 2) return {};
   BudgetResource scratch(budget_);
   std::pmr::vector<uint32_t> picked(&scratch);

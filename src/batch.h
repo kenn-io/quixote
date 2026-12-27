@@ -53,6 +53,10 @@ struct NestedColumns {
 struct TextEntries {
   static constexpr uint32_t kMost = 1 << 16;
   static uint8_t WidthFor(uint64_t entries) { return entries <= 256 ? 1 : 2; }
+  // Whether a thread that groups so many rows is faster with the numbers. They save it the look at the text of each row, but
+  // it looks once at each entry that it meets. Both ways took the same time where it met each entry twice. A few entries
+  // cost nothing, and so small tables take the same way as large ones.
+  static bool Pays(uint64_t entries, uint64_t rows) { return entries <= 64 || 2 * entries <= rows; }
   // For at least one row.
   static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, std::span<const uint32_t> numbers,
                                                  uint64_t dictionary_rows, std::shared_ptr<const NestedColumns> dictionary);

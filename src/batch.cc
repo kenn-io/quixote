@@ -643,10 +643,8 @@ namespace {
   return true;
 }
 
-// The numbers save a grouping the look at the text of each row, but each thread looks once at each entry that it meets.
-// That was as fast where a thread met each entry of a dictionary twice.
 bool PaysAsNumbers(const Column& column, uint64_t rows, size_t threads) {
-  return column.entries && 2 * column.entries->dictionary->length <= std::max(rows, column.entries->dictionary_rows / threads);
+  return column.entries && TextEntries::Pays(column.entries->dictionary->length, std::max(rows, column.entries->dictionary_rows / threads));
 }
 
 // The column as the readers of group keys want it: see Dictionary in utf8.h. The dictionary stays that of the table.

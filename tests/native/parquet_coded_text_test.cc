@@ -170,7 +170,7 @@ void SameTextInBothForms() {
       row += count;
     }
   }
-  CHECK(coded_batches > 1000 && text_batches > 50 && stored_batches > 1000 && stored_batches < coded_batches);
+  CHECK(coded_batches > 1000 && text_batches > 50 && stored_batches > 1000);
 }
 
 void NumbersOutsideOfTheDictionaryAreRefused() {
