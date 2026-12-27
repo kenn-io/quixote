@@ -189,17 +189,25 @@ void AFailureLeavesNothing() {
       CHECK(f.store->TakeCalls().back() == "rollback" && !Exists(f, "n") && Exists(f, "t"));
     }
   }
-  // Rows that fail late.
-  Fixture f;
-  const std::string late = "CREATE TABLE store.s.n AS SELECT CAST(CASE WHEN i = 90000 THEN 'x' ELSE '1' END AS BIGINT) AS a FROM generate_series(1, 100000) AS g(i)";
-  CHECK(Fails([&] { f.Run(late); }).starts_with("CREATE TABLE store.s.n: "));
-  CHECK(!Exists(f, "n") && f.store->TakeCalls().back() == "rollback");
-  f.store->make = [](Schema schema) {
-    schema.fields[0].nullable = false;
-    return schema;
-  };
-  Fails([&] { f.Run("CREATE TABLE store.s.n AS SELECT CASE WHEN i < 90000 THEN i END AS a FROM generate_series(1, 100000) AS g(i)"); });
-  CHECK(!Exists(f, "n") && f.store->TakeCalls().back() == "rollback");
+  // The host has the first row when the query fails at the second.
+  for (const std::string column : {"CAST(CASE WHEN x = 1 THEN '1' ELSE 'x' END AS BIGINT)", "CASE WHEN x = 1 THEN x END"}) {
+    Fixture f;
+    std::latch taken(1);
+    f.AddFeed([&](int call) -> std::optional<Batch> {
+      if (call == 0) return Fixture::Rows({1});
+      if (call > 1) return {};
+      taken.wait();
+      return Fixture::Rows({2});
+    });
+    f.store->on_call = [&](const std::string& call, const CancelToken&) { if (call == "insert 1") taken.count_down(); };
+    f.store->make = [](Schema schema) {
+      schema.fields[0].nullable = false;
+      return schema;
+    };
+    CHECK(Fails([&] { f.Run("CREATE TABLE store.s.n AS SELECT " + column + " AS a FROM feed"); }).starts_with("CREATE TABLE store.s.n: "));
+    CHECK(f.store->TakeCalls() == (Calls{"begin", "create s.n a:int64", "target s.n", "open 0", "insert 1", "abandon", "rollback"}));
+    CHECK(!Exists(f, "n"));
+  }
 }
 
 // An ADBC statement is cancelled by a flag of its own.

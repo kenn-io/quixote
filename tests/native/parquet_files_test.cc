@@ -26,8 +26,17 @@ using namespace quixote;
 using namespace quixote::test;
 
 namespace {
+// A directory that is removed at the end.
+struct Directory {
+  ~Directory() {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  }
+  const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-files");
+};
+
 // Three files of 7,000 rows with small row groups and pages.
-class Files {
+class Files : public Directory {
  public:
   Files() {
     Session session(MakeTestRuntime({2, 2, 256 << 20}), 64 << 20);
@@ -45,11 +54,6 @@ class Files {
       bytes.push_back(Load(paths.back()));
     }
   }
-  ~Files() {
-    std::error_code ignored;
-    std::filesystem::remove_all(dir, ignored);
-  }
-  const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-files");
   std::vector<std::string> paths;
   std::vector<std::shared_ptr<const Bytes>> bytes;
 };
@@ -182,7 +186,7 @@ void APathIsTakenAsItIs() {
 // CREATE TABLE AS in a catalog of the host reads the files that it had when the host heard of the columns, also if a pattern
 // finds others by the time the rows are read.
 void ANewTableReadsTheFilesOfItsColumns() {
-  const Files files;
+  const Directory files;
   Session session(MakeTestRuntime());
   EnableParquetSql(session);
   const auto file = [&](const char* name) { return (files.dir / name).string(); };
@@ -236,7 +240,7 @@ void ANewTableReadsTheFilesOfItsColumns() {
 // A statement can be planned several times, as an INSERT that has to count the columns of its query first. It looks at the
 // files that a pattern finds only once. swap() changes them in between.
 void AStatementReadsTheSameFiles() {
-  const Files files;
+  const Directory files;
   const auto file = [&](const char* name) { return (files.dir / name).string(); };
   const std::string insert = "INSERT INTO t SELECT p.* FROM read_parquet('" + file("new_*.parquet") + "') AS p, swap()";
   const auto after = [&](const std::string& other, bool rename) {
