@@ -112,6 +112,8 @@ In 0.5.1 or earlier releases:
 - With a spill directory, a window over long texts could fail with "memory limit exceeded" although a smaller limit works (#1027).
 - With a declared primary key, an aggregate could fail because of a row that the join drops (#1043).
 - On Windows, `import quixote` failed without Microsoft's Visual C++ Redistributable. It is not needed any more (#1044).
+- A child process that was forked while another thread ran the first statement of the program could wait for ever in its own first
+  statement (#1046).
 
 Also fixed, but we do not know whether a release has these: crashes with SQL that nests deeply (#394, #550) and at the memory
 limit (#750), reads outside of a damaged Parquet file (#548), strings that are not valid UTF-8 (#414, #436), and
@@ -246,6 +248,8 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
   mistyped column. 0.5.1 called it "incompatible SQL types" (#978).
 - `sink_parquet(path)` and `COPY` without `overwrite` also work on file systems without hard links, such as exFAT. The few that
   cannot do it give an error that says that `overwrite=True` works (#1041).
+- **Long texts and blobs** can be written. A table with values of hundreds of kilobytes, such as images, ended with "Parquet page
+  exceeds format limit". Now a page takes about 16 MiB, so writing and reading such files also needs less memory (#1053).
 
 ### Less memory
 
@@ -264,17 +268,15 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
   128 MiB without a spill directory, and now need 16 MiB (#979).
 - **With a spill directory**, a part of a query that is read more than once goes to disk too. A window over 3 million rows,
   read twice, failed with 32 MiB and now works with 0.5 MiB (#627). A sort behind a join goes to disk only if its own rows
-  need that (#868).
-- **What needs more:**
-    - A sort by one whole-number column without NULLs, over a table in memory, takes 32 instead of 16 bytes for each row,
-      beside the data. It is faster for that: 333 instead of 558 ms for 20 million rows with 4 threads. Over a Parquet file
-      it needs as much as before.
-    - Grouping a table in memory by many whole numbers can take up to about 1.7 times the memory, and is about three times as
-      fast. A `sum` for each of 30 million growing ids took 2.7 instead of 1.7 GiB, and 376 instead of 1,047 ms with 8
-      threads. Over Parquet files it needs about as much as before.
-    - Grouping a few million ids in no order, of which later ones lie outside the range of the first, can take up to three
-      times the memory and, with few threads, about twice as long.
+  need that (#868), and it no longer fails when the join has taken the memory (#1039).
+- <!-- To measure again on the release commit. --> **What needs more:**
+    - Grouping a table in memory by many whole numbers can take up to about twice the memory, and is several times as fast.
+    - Grouping a few million ids of which a few later ones are very far away from the others can take about twice the memory
+      and also longer.
+    - With 16 threads, `count(*)` for each of a few million ids can take up to twice the memory if later ids lie outside the
+      range of the first. It is faster.
     - `INTERSECT` and `EXCEPT` of millions of numbers need about a tenth more.
+    - A sort by one whole-number column uses more than before if the limit allows it, and no more if the limit is tight (#1070).
 
     With a tight limit and no spill directory, such a query can fail although it worked in 0.5.1. A spill directory or a larger
     limit helps.
@@ -288,6 +290,7 @@ factor 100 take 29.07 instead of 30.55 s. The ClickBench queries with many group
 ClickBench are slower, by 1.4 to 6.6 %, and five of TPC-H, by at most 2.1 %. This compares two versions of Quixote. We have
 [withdrawn](benchmarks.md) the times for DuckDB that came with 0.5.0 and 0.5.1 (#404).
 
+<!-- To measure again on the release commit. -->
 Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
 of six rounds, these were:
 
@@ -305,13 +308,17 @@ calendar that is much longer than the sales. This needs Parquet files, and a few
 Also faster:
 
 - registering an Arrow table with strings (#898);
-- groupings with many groups (#737, #749, #887), `DISTINCT` over whole numbers that lie far apart (#895), and joins that carry
-  strings (#854);
+- groupings with many groups (#737, #749, #887, #1069), `DISTINCT` over whole numbers that lie far apart (#895), and joins that
+  carry strings (#854);
 - queries that only select columns of a table in memory, with 32 threads or more. With 8 threads, a few take a little longer (#911);
 - windows in which one value of `PARTITION BY` has most of the rows (#915), and `lag` (#613), both with many threads;
 - Snappy and LZ4 files (#598, #681), files with a few large row groups, as PyArrow writes them by default (#501, #503, #542,
   #786), and writing Parquet with more than about 30 threads (#955);
 - several queries at once (#596, #754, #879), and queries with very many threads (#864).
+
+Two things can disappoint. A `LEFT JOIN` whose `WHERE` drops the rows without a partner is now planned as a `JOIN`, and a few
+of these queries get a worse plan than in 0.5.1. And a join that goes to disk gains much with up to 64 threads, but hardly
+anything with 128, so give it fewer (#1050).
 
 <!-- To measure again on the release commit. -->
 **Small statements take about 40 % longer to plan than in 0.5.1**, roughly 10 µs for each, because SQL can do much more now. They
