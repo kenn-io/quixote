@@ -2809,10 +2809,13 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
   auto* ids = top.keep_ties ? scratch.ids.data() : local.data();
   auto* stop = ids + top.rows;
   if (top_output_ == SIZE_MAX) {
-    // ReduceGroups checks every decimal sum, including non-ordering columns.
+    // ReduceGroups checks every decimal or exact sum, including non-ordering columns.
     // Validate before discarding a row, even if HAVING would also reject it.
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& e = *plan.values[c];
+      if (e.exact_sum)
+        for (size_t i = begin; i < end; ++i)
+          if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow();
       if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)

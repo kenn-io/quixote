@@ -75,6 +75,28 @@ a sum of integers does not fit into 64 bits
 
 endloop
 
+# Only the best groups are kept while the query runs. Among those left out can be one with a sum that does not fit.
+foreach order "s DESC" "s" "k" "n DESC, k DESC"
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+statement error Invalid
+SELECT range % 2000 AS k, sum(CASE WHEN range IN (17, 2017) THEN 9223372036854775807 ELSE 0 END) AS s, count(*) AS n
+FROM range(0, 5000) GROUP BY k ORDER BY ${order} LIMIT 1
+----
+a sum of integers does not fit into 64 bits
+
+endloop
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+query
+SELECT range % 2000 AS k, sum(CASE range WHEN 17 THEN 9223372036854775807 WHEN 2017 THEN 5 WHEN 4017 THEN -5 ELSE 0 END) AS s
+FROM range(0, 5000) GROUP BY k ORDER BY s DESC LIMIT 1
+----
+k int64  s int64
+17       9223372036854775807
+
 # A correlated subquery, and the sum of sums.
 # DuckDB returns HUGEINT.
 skipif duckdb

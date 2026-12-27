@@ -967,11 +967,12 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
 
 // Whether 2^40 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 static bool SumAlwaysFits(const BoundExpr& e, int depth = 0) {
+  if (e.type.integer_bits() && e.type.integer_bits() <= 16) return true;
   if (depth < 4 && e.op == Op::Cast && e.left->type.integer_bits()) return SumAlwaysFits(*e.left, depth + 1);
   if (depth < 4 && e.op == Op::IfElse) return SumAlwaysFits(*e.right, depth + 1) && SumAlwaysFits(*e.otherwise, depth + 1);
   constexpr int64_t kMost = int64_t{1} << 23;
   if (e.op == Op::Literal && e.type.integer_bits()) return e.value <= kMost && e.value >= (e.type.is_unsigned_integer() ? 0 : -kMost);
-  return e.type.integer_bits() && e.type.integer_bits() <= 16;
+  return false;
 }
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
