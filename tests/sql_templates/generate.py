@@ -69,6 +69,9 @@ class File:
         if self.duckdb:
             self.duckdb.execute(sql)
 
+    def error(self, sql, message):
+        self.parts.append(f"statement error Invalid\n{sql}\n----\n{message}\n")
+
     def table(self, name, columns, rows):
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
