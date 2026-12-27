@@ -461,6 +461,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_write_publish_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_write_publish COMMAND parquet_write_publish_test)
     set_tests_properties(parquet_write_publish PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(parquet_narrow_decimals_test tests/native/parquet_narrow_decimals_test.cc)
+    target_include_directories(parquet_narrow_decimals_test PRIVATE src tests/support)
+    target_link_libraries(parquet_narrow_decimals_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_narrow_decimals COMMAND parquet_narrow_decimals_test)
+    set_tests_properties(parquet_narrow_decimals PROPERTIES LABELS parquet TIMEOUT 60)
     # These make their files page by page.
     foreach(name changed_files many_files strings layouts filters encodings levels extremes text_lengths unread_pages
         row_filters entry_filters settled_conditions fixed_bytes types unread_columns utf8 damaged_dictionary long_texts)
