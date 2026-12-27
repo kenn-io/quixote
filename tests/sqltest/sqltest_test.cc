@@ -499,6 +499,18 @@ void TestPage() {
 }
 
 #ifndef _WIN32
+// The folder of a run, where the path of temporary files has an apostrophe.
+void TestFolder() {
+  const auto root = kFolder / "it's";
+  fs::create_directories(root);
+  const char* const set = std::getenv("TMPDIR");
+  const std::string before = set ? set : "";
+  setenv("TMPDIR", root.c_str(), 1);
+  Passes("query\nSELECT '${folder}/x' LIKE '%/it''s/quixote sqltest%/x' AS x\n----\nx boolean\ntrue\n");
+  if (set) setenv("TMPDIR", before.c_str(), 1);
+  else unsetenv("TMPDIR");
+}
+
 // Runs `body` in a process of its own and reads what it writes. `end` gets each new piece and can end the process.
 template <class Body, class End>
 std::string InProcess(const Body& body, const End& end, int signal) {
@@ -591,6 +603,7 @@ void TestLittleMemory() {
 int main() {
 #ifndef _WIN32
   TestLastWords();  // Before there are other threads, which a new process would not have.
+  TestFolder();
 #endif
   TestStress();
   TestLittleMemory();

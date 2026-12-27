@@ -83,12 +83,15 @@ struct Answer {
   std::string error_kind{}, error{};
 };
 
-// Makes the folder for the first statement that names it.
+// Makes the folder for the first statement that names it. The name stands in a text, where an apostrophe is written twice.
 Answer Execute(quixote::Session& session, std::string sql, std::optional<Directory>& folder, std::size_t memory) {
   Answer answer;
   for (std::size_t at = 0; (at = sql.find(kRunFolder, at)) != sql.npos;) {
     if (!folder) folder.emplace();
-    sql.replace(at, kRunFolder.size(), folder->path().generic_string());
+    std::string path;
+    for (const char c : folder->path().generic_string()) path += c == '\'' ? "''" : std::string(1, c);
+    sql.replace(at, kRunFolder.size(), path);
+    at += path.size();
   }
   try {
     quixote::ExecutionOptions options;

@@ -13,6 +13,9 @@ def nulls(file):
     file.table("strict", {"k": "INTEGER NOT NULL", "s": "VARCHAR NOT NULL", "v": "INTEGER"}, [(3, "c", None), (1, "a", 10), (2, "b", 20)])
     for create in ("CREATE TABLE", "CREATE TEMP TABLE", "CREATE OR REPLACE TABLE"):
         for query in QUERIES:
+            if create == "CREATE OR REPLACE TABLE":
+                # What the old table did not take, the new one does.
+                file.statement(f"{create} made (k INTEGER NOT NULL, s VARCHAR NOT NULL, v INTEGER NOT NULL)")
             file.statement(f"{create} made AS {query}")
             whole = "int64" if query in WITH_NUMBERS else "int32"
             file.query("SELECT * FROM made", whole=whole)
