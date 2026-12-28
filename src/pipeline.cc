@@ -5295,8 +5295,7 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 
 // What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
 static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
-  if (!plan.aggregate || !plan.keys.empty() || (projection.outputs.empty() && plan.predicates.empty()) ||
-      !projection.byte_lengths.empty()) return {};
+  if (!plan.aggregate || !plan.keys.empty() || !projection.byte_lengths.empty()) return {};
   std::vector<SummaryNeed> needs(projection.outputs.size());
   for (const auto& value : plan.values) {
     if (value->op == Op::CountRows) continue;
