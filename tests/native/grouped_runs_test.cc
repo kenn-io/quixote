@@ -59,6 +59,27 @@ Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::ve
 const Schema kSchema{{{"k", Type::Int64, true}, {"m", Type::Int32, true}, {"v", Type::Int64, true}, {"d", Type::Decimal128(18, 0), true}}};
 int64_t Bits(double value) { return std::bit_cast<int64_t>(value); }
 
+// Exercise both ends of a staged row. In particular 32-bit keys can put the
+// last value halfway through a word, right before the next row's header.
+void RowsOfDifferentWidths() {
+  const std::vector<std::vector<Cell>> columns{
+      {INT64_MIN, 7, INT64_MIN, 7, {}}, {3, {}, 3, 0, -7}, {0, 11, 0, -2, 4}, {1, 2, 1, 3, 4}};
+  for (const auto& keys : std::vector<std::vector<size_t>>{
+           {1}, {0}, {0, 1}, {0, 2}, {0, 1, 2}, {0, 2, 3}, {0, 1, 2, 3}}) {
+    std::vector<Expr> by;
+    for (const auto k : keys) by.push_back(Col(kSchema.fields[k].name));
+    const auto plan = BindGroupBy(BindInput(kSchema), by, {CountRows()});
+    std::map<std::vector<Cell>, std::vector<Cell>> expected;
+    for (size_t r = 0; r < columns[0].size(); ++r) {
+      std::vector<Cell> key;
+      for (const auto k : keys) key.push_back(columns[k][r]);
+      auto& count = expected.try_emplace(key, std::vector<Cell>{0}).first->second[0];
+      ++*count;
+    }
+    CHECK(Partition(plan, kSchema, columns).groups == expected);
+  }
+}
+
 // Every aggregate that a staged row can carry for a run, against a plain loop over the rows.
 void RunsAndNulls() {
   const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")},
@@ -466,6 +487,7 @@ void DecimalRunsBeyond64Bits() {
 int main() {
   try {
     RUN(ARunIsOneStagedRow());
+    RUN(RowsOfDifferentWidths());
     RUN(RunsAndNulls());
     RUN(SumsOfARunThatDoNotFit());
     RUN(SumsOfNarrowedNumbers());

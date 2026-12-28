@@ -2444,6 +2444,16 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
   static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected,
       const uint32_t* gids, uint32_t* mismatches, uint16_t* output, void* context) {
     const auto& [groups, rows] = *static_cast<const Input*>(context);
+    // The table has identified the candidate groups. For a large key
+    // array, start their scattered loads together before comparing rows.
+    constexpr size_t kLargeKeyBytes = 128 << 10;
+    if (count >= 32 && groups.key_count_ > 1 && groups.keys_.size() >= kLargeKeyBytes / sizeof(int64_t)) {
+      for (int i = 0; i < count; ++i) {
+        const auto offset = groups.key_count_ * gids[selected ? selected[i] : i];
+        __builtin_prefetch(groups.keys_.data() + offset);
+        __builtin_prefetch(groups.valid_.data() + offset);
+      }
+    }
     *mismatches = DifferentKeys(groups.key_count_, count, selected, gids, rows, {groups.keys_.data(), groups.valid_.data()}, output);
   };
   static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
