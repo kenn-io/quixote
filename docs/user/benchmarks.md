@@ -94,25 +94,19 @@ Quixote SQL on the `v2` files.
 | Quixote plans 0.6.0 | v2 | 4.87 s | 5.69 s | 9.44 s | 17.23 s |
 | DuckDB 2.0.1 | v1 | 18.58 s | 26.29 s | 46.77 s | 87.20 s |
 | DuckDB 2.0.1 | v2 | 13.65 s | 17.15 s | 28.26 s | 49.99 s |
-| DuckDB development build 2.1.0.dev2612211253 | v1 | 16.53 s | not measured | not measured | not measured |
-| DuckDB development build 2.1.0.dev2612211253 | v2 | 11.06 s | not measured | not measured | not measured |
-| ClickHouse local 26.12.9.19 | v1 | 30.00 s | 43.14 s* | 76.37 s* | 143.84 s* |
-| ClickHouse local 26.12.9.19 | v2 | 26.05 s | 35.99 s* | 61.74 s* | 113.87 s* |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 16.53 s | 24.04 s | 43.63 s | 81.58 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 11.06 s | 14.76 s | 24.68 s | 43.37 s |
+| ClickHouse local 26.12.9.19 | v1 | 30.00 s | 43.32 s | 76.60 s | 144.28 s |
+| ClickHouse local 26.12.9.19 | v2 | 26.05 s | 36.22 s | 61.96 s | 114.34 s |
 | DataFusion 56.0.0 | v1 | 28.04 s | 38.89 s | 69.92 s | 132.95 s |
 | DataFusion 56.0.0 | v2 | 23.62 s | 31.37 s | 53.27 s | 99.53 s |
 | Polars plans 2.2.0 | v1 | 16.00 s | 22.79 s | 41.52 s | 78.09 s |
 | Polars plans 2.2.0 | v2 | 12.97 s | 17.99 s | 31.79 s | 58.25 s |
 
-Measured only at 64 threads: DuckDB development build.
-
-\* ClickHouse local 26.12.7.8. The newer version has not been measured with fewer than 64 threads.
-
 <!-- /benchmarks -->
 
 ![Warm session: TPC-H SF 100 by thread count, for both sets of files](assets/tpch-sf100-warm-session-scaling-light.svg#only-light)
 ![Warm session: TPC-H SF 100 by thread count, for both sets of files](assets/tpch-sf100-warm-session-scaling-dark.svg#only-dark)
-
-With fewer than 64 threads, ClickHouse has the times of version 26.12.7.8 here. The development build of DuckDB is not in this chart, because we have measured it only with 64 threads so far.
 
 <details markdown="1">
 <summary>Warm session, time per query at 64 threads</summary>
@@ -312,7 +306,7 @@ the public ClickBench table. An engine can also gain from the types: Quixote ans
 ![Warm session: total time of the 43 queries of ClickBench on three machines, for each engine and set of files](assets/clickbench-warm-session-totals-dark.svg#only-dark)
 
 On the server Quixote SQL has the lowest total at 64 threads, and ClickHouse is faster at many of the queries. With fewer threads the
-order changes: ClickHouse is ahead at 16 threads and fewer. These times are from version 26.12.7.8. At 8 threads it takes <!-- benchmarks: ratio clickbench/epyc-7763/warm-session/v1 8 clickhouse-local quixote-sql-open -->0.86 times as long as<!-- /benchmarks -->
+order changes: at 8 threads `clickhouse-local` takes <!-- benchmarks: ratio clickbench/epyc-7763/warm-session/v1 8 clickhouse-local quixote-sql-open -->0.86 times as long as<!-- /benchmarks -->
 Quixote SQL on the `v1` files.
 On the laptop `clickhouse-local` has the lowest total: <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 clickhouse-local -->5.35 s<!-- /benchmarks --> on the `v1` files, and
 Quixote SQL takes <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 quixote-sql-open -->6.46 s<!-- /benchmarks -->.
@@ -342,16 +336,12 @@ and `clickhouse-local` takes <!-- benchmarks: time clickbench/ryzen-ai-9-hx-370/
 | Quixote SQL 0.6.0 | v2 | 5.75 s | 6.77 s | 11.27 s | 21.11 s |
 | DuckDB 2.0.1 | v1 | 9.09 s | 12.19 s | 21.09 s | 39.96 s |
 | DuckDB 2.0.1 | v2 | 9.66 s | 12.46 s | 20.80 s | 38.87 s |
-| DuckDB development build 2.1.0.dev2612211253 | v1 | 8.30 s | not measured | not measured | not measured |
-| DuckDB development build 2.1.0.dev2612211253 | v2 | 8.60 s | not measured | not measured | not measured |
-| ClickHouse local 26.12.9.19 | v1 | 6.00 s | 6.62 s* | 10.08 s* | 17.79 s* |
-| ClickHouse local 26.12.9.19 | v2 | 6.61 s | 7.03 s* | 10.27 s* | 17.98 s* |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 8.30 s | 11.15 s | 18.92 s | 35.38 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 8.60 s | 11.02 s | 18.31 s | 33.91 s |
+| ClickHouse local 26.12.9.19 | v1 | 6.00 s | 6.68 s | 10.12 s | 17.88 s |
+| ClickHouse local 26.12.9.19 | v2 | 6.61 s | 7.08 s | 10.33 s | 18.19 s |
 | DataFusion 56.0.0 | v1 | 10.79 s | 13.33 s | 20.92 s | 37.85 s |
 | DataFusion 56.0.0 | v2 | 10.84 s | 13.24 s | 20.36 s | 36.59 s |
-
-Measured only at 64 threads: DuckDB development build.
-
-\* ClickHouse local 26.12.7.8. The newer version has not been measured with fewer than 64 threads.
 
 <!-- /benchmarks -->
 
@@ -1196,7 +1186,6 @@ processors the packages are made for.
   of the next run with that. The whole suite is not faster without it, so we leave it on, as it is by default.
   `clickhouse-local` is a command-line program. Our script for such programs starts one process for each query, runs the query once
   untimed in it, and then times it. ClickHouse can also keep which parts of a file passed a filter. That is a part of a result, so it is off.
-  On the server, its times with fewer than 64 threads are from version 26.12.7.8. At 64 threads the two versions are within about 1% of each other in warm sessions.
 - **chDB** is almost the same engine in a Python package: release 4.6.0 contains ClickHouse 26.12.1. We measured it like all others, on every machine. The tables and
   charts do not have it, because its rows would repeat those of ClickHouse. On the server and the mini-PC the two are within 6% of each other in every table. On the laptop chDB
   takes much longer on ClickBench, nearly all of it in Q28, which has a regular expression. In first runs of ClickBench on the server it takes about as long as Quixote SQL,
@@ -1282,7 +1271,8 @@ because most rounds of every row had the usual ones.
 
 - **ClickHouse, Q9 and Q5 of TPC-H.** With the sizes of earlier joins, Q9 usually takes much less time in a warm session than in a
   first run: 1.9 s and 6.8 s on the server at 64 threads with the `v1` files. In 8 of our 42 warm sessions there with versions 26.12.2.9 and 26.12.7.8
-  it took three to four and a half times as long as usual, in all three timed runs. In the six sessions with 26.12.9.19 that did not happen.
+  it took three to four and a half times as long as usual, in all three timed runs.
+  In 18 sessions with 26.12.9.19 that did not happen.
   On the laptop, one of 16 sessions with 26.12.7.8 or 26.12.9.19 had 82 to 87 s for Q9 instead of about 2.5 s. In five others, one of the three runs of Q5 took
   92 to 95 s instead of about 7 s. We recorded no plans in these sessions, so we do not know the reason.
   [Every session](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-22-clickhouse-remembered-sizes).

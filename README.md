@@ -91,24 +91,20 @@ plans and Polars plans are written by hand, and the other engines get the SQL of
 | Quixote plans 0.6.0 | v2 | 4.87 s | 5.69 s | 9.44 s | 17.23 s |
 | DuckDB 2.0.1 | v1 | 18.58 s | 26.29 s | 46.77 s | 87.20 s |
 | DuckDB 2.0.1 | v2 | 13.65 s | 17.15 s | 28.26 s | 49.99 s |
-| DuckDB development build 2.1.0.dev2612211253 | v1 | 16.53 s | not measured | not measured | not measured |
-| DuckDB development build 2.1.0.dev2612211253 | v2 | 11.06 s | not measured | not measured | not measured |
-| ClickHouse local 26.12.9.19 | v1 | 30.00 s | 43.14 s* | 76.37 s* | 143.84 s* |
-| ClickHouse local 26.12.9.19 | v2 | 26.05 s | 35.99 s* | 61.74 s* | 113.87 s* |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 16.53 s | 24.04 s | 43.63 s | 81.58 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 11.06 s | 14.76 s | 24.68 s | 43.37 s |
+| ClickHouse local 26.12.9.19 | v1 | 30.00 s | 43.32 s | 76.60 s | 144.28 s |
+| ClickHouse local 26.12.9.19 | v2 | 26.05 s | 36.22 s | 61.96 s | 114.34 s |
 | DataFusion 56.0.0 | v1 | 28.04 s | 38.89 s | 69.92 s | 132.95 s |
 | DataFusion 56.0.0 | v2 | 23.62 s | 31.37 s | 53.27 s | 99.53 s |
 | Polars plans 2.2.0 | v1 | 16.00 s | 22.79 s | 41.52 s | 78.09 s |
 | Polars plans 2.2.0 | v2 | 12.97 s | 17.99 s | 31.79 s | 58.25 s |
 
-Measured only at 64 threads: DuckDB development build.
-
-\* ClickHouse local 26.12.7.8. The newer version has not been measured with fewer than 64 threads.
-
 <!-- /benchmarks -->
 
 On ClickBench, who is ahead depends on the machine and on the number of threads. On the same server, in a warm session with the `v1` files,
 `clickhouse-local` takes <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 64 clickhouse-local -->6.00 s<!-- /benchmarks --> and Quixote SQL <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 64 quixote-sql-open -->5.01 s<!-- /benchmarks -->
-at 64 threads. At 8 threads ClickHouse is ahead, in version 26.12.7.8, with <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 8 clickhouse-local -->17.79 s<!-- /benchmarks -->
+at 64 threads. At 8 threads ClickHouse is ahead, with <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 8 clickhouse-local -->17.88 s<!-- /benchmarks -->
 against <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 8 quixote-sql-open -->20.71 s<!-- /benchmarks -->. In first runs at 64 threads the two are about even,
 with <!-- benchmarks: time clickbench/epyc-7763/first-run/v1 64 clickhouse-local -->8.31 s<!-- /benchmarks --> and <!-- benchmarks: time clickbench/epyc-7763/first-run/v1 64 quixote-sql-open -->7.98 s<!-- /benchmarks -->. A total hides a lot, so this is which engine is the fastest at which of the 43 queries, in a warm session at 64 threads:
 

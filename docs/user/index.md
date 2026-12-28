@@ -32,7 +32,7 @@ The total time of the 22 queries of TPC-H SF 100, and of the 43 queries of Click
 AMD EPYC 7763. `v1` and `v2` are the same rows, with the encodings of Parquet V1 and V2. Every answer is checked.
 In a warm session Quixote has the lowest totals here, and
 other engines are faster [at some of the queries](benchmarks.md#clickbench).
-On ClickBench, who is ahead depends on the machine and on the number of threads: ClickHouse on this server at 16 threads and fewer (in version 26.12.7.8) and on a laptop, and
+On ClickBench, who is ahead depends on the machine and on the number of threads: ClickHouse on this server at 16 threads and fewer and on a laptop, and
 Quixote on a mini-PC with 12 cores. In first runs on the server the two are about even.
 
 ![Warm session: total time of the 22 queries of TPC-H SF 100 on 64 cores, for each engine and set of files](assets/tpch-sf100-warm-session-totals-light.svg#only-light)
