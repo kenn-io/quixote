@@ -645,7 +645,7 @@
       {
         "source": "lib/decompress/zstd_decompress_block.c",
         "copy": "third_party/zstd/lib/decompress/zstd_decompress_block.c",
-        "sha256": "c6e34030f071f774a9a5a319603e1ad5b6090bc42c2bdec21dc376cb8d99c647"
+        "sha256": "133ee076668d4ba27aacdd1dff253f027f1789d294db531c136207e0222bb770"
       },
       {
         "source": "lib/decompress/zstd_decompress_block.h",
@@ -674,7 +674,7 @@
       }
     ],
     "edits": [
-      "No upstream source edits; select common/compress/decompress and omit multithreading implementation sources. Build integration is owned in cmake/Zstd.cmake."
+      "One upstream source edit: lib/decompress/zstd_decompress_block.c uses the ZSTD_decodeSequence() for arm64 also with Clang on x86-64, as zstd does since its commit 9f432920b. Select common/compress/decompress and omit multithreading implementation sources. Build integration is owned in cmake/Zstd.cmake."
     ]
   },
   {

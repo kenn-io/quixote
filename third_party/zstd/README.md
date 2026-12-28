@@ -1,6 +1,7 @@
 # Private Zstandard codec
 
-Unmodified selected sources from Zstandard 1.6.0, built by `cmake/Zstd.cmake`.
+Selected sources from Zstandard 1.6.0, built by `cmake/Zstd.cmake`.
+One line is changed: see `edits` in `third_party/provenance.json`.
 The source archive and per-file SHA-256 hashes are recorded in
 `third_party/provenance.json`. Both upstream license files are retained; Quixote
 uses the BSD license in `LICENSE`, also included in installed packages.

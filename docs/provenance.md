@@ -63,8 +63,9 @@ earlier encoder qualify the optimization; native Apple O2 vectorizes several
 packing paths, including the profiled 5-bit case. These private-code checks do
 not establish installed-package or default-writer performance improvements.
 Vendored Zstandard 1.6.0 supplies compression/decompression through its C API and
-a private PIC static archive. Its 65 selected upstream files are unmodified;
-archive/file hashes and licenses are recorded in third-party provenance.
+a private PIC static archive. One of its 65 selected upstream
+files has a change of one line from a later zstd, which makes decompression faster with
+Clang on x86-64; the others are unmodified. The change, archive/file hashes and licenses are recorded in third-party provenance.
 Vendored Brotli 1.2.1 supplies decompression only, through its streaming C API and
 a private PIC static archive of 31 unmodified upstream files. A header renames its
 external symbols, so an application's own Brotli neither clashes with it nor
