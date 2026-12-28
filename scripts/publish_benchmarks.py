@@ -15,7 +15,9 @@ showed that they take the same time. Every suite in these directories
 counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
 says what a set needs, and here an incomplete one is an error. A set has all machines, unless
 `machines` in that file names those whose results are ready. `highest_threads_only` names engines,
-as `machine/engine`, whose new version has not been measured with fewer threads yet. An engine's own client runs only on
+as `machine/engine`, whose new version has not been measured with fewer threads yet. With
+`fewer_threads_from` an older version can stand there, marked at each time. `not_in_tables` names
+engines that a page mentions only in its text. The set needs their rounds as well. An engine's own client runs only on
 our Linux machines, so `comparisons` can name suites of a machine that is not ready yet. Only
 their comparisons with the clients count, and not their times.
 
@@ -313,6 +315,7 @@ def collect(data: Path) -> dict:
             raise ValueError(f"{name} has {engine} {version}, and another result has {versions[family]}. No version changes within a set")
         return version
 
+    before, seen = spec.get("fewer_threads_from", {}), set()
     failures = spec.get("failure", [])
     failed: dict[tuple[str, str, int], list[tuple[dict, dict | None]]] = {}
     for directory in directories:
@@ -359,13 +362,23 @@ def collect(data: Path) -> dict:
             failed.setdefault((loaded["table"], shown, run["threads"]), []).append((entry, run["kept"]))
         for engine, series in loaded["reports"].items():
             shown = _name(engine, loaded["commits"][engine], spec)
-            table["engines"].setdefault(shown, {"version": checked_version(engine, shown, loaded["versions"][engine]), "threads": {}})
+            entry, recorded = table["engines"].setdefault(shown, {"version": "", "threads": {}}), loaded["versions"][engine]
+            if (older_version := before.get(f"{machine}/{engine}")) == recorded:
+                if counts[0] in series:
+                    raise ValueError(f"{name} has {engine} {recorded} at {counts[0]} threads. fewer_threads_from is only for fewer")
+                seen.add(f"{machine}/{engine}")
+            else:
+                entry["version"] = checked_version(engine, shown, recorded)
+                if older_version and (fewer := {*series} - {counts[0]}):
+                    raise ValueError(f"{name} has {engine} {recorded} at {min(fewer)} threads, so fewer_threads_from may not name an older version for it")
             for threads, report in series.items():
                 pooled.setdefault((loaded["table"], shown, threads), []).append(report)
                 disk.setdefault((loaded["table"], shown, threads), []).extend(
                     r.get("disk_read_bytes") for r in loaded["records"] if (r["engine"], r["threads"]) == (engine, threads))
     for (table, engine, threads), rounds in sorted(pooled.items(), key=lambda item: -item[0][2]):
-        tables[table]["engines"][engine]["threads"][str(threads)] = _pool(rounds, disk[table, engine, threads])
+        machine = next(m for m in machines if m.name == table.split("/")[1])
+        old = before.get(f"{machine.name}/{engine}") if threads != machine.threads[0] else None
+        tables[table]["engines"][engine]["threads"][str(threads)] = {**_pool(rounds, disk[table, engine, threads]), **({"version": old} if old else {})}
     for (table, engine, threads), runs in failed.items():
         entries, kept = [entry for entry, _ in runs], [report for _, report in runs if report]
         if (table, engine, threads) in pooled:
@@ -390,6 +403,10 @@ def collect(data: Path) -> dict:
             if not any(defaults in t["engines"] for n, t in tables.items()
                        if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
+    if gone := {*before} - seen:
+        raise ValueError(f"fewer_threads_from has {min(gone)}, but the set has no result of {before[min(gone)]}")
+    if unknown := {*spec.get("not_in_tables", [])} - {*SHOWN}:
+        raise ValueError(f"not_in_tables has {min(unknown)}, which the tables would not show")
     highest_only = spec.get("highest_threads_only", [])
     for entry in highest_only:
         name, engine = entry.split("/")
@@ -399,6 +416,7 @@ def collect(data: Path) -> dict:
     if lacking := _missing(tables, clients, spec.get("release"), machines, highest_only):
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
     return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec.get("release"), "main": spec["main"], "also": spec.get("also", []), "highest_threads_only": highest_only,
+            "not_in_tables": spec.get("not_in_tables", []),
             "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
 
 
@@ -407,7 +425,7 @@ def _seconds(value: float) -> str:
 
 
 def _total(cell: dict) -> str:
-    return f"failed: {cell['short']}" if "fails" in cell else _seconds(cell["total_s"])
+    return f"failed: {cell['short']}" if "fails" in cell else _seconds(cell["total_s"]) + ("*" if "version" in cell else "")
 
 
 def _milliseconds(value: float) -> str:
@@ -474,7 +492,7 @@ class Pages:
         """
         tables = {files: self.summary["tables"].get(f"{place}/{files}", {}).get("engines", {}) for files in ("v1", "v2")}
         rows, release = [], self.summary["release"]
-        for shown in SHOWN:
+        for shown in self._shown(SHOWN):
             for engine in (shown, f"{shown}@{release}") if shown in QUIXOTE and release else (shown,):
                 if shown in TPCH_ONLY and place.startswith("clickbench"):
                     continue
@@ -484,6 +502,10 @@ class Pages:
                 same = all(_equal(cell, v2["threads"][n]) for n, cell in v1["threads"].items() if n in v2["threads"])
                 rows += [(engine, "v1", v1)] + ([] if same and not both else [(engine, "v2", v2)])
         return rows
+
+    def _shown(self, engines: Iterable[str]) -> list[str]:
+        """Without those that a page names only in its text."""
+        return [engine for engine in engines if CONFIGURATIONS.get(engine, engine) not in map(CONFIGURATIONS.get, self.summary.get("not_in_tables", []))]
 
     def _without_v2(self, rows: list[tuple[str, str, dict]]) -> list[str]:
         """Which engines have no v2 row, because it would look like the one above it."""
@@ -501,7 +523,9 @@ class Pages:
         for engine, files, result in rows:
             cells = ["not measured" if n != counts[0] and engine in few else _total(self._cell(f"{place}/{files}", str(n), engine)) for n in counts]
             lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {files} | " + " | ".join(cells) + " |")
+        older = {f"{_label(engine)} {cell['version']}" for engine, _, result in rows for cell in result["threads"].values() if "version" in cell}
         said = ["", f"Measured only at {counts[0]} threads: {', '.join(map(_label, few))}."] if few else []
+        said += ["", f"\\* {', '.join(sorted(older))}. The newer version has not been measured with fewer than {counts[0]} threads."] if older else []
         return "\n".join([*lines, *self._failures(place, rows, counts), *self._without_v2(rows), *said])
 
     def _highest_only(self, place: str) -> list[str]:
@@ -586,6 +610,7 @@ class Pages:
     def settings(self, table: str, threads: str) -> str:
         """Every configuration that we measured, with its settings, what it keeps in memory and its time."""
         engines, once = self.summary["tables"][table]["engines"], False
+        engines = {engine: engines[engine] for engine in self._shown(engines)}
         lines = [*self._caption(_place(table), engines, table.split("/")[-1]), "| Engine | Settings | Stays in memory between queries | Total |", "| --- | --- | --- | ---: |"]
         order = [*OURS, *CONFIGURATIONS]
         for engine, result in sorted(engines.items(), key=lambda item: (order.index(item[0].split("@")[0]), item[0])):
@@ -607,7 +632,7 @@ class Pages:
         lines = ["| Engine | Data | Machine | Our script | Its own client | Difference |", "| --- | --- | --- | ---: | ---: | ---: |"]
         reasons = {}
         for data, engines in sorted(self.summary["clients"].items()):
-            for engine, versions in engines.items():
+            for engine, versions in ((engine, engines[engine]) for engine in self._shown(engines)):
                 for version, checks in versions.items():
                     for check in checks:
                         ours, theirs = check["script_ms"], check["client_ms"]
@@ -703,7 +728,10 @@ def charts_of(summary: dict) -> dict[str, str]:
             data = [(_label(e), files, pages._cell(f"{place}/{files}", threads, e)["queries_ms"]) for e, files, _ in drawn]
         if not drawn:
             raise ValueError(f"{chart['name']}: every engine of this chart failed, so there is nothing to draw")
-        versions = dict.fromkeys(f"{_label(engine)} {result['version']}".rstrip() for engine, _, result in drawn)
+        versions = {}
+        for engine, _, result in drawn:
+            old = {cell["version"] for cell in result["threads"].values() if "version" in cell} if kind == "scaling" else ()
+            versions[f"{_label(engine)} {result['version']}".rstrip() + "".join(f" ({v} with fewer than {threads} threads)" for v in old)] = None
         # A chart is often copied without the text around it.
         footer = " ".join(["Medians of all runs.", ", ".join(versions) + ".", *dict.fromkeys(filter(None, failing))])
         for mode in ("light", "dark"):
