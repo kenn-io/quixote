@@ -523,8 +523,8 @@ class Pages:
                 _seconds(sum(ms for query, ms in cell["queries_ms"].items() if query not in lost) / 1e3) for _, cell in columns) + " |")
         return "\n".join([*lines, *self._failures(place, rows, [threads])])
 
-    def fastest(self, place: str, threads: str, ours: str = "quixote-sql-open") -> str:
-        """Which engine is the fastest at which queries, so that no total hides where another one is ahead of us.
+    def _won(self, place: str, threads: str, ours: str) -> tuple[list, dict[str, dict[str, list[str]]]]:
+        """The rows, and by engine and set of files the queries at which it is the fastest.
 
         Of Quixote only `ours` counts, or its versions and its plans would take queries from each other.
         """
@@ -538,6 +538,15 @@ class Pages:
             for query in sorted({query for its in times.values() for query in its}):
                 ran = [engine for engine in times if query in times[engine]]
                 won.setdefault(min(ran, key=lambda engine: times[engine][query]), {}).setdefault(files, []).append(query)
+        return rows, won
+
+    def wins(self, table: str, threads: str, engine: str, ours: str = "quixote-sql-open") -> str:
+        """At how many queries an engine is the fastest, as the table of `fastest` has it."""
+        return str(len(self._won(_place(table), threads, ours)[1].get(engine, {}).get(table.split("/")[-1], [])))
+
+    def fastest(self, place: str, threads: str, ours: str = "quixote-sql-open") -> str:
+        """Which engine is the fastest at which queries, so that no total hides where another one is ahead of us."""
+        rows, won = self._won(place, threads, ours)
         lines = [*self._caption(place, ()), "| Fastest engine | `v1` files | `v2` files |", "| --- | --- | --- |"]
         for engine in sorted(won, key=lambda engine: (engine != ours, -sum(map(len, won[engine].values())))):
             named = (won[engine].get(files, []) for files in ("v1", "v2"))

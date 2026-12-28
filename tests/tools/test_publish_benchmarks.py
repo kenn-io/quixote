@@ -187,6 +187,7 @@ def test_a_table_names_the_queries_at_which_another_engine_is_faster(data: Path)
     assert publish.render(f"fastest {WARM} 64", summary).splitlines()[2:] == [
         "| Fastest engine | `v1` files | `v2` files |", "| --- | --- | --- |", "| Quixote SQL | 20, all others | 0 |",
         f"| DuckDB | 0 | 21: {duckdb} |", "| Polars plans | 2: Q02, Q17 | 0 |", "| chDB | 0 | 1: Q14 |"]
+    assert [publish.render(f"wins {WARM}/{files} 64 {engine}", summary) for files, engine in (("v1", "polars"), ("v2", "polars"), ("v2", CACHED))] == ["2", "0", "21"]
     with pytest.raises(ValueError, match="no result for acero"):
         publish.render(f"fastest {WARM} 64 acero", summary)
 

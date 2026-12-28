@@ -17,7 +17,7 @@ V1 and V2 files hold the same rows. V2 uses the newer encodings of Parquet. Most
 
 ## TPC-H
 
-Quixote SQL has the lowest total on all three machines, with every number of threads that we measured. On the laptop the gap is much smaller.
+Quixote SQL has the lowest total on all three machines, with every number of threads we measured. On the laptop the gap is much smaller.
 
 ![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines and with 8 to 64 threads on the server](assets/tpch-next-fastest-light.svg#only-light)
 ![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines and with 8 to 64 threads on the server](assets/tpch-next-fastest-dark.svg#only-dark)
@@ -38,25 +38,28 @@ Here it is close, and ClickHouse wins on some machines.
 ClickHouse is ahead on the server with 8 and 16 threads, and on the laptop. If each query runs in a new process, the two are about even on the
 server. DuckDB and DataFusion take longer than both on every machine.
 
-These are not the official ClickBench files, so do not compare the times with the public table.
+Even where Quixote has the lower total, on the server with 64 threads, ClickHouse is the fastest engine at <!-- benchmarks: wins clickbench/epyc-7763/warm-session/v1 64 clickhouse-local -->10<!-- /benchmarks --> of the 43 queries on V1 files. [Which ones](benchmarks-details.md#clickbench-on-a-server).
+
+These are not the official ClickBench files, so do not compare times with the public table.
 
 All tables: [server](benchmarks-details.md#clickbench-on-a-server), [mini-PC](benchmarks-details.md#clickbench-on-a-mini-pc),
 [laptop](benchmarks-details.md#clickbench-on-a-laptop).
 
 ## What else to know
 
-- **First runs.** With a new process for each query on the server, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.25 times as long as<!-- /benchmarks --> Quixote SQL on TPC-H with V1 files.
-  [What a first run adds](benchmarks-details.md#what-a-first-run-adds).
+- **First runs.** With a new process for each query, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.25 times as long as<!-- /benchmarks --> Quixote SQL on TPC-H (server, V1). [More](benchmarks-details.md#what-a-first-run-adds).
 - **Settings.** Engines run with their defaults. We change one only if the whole suite gets faster. No engine may reuse a result.
   [All settings](benchmarks-details.md#settings).
 - **Builds.** The laptop runs our package. The server and the mini-PC run a build of our own, within 3% of the package on the server.
-- **Help us.** If you know a better setting for one of these engines, please [open an issue](https://github.com/kenn-io/quixote/issues).
+- **Help us.** If you know a better setting for an engine, please [open an issue](https://github.com/kenn-io/quixote/issues).
+
+<!-- Keep the heading "Corrections" in every later version: the README of 0.6.0 on PyPI links to it, and that text cannot change any more. -->
 
 ## Corrections
 
 **22 December 2026: our DuckDB times were too high.** This page said that Quixote SQL was 2.32 times as fast as DuckDB on TPC-H SF 100, and
 gave 30.15 s for DuckDB 2.0.1. Our script made DuckDB plan every query twice. We also had not turned on
-DuckDB's cache for the footers of files, and did not say so. A reader's advice in
+DuckDB's cache for footers, and did not say so. A reader's advice in
 [#357](https://github.com/kenn-io/quixote/issues/357) led us to both, and we [withdrew the numbers](https://github.com/kenn-io/quixote/pull/404).
 
 With the corrected script DuckDB takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb -->24.20 s<!-- /benchmarks --> with its default
@@ -64,7 +67,7 @@ settings, <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-met
 
 ## Run it yourself
 
-With [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja and a C++20 compiler, three commands give you a first comparison:
+With [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja and a C++20 compiler:
 
 ```sh
 git clone https://github.com/kenn-io/quixote.git
@@ -72,7 +75,7 @@ cd quixote
 uv run benchmarks/tpch/run.py --scale 1 --threads 8
 ```
 
-The script builds Quixote, makes the Parquet files, checks every answer and writes the times to `build/tpch-results/sf1/summary.md`.
+It checks every answer and writes the times to `build/tpch-results/sf1/summary.md`.
 
 [Repeat our measurements](https://github.com/kenn-io/quixote/blob/main/benchmarks/README.md#repeat-our-measurements)
 has every step.
