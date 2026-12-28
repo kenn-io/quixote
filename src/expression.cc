@@ -1144,6 +1144,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         default: throw EngineError(ErrorCode::Internal, "unknown reduction");
       }
       binding.field.name = std::string(name) + "(" + child.field.name + ")";
+      // Every row has a constant, as in `count(1)`, so nobody has to look at it.
+      if (result->op == Op::Count && result->left->op == Op::Literal && !result->left->nullable) {
+        result->op = Op::CountRows;
+        result->left.reset();
+      }
     }
     result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
