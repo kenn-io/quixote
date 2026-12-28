@@ -95,10 +95,43 @@
    ]
   },
   {
+   "name": "tpch-next-fastest",
+   "kind": "runner_up",
+   "title": "TPC-H: Quixote and the next fastest engine",
+   "subtitle": "Bright: total time of Quixote SQL. Faint: the next fastest engine. Warm sessions",
+   "ours": "quixote-sql-open",
+   "at": [
+    [
+     "tpch-100/epyc-7763/warm-session",
+     8
+    ],
+    [
+     "tpch-100/epyc-7763/warm-session",
+     16
+    ],
+    [
+     "tpch-100/epyc-7763/warm-session",
+     32
+    ],
+    [
+     "tpch-100/epyc-7763/warm-session",
+     64
+    ],
+    [
+     "tpch-10/ryzen-ai-9-hx-370/warm-session",
+     12
+    ],
+    [
+     "tpch-100/m5max/warm-session",
+     18
+    ]
+   ]
+  },
+  {
    "name": "clickbench-by-machine",
    "kind": "against",
    "title": "ClickBench: who is faster depends on the machine",
-   "subtitle": "How much less time the faster of the two takes for all 43 queries, v1 files",
+   "subtitle": "How much less time the faster of the two takes for all 43 queries, V1 files",
    "engines": [
     "quixote-sql-open",
     "clickhouse-local"

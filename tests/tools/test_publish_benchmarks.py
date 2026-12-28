@@ -261,6 +261,11 @@ def test_small_differences_are_equal_in_both_directions(ours, theirs, expected):
     engines = {name: {"threads": {"64": {"rounds_s": rounds, "total_s": sum(rounds) / len(rounds)}}} for name, rounds in (("a", ours), ("b", theirs))}
     summary = {"tables": {"t": {"engines": engines}}}
     assert (publish.render("ratio t 64 a b", summary), publish.render("ratio t 64 b a", summary)) == expected
+    if expected[0] == "about as long as":
+        with pytest.raises(ValueError, match="use the marker `ratio`"):
+            publish.render("factor t 64 a b", summary)
+    else:
+        assert publish.render("factor t 64 a b", summary) == expected[0].split()[0]
 
 
 def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
@@ -959,6 +964,34 @@ at = [["{WARM}", 8], ["{WARM}", 64]]
     # The first number is where a bar begins, in the middle, and the second where it ends.
     begin, end = map(float, re.match(r"M([\d.]+) [\d.]+H([\d.]+)", bars[0].get("d")).groups())
     assert (end > begin) == (winner == "DuckDB")
+
+
+def test_a_chart_names_the_next_fastest_engine_of_each_cell(data: Path):
+    describe(data, extra=f"""
+[[chart]]
+name = "next"
+kind = "runner_up"
+title = "Quixote and the next fastest engine"
+subtitle = "Total time"
+ours = "{OPENED}"
+at = [["{WARM}", 64], ["{WARM}", 8]]
+""")
+    summary = publish.collect(data)
+    # DuckDB takes 2.00 s with the v2 files, and Quixote 2.22 s.
+    with pytest.raises(ValueError, match=f"{CACHED} is not behind {OPENED} in {WARM}/v2 at 64 threads"):
+        publish.charts_of(summary)
+    for files in ("v1", "v2"):
+        for cell in summary["tables"][f"{WARM}/{files}"]["engines"][OPENED]["threads"].values():
+            cell["total_s"] /= 2
+    # Our own plans are faster than these 2.67 s, and they are no other engine.
+    summary["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] = 2.4
+    drawn = publish.charts_of(summary)["next-light.svg"]
+    texts = _texts(drawn)
+    assert {"Server, 64 threads", "Server, 8 threads", "TPC-H SF 100", "V1 files", "V2 files"} <= set(texts)
+    assert {"1.1 s, Polars plans 2.4 s", "1.1 s, DuckDB 2.0 s", "\u221254%", "\u221244%"} <= set(texts)
+    faint = [node.get("d") for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("opacity") == "0.3"]
+    ours = _bars(drawn, "Quixote SQL")
+    assert len(faint) == len(ours) == 4 and [length / 186 for length in ours[:2]] == pytest.approx([1.111 / 2.4, 1.111 / 2.0], abs=0.01)
 
 
 def test_a_release_of_quixote_is_paler_than_main(data: Path):

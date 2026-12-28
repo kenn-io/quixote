@@ -649,6 +649,12 @@ class Pages:
         rounds = [cell["rounds_s"] for _, _, result in self._rows(place) for cell in result["threads"].values() if "fails" not in cell]
         return f"{max(max(r) / min(r) - 1 for r in rounds):.0%}"
 
+    def factor(self, table: str, threads: str, engine: str, other: str) -> str:
+        """Only the number, for a sentence with several of them. It would claim a difference between equal times, so they are refused."""
+        if not (said := self.ratio(table, threads, engine, other)).endswith(" times as long as"):
+            raise ValueError(f"{engine} and {other} take about as long in {table}, so use the marker `ratio`")
+        return said.removesuffix(" times as long as")
+
     def ratio(self, table: str, threads: str, engine: str, other: str) -> str:
         """For a sentence such as "DuckDB takes ... Quixote", on the same files. Differences that rounds show too do not count."""
         a, b = self._time(table, threads, engine), self._time(table, threads, other)
@@ -674,7 +680,7 @@ def charts_of(summary: dict) -> dict[str, str]:
         if any(_parts(at)[2] != condition for at, _ in chart["at"]):
             raise ValueError(f"{chart['name']}: one chart cannot show both conditions")
         # The large charts say the condition in their second line.
-        title = chart["title"] if kind in ("overview", "against") else f"{condition}: {chart['title']}"
+        title = chart["title"] if kind in ("overview", "against", "runner_up") else f"{condition}: {chart['title']}"
         if kind == "totals":
             subtitle, drawn, data = "Total of all queries, lower is better", [], []
             for at, n in chart["at"]:
@@ -696,6 +702,19 @@ def charts_of(summary: dict) -> dict[str, str]:
                 rows = [next(row for row in pages._rows(at, both=True) if row[:2] == (engine, chart["files"])) for engine in chart["engines"]]
                 data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", *(pages._time(f"{at}/{chart['files']}", n, engine)["total_s"] for engine in chart["engines"])))
                 drawn += rows
+        elif kind == "runner_up":
+            subtitle, drawn, data = chart["subtitle"], [], []
+            for at, n in chart["at"]:
+                rows, cells = pages._rows(at, both=True), []
+                for files in ("v1", "v2"):
+                    times = {row[0]: (row[2]["threads"][str(n)]["total_s"], row) for row in rows if row[1] == files and "fails" not in row[2]["threads"][str(n)]}
+                    seconds, mine = times[chart["ours"]]
+                    theirs, other = min((time for engine, time in times.items() if engine.split("@")[0] not in QUIXOTE), key=lambda time: time[0])
+                    if theirs <= seconds:
+                        raise ValueError(f"{chart['name']}: {other[0]} is not behind {chart['ours']} in {at}/{files} at {n} threads, so this chart cannot call it the next fastest")
+                    cells.append((seconds, _label(other[0]), theirs))
+                    drawn += [mine, other]
+                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", _parts(at)[0], cells))
         elif kind == "scaling":
             subtitle = f"{machine}, logarithmic scales, lower is better"
             rows = pages._rows(place)
@@ -716,7 +735,7 @@ def charts_of(summary: dict) -> dict[str, str]:
         # A chart is often copied without the text around it.
         footer = " ".join(["Medians of all runs.", ", ".join(versions) + ".", *dict.fromkeys(filter(None, failing))])
         for mode in ("light", "dark"):
-            more = [tuple(map(_label, chart["engines"]))] if kind == "against" else []
+            more = [tuple(map(_label, chart["engines"]))] if kind == "against" else [_label(chart["ours"])] if kind == "runner_up" else []
             drawings[f"{chart['name']}-{mode}.svg"] = getattr(draw, kind)(title, subtitle, footer, data, *more, mode)
     return drawings
 

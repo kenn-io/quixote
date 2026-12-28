@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 376" width="760" height="376" role="img" aria-label="ClickBench: who is faster depends on the machine" font-family="-apple-system, BlinkMacSystemFont, &#x27;Inter&#x27;, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
   <rect x="0.5" y="0.5" width="759" height="375" rx="12" fill="#111114" stroke="#27272a"/>
   <text x="24.0" y="36.0" font-size="19" font-weight="650" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">ClickBench: who is faster depends on the machine</text>
-  <text x="24.0" y="59.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">How much less time the faster of the two takes for all 43 queries, v1 files</text>
+  <text x="24.0" y="59.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">How much less time the faster of the two takes for all 43 queries, V1 files</text>
   <text x="24.0" y="362.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">Medians of all runs. Quixote SQL 0.6.0, ClickHouse local 26.12.9.19.</text>
   <text x="440.0" y="92.0" font-size="14.5" font-weight="650" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">ClickHouse local is faster</text>
   <text x="460.0" y="92.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Quixote SQL is faster</text>

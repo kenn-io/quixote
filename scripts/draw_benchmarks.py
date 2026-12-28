@@ -157,7 +157,7 @@ def overview(title: str, subtitle: str, footer: str, groups: list[tuple[str, lis
             for j, files in enumerate(("v1", "v2")):
                 if (seconds := times.get((name, files))) is not None:
                     width = seconds / max(times.values()) * (place - 86)
-                    svg.text(start - 8, top + 19 * j + 13, files, color="subtle", size=12, anchor="end")
+                    svg.text(start - 8, top + 19 * j + 13, files.upper(), color="subtle", size=12, anchor="end")
                     svg.bar(_bar(start, top + 19 * j, width, 17), name)
                     svg.text(start + width + 7, top + 19 * j + 13.5, f"{seconds:.1f} s", size=14)
     return svg.done()
@@ -184,6 +184,31 @@ def against(title: str, subtitle: str, footer: str, rows: list[tuple[str, str, f
         svg.bar(_bar(middle + way, top, max(1.0, saved * scale), 22, way), names[0] if way > 0 else names[1])
         svg.text(middle + way * (saved * scale + 11), top + 16, f"{saved:.0%} less time", size=14.5, anchor="start" if way > 0 else "end")
     svg.rule(middle, 100, middle, y - 8, "subtle")
+    return svg.done()
+
+
+def runner_up(title: str, subtitle: str, footer: str, rows: list[tuple[str, str, str, list[tuple[float, str, float]]]], ours: str, mode: str) -> str:
+    """Our time as a part of the time of the next fastest engine, which each cell names. One column for each set of files.
+
+    A row is a group, a name, a second line, and for each set of files our seconds, the other engine and its seconds.
+    """
+    track, columns = 186, (178, 468)
+    places, y = [], 108
+    for i, row in enumerate(rows):
+        y += 8 if i and row[0] != rows[i - 1][0] else 0
+        places.append(y)
+        y += 50
+    svg = _Svg(mode, title, subtitle, y + 30, footer, large=True)
+    for x, files in zip(columns, ("V1 files", "V2 files")):
+        svg.text(x, 92, files, color="muted", size=14.5, weight=650)
+    for (_, name, below, cells), top in zip(rows, places):
+        svg.text(24, top + 14, name, size=15)
+        svg.text(24, top + 33, below, color="subtle", size=13.5)
+        for x, (seconds, other, theirs) in zip(columns, cells):
+            svg.lines.append(f'  <path d="{_bar(x, top, track, 18)}" fill="{svg.ink["subtle"]}" opacity="0.3"/>')
+            svg.bar(_bar(x, top, track * seconds / theirs, 18), ours)
+            svg.text(x + track + 8, top + 14, f"{seconds / theirs - 1:.0%}".replace("-", "\u2212"), size=14.5, weight=650)
+            svg.text(x, top + 33, f"{seconds:.1f} s, {other} {theirs:.1f} s", color="subtle", size=13.5)
     return svg.done()
 
 
