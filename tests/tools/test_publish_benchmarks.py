@@ -294,6 +294,14 @@ def test_short_rounds_agree_by_their_measured_times(data: Path):
     assert publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] == 0.238
 
 
+@pytest.mark.parametrize("name", ["DuckDB", "DuckDB development build"])
+def test_the_name_of_an_engine_ends_before_the_files_of_its_bar(name: str):
+    drawn = draw.totals("Title", "Subtitle", "Footer", [("Machine", [(name, "v1", 2.0), (name, "v2", 1.0)])], "light")
+    place = lambda text: float(re.search(rf'<text x="([\d.]+)"[^>]*>{text}</text>', drawn)[1])
+    # A letter of this font is about half as wide as it is high. The files are written up to their place, and the bar begins after it.
+    assert place(name) + 0.52 * 12 * len(name) < place("v1") - 14 < float(re.search(r'<path d="M([\d.]+)', drawn.split(">v1<")[1])[1])
+
+
 def test_a_new_version_can_start_with_the_highest_thread_count(data: Path):
     name = result_name("clickhouse-local", 8, WARM_SESSION)
     for directory in (data / "set" / WARM_SESSION).glob("*/others-round-*"):

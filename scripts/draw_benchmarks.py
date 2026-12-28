@@ -101,7 +101,9 @@ def _bar(x: float, y: float, width: float, height: float) -> str:
 
 def totals(title: str, subtitle: str, footer: str, groups: list[tuple[str, list[tuple[str, str, float]]]], mode: str) -> str:
     """Horizontal bars at one thread count, with the V1 and V2 files of an engine side by side."""
-    left, right, thick = 176, WIDTH - 84, 14
+    # A letter takes about 6.3 of 12 points. The files of a bar stand between the name and the bar.
+    longest = max(len(engine) for _, rows in groups for engine, *_ in rows)
+    left, right, thick = max(176, round(24 + 6.3 * longest + 36)), WIDTH - 84, 14
     ticks = _ticks(max(seconds for _, rows in groups for *_, seconds in rows))
     places, y = [], 72
     for name, rows in groups:
