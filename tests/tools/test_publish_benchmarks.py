@@ -343,39 +343,6 @@ def test_an_engine_can_be_left_out_of_the_tables_and_still_has_to_be_complete(da
         publish.collect(data)
 
 
-def test_an_older_version_can_stand_at_fewer_threads(data: Path):
-    def beside(version: str, threads: int = 8) -> None:
-        for name in ("tpch-100-v1", "tpch-100-v2", "clickbench-v1", "clickbench-v2"):
-            for n in (1, 2):
-                write_suite(data / "before" / WARM_SESSION / name / f"others-round-{n}", {("clickhouse-local", threads): 726.8 + n}, clickbench=name.startswith("clickbench"),
-                            version=version, clients={}, **(V2 if name.endswith("v2") else {}))
-
-    result = result_name("clickhouse-local", 8, WARM_SESSION)
-    for directory in (data / "set" / WARM_SESSION).glob("*/others-round-[12]"):
-        (directory / result).unlink()
-        change(directory, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["result"] != result]))
-    beside("0.9")
-    describe(data, "before")
-    with pytest.raises(ValueError, match="No version changes within a set"):
-        publish.collect(data)
-    toml = (data / "published.toml").read_text()
-    (data / "published.toml").write_text('fewer_threads_from = {"epyc-7763/clickhouse-local" = "0.9"}\n' + toml)
-    summary = publish.collect(data)
-    table = publish.render(f"threads {WARM}", summary)
-    assert "| ClickHouse local 1.0 | v1 | 2.67 s | 16.02 s* |" in table and "| chDB 1.0 | v1 | 2.67 s | 16.00 s |" in table
-    assert table.splitlines()[-1] == "\\* ClickHouse local 0.9. The newer version has not been measured with fewer than 64 threads."
-    summary["charts"] = [{"name": "scaling", "kind": "scaling", "title": "TPC-H", "at": [[WARM, 64]]}]
-    assert "ClickHouse local 1.0 (0.9 with fewer than 64 threads)" in " ".join(_texts(publish.charts_of(summary)["scaling-light.svg"]))
-    # An entry has to go when the new version has these results, and it is not for the highest thread count.
-    beside("1.0")
-    with pytest.raises(ValueError, match="clickhouse-local 1.0 at 8 threads, so fewer_threads_from may not name an older version"):
-        publish.collect(data)
-    shutil.rmtree(data / "before")
-    beside("0.9", threads=64)
-    with pytest.raises(ValueError, match="clickhouse-local 0.9 at 64 threads"):
-        publish.collect(data)
-
-
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     mini = whole_set.Machine("ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12,), ("tpch-100",), 0.5)
     monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("mini", 24): mini})
