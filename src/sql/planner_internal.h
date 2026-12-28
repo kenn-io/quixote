@@ -272,16 +272,17 @@ struct ParsedText {
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
 struct StatementState {
-  // `time_us` is the time of the statement, or now.
-  explicit StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us = {});
-  StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog)
-      : StatementState(active, std::move(catalog), {}) {}
+  // `text_size` is that of the statement, for the limit on the work of planning. `time_us` is its time, or now.
+  StatementState(const detail::ActiveStatement& active, size_t text_size, std::optional<int64_t> time_us = {});
+  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog)
+      : StatementState(active, text_size, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
   void Check() const { active.Check(); }
 
   const detail::ActiveStatement& active;  // for calls to the host
+  const size_t text_size;
   // All table references of the statement read this snapshot, so a concurrent registration cannot make one
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
@@ -307,7 +308,8 @@ struct StatementState {
   std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
-  StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
+  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
+                 std::optional<int64_t> time_us);
   const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;
@@ -324,7 +326,7 @@ struct PlannerState {
   // expression tree, and a long pass still answers a cancel. Nested passes (type inference) save and
   // restore the budget around their own. These come after every member that a construction can set by
   // position, so positional initialization still reaches `catalog`.
-  detail::PlanWork plan_work{detail::max_plan_work, [this] { statement.Check(); }};
+  detail::PlanWork plan_work{detail::PlanWorkFor(statement.text_size), [this] { statement.Check(); }};
   detail::PlanWorkScope plan_work_scope{plan_work};
   const TableResolver* table_resolver = nullptr;
   uint64_t next_col_id = 0;

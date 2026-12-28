@@ -2677,6 +2677,7 @@ BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr
 }  // namespace
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
+  const PlanWorkAllowance allowance(expressions.size());
   if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
   const auto special = FindSpecial(expressions);
   if (special.collected) return BindCollected(input, {}, expressions);
@@ -3196,6 +3197,7 @@ static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std:
 
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
+  const PlanWorkAllowance allowance(keys.size() + aggregates.size());
   if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
   const auto special = FindSpecial(aggregates);
   if (special.collected) return BindCollected(input, keys, aggregates);
