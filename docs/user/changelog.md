@@ -194,9 +194,10 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
   `STRUCT(...)`, and as keys of groups and sorts (#521, #535, #583, #589, #679, #703, #776, #788, #809, #823, #828, #872).
 - **Windows** with `ROWS`, `RANGE` and `GROUPS` frames, `EXCLUDE`, `FILTER`, `DISTINCT` and `IGNORE NULLS` (#372).
 - **Aggregates:** `median`, quantiles, `string_agg`, `list`, `arg_max`, ordered `first` and `last`, `corr`, `regr_slope`,
-  `bit_and`, `count_if` and more (#386, #390, #425, #469). If times are equal, `first` and `last` take the row that comes first
-  or last in the table or file. After a join, add a second key to the order (#781).
-  `sum` of a `BOOLEAN` counts the rows where it is true, as in `sum(amount > 100)` (#967).
+  `bit_and`, `count_if` and more (#386, #390, #425, #469). Several quantiles of one column of numbers or times share their work
+  if they stand side by side in the `SELECT` (#1107). If times are equal, `first` and `last` take the row that comes first or
+  last in the table or file. After a join, add a second key to the order (#781). `sum` of a `BOOLEAN` counts the rows where it
+  is true, as in `sum(amount > 100)` (#967).
 - **Functions** for dates, text, bits and trigonometry, such as `strftime`, `time_bucket`, `string_split`, `s[2:4]`, `md5` and
   `^` (#389, #398, #465, #767, #777, #860). Whole numbers with up to 38 digits (#721) and types such as `TIMESTAMP_NS` (#471).
 - **Booleans** with `<`, `<=`, `>` and `>=`, where `false` is less than `true`, also in Python and C++. The hour, minute and
