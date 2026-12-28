@@ -6863,6 +6863,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     size_t hops = 0;
     OutputState* deferred_wake = nullptr;
     size_t blocked_hop_consumer = SIZE_MAX;
+    bool asked_for_room = false;  // whether somebody waited for room when that stage was asked
     auto flush_deferred = [&] {
       if (deferred_wake) {
         if (deferred_wake->has_batch.load(std::memory_order_acquire)) query.Wake();
@@ -6929,12 +6930,18 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         // itself has to ask it. That is so for every result but Ready, whatever the reason to wait, because all others can
         // have passed that stage before, and nobody tells them. One with a read under way comes back. If another context is
         // in that stage, it looks again, and after a write to disk all do. The stage can also leave the batches there on
-        // purpose, so it is asked again only if there are new ones.
-        const bool must_ask = stage.output->keeps_rows && (added || !asked);
+        // purpose, so it is asked again only if there are new ones, or if a context waits for room since then.
+        bool waits_for_room = false;
+        if (stage.output->keeps_rows) {
+          std::lock_guard output_lock(stage.output->mutex);
+          waits_for_room = stage.output->producer_blocked;
+        }
+        const bool must_ask = stage.output->keeps_rows && (added || !asked || (waits_for_room && !asked_for_room));
         // Any other consumer has been woken. This context is only faster, if it can drain the full channel at once.
         if (must_ask || (blocked && !stage.output->keeps_rows && !asked && hops < 3 && !query.ShouldYield())) {
           ++hops;
           blocked_hop_consumer = stage.output->consumer;
+          asked_for_room = waits_for_room;
           i = stage.output->consumer + 1;
           continue;
         }
