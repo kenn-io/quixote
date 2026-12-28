@@ -293,7 +293,7 @@ queries of a suite together, first with 0.5.1 and then with 0.6.0:
 | | newer encodings | 39.0 → 13.4 | 5.28 → 1.90 | 2.11 → 1.43 |
 | TPC-H, scale factor 100 | ordinary | 404 → 393 | 54.4 → 50.9 | 17.5 → 7.76 |
 | ClickBench | ordinary | 199 → 142 | 30.2 → 20.4 | 13.0 → 5.47 |
-| | newer encodings | 238 → 137 | 41.1 → 20.7 | 25.7 → 6.61 |
+| | newer encodings | 237 → 137 | 41.1 → 20.7 | 25.7 → 6.61 |
 
 - **With few threads, the files decide.** Over Parquet files as most programs write them today, TPC-H takes only 1 to 6 % less
   time, because most of the work is to unpack Zstd. Over files with the newer encodings, which store the differences between
@@ -304,7 +304,7 @@ queries of a suite together, first with 0.5.1 and then with 0.6.0:
 Each query counts with its fastest warm run in a round, and with the median of two to five rounds. With one thread, TPC-H at
 scale factor 100 and ClickBench had only one round. The [benchmarks page](benchmarks.md) compares Quixote with other engines. It
 shows medians over whole sessions with a build of our own, so its times for the same case are a little longer. The times for
-DuckDB that came with 0.5.0 and 0.5.1 were too high, and we have withdrawn them (#404).
+DuckDB that came with 0.5.0 and 0.5.1 were too high, and the page has new ones (#404).
 
 Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
 of six rounds, these were:
@@ -340,7 +340,7 @@ Also faster:
 - **Two queries of TPC-H at scale factor 10 are slower with 128 threads:** query 16 (72 instead of 58 ms) and query 22 (62
   instead of 49 ms).
 - **A `GROUP BY` of integers that spread widely, with one thread and a limit of 40 GiB or more for the query,** can take far more
-  memory. ClickBench query 35, counted from 0, takes 9.4 instead of 0.7 GiB, and 3.8 instead of 2.4 s. With a limit of 20 GiB or
+  memory. ClickBench query 35, counted from 0, takes 9.1 instead of 0.7 GiB, and 3.8 instead of 2.4 s. With a limit of 20 GiB or
   less, or with more threads, it is as before.
 - **A `LEFT JOIN` whose `WHERE` drops the rows without a partner** is now planned as a `JOIN`, and a few of these queries get a
   worse plan than in 0.5.1.
@@ -397,7 +397,7 @@ the Quixote logo and favicon across 5 merged pull requests since 0.5.0.
 
     On 2026-12-22 we withdrew the DuckDB times and every chart that showed one
     (#404). Our script made DuckDB plan each query twice, and we did not mention its
-    option to keep footers in memory. [What went wrong](benchmarks.md#benchmarks)
+    option to keep footers in memory. [What went wrong](benchmarks.md#corrections)
 
 ## 0.5.0
 
