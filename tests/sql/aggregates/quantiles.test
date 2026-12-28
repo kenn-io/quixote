@@ -17,6 +17,18 @@ g int32  hi float64  d int16  m float64  lo float64
 2        NULL        NULL     NULL       NULL
 3        3.5         2        2.0        2.0
 
+# Two quantiles share v. The lower quartile uses a second set of values,
+# the distances from 5. In group 1 those are 1, 2, 4, 4, 4, 15.
+query
+SELECT g, count(*) AS n, CAST(sum(v) AS BIGINT) AS total, median(v) AS m,
+  quantile_cont(abs(v - 5), 0.25) AS lo, quantile_disc(v, 0.75) AS hi
+FROM (SELECT * FROM t ORDER BY g) AS ordered_rows GROUP BY g ORDER BY g
+----
+g int32  n int64  total int64  m float64  lo float64  hi int16
+1        7        40           4.5        2.5         9
+2        1        NULL         NULL       NULL        NULL
+3        3        9            2.0        1.5         5
+
 # Removing duplicates or filtering changes both the positions and the values at them.
 query
 SELECT g, median(DISTINCT v) AS m, quantile_cont(DISTINCT v, 0.25) AS lo,
