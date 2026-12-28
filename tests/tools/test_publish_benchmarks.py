@@ -957,7 +957,8 @@ engines = ["{CACHED}", "clickhouse-local"]
 files = "{files}"
 at = [["{WARM}", 8], ["{WARM}", 64]]
 """)
-    drawn = publish.charts_of(publish.collect(data))["two-dark.svg"]
+    summary = publish.collect(data)
+    drawn = publish.charts_of(summary)["two-dark.svg"]
     texts = _texts(drawn)
     assert {"DuckDB is faster", "ClickHouse local is faster", "Server, 8 threads", "Server, 64 threads"} <= set(texts) and texts.count(saved) == 2
     bars = [node for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("fill")]
@@ -965,6 +966,12 @@ at = [["{WARM}", 8], ["{WARM}", 64]]
     # The first number is where a bar begins, in the middle, and the second where it ends.
     begin, end = map(float, re.match(r"M([\d.]+) [\d.]+H([\d.]+)", bars[0].get("d")).groups())
     assert (end > begin) == (winner == "DuckDB")
+    # 4% apart, and so are the rounds of one of them.
+    engines = summary["tables"][f"{WARM}/{files}"]["engines"]
+    engines[CACHED]["threads"]["64"].update(total_s=10.0, rounds_s=[9.8, 10.2])
+    engines["clickhouse-local"]["threads"]["64"].update(total_s=10.4, rounds_s=[10.4, 10.4])
+    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long in {WARM}/{files} at 64 threads"):
+        publish.charts_of(summary)
 
 
 def test_a_chart_names_the_next_fastest_engine_of_each_cell(data: Path):
@@ -993,6 +1000,10 @@ at = [["{WARM}", 64], ["{WARM}", 8]]
     faint = [node.get("d") for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("opacity") == "0.3"]
     ours = _bars(drawn, "Quixote SQL")
     assert len(faint) == len(ours) == 4 and [length / 186 for length in ours[:2]] == pytest.approx([1.111 / 2.4, 1.111 / 2.0], abs=0.01)
+    # A lead of 4% that the rounds show too is none.
+    summary["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"].update(total_s=1.155, rounds_s=[1.13, 1.18])
+    with pytest.raises(ValueError, match=f"polars is not behind {OPENED} in {WARM}/v1 at 64 threads"):
+        publish.charts_of(summary)
 
 
 def test_a_release_of_quixote_is_paler_than_main(data: Path):

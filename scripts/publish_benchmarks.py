@@ -709,7 +709,10 @@ def charts_of(summary: dict) -> dict[str, str]:
             subtitle, drawn, data = chart["subtitle"], [], []
             for at, n in chart["at"]:
                 rows = [next(row for row in pages._rows(at, both=True) if row[:2] == (engine, chart["files"])) for engine in chart["engines"]]
-                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", *(pages._time(f"{at}/{chart['files']}", n, engine)["total_s"] for engine in chart["engines"])))
+                cells = [pages._time(f"{at}/{chart['files']}", n, engine) for engine in chart["engines"]]
+                if _equal(*cells):
+                    raise ValueError(f"{chart['name']}: {' and '.join(chart['engines'])} take about as long in {at}/{chart['files']} at {n} threads, so this chart cannot call one of them faster")
+                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", *(cell["total_s"] for cell in cells)))
                 drawn += rows
         elif kind == "runner_up":
             subtitle, drawn, data = chart["subtitle"], [], []
@@ -719,7 +722,7 @@ def charts_of(summary: dict) -> dict[str, str]:
                     times = {row[0]: (row[2]["threads"][str(n)]["total_s"], row) for row in rows if row[1] == files and "fails" not in row[2]["threads"][str(n)]}
                     seconds, mine = times[chart["ours"]]
                     theirs, other = min((time for engine, time in times.items() if engine.split("@")[0] not in QUIXOTE), key=lambda time: time[0])
-                    if theirs <= seconds:
+                    if theirs <= seconds or _equal(*(row[2]["threads"][str(n)] for row in (mine, other))):
                         raise ValueError(f"{chart['name']}: {other[0]} is not behind {chart['ours']} in {at}/{files} at {n} threads, so this chart cannot call it the next fastest")
                     cells.append((seconds, _label(other[0]), theirs))
                     drawn += [mine, other]
