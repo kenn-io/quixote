@@ -283,12 +283,26 @@ limit (#750), reads outside of a damaged Parquet file (#548), strings that are n
 
 ### Faster
 
-<!-- To measure again on the release commit. -->
-On a server with 64 cores, a warm session of TPC-H at scale factor 100 is faster with ordinary Parquet files, and takes less than
-half the time with files that use the newer encodings (delta and byte stream split). The gain with ordinary files is smaller with
-fewer threads, and only a few percent with 8. ClickBench takes about a third to two thirds less time. The
-[benchmarks page](benchmarks.md) has every query, and other engines beside Quixote. The times for DuckDB that came with 0.5.0 and
-0.5.1 were too high, and we have withdrawn them (#404).
+We compared the packages of 0.5.1 and 0.6.0 on a dual 64-core EPYC 7763, in warm sessions. These are the seconds for all
+queries of a suite together, first with 0.5.1 and then with 0.6.0:
+
+| | Parquet files | 1 thread | 8 threads | 128 threads |
+| --- | --- | ---: | ---: | ---: |
+| TPC-H, scale factor 10 | ordinary | 38.3 → 38.0 | 5.21 → 5.03 | 2.13 → 1.39 |
+| | newer encodings | 39.0 → 13.4 | 5.28 → 1.90 | 2.11 → 1.43 |
+| TPC-H, scale factor 100 | ordinary | 404 → 393 | 54.4 → 50.9 | 17.5 → 7.76 |
+| ClickBench | ordinary | 199 → 142 | 30.2 → 20.4 | 13.0 → 5.47 |
+| | newer encodings | 238 → 137 | 41.1 → 20.7 | 25.7 → 6.61 |
+
+- **With few threads, the files decide.** Over Parquet files as most programs write them today, TPC-H takes only 1 to 6 % less
+  time, because most of the work is to unpack Zstd. Over files with the newer encodings, which store the differences between
+  neighboring numbers, it takes about two thirds less. A preview of DuckDB 2.1 wrote these files.
+- **With 128 threads** nearly all queries are faster over both kinds of files, because more of the threads find work.
+- **ClickBench** takes 29 to 58 % less time over ordinary files, and 42 to 74 % less over the others.
+
+With one thread, TPC-H at scale factor 100 and ClickBench ran once, and all others two to five times. The
+[benchmarks page](benchmarks.md) compares Quixote with other engines. The times for DuckDB that came with 0.5.0 and 0.5.1 were too
+high, and we have withdrawn them (#404).
 
 Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
 of six rounds, these were:
@@ -316,29 +330,26 @@ Also faster:
   #786), and writing Parquet with more than about 30 threads (#955);
 - several queries at once (#596, #754, #879), and queries with very many threads (#864).
 
-Three things can disappoint:
+**What can disappoint:**
 
-- A `LEFT JOIN` whose `WHERE` drops the rows without a partner is now planned as a `JOIN`, and a few of these queries get a
+- **Small statements take about 30 % longer to plan,** because SQL can do much more now. Five of them take 184 instead of 140 µs
+  together with one thread, and run about as fast as before (235 instead of 225 µs). You can notice this if you run thousands of
+  them one after another (#923, #924, #927, #928).
+- **Two queries of TPC-H at scale factor 10 are slower with 128 threads:** query 16 (72 instead of 58 ms) and query 22 (62
+  instead of 49 ms).
+- **A `GROUP BY` of integers that spread widely, with one thread and a limit of 40 GiB or more for the query,** can take far more
+  memory. ClickBench query 35, counted from 0, takes 9.4 instead of 0.7 GiB, and 3.8 instead of 2.4 s. With a limit of 20 GiB or
+  less, or with more threads, it is as before.
+- **A `LEFT JOIN` whose `WHERE` drops the rows without a partner** is now planned as a `JOIN`, and a few of these queries get a
   worse plan than in 0.5.1.
-- A join that goes to disk gains much with up to 64 threads, but hardly anything with 128, so give it fewer (#1050).
-- On a Mac, files that are compressed with Zstd are read a little more slowly than they could be, because of the compiler that
-  builds the wheel. We plan to change that in 0.6.1.
-
-<!-- To measure again on the release commit. -->
-**Small statements take about 40 % longer to plan than in 0.5.1**, roughly 10 µs for each, because SQL can do much more now. They
-run about as fast as before. This is the sum of five small queries with one thread on a dual 64-core EPYC 7763: 181 instead of
-131 µs to plan, and 233 instead of 228 µs to run (#923, #924, #927, #928). You can notice this if you run thousands of
-small statements one after another.
+- **A join that goes to disk** gains much with up to 64 threads, but hardly anything with 128, so give it fewer (#1050).
+- **On a Mac,** files that are compressed with Zstd are read more slowly than they could be, as in 0.5.1, because of the compiler
+  that builds the package. With a newer one, TPC-H at scale factor 100 takes about 9 % less time on an M5 Max. We plan to change
+  that in 0.6.1.
 
 **On a machine with two sockets, set [`cpu_threads`](python.md#runtimes-sessions-and-limits) yourself.** The default takes all
 hardware threads. In our measurements with TPC-H on a dual 64-core EPYC 7763, that was the slowest choice. Try one thread for
 each core, and fewer if your queries are small.
-
-<!-- To measure again on the release commit. -->
-We compared this version with 0.5.1 on the same machine in other runs, with 128 threads on both sockets. The 22 TPC-H queries at scale
-factor 100 take 8.4 instead of 17.7 seconds together, and each of them is faster. At scale factor 10 they take 1.4 instead of 2.1 seconds, and the 43 queries of
-ClickBench 9.7 instead of 28.2. But three queries take clearly longer there: TPC-H query 16 at scale factor 10 (74 instead of 53 ms)
-and query 22 (52 instead of 45), and the ClickBench query that counts the distinct users of each search phrase (319 instead of 255).
 
 ### For C++ applications (experimental)
 
