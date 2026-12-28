@@ -7,424 +7,1362 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-16T14:12:57Z" }
 
 # Benchmarks
 
-We time two local Parquet workloads across Quixote, Polars, DuckDB, Apache
-DataFusion, and chDB (embedded ClickHouse): all 22 TPC-H queries and all 43
-ClickBench queries. Before timing any query, the harness checks each engine's
-answer against a DuckDB reference result.
+We time Quixote and other engines on two local Parquet workloads: the 22 queries of
+TPC-H and the 43 queries of ClickBench. Every answer is checked before its time counts.
 
-For a comparison of file formats within Quixote 0.5.0 (`faa130c`), see
-[Parquet and Vortex](vortex.md#parquet-and-vortex). On 64 EPYC cores, Quixote
-SQL finishes TPC-H SF 100 in **13.09 s** on Parquet and **12.28 s** on Vortex,
-and ClickBench in **9.59 s** on Parquet and **9.68 s** on Vortex.
+These are measurements that we make to learn where Quixote should improve. The numbers
+move for reasons we did not expect, and some of them are below. If you know one of
+these engines better than we do and see a setting that we should use, please
+[open an issue](https://github.com/kenn-io/quixote/issues). That is how
+[#357](https://github.com/kenn-io/quixote/issues/357) made this page better.
 
-!!! warning "We withdrew our DuckDB times"
+## How to read the tables
 
-    This page said that Quixote SQL was 2.32x faster than DuckDB 2.0.1 on
-    TPC-H SF 100. That comparison was unfair to DuckDB. We removed it, along
-    with every other DuckDB time and every chart that showed one.
+- **First run or warm session.** We measure two conditions, and every table says which one it
+  shows. In a *first run* each query gets a new process, and the time includes registering the
+  tables. In a *warm session* one process runs the whole suite, and each query has run once
+  before we time it. In both, the files are already in memory. We do not measure reading them
+  from a disk.
+- **Files `v1` and `v2`.** `v1` are the Parquet files that we have used from the start. `v2` holds
+  the same rows, rewritten with Parquet V2 encodings by a development version of DuckDB 2.1.
+  An engine has a `v2` row if those files change its total by more than its rounds differ.
+  For ClickBench, PyArrow wrote `v1`, with many small pages where DuckDB writes one large page,
+  so there the two sets differ in more than their encodings.
+- **Two versions of DuckDB.** 2.0.1 is the newest release. "DuckDB development build" is what will become 2.1, as of
+  21 December 2026. It is not released, and it can still change in both directions.
+- **Rounds.** A time is the median over all runs of at least three rounds, hours apart, or two
+  rounds at the lower thread counts.
+  The first runs of ClickBench on the server are from [one night](#clickbench).
+  We call two times equal if they differ by less than the
+  rounds do. The engines ran one after the other, so
+  their rounds are not from the same hours. DuckDB shows that
+  this matters little on the server: 18.6 s on TPC-H in each of its rounds on 24 December, and 18.5 or 18.6 s
+  each time we measured it again until 27 December.
+- **Totals hide a lot.** The tables per query show where an engine is fast or slow.
+- **What the clock sees.** It starts with the text of the query, the plan or the lazy query, and stops when the whole result is an
+  Arrow table in Python. So it includes planning. `clickhouse-local` has a clock of its own and writes its result to `/dev/null`.
+- **The same SQL, with a few exceptions.** ClickHouse needs a cast in TPC-H Q8, because its division of decimals keeps too
+  few digits, and one in ClickBench Q3, because its sum of 64-bit integers overflows. It writes the backslashes of the regular
+  expression in ClickBench Q28 in its own way, and runs with `join_use_nulls = 1`, so that an outer join gives `NULL`. DuckDB calls the
+  length of a text in bytes `STRLEN`, and the others `OCTET_LENGTH`.
 
-    Our script made DuckDB plan each query twice. On TPC-H, that made it read
-    the footer of every Parquet file in the query twice. On ClickBench, it
-    re-read only the first of the 100 files.
+[How we benchmark](https://github.com/kenn-io/quixote/blob/main/docs/benchmarking.md) has all the
+rules, and what we do when we publish a mistake.
 
-    DuckDB can also keep footers in memory between queries with its
-    `parquet_metadata_cache` option. The option is off by default, and we did
-    not turn it on or mention it. This affects both benchmarks. The published
-    DuckDB times were therefore too high, most of all on TPC-H.
+## TPC-H SF 100 on a server
 
-    On the TPC-H files and 64 cores, we had published 30.15 s for DuckDB 2.0.1.
-    It takes 24.2 s with the corrected script and default settings. With
-    `parquet_metadata_cache` on, it takes 18.7 s even with the old script. We
-    measured both in two rounds, and all 22 answers matched the reference.
+Every engine runs on one 64-core socket of a dual AMD EPYC 7763 server and uses the memory beside it. We have
+not measured both sockets together, and the numbers here say nothing about that. `lineitem` has 600 million rows. Quixote plans
+and Polars plans are written by hand and choose the order of the joins themselves. The other
+engines get [the SQL of TPC-H](#how-to-read-the-tables).
 
-    We are measuring all engines again. The DataFusion, chDB, and Polars times
-    below are the old ones, and we are checking their scripts too.
-    [Issue #357](https://github.com/kenn-io/quixote/issues/357) suggested the
-    DuckDB option, and trying it led us to the double read.
+### Warm session
 
-The engine comparisons below are from December 2026 and use Quixote 0.5.0
-(`faa130c`, `-O2 -g0 -DNDEBUG`). A total is the sum of the median times of all
-queries, with the files in the page cache. On 64 cores of an AMD EPYC 7763
-server, Quixote SQL finishes all 22 TPC-H SF 100 queries in **13.01 s** (1.8 GiB
-peak memory inside an 8 GiB per-query budget). Hand-written Quixote plans finish
-the same 22 queries in **10.71 s** (1.4 GiB peak memory).
+![Warm session: total time of the 22 queries of TPC-H SF 100 on 64 cores, for each engine and set of files](assets/tpch-sf100-warm-session-totals-light.svg#only-light)
+![Warm session: total time of the 22 queries of TPC-H SF 100 on 64 cores, for each engine and set of files](assets/tpch-sf100-warm-session-totals-dark.svg#only-dark)
 
-On ClickBench (100M rows, 100 Parquet files, 43 queries), Quixote SQL finishes
-in **8.24 s** on an 18-core Apple M5 Max, **25.95 s** on a 12-core AMD Ryzen AI
-9 HX 370 mini-PC, and **9.64 s** on 64 EPYC cores, where chDB is faster at
-8.10 s.
+At 64 threads DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v1` files and <!-- benchmarks: ratio tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache quixote-sql-open -->2.43 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v2` files.
+Its development build takes <!-- benchmarks: ratio tpch-100/epyc-7763/warm-session/v1 64 duckdb-dev-metadata-cache quixote-sql-open -->1.72 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v1` files and <!-- benchmarks: ratio tpch-100/epyc-7763/warm-session/v2 64 duckdb-dev-metadata-cache quixote-sql-open -->1.97 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v2` files.
 
-## TPC-H SF 100 at a glance (64 cores)
+**Which engine is fastest at which query.** Of Quixote, this counts only the SQL, and not its hand-written plans.
 
-23 GiB of Zstd Parquet (`lineitem` has 600 million rows) on one 64-core AMD
-EPYC 7763 socket (512 GiB server), warm page cache, median of 3 runs. Every row
-passes all 22 queries verified against DuckDB reference answers.
+<!-- benchmarks: fastest tpch-100/epyc-7763/warm-session 64 quixote-sql-open -->
 
-| Engine | Input | Total (22 queries) | Peak working mem |
-| --- | --- | ---: | ---: |
-| **Quixote** | SQL | **13.01 s** | 1.8 GiB |
-| **DataFusion 55.0** | SQL | 52.11 s | - |
-| **chDB 4.5.1** | SQL | 54.04 s | - |
-| **Quixote** | Plans | **10.71 s** | 1.4 GiB |
-| **Polars 2.2.0** | Plans | 15.92 s | - |
+**Warm session**, TPC-H SF 100, AMD EPYC 7763. Each query has run once before we time it.
 
-All five rows come from quiet-machine `suite.py` runs on the same host and
-dataset hash with recorded CPU pinning and report hashes (both Quixote plans and
-Quixote SQL ran with a 16 GiB runtime limit and an 8 GiB per-query budget;
-Polars, DataFusion, and chDB used default server memory).
+| Fastest engine | `v1` files | `v2` files |
+| --- | --- | --- |
+| Quixote SQL | 19, all others | 21, all others |
+| Polars plans | 3: Q02, Q11, Q17 | 0 |
+| DuckDB development build | 0 | 1: Q02 |
 
-**Why hand-written plans and SQL are separate rows.**
-[Quixote](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch) runs
-fixed hand-written physical plans that choose the join order, hash-join build
-sides, filter placement, and subquery decorrelation ahead of time and pay no
-SQL parse or optimization cost.
-[Polars](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_polars.py)
-runs hand-written `LazyFrame` queries that also specify the join order and
-subquery structure in Python, while Polars' lazy optimizer (projection and
-predicate pushdown, common subplan elimination, and engine selection) still
-runs inside every timed `.collect(engine="auto")` call. DuckDB, DataFusion,
-[chDB](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_chdb.py),
-and Quixote's SQL frontend take SQL and plan every query themselves from scratch.
-The SQL is the same for all of them, except that chDB needs
-[a cast in Q08](#how-we-measure). Closing the remaining 1.21x gap between Quixote's SQL planner and
-its hand-written plans is tracked in
-[#119](https://github.com/kenn-io/quixote/issues/119)
-(see [open problems](contribute.md#open-problems)).
+<!-- /benchmarks -->
 
-These numbers are an informal engineering benchmark, not an audited TPC-H
-result.
+<!-- benchmarks: threads tpch-100/epyc-7763/warm-session -->
 
-## Hand-written plans vs. SQL (SF 100, 64 cores)
+**Warm session**, TPC-H SF 100, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
 
-Both Quixote columns come from the same quiet-machine `suite.py` sweep at
-Quixote 0.5.0 (`faa130c`) on the 64-core EPYC server with the default 16 GiB
-runtime / 8 GiB per-query budget (no query spills):
+| Engine | Files | 64 threads | 32 threads | 16 threads | 8 threads |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Quixote SQL 0.6.0 | v1 | 9.64 s | 14.54 s | 27.48 s | 53.40 s |
+| Quixote SQL 0.6.0 | v2 | 5.63 s | 6.76 s | 11.32 s | 20.84 s |
+| Quixote plans 0.6.0 | v1 | 8.36 s | 12.75 s | 24.17 s | 47.13 s |
+| Quixote plans 0.6.0 | v2 | 4.87 s | 5.69 s | 9.44 s | 17.23 s |
+| DuckDB 2.0.1 | v1 | 18.58 s | 26.29 s | 46.77 s | 87.20 s |
+| DuckDB 2.0.1 | v2 | 13.65 s | 17.15 s | 28.26 s | 49.99 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 16.53 s | 24.04 s | 43.63 s | 81.58 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 11.06 s | 14.76 s | 24.68 s | 43.37 s |
+| ClickHouse local 26.12.9.19 | v1 | 30.00 s | 43.32 s | 76.60 s | 144.28 s |
+| ClickHouse local 26.12.9.19 | v2 | 26.05 s | 36.22 s | 61.96 s | 114.34 s |
+| DataFusion 56.0.0 | v1 | 28.04 s | 38.89 s | 69.92 s | 132.95 s |
+| DataFusion 56.0.0 | v2 | 23.62 s | 31.37 s | 53.27 s | 99.53 s |
+| Polars plans 2.2.0 | v1 | 16.00 s | 22.79 s | 41.52 s | 78.09 s |
+| Polars plans 2.2.0 | v2 | 12.97 s | 17.99 s | 31.79 s | 58.25 s |
 
-- **20 of 22 queries run within 1.5x of the hand-written plans.** Five queries
-  (Q02, Q04, Q13, Q14, and Q22) run faster through SQL than through the
-  hand-written plans, and the largest remaining gaps are Q18 (2.0x) and Q21
-  (2.0x).
-- **Against Polars 2.2.0 plans:** Quixote plans lead on 17 of 22 queries
-  (10.71 s vs. 15.92 s), and Quixote SQL leads on 14 of 22 queries (13.01 s vs.
-  15.92 s).
+<!-- /benchmarks -->
 
-Median seconds per query (lower is better), with Quixote SQL's peak working
-memory per query.
+![Warm session: TPC-H SF 100 by thread count, for both sets of files](assets/tpch-sf100-warm-session-scaling-light.svg#only-light)
+![Warm session: TPC-H SF 100 by thread count, for both sets of files](assets/tpch-sf100-warm-session-scaling-dark.svg#only-dark)
 
-| Query | Qx plans | Polars plans | Qx SQL | SQL/plans | SQL peak | DataFusion | chDB |
+<details markdown="1">
+<summary>Warm session, time per query at 64 threads</summary>
+
+<!-- benchmarks: queries tpch-100/epyc-7763/warm-session/v1 64 -->
+
+**Warm session**, TPC-H SF 100, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Query | Quixote SQL | Quixote plans | DuckDB | DuckDB development build | ClickHouse local | DataFusion | Polars plans |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q01 | 0.52 s | 1.92 s | 0.54 s | 1.0x | 131 MiB | 1.53 s | 2.33 s |
-| Q02 | 0.19 s | 0.14 s | 0.14 s | 0.8x | 241 MiB | 0.60 s | 0.45 s |
-| Q03 | 0.52 s | 0.78 s | 0.62 s | 1.2x | 781 MiB | 1.83 s | 2.09 s |
-| Q04 | 0.51 s | 0.50 s | 0.41 s | 0.8x | 381 MiB | 0.96 s | 1.54 s |
-| Q05 | 0.64 s | 0.82 s | 0.78 s | 1.2x | 445 MiB | 3.01 s | 8.03 s |
-| Q06 | 0.28 s | 0.35 s | 0.31 s | 1.1x | 83 MiB | 0.81 s | 1.26 s |
-| Q07 | 0.62 s | 0.82 s | 0.84 s | 1.4x | 626 MiB | 4.00 s | 2.23 s |
-| Q08 | 0.77 s | 0.94 s | 0.94 s | 1.2x | 537 MiB | 3.32 s | 2.22 s |
-| Q09 | 1.00 s | 1.53 s | 1.18 s | 1.2x | 1.8 GiB | 5.24 s | 3.89 s |
-| Q10 | 0.59 s | 0.67 s | 0.63 s | 1.1x | 730 MiB | 2.83 s | 2.28 s |
-| Q11 | 0.09 s | 0.10 s | 0.11 s | 1.2x | 357 MiB | 0.55 s | 0.37 s |
-| Q12 | 0.38 s | 0.46 s | 0.43 s | 1.1x | 163 MiB | 1.23 s | 1.95 s |
-| Q13 | 0.51 s | 0.75 s | 0.46 s | 0.9x | 482 MiB | 1.37 s | 1.78 s |
-| Q14 | 0.62 s | 0.55 s | 0.58 s | 0.9x | 468 MiB | 1.24 s | 1.40 s |
-| Q15 | 0.44 s | 0.55 s | 0.53 s | 1.2x | 268 MiB | 1.81 s | 2.75 s |
-| Q16 | 0.12 s | 0.19 s | 0.13 s | 1.1x | 415 MiB | 0.36 s | 0.34 s |
-| Q17 | 0.57 s | 0.48 s | 0.64 s | 1.1x | 137 MiB | 4.71 s | 2.32 s |
-| Q18 | 0.33 s | 1.72 s | 0.67 s | 2.0x | 165 MiB | 6.42 s | 2.75 s |
-| Q19 | 0.47 s | 0.51 s | 0.52 s | 1.1x | 246 MiB | 1.27 s | 1.79 s |
-| Q20 | 0.50 s | 0.62 s | 0.67 s | 1.4x | 301 MiB | 1.91 s | 1.96 s |
-| Q21 | 0.87 s | 1.33 s | 1.71 s | 2.0x | 917 MiB | 6.38 s | 9.89 s |
-| Q22 | 0.17 s | 0.17 s | 0.16 s | 1.0x | 314 MiB | 0.72 s | 0.44 s |
-| **Total** | **10.71 s** | **15.92 s** | **13.01 s** | **1.2x** | **1.8 GiB** | **52.11 s** | **54.04 s** |
+| Q01 | 412 ms | 426 ms | 701 ms | 613 ms | 1.65 s | 1.20 s | 1.90 s |
+| Q02 | 151 ms | 155 ms | 256 ms | 191 ms | 257 ms | 369 ms | 144 ms |
+| Q03 | 406 ms | 429 ms | 916 ms | 653 ms | 1.16 s | 968 ms | 785 ms |
+| Q04 | 204 ms | 223 ms | 534 ms | 394 ms | 502 ms | 623 ms | 519 ms |
+| Q05 | 517 ms | 500 ms | 970 ms | 813 ms | 7.08 s | 1.10 s | 815 ms |
+| Q06 | 191 ms | 203 ms | 409 ms | 327 ms | 375 ms | 805 ms | 355 ms |
+| Q07 | 527 ms | 528 ms | 937 ms | 806 ms | 1.61 s | 1.09 s | 810 ms |
+| Q08 | 657 ms | 695 ms | 1.19 s | 970 ms | 913 ms | 1.08 s | 939 ms |
+| Q09 | 912 ms | 869 ms | 2.15 s | 1.42 s | 1.98 s | 4.17 s | 1.56 s |
+| Q10 | 650 ms | 490 ms | 1.02 s | 873 ms | 1.06 s | 1.63 s | 674 ms |
+| Q11 | 136 ms | 86 ms | 181 ms | 171 ms | 682 ms | 309 ms | 95 ms |
+| Q12 | 291 ms | 284 ms | 499 ms | 464 ms | 734 ms | 934 ms | 461 ms |
+| Q13 | 608 ms | 411 ms | 1.17 s | 980 ms | 1.57 s | 1.51 s | 753 ms |
+| Q14 | 437 ms | 346 ms | 659 ms | 572 ms | 502 ms | 628 ms | 545 ms |
+| Q15 | 390 ms | 372 ms | 587 ms | 556 ms | 912 ms | 1.73 s | 547 ms |
+| Q16 | 122 ms | 114 ms | 238 ms | 200 ms | 266 ms | 361 ms | 201 ms |
+| Q17 | 551 ms | 376 ms | 929 ms | 2.12 s | 714 ms | 918 ms | 496 ms |
+| Q18 | 338 ms | 268 ms | 1.54 s | 1.30 s | 1.62 s | 2.89 s | 1.73 s |
+| Q19 | 373 ms | 358 ms | 699 ms | 657 ms | 760 ms | 975 ms | 523 ms |
+| Q20 | 499 ms | 431 ms | 748 ms | 632 ms | 746 ms | 809 ms | 634 ms |
+| Q21 | 1.13 s | 693 ms | 1.97 s | 1.63 s | 4.67 s | 3.63 s | 1.35 s |
+| Q22 | 135 ms | 107 ms | 272 ms | 189 ms | 241 ms | 328 ms | 163 ms |
+| **Total** | 9.64 s | 8.36 s | 18.58 s | 16.53 s | 30.00 s | 28.04 s | 16.00 s |
 
-## Core scaling from 1 to 64 cores (SF 100)
+<!-- /benchmarks -->
 
-Total median time for all 22 TPC-H queries at SF 100, pinned to 1 through 64
-physical cores on one AMD EPYC 7763 socket.
+<!-- benchmarks: queries tpch-100/epyc-7763/warm-session/v2 64 -->
 
-| Cores | Qx plans | Qx SQL | Polars plans | DataFusion | chDB | Plans peak | SQL peak |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | **10.71 s** | **13.01 s** | 15.92 s | 52.11 s | 54.04 s | 1.4 GiB | 1.8 GiB |
-| 32 | **14.99 s** | **17.40 s** | 22.83 s | 57.26 s | 68.97 s | 1.3 GiB | 1.7 GiB |
-| 16 | **26.48 s** | **29.12 s** | 41.58 s | 91.49 s | 109.00 s | 1.3 GiB | 1.7 GiB |
-| 8 | **48.45 s** | **52.83 s** | 78.21 s | 160.86 s | 192.93 s | 1.3 GiB | 1.7 GiB |
-| 4 | **94.47 s** | **101.62 s** | 147.45 s | 283.60 s | 366.17 s | 1.2 GiB | 1.6 GiB |
-| 2 | **186.16 s** | **198.79 s** | 282.10 s | timed out (90 min) | 700.87 s | 1.2 GiB | 1.6 GiB |
-| 1 | **367.96 s** | **393.61 s** | 543.98 s | not run | timed out (90 min) | 1.7 GiB | 2.0 GiB |
+**Warm session**, TPC-H SF 100, `v2` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
 
-Quixote plans scale 13.9x from 1 to 16 cores and 34.3x to 64 cores (Polars
-plans reach 34.2x). Quixote SQL scales 13.5x to 16 cores and 30.3x to 64 cores.
-Scaling flattens above 32 cores; open work
-is tracked in [#120](https://github.com/kenn-io/quixote/issues/120) and
-[#121](https://github.com/kenn-io/quixote/issues/121). DataFusion timed out at
-2 cores after 90 minutes (its Q18 stalls at low thread counts), so we skipped
-its 1-core run; chDB timed out at 1 core after 90 minutes on Q21.
+| Query | Quixote SQL | Quixote plans | DuckDB | DuckDB development build | ClickHouse local | DataFusion | Polars plans |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 312 ms | 326 ms | 582 ms | 474 ms | 1.57 s | 1.15 s | 1.88 s |
+| Q02 | 107 ms | 141 ms | 181 ms | 105 ms | 205 ms | 295 ms | 112 ms |
+| Q03 | 229 ms | 276 ms | 658 ms | 404 ms | 982 ms | 769 ms | 621 ms |
+| Q04 | 143 ms | 185 ms | 438 ms | 307 ms | 430 ms | 538 ms | 571 ms |
+| Q05 | 209 ms | 190 ms | 584 ms | 421 ms | 6.78 s | 845 ms | 558 ms |
+| Q06 | 77 ms | 83 ms | 291 ms | 191 ms | 282 ms | 768 ms | 258 ms |
+| Q07 | 232 ms | 232 ms | 571 ms | 429 ms | 1.35 s | 778 ms | 564 ms |
+| Q08 | 205 ms | 428 ms | 671 ms | 455 ms | 545 ms | 715 ms | 561 ms |
+| Q09 | 492 ms | 500 ms | 1.75 s | 877 ms | 1.58 s | 3.85 s | 1.26 s |
+| Q10 | 448 ms | 297 ms | 727 ms | 546 ms | 882 ms | 1.37 s | 505 ms |
+| Q11 | 74 ms | 63 ms | 111 ms | 97 ms | 653 ms | 244 ms | 75 ms |
+| Q12 | 246 ms | 243 ms | 430 ms | 324 ms | 682 ms | 924 ms | 416 ms |
+| Q13 | 561 ms | 373 ms | 1.03 s | 864 ms | 1.53 s | 1.44 s | 865 ms |
+| Q14 | 283 ms | 115 ms | 434 ms | 340 ms | 314 ms | 482 ms | 337 ms |
+| Q15 | 161 ms | 147 ms | 388 ms | 324 ms | 551 ms | 1.41 s | 361 ms |
+| Q16 | 132 ms | 113 ms | 215 ms | 178 ms | 240 ms | 325 ms | 186 ms |
+| Q17 | 256 ms | 164 ms | 577 ms | 1.78 s | 461 ms | 587 ms | 262 ms |
+| Q18 | 178 ms | 158 ms | 1.35 s | 1.09 s | 1.48 s | 2.39 s | 1.60 s |
+| Q19 | 160 ms | 126 ms | 434 ms | 291 ms | 559 ms | 833 ms | 320 ms |
+| Q20 | 231 ms | 181 ms | 512 ms | 351 ms | 526 ms | 588 ms | 411 ms |
+| Q21 | 780 ms | 448 ms | 1.49 s | 1.06 s | 4.23 s | 3.05 s | 1.11 s |
+| Q22 | 109 ms | 81 ms | 219 ms | 150 ms | 200 ms | 267 ms | 143 ms |
+| **Total** | 5.63 s | 4.87 s | 13.65 s | 11.06 s | 26.05 s | 23.62 s | 12.97 s |
 
-## ClickBench (100M rows, 43 queries)
+<!-- /benchmarks -->
 
-ClickBench tests high-cardinality grouping, string search, regular expressions,
-and wide scans on the 99,997,497-row web analytics `hits` table split into 100
-typed Zstd Parquet files (12 GiB on disk). Every engine runs the same SQL,
-except that chDB needs [a cast in Q03 and another regular expression in
-Q28](#how-we-measure). Each is verified on all 43 queries (`Q00` to `Q42`)
-against DuckDB reference answers before timing.
+</details>
 
-| Machine | Threads | Quixote SQL | DataFusion 55.0 | chDB 4.5.1 | Quixote peak |
+### First run
+
+In a first run DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.25 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v1` files and <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v2 64 duckdb-metadata-cache quixote-sql-open -->2.71 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v2` files.
+Its development build takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-dev-metadata-cache quixote-sql-open -->2.13 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v1` files and <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v2 64 duckdb-dev-metadata-cache quixote-sql-open -->2.52 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v2` files.
+
+<!-- benchmarks: fastest tpch-100/epyc-7763/first-run 64 quixote-sql-open -->
+
+**First run**, TPC-H SF 100, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Fastest engine | `v1` files | `v2` files |
+| --- | --- | --- |
+| Quixote SQL | 18, all others | 19, all others |
+| Polars plans | 4: Q10, Q11, Q14, Q17 | 3: Q11, Q14, Q17 |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-100/epyc-7763/first-run -->
+
+**First run**, TPC-H SF 100, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 64 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 11.48 s |
+| Quixote SQL 0.6.0 | v2 | 7.66 s |
+| Quixote plans 0.6.0 | v1 | 9.83 s |
+| Quixote plans 0.6.0 | v2 | 6.31 s |
+| DuckDB 2.0.1 | v1 | 25.78 s |
+| DuckDB 2.0.1 | v2 | 20.73 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 24.51 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 19.27 s |
+| ClickHouse local 26.12.9.19 | v1 | 41.89 s |
+| ClickHouse local 26.12.9.19 | v2 | 38.02 s |
+| DataFusion 56.0.0 | v1 | 29.62 s |
+| DataFusion 56.0.0 | v2 | 25.32 s |
+| Polars plans 2.2.0 | v1 | 18.34 s |
+| Polars plans 2.2.0 | v2 | 15.30 s |
+
+<!-- /benchmarks -->
+
+<details markdown="1">
+<summary>First run, time per query at 64 threads</summary>
+
+<!-- benchmarks: queries tpch-100/epyc-7763/first-run/v1 64 -->
+
+**First run**, TPC-H SF 100, `v1` files, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Query | Quixote SQL | Quixote plans | DuckDB | DuckDB development build | ClickHouse local | DataFusion | Polars plans |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 451 ms | 453 ms | 1.05 s | 960 ms | 1.81 s | 1.33 s | 2.04 s |
+| Q02 | 178 ms | 183 ms | 329 ms | 316 ms | 842 ms | 388 ms | 206 ms |
+| Q03 | 498 ms | 551 ms | 1.32 s | 1.11 s | 1.72 s | 1.09 s | 913 ms |
+| Q04 | 295 ms | 288 ms | 931 ms | 829 ms | 874 ms | 734 ms | 655 ms |
+| Q05 | 608 ms | 547 ms | 1.39 s | 1.24 s | 7.42 s | 1.20 s | 916 ms |
+| Q06 | 229 ms | 239 ms | 756 ms | 693 ms | 523 ms | 879 ms | 436 ms |
+| Q07 | 604 ms | 579 ms | 1.37 s | 1.24 s | 1.83 s | 1.21 s | 930 ms |
+| Q08 | 714 ms | 745 ms | 1.60 s | 1.43 s | 1.49 s | 1.23 s | 1.04 s |
+| Q09 | 1.10 s | 975 ms | 2.54 s | 1.91 s | 6.86 s | 4.63 s | 1.67 s |
+| Q10 | 788 ms | 736 ms | 1.45 s | 1.29 s | 1.50 s | 1.62 s | 777 ms |
+| Q11 | 181 ms | 123 ms | 272 ms | 241 ms | 797 ms | 311 ms | 148 ms |
+| Q12 | 350 ms | 327 ms | 898 ms | 867 ms | 1.07 s | 1.04 s | 556 ms |
+| Q13 | 636 ms | 483 ms | 1.33 s | 1.12 s | 1.71 s | 1.44 s | 873 ms |
+| Q14 | 798 ms | 403 ms | 1.04 s | 986 ms | 685 ms | 825 ms | 657 ms |
+| Q15 | 475 ms | 448 ms | 987 ms | 951 ms | 1.07 s | 1.79 s | 659 ms |
+| Q16 | 181 ms | 170 ms | 338 ms | 324 ms | 348 ms | 363 ms | 283 ms |
+| Q17 | 609 ms | 433 ms | 1.30 s | 2.83 s | 1.78 s | 1.07 s | 553 ms |
+| Q18 | 392 ms | 312 ms | 2.01 s | 1.79 s | 1.78 s | 2.65 s | 1.96 s |
+| Q19 | 441 ms | 409 ms | 1.04 s | 1.04 s | 927 ms | 1.07 s | 601 ms |
+| Q20 | 568 ms | 488 ms | 1.12 s | 1.02 s | 959 ms | 895 ms | 724 ms |
+| Q21 | 1.22 s | 773 ms | 2.34 s | 2.02 s | 5.52 s | 3.56 s | 1.51 s |
+| Q22 | 167 ms | 165 ms | 374 ms | 310 ms | 384 ms | 305 ms | 239 ms |
+| **Total** | 11.48 s | 9.83 s | 25.78 s | 24.51 s | 41.89 s | 29.62 s | 18.34 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: queries tpch-100/epyc-7763/first-run/v2 64 -->
+
+**First run**, TPC-H SF 100, `v2` files, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Query | Quixote SQL | Quixote plans | DuckDB | DuckDB development build | ClickHouse local | DataFusion | Polars plans |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 359 ms | 361 ms | 945 ms | 834 ms | 1.72 s | 1.29 s | 2.01 s |
+| Q02 | 135 ms | 154 ms | 254 ms | 229 ms | 786 ms | 312 ms | 177 ms |
+| Q03 | 345 ms | 391 ms | 1.07 s | 855 ms | 1.53 s | 872 ms | 749 ms |
+| Q04 | 215 ms | 226 ms | 834 ms | 746 ms | 788 ms | 655 ms | 684 ms |
+| Q05 | 287 ms | 238 ms | 997 ms | 894 ms | 7.14 s | 963 ms | 646 ms |
+| Q06 | 119 ms | 126 ms | 659 ms | 559 ms | 424 ms | 866 ms | 334 ms |
+| Q07 | 320 ms | 290 ms | 1.01 s | 866 ms | 1.57 s | 893 ms | 697 ms |
+| Q08 | 294 ms | 479 ms | 1.09 s | 919 ms | 1.11 s | 835 ms | 665 ms |
+| Q09 | 651 ms | 577 ms | 2.12 s | 1.38 s | 6.56 s | 4.11 s | 1.38 s |
+| Q10 | 589 ms | 534 ms | 1.15 s | 998 ms | 1.34 s | 1.42 s | 601 ms |
+| Q11 | 138 ms | 110 ms | 192 ms | 172 ms | 772 ms | 237 ms | 130 ms |
+| Q12 | 317 ms | 301 ms | 829 ms | 752 ms | 1.04 s | 999 ms | 502 ms |
+| Q13 | 588 ms | 444 ms | 1.15 s | 1.02 s | 1.65 s | 1.39 s | 957 ms |
+| Q14 | 659 ms | 169 ms | 850 ms | 744 ms | 505 ms | 620 ms | 442 ms |
+| Q15 | 312 ms | 259 ms | 758 ms | 696 ms | 689 ms | 1.45 s | 456 ms |
+| Q16 | 192 ms | 163 ms | 305 ms | 292 ms | 320 ms | 340 ms | 267 ms |
+| Q17 | 370 ms | 211 ms | 922 ms | 2.55 s | 1.50 s | 678 ms | 336 ms |
+| Q18 | 223 ms | 193 ms | 1.81 s | 1.59 s | 1.64 s | 2.43 s | 1.86 s |
+| Q19 | 216 ms | 168 ms | 786 ms | 701 ms | 726 ms | 923 ms | 412 ms |
+| Q20 | 316 ms | 243 ms | 870 ms | 748 ms | 728 ms | 680 ms | 492 ms |
+| Q21 | 878 ms | 541 ms | 1.82 s | 1.45 s | 5.17 s | 3.08 s | 1.29 s |
+| Q22 | 137 ms | 127 ms | 318 ms | 261 ms | 328 ms | 284 ms | 214 ms |
+| **Total** | 7.66 s | 6.31 s | 20.73 s | 19.27 s | 38.02 s | 25.32 s | 15.30 s |
+
+<!-- /benchmarks -->
+
+</details>
+
+## ClickBench
+
+One table with 100 million rows in 100 files. The queries group, count distinct values
+and search text; none of them joins.
+
+**These are not the official ClickBench files.** We rewrote them with PyArrow and Zstd, in row groups of
+250,000 rows, and stored text, dates and times with their own types, which are plain bytes and numbers in
+the original. Every engine reads the same files, so they can be compared with each other here, but not with
+the public ClickBench table. An engine can also gain from the types: Quixote answers the first and the last
+`EventDate` from the footers of these files, and has to read the column in the official ones.
+
+### Warm session
+
+![Warm session: total time of the 43 queries of ClickBench on three machines, for each engine and set of files](assets/clickbench-warm-session-totals-light.svg#only-light)
+![Warm session: total time of the 43 queries of ClickBench on three machines, for each engine and set of files](assets/clickbench-warm-session-totals-dark.svg#only-dark)
+
+On the server Quixote SQL has the lowest total at 64 threads, and ClickHouse is faster at many of the queries. With fewer threads the
+order changes: at 8 threads `clickhouse-local` takes <!-- benchmarks: ratio clickbench/epyc-7763/warm-session/v1 8 clickhouse-local quixote-sql-open -->0.86 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v1` files.
+On the laptop `clickhouse-local` has the lowest total: <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 clickhouse-local -->5.35 s<!-- /benchmarks --> on the `v1` files, and
+Quixote SQL takes <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 quixote-sql-open -->6.46 s<!-- /benchmarks -->.
+On the mini-PC, with 12 cores, Quixote SQL has the lowest total: <!-- benchmarks: time clickbench/ryzen-ai-9-hx-370/warm-session/v1 12 quixote-sql-open -->17.55 s<!-- /benchmarks --> on the `v1` files,
+and `clickhouse-local` takes <!-- benchmarks: time clickbench/ryzen-ai-9-hx-370/warm-session/v1 12 clickhouse-local -->21.80 s<!-- /benchmarks -->.
+
+<!-- benchmarks: fastest clickbench/epyc-7763/warm-session 64 quixote-sql-open -->
+
+**Warm session**, ClickBench, AMD EPYC 7763. Each query has run once before we time it.
+
+| Fastest engine | `v1` files | `v2` files |
+| --- | --- | --- |
+| Quixote SQL | 30, all others | 28, all others |
+| ClickHouse local | 10: Q04, Q05, Q12, Q13, Q14, Q15, Q16, Q18, Q32, Q35 | 12: Q04, Q05, Q12, Q13, Q14, Q15, Q16, Q18, Q32, Q33, Q34, Q35 |
+| DuckDB development build | 2: Q10, Q11 | 2: Q10, Q11 |
+| DuckDB | 1: Q00 | 1: Q00 |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads clickbench/epyc-7763/warm-session -->
+
+**Warm session**, ClickBench, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 64 threads | 32 threads | 16 threads | 8 threads |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Quixote SQL 0.6.0 | v1 | 5.01 s | 6.30 s | 10.95 s | 20.71 s |
+| Quixote SQL 0.6.0 | v2 | 5.75 s | 6.77 s | 11.27 s | 21.11 s |
+| DuckDB 2.0.1 | v1 | 9.09 s | 12.19 s | 21.09 s | 39.96 s |
+| DuckDB 2.0.1 | v2 | 9.66 s | 12.46 s | 20.80 s | 38.87 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 8.30 s | 11.15 s | 18.92 s | 35.38 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 8.60 s | 11.02 s | 18.31 s | 33.91 s |
+| ClickHouse local 26.12.9.19 | v1 | 6.00 s | 6.68 s | 10.12 s | 17.88 s |
+| ClickHouse local 26.12.9.19 | v2 | 6.61 s | 7.08 s | 10.33 s | 18.19 s |
+| DataFusion 56.0.0 | v1 | 10.79 s | 13.33 s | 20.92 s | 37.85 s |
+| DataFusion 56.0.0 | v2 | 10.84 s | 13.24 s | 20.36 s | 36.59 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads clickbench/ryzen-ai-9-hx-370/warm-session -->
+
+**Warm session**, ClickBench, AMD Ryzen AI 9 HX 370. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 17.55 s |
+| Quixote SQL 0.6.0 | v2 | 20.87 s |
+| DuckDB 2.0.1 | v1 | 28.95 s |
+| DuckDB 2.0.1 | v2 | 29.52 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 26.43 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 26.72 s |
+| ClickHouse local 26.12.9.19 | v1 | 21.80 s |
+| ClickHouse local 26.12.9.19 | v2 | 23.50 s |
+| DataFusion 56.0.0 | v1 | 42.52 s |
+
+No row for `v2`, because it changes the total by no more than the rounds differ: DataFusion.
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads clickbench/m5max/warm-session -->
+
+**Warm session**, ClickBench, Apple M5 Max. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 6.46 s |
+| DuckDB 2.0.1 | v1 | 10.21 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 9.58 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 9.15 s |
+| ClickHouse local 26.12.9.19 | v1 | 5.35 s |
+| ClickHouse local 26.12.9.19 | v2 | 5.06 s |
+| DataFusion 56.0.0 | v1 | 8.77 s |
+
+No row for `v2`, because it changes the total by no more than the rounds differ: Quixote SQL, DuckDB, DataFusion.
+
+<!-- /benchmarks -->
+
+<details markdown="1">
+<summary>Warm session, time per query on the server at 64 threads</summary>
+
+<!-- benchmarks: queries clickbench/epyc-7763/warm-session/v1 64 -->
+
+**Warm session**, ClickBench, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Query | Quixote SQL | DuckDB | DuckDB development build | ClickHouse local | DataFusion |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max** (18 cores, 128 GiB) | 18 | **8.24 s** | 10.40 s | 17.83 s | 4.6 GiB |
-| **Apple M5 Max** (18 cores, 128 GiB) | 8 | **14.39 s** | 18.76 s | 17.19 s | 4.5 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 64 | 9.64 s | 12.74 s | **8.10 s** | 7.3 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 32 | 11.99 s | 16.39 s | **9.45 s** | 5.0 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 16 | 18.24 s | 25.89 s | **14.67 s** | 4.6 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 8 | 30.90 s | 47.77 s | **26.06 s** | 4.5 GiB |
-| **Linux mini-PC** (Ryzen AI 9 HX 370, 12 cores) | 12 | **25.95 s** | 52.94 s | 30.72 s | 4.5 GiB |
-| **Linux mini-PC** (Ryzen AI 9 HX 370, 12 cores) | 8 | **27.87 s** | 54.72 s | 30.62 s | 4.5 GiB |
+| Q00 | 6 ms | 2 ms | 10 ms | 18 ms | 3 ms |
+| Q01 | 11 ms | 21 ms | 23 ms | 21 ms | 21 ms |
+| Q02 | 14 ms | 26 ms | 22 ms | 32 ms | 27 ms |
+| Q03 | 16 ms | 31 ms | 25 ms | 55 ms | 31 ms |
+| Q04 | 62 ms | 91 ms | 105 ms | 55 ms | 143 ms |
+| Q05 | 139 ms | 141 ms | 129 ms | 81 ms | 180 ms |
+| Q06 | 1 ms | 18 ms | 7 ms | 8 ms | 2 ms |
+| Q07 | 12 ms | 21 ms | 22 ms | 23 ms | 26 ms |
+| Q08 | 98 ms | 122 ms | 142 ms | 111 ms | 179 ms |
+| Q09 | 115 ms | 164 ms | 188 ms | 134 ms | 340 ms |
+| Q10 | 52 ms | 50 ms | 45 ms | 46 ms | 90 ms |
+| Q11 | 55 ms | 55 ms | 49 ms | 49 ms | 96 ms |
+| Q12 | 123 ms | 144 ms | 131 ms | 117 ms | 219 ms |
+| Q13 | 254 ms | 237 ms | 220 ms | 141 ms | 352 ms |
+| Q14 | 140 ms | 154 ms | 140 ms | 122 ms | 235 ms |
+| Q15 | 109 ms | 121 ms | 113 ms | 58 ms | 165 ms |
+| Q16 | 238 ms | 270 ms | 256 ms | 201 ms | 361 ms |
+| Q17 | 15 ms | 289 ms | 61 ms | 36 ms | 350 ms |
+| Q18 | 430 ms | 502 ms | 451 ms | 304 ms | 763 ms |
+| Q19 | 10 ms | 27 ms | 19 ms | 19 ms | 37 ms |
+| Q20 | 160 ms | 322 ms | 329 ms | 232 ms | 350 ms |
+| Q21 | 177 ms | 303 ms | 285 ms | 288 ms | 441 ms |
+| Q22 | 184 ms | 444 ms | 418 ms | 351 ms | 614 ms |
+| Q23 | 49 ms | 200 ms | 162 ms | 113 ms | 222 ms |
+| Q24 | 17 ms | 60 ms | 54 ms | 41 ms | 79 ms |
+| Q25 | 50 ms | 76 ms | 68 ms | 85 ms | 100 ms |
+| Q26 | 16 ms | 59 ms | 54 ms | 41 ms | 86 ms |
+| Q27 | 175 ms | 290 ms | 290 ms | 408 ms | 389 ms |
+| Q28 | 390 ms | 1.89 s | 1.81 s | 674 ms | 995 ms |
+| Q29 | 17 ms | 55 ms | 37 ms | 35 ms | 47 ms |
+| Q30 | 103 ms | 153 ms | 155 ms | 116 ms | 195 ms |
+| Q31 | 108 ms | 237 ms | 207 ms | 164 ms | 235 ms |
+| Q32 | 377 ms | 581 ms | 517 ms | 275 ms | 811 ms |
+| Q33 | 516 ms | 662 ms | 613 ms | 532 ms | 840 ms |
+| Q34 | 512 ms | 674 ms | 632 ms | 531 ms | 889 ms |
+| Q35 | 93 ms | 97 ms | 118 ms | 50 ms | 137 ms |
+| Q36 | 22 ms | 83 ms | 64 ms | 96 ms | 154 ms |
+| Q37 | 22 ms | 70 ms | 54 ms | 52 ms | 100 ms |
+| Q38 | 23 ms | 72 ms | 59 ms | 65 ms | 108 ms |
+| Q39 | 65 ms | 162 ms | 128 ms | 125 ms | 219 ms |
+| Q40 | 11 ms | 42 ms | 27 ms | 38 ms | 57 ms |
+| Q41 | 10 ms | 42 ms | 26 ms | 34 ms | 53 ms |
+| Q42 | 10 ms | 33 ms | 27 ms | 27 ms | 46 ms |
+| **Total** | 5.01 s | 9.09 s | 8.30 s | 6.00 s | 10.79 s |
 
-Quixote SQL never spilled to disk inside its 16 GiB per-query budget. On Apple
-M5 Max at 18 threads, it leads chDB on 27 of 43 queries (chDB spends 7.47 s on
-`Q28`'s regular expression on Arm, compared to 0.86 s in Quixote and 0.67 s in
-chDB on x86-64). On the 64-core EPYC server, chDB leads at every thread count
-(8.10 s at 64 cores and 9.45 s at 32 cores). High-cardinality string `GROUP BY`
-and `COUNT(DISTINCT)` queries (`Q16` to `Q18`, `Q32` to `Q34`) remain the main
-gap to chDB above 32 cores.
+<!-- /benchmarks -->
 
-<details markdown="1">
-<summary>Per-query ClickBench breakdown (Q00 to Q42, EPYC 64 cores and Apple M5 Max 18 cores)</summary>
+<!-- benchmarks: queries clickbench/epyc-7763/warm-session/v2 64 -->
 
-Median time per query across 3 runs (43/43 verified).
+**Warm session**, ClickBench, `v2` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
 
-| Query | EPYC Qx SQL | EPYC DataFusion | EPYC chDB | EPYC Qx peak | M5 Max Qx SQL | M5 Max DataFusion | M5 Max chDB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q00 | 18 ms | 2 ms | 33 ms | 0 MiB | 9 ms | 2 ms | 36 ms |
-| Q01 | 25 ms | 37 ms | 34 ms | 13 MiB | 18 ms | 8 ms | 20 ms |
-| Q02 | 31 ms | 39 ms | 41 ms | 15 MiB | 26 ms | 19 ms | 33 ms |
-| Q03 | 34 ms | 35 ms | 51 ms | 81 MiB | 40 ms | 20 ms | 34 ms |
-| Q04 | 130 ms | 149 ms | 56 ms | 564 MiB | 85 ms | 138 ms | 58 ms |
-| Q05 | 246 ms | 186 ms | 104 ms | 913 MiB | 217 ms | 147 ms | 141 ms |
-| Q06 | 26 ms | 3 ms | 9 ms | 10 MiB | 19 ms | 1 ms | 8 ms |
-| Q07 | 28 ms | 41 ms | 36 ms | 13 MiB | 18 ms | 8 ms | 28 ms |
-| Q08 | 167 ms | 188 ms | 177 ms | 854 MiB | 117 ms | 196 ms | 268 ms |
-| Q09 | 192 ms | 362 ms | 206 ms | 868 MiB | 167 ms | 240 ms | 372 ms |
-| Q10 | 87 ms | 63 ms | 64 ms | 218 MiB | 74 ms | 37 ms | 77 ms |
-| Q11 | 93 ms | 65 ms | 67 ms | 248 MiB | 82 ms | 43 ms | 78 ms |
-| Q12 | 202 ms | 200 ms | 187 ms | 1.0 GiB | 141 ms | 147 ms | 219 ms |
-| Q13 | 311 ms | 317 ms | 258 ms | 1.4 GiB | 258 ms | 222 ms | 318 ms |
-| Q14 | 215 ms | 203 ms | 178 ms | 1.2 GiB | 170 ms | 150 ms | 239 ms |
-| Q15 | 273 ms | 164 ms | 116 ms | 1.3 GiB | 174 ms | 162 ms | 164 ms |
-| Q16 | 466 ms | 366 ms | 290 ms | 2.3 GiB | 394 ms | 344 ms | 481 ms |
-| Q17 | 617 ms | 348 ms | 107 ms | 2.3 GiB | 386 ms | 351 ms | 236 ms |
-| Q18 | 842 ms | 757 ms | 454 ms | 4.4 GiB | 644 ms | 722 ms | 740 ms |
-| Q19 | 30 ms | 35 ms | 14 ms | 78 MiB | 34 ms | 14 ms | 9 ms |
-| Q20 | 187 ms | 357 ms | 265 ms | 106 MiB | 232 ms | 310 ms | 473 ms |
-| Q21 | 208 ms | 356 ms | 169 ms | 181 MiB | 275 ms | 302 ms | 224 ms |
-| Q22 | 206 ms | 700 ms | 352 ms | 378 MiB | 328 ms | 531 ms | 544 ms |
-| Q23 | 227 ms | 2.17 s | 150 ms | 181 MiB | 281 ms | 1.74 s | 52 ms |
-| Q24 | 75 ms | 67 ms | 28 ms | 254 MiB | 126 ms | 22 ms | 13 ms |
-| Q25 | 63 ms | 105 ms | 131 ms | 242 MiB | 67 ms | 61 ms | 171 ms |
-| Q26 | 76 ms | 64 ms | 27 ms | 260 MiB | 123 ms | 22 ms | 12 ms |
-| Q27 | 242 ms | 359 ms | 540 ms | 207 MiB | 309 ms | 293 ms | 446 ms |
-| Q28 | 638 ms | 993 ms | 668 ms | 2.1 GiB | 864 ms | 1.25 s | 7.47 s |
-| Q29 | 32 ms | 56 ms | 58 ms | 14 MiB | 24 ms | 22 ms | 53 ms |
-| Q30 | 164 ms | 197 ms | 166 ms | 874 MiB | 149 ms | 148 ms | 344 ms |
-| Q31 | 175 ms | 265 ms | 198 ms | 2.2 GiB | 165 ms | 155 ms | 284 ms |
-| Q32 | 803 ms | 817 ms | 537 ms | 7.3 GiB | 440 ms | 595 ms | 919 ms |
-| Q33 | 1.04 s | 870 ms | 875 ms | 4.7 GiB | 750 ms | 829 ms | 1.82 s |
-| Q34 | 970 ms | 908 ms | 850 ms | 4.7 GiB | 753 ms | 811 ms | 1.18 s |
-| Q35 | 209 ms | 147 ms | 93 ms | 900 MiB | 151 ms | 146 ms | 114 ms |
-| Q36 | 60 ms | 146 ms | 82 ms | 99 MiB | 21 ms | 42 ms | 33 ms |
-| Q37 | 32 ms | 105 ms | 59 ms | 46 MiB | 15 ms | 17 ms | 17 ms |
-| Q38 | 36 ms | 109 ms | 76 ms | 41 MiB | 16 ms | 26 ms | 22 ms |
-| Q39 | 104 ms | 233 ms | 152 ms | 209 MiB | 38 ms | 82 ms | 53 ms |
-| Q40 | 23 ms | 55 ms | 54 ms | 43 MiB | 13 ms | 8 ms | 13 ms |
-| Q41 | 21 ms | 53 ms | 45 ms | 29 MiB | 12 ms | 8 ms | 11 ms |
-| Q42 | 23 ms | 50 ms | 38 ms | 24 MiB | 11 ms | 7 ms | 8 ms |
-| **Total** | **9.64 s** | **12.74 s** | **8.10 s** | **7.3 GiB** | **8.24 s** | **10.40 s** | **17.83 s** |
+| Query | Quixote SQL | DuckDB | DuckDB development build | ClickHouse local | DataFusion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q00 | 7 ms | 3 ms | 9 ms | 16 ms | 4 ms |
+| Q01 | 6 ms | 22 ms | 21 ms | 18 ms | 19 ms |
+| Q02 | 9 ms | 22 ms | 18 ms | 27 ms | 25 ms |
+| Q03 | 17 ms | 31 ms | 25 ms | 53 ms | 29 ms |
+| Q04 | 68 ms | 91 ms | 103 ms | 57 ms | 141 ms |
+| Q05 | 139 ms | 136 ms | 128 ms | 84 ms | 183 ms |
+| Q06 | 1 ms | 16 ms | 7 ms | 8 ms | 2 ms |
+| Q07 | 7 ms | 22 ms | 21 ms | 19 ms | 28 ms |
+| Q08 | 101 ms | 118 ms | 135 ms | 111 ms | 178 ms |
+| Q09 | 120 ms | 152 ms | 174 ms | 129 ms | 324 ms |
+| Q10 | 51 ms | 50 ms | 42 ms | 48 ms | 92 ms |
+| Q11 | 54 ms | 54 ms | 45 ms | 53 ms | 99 ms |
+| Q12 | 125 ms | 140 ms | 129 ms | 116 ms | 217 ms |
+| Q13 | 258 ms | 232 ms | 209 ms | 139 ms | 353 ms |
+| Q14 | 141 ms | 150 ms | 131 ms | 112 ms | 231 ms |
+| Q15 | 119 ms | 119 ms | 108 ms | 59 ms | 169 ms |
+| Q16 | 237 ms | 266 ms | 239 ms | 150 ms | 353 ms |
+| Q17 | 18 ms | 282 ms | 55 ms | 50 ms | 348 ms |
+| Q18 | 428 ms | 481 ms | 434 ms | 243 ms | 721 ms |
+| Q19 | 9 ms | 24 ms | 11 ms | 15 ms | 31 ms |
+| Q20 | 264 ms | 359 ms | 374 ms | 278 ms | 366 ms |
+| Q21 | 233 ms | 390 ms | 348 ms | 339 ms | 421 ms |
+| Q22 | 251 ms | 572 ms | 459 ms | 396 ms | 579 ms |
+| Q23 | 121 ms | 318 ms | 248 ms | 276 ms | 240 ms |
+| Q24 | 27 ms | 53 ms | 48 ms | 41 ms | 80 ms |
+| Q25 | 42 ms | 67 ms | 59 ms | 69 ms | 103 ms |
+| Q26 | 18 ms | 56 ms | 48 ms | 45 ms | 82 ms |
+| Q27 | 185 ms | 346 ms | 344 ms | 499 ms | 533 ms |
+| Q28 | 420 ms | 2.00 s | 1.88 s | 723 ms | 980 ms |
+| Q29 | 13 ms | 61 ms | 36 ms | 31 ms | 38 ms |
+| Q30 | 96 ms | 139 ms | 140 ms | 122 ms | 200 ms |
+| Q31 | 115 ms | 223 ms | 204 ms | 179 ms | 240 ms |
+| Q32 | 390 ms | 589 ms | 521 ms | 252 ms | 814 ms |
+| Q33 | 650 ms | 723 ms | 680 ms | 643 ms | 862 ms |
+| Q34 | 650 ms | 734 ms | 695 ms | 649 ms | 891 ms |
+| Q35 | 92 ms | 101 ms | 118 ms | 46 ms | 135 ms |
+| Q36 | 46 ms | 92 ms | 61 ms | 113 ms | 148 ms |
+| Q37 | 30 ms | 71 ms | 49 ms | 51 ms | 91 ms |
+| Q38 | 54 ms | 79 ms | 59 ms | 81 ms | 109 ms |
+| Q39 | 104 ms | 154 ms | 115 ms | 148 ms | 220 ms |
+| Q40 | 15 ms | 46 ms | 24 ms | 48 ms | 59 ms |
+| Q41 | 12 ms | 43 ms | 24 ms | 38 ms | 53 ms |
+| Q42 | 12 ms | 34 ms | 24 ms | 34 ms | 47 ms |
+| **Total** | 5.75 s | 9.66 s | 8.60 s | 6.61 s | 10.84 s |
 
-</details>
-
-## Apple M5 Max and Linux mini-PC (TPC-H)
-
-To measure Quixote's Arm NEON kernels and smaller desktop hardware, we ran the
-full TPC-H suite on an 18-core Apple M5 Max (128 GiB unified memory,
-macOS) and a 12-core AMD Ryzen AI 9 HX 370 mini-PC (28 GiB RAM, Ubuntu Linux).
-
-On Apple M5 Max at 18 threads, Quixote SQL finishes SF 100 in **17.19 s**
-(1.7 GiB peak): 1.08x of hand-written plans (**15.90 s**, 1.3 GiB peak). On the
-28 GiB Linux mini-PC at 12 cores, it finishes in **32.08 s** inside a 1.7 GiB
-peak. DataFusion and chDB had little memory to spare on that machine.
-
-| Scale | Machine | Threads | Qx plans | Qx SQL | Polars plans | DataFusion | chDB | SQL peak |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| SF 1 | Apple M5 Max | 18 | **0.23 s** | **0.25 s** | 0.29 s | 0.39 s | 0.69 s | 88 MiB |
-| SF 1 | Apple M5 Max | 8 | **0.29 s** | **0.32 s** | 0.38 s | 0.55 s | 0.67 s | 43 MiB |
-| SF 1 | Linux mini-PC | 12 | **0.41 s** | **0.42 s** | 0.57 s | 1.38 s | 1.44 s | 61 MiB |
-| SF 1 | Linux mini-PC | 8 | **0.42 s** | **0.42 s** | 0.60 s | 1.41 s | 1.52 s | 43 MiB |
-| SF 10 | Apple M5 Max | 18 | **1.62 s** | **1.77 s** | 2.25 s | 3.70 s | 5.10 s | 204 MiB |
-| SF 10 | Apple M5 Max | 8 | **2.98 s** | **3.07 s** | 3.48 s | 6.08 s | 5.13 s | 181 MiB |
-| SF 10 | Linux mini-PC | 12 | **3.11 s** | **3.27 s** | 4.80 s | 15.80 s | 13.14 s | 191 MiB |
-| SF 10 | Linux mini-PC | 8 | **3.79 s** | **3.84 s** | 5.55 s | 16.54 s | 14.01 s | 182 MiB |
-| SF 100 | Apple M5 Max | 18 | **15.90 s** | **17.19 s** | 21.85 s | 41.49 s | 53.32 s | 1.7 GiB |
-| SF 100 | Apple M5 Max | 8 | **27.35 s** | **29.47 s** | 35.96 s | 68.72 s | 61.09 s | 1.7 GiB |
-| SF 100 | Linux mini-PC | 12 | **29.93 s** | **32.08 s** | 56.30 s | 190.53 s | 385.07 s | 1.7 GiB |
-| SF 100 | Linux mini-PC | 8 | **34.47 s** | **36.86 s** | 64.21 s | 206.27 s | 376.54 s | 1.7 GiB |
-
-<details markdown="1">
-<summary>Per-query TPC-H SF 100 breakdown on Apple M5 Max (18 cores)</summary>
-
-Median seconds per query.
-
-| Query | Qx plans | Polars plans | Qx SQL | SQL/plans | SQL peak | DataFusion | chDB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q01 | 0.85 s | 2.09 s | 0.85 s | 1.0x | 40 MiB | 1.81 s | 2.00 s |
-| Q02 | 0.17 s | 0.14 s | 0.13 s | 0.8x | 201 MiB | 0.55 s | 0.44 s |
-| Q03 | 0.75 s | 1.14 s | 0.75 s | 1.0x | 693 MiB | 1.33 s | 2.42 s |
-| Q04 | 0.48 s | 0.61 s | 0.42 s | 0.9x | 314 MiB | 0.66 s | 1.20 s |
-| Q05 | 0.96 s | 1.29 s | 1.01 s | 1.1x | 325 MiB | 2.05 s | 7.93 s |
-| Q06 | 0.46 s | 0.54 s | 0.46 s | 1.0x | 25 MiB | 0.67 s | 1.08 s |
-| Q07 | 1.02 s | 1.30 s | 1.09 s | 1.1x | 497 MiB | 3.01 s | 2.45 s |
-| Q08 | 1.26 s | 1.56 s | 1.29 s | 1.0x | 397 MiB | 1.96 s | 2.55 s |
-| Q09 | 1.55 s | 2.24 s | 1.68 s | 1.1x | 1.7 GiB | 3.48 s | 4.40 s |
-| Q10 | 0.86 s | 1.08 s | 0.83 s | 1.0x | 604 MiB | 1.75 s | 2.81 s |
-| Q11 | 0.12 s | 0.12 s | 0.12 s | 1.0x | 402 MiB | 0.42 s | 0.41 s |
-| Q12 | 0.55 s | 0.57 s | 0.58 s | 1.0x | 109 MiB | 1.12 s | 1.85 s |
-| Q13 | 0.74 s | 1.23 s | 0.72 s | 1.0x | 292 MiB | 1.60 s | 2.05 s |
-| Q14 | 0.81 s | 0.87 s | 0.77 s | 1.0x | 393 MiB | 0.76 s | 1.57 s |
-| Q15 | 0.70 s | 0.85 s | 0.70 s | 1.0x | 175 MiB | 1.47 s | 3.37 s |
-| Q16 | 0.16 s | 0.19 s | 0.17 s | 1.0x | 358 MiB | 0.24 s | 0.34 s |
-| Q17 | 0.86 s | 0.77 s | 0.75 s | 0.9x | 78 MiB | 3.74 s | 2.24 s |
-| Q18 | 0.50 s | 1.47 s | 0.90 s | 1.8x | 48 MiB | 5.77 s | 1.88 s |
-| Q19 | 0.77 s | 0.89 s | 0.77 s | 1.0x | 76 MiB | 1.47 s | 1.88 s |
-| Q20 | 0.83 s | 0.96 s | 0.92 s | 1.1x | 219 MiB | 1.39 s | 1.69 s |
-| Q21 | 1.33 s | 1.77 s | 2.09 s | 1.6x | 872 MiB | 5.92 s | 8.27 s |
-| Q22 | 0.16 s | 0.17 s | 0.20 s | 1.2x | 163 MiB | 0.30 s | 0.49 s |
-| **Total** | **15.90 s** | **21.85 s** | **17.19 s** | **1.1x** | **1.7 GiB** | **41.49 s** | **53.32 s** |
+<!-- /benchmarks -->
 
 </details>
 
-## How we measure
+### First run
 
-**The same data.** For TPC-H, DuckDB's extension generates the tables once as
-Zstd-compressed Parquet with 65,536 rows per row group (23 GiB at SF 100, 600
-million `lineitem` rows). For ClickBench, `benchmarks/clickbench/prepare.py`
-downloads the official 100-file partitioned `hits` Parquet dataset (99,997,497
-rows) and normalizes binary strings, `EventDate`, and timestamps once into typed
-UTF-8, `date32`, and `timestamp[us]` Zstd Parquet (12 GiB), so that the queries
-need no casts of these columns. Every engine reads the same local
-files with the OS page cache warm.
+In first runs on the server the two are about even. `clickhouse-local` takes <!-- benchmarks: ratio clickbench/epyc-7763/first-run/v1 64 clickhouse-local quixote-sql-open -->about as long as<!-- /benchmarks -->
+Quixote SQL on the `v1` files and <!-- benchmarks: ratio clickbench/epyc-7763/first-run/v2 64 clickhouse-local quixote-sql-open -->1.03 times as long as<!-- /benchmarks -->
+Quixote SQL on the `v2` files. Starting threads, getting fresh memory and reading footers take a larger part of the time here.
 
-**The same answers.** DuckDB writes a reference answer for every query. Before
-timing, each runner executes the query once and compares its result against that
-reference (exact match for decimals, relative error within 1e-5 for floats). A
-mismatch fails the run.
+**On the server, all engines ran this part in turns in one night,** one round after the other. On some days every new process starts more slowly on this
+machine: the same version of ClickHouse took 7.8 s on 25 December and 8.2 s on the 28th, with the `v1` files. With rounds of different days, the day could
+decide between engines that are so close.
+[Both versions of ClickHouse, in turns](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-28-clickbench-first-runs).
 
-**What the timer covers.** Timing starts from the query plan, `LazyFrame`, or
-SQL text and ends when the full result is an Arrow table in Python. For DuckDB,
-DataFusion, chDB, and Quixote SQL, that includes SQL parsing and query planning;
-for Polars, it includes lazy query optimization and execution in
-`.collect(engine="auto")`. We report the median of 3 timed runs for TPC-H SF 100
-and ClickBench, and 5 timed runs for TPC-H SF 1 and SF 10.
+<!-- benchmarks: fastest clickbench/epyc-7763/first-run 64 quixote-sql-open -->
 
-**Declared keys (TPC-H).** Quixote's TPC-H SQL runner declares the primary keys
-the TPC-H specification (clause 1.4.2) defines when it registers the Parquet
-tables ([how](sql.md#declare-a-primary-key)), enabling functional-dependency
-`GROUP BY` reduction and group-below-join planning. Quixote trusts declared
-keys without checking. DuckDB, DataFusion, and chDB read the same Parquet files
-without declared keys. ClickBench uses a single flat `hits` table with no
-declared keys.
+**First run**, ClickBench, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
 
-**chDB SQL notes.** chDB runs embedded ClickHouse over the same local Parquet
-files with stock analyzer and Parquet reader defaults. The TPC-H runner enables
-`join_use_nulls=1` so Q13's `LEFT OUTER JOIN` keeps SQL `NULL` semantics for
-unmatched orders, and casts the final 2-row denominator in Q08
-(`CAST(sum(volume) AS DOUBLE)`) so ClickHouse's `Decimal(38,4)` division does
-not truncate `mkt_share` to 4 decimal places. On ClickBench, `bench_chdb.py`
-casts `UserID` to `Float64` in Q03 (ClickHouse accumulates `AVG(Int64)` into a
-64-bit integer sum that wraps on 100M 64-bit IDs) and uses ClickHouse string
-escaping (`\\.` and `\\1`) with `[^\\n]*` in Q28 so RE2 matches standard
-non-newline `.` semantics without disabling ClickHouse's fast regex path.
+| Fastest engine | `v1` files | `v2` files |
+| --- | --- | --- |
+| Quixote SQL | 26, all others | 26, all others |
+| ClickHouse local | 17: Q04, Q05, Q08, Q09, Q10, Q11, Q12, Q13, Q14, Q15, Q16, Q18, Q30, Q32, Q33, Q34, Q35 | 17: Q04, Q05, Q08, Q09, Q10, Q11, Q12, Q13, Q14, Q15, Q16, Q18, Q32, Q33, Q34, Q35, Q39 |
 
-**Threads and pinning.** On Linux, "N cores" means the engine is set to N
-threads and pinned with `numactl` to N physical cores and local memory on one
-CPU socket. Other processes used at most 0.24% of the benchmarked cores across
-the EPYC sweeps and at most 0.06% across the mini-PC sweeps. On macOS, runs set
-thread counts without core pinning.
+<!-- /benchmarks -->
 
-| Engine | Thread settings |
-| --- | --- |
-| Quixote (plans and SQL) | `cpu_threads=N`, `io_threads=8` |
-| Polars 2.2.0 | `POLARS_MAX_THREADS=N`, `collect(engine="auto")` |
-| DataFusion 55.0.0 | `target_partitions=N`, `TOKIO_WORKER_THREADS=N` |
-| chDB 4.5.1 (embedded ClickHouse) | `max_threads=N`, `join_use_nulls=1` |
+<!-- benchmarks: threads clickbench/epyc-7763/first-run -->
 
-**Memory limits and scope.** We do not measure cold-cache reads, concurrent
-queries, or disk spilling. On TPC-H, both Quixote plans and Quixote SQL ran
-with `suite.py`'s default 16 GiB runtime limit and 8 GiB per-query budget. On
-ClickBench, Quixote SQL ran with `suite.py`'s default 64 GiB runtime limit and
-16 GiB per-query budget (peaking at 7.3 GiB on 64 cores and 4.5 to 4.6 GiB on
-8 to 18 cores). Polars, DataFusion, and chDB ran with their default
-memory settings. No query spilled.
+**First run**, ClickBench, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
 
-**Hardware and provenance.** Quixote was built with `-O2 -g0 -DNDEBUG` and
-picks AVX2 (x86-64) or NEON (Apple Silicon) kernels at run time.
+| Engine | Files | 64 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 7.98 s |
+| Quixote SQL 0.6.0 | v2 | 8.83 s |
+| DuckDB 2.0.1 | v1 | 12.54 s |
+| DuckDB 2.0.1 | v2 | 13.26 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 12.12 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 12.57 s |
+| ClickHouse local 26.12.9.19 | v1 | 8.31 s |
+| DataFusion 56.0.0 | v1 | 13.12 s |
+| DataFusion 56.0.0 | v2 | 12.92 s |
 
-| Machine | CPU | Memory | OS |
-| --- | --- | --- | --- |
-| Linux server | 2 x AMD EPYC 7763, 64 cores each (one socket used) | 512 GiB | Ubuntu Linux |
-| Apple M5 Max | Apple M5 Max, 18 cores (6 super, 12 performance) | 128 GiB | macOS |
-| Linux mini-PC | AMD Ryzen AI 9 HX 370, 12 cores | 28 GiB | Ubuntu Linux |
+No row for `v2`, because it changes the total by no more than the rounds differ: ClickHouse local.
 
-All published sweeps (with full `suite.json` manifests, source revisions,
-dataset hashes, CPU placement, quiet-machine measurements, and report SHA-256
-hashes) are archived on the
-[`benchmark-data` branch](https://github.com/kenn-io/quixote/tree/benchmark-data):
+<!-- /benchmarks -->
 
-- EPYC 7763 TPC-H SF 100 Quixote plans and SQL (`1` to `64` cores, Quixote 0.5.0 `faa130c`): `tpch/sf100-scaling/2026-12-14-faa130c` (overlaid onto same-host, same-dataset baselines `2026-12-06-polars-2.2.0`, `2026-12-08-chdb-4.5.1`, and `2026-12-05-755d70a`)
-- EPYC 7763 Parquet vs. Vortex SQL (`8` to `64` cores, Quixote 0.5.0 `faa130c`): `tpch/sf100-scaling/2026-12-14-faa130c-formats` and `clickbench/epyc-7763/2026-12-14-faa130c-formats`
-- Apple M5 Max TPC-H SF 1, SF 10, and SF 100 (`18` and `8` threads): `tpch/m5max/2026-12-14-faa130c` overlaid onto same-host six-engine baselines `tpch/m5max/2026-12-13-f263f51`
-- Linux mini-PC TPC-H SF 1, SF 10, and SF 100 (`12` and `8` cores): `tpch/ryzen-ai-9-hx-370/2026-12-14-faa130c` overlaid onto same-host six-engine baselines `tpch/ryzen-ai-9-hx-370/2026-12-13-f263f51`
-- ClickBench partitioned-100 (`43` queries, `Q00` to `Q42`): `clickbench/epyc-7763/2026-12-14-faa130c`, `clickbench/m5max/2026-12-14-faa130c`, and `clickbench/ryzen-ai-9-hx-370/2026-12-14-faa130c` overlaid onto their matching `2026-12-13-f263f51` and `2026-12-13-chdb-d9751f2` baselines
+<!-- benchmarks: threads clickbench/ryzen-ai-9-hx-370/first-run -->
 
-`scripts/publish_benchmarks.py` draws charts from a checkout of
-`benchmark-data`.
+**First run**, ClickBench, AMD Ryzen AI 9 HX 370. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 17.90 s |
+| Quixote SQL 0.6.0 | v2 | 21.41 s |
+| DuckDB 2.0.1 | v1 | 29.68 s |
+| DuckDB 2.0.1 | v2 | 30.43 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 27.68 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 28.23 s |
+| ClickHouse local 26.12.9.19 | v1 | 22.38 s |
+| ClickHouse local 26.12.9.19 | v2 | 24.29 s |
+| DataFusion 56.0.0 | v1 | 43.05 s |
+
+No row for `v2`, because it changes the total by no more than the rounds differ: DataFusion.
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads clickbench/m5max/first-run -->
+
+**First run**, ClickBench, Apple M5 Max. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 6.74 s |
+| Quixote SQL 0.6.0 | v2 | 6.49 s |
+| DuckDB 2.0.1 | v1 | 10.38 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 9.79 s |
+| ClickHouse local 26.12.9.19 | v1 | 5.86 s |
+| ClickHouse local 26.12.9.19 | v2 | 5.64 s |
+| DataFusion 56.0.0 | v1 | 9.14 s |
+
+No row for `v2`, because it changes the total by no more than the rounds differ: DuckDB, DuckDB development build, DataFusion.
+
+<!-- /benchmarks -->
+
+<details markdown="1">
+<summary>First run, time per query on the server at 64 threads</summary>
+
+<!-- benchmarks: queries clickbench/epyc-7763/first-run/v1 64 -->
+
+**First run**, ClickBench, `v1` files, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Query | Quixote SQL | DuckDB | DuckDB development build | ClickHouse local | DataFusion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q00 | 15 ms | 53 ms | 48 ms | 56 ms | 41 ms |
+| Q01 | 28 ms | 72 ms | 58 ms | 58 ms | 57 ms |
+| Q02 | 32 ms | 82 ms | 75 ms | 68 ms | 71 ms |
+| Q03 | 32 ms | 96 ms | 94 ms | 92 ms | 77 ms |
+| Q04 | 168 ms | 184 ms | 190 ms | 100 ms | 208 ms |
+| Q05 | 263 ms | 230 ms | 217 ms | 138 ms | 250 ms |
+| Q06 | 11 ms | 70 ms | 62 ms | 40 ms | 40 ms |
+| Q07 | 30 ms | 72 ms | 84 ms | 60 ms | 64 ms |
+| Q08 | 178 ms | 198 ms | 239 ms | 174 ms | 242 ms |
+| Q09 | 207 ms | 243 ms | 279 ms | 196 ms | 443 ms |
+| Q10 | 144 ms | 126 ms | 142 ms | 94 ms | 148 ms |
+| Q11 | 155 ms | 139 ms | 137 ms | 98 ms | 154 ms |
+| Q12 | 269 ms | 234 ms | 229 ms | 186 ms | 285 ms |
+| Q13 | 423 ms | 351 ms | 331 ms | 216 ms | 410 ms |
+| Q14 | 271 ms | 245 ms | 244 ms | 199 ms | 295 ms |
+| Q15 | 218 ms | 203 ms | 219 ms | 115 ms | 224 ms |
+| Q16 | 403 ms | 380 ms | 374 ms | 280 ms | 425 ms |
+| Q17 | 34 ms | 381 ms | 145 ms | 84 ms | 419 ms |
+| Q18 | 606 ms | 650 ms | 599 ms | 386 ms | 826 ms |
+| Q19 | 30 ms | 85 ms | 82 ms | 60 ms | 76 ms |
+| Q20 | 193 ms | 399 ms | 376 ms | 290 ms | 424 ms |
+| Q21 | 213 ms | 407 ms | 374 ms | 336 ms | 509 ms |
+| Q22 | 253 ms | 570 ms | 513 ms | 414 ms | 675 ms |
+| Q23 | 90 ms | 293 ms | 259 ms | 166 ms | 267 ms |
+| Q24 | 37 ms | 139 ms | 110 ms | 92 ms | 133 ms |
+| Q25 | 69 ms | 152 ms | 136 ms | 142 ms | 155 ms |
+| Q26 | 37 ms | 143 ms | 120 ms | 92 ms | 140 ms |
+| Q27 | 221 ms | 376 ms | 366 ms | 456 ms | 466 ms |
+| Q28 | 526 ms | 1.98 s | 1.96 s | 880 ms | 1.05 s |
+| Q29 | 35 ms | 102 ms | 101 ms | 72 ms | 78 ms |
+| Q30 | 199 ms | 252 ms | 250 ms | 188 ms | 250 ms |
+| Q31 | 200 ms | 356 ms | 318 ms | 226 ms | 301 ms |
+| Q32 | 508 ms | 747 ms | 712 ms | 342 ms | 861 ms |
+| Q33 | 705 ms | 813 ms | 785 ms | 634 ms | 921 ms |
+| Q34 | 721 ms | 833 ms | 816 ms | 631 ms | 933 ms |
+| Q35 | 168 ms | 175 ms | 220 ms | 102 ms | 190 ms |
+| Q36 | 51 ms | 133 ms | 148 ms | 106 ms | 189 ms |
+| Q37 | 34 ms | 101 ms | 114 ms | 76 ms | 131 ms |
+| Q38 | 33 ms | 90 ms | 116 ms | 78 ms | 140 ms |
+| Q39 | 100 ms | 192 ms | 219 ms | 120 ms | 300 ms |
+| Q40 | 27 ms | 67 ms | 84 ms | 63 ms | 90 ms |
+| Q41 | 22 ms | 69 ms | 89 ms | 61 ms | 83 ms |
+| Q42 | 20 ms | 68 ms | 83 ms | 56 ms | 78 ms |
+| **Total** | 7.98 s | 12.54 s | 12.12 s | 8.31 s | 13.12 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: queries clickbench/epyc-7763/first-run/v2 64 -->
+
+**First run**, ClickBench, `v2` files, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Query | Quixote SQL | DuckDB | DuckDB development build | ClickHouse local | DataFusion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q00 | 14 ms | 57 ms | 44 ms | 52 ms | 33 ms |
+| Q01 | 24 ms | 65 ms | 58 ms | 52 ms | 56 ms |
+| Q02 | 31 ms | 85 ms | 88 ms | 62 ms | 60 ms |
+| Q03 | 33 ms | 102 ms | 95 ms | 91 ms | 66 ms |
+| Q04 | 174 ms | 169 ms | 190 ms | 97 ms | 196 ms |
+| Q05 | 270 ms | 228 ms | 224 ms | 140 ms | 248 ms |
+| Q06 | 10 ms | 62 ms | 57 ms | 38 ms | 33 ms |
+| Q07 | 25 ms | 66 ms | 87 ms | 56 ms | 59 ms |
+| Q08 | 179 ms | 190 ms | 231 ms | 169 ms | 231 ms |
+| Q09 | 204 ms | 240 ms | 269 ms | 188 ms | 442 ms |
+| Q10 | 142 ms | 141 ms | 127 ms | 98 ms | 140 ms |
+| Q11 | 151 ms | 130 ms | 131 ms | 103 ms | 148 ms |
+| Q12 | 266 ms | 231 ms | 228 ms | 180 ms | 282 ms |
+| Q13 | 403 ms | 335 ms | 323 ms | 215 ms | 403 ms |
+| Q14 | 289 ms | 247 ms | 239 ms | 186 ms | 288 ms |
+| Q15 | 224 ms | 200 ms | 204 ms | 112 ms | 218 ms |
+| Q16 | 408 ms | 380 ms | 367 ms | 222 ms | 413 ms |
+| Q17 | 44 ms | 369 ms | 137 ms | 97 ms | 411 ms |
+| Q18 | 604 ms | 628 ms | 569 ms | 318 ms | 778 ms |
+| Q19 | 31 ms | 59 ms | 99 ms | 49 ms | 53 ms |
+| Q20 | 303 ms | 501 ms | 465 ms | 413 ms | 427 ms |
+| Q21 | 325 ms | 533 ms | 444 ms | 467 ms | 494 ms |
+| Q22 | 324 ms | 713 ms | 592 ms | 527 ms | 670 ms |
+| Q23 | 173 ms | 405 ms | 374 ms | 387 ms | 291 ms |
+| Q24 | 38 ms | 132 ms | 100 ms | 91 ms | 129 ms |
+| Q25 | 92 ms | 148 ms | 137 ms | 118 ms | 145 ms |
+| Q26 | 40 ms | 131 ms | 108 ms | 92 ms | 135 ms |
+| Q27 | 284 ms | 488 ms | 461 ms | 553 ms | 581 ms |
+| Q28 | 547 ms | 2.05 s | 1.98 s | 888 ms | 1.02 s |
+| Q29 | 32 ms | 86 ms | 97 ms | 70 ms | 70 ms |
+| Q30 | 183 ms | 249 ms | 238 ms | 185 ms | 245 ms |
+| Q31 | 190 ms | 346 ms | 303 ms | 241 ms | 281 ms |
+| Q32 | 522 ms | 758 ms | 703 ms | 317 ms | 856 ms |
+| Q33 | 839 ms | 899 ms | 862 ms | 757 ms | 919 ms |
+| Q34 | 811 ms | 914 ms | 885 ms | 752 ms | 935 ms |
+| Q35 | 171 ms | 167 ms | 214 ms | 98 ms | 182 ms |
+| Q36 | 92 ms | 135 ms | 142 ms | 119 ms | 194 ms |
+| Q37 | 42 ms | 96 ms | 97 ms | 70 ms | 109 ms |
+| Q38 | 74 ms | 116 ms | 116 ms | 90 ms | 140 ms |
+| Q39 | 150 ms | 210 ms | 214 ms | 145 ms | 306 ms |
+| Q40 | 28 ms | 67 ms | 94 ms | 66 ms | 81 ms |
+| Q41 | 22 ms | 69 ms | 94 ms | 60 ms | 76 ms |
+| Q42 | 20 ms | 66 ms | 88 ms | 56 ms | 72 ms |
+| **Total** | 8.83 s | 13.26 s | 12.57 s | 9.09 s | 12.92 s |
+
+<!-- /benchmarks -->
+
+</details>
+
+## TPC-H on a mini-PC
+
+An AMD Ryzen AI 9 HX 370 with 12 cores and 28 GB of memory.
+
+**At SF 100 this machine compares more than the engines.** The files take 24 GB. We read them into
+memory first, but an engine that needs much memory itself pushes them out and reads them from the
+disk again. That favors engines that need little, and Quixote is one of them. To compare the
+engines without this effect, look at the server above, or at SF 10 below.
+
+<!-- benchmarks: disk tpch-100/ryzen-ai-9-hx-370/first-run 12 -->
+
+**First run**, TPC-H SF 100, AMD Ryzen AI 9 HX 370. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | Total | Read from the disk by all queries once |
+| --- | --- | ---: | ---: |
+| Quixote SQL 0.6.0 | v1 | 32.16 s | 0 GB |
+| Quixote SQL 0.6.0 | v2 | 16.00 s | 0 GB |
+| Quixote plans 0.6.0 | v1 | 27.54 s | 0 GB |
+| Quixote plans 0.6.0 | v2 | 12.70 s | 0 GB |
+| DuckDB 2.0.1 | v1 | 65.58 s | 0 GB |
+| DuckDB 2.0.1 | v2 | 44.95 s | 0 GB |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 67.59 s | 9 GB |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 47.40 s | 10 GB |
+| ClickHouse local 26.12.9.19 | v1 | 460.71 s | 66 GB |
+| ClickHouse local 26.12.9.19 | v2 | 431.25 s | 63 GB |
+| DataFusion 56.0.0 | v1 | 129.87 s | 10 GB |
+| DataFusion 56.0.0 | v2 | 112.22 s | 10 GB |
+| Polars plans 2.2.0 | v1 | 55.36 s | 0 GB |
+| Polars plans 2.2.0 | v2 | 49.58 s | 0 GB |
+
+<!-- /benchmarks -->
+
+### Warm session
+
+<!-- benchmarks: threads tpch-100/ryzen-ai-9-hx-370/warm-session -->
+
+**Warm session**, TPC-H SF 100, AMD Ryzen AI 9 HX 370. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 32.77 s |
+| Quixote SQL 0.6.0 | v2 | 16.29 s |
+| Quixote plans 0.6.0 | v1 | 27.97 s |
+| Quixote plans 0.6.0 | v2 | 13.04 s |
+| DuckDB 2.0.1 | v1 | 63.86 s |
+| DuckDB 2.0.1 | v2 | 43.12 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 65.68 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 43.82 s |
+| ClickHouse local 26.12.9.19 | v1 | 344.09 s |
+| DataFusion 56.0.0 | v1 | 127.20 s |
+| DataFusion 56.0.0 | v2 | 111.28 s |
+| Polars plans 2.2.0 | v1 | 56.39 s |
+| Polars plans 2.2.0 | v2 | 51.20 s |
+
+No row for `v2`, because it changes the total by no more than the rounds differ: ClickHouse local.
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-10/ryzen-ai-9-hx-370/warm-session -->
+
+**Warm session**, TPC-H SF 10, AMD Ryzen AI 9 HX 370. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 3.24 s |
+| Quixote SQL 0.6.0 | v2 | 1.48 s |
+| Quixote plans 0.6.0 | v1 | 2.80 s |
+| Quixote plans 0.6.0 | v2 | 1.20 s |
+| DuckDB 2.0.1 | v1 | 6.21 s |
+| DuckDB 2.0.1 | v2 | 4.02 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 5.91 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 3.69 s |
+| ClickHouse local 26.12.9.19 | v1 | 10.29 s |
+| ClickHouse local 26.12.9.19 | v2 | 8.19 s |
+| DataFusion 56.0.0 | v1 | 11.60 s |
+| DataFusion 56.0.0 | v2 | 9.67 s |
+| Polars plans 2.2.0 | v1 | 4.79 s |
+| Polars plans 2.2.0 | v2 | 4.32 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-1/ryzen-ai-9-hx-370/warm-session -->
+
+**Warm session**, TPC-H SF 1, AMD Ryzen AI 9 HX 370. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 0.38 s |
+| Quixote SQL 0.6.0 | v2 | 0.23 s |
+| Quixote plans 0.6.0 | v1 | 0.34 s |
+| Quixote plans 0.6.0 | v2 | 0.20 s |
+| DuckDB 2.0.1 | v1 | 0.73 s |
+| DuckDB 2.0.1 | v2 | 0.56 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 0.70 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 0.52 s |
+| ClickHouse local 26.12.9.19 | v1 | 1.25 s |
+| ClickHouse local 26.12.9.19 | v2 | 1.08 s |
+| DataFusion 56.0.0 | v1 | 1.24 s |
+| DataFusion 56.0.0 | v2 | 1.10 s |
+| Polars plans 2.2.0 | v1 | 0.57 s |
+| Polars plans 2.2.0 | v2 | 0.52 s |
+
+<!-- /benchmarks -->
+
+### First run
+
+<!-- benchmarks: threads tpch-100/ryzen-ai-9-hx-370/first-run -->
+
+**First run**, TPC-H SF 100, AMD Ryzen AI 9 HX 370. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 32.16 s |
+| Quixote SQL 0.6.0 | v2 | 16.00 s |
+| Quixote plans 0.6.0 | v1 | 27.54 s |
+| Quixote plans 0.6.0 | v2 | 12.70 s |
+| DuckDB 2.0.1 | v1 | 65.58 s |
+| DuckDB 2.0.1 | v2 | 44.95 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 67.59 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 47.40 s |
+| ClickHouse local 26.12.9.19 | v1 | 460.71 s |
+| ClickHouse local 26.12.9.19 | v2 | 431.25 s |
+| DataFusion 56.0.0 | v1 | 129.87 s |
+| DataFusion 56.0.0 | v2 | 112.22 s |
+| Polars plans 2.2.0 | v1 | 55.36 s |
+| Polars plans 2.2.0 | v2 | 49.58 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-10/ryzen-ai-9-hx-370/first-run -->
+
+**First run**, TPC-H SF 10, AMD Ryzen AI 9 HX 370. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 3.48 s |
+| Quixote SQL 0.6.0 | v2 | 1.61 s |
+| Quixote plans 0.6.0 | v1 | 2.74 s |
+| Quixote plans 0.6.0 | v2 | 1.32 s |
+| DuckDB 2.0.1 | v1 | 5.98 s |
+| DuckDB 2.0.1 | v2 | 4.22 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 5.87 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 4.01 s |
+| ClickHouse local 26.12.9.19 | v1 | 12.60 s |
+| ClickHouse local 26.12.9.19 | v2 | 10.58 s |
+| DataFusion 56.0.0 | v1 | 11.64 s |
+| DataFusion 56.0.0 | v2 | 9.99 s |
+| Polars plans 2.2.0 | v1 | 5.21 s |
+| Polars plans 2.2.0 | v2 | 4.25 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-1/ryzen-ai-9-hx-370/first-run -->
+
+**First run**, TPC-H SF 1, AMD Ryzen AI 9 HX 370. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 12 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 0.48 s |
+| Quixote SQL 0.6.0 | v2 | 0.29 s |
+| Quixote plans 0.6.0 | v1 | 0.44 s |
+| Quixote plans 0.6.0 | v2 | 0.27 s |
+| DuckDB 2.0.1 | v1 | 0.93 s |
+| DuckDB 2.0.1 | v2 | 0.71 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 0.87 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 0.67 s |
+| ClickHouse local 26.12.9.19 | v1 | 1.66 s |
+| ClickHouse local 26.12.9.19 | v2 | 1.47 s |
+| DataFusion 56.0.0 | v1 | 1.51 s |
+| DataFusion 56.0.0 | v2 | 1.37 s |
+| Polars plans 2.2.0 | v1 | 0.76 s |
+| Polars plans 2.2.0 | v2 | 0.67 s |
+
+<!-- /benchmarks -->
+
+## TPC-H on a laptop
+
+An Apple M5 Max with 18 cores, 6 of them fast, and 128 GB of memory. A laptop is less steady than
+other machines: other programs may use up to two and a half cores, and its speed changes with its temperature
+and from day to day. DuckDB took 4 to 8% less time on 27 December than on 25 December, with the same files and settings.
+So this page has only rounds of 27 December, at least three for each engine. Those of 25 December are in the raw results.
+The package of Quixote for the Mac is built with Apple clang 17, which makes slow code for the decompression of Zstandard. The same source built with
+clang 21 takes about 9% less time here on TPC-H with the `v1` files. We show the package, because that is what you get.
+[All builds that we compared](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-27-builds-and-commits).
+In warm sessions at SF 100 the rounds of one engine are up to <!-- benchmarks: spread tpch-100/m5max/warm-session -->10%<!-- /benchmarks --> apart. Smaller differences
+between engines mean nothing here.
+
+### Warm session
+
+<!-- benchmarks: threads tpch-100/m5max/warm-session -->
+
+**Warm session**, TPC-H SF 100, Apple M5 Max. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 18.47 s |
+| Quixote SQL 0.6.0 | v2 | 10.82 s |
+| Quixote plans 0.6.0 | v1 | 16.14 s |
+| Quixote plans 0.6.0 | v2 | 9.14 s |
+| DuckDB 2.0.1 | v1 | 23.59 s |
+| DuckDB 2.0.1 | v2 | 14.05 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 22.96 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 12.82 s |
+| ClickHouse local 26.12.9.19 | v1 | 53.27 s |
+| DataFusion 56.0.0 | v1 | 30.38 s |
+| DataFusion 56.0.0 | v2 | 22.31 s |
+| Polars plans 2.2.0 | v1 | 21.12 s |
+| Polars plans 2.2.0 | v2 | 14.92 s |
+
+No row for `v2`, because it changes the total by no more than the rounds differ: ClickHouse local.
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-10/m5max/warm-session -->
+
+**Warm session**, TPC-H SF 10, Apple M5 Max. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 1.93 s |
+| Quixote SQL 0.6.0 | v2 | 1.13 s |
+| Quixote plans 0.6.0 | v1 | 1.73 s |
+| Quixote plans 0.6.0 | v2 | 0.95 s |
+| DuckDB 2.0.1 | v1 | 2.41 s |
+| DuckDB 2.0.1 | v2 | 1.42 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 2.39 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 1.29 s |
+| ClickHouse local 26.12.9.19 | v1 | 4.93 s |
+| ClickHouse local 26.12.9.19 | v2 | 3.80 s |
+| DataFusion 56.0.0 | v1 | 3.13 s |
+| DataFusion 56.0.0 | v2 | 2.23 s |
+| Polars plans 2.2.0 | v1 | 2.24 s |
+| Polars plans 2.2.0 | v2 | 1.51 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-1/m5max/warm-session -->
+
+**Warm session**, TPC-H SF 1, Apple M5 Max. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 0.26 s |
+| Quixote SQL 0.6.0 | v2 | 0.19 s |
+| Quixote plans 0.6.0 | v1 | 0.23 s |
+| Quixote plans 0.6.0 | v2 | 0.16 s |
+| DuckDB 2.0.1 | v1 | 0.33 s |
+| DuckDB 2.0.1 | v2 | 0.24 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 0.31 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 0.23 s |
+| ClickHouse local 26.12.9.19 | v1 | 0.71 s |
+| ClickHouse local 26.12.9.19 | v2 | 0.63 s |
+| DataFusion 56.0.0 | v1 | 0.37 s |
+| DataFusion 56.0.0 | v2 | 0.30 s |
+| Polars plans 2.2.0 | v1 | 0.29 s |
+| Polars plans 2.2.0 | v2 | 0.24 s |
+
+<!-- /benchmarks -->
+
+### First run
+
+<!-- benchmarks: threads tpch-100/m5max/first-run -->
+
+**First run**, TPC-H SF 100, Apple M5 Max. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 18.78 s |
+| Quixote SQL 0.6.0 | v2 | 11.15 s |
+| Quixote plans 0.6.0 | v1 | 16.28 s |
+| Quixote plans 0.6.0 | v2 | 9.18 s |
+| DuckDB 2.0.1 | v1 | 25.30 s |
+| DuckDB 2.0.1 | v2 | 16.06 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 25.19 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 15.23 s |
+| ClickHouse local 26.12.9.19 | v1 | 62.96 s |
+| ClickHouse local 26.12.9.19 | v2 | 51.45 s |
+| DataFusion 56.0.0 | v1 | 30.77 s |
+| DataFusion 56.0.0 | v2 | 22.60 s |
+| Polars plans 2.2.0 | v1 | 20.83 s |
+| Polars plans 2.2.0 | v2 | 14.50 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-10/m5max/first-run -->
+
+**First run**, TPC-H SF 10, Apple M5 Max. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 1.93 s |
+| Quixote SQL 0.6.0 | v2 | 1.20 s |
+| Quixote plans 0.6.0 | v1 | 1.67 s |
+| Quixote plans 0.6.0 | v2 | 0.99 s |
+| DuckDB 2.0.1 | v1 | 2.66 s |
+| DuckDB 2.0.1 | v2 | 1.76 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 2.64 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 1.69 s |
+| ClickHouse local 26.12.9.19 | v1 | 5.61 s |
+| ClickHouse local 26.12.9.19 | v2 | 4.62 s |
+| DataFusion 56.0.0 | v1 | 3.03 s |
+| DataFusion 56.0.0 | v2 | 2.31 s |
+| Polars plans 2.2.0 | v1 | 2.12 s |
+| Polars plans 2.2.0 | v2 | 1.54 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: threads tpch-1/m5max/first-run -->
+
+**First run**, TPC-H SF 1, Apple M5 Max. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | 18 threads |
+| --- | --- | ---: |
+| Quixote SQL 0.6.0 | v1 | 0.29 s |
+| Quixote SQL 0.6.0 | v2 | 0.22 s |
+| Quixote plans 0.6.0 | v1 | 0.25 s |
+| Quixote plans 0.6.0 | v2 | 0.18 s |
+| DuckDB 2.0.1 | v1 | 0.44 s |
+| DuckDB 2.0.1 | v2 | 0.36 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 0.46 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 0.38 s |
+| ClickHouse local 26.12.9.19 | v1 | 0.84 s |
+| ClickHouse local 26.12.9.19 | v2 | 0.74 s |
+| DataFusion 56.0.0 | v1 | 0.44 s |
+| DataFusion 56.0.0 | v2 | 0.36 s |
+| Polars plans 2.2.0 | v1 | 0.37 s |
+| Polars plans 2.2.0 | v2 | 0.34 s |
+
+<!-- /benchmarks -->
+
+## What a first run adds
+
+A first run is slower than a warm session, and not only because an engine reads the footers of
+the files. It also pays for fresh memory, for starting threads and for loading code. Three
+measurements help to tell the causes apart.
+
+**Registering the tables.** Some engines read the footers when you register a file, and some when
+you query it. So compare the totals, not the last column.
+
+<!-- benchmarks: registering tpch-100/epyc-7763/first-run 64 -->
+
+**First run**, TPC-H SF 100, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Files | Total | Of which registering tables |
+| --- | --- | ---: | ---: |
+| Quixote SQL 0.6.0 | v1 | 11.48 s | 0.29 s |
+| Quixote SQL 0.6.0 | v2 | 7.66 s | 0.29 s |
+| Quixote plans 0.6.0 | v1 | 9.83 s | 0.00 s |
+| Quixote plans 0.6.0 | v2 | 6.31 s | 0.00 s |
+| DuckDB 2.0.1 | v1 | 25.78 s | 5.42 s |
+| DuckDB 2.0.1 | v2 | 20.73 s | 5.50 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 24.51 s | 5.70 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 19.27 s | 5.76 s |
+| ClickHouse local 26.12.9.19 | v1 | 41.89 s | 1.51 s |
+| ClickHouse local 26.12.9.19 | v2 | 38.02 s | 1.53 s |
+| DataFusion 56.0.0 | v1 | 29.62 s | 1.10 s |
+| DataFusion 56.0.0 | v2 | 25.32 s | 1.11 s |
+| Polars plans 2.2.0 | v1 | 18.34 s | 0.00 s |
+| Polars plans 2.2.0 | v2 | 15.30 s | 0.00 s |
+
+<!-- /benchmarks -->
+
+**Keeping the footers.** DuckDB can keep the footers of Parquet files in memory, and Quixote keeps them
+for an opened scan. Each has a row with footers kept and a row without, in both conditions, under
+[Settings](#settings).
+
+**Reading the footers.** We counted this in a separate run without a timer. Polars and
+`clickhouse-local` read files in a way that this count does not show.
+
+<!-- benchmarks: reads tpch-100 -->
+
+TPC-H SF 100. The engine reads the footer of one file at most this often in one query.
+
+| Engine | First run | Warm session |
+| --- | ---: | ---: |
+| DataFusion, pushdown_filters = true, metadata_cache_limit = '4G' | 1 | 0 |
+| DuckDB, default settings | 4 (Q21) | 3 (Q21) |
+| DuckDB, parquet_metadata_cache = true | 1 | 0 |
+| Quixote SQL, opened scans | 1 | 0 |
+| Quixote plans, hand-written plans | 2 (Q17) | 2 (Q17) |
+| Quixote SQL, default settings | 1 | 1 |
+| Quixote SQL with declared keys, opened scans, declared primary keys | 1 | 0 |
+| DuckDB development build, parquet_metadata_cache = true | 1 | 0 |
+| DataFusion, default settings |  | 190 (Q21) |
+| DuckDB development build, default settings |  | 3 (Q21) |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: reads clickbench -->
+
+ClickBench. The engine reads the footer of one file at most this often in one query.
+
+| Engine | First run | Warm session |
+| --- | ---: | ---: |
+| DuckDB development build, parquet_metadata_cache = true | 1 | 0 |
+| DuckDB, parquet_metadata_cache = true | 1 | 0 |
+| DataFusion, pushdown_filters = true, metadata_cache_limit = '4G' | 1 | 0 |
+| DuckDB, default settings | 2 (Q42) | 2 (Q23) |
+| Quixote SQL, opened scans | 1 | 0 |
+| Quixote SQL, default settings | 1 | 1 |
+| DataFusion, default settings |  | 0 |
+| DuckDB development build, default settings |  | 2 (Q23) |
+
+<!-- /benchmarks -->
+
+## Settings
+
+One rule holds for every engine, Quixote included. An engine runs with its default
+settings. We change a setting only if that makes the engine faster over the whole suite,
+and we show both totals. No engine may reuse the result of a query, whole or in part.
+[How each engine is built](https://github.com/kenn-io/quixote/blob/main/docs/benchmarking.md#how-each-engine-is-built) says which
+processors the packages are made for.
+
+<!-- benchmarks: settings tpch-100/epyc-7763/warm-session/v1 64 -->
+
+**Warm session**, TPC-H SF 100, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Settings | Stays in memory between queries | Total |
+| --- | --- | --- | ---: |
+| Quixote plans 0.6.0 | hand-written plans | nothing | 8.36 s |
+| Quixote SQL 0.6.0 | default settings | nothing | 9.87 s |
+| Quixote SQL 0.6.0 | opened scans | footers | 9.64 s |
+| Quixote SQL with declared keys 0.6.0 | opened scans, declared primary keys | footers | 8.90 s |
+| Polars plans 2.2.0 | hand-written lazy queries | nothing | 16.00 s |
+| DuckDB 2.0.1 | default settings | nothing | 24.20 s |
+| DuckDB 2.0.1 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 18.58 s |
+| DuckDB development build 2.1.0.dev2612211253 | default settings | nothing | 21.79 s* |
+| DuckDB development build 2.1.0.dev2612211253 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 16.53 s |
+| DataFusion 56.0.0 | default settings | up to 50 MB of footers, and statistics | 46.39 s* |
+| DataFusion 56.0.0 | [pushdown_filters = true, metadata_cache_limit = '4G'](https://datafusion.apache.org/user-guide/configs.html#tuning-guide) | footers and statistics | 28.04 s |
+| ClickHouse local 26.12.9.19 | [use_query_condition_cache = 0](https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local) | footers, schemas, row counts and the sizes of earlier joins | 30.00 s |
+
+\* One round. All other times are medians over at least three.
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: settings tpch-100/epyc-7763/first-run/v1 64 -->
+
+**First run**, TPC-H SF 100, `v1` files, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Settings | Stays in memory between queries | Total |
+| --- | --- | --- | ---: |
+| Quixote plans 0.6.0 | hand-written plans | nothing | 9.83 s |
+| Quixote SQL 0.6.0 | default settings | nothing | 11.49 s |
+| Quixote SQL 0.6.0 | opened scans | footers | 11.48 s |
+| Quixote SQL with declared keys 0.6.0 | opened scans, declared primary keys | footers | 10.87 s |
+| Polars plans 2.2.0 | hand-written lazy queries | nothing | 18.34 s |
+| DuckDB 2.0.1 | default settings | nothing | 32.31 s |
+| DuckDB 2.0.1 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 25.78 s |
+| DuckDB development build 2.1.0.dev2612211253 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 24.51 s |
+| DataFusion 56.0.0 | [pushdown_filters = true, metadata_cache_limit = '4G'](https://datafusion.apache.org/user-guide/configs.html#tuning-guide) | footers and statistics | 29.62 s |
+| ClickHouse local 26.12.9.19 | [use_query_condition_cache = 0](https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local) | footers, schemas, row counts and the sizes of earlier joins | 41.89 s |
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: settings clickbench/epyc-7763/warm-session/v1 64 -->
+
+**Warm session**, ClickBench, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Settings | Stays in memory between queries | Total |
+| --- | --- | --- | ---: |
+| Quixote SQL 0.6.0 | default settings | nothing | 5.27 s |
+| Quixote SQL 0.6.0 | opened scans | footers | 5.01 s |
+| DuckDB 2.0.1 | default settings | nothing | 9.47 s |
+| DuckDB 2.0.1 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 9.09 s |
+| DuckDB development build 2.1.0.dev2612211253 | default settings | nothing | 8.48 s* |
+| DuckDB development build 2.1.0.dev2612211253 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 8.30 s |
+| DataFusion 56.0.0 | default settings | up to 50 MB of footers, and statistics | 12.46 s* |
+| DataFusion 56.0.0 | [pushdown_filters = true, metadata_cache_limit = '4G'](https://datafusion.apache.org/user-guide/configs.html#tuning-guide) | footers and statistics | 10.79 s |
+| ClickHouse local 26.12.9.19 | [use_query_condition_cache = 0](https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local) | footers, schemas, row counts and the sizes of earlier joins | 6.00 s |
+
+\* One round. All other times are medians over at least three.
+
+<!-- /benchmarks -->
+
+<!-- benchmarks: settings clickbench/epyc-7763/first-run/v1 64 -->
+
+**First run**, ClickBench, `v1` files, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.
+
+| Engine | Settings | Stays in memory between queries | Total |
+| --- | --- | --- | ---: |
+| Quixote SQL 0.6.0 | default settings | nothing | 7.97 s |
+| Quixote SQL 0.6.0 | opened scans | footers | 7.98 s |
+| DuckDB 2.0.1 | default settings | nothing | 12.66 s |
+| DuckDB 2.0.1 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 12.54 s |
+| DuckDB development build 2.1.0.dev2612211253 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 12.12 s |
+| DataFusion 56.0.0 | [pushdown_filters = true, metadata_cache_limit = '4G'](https://datafusion.apache.org/user-guide/configs.html#tuning-guide) | footers and statistics | 13.12 s |
+| ClickHouse local 26.12.9.19 | [use_query_condition_cache = 0](https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local) | footers, schemas, row counts and the sizes of earlier joins | 8.31 s |
+
+<!-- /benchmarks -->
+
+- **Versions.** Every engine runs in its newest stable release of 27 December 2026.
+  DataFusion 55.0.0 cannot read the `v2` files that DuckDB writes, and 56.0.0 can. Quixote
+  could not read them either until [#368](https://github.com/kenn-io/quixote/pull/368).
+- **DuckDB** can keep the footers of Parquet files in memory. That is off by default. We
+  turn it on, and Quixote keeps its footers too.
+- **DataFusion** evaluates filters while it reads, and gets a larger cache for footers.
+- **ClickHouse** remembers how large the hash tables of a join became, and orders the joins
+  of the next run with that. The whole suite is not faster without it, so we leave it on, as it is by default.
+  `clickhouse-local` is a command-line program. Our script for such programs starts one process for each query, runs the query once
+  untimed in it, and then times it. ClickHouse can also keep which parts of a file passed a filter. That is a part of a result, so it is off.
+- **chDB** is almost the same engine in a Python package: release 4.6.0 contains ClickHouse 26.12.1. We measured it like all others, on every machine. The tables and
+  charts do not have it, because its rows would repeat those of ClickHouse. On the server and the mini-PC the two are within 6% of each other in every table. On the laptop chDB
+  takes much longer on ClickBench, nearly all of it in Q28, which has a regular expression. In first runs of ClickBench on the server it takes about as long as Quixote SQL,
+  and with the `v2` files it is 1% faster at Q30, which the table there counts for Quixote.
+  [All results of chDB](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12) are in the raw data.
+
+  | ClickBench, `v1` files | ClickHouse local | chDB | Quixote SQL |
+  | --- | ---: | ---: | ---: |
+  | Server, 64 threads, warm session | <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 64 clickhouse-local -->6.00 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 64 chdb -->6.10 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/epyc-7763/warm-session/v1 64 quixote-sql-open -->5.01 s<!-- /benchmarks --> |
+  | Server, 64 threads, first run | <!-- benchmarks: time clickbench/epyc-7763/first-run/v1 64 clickhouse-local -->8.31 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/epyc-7763/first-run/v1 64 chdb -->7.99 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/epyc-7763/first-run/v1 64 quixote-sql-open -->7.98 s<!-- /benchmarks --> |
+  | Mini-PC, 12 threads, warm session | <!-- benchmarks: time clickbench/ryzen-ai-9-hx-370/warm-session/v1 12 clickhouse-local -->21.80 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/ryzen-ai-9-hx-370/warm-session/v1 12 chdb -->21.85 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/ryzen-ai-9-hx-370/warm-session/v1 12 quixote-sql-open -->17.55 s<!-- /benchmarks --> |
+  | Laptop, 18 threads, warm session | <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 clickhouse-local -->5.35 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 chdb -->8.36 s<!-- /benchmarks --> | <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 quixote-sql-open -->6.46 s<!-- /benchmarks --> |
+
+- **Memory.** Every engine uses its own default limit. For Quixote that is a fifth of the memory
+  of the machine for one query, and it writes no temporary files. At 64 threads its largest query needs
+  <!-- benchmarks: peak tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->2.5 GiB<!-- /benchmarks --> on
+  TPC-H SF 100 and
+  <!-- benchmarks: peak clickbench/epyc-7763/warm-session/v1 64 quixote-sql-open -->6.3 GiB<!-- /benchmarks --> on
+  ClickBench.
+  Quixote [keeps memory that a query has freed](python.md#memory-between-queries) for the next one, for about two
+  seconds and up to 8 GiB. That saves the time to ask the system for it. It keeps no data and no results.
+
+**Declared keys.** You can [tell Quixote the primary key](sql.md#declare-a-primary-key) of
+a table. It then plans some queries better, and it does not check that the key is unique.
+No other engine here gets such a hint, so the tables do not use it. In a warm session with the keys of
+the TPC-H specification, Quixote SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open-keys -->8.90 s<!-- /benchmarks --> on the
+`v1` files and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v2 64 quixote-sql-open-keys -->5.23 s<!-- /benchmarks --> on the
+`v2` files at 64 threads.
+
+**Our scripts and the engines' own clients.** We measure the Python packages, because that is what
+most people install.
+On the laptop that is true for Quixote as well.
+On the server and the mini-PC Quixote is the exception:
+it is a build of our own, with GCC 15.2 and `-O2`, and the package on PyPI is built with
+GCC 14.2 and `-O3`. We compared the two on the server in turns, in warm sessions at 64 threads. In total the two are
+within 3% of each other, with the package ahead, and the order of the engines is the same. Three queries of ClickBench take longer with the package: Q15 and Q39 with the `v2` files (118 and 102 ms, from 111 and 96 ms), and Q40 with the `v1` files (14 ms, from 12 ms). The next set measures the package.
+[What we compared](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-27-builds-and-commits).
+A script of ours can slow an engine down, so we also run the queries through the
+engine's own client, in warm sessions. If the two are more than 5% apart, we find out why before we
+publish anything. PyArrow only holds the results.
+
+<!-- benchmarks: clients -->
+
+| Engine | Data | Machine | Our script | Its own client | Difference |
+| --- | --- | --- | ---: | ---: | ---: |
+| DuckDB 2.0.1 (parquet_metadata_cache = true) | ClickBench | AMD EPYC 7763 | 9.10 s | 8.88 s | +2.5% |
+| DuckDB 2.0.1 (parquet_metadata_cache = true) | ClickBench | AMD Ryzen AI 9 HX 370 | 28.84 s | 28.64 s | +0.7% |
+| DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | ClickBench | AMD EPYC 7763 | 10.80 s | 10.26 s | +5.2% |
+| DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | ClickBench | AMD Ryzen AI 9 HX 370 | 42.93 s | 40.58 s | +5.8% |
+| DuckDB 2.0.1 (default settings) | ClickBench | AMD EPYC 7763 | 9.43 s | 9.28 s | +1.7% |
+| DuckDB 2.0.1 (default settings) | ClickBench | AMD Ryzen AI 9 HX 370 | 29.47 s | 29.08 s | +1.3% |
+| DataFusion 56.0.0 (default settings) | ClickBench | AMD EPYC 7763 | 12.46 s | 12.11 s | +2.8% |
+| DataFusion 56.0.0 (default settings) | ClickBench | AMD Ryzen AI 9 HX 370 | 52.95 s | 51.62 s | +2.6% |
+| DuckDB 2.0.1 (parquet_metadata_cache = true) | TPC-H SF 1 | AMD Ryzen AI 9 HX 370 | 0.74 s | 0.72 s | +2.8% |
+| DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | TPC-H SF 1 | AMD Ryzen AI 9 HX 370 | 1.25 s | 1.30 s | -3.5% |
+| DuckDB 2.0.1 (default settings) | TPC-H SF 1 | AMD Ryzen AI 9 HX 370 | 0.75 s | 0.75 s | +0.6% |
+| DataFusion 56.0.0 (default settings) | TPC-H SF 1 | AMD Ryzen AI 9 HX 370 | 1.23 s | 1.35 s | -8.7% |
+| DuckDB 2.0.1 (parquet_metadata_cache = true) | TPC-H SF 10 | AMD Ryzen AI 9 HX 370 | 6.25 s | 6.07 s | +2.8% |
+| DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | TPC-H SF 10 | AMD Ryzen AI 9 HX 370 | 11.61 s | 12.14 s | -4.4% |
+| DuckDB 2.0.1 (default settings) | TPC-H SF 10 | AMD Ryzen AI 9 HX 370 | 6.55 s | 6.39 s | +2.5% |
+| DataFusion 56.0.0 (default settings) | TPC-H SF 10 | AMD Ryzen AI 9 HX 370 | 13.32 s | 14.77 s | -9.8% |
+| DuckDB 2.0.1 (parquet_metadata_cache = true) | TPC-H SF 100 | AMD EPYC 7763 | 18.62 s | 18.56 s | +0.3% |
+| DuckDB 2.0.1 (parquet_metadata_cache = true) | TPC-H SF 100 | AMD Ryzen AI 9 HX 370 | 64.07 s | 63.57 s | +0.8% |
+| DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | TPC-H SF 100 | AMD EPYC 7763 | 27.43 s | 30.40 s | -9.8% |
+| DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | TPC-H SF 100 | AMD Ryzen AI 9 HX 370 | 128.15 s | 133.52 s | -4.0% |
+| DuckDB 2.0.1 (default settings) | TPC-H SF 100 | AMD EPYC 7763 | 24.19 s | 24.25 s | -0.2% |
+| DuckDB 2.0.1 (default settings) | TPC-H SF 100 | AMD Ryzen AI 9 HX 370 | 67.28 s | 66.66 s | +0.9% |
+| DataFusion 56.0.0 (default settings) | TPC-H SF 100 | AMD EPYC 7763 | 46.39 s | 47.15 s | -1.6% |
+| DataFusion 56.0.0 (default settings) | TPC-H SF 100 | AMD Ryzen AI 9 HX 370 | 180.31 s | 193.44 s | -6.8% |
+
+DataFusion, ClickBench: the Python package takes as long without our script: script 10.82 s, plain package 10.81 s, client 10.30 s (with filter pushdown, 64 threads, EPYC 7763). The two contain different versions of the memory allocator.
+
+DataFusion, TPC-H: the Python package takes as long without our script: script 26.94 s, plain package 26.88 s, client 31.32 s (SF 100 with filter pushdown, 64 threads, EPYC 7763). The two contain different versions of the memory allocator.
+
+<!-- /benchmarks -->
+
+## Rounds that differed
+
+On the server the totals of an engine's rounds are usually within 1% of each other, and nearly always within 4%.
+These are the largest exceptions, and we have not proved the reason for any of them. We say what we saw, on our machine and in
+our runs, and claim nothing more about these engines. All rounds are in the medians. No table shows the longer times,
+because most rounds of every row had the usual ones.
+
+- **ClickHouse, Q9 and Q5 of TPC-H.** With the sizes of earlier joins, Q9 usually takes much less time in a warm session than in a
+  first run: 1.9 s and 6.8 s on the server at 64 threads with the `v1` files. In 8 of our 42 warm sessions there with versions 26.12.2.9 and 26.12.7.8
+  it took three to four and a half times as long as usual, in all three timed runs.
+  In 18 sessions with 26.12.9.19 that did not happen.
+  On the laptop, one of 16 sessions with 26.12.7.8 or 26.12.9.19 had 82 to 87 s for Q9 instead of about 2.5 s. In five others, one of the three runs of Q5 took
+  92 to 95 s instead of about 7 s. We recorded no plans in these sessions, so we do not know the reason.
+  [Every session](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-22-clickhouse-remembered-sizes).
+- **DataFusion, Q18 and Q21 of TPC-H.** One of four warm sessions with the `v2` files at 64 threads took 27.2 s, and the others 23.5 to
+  23.8 s. The files were in memory, enough memory was free, and no other program was busy. We suspect large memory pages. Since 25
+  December we count how many of them the system hands out, and in later sessions DataFusion took longer when it had got fewer, most of
+  all in these two queries: 104.8 s with 114,000 pages at 8 threads, and 98.9 s and 99.6 s with 172,000 or more. We have no count for the
+  session of 27.2 s.
+  [What we recorded](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-26-datafusion-one-longer-session).
+
+## What surprised us
+
+- Our own script made DuckDB plan each query twice, and read the footers of its files
+  twice. A trace of the file reads showed it.
+- The program that writes a Parquet file can matter as much as its encodings.
+- One session of an engine can differ from the next one, although nothing around it changed. We had written that
+  something no longer happens after we had looked at one session on each of two machines. That was too few.
+- An update can change more than a setting. On TPC-H SF 100
+  chDB 4.5.1 took 56 s in a warm session, and 4.6.0 takes 32 s.
+- A setting that did not help one version of DataFusion made the next one much faster. We
+  now compare the settings again for every version.
+- Our script started a new Quixote runtime for every run, where DuckDB kept one connection.
+  That made Quixote look up to 8% slower than a program would see it.
+- A Python package can contain a later version of an engine than its number says.
+- In first runs on ClickBench, chDB seemed to need a second more for every query. The second was ours: Python
+  loaded pandas while our clock ran. The number was the same in every round, so repeating it did not help. We
+  noticed it because ClickHouse, with almost the same engine, was seven times as fast.
+
+The measurements behind this are
+[on the `benchmark-data` branch](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations).
+
+## Corrections
+
+**22 December 2026: our DuckDB times were too high.** This page said that Quixote SQL was 2.32 times as fast as DuckDB on TPC-H SF 100, and
+gave 30.15 s for DuckDB 2.0.1. Our script made DuckDB plan every query twice, so it read the footers of the files twice. We also had not
+turned on DuckDB's cache for these footers, and did not say so. A reader's advice in
+[#357](https://github.com/kenn-io/quixote/issues/357) led us to both. We [withdrew the numbers](https://github.com/kenn-io/quixote/pull/404)
+on the same day.
+
+With the corrected script DuckDB takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb -->24.20 s<!-- /benchmarks --> with its default
+settings, <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.58 s<!-- /benchmarks --> with the cache, and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache -->13.65 s<!-- /benchmarks --> on the `v2` files. All other engines were measured
+again as well. Since then our script is compared with [each engine's own client](#settings) before we publish a time.
+
+## Raw results
+
+This is not an audited TPC-H result. Every number on this page is written by
+[a script](https://github.com/kenn-io/quixote/blob/main/scripts/publish_benchmarks.py) from
+these results, and [`benchmarks.json`](assets/benchmarks.json) holds all of them:
+
+<!-- benchmarks: sources -->
+
+- [`sets/2026-12/epyc-7763/others`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others)
+- [`sets/2026-12/epyc-7763/chdb-and-clickhouse`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/chdb-and-clickhouse)
+- [`sets/2026-12/epyc-7763/main`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/main)
+- [`sets/2026-12/ryzen-ai-9-hx-370/clickhouse-26.12.9-and-duckdb-2.1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/ryzen-ai-9-hx-370/clickhouse-26.12.9-and-duckdb-2.1)
+- [`sets/2026-12/ryzen-ai-9-hx-370/others`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/ryzen-ai-9-hx-370/others)
+- [`sets/2026-12/ryzen-ai-9-hx-370/chdb-and-clickhouse`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/ryzen-ai-9-hx-370/chdb-and-clickhouse)
+- [`sets/2026-12/ryzen-ai-9-hx-370/main`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/ryzen-ai-9-hx-370/main)
+- [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1)
+- [`sets/2026-12/epyc-7763/clickbench-first-runs-of-one-night`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickbench-first-runs-of-one-night)
+- [`sets/2026-12/m5max/others`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/m5max/others)
+- [`sets/2026-12/m5max/main`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/m5max/main)
+- [`sets/2026-12/m5max/clickhouse-26.12.9-and-duckdb-2.1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/m5max/clickhouse-26.12.9-and-duckdb-2.1)
+- [What the older of these results are](https://github.com/kenn-io/quixote/blob/benchmark-data/older-results.json)
+- [Review of the settings](https://github.com/kenn-io/quixote/blob/benchmark-data/reviews/2026-12-22-engine-settings.md)
+
+<!-- /benchmarks -->
+
+We measured Quixote 0.6.0 at commits <!-- benchmarks: commit -->[`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba)<!-- /benchmarks -->. The laptop ran the second one, as
+the package that our workflow built from it, and the other machines ran the first.
+The release has a few changes after the first one: a limit for the work of planning, a faster way to compute several quantiles, and repairs of a wait
+without end and of a crash without memory. No query here asks for quantiles, and none ran out of memory. We compared `f403a6a8` with `4bed95e7`, and that with `c7b0bd4e`, which has the
+engine of the release, on the server and in turns. The totals are [less than 1% apart](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-27-builds-and-commits)
+in each step.
+What changed since the release before it is in the
+[changelog](changelog.md), and the times of that release are on the `benchmark-data` branch as well.
 
 ## Run it yourself
 
-You need [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja, and a
-C++20 compiler. uv downloads Python and every engine at its pinned version:
+With [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja and a C++20 compiler, three commands
+give you a first comparison in a few minutes:
 
 ```sh
 git clone https://github.com/kenn-io/quixote.git
 cd quixote
-uv run benchmarks/tpch/run.py --scale 10
+uv run benchmarks/tpch/run.py --scale 1 --threads 8
 ```
 
-The script builds Quixote with `-O2 -g0 -DNDEBUG`, generates the Parquet files
-with DuckDB, checks every answer against DuckDB, and saves a `summary.md` table
-and scaling chart under `build/tpch-results/sf10/`. Re-running it resumes where
-it stopped.
+The script builds Quixote as we do for our measurements, makes the Parquet files with DuckDB, checks every answer and
+writes the times of a warm session to `build/tpch-results/sf1/summary.md`.
 
-Start with `--scale 1` for a quick check (a few minutes). SF 10 needs about
-3 GiB of disk; SF 100 needs about 60 GiB while generating data. Pass
-`--threads 8` for a single thread count, or
-`--engines quixote,quixote-sql,polars,duckdb-metadata-cache` at any scale.
-
-For ClickBench, install the project environment and Parquet-enabled build once
-(or run the TPC-H command above first), then prepare the 100-file dataset and
-run `suite.py`:
-
-```sh
-uv sync --group interop --no-install-project
-uv pip install --no-build-isolation --no-deps \
-  -C cmake.build-type=Release \
-  -C cmake.define.CMAKE_C_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" \
-  -C cmake.define.CMAKE_CXX_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" \
-  -C cmake.define.QUIXOTE_BUILD_PARQUET=true -e .
-uv run --no-project benchmarks/clickbench/prepare.py build/clickbench-data/partitioned --download --threads 8
-uv run --no-sync python benchmarks/clickbench/suite.py \
-  --condition warm-session --data-dir build/clickbench-data/partitioned \
-  --out-dir build/clickbench-results/partitioned \
-  --engines quixote-sql,duckdb-metadata-cache,datafusion --threads 8 --runs 3
-```
-
-On Linux, `numactl` pins runs to physical cores when installed; macOS leaves
-scheduling to the OS.
+[Repeat our measurements](https://github.com/kenn-io/quixote/blob/main/benchmarks/README.md#repeat-our-measurements)
+has every step for the tables of this page: both conditions, both sets of files, all engines and ClickBench.

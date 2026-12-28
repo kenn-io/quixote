@@ -150,6 +150,24 @@ def test_a_table_has_a_row_for_each_engine_and_for_the_files_that_change_it(data
 No row for `v2`, because it changes the total by no more than the rounds differ: Quixote SQL, Quixote SQL 0.5.1, Quixote plans, Quixote plans 0.5.1, ClickHouse local, chDB, DataFusion, Polars plans."""
 
 
+def test_a_page_can_show_one_version_of_quixote(data: Path):
+    for suite in (data / "set").glob("*/*/release-round-*"):
+        shutil.move(suite, data / "before" / suite.relative_to(data / "set"))
+    # The third round is from a later commit, which a control found to be as fast.
+    later = "c" * 40
+    change(round_of(data, part="main", number=3), lambda suite: suite["source"].update(commit=later))
+    toml = (data / "published.toml").read_text().replace('release = "0.5.1"\n', "")
+    (data / "published.toml").write_text(toml)
+    with pytest.raises(ValueError, match=f"ran from {later}"):
+        publish.collect(data)
+    (data / "published.toml").write_text(f'also = ["{later}"]\n' + toml)
+    summary = publish.collect(data)
+    table = publish.render(f"threads {WARM}", summary)
+    assert "| Quixote SQL main (aaaaaaaa) | v1 | 2.22 s | 13.33 s |\n| Quixote plans main (aaaaaaaa) | v1 | 2.00 s | 12.00 s |" in table
+    assert "0.5.1" not in table + publish.render(f"settings {WARM}/v1 64", summary) + publish.render("reads tpch-100", summary)
+    assert [commit[2:10] for commit in publish.render("commit", summary).split(" and ")] == ["aaaaaaaa", "cccccccc"]
+
+
 def test_the_released_version_does_not_pass_for_the_development_build(data: Path):
     for threads in (64, 8):
         path = round_of(data, number=2) / result_name(NEXT, threads, WARM_SESSION)
@@ -261,6 +279,44 @@ def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
         *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 8 threads has 1 of 2 rounds" for engine in (OPENED, "quixote")),
         # DuckDB has another round of its client on ClickBench. Polars has three rounds at 8 threads, as rounds that disagree need.
     ])
+
+
+def test_short_rounds_agree_by_their_measured_times(data: Path):
+    # 4.95% apart. In whole milliseconds it would be 5.2%, and the page would ask for a round that whole_set.py does not measure.
+    for number, total_ms in enumerate((231.495, 242.954, 238.298), 1):
+        directory = round_of(data, number=number)
+        path = directory / result_name("polars", 64, WARM_SESSION)
+        report = json.loads(path.read_text())
+        for query in report["queries"]:
+            query.update(median_ms=total_ms / 22, samples_ms=[total_ms / 22] * 3)
+        path.write_text(json.dumps({**report, "total_median_ms": total_ms}))
+        change(directory, lambda suite: next(r for r in suite["runs"] if r["result"] == path.name).update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    assert publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] == 0.238
+
+
+@pytest.mark.parametrize("name", ["DuckDB", "DuckDB development build"])
+def test_the_name_of_an_engine_ends_before_the_files_of_its_bar(name: str):
+    drawn = draw.totals("Title", "Subtitle", "Footer", [("Machine", [(name, "v1", 2.0), (name, "v2", 1.0)])], "light")
+    place = lambda text: float(re.search(rf'<text x="([\d.]+)"[^>]*>{text}</text>', drawn)[1])
+    # A letter of this font is about half as wide as it is high. The files are written up to their place, and the bar begins after it.
+    assert place(name) + 0.52 * 12 * len(name) < place("v1") - 14 < float(re.search(r'<path d="M([\d.]+)', drawn.split(">v1<")[1])[1])
+
+
+def test_an_engine_can_be_left_out_of_the_tables_and_still_has_to_be_complete(data: Path):
+    toml = (data / "published.toml").read_text()
+    (data / "published.toml").write_text('not_in_tables = ["chdb"]\n' + toml)
+    # So that it would win a query, if it counted.
+    summary = publish.collect(data)
+    for table in summary["tables"].values():
+        table["engines"]["chdb"]["threads"]["64"]["queries_ms"]["Q03"] = 0.1
+    summary["charts"] = [{"name": kind, "kind": kind, "title": "TPC-H", "at": [[WARM, 64]]} for kind in ("totals", "scaling")]
+    pages = [publish.render(call, summary) for call in (f"threads {WARM}", f"fastest {WARM} 64", f"queries {WARM}/v1 64", f"settings {WARM}/v1 64", "clients")]
+    assert not [text for text in (*pages, *publish.charts_of(summary).values()) if "chDB" in text]
+    # A sentence can still have its time.
+    assert publish.render(f"time {WARM}/v1 64 chdb", summary) == "2.67 s"
+    shutil.rmtree(round_of(data, number=2))
+    with pytest.raises(ValueError, match="chdb at 64 threads has 2 of 3 rounds"):
+        publish.collect(data)
 
 
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
@@ -749,7 +805,7 @@ def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data
     describe(data, "old", extra='older = "older.json"\n')
     text = (data / "published.toml").read_text()
     chdb = lambda: publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["chdb"]["threads"]["64"]["rounds_s"]
-    assert sorted(chdb()) == [2.64, 2.662, 2.666, 2.693]
+    assert sorted(chdb()) == [2.64, 2.662, 2.6664, 2.6928]
     report = data / "old" / "chdb-64t.json"
     report.write_text(report.read_text() + " ")
     with pytest.raises(ValueError, match="does not say whether"):
@@ -766,7 +822,7 @@ def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data
     entries = json.loads((data / "older.json").read_text())
     next(e for e in entries["results"] if "polars" in e["file"]).pop("set_aside")
     (data / "older.json").write_text(json.dumps(entries))
-    assert sorted(chdb()) == [2.64, 2.666, 2.693]
+    assert sorted(chdb()) == [2.64, 2.6664, 2.6928]
     # Nor does what the suite recorded beside it.
     assert "chdb" not in publish.collect(data)["reads"]["tpch-100/warm-session"]
 

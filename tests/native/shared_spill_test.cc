@@ -457,6 +457,17 @@ void AnotherContextComesAfterAFailedStart() {
   CHECK(failed && part->output->table && Values(*part->output->table) == Range(0, 10));
 }
 
+// With memory left, the store leaves the rows in the channel until more of them come. But no thread makes the next large
+// text before the last one has left the channel. So the store has to take that one, or both wait forever.
+void LargeTextsLeaveTheChannel() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 6500 << 10);
+  const auto rows = session.Sql("WITH p AS (SELECT i % 4 AS g, string_agg(repeat('ab', 125000), '') AS t FROM range(16) r(i) GROUP BY i % 4) "
+                                "SELECT (SELECT sum(length(t)) FROM p) AS a, (SELECT max(g) FROM p) AS b").Collect();
+  CHECK(Values(rows, 0) == std::vector<Cell>{4'000'000} && Values(rows, 1) == std::vector<Cell>{3});
+}
+
 // Four threads of two readers have each read frames of 128 KiB. They must not keep the last one for the rest of the query.
 // A function of the host sees their sums, so they are done by then. A thread lets go of its rows when it comes back to
 // the reader, which can be a little later. So take the least memory over all of the many calls. The two joins around that
@@ -641,6 +652,7 @@ int main() {
   RUN(ACopyThatDoesNotFitIsMadeInParts());
   RUN(AMissedContextIsMadeUpFor());
   RUN(AnotherContextComesAfterAFailedStart());
+  RUN(LargeTextsLeaveTheChannel());
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
   RUN(AStoppedReaderFreesTheRows());

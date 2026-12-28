@@ -103,13 +103,13 @@ CONFIGURATIONS = {
     # It also remembers how large the hash tables of a join were, and orders the joins of
     # the next run accordingly. That is the default, and both keep it. Two rounds each, with it and without:
     #
-    #   TPC-H SF 100, 64 threads   ClickHouse 26.12.7   33.6, 29.9 s   31.4, 31.4 s
+    #   TPC-H SF 100, 64 threads   ClickHouse 26.12.9   30.0, 30.2 s   31.7, 31.6 s
     #                              chDB 4.6.0           32.0, 31.5 s   33.7, 33.5 s
-    #   TPC-H SF 10, 12 threads    ClickHouse 26.12.7   10.4, 10.3 s   10.8, 10.8 s
+    #   TPC-H SF 10, 12 threads    ClickHouse 26.12.9   10.4, 10.3 s   10.8, 10.8 s
     #                              chDB 4.6.0           10.3, 10.3 s   11.1, 11.1 s
     #
-    # The 33.6 s come from Q09 alone. In some sessions it gets a slower plan with what it remembers,
-    # 5.7 s and not 1.9 s, which 26.12.2 did as well.
+    # In some sessions Q09 alone takes 5.7 s and not 1.9 s with what ClickHouse remembers. With 26.12.7
+    # one of these rounds took 33.6 s for that reason.
     "chdb": Configuration(
         "chdb",
         "chDB",
