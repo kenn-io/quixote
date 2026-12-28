@@ -921,7 +921,7 @@ order of the list says nothing about the order in which they happen:
   picks `n` groups from the first rows and skips the rows of all others.
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
-The [benchmarks page](benchmarks.md#tpc-h-sf-100-on-a-server) compares SQL with Quixote's hand-written plans for
+The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare SQL with Quixote's hand-written plans for
 all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
 
 ## Known limits
@@ -930,7 +930,7 @@ all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-
   uses Parquet row-group metadata without column histograms or distinct-value
   sketches.
 - **Some plans are slower than hand-written ones.** The
-  [times per query](benchmarks.md#tpc-h-sf-100-on-a-server) show which.
+  [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
 - **Large constants.** An argument of `range` or `generate_series` and the
   default of `lag` or `lead` are computed while SQL plans the statement. That can

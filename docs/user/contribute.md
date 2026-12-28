@@ -31,7 +31,7 @@ Two main tracks are open right now:
 
 - **SQL speed.** The [SQL frontend](sql.md#query-optimizer) runs all 22 TPC-H
   queries unmodified, but some of them take longer than the hand-written plans.
-  The [benchmarks page](benchmarks.md#tpc-h-sf-100-on-a-server) compares the two query by query.
+  The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare the two query by query.
 - **Scaling past 32 cores.** High-cardinality ClickBench `GROUP BY` queries
   (`Q16` to `Q18`, `Q32` to `Q34`) still leave room to scale.
 

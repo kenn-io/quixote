@@ -61,6 +61,7 @@ BRANCH = "https://github.com/kenn-io/quixote/tree/benchmark-data"
 MARKER = re.compile(r"(<!-- benchmarks: (?P<call>[^>]+?) -->)(?P<body>(?:(?!<!-- benchmarks).)*?)(<!-- /benchmarks -->)", re.DOTALL)
 
 LABELS = {machine.name: machine.label for machine in MACHINES.values()}
+PLACES = {"epyc-7763": "Server", "ryzen-ai-9-hx-370": "Mini-PC", "m5max": "Laptop"}
 # What can change how fast Quixote is: everything but these.
 NOT_THE_ENGINE = (".github", "benchmarks", "docs", "examples", "scripts", "tests", "uv.lock", "*.md")
 DATA = {"tpch-1": "TPC-H SF 1", "tpch-10": "TPC-H SF 10", "tpch-100": "TPC-H SF 100", "clickbench": "ClickBench"}
@@ -672,13 +673,28 @@ def charts_of(summary: dict) -> dict[str, str]:
         _, machine, condition = _parts(place)
         if any(_parts(at)[2] != condition for at, _ in chart["at"]):
             raise ValueError(f"{chart['name']}: one chart cannot show both conditions")
-        title = f"{condition}: {chart['title']}"
+        # The large charts say the condition in their second line.
+        title = chart["title"] if kind in ("overview", "against") else f"{condition}: {chart['title']}"
         if kind == "totals":
             subtitle, drawn, data = "Total of all queries, lower is better", [], []
             for at, n in chart["at"]:
                 failing += pages._failures(at, pages._rows(at), [n])
                 rows = [row for row in pages._rows(at) if "fails" not in row[2]["threads"][str(n)]]
                 data.append((f"{_parts(at)[1]}, {n} threads", [(_label(e), files, r["threads"][str(n)]["total_s"]) for e, files, r in rows]))
+                drawn += rows
+        elif kind == "overview":
+            subtitle, drawn, data = chart["subtitle"], [], []
+            for at, n in chart["at"]:
+                rows = [row for row in pages._rows(at, both=True) if row[0] in chart["engines"]]
+                failing += pages._failures(at, rows, [n])
+                rows = [row for row in rows if "fails" not in row[2]["threads"][str(n)]]
+                data.append((f"{_parts(at)[0]}, {len(rows[0][2]['threads'][str(n)]['queries_ms'])} queries", [(_label(e), files, r["threads"][str(n)]["total_s"]) for e, files, r in rows]))
+                drawn += rows
+        elif kind == "against":
+            subtitle, drawn, data = chart["subtitle"], [], []
+            for at, n in chart["at"]:
+                rows = [next(row for row in pages._rows(at, both=True) if row[:2] == (engine, chart["files"])) for engine in chart["engines"]]
+                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", *(pages._time(f"{at}/{chart['files']}", n, engine)["total_s"] for engine in chart["engines"])))
                 drawn += rows
         elif kind == "scaling":
             subtitle = f"{machine}, logarithmic scales, lower is better"
@@ -700,7 +716,8 @@ def charts_of(summary: dict) -> dict[str, str]:
         # A chart is often copied without the text around it.
         footer = " ".join(["Medians of all runs.", ", ".join(versions) + ".", *dict.fromkeys(filter(None, failing))])
         for mode in ("light", "dark"):
-            drawings[f"{chart['name']}-{mode}.svg"] = getattr(draw, kind)(title, subtitle, footer, data, mode)
+            more = [tuple(map(_label, chart["engines"]))] if kind == "against" else []
+            drawings[f"{chart['name']}-{mode}.svg"] = getattr(draw, kind)(title, subtitle, footer, data, *more, mode)
     return drawings
 
 

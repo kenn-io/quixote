@@ -129,7 +129,7 @@ because we had not turned on its cache for the footers of Parquet files. We had 
 takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb -->24.20 s<!-- /benchmarks --> with its default settings and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.58 s<!-- /benchmarks --> with that cache, and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache -->13.65 s<!-- /benchmarks --> on the `v2` files. We now run the same queries through DuckDB's own client as well, and publish
 nothing if our script is slower. [What went wrong](https://quixote.sh/benchmarks/#corrections).
 
-The [benchmarks page](https://quixote.sh/benchmarks/) has the time of every query, the queries at which other engines are faster, first
+The [benchmark details](https://quixote.sh/benchmarks-details/) have the time of every query, the queries at which other engines are faster, first
 runs in a new process, the settings of each engine, and how to repeat it.
 
 ## Quickstart

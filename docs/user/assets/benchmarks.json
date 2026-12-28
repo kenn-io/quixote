@@ -69,6 +69,67 @@
      18
     ]
    ]
+  },
+  {
+   "name": "totals-on-the-server",
+   "kind": "overview",
+   "title": "Total time on the server, lower is better",
+   "subtitle": "64 threads, data in memory, every query has run once before",
+   "engines": [
+    "quixote-sql-open",
+    "duckdb-metadata-cache",
+    "duckdb-dev-metadata-cache",
+    "clickhouse-local",
+    "datafusion-pushdown",
+    "polars"
+   ],
+   "at": [
+    [
+     "tpch-100/epyc-7763/warm-session",
+     64
+    ],
+    [
+     "clickbench/epyc-7763/warm-session",
+     64
+    ]
+   ]
+  },
+  {
+   "name": "clickbench-by-machine",
+   "kind": "against",
+   "title": "ClickBench: who is faster depends on the machine",
+   "subtitle": "How much less time the faster of the two takes for all 43 queries, v1 files",
+   "engines": [
+    "quixote-sql-open",
+    "clickhouse-local"
+   ],
+   "files": "v1",
+   "at": [
+    [
+     "clickbench/epyc-7763/warm-session",
+     8
+    ],
+    [
+     "clickbench/epyc-7763/warm-session",
+     16
+    ],
+    [
+     "clickbench/epyc-7763/warm-session",
+     32
+    ],
+    [
+     "clickbench/epyc-7763/warm-session",
+     64
+    ],
+    [
+     "clickbench/ryzen-ai-9-hx-370/warm-session",
+     12
+    ],
+    [
+     "clickbench/m5max/warm-session",
+     18
+    ]
+   ]
   }
  ],
  "clients": {

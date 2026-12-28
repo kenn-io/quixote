@@ -918,6 +918,49 @@ def test_charts_show_every_engine_and_file_set_of_the_summary(data: Path):
     assert {"DuckDB (v1)", "DuckDB (v2)", "Quixote SQL (v1)", "Q01", "Q22"} <= set(_texts(charts["queries-light.svg"]))
 
 
+def test_an_overview_has_the_suites_beside_each_other(data: Path):
+    describe(data, extra=f"""
+[[chart]]
+name = "overview"
+kind = "overview"
+title = "Total time"
+subtitle = "Every query has run once before"
+engines = ["quixote-sql-open", "polars", "{CACHED}"]
+at = [["{WARM}", 64], ["{WARM.replace("tpch-100", "clickbench")}", 64]]
+""")
+    drawn = publish.charts_of(publish.collect(data))["overview-light.svg"]
+    texts = _texts(drawn)
+    assert {"Total time", "Every query has run once before", "TPC-H SF 100, 22 queries", "ClickBench, 43 queries"} <= set(texts)
+    # Polars does not run ClickBench. Nobody should take a missing bar for a very short one.
+    assert texts.count("not measured") == 1 and "chDB" not in texts
+    # DuckDB takes 3.33 and 2.00 s on TPC-H and 6.51 and 3.91 s on ClickBench, and it is the slowest here. So its bars are the longest in both.
+    (tpch, tpch_v2, clickbench, clickbench_v2) = _bars(drawn, "DuckDB")
+    assert (tpch, tpch_v2 / tpch, clickbench_v2 / clickbench) == pytest.approx((clickbench, 0.6, 0.6), abs=0.01)
+    assert ["3.3 s", "2.0 s", "6.5 s", "3.9 s"] == [text for text in texts if text in ("3.3 s", "2.0 s", "6.5 s", "3.9 s")]
+
+
+@pytest.mark.parametrize(("files", "winner", "saved"), [("v1", "ClickHouse local", "20% less time"), ("v2", "DuckDB", "25% less time")])
+def test_a_chart_of_two_engines_has_the_bar_on_the_side_of_the_faster_one(data: Path, files: str, winner: str, saved: str):
+    describe(data, extra=f"""
+[[chart]]
+name = "two"
+kind = "against"
+title = "Who is faster"
+subtitle = "Of two engines"
+engines = ["{CACHED}", "clickhouse-local"]
+files = "{files}"
+at = [["{WARM}", 8], ["{WARM}", 64]]
+""")
+    drawn = publish.charts_of(publish.collect(data))["two-dark.svg"]
+    texts = _texts(drawn)
+    assert {"DuckDB is faster", "ClickHouse local is faster", "Server, 8 threads", "Server, 64 threads"} <= set(texts) and texts.count(saved) == 2
+    bars = [node for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("fill")]
+    assert [node.get("fill") for node in bars] == [draw.COLORS[winner]["dark"]] * 2
+    # The first number is where a bar begins, in the middle, and the second where it ends.
+    begin, end = map(float, re.match(r"M([\d.]+) [\d.]+H([\d.]+)", bars[0].get("d")).groups())
+    assert (end > begin) == (winner == "DuckDB")
+
+
 def test_a_release_of_quixote_is_paler_than_main(data: Path):
     describe(data, extra=CHARTS)
     charts = publish.charts_of(publish.collect(data))
