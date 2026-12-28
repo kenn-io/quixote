@@ -300,9 +300,10 @@ queries of a suite together, first with 0.5.1 and then with 0.6.0:
 - **With 128 threads** nearly all queries are faster over both kinds of files, because more of the threads find work.
 - **ClickBench** takes 29 to 58 % less time over ordinary files, and 42 to 74 % less over the others.
 
-With one thread, TPC-H at scale factor 100 and ClickBench ran once, and all others two to five times. The
-[benchmarks page](benchmarks.md) compares Quixote with other engines. The times for DuckDB that came with 0.5.0 and 0.5.1 were too
-high, and we have withdrawn them (#404).
+Each query counts with its fastest warm run in a round, and with the median of two to five rounds. With one thread, TPC-H at
+scale factor 100 and ClickBench had only one round. The [benchmarks page](benchmarks.md) compares Quixote with other engines. It
+shows medians over whole sessions with a build of our own, so its times for the same case are a little longer. The times for
+DuckDB that came with 0.5.0 and 0.5.1 were too high, and we have withdrawn them (#404).
 
 Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
 of six rounds, these were:
