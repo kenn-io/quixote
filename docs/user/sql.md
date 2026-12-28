@@ -921,18 +921,17 @@ order of the list says nothing about the order in which they happen:
   picks `n` groups from the first rows and skips the rows of all others.
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
-The [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores) compares
-SQL with Quixote's hand-written plans for all 22 TPC-H queries, and shows how both scale
-from 1 to 64 cores. Its numbers are from release 0.5.0.
+The [benchmarks page](benchmarks.md#tpc-h-sf-100-on-a-server) compares SQL with Quixote's hand-written plans for
+all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
 
 ## Known limits
 
 - **Metadata-only cardinality estimates.** Cost-based join ordering currently
   uses Parquet row-group metadata without column histograms or distinct-value
   sketches.
-- **Some plans are slower than hand-written ones.** In release 0.5.0, 20 of the 22 TPC-H
-  queries ran within 1.5x of a hand-written plan at SF 100, and Q18 and Q21 took twice as
-  long. [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
+- **Some plans are slower than hand-written ones.** The
+  [times per query](benchmarks.md#tpc-h-sf-100-on-a-server) show which.
+  [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
 - **Large constants.** An argument of `range` or `generate_series` and the
   default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million

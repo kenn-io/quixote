@@ -121,44 +121,10 @@ query plans. The SQL answers also matched DuckDB 2.0.1.
 
 ## Parquet and Vortex
 
-On an AMD EPYC 7763 server (Quixote `0.5.0`, commit `faa130c`), Vortex leads
-TPC-H SF 100 at every tested core count from 8 to 64 cores and ClickBench from
-8 to 32 cores. At 64 cores on ClickBench, Parquet's `0.5.0` row-group splitting
-and narrow-average optimizations pull Parquet slightly ahead.
-
-<div class="qx-chart" markdown>
-![Quixote SQL on 64 cores. TPC-H SF 100 took 13.09 s on Parquet and 12.28 s on Vortex. ClickBench took 9.59 s on Parquet and 9.68 s on Vortex.](assets/parquet-vortex-light.svg#only-light)
-![Quixote SQL on 64 cores. TPC-H SF 100 took 13.09 s on Parquet and 12.28 s on Vortex. ClickBench took 9.59 s on Parquet and 9.68 s on Vortex.](assets/parquet-vortex-dark.svg#only-dark)
-</div>
-
-<div class="qx-chart" markdown>
-![Quixote SQL from 8 to 64 cores comparing Parquet and Vortex on TPC-H SF 100 and ClickBench.](assets/parquet-vortex-scaling-light.svg#only-light)
-![Quixote SQL from 8 to 64 cores comparing Parquet and Vortex on TPC-H SF 100 and ClickBench.](assets/parquet-vortex-scaling-dark.svg#only-dark)
-</div>
-
-| Cores | TPC-H Parquet | TPC-H Vortex | ClickBench Parquet | ClickBench Vortex |
-| ---: | ---: | ---: | ---: | ---: |
-| 8 | 52.73 s | **36.95 s** (−30%) | 30.88 s | **29.59 s** (−4%) |
-| 16 | 29.17 s | **22.44 s** (−23%) | 18.35 s | **17.30 s** (−6%) |
-| 32 | 17.29 s | **14.73 s** (−15%) | 11.98 s | **11.24 s** (−6%) |
-| 64 | 13.09 s | **12.28 s** (−6%) | **9.59 s** | 9.68 s (+1%) |
-
-- **[TPC-H SF 100](https://github.com/kenn-io/quixote/tree/benchmark-data/tpch/sf100-scaling/2026-12-14-faa130c-formats).**
-  Vortex led on 18 of 22 queries at 16 cores and 13 of 22 at 64 cores, peaking at
-  2.6 GiB working memory across all 22 queries. The largest Vortex gain was Q17
-  (0.28 s vs. 0.69 s at 64 cores). Parquet stayed ahead on Q01 (0.54 s vs.
-  0.77 s at 64 cores) and Q21 (1.66 s vs. 2.23 s at 64 cores).
-- **[ClickBench](https://github.com/kenn-io/quixote/tree/benchmark-data/clickbench/epyc-7763/2026-12-14-faa130c-formats).**
-  Vortex led overall from 8 to 32 cores and saved 0.27 s on Q32 at 64 cores
-  (0.55 s vs. 0.82 s). At 64 cores, Parquet pulled ahead overall (9.59 s vs.
-  9.68 s), winning 28 of 43 queries including selective string searches such as
-  Q21 (0.20 s vs. 0.36 s) and split-row-group Q39 (0.10 s vs. 0.17 s).
-
-Both formats used the same Quixote build, SQL, pinned physical cores on one
-socket, warm file cache, and 16 GiB per-query limit with zero spilling. The
-upstream Vortex 0.93.0 writer converted each Parquet file separately before
-timing. All 65 queries matched DuckDB on both formats. Totals include SQL
-planning and Arrow export, and exclude file conversion and table registration.
+We have not compared the two formats with this release. We did in December 2026 with Quixote 0.5.0, and Vortex was ahead on TPC-H then:
+[the results](https://github.com/kenn-io/quixote/tree/benchmark-data/tpch/sf100-scaling/2026-12-14-faa130c-formats).
+Reading Parquet has become much faster since, above all with 64 threads and for files with the newer encodings, so those times no
+longer say which format is the faster one. If it matters to you, time your own queries with both.
 
 The [Vortex reference](https://github.com/kenn-io/quixote/blob/main/docs/vortex.md)
 lists supported filters and shows

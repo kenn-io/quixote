@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-label="Warm session: TPC-H SF 100 by thread count" font-family="-apple-system, BlinkMacSystemFont, &#x27;Inter&#x27;, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="439" rx="12" fill="#111114" stroke="#27272a"/>
+  <text x="24.0" y="32.0" font-size="15" font-weight="650" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Warm session: TPC-H SF 100 by thread count</text>
+  <text x="24.0" y="50.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">AMD EPYC 7763, logarithmic scales, lower is better</text>
+  <text x="24.0" y="412.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">Medians of all runs. Quixote SQL 0.6.0, Quixote plans 0.6.0, DuckDB 2.0.1, ClickHouse local 26.12.9.19 (26.12.7.8 with fewer</text>
+  <text x="24.0" y="426.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">than 64 threads), DataFusion 56.0.0, Polars plans 2.2.0.</text>
+  <path transform="translate(29.0 72.0)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <text x="40.0" y="76.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Quixote SQL</text>
+  <path transform="translate(131.4 72.0)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <text x="142.4" y="76.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Quixote plans</text>
+  <path transform="translate(246.6 72.0)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <text x="257.6" y="76.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">DuckDB</text>
+  <path transform="translate(317.0 72.0)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <text x="328.0" y="76.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">ClickHouse local</text>
+  <path transform="translate(451.4 72.0)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <text x="462.4" y="76.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">DataFusion</text>
+  <path transform="translate(547.4 72.0)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <text x="558.4" y="76.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Polars plans</text>
+  <text x="62.0" y="108.0" font-size="11.5" font-weight="650" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Files v1</text>
+  <path d="M62.0 350.0L385.0 350.0" stroke="#27272a"/>
+  <text x="54.0" y="354.0" font-size="10.5" font-weight="400" text-anchor="end" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">2 s</text>
+  <path d="M62.0 304.6L385.0 304.6" stroke="#27272a"/>
+  <text x="54.0" y="308.6" font-size="10.5" font-weight="400" text-anchor="end" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">5 s</text>
+  <path d="M62.0 270.3L385.0 270.3" stroke="#27272a"/>
+  <text x="54.0" y="274.3" font-size="10.5" font-weight="400" text-anchor="end" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">10 s</text>
+  <path d="M62.0 236.0L385.0 236.0" stroke="#27272a"/>
+  <text x="54.0" y="240.0" font-size="10.5" font-weight="400" text-anchor="end" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">20 s</text>
+  <path d="M62.0 190.6L385.0 190.6" stroke="#27272a"/>
+  <text x="54.0" y="194.6" font-size="10.5" font-weight="400" text-anchor="end" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">50 s</text>
+  <path d="M62.0 156.3L385.0 156.3" stroke="#27272a"/>
+  <text x="54.0" y="160.3" font-size="10.5" font-weight="400" text-anchor="end" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">100 s</text>
+  <path d="M62.0 122.0L385.0 122.0" stroke="#27272a"/>
+  <text x="54.0" y="126.0" font-size="10.5" font-weight="400" text-anchor="end" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">200 s</text>
+  <text x="76.0" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">8</text>
+  <text x="174.3" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">16</text>
+  <text x="272.7" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">32</text>
+  <text x="371.0" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">64</text>
+  <text x="223.5" y="384.0" font-size="11.5" font-weight="400" text-anchor="middle" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Threads</text>
+  <path d="M76.0 168.6L174.3 199.8L272.7 229.5L371.0 247.1" fill="none" stroke="#9887ef" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(76.0 168.6)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(174.3 199.8)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(272.7 229.5)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(371.0 247.1)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M76.0 142.2L174.3 174.0L272.7 203.1L371.0 219.3" fill="none" stroke="#e24d8b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(76.0 142.2)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(174.3 174.0)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(272.7 203.1)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(371.0 219.3)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M76.0 138.3L174.3 169.7L272.7 197.9L371.0 215.9" fill="none" stroke="#d28e05" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(76.0 138.3)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(174.3 169.7)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(272.7 197.9)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(371.0 215.9)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M76.0 163.1L174.3 193.9L272.7 222.5L371.0 239.6" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(76.0 163.1)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(174.3 193.9)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(272.7 222.5)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(371.0 239.6)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M76.0 193.6L174.3 226.6L272.7 258.3L371.0 279.2" fill="none" stroke="#00a888" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(76.0 193.6)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(174.3 226.6)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(272.7 258.3)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(371.0 279.2)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path d="M76.0 187.4L174.3 220.3L272.7 251.8L371.0 272.1" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(76.0 187.4)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(174.3 220.3)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(272.7 251.8)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(371.0 272.1)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <text x="411.0" y="108.0" font-size="11.5" font-weight="650" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Files v2</text>
+  <path d="M411.0 350.0L734.0 350.0" stroke="#27272a"/>
+  <path d="M411.0 304.6L734.0 304.6" stroke="#27272a"/>
+  <path d="M411.0 270.3L734.0 270.3" stroke="#27272a"/>
+  <path d="M411.0 236.0L734.0 236.0" stroke="#27272a"/>
+  <path d="M411.0 190.6L734.0 190.6" stroke="#27272a"/>
+  <path d="M411.0 156.3L734.0 156.3" stroke="#27272a"/>
+  <path d="M411.0 122.0L734.0 122.0" stroke="#27272a"/>
+  <text x="425.0" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">8</text>
+  <text x="523.3" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">16</text>
+  <text x="621.7" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">32</text>
+  <text x="720.0" y="367.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">64</text>
+  <text x="572.5" y="384.0" font-size="11.5" font-weight="400" text-anchor="middle" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Threads</text>
+  <path d="M425.0 183.1L523.3 213.1L621.7 241.2L720.0 257.4" fill="none" stroke="#9887ef" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(425.0 183.1)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(523.3 213.1)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(621.7 241.2)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(720.0 257.4)" d="M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z" fill="#9887ef" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M425.0 156.5L523.3 187.5L621.7 213.7L720.0 227.8" fill="none" stroke="#e24d8b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(425.0 156.5)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(523.3 187.5)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(621.7 213.7)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(720.0 227.8)" d="M0 -5L5 0L0 5L-5 0Z" fill="#e24d8b" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M425.0 149.9L523.3 180.2L621.7 206.9L720.0 222.9" fill="none" stroke="#d28e05" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(425.0 149.9)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(523.3 180.2)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(621.7 206.9)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(720.0 222.9)" d="M0 -5L5 4H-5Z" fill="#d28e05" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M425.0 190.6L523.3 218.9L621.7 243.6L720.0 254.9" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(425.0 190.6)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(523.3 218.9)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(621.7 243.6)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(720.0 254.9)" d="M-4 -4H4V4H-4Z" fill="#e76624" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path d="M425.0 243.4L523.3 273.2L621.7 298.3L720.0 305.9" fill="none" stroke="#00a888" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(425.0 243.4)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(523.3 273.2)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(621.7 298.3)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(720.0 305.9)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#111114" stroke="#00a888" stroke-width="2" paint-order="stroke"/>
+  <path d="M425.0 234.0L523.3 264.2L621.7 289.7L720.0 298.8" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path transform="translate(425.0 234.0)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(523.3 264.2)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(621.7 289.7)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+  <path transform="translate(720.0 298.8)" d="M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z" fill="#338ced" stroke="#111114" stroke-width="2" paint-order="stroke"/>
+</svg>

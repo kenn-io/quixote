@@ -28,30 +28,22 @@ rules, and a maintainer decides what is built and released.
 
 ## Benchmarks
 
-Every query in both suites runs on local Parquet files and is verified against
-DuckDB reference answers before timing across three quiet machines: a 64-core
-AMD EPYC 7763 server, an 18-core Apple M5 Max laptop, and a 12-core AMD Ryzen
-AI 9 HX 370 mini-PC with 28 GiB of RAM.
+The total time of the 22 queries of TPC-H SF 100, and of the 43 queries of ClickBench, on 64 cores of an
+AMD EPYC 7763. `v1` and `v2` are the same rows, with the encodings of Parquet V1 and V2. Every answer is checked.
+In a warm session Quixote has the lowest totals here, and
+other engines are faster [at some of the queries](benchmarks.md#clickbench).
+On ClickBench, who is ahead depends on the machine and on the number of threads: ClickHouse on this server at 16 threads and fewer (in version 26.12.7.8) and on a laptop, and
+Quixote on a mini-PC with 12 cores. In first runs on the server the two are about even.
 
-!!! warning "We withdrew our DuckDB times"
+![Warm session: total time of the 22 queries of TPC-H SF 100 on 64 cores, for each engine and set of files](assets/tpch-sf100-warm-session-totals-light.svg#only-light)
+![Warm session: total time of the 22 queries of TPC-H SF 100 on 64 cores, for each engine and set of files](assets/tpch-sf100-warm-session-totals-dark.svg#only-dark)
 
-    Our script made DuckDB plan each query twice, which cost it a second read of
-    the TPC-H files' footers. We also did not turn on or mention DuckDB's option
-    to keep footers in memory. The published DuckDB times were too high, so we
-    removed them. We are measuring all engines again. [What went wrong](benchmarks.md#benchmarks)
+![Warm session: total time of the 43 queries of ClickBench on 64 cores, for each engine and set of files](assets/clickbench-warm-session-totals-light.svg#only-light)
+![Warm session: total time of the 43 queries of ClickBench on 64 cores, for each engine and set of files](assets/clickbench-warm-session-totals-dark.svg#only-dark)
 
-These times are from December 2026, for Quixote 0.5.0 (`faa130c`), with the files
-already in the page cache. Each is the sum of the median times of all queries. We
-are checking the scripts of the other engines too.
-
-| Workload | Machine | Qx plans | Qx SQL | Polars | DataFusion | chDB |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| TPC-H SF 100 | EPYC 7763 (64c) | **10.71 s** | **13.01 s** | 15.92 s | 52.11 s | 54.04 s |
-| TPC-H SF 100 | M5 Max (18c) | **15.90 s** | **17.19 s** | 21.85 s | 41.49 s | 53.32 s |
-| TPC-H SF 100 | Ryzen AI 9 (12c) | **29.93 s** | **32.08 s** | 56.30 s | 190.53 s | 385.07 s |
-| ClickBench | M5 Max (18c) | - | **8.24 s** | - | 10.40 s | 17.83 s |
-| ClickBench | EPYC 7763 (64c) | - | 9.64 s | - | 12.74 s | **8.10 s** |
-| ClickBench | Ryzen AI 9 (12c) | - | **25.95 s** | - | 52.94 s | 30.72 s |
+In December 2026 we took our DuckDB times down, because our script had made DuckDB slower than it is. These are new ones, measured with a
+corrected script: <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.58 s<!-- /benchmarks --> on the `v1` files, where we had published 30.15 s.
+[What went wrong](benchmarks.md#corrections).
 
 <div class="qx-actions" markdown>
 [Full benchmarks](benchmarks.md){ .md-button }
