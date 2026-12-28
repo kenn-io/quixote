@@ -295,6 +295,14 @@ def exact_quantiles(file):
 
 def quantiles(file):
     small(file)
+    # Ask out of order. Even groups need two neighbors at the median, and
+    # the two directions of interpolation can ask for the same neighbors.
+    file.table("samples", {"g": "INTEGER", "x": "INTEGER"},
+               [(n, file.random.randrange(-50, 51)) for n in (23, 32, 65) for _ in range(n)])
+    file.query("""SELECT g, quantile_cont(x, 0.875) AS high, quantile_disc(x, 0.5) AS middle, quantile_cont(x, 0.25) AS low,
+      percentile_cont(0.75) WITHIN GROUP (ORDER BY x DESC) AS rev, median(x) AS m,
+      quantile_disc(DISTINCT x, 0.25) AS d, median(DISTINCT x) AS dm
+    FROM samples GROUP BY g ORDER BY g""")
     fractions = ("0", "0.1", "0.25", "0.5", "0.75", "0.9", "1", "-0.25", "-1", "CAST(0.3 AS DOUBLE)")
     for column in ("k", "v", "u", "x", "y", "z", "d", "w"):
         # The two add up the parts of a value between two others in another order, so the last digit can differ.

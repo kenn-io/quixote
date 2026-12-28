@@ -52,7 +52,9 @@ not load Python, Arrow C++, or Parquet libraries.
     uv run --no-project --python .venv/bin/python examples/adbc_dbc.py
     ```
 
-    Pass `autocommit=True`, because Quixote has no other mode. Without `dbc`, the
+    Pass `autocommit=True`, because Quixote has no other mode. The registry can
+    offer a new release later than PyPI, and then lacks some of what this guide
+    describes. `SELECT version()` tells which release you have. Without `dbc`, the
     driver of the Python package can be [found by name](#other-adbc-tools) too.
 
 `quixote.adbc.connect()` opens a DB-API connection to a new in-memory database.
