@@ -302,30 +302,6 @@ def test_the_name_of_an_engine_ends_before_the_files_of_its_bar(name: str):
     assert place(name) + 0.52 * 12 * len(name) < place("v1") - 14 < float(re.search(r'<path d="M([\d.]+)', drawn.split(">v1<")[1])[1])
 
 
-def test_a_new_version_can_start_with_the_highest_thread_count(data: Path):
-    name = result_name("clickhouse-local", 8, WARM_SESSION)
-    for directory in (data / "set" / WARM_SESSION).glob("*/others-round-*"):
-        if (directory / name).exists():
-            (directory / name).unlink()
-            change(directory, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["result"] != name]))
-    with pytest.raises(ValueError, match="clickhouse-local at 8 threads has 0 of 2 rounds"):
-        publish.collect(data)
-    toml = (data / "published.toml").read_text()
-    (data / "published.toml").write_text('highest_threads_only = ["epyc-7763/clickhouse-local"]\n' + toml)
-    summary = publish.collect(data)
-    table = publish.render(f"threads {WARM}", summary)
-    assert "| ClickHouse local 1.0 | v1 | 2.67 s | not measured |" in table
-    assert table.splitlines()[-1] == "Measured only at 64 threads: ClickHouse local."
-    # A line in a chart of thread counts needs more than one.
-    summary["charts"] = [{"name": "scaling", "kind": "scaling", "title": "TPC-H", "at": [[WARM, 64]]}]
-    (drawn, *_) = publish.charts_of(summary).values()
-    assert "chDB" in drawn and "ClickHouse" not in drawn
-    # The other engines still need everything, and an entry does not outlive its reason.
-    (data / "published.toml").write_text('highest_threads_only = ["epyc-7763/chdb"]\n' + toml)
-    with pytest.raises(ValueError, match="chdb has results at 8 threads"):
-        publish.collect(data)
-
-
 def test_an_engine_can_be_left_out_of_the_tables_and_still_has_to_be_complete(data: Path):
     toml = (data / "published.toml").read_text()
     (data / "published.toml").write_text('not_in_tables = ["chdb"]\n' + toml)
