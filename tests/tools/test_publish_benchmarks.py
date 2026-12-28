@@ -294,6 +294,30 @@ def test_short_rounds_agree_by_their_measured_times(data: Path):
     assert publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] == 0.238
 
 
+def test_a_new_version_can_start_with_the_highest_thread_count(data: Path):
+    name = result_name("clickhouse-local", 8, WARM_SESSION)
+    for directory in (data / "set" / WARM_SESSION).glob("*/others-round-*"):
+        if (directory / name).exists():
+            (directory / name).unlink()
+            change(directory, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["result"] != name]))
+    with pytest.raises(ValueError, match="clickhouse-local at 8 threads has 0 of 2 rounds"):
+        publish.collect(data)
+    toml = (data / "published.toml").read_text()
+    (data / "published.toml").write_text('highest_threads_only = ["epyc-7763/clickhouse-local"]\n' + toml)
+    summary = publish.collect(data)
+    table = publish.render(f"threads {WARM}", summary)
+    assert "| ClickHouse local 1.0 | v1 | 2.67 s | not measured |" in table
+    assert table.splitlines()[-1] == "Measured only at 64 threads: ClickHouse local."
+    # A line in a chart of thread counts needs more than one.
+    summary["charts"] = [{"name": "scaling", "kind": "scaling", "title": "TPC-H", "at": [[WARM, 64]]}]
+    (drawn, *_) = publish.charts_of(summary).values()
+    assert "chDB" in drawn and "ClickHouse" not in drawn
+    # The other engines still need everything, and an entry does not outlive its reason.
+    (data / "published.toml").write_text('highest_threads_only = ["epyc-7763/chdb"]\n' + toml)
+    with pytest.raises(ValueError, match="chdb has results at 8 threads"):
+        publish.collect(data)
+
+
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     mini = whole_set.Machine("ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12,), ("tpch-100",), 0.5)
     monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("mini", 24): mini})

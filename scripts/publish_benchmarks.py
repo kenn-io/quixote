@@ -14,7 +14,8 @@ release, to compare the two. `also` names commits that count as `main`, because 
 showed that they take the same time. Every suite in these directories
 counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
 says what a set needs, and here an incomplete one is an error. A set has all machines, unless
-`machines` in that file names those whose results are ready. An engine's own client runs only on
+`machines` in that file names those whose results are ready. `highest_threads_only` names engines,
+as `machine/engine`, whose new version has not been measured with fewer threads yet. An engine's own client runs only on
 our Linux machines, so `comparisons` can name suites of a machine that is not ready yet. Only
 their comparisons with the clients count, and not their times.
 
@@ -246,12 +247,14 @@ def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
             {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
 
 
-def _missing(tables: dict, clients: dict, release: str | None, machines: list[Machine]) -> list[str]:
+def _missing(tables: dict, clients: dict, release: str | None, machines: list[Machine], highest_only: Iterable[str] = ()) -> list[str]:
     """What the set lacks to be complete, on any of these machines."""
     found = []
     for machine in machines:
         for cell in cells(machine):
             if cell.part == RELEASE and not release:
+                continue
+            if f"{machine.name}/{cell.engine}" in highest_only and cell.threads != machine.threads[0]:
                 continue
             engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
             name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
@@ -387,9 +390,15 @@ def collect(data: Path) -> dict:
             if not any(defaults in t["engines"] for n, t in tables.items()
                        if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
-    if lacking := _missing(tables, clients, spec.get("release"), machines):
+    highest_only = spec.get("highest_threads_only", [])
+    for entry in highest_only:
+        name, engine = entry.split("/")
+        top = next(m for m in machines if m.name == name).threads[0]
+        if fewer := {int(n) for table, t in tables.items() if table.split("/")[1] == name for n in t["engines"].get(engine, {"threads": {}})["threads"]} - {top}:
+            raise ValueError(f"highest_threads_only has {entry}, but {engine} has results at {min(fewer)} threads")
+    if lacking := _missing(tables, clients, spec.get("release"), machines, highest_only):
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
-    return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec.get("release"), "main": spec["main"], "also": spec.get("also", []),
+    return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec.get("release"), "main": spec["main"], "also": spec.get("also", []), "highest_threads_only": highest_only,
             "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
 
 
@@ -486,12 +495,19 @@ class Pages:
         """Total time of each engine and file set, by thread count."""
         rows = self._rows(place)
         counts = sorted({int(n) for _, _, result in rows for n in result["threads"]}, reverse=True)
+        few = self._highest_only(place) if len(counts) > 1 else []
         lines = [*self._caption(place, (engine for engine, *_ in rows)),
                  "| Engine | Files | " + " | ".join(f"{n} threads" for n in counts) + " |", "| --- | --- |" + " ---: |" * len(counts)]
         for engine, files, result in rows:
-            cells = [_total(self._cell(f"{place}/{files}", str(n), engine)) for n in counts]
+            cells = ["not measured" if n != counts[0] and engine in few else _total(self._cell(f"{place}/{files}", str(n), engine)) for n in counts]
             lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {files} | " + " | ".join(cells) + " |")
-        return "\n".join([*lines, *self._failures(place, rows, counts), *self._without_v2(rows)])
+        said = ["", f"Measured only at {counts[0]} threads: {', '.join(map(_label, few))}."] if few else []
+        return "\n".join([*lines, *self._failures(place, rows, counts), *self._without_v2(rows), *said])
+
+    def _highest_only(self, place: str) -> list[str]:
+        """The engines whose version here has not been measured with fewer threads."""
+        machine = place.split("/")[1]
+        return [entry.split("/")[1] for entry in self.summary.get("highest_threads_only", []) if entry.split("/")[0] == machine]
 
     def queries(self, table: str, threads: str) -> str:
         """Time of every query with one set of files, one column for each engine. With both sets it would be too wide to read."""
@@ -673,7 +689,7 @@ def charts_of(summary: dict) -> dict[str, str]:
                 drawn += rows
         elif kind == "scaling":
             subtitle = f"{machine}, logarithmic scales, lower is better"
-            rows = pages._rows(place)
+            rows = [row for row in pages._rows(place) if row[0] not in pages._highest_only(place)]
             failing = pages._failures(place, rows, sorted({int(n) for *_, r in rows for n in r["threads"]}, reverse=True))
             drawn = [row for row in rows if any("fails" not in cell for cell in row[2]["threads"].values())]
             data = [(_label(e), files, {int(n): cell["total_s"] for n, cell in r["threads"].items() if "fails" not in cell}) for e, files, r in drawn]
