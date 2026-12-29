@@ -230,6 +230,8 @@ def test_sql_date_functions_take_parameters():
         assert cur.fetchall() == [("2024", dt.date(2020, 1, 2))]
         cur.execute("SELECT strptime(?, '%Y-%m-%d'), to_timestamp(?)", ("2024-05-06", 1.5))
         assert cur.fetchall() == [(dt.datetime(2024, 5, 6), dt.datetime(1970, 1, 1, 0, 0, 1, 500000, tzinfo=dt.UTC))]
+        cur.execute("SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE ?", ("Asia/Tokyo",))
+        assert cur.fetchall() == [(dt.datetime(2024, 7, 1, 3, tzinfo=dt.UTC),)]
         # The format can come first, and either part can be the parameter.
         for sql, value in (("SELECT strftime(?, DATE '2024-01-31')", "%Y-%m"), ("SELECT strftime('2024-01-31', ?)", "%Y-%m"),
                            ("SELECT strftime('%Y-%m', ?)", dt.date(2024, 1, 31))):

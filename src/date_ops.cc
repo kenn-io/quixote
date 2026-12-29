@@ -9,6 +9,7 @@
 #include "kernels_ext.h"
 #include "lane_status.h"
 #include "temporal.h"
+#include "time_zone.h"
 
 namespace quixote::detail {
 namespace {
@@ -458,6 +459,40 @@ void EvaluateRow(const BoundExpr& expr, const Vector& left, const Vector& right,
 }
 }  // namespace
 
+// Op::AtTimeZone. Rows that follow each other mostly have one offset, so a block tries that of its first row, and only if
+// it does not hold for all looks for that of each.
+static void EvaluateTimeZone(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count, Selection selection,
+                             KernelScratch::Slot& out, Vector& result) {
+  const auto& type = expr.left->type;
+  const bool from_instant = !type.timezone().empty();
+  const auto& offsets = from_instant ? expr.time_zone->at_instants() : expr.time_zone->at_local_times();
+  const auto second = TicksPerSecond(type.unit());
+  const Reciprocal seconds(static_cast<uint64_t>(std::max<int64_t>(second, 2)));
+  const auto second_of = [&](int64_t ticks) { return second == 1 ? ticks : seconds.Floor(ticks); };
+  const auto ticks_of = [&](int64_t offset) { return (from_instant ? offset : -offset) * second; };
+  LaneStatus status(left, right, count, true, out, result);
+  LaneBlock values, space;
+  const auto total = selection ? selection->size() : count;
+  for (uint64_t at = 0; at < total; at += kLaneBlock) {
+    const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
+    status.Begin(rows);
+    auto* const to = rows.selected ? values.data() : out.values.data() + at;
+    const auto* const from = LanesOf(left, rows, space);
+    const auto span = offsets.SpanAt(second_of(from[0]));
+    const auto begin = span.begin <= INT64_MIN / second ? INT64_MIN : span.begin * second;
+    const auto end = span.end >= INT64_MAX / second ? INT64_MAX : span.end * second;
+    const auto width = static_cast<uint64_t>(end) - static_cast<uint64_t>(begin);
+    bool other = false;
+    ForAll(rows.count, [&, add = ticks_of(span.offset)](uint64_t i) {
+      other |= (static_cast<uint64_t>(from[i]) - static_cast<uint64_t>(begin) >= width) | __builtin_add_overflow(from[i], add, &to[i]);
+    });
+    if (other) ForAll(rows.count, [&](uint64_t i) {
+      if (__builtin_add_overflow(from[i], ticks_of(offsets.At(second_of(from[i]))), &to[i]) && status.Needs(rows[i])) status.Fail(rows[i]);
+    });
+    if (rows.selected) ForAll(rows.count, [&](uint64_t i) { out.values[rows.selected[i]] = to[i]; });
+  }
+}
+
 bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count, Selection selection,
                    KernelScratch::Slot& out, Vector& result) {
   switch (expr.op) {
@@ -471,6 +506,11 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
     case Op::TimeBucket:
       if (expr.value < 0) break;
       return false;
+    case Op::AtTimeZone:
+      out.values.resize(count);
+      result = {.kind = Vector::Integers, .values = reinterpret_cast<const std::byte*>(out.values.data())};
+      EvaluateTimeZone(expr, left, right, count, selection, out, result);
+      return true;
     default: return false;
   }
   if (expr.op == Op::Year && left.kind == Vector::Integers32 && !left.validity && !left.errors && !selection) {

@@ -549,7 +549,7 @@ rows whose key is at most 10 less than the current one. For a descending key,
 rows before the current one have larger keys. `None` reaches the end of the
 partition. An integer or decimal key takes an integer or `Decimal` distance, and
 only a floating-point key takes a float. Dates, timestamps and times take a `timedelta` or a pair such as
-`(-1, "month")`, which clamps to the end of a shorter month. A row with a null
+`(-1, "month")`, which clamps to the end of a shorter month, or `(-500, "nanosecond")`, which a `timedelta` cannot say. A row with a null
 order key is at a distance only from other null keys. An empty frame counts
 zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
 `"ties"` to leave out the current row, its peers and itself, or only its peers.
@@ -699,7 +699,8 @@ how old the match is.
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
-  A distance is a whole number of microseconds, also for times in nanoseconds.
+  A `timedelta` is a whole number of microseconds. For times in nanoseconds a pair such as
+  `(500, "nanosecond")` goes further.
 - `strict=True` leaves out right rows with exactly the same time.
 - `direction="forward"` takes the first row at or after the time instead.
 - Leave out `by` for a single series, or list several columns. Use `left_on`,
@@ -814,8 +815,9 @@ Each query has a working memory budget. It covers execution state, temporary
 buffers and results that have not been handed to the caller.
 
 In Python and ADBC, an omitted `Runtime` `memory_limit` defaults to 80% of the
-memory of the host, or of the container's cgroup if that is less (`R`). It does
-not depend on how much is free. An omitted `Session` `query_memory_limit`
+memory of the host, or of the container's cgroup if that is less (`R`). In a
+container below 480 MiB, `R` leaves 96 MiB free, but is at least half of it. It
+does not depend on how much is free. An omitted `Session` `query_memory_limit`
 defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
 headroom for a nested `collect()` while a `stream()` is open. In C++,
 `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512

@@ -66,7 +66,7 @@ void PicksOneRow() {
 // One and a half units reach one unit.
 void DistancesFinerThanTheUnit() {
   Session session(MakeTestRuntime({.cpu_threads = 2}));
-  for (const auto& [type, within] : {std::pair{Type::Timestamp(TimeUnit::Second, "UTC"), FrameBound{1500, "millisecond"}}, {Type::Timestamp(TimeUnit::Milli), FrameBound{1500, "microsecond"}}, {Type::Date32, FrameBound{36, "hour"}}}) {
+  for (const auto& [type, within] : {std::pair{Type::Timestamp(TimeUnit::Second, "UTC"), FrameBound{1500, "millisecond"}}, {Type::Timestamp(TimeUnit::Milli), FrameBound{1500, "microsecond"}}, {Type::TimestampUs(), FrameBound{1500, "nanosecond"}}, {Type::Date32, FrameBound{36, "hour"}}}) {
     const Schema schema{{{"ts", type, true, {}}, {"v", Type::Int64, true, {}}}, {}};
     const auto rows = [&](const std::vector<Cell>& times) { return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {times, times})})); };
     for (const bool forward : {false, true})

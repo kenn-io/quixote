@@ -4,6 +4,7 @@
 #include "sql/interval.h"
 #include "sql/planner_internal.h"
 #include "temporal.h"
+#include "time_zone.h"
 
 namespace quixote::sql {
 namespace {
@@ -42,6 +43,7 @@ class DateFunctionBinder {
     if (fn_ == "epoch_ms") return EpochMs();
     if (fn_ == "millisecond" || fn_ == "microsecond") return PartsOfMinute(fn_ == "millisecond" ? 1000 : 1'000'000);
     if (fn_ == "time_bucket") return TimeBucket();
+    if (fn_ == "timezone") return AtTimeZone();
     if (fn_ == "datepart") {
       auto call = ast_;
       call.text = "date_part";
@@ -191,6 +193,30 @@ class DateFunctionBinder {
     if (!v.type.is_time()) v = Temporal(0, std::move(v));
     if (v.type.is_date()) v = CoerceTo(st_, std::move(v), Type::Timestamp(TimeUnit::Milli), ast_.args[0].pos);
     return Value(detail::ExprAccess::PartsOfMinute(std::move(v.expr), parts), Type::Int64);
+  }
+
+  // Also `value AT TIME ZONE zone`.
+  BoundVal AtTimeZone() {
+    Arguments(2, "a time zone and a timestamp");
+    auto v = Argument(1, Type::TimestampUs());
+    if (v.literal_ast && v.literal_ast->kind == ExprKind::String)
+      Fail(ast_.args[1].pos, "a string does not say whether its time is local; write TIMESTAMP '...' or TIMESTAMPTZ '...' before AT TIME ZONE", ErrorCode::Type);
+    if (!IsTemporal(v.type)) Fail(ast_.args[1].pos, "AT TIME ZONE requires a DATE or TIMESTAMP, got " + v.type.ToString(), ErrorCode::Type);
+    if (v.type.is_date()) v = CoerceTo(st_, std::move(v), Type::TimestampUs(), ast_.args[1].pos);
+    const auto type = Type::Timestamp(v.type.unit(), v.type.timezone().empty() ? "UTC" : "");
+    const auto zone = Argument(0, Type::Utf8);
+    if (!zone.type.is_text()) Fail(ast_.args[0].pos, "AT TIME ZONE requires the name of a time zone, such as 'Europe/Paris'", ErrorCode::Type);
+    const auto& node = detail::ExprAccess::Get(zone.expr);
+    // While the types of parameters are inferred, a name that depends on one is not known.
+    if (node.op == detail::Op::TypedNull || zone.has_param) return Value(LitNull(type), type);
+    if (node.op != detail::Op::Literal)
+      Fail(ast_.args[0].pos, "AT TIME ZONE requires a constant name; a time zone from a column is not supported", ErrorCode::NotImplemented);
+    if (!detail::TimeZone::Exists(node.name)) {
+      const auto similar = detail::TimeZone::Similar(node.name);
+      Fail(ast_.args[0].pos, "unknown time zone '" + node.name + "'; " +
+           (similar.empty() ? "write a name of the IANA database, such as 'Europe/Paris'" : "did you mean '" + std::string(similar) + "'?"));
+    }
+    return Value(detail::ExprAccess::AtTimeZone(std::move(v.expr), node.name), type);
   }
 
   // Buckets of months start from January 2000 and all others from Monday, 3 January 2000,
