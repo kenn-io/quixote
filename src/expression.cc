@@ -2421,10 +2421,12 @@ int Direction(const BoundExpr& e) {
   CheckStack();
   // A local time can fall when the clocks change, and a NaN has its own place in an order.
   const auto is_time = [](const Type& type) { return type.id() == TypeId::Timestamp && type.timezone().empty(); };
+  // The days of all times in a coarser unit do not fit into a DATE.
+  const auto has_day = [&](const Type& type) { return is_time(type) && (type.unit() == TimeUnit::Micro || type.unit() == TimeUnit::Nano); };
   switch (e.op) {
     case Op::Column: return e.type.integer_bits() || e.type == Type::Date32 || is_time(e.type);
     case Op::Cast:
-      return (e.left->type.integer_bits() ? !OperatorCanFail(e) : is_time(e.left->type) && e.type == Type::Date32) ? Direction(*e.left) : 0;
+      return (e.left->type.integer_bits() ? !OperatorCanFail(e) : has_day(e.left->type) && e.type == Type::Date32) ? Direction(*e.left) : 0;
     case Op::Year: return Direction(*e.left);
     case Op::DateAddDays: {
       if (e.type != Type::Date32 || e.left->op != Op::Literal || !e.right->type.integer_bits()) return 0;

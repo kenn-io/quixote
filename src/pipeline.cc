@@ -6892,6 +6892,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers, bool spill_enabled, bool round) {
+  if (!plan->upstream) {
+    std::vector plans{std::move(plan)};
+    ExtremesBeforeSelect(plans, input->schema, 0);
+    plan = std::move(plans.front());
+  }
   // A single stage sizes the memory reservation of its query. A round has none of its own.
   if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate && !input->shared) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);

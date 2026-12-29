@@ -188,6 +188,9 @@ void ConvertedColumns() {
     CHECK(table.num_rows() == 1 && (pages > 0) == reads);
     if (!reads) CHECK(Rows(table) == std::vector<std::string>{"1999|2000|2000|-192"});
   }
+  // A grouping right above the scan, as the C++ and Python APIs make it.
+  const auto direct = Ask(session.Sql("SELECT * FROM t").GroupBy({}, {Col("small").Cast(Type::Int64).Min().Alias("a"), Col("small").Cast(Type::Int64).Max().Alias("b")}), 2);
+  CHECK(direct.pages == 0 && Rows(direct.table) == std::vector<std::string>{"-100|199"});
 }
 
 // What a footer says about each group of the first column.

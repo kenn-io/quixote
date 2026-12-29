@@ -61,7 +61,16 @@ SELECT min(i::BIGINT * i::BIGINT) AS a, max(abs(i::BIGINT)) AS b, max(u::BIGINT 
 a int64  b int64  c int64  d int64  e int64  f int64
 0        128      7        0        1        -128
 
+# The least value has a result, but others do not.
 statement error Invalid
-SELECT min(9223372036854775807 - 10 + id * id) FROM t
+SELECT min(9223372036854775804 + id::BIGINT) FROM t
 ----
 overflow
+
+# The day of a time in seconds need not fit into a DATE. Then TRY_CAST gives NULL, and the greatest day is that of another row.
+skipif duckdb
+query
+SELECT max(TRY_CAST(ts AS DATE)) AS a, year(max(TRY_CAST(ts AS DATE))) AS b, max(year(ts)) AS c FROM (SELECT TIMESTAMP_S '2000-01-01 12:00:00' AS ts UNION ALL SELECT TIMESTAMP_S '2000-01-01 12:00:00' + INTERVAL 9000000 YEAR UNION ALL SELECT TIMESTAMP_S '2024-01-01 12:00:00') AS q
+----
+a date32    b int64  c int64
+2024-01-01  2024     9002000
