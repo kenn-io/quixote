@@ -1104,13 +1104,8 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
   std::vector<std::pair<std::string, std::string>> joined_equal;
   for (const auto& [la, ra] : eqs) {
     if (la.kind != ExprKind::Column || ra.kind != ExprKind::Column) continue;
-    auto column = [](const ExprAst& c, const std::vector<ColumnRef>& cols) -> const ColumnRef* {
-      if (c.physical.empty()) return ResolveColumn(cols, c.qualifier, c.text, c.pos, true);
-      const auto found = std::ranges::find(cols, c.physical, &ColumnRef::physical);
-      return found == cols.end() ? nullptr : &*found;
-    };
-    const auto* a = column(la, left.columns);
-    const auto* b = column(ra, right.columns);
+    const auto* a = PlainColumn(left.columns, la);
+    const auto* b = PlainColumn(right.columns, ra);
     // Each column must tell exactly what the other holds. Columns of two types
     // are compared after a conversion, which can map several values to one, and
     // equal floating-point values can differ: 0.0 equals -0.0.
@@ -1250,6 +1245,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
       add_multi(p, std::move(deps), false);
     }
   }
+  JoinByKeysWithNulls(multi, leaves);
 
   // Check once whether any multi-leaf join predicate can throw (syntactically or via
   // implicit binding casts); if so, keep FROM-order joins and skip OR/IN pushdown so
@@ -1495,6 +1491,10 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
     }
     residuals.push_back(c);
   }
+  const auto only_in = [](const Relation& side, const Relation& other) {
+    return [&](const ExprAst& ast) { return ReferencesInner(ast, other.columns) ? nullptr : PlainColumn(side.columns, ast); };
+  };
+  if (eqs.empty()) eqs = TakeKeysWithNulls(residuals, only_in(left, right), only_in(right, left));
   if (auto& side = ref.join_type == JoinType::Left ? right : left; !one_side.empty())
     side = FilterRelation(st, std::move(side), std::move(one_side));
   std::vector<std::string> lkeys, rkeys;

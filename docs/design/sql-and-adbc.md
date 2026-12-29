@@ -389,6 +389,12 @@ Parquet helpers in `include/quixote/parquet.h`:
   to cancellation, and a range of probe rows covers about a million pairs, so a few
   probe rows still use every worker. The build input stays in memory and fails the
   query over its budget. It does not spill.
+- `a IS NOT DISTINCT FROM b` between two columns becomes two keys (`KeysWithNulls`):
+  the column with a value in the place of `NULL`, and whether it is `NULL`. If one of
+  the columns is never `NULL`, it is `a = b`. This is only done where no `=` connects
+  the two inputs, also through other tables, or a subquery with the query around it.
+  Beside a selective `=`, testing the condition on the few pairs that it finds was up
+  to five times faster than looking up two more keys.
 - If the filter of such a join only compares numbers, dates and times, and cannot
   fail, nothing is copied before the filter has kept a pair (`src/pair_filter.h`).
   One row of a side at a time becomes constants in a copy of the filter, which then

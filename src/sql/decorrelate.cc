@@ -4741,6 +4741,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);
         return {CompareWithElements(st, std::move(value), ast.extra, fn == "__compare_all", std::move(l), ast.args[0].pos), Type::Boolean, false, nullptr};
       }();
+      if (fn == kNullAsValue && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        return NullAsValue(BindExpr(st, ast.args[0], cols, group_env, windows));
+      }();
       if (fn == "map") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (!ast.args.empty() && ast.args.size() != 2) Fail(ast.pos, "MAP requires a list of keys and a list of values");
         std::vector<BoundVal> lists;
@@ -4840,6 +4843,17 @@ struct CorrSplit {
   std::vector<ExprAst> corr_other;
 };
 
+}  // namespace
+
+const ColumnRef* PlainColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast) {
+  if (ast.kind != ExprKind::Column) return nullptr;
+  if (ast.physical.empty()) return ResolveColumn(columns, ast.qualifier, ast.text, ast.pos, true);
+  const auto found = std::ranges::find(columns, ast.physical, &ColumnRef::physical);
+  return found == columns.end() ? nullptr : &*found;
+}
+
+namespace {
+
 CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<ColumnRef>& inner_cols,
                                const std::vector<ColumnRef>& outer_cols) {
   CorrSplit split;
@@ -4867,15 +4881,13 @@ CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<Colum
     }
     split.corr_other.push_back(*c);
   }
+  // Names in the subquery hide those of the outer query.
+  const auto outer_column = [&](const ExprAst& ast) {
+    return ReferencesOuter(ast, inner_cols, outer_cols) ? PlainColumn(outer_cols, ast) : nullptr;
+  };
+  const auto inner_column = [&](const ExprAst& ast) { return ReferencesInner(ast, inner_cols) ? PlainColumn(inner_cols, ast) : nullptr; };
+  if (split.corr_eqs.empty()) split.corr_eqs = TakeKeysWithNulls(split.corr_other, outer_column, inner_column);
   return split;
-}
-
-// The column a plain column reference names in `rel`, or null for anything else.
-const ColumnRef* PlainColumn(const Relation& rel, const ExprAst& ast) {
-  if (ast.kind != ExprKind::Column) return nullptr;
-  if (ast.physical.empty()) return ResolveColumn(rel.columns, ast.qualifier, ast.text, ast.pos, true);
-  const auto found = std::ranges::find(rel.columns, ast.physical, &ColumnRef::physical);
-  return found == rel.columns.end() ? nullptr : &*found;
 }
 
 // The correlation keys the outer relation has, under fresh names, to filter the
@@ -4892,7 +4904,7 @@ Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const CorrSplit& 
   Query keys = rel.query.Select(std::move(demand_proj));
   std::set<std::string> correlated;
   for (const auto& [outer, _] : split.corr_eqs) {
-    if (const auto* column = PlainColumn(rel, outer)) correlated.insert(column->physical);
+    if (const auto* column = PlainColumn(rel.columns, outer)) correlated.insert(column->physical);
   }
   const bool unique = std::ranges::any_of(rel.keys, [&](const KeyDependency& dependency) {
     return dependency.unique && std::ranges::includes(correlated, std::set(dependency.key.begin(), dependency.key.end()));
@@ -4928,8 +4940,8 @@ std::optional<OuterRows> OuterRowsOfSubquery(const Relation& rel, const Relation
   if (!input) return std::nullopt;
   OuterRows found;
   for (const auto& [outer_ast, inner_ast] : split.corr_eqs) {
-    const ColumnRef* outer = PlainColumn(rel, outer_ast);
-    const ColumnRef* own = PlainColumn(inner, inner_ast);
+    const ColumnRef* outer = PlainColumn(rel.columns, outer_ast);
+    const ColumnRef* own = PlainColumn(inner.columns, inner_ast);
     if (!outer || !own) return std::nullopt;
     const auto& copy = input->names.at(own->physical);
     if (!EqualOnEveryRow(rel, outer->physical, copy)) return std::nullopt;

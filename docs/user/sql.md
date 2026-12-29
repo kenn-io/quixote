@@ -831,8 +831,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 ### Joins and common table expressions
 
-- `ON` takes any comparison for every kind of join. Without an equality between
-  the two tables, a join tests every pair of rows, so its time grows with the
+- `ON` takes any comparison for every kind of join. An equality looks its rows up,
+  and so does `a.x IS NOT DISTINCT FROM b.x`, which also finds a `NULL` for a `NULL`,
+  except for `BLOB` and `TIME` columns, lists, structs and maps. Without one of them
+  between the two tables, a join tests every pair of rows, so its time grows with the
   product of their row counts. Comparisons of numbers, dates and times are much
   faster there than functions and texts. The join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.

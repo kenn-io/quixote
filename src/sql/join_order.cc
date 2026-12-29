@@ -476,6 +476,39 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
   return out;
 }
 
+void JoinByKeysWithNulls(std::vector<MultiLeafPred>& conditions, const std::vector<Relation>& leaves) {
+  const auto compares = [](const MultiLeafPred& c, std::string_view op) { return c.ast.kind == ExprKind::Binary && c.ast.text == op; };
+  if (std::ranges::none_of(conditions, [&](const auto& c) { return compares(c, "is_not_distinct_from"); })) return;
+  // The inputs that equalities connect have the same number.
+  std::vector<size_t> group(leaves.size());
+  std::iota(group.begin(), group.end(), size_t{0});
+  for (const auto& c : conditions) {
+    if (!compares(c, "=") || c.lhs_deps.empty() || c.rhs_deps.empty()) continue;
+    const auto into = group[*c.deps.begin()];
+    for (const auto leaf : c.deps) std::ranges::replace(group, size_t{group[leaf]}, into);
+  }
+  const auto column = [&](const ExprAst& ast) {
+    const auto at = ResolveUniqueLeafColumn(ast, leaves);
+    return at ? &leaves[at->leaf].columns[at->col_idx] : nullptr;
+  };
+  std::vector<MultiLeafPred> out;
+  for (auto& c : conditions) {
+    std::vector<std::pair<ExprAst, ExprAst>> keys;
+    if (compares(c, "is_not_distinct_from") && c.deps.size() == 2 && group[*c.deps.begin()] != group[*c.deps.rbegin()])
+      keys = KeysWithNulls(c.ast.args[0], column(c.ast.args[0]), c.ast.args[1], column(c.ast.args[1]));
+    for (auto& [a, b] : keys) {
+      MultiLeafPred key{Node(ExprKind::Binary, c.ast.pos, "="), c.deps, false, false, {}, {}};
+      CollectLeafDeps(a, leaves, key.lhs_deps);
+      CollectLeafDeps(b, leaves, key.rhs_deps);
+      key.ast.args = {std::move(a), std::move(b)};
+      SetNesting(key.ast);
+      out.push_back(std::move(key));
+    }
+    if (keys.empty()) out.push_back(std::move(c));
+  }
+  conditions = std::move(out);
+}
+
 Relation OrderAndExecuteInnerJoins(PlannerState& st,
                                    std::vector<Relation> leaves,
                                    std::vector<MultiLeafPred> multi,
